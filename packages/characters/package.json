@@ -1,0 +1,23 @@
+{
+  "name": "@botcamp/characters",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "BotCamp duty-to-class mapping, four-layer identity separation, paper-doll assets, and portrait interface scaffold.",
+  "exports": {
+    ".": {
+      "@botcamp/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@botcamp/contracts": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}

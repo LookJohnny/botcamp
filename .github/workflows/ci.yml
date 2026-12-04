@@ -1,0 +1,31 @@
+name: CI Compliance & Quality Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Enable Corepack pnpm
+        run: corepack enable pnpm
+
+      - name: Verify Node and pnpm baseline
+        run: node -v && pnpm -v
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify dependency manifest synchronization
+        run: pnpm generate:manifest && git diff --exit-code third-party/dependency-manifest.json
+
+      - name: Run full clean-room, typecheck, lint, build, and test gate
+        run: pnpm check

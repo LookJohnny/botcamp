@@ -1,0 +1,20 @@
+{
+  "name": "@botcamp/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Shared BotCamp workspace boundary primitives and future frozen /v1 API/event contracts.",
+  "exports": {
+    ".": {
+      "@botcamp/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "@botcamp/oar-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "BotCamp controlled Node.js host wrapper around upstream Apache-2.0 @botiverse/oar.",
+  "exports": {
+    ".": {
+      "@botcamp/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@botcamp/contracts": "workspace:*",
+    "@botiverse/oar": "0.143.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}

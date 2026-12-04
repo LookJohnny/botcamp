@@ -1,0 +1,42 @@
+BotCamp
+Copyright 2026 BotCamp Contributors
+
+This product includes software developed by the BotCamp project
+and is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Upstream Third-Party Attributions & Trademark / Brand Restrictions
+================================================================================
+
+1. Open Agent Runtime (OAR) — @botiverse/oar (v0.143.0)
+   - Source: https://github.com/botiverse/oar
+   - License: Apache License, Version 2.0
+   - Usage: Consumed as an unmodified npm dependency via @botcamp/oar-host with
+     controlled permission guards and serialized host wrappers.
+   - Brand & Icon Asset Restrictions (retained from upstream
+     packages/oar/assets/brands/NOTICE.md):
+     * Third-party vendor brand names, trademarks, logos, and runtime icons
+       bundled in `@botiverse/oar/assets/brands/` (including Claude Code,
+       Codex, Kimi, Grok, Cursor, OpenCode, Qoder, CodeBuddy, DeepSeek Harness,
+       Antigravity, Devin, Mister Morph, Cybion, Dim / DimAgent, Factory Droid,
+       Bottega, Pi, and Qwen Code) belong exclusively to their respective owners
+       and are NOT part of BotCamp's own Apache-2.0 open-source grant.
+     * Certain vector paths in `@botiverse/oar/assets/brands/` originate from
+       LobeHub `lobe-icons` (MIT License, Copyright (c) 2023 LobeHub) and
+       QwenLM `qwen-code` (Apache License 2.0, Copyright 2025 Qwen Team); other
+       official marks (Cybion, DimAgent, Factory Droid, Bottega, Pi) are NOT
+       covered by the LobeHub MIT license and remain proprietary to their
+       respective owners.
+     * BotCamp does not claim ownership over or grant trademark rights to any
+       third-party vendor brand assets.
+
+2. Clean-Room Boundary Statement
+   - BotCamp is an independent clean-room implementation. No restricted Raft
+     source packages (`raft-source`, `@raft/*`, `raft-sdk`, `raft-ui`,
+     `raft-daemon`, `@botiverse/raft`) or Functional Source License (FSL) /
+     Business Source License (BUSL) source files are included in this repository
+     or its distributions.
+
+For the complete machine-verified inventory of all direct and transitive
+dependencies, exact versions, SPDX licenses, integrity digests, and on-disk
+LICENSE/NOTICE paths, see `third-party/dependency-manifest.json`.

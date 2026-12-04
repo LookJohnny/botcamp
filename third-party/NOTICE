@@ -1,0 +1,27 @@
+BotCamp Third-Party Attribution & Brand Notice Ledger
+
+This file mirrors the repository root `NOTICE` file for distribution packaging
+under `third-party/` and accompanies `third-party/dependency-manifest.json`.
+
+1. BotCamp First-Party Code
+   Copyright 2026 BotCamp Contributors
+   Licensed under the Apache License, Version 2.0 (see repository root LICENSE).
+
+2. Upstream Open Agent Runtime (@botiverse/oar@0.143.0)
+   - Upstream Repository: https://github.com/botiverse/oar
+   - Upstream License: Apache License, Version 2.0
+   - Integrity (SHA-512): sha512-e3UHz0gHM43NCBEh1iSMGL5xEa520xrQY+VCjsKyvkK51UKUKfXqgCk47LBrbbxv4eGksKWyGxXkbGK5a+o2Ew==
+   - Retained Brand Restrictions (`packages/oar/assets/brands/NOTICE.md`):
+     * All third-party runtime/vendor marks and logos inside `@botiverse/oar`
+       belong strictly to their respective trademark owners and are excluded
+       from BotCamp's Apache-2.0 open-source license grant.
+     * Upstream LobeHub `lobe-icons` paths carry MIT License (Copyright (c) 2023
+       LobeHub); Qwen Code sidebar icon carries Apache License 2.0 (Copyright
+       2025 Qwen Team, `QWEN-LICENSE.txt`); proprietary vendor marks (Cybion,
+       DimAgent, Factory Droid, Bottega, Pi) are not covered by the MIT icon
+       license and remain reserved to their respective owners.
+
+3. Dependency Manifest Inventory
+   Run `pnpm generate:manifest` to regenerate and verify
+   `third-party/dependency-manifest.json` directly from `pnpm-lock.yaml` and
+   on-disk `node_modules` package metadata, `LICENSE`, and `NOTICE` files.
