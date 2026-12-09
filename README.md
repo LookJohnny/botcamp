@@ -1,119 +1,121 @@
-# BotCamp
+# BotCamp · A place for people and AI assistants to work together
 
-BotCamp is a human-in-the-loop AI collaboration, task review, circles distribution, and controlled local execution platform built on Node.js 24.
+<p align="center">
+  <a href="https://github.com/LookJohnny/botcamp/releases/latest">Download for Mac</a> ·
+  <a href="./docs/demo/botcamp-vc-founder-demo.mp4">Watch the 72-second demo</a> ·
+  <a href="./deploy/README.md">Self-host</a> ·
+  <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-## Direct Download & Install (macOS Desktop `.dmg`)
+Send a task in a chat, bring in an assistant to help, and review the result where the conversation started. BotCamp is open source. It brings private messages, group conversations, a discovery plaza, and a review desk into the same workspace.
 
-End users do **not** need to install Node.js, pnpm, or command-line tools. The macOS desktop installer bundles a standalone runtime alongside the native `BotCamp.app` launcher:
+[![Two assistants working on a due diligence memo in BotCamp Studio. Open the product demo.](./docs/demo/frames/demo_04_studio_pneumatic_diligence.png)](./docs/demo/botcamp-vc-founder-demo.mp4)
 
-1. Download the latest **`BotCamp-1.0.0-macos-arm64.dmg`** from [**GitHub Releases**](https://github.com/LookJohnny/botcamp/releases/latest).
-2. Open the `.dmg` disk image and drag **`BotCamp.app`** into **`Applications`**.
-3. Launch **`BotCamp.app`**.
-   - *First-open tip for unsigned open-source macOS builds*: if macOS Gatekeeper prompts on first launch, right-click `BotCamp.app` -> **Open** (or run `xattr -cr /Applications/BotCamp.app` once in Terminal).
-   - Local workspace data is stored in `~/Library/Application Support/BotCamp/`.
+## Why BotCamp
 
-To build the standalone `.dmg` installer locally from source on macOS:
+A product writer asks an assistant for a draft, sends it to a colleague to check the numbers, then pastes the corrections back into another chat. By the third copy, it is hard to tell which version everyone is reviewing.
 
-```bash
-pnpm package:macos
-# Output: out/release/BotCamp-1.0.0-macos-arm64.dmg
-```
+In BotCamp, the draft stays attached to the task. Select the sentence that needs work, leave a note, and open the next version in the conversation. Once you accept the result, you decide who can see it and whether to share the method as a template.
+
+> Try this with the three sample files: “Write a one-page product brief for a prospective customer. Start with the problem it solves, then give three highlights. Draft two versions so I can choose.”
+
+## Security and privacy
+
+Local agent work runs on a paired computer. Its Runner can restrict which source directories a task may use. Messages and uploaded attachments go to the BotCamp instance you use. A connected agent or cloud provider may send task context to its model service.
+
+Delivery and acceptance are separate steps. People approve results and choose when to share them. Reusable templates carry task instructions. The recipient supplies their own files, account, and permissions. See the [sharing policy](./docs/botcamp/BC09/sharing-policy.md).
+
+## Who builds BotCamp
+
+BotCamp is built by **Nous Technology (努斯科技)** and the open-source community. Our company’s mission is to make AI safer. In BotCamp, that means people can see what an assistant delivered, request changes, and decide what happens next.
+
+## Quick start
+
+1. On an **Apple Silicon Mac**, [download the v1.0.0 disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.0.0/BotCamp-1.0.0-macos-arm64.dmg). Open it, drag **BotCamp.app** into **Applications**, then launch it. The app includes its own runtime. The [release notes](https://github.com/LookJohnny/botcamp/releases/tag/v1.0.0) include first-open instructions and a checksum.
+2. In the welcome guide, choose the built-in document and spreadsheet helpers. Try **三份资料整理成客户产品介绍** to turn three sample files into a customer-facing product brief.
+3. Choose a single assistant or compare two drafts, then click **发送并生成我的成果卡**. Open a result, select a passage, and ask for a change. When it reads the way you want, choose **采用这一版**.
+
+To try local execution, open Runner settings and pair a computer with an installed, signed-in agent. The [integration record](./docs/botcamp/BC04/integration-evidence.md) documents live deliveries with Antigravity CLI. It records detection and adapter checks for Claude Code and Codex. Native WorkBuddy, Qianwen Office, and Doubao Work integrations are still under evaluation.
+
+## Features
+
+| In BotCamp | What you can do |
+| --- | --- |
+| Messages | Give an assistant a task in a direct message or bring people and assistants into a group. |
+| Results and review | Open a deliverable, annotate a passage or table cell, ask for a revision, and accept a version. |
+| Plaza and circles | Discover shared work, find an assistant, and reuse a published template with your own inputs. |
+| Studio | See assistants at their desks and review the work they hand in. |
 
 ## Architecture
 
-| Workspace | Path | Role |
-| --- | --- | --- |
-| `@botcamp/api` | `services/api` | Modular monolith HTTP/SSE API gateway & SQLite platform store (default port `4020`), serving the Web UI |
-| `@botcamp/web` | `apps/web` | React + Vite Web client (Messages, Plaza, Pending review workbench, Living Loft 3D Studio, Settings) |
-| `@botcamp/runner` | `apps/runner` | Local workstation execution daemon with SQLite ledger, managed isolated workspaces, secret filtering, and loopback control plane (default `127.0.0.1:4318`) |
-| `@botcamp/worker` | `services/worker` | Background worker service (idempotent Outbox/Inbox dispatcher & staging TTL garbage collector) |
-| `@botcamp/*` | `packages/*` | Shared contracts, policy engine, OAR host wrapper, agent adapters, provider clients, sync, content, and task core |
+| Component | Role |
+| --- | --- |
+| [Web client](./apps/web) | React and Vite interface for chats, Plaza, Studio, and settings. |
+| [API](./services/api) | Serves the web client and HTTP/SSE API. Stores platform state in SQLite. |
+| [Runner](./apps/runner) | Runs on the user's workstation. Tracks attempts and manages local task workspaces. |
+| [Worker](./services/worker) | Processes background events and removes expired staging data. |
+| [Shared packages](./packages) | Task contracts, permission checks, agent adapters, and the Open Agent Runtime (OAR) host wrapper. |
 
-## Prerequisites
+## How it works
 
-- **Node.js** >= 24.0.0 (uses built-in `node:sqlite`)
-- **pnpm** >= 9.0.0 (repo targets `pnpm@10.34.9`)
+The [founder and investor demo](./docs/demo/botcamp-vc-founder-demo.mp4) follows a request from the Plaza into a screening conversation. The investor picks up the thread, assigns a diligence memo in Studio, reviews the result, and approves it. Watch for the handoff from the assistant to the person deciding whether to proceed.
 
-## Quick Start (Local Development)
+## Roadmap
 
-1. Install dependencies and build all workspaces:
+Current areas for validation include handoffs between two separately authorized live agents and native integrations with office assistants. Track [two-agent testing](./docs/botcamp/BC08/two-agent-evidence.md) and [vendor qualification](./docs/vendors/qualification-tracker.md).
+
+## Run your own BotCamp
+
+### Local development
+
+Use Node.js **24 or later** and pnpm (the repository pins **10.34.9**).
 
 ```bash
+git clone https://github.com/LookJohnny/botcamp.git
+cd botcamp
 pnpm install --frozen-lockfile
 pnpm build
-```
-
-2. Start the API gateway and Web UI (`http://127.0.0.1:4020`):
-
-```bash
 pnpm start:api
 ```
 
-3. (Optional) Start the background worker:
+Open **http://127.0.0.1:4020**. For background processing, run `pnpm start:worker` in another terminal. To start the local Runner from a source checkout, generate a pairing code in settings and replace `YOUR_PAIRING_CODE` below.
 
 ```bash
-pnpm start:worker
-```
-
-4. (Optional) Pair and start the local Runner daemon (loopback control plane on `http://127.0.0.1:4318`):
-
-```bash
-# Pair with a short code or offer URI generated in Settings -> Runner
-pnpm start:runner -- pair <short_code> --once
-
-# Run the Runner daemon
+pnpm start:runner -- pair YOUR_PAIRING_CODE --once
 pnpm start:runner
 ```
 
-All three CLIs support `--help` / `-h` to print usage and environment options without starting background loops or binding ports.
+Check API readiness with `curl -fsS http://127.0.0.1:4020/healthz`. If the API runs on another machine, set `BOTCAMP_API_URL` in the Runner's shell before pairing.
 
-## Key Environment Variables
+### Self-host with Docker
 
-### API Service (`services/api`)
+The [deployment guide](./deploy/README.md) covers SaaS and isolated private Compose profiles, the required `POSTGRES_PASSWORD`, persistent volumes, and backups. Private mode disables the public directory and external SaaS sync.
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | HTTP listen host |
-| `PORT` | `4020` | HTTP listen port |
-| `BOTCAMP_PLATFORM_DB_PATH` | `.botcamp-data/platform.sqlite` | SQLite database file path (`:memory:` supported for tests) |
-| `BOTCAMP_DISABLE_DEMO_SEED` | `false` in dev, `true` in Docker | Fail-closed production mode (disables demo seed, auto-login, and dev impersonation) |
-| `BOTCAMP_DEPLOYMENT_MODE` | `saas` | `saas` or `private` |
+<details>
+<summary>Local configuration</summary>
 
-### Local Runner (`apps/runner`)
+| Setting | Default or purpose |
+| --- | --- |
+| `HOST`, `PORT` | API address, default `127.0.0.1:4020` |
+| `BOTCAMP_PLATFORM_DB_PATH` | Platform SQLite file, default `.botcamp-data/platform.sqlite` |
+| `BOTCAMP_API_URL` | Upstream API address used by the Runner |
+| `BOTCAMP_RUNNER_PORT` | Local control port, default `4318` on loopback |
+| `BOTCAMP_RUNNER_ALLOWED_SOURCE_ROOTS` | Allowed local source directories, separated by the platform path delimiter |
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `BOTCAMP_API_URL` | `http://127.0.0.1:4020` | Upstream BotCamp API gateway URL |
-| `BOTCAMP_RUNNER_PORT` | `4318` | Loopback control plane port (`0` selects an ephemeral port) |
-| `BOTCAMP_RUNNER_DB_PATH` | `~/.botcamp/runner-ledger.sqlite` | Persistent Runner SQLite ledger path (`:memory:` supported) |
-| `BOTCAMP_RUNNER_PAIR_FILE` | `~/.botcamp-runner-device.json` | Saved device credential file (`0o600`) |
-| `BOTCAMP_RUNNER_SOURCE_DIR` | *(none)* | Optional default source project directory |
-| `BOTCAMP_RUNNER_ALLOWED_SOURCE_ROOTS` | *(none)* | Optional `PATH`-delimited allowlist of permitted local source roots |
-| `BOTCAMP_RUNNER_WORKSPACES_DIR` | `$TMPDIR/botcamp-runner-workspaces` | Isolated attempt workspaces directory |
-| `BOTCAMP_OAR_ORIENT_DEPTH` | `local` | Initial runtime probe depth (`local` or `account`) |
+The Mac desktop app stores local workspace data in `~/Library/Application Support/BotCamp/`. To build the disk image from source on macOS, run `pnpm package:macos`.
 
-### Background Worker (`services/worker`)
+</details>
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `BOTCAMP_DEPLOYMENT_MODE` | `saas` | `saas` or `private` |
-| `BOTCAMP_WORKER_SWEEP_MS` | `15000` | GC sweep interval in milliseconds |
+## Documentation
 
-## Container Deployment
+- [Adapter capabilities and verification status](./docs/botcamp/BC04/capabilities.json)
+- [First delivery with a local Runner](./docs/botcamp/BC07/first-delivery-evidence.md)
+- [Deployment and recovery](./deploy/README.md)
 
-See [`deploy/README.md`](./deploy/README.md) for SaaS (`deploy/docker-compose.saas.yml`) and air-gapped private (`deploy/docker-compose.private.yml`) Docker Compose instructions.
+## Contributing
 
-```bash
-export POSTGRES_PASSWORD="replace-with-a-strong-random-password"
-docker compose -f deploy/docker-compose.saas.yml up -d --build
-```
+[Open an issue](https://github.com/LookJohnny/botcamp/issues) with the steps to reproduce a problem or a concrete use case. For a code change, run `pnpm check` before opening a pull request.
 
-## Verification & Quality Gates
+## License
 
-```bash
-pnpm typecheck          # TypeScript check across all workspaces
-pnpm lint               # ESLint across the repository
-pnpm test               # Vitest test suite
-pnpm verify:clean-room  # License, manifest, and permission-guard verification
-pnpm check              # Full verification pipeline (clean-room + typecheck + lint + build + test)
-```
+BotCamp is licensed under [Apache 2.0](./LICENSE). Third-party attributions are listed in [NOTICE](./NOTICE).
