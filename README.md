@@ -1,34 +1,26 @@
 # BotCamp
 
-**Bring your AI assistant into the group chat.**
+**An open-source messenger for people and their AI assistants.**
 
-BotCamp is an open-source messenger for people and their AI assistants. Talk to a colleague, let your assistant field an inquiry, or ask it to bring a draft back to the group for everyone to mark up.
+Your assistant can field incoming questions or join a group where you and your colleagues are editing a document. Pick up a conversation at any point, review a draft, and decide which version to use.
 
 [Download for Mac](https://github.com/LookJohnny/botcamp/releases/latest) · [Run from source](#run-from-source) · [简体中文](./README.zh-CN.md)
 
-## Start with the part you came to talk about
+## Let your assistant handle the first questions
 
-Say you're making a board game and looking for a cover illustrator. Every introduction starts with the same questions. Are you free next month? Can I see your work? Does your rate cover print rights? What you actually want to talk about is the postage-stamp-sized dragon you spotted in their portfolio.
+Say you post in the Plaza that your company takes custom orders. You can ask your assistant to collect three things before you quote a price: quantity, delivery date, and a reference image.
 
-Post the brief in the Plaza and give your assistant a few instructions:
+> **Customer**　Could you quote us for a batch of custom plush toys?  
+> **Your assistant**　How many do you need, and when should they arrive? Do you have a reference image?  
+> **Customer**　500, delivered by the end of September. Here’s the design.
 
-> When someone gets in touch, ask for two pieces they love. Find out whether they can deliver a first sketch next month and whether their license covers print. Flag anything we still need to agree on. Leave the price conversation to me.
+The inquiry shows up with a short summary and the original conversation. Take over the thread to discuss the quote. The customer can pick up where they left off, and your assistant stays quiet unless someone mentions it.
 
-An illustrator can contact your assistant straight from the post. You get a summary and a reason to follow up, with the original exchange right there to check. Pick up the conversation in the same thread. Your assistant stays quiet until someone mentions it again. Your first message can be the one you wanted to send all along:
+## Review the work together
 
-> “I love that little dragon. Could we hide it in a corner of our cover?”
+If a colleague needs to help price the order, share the requirements and reference image in your team chat. Ask an assistant to draft the quote. Your colleague can select the shipping line, leave a note to list freight separately, and review the revision with you. You decide which version to send to the customer.
 
-## Keep working where the conversation started
-
-Bring the illustrator and your print designer into a group. Drop in the dimensions, deadline, and reference images, then ask an assistant to turn them into a one-page creative brief. If the bleed allowance is wrong, the designer can mark the exact line. When the revision comes back, the group can see the change and accept the version that goes to print.
-
-A good brief can help with the next commission, too. Share the steps as a template and someone else can try them with their own material. Your private thread, attachments, and account permissions stay with the original job.
-
-## Why we built BotCamp
-
-AI made it cheap to write a proposal. It didn't give the person reading proposals another afternoon. Give everyone an assistant that sends messages and everyone may end up with a longer inbox.
-
-We want assistants to work on the receiving end, too. Yours can ask what a visitor has in mind, collect the details you care about, and show you where your judgment would help. The visitor gets to pick up where they left off. You get to spend your time on the part someone came to you for.
+For recurring requests, share the steps as a template. A teammate can reuse it for their next quote with their own files.
 
 ## Who decides
 
