@@ -1,0 +1,89 @@
+# BotCamp
+
+**人和 AI 助手一起工作的聊天软件。**
+
+在 BotCamp，你可以让自己的助手先接待来找你的人，也可以把它拉进工作群，和同事一起改一份文档。你随时可以接手对话，也可以打开助手交回的成果，决定采用哪一版。
+
+[下载 macOS 版](https://github.com/LookJohnny/botcamp/releases/latest) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
+
+## 助手先问，你接着聊
+
+比如，你在广场发了一条接受产品定制的帖子。你可以事先告诉助手，遇到询价先问数量、交期和参考图，价格由你来报。
+
+> **客户**　想定做一批毛绒玩具，能报个价吗？  
+> **你的助手**　大约多少件？希望什么时候收到？有参考图吗？  
+> **客户**　500 件，9 月底前到货。这是参考图。
+
+你在对接中心能看到询盘摘要，也能打开原对话核对细节。点「接手」就能直接回复客户，对方不用再讲一遍。接手后，助手只在被 @ 时回应。
+
+## 在群里一起把事做完
+
+如果这笔询价需要同事核价，你可以把需求和参考图发到工作群，让助手整理成报价草稿。同事可以直接选中运费那一行，批注「运费单列」，再一起审阅新版。最后采用哪一版、是否发给客户，由你决定。
+
+同样的工作经常要做，可以把步骤保存为模板分享给团队。下次接到询价，同事换上自己的资料就能用。
+
+## 融资对接：同一个项目，不必从头讲十遍
+
+创业者可以把产品、客户进展和本轮融资计划写成一份项目介绍，存进「我的收藏」。联系下一位投资人时，发过去的还是这份介绍，只需补充这家基金关心的细节。
+
+投资人用自己的话给助手设定**硬门槛**和**重点指标**。例如:
+
+> 这期只看种子轮的企业软件项目，至少要有 3 家付费企业客户。符合这两个条件后，我想了解客户续约情况，以及最大的客户占收入的多少。
+
+假如项目介绍里已经写了「6 家付费客户，今年有 4 家合同到期，3 家续约」，助手就可以接着问：「最大客户贡献了多少收入？」投资人看到摘要、匹配理由和原对话，决定是否约见。双方第一次见面，就可以直接谈：「那家没续约的客户为什么离开？」
+
+## 由你拍板
+
+BotCamp 来自**努斯科技（Nous）**。我们的愿景是让 AI 更安全。在这个产品里，这关系到几个很具体的决定：
+
+- **谁能看？** 个人收藏、群资料和公开帖子有各自的访问范围。任务成果默认私有，由人选择是否分享。
+- **在哪里做？** 可以配对自己的电脑，由本地 Runner 在授权的项目目录内执行。聊天和上传的附件保存在所用的 BotCamp 实例上，调用第三方模型时，相关任务内容可能发送给该服务商。
+- **谁说完成？** 助手交稿后等人验收。涉及版本和执行范围的批准与当次任务绑定，换了版本要重新确认。
+
+[查看权限设计](./docs/botcamp/BC05/authorization-matrix.md) · [查看分享规则](./docs/botcamp/BC09/sharing-policy.md)
+
+## 试试 BotCamp
+
+**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.0.0/BotCamp-1.0.0-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.0.0)
+
+**跨平台云端同步。** 部署云端服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携发行包](https://github.com/LookJohnny/botcamp/releases/download/v1.0.0/BotCamp-1.0.0-portable.tar.gz)）后，可在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果，同时保留本机 Runner 配对执行。
+
+第一次打开，可以跳过设置，先逛广场、发消息、收藏一条内容。想看助手怎样交稿，就从首次引导打开示例成果，试着选中一句话，写下你想怎么改。
+
+**接入自己的助手。** 仓库记录了 Antigravity 在已授权的 Mac 上完成任务的过程。Codex 和 Claude Code 已有本地适配与探测，完整实机交付仍在验证。WorkBuddy、千问办公和豆包工作的原生接入仍待厂商资格及接口验证。[接入进度](./docs/vendors/qualification-tracker.md) · [真实任务记录](./docs/botcamp/BC07/first-delivery-evidence.md)
+
+## 从源码运行
+
+需要 Node.js 24 或更高版本。仓库使用 pnpm 10.34.9。
+
+```bash
+git clone https://github.com/LookJohnny/botcamp.git
+cd botcamp
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start:api
+```
+
+打开 [http://127.0.0.1:4020](http://127.0.0.1:4020)。要启动后台 Worker，在仓库根目录另开终端运行 `pnpm start:worker`。
+
+<details>
+<summary>配对本地 Runner、打包桌面版与部署云端 / 团队实例</summary>
+
+在设置中生成 Runner 配对码。在执行设备的仓库根目录，将下面的 `YOUR_PAIRING_CODE` 替换为实际配对码。连接另一台服务器时，先设置 `BOTCAMP_API_URL`。
+
+```bash
+node apps/runner/dist/cli.js pair YOUR_PAIRING_CODE --once
+pnpm start:runner
+```
+
+Runner 控制端口默认为 `127.0.0.1:4318`。在 macOS 上运行 `pnpm package:macos` 可生成桌面安装包，运行 `bash scripts/build-portable-release.sh` 可生成跨平台便携服务包。公网 HTTPS 云端同步服务（`deploy/docker-compose.cloud.yml`）、团队服务和隔离私有部署的启动参数与备份方式见[部署指南](./deploy/README.md)。
+
+</details>
+
+## 参与开发
+
+[Web 客户端](./apps/web)提供聊天、广场和审阅界面。[API 服务](./services/api)保存会话和任务、提供多端增量同步接口（`/v1/platform/sync/*`），并通过 SSE 推送更新。[Runner](./apps/runner)管理本机工作目录和工具，[Worker](./services/worker)处理后台事件。平台默认使用 SQLite。
+
+欢迎在 [Issues](https://github.com/LookJohnny/botcamp/issues) 告诉我们，你最希望自己的助手替你接住哪一种消息。提交代码前可运行 `pnpm check` 执行完整检查。
+
+BotCamp 自有代码采用 [Apache License 2.0](./LICENSE)。第三方组件与商标归属见 [NOTICE](./NOTICE)。
