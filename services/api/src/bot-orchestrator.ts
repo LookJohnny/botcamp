@@ -651,6 +651,31 @@ export class BotOrchestrator {
         feedback,
         nextRevision: task.revision,
       });
+      const revisedVariants: readonly DeliverableVariantCandidate[] | undefined =
+        task.variant_candidates && task.variant_candidates.length > 0
+          ? task.variant_candidates.map((cand) => {
+              const revOut = applyAnchoredAnnotationsToArtifacts({
+                prevArtifacts: [
+                  {
+                    filename: cand.filename,
+                    language: cand.language,
+                    content: cand.content,
+                    summary: cand.summary,
+                  },
+                ],
+                annotations: effectiveAnnotations,
+                feedback,
+                nextRevision: task.revision,
+              })[0];
+              return revOut
+                ? {
+                    ...cand,
+                    content: revOut.content,
+                    summary: revOut.summary,
+                  }
+                : cand;
+            })
+          : undefined;
 
       const isGroupThread =
         thread !== null &&
@@ -668,6 +693,7 @@ export class BotOrchestrator {
             ? `已完成 v${String(task.revision)} 局部精确修订（共 ${String(effectiveAnnotations.length)} 处锚点更新）`
             : `已按修订意见更新至 v${String(task.revision)}：${feedback.slice(0, 120)}`,
         artifacts: revisedArtifacts,
+        ...(revisedVariants ? { variantCandidates: revisedVariants } : {}),
         ...(requireOwnerApproval ? { requireOwnerApproval: true } : {}),
       });
       this.campTracker.setBotActivity({
@@ -1941,10 +1967,37 @@ export class BotOrchestrator {
         feedback: linkedRevision.effectiveFeedback,
         nextRevision: linkedRevision.task.revision,
       });
+      const revisedVariants: readonly DeliverableVariantCandidate[] | undefined =
+        linkedRevision.task.variant_candidates &&
+        linkedRevision.task.variant_candidates.length > 0
+          ? linkedRevision.task.variant_candidates.map((cand) => {
+              const revOut = applyAnchoredAnnotationsToArtifacts({
+                prevArtifacts: [
+                  {
+                    filename: cand.filename,
+                    language: cand.language,
+                    content: cand.content,
+                    summary: cand.summary,
+                  },
+                ],
+                annotations: linkedRevision.annotations,
+                feedback: linkedRevision.effectiveFeedback,
+                nextRevision: linkedRevision.task.revision,
+              })[0];
+              return revOut
+                ? {
+                    ...cand,
+                    content: revOut.content,
+                    summary: revOut.summary,
+                  }
+                : cand;
+            })
+          : undefined;
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: linkedRevision.task.task_id,
         summary: `已按回复意见更新至 v${String(linkedRevision.task.revision)}`,
         artifacts: revisedArtifacts,
+        ...(revisedVariants ? { variantCandidates: revisedVariants } : {}),
       });
       const created = this.store.createBotPlaceholderMessage({
         threadId: thread.thread_id,
@@ -3014,7 +3067,7 @@ export class BotOrchestrator {
           postId,
           authorActorId: bot.actor_id,
           parentCommentId: triggerComment.comment_id,
-          body: `我当前尚未配置云端模型 API Key，请前往「通讯录与 Bot -> 模型密钥」填入 Key，或直接在评论区 \`@agy_coder\` 呼叫本机 Antigravity 架构师。`,
+          body: `我当前尚未配置云端模型 API Key，请前往「设置 -> 助手库与创建 -> 高级模型连接」填入 Key，或直接在评论区 \`@doc_helper\` 呼叫内置助手。`,
         });
         this.events.publish({
           type: "social.comment.created",
@@ -3830,7 +3883,9 @@ export class BotOrchestrator {
         this.pickBestReviewerBot({
           groupBots: this.store.listBotActors(),
           excludePrimaryBotActorId: task.assigned_bot.actor_id,
-          preferredHandle: "agy_reviewer",
+          preferredHandle:
+            this.store.resolveActorByHandle("agy_reviewer")?.handle ??
+            "data_helper",
           honorPreferredEvenIfNotReady: false,
         });
     }

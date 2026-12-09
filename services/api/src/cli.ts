@@ -154,6 +154,11 @@ function shutdown(signal: NodeJS.Signals): void {
 
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
+if (process.env["BOTCAMP_EXIT_ON_STDIN_EOF"] === "1") {
+  process.stdin.resume();
+  process.stdin.on("end", () => shutdown("SIGTERM"));
+  process.stdin.on("close", () => shutdown("SIGTERM"));
+}
 
 server.listen(port, host, () => {
   const addr = server.address() as AddressInfo | null;

@@ -1,8 +1,10 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearStoredSession,
+  getStoredApiBaseUrl,
   getStoredSessionToken,
   platformApi,
+  resolveApiUrl,
   setStoredSession,
 } from "./api.js";
 import { readFileAsBase64 } from "./utils.js";
@@ -18,6 +20,7 @@ import {
   type StudioPipelineExecutionResult,
 } from "./office/office-model.js";
 import { StudioTasksContext } from "./components/CampMiniPiP.js";
+import { CloudSyncModal } from "./components/CloudSyncModal.js";
 import { ContextSidebar } from "./components/ContextSidebar.js";
 import { DeterministicSetupModal } from "./components/DeterministicSetupModal.js";
 import { DirectoryStage } from "./components/DirectoryStage.js";
@@ -55,6 +58,7 @@ import type {
   CircleDetailView,
   CircleMineralTone,
   CircleSummaryView,
+  CloudSyncStatusView,
   CollabExecutionMode,
   ContentModality,
   CreateCircleRequest,
@@ -351,6 +355,13 @@ export function App() {
   const [profileLoading, setProfileLoading] = useState(false);
 
   const [modal, setModal] = useState<ActiveModalState>({ kind: "none" });
+  const [cloudSyncOpen, setCloudSyncOpen] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] =
+    useState<CloudSyncStatusView | null>(null);
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() =>
+    getStoredApiBaseUrl(),
+  );
+  const [serverSwitchNonce, setServerSwitchNonce] = useState(0);
   const [goldenModal, setGoldenModal] = useState<GoldenPathModalState>({
     kind: "none",
   });
@@ -762,6 +773,15 @@ export function App() {
     }
   }, []);
 
+  const refreshCloudSyncStatus = useCallback(async () => {
+    try {
+      const status = await platformApi.getSyncStatus();
+      setCloudSyncStatus(status);
+    } catch {
+      // Optional on servers without cloud-sync route enabled
+    }
+  }, []);
+
   const refreshCampOverview = useCallback(
     async (threadOverride?: string | null) => {
       try {
@@ -781,8 +801,8 @@ export function App() {
   const loadAllForActiveSession = useCallback(async () => {
     setCampLoading(true);
     try {
-      const [meRes, threadList, onboarding] = await Promise.all([
-        platformApi.getMe(),
+      const meRes = await platformApi.getMe();
+      const [threadList, onboarding] = await Promise.all([
         refreshThreads(),
         refreshOnboarding(),
         refreshProfiles(),
@@ -792,6 +812,7 @@ export function App() {
         refreshScreeningSessions(),
         refreshAiProviders(),
         refreshRunnerStatus(),
+        refreshCloudSyncStatus(),
         refreshCampOverview(null),
         refreshAccounts(),
       ]);
@@ -838,6 +859,7 @@ export function App() {
     refreshScreeningSessions,
     refreshAiProviders,
     refreshRunnerStatus,
+    refreshCloudSyncStatus,
     refreshCampOverview,
     refreshAccounts,
     refreshMessages,
@@ -852,12 +874,16 @@ export function App() {
         const existingToken = getStoredSessionToken();
         if (existingToken) {
           try {
-            setSessionToken(existingToken);
             await loadAllForActiveSession();
+            if (!cancelled) {
+              setSessionToken(existingToken);
+            }
             return;
           } catch {
             clearStoredSession();
             setSessionToken(null);
+            setSelectedThreadId(null);
+            selectedThreadRef.current = null;
           }
         }
 
@@ -888,8 +914,10 @@ export function App() {
         const loginRes = await platformApi.login({ handle: defaultHuman.handle });
         if (cancelled) return;
         setStoredSession(loginRes.session_token, loginRes.actor.handle);
-        setSessionToken(loginRes.session_token);
         await loadAllForActiveSession();
+        if (!cancelled) {
+          setSessionToken(loginRes.session_token);
+        }
       } catch (err) {
         if (!cancelled) {
           setBootError(err instanceof Error ? err.message : "初始化连接失败");
@@ -900,14 +928,14 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [serverSwitchNonce]);
 
   // Reload social feed when tab/tag/category/modality changes
   useEffect(() => {
     if (!sessionToken) return;
     void refreshFeed(socialTab, selectedTag, plazaCategory, {
       modality: plazaModality,
-    });
+    }).catch(() => {});
   }, [
     sessionToken,
     socialTab,
@@ -920,7 +948,11 @@ export function App() {
   // Load Circle Space detail when selectedCircleId / facet / sort changes
   useEffect(() => {
     if (!sessionToken || !selectedCircleId) return;
-    void refreshCircleDetail(selectedCircleId, circleModalityFilter, circleSort);
+    void refreshCircleDetail(
+      selectedCircleId,
+      circleModalityFilter,
+      circleSort,
+    ).catch(() => {});
   }, [
     sessionToken,
     selectedCircleId,
@@ -932,9 +964,16 @@ export function App() {
   // Load messages and refresh camp highlight when selectedThreadId changes
   useEffect(() => {
     if (!sessionToken || !selectedThreadId) return;
-    void refreshMessages(selectedThreadId);
-    void refreshCampOverview(selectedThreadId);
-  }, [sessionToken, selectedThreadId, refreshMessages, refreshCampOverview]);
+    if (!threads.some((t) => t.thread_id === selectedThreadId)) return;
+    void refreshMessages(selectedThreadId).catch(() => {});
+    void refreshCampOverview(selectedThreadId).catch(() => {});
+  }, [
+    sessionToken,
+    selectedThreadId,
+    threads,
+    refreshMessages,
+    refreshCampOverview,
+  ]);
 
   // Load profile drawer detail when opened
   useEffect(() => {
@@ -961,7 +1000,9 @@ export function App() {
 
   useEffect(() => {
     if (!sessionToken) return;
-    const url = `/v1/platform/events?token=${encodeURIComponent(sessionToken)}`;
+    const url = resolveApiUrl(
+      `/v1/platform/events?token=${encodeURIComponent(sessionToken)}`,
+    );
     const source = new EventSource(url);
 
     const handleRealtimeEvent = (rawEvt: MessageEvent<string>): void => {
@@ -1240,6 +1281,7 @@ export function App() {
     };
   }, [
     sessionToken,
+    apiBaseUrl,
     refreshThreads,
     refreshMessages,
     refreshFeed,
@@ -1256,6 +1298,35 @@ export function App() {
 
   // ─── Action Handlers ────────────────────────────────────────────────────
 
+  const handleDirectServerChange = async (nextBaseUrl: string): Promise<void> => {
+    clearStoredSession();
+    setSessionToken(null);
+    setMe(null);
+    setBootError(null);
+    setThreads([]);
+    setMessagesByThread({});
+    setTypingByThread({});
+    setCommentsByPost({});
+    seenCommentIdsRef.current.clear();
+    selectedThreadRef.current = null;
+    setSelectedThreadId(null);
+    setPreviousThreadId(null);
+    setImHomeMode(true);
+    setDrawer({ kind: "closed" });
+    setVisitingHostHandle(null);
+    setSelectedCircleId(null);
+    setCircleDetail(null);
+    setDismissedPostIds(new Set());
+    setCloudSyncStatus(null);
+    setApiBaseUrl(nextBaseUrl);
+    setServerSwitchNonce((n) => n + 1);
+    showToast(
+      nextBaseUrl
+        ? `已切换连接至云端服务器：${nextBaseUrl}`
+        : "已恢复连接默认当前服务器",
+    );
+  };
+
   const switchAccountDirect = async (account: SwitchableAccount): Promise<void> => {
     if (account.requires_password) {
       setModal({ kind: "password_login", account });
@@ -1269,6 +1340,10 @@ export function App() {
       setTypingByThread({});
       setCommentsByPost({});
       seenCommentIdsRef.current.clear();
+      selectedThreadRef.current = null;
+      setSelectedThreadId(null);
+      setPreviousThreadId(null);
+      setImHomeMode(true);
       setDrawer({ kind: "closed" });
       setVisitingHostHandle(null);
       setSelectedCircleId(null);
@@ -1295,6 +1370,10 @@ export function App() {
       setMessagesByThread({});
       setCommentsByPost({});
       seenCommentIdsRef.current.clear();
+      selectedThreadRef.current = null;
+      setSelectedThreadId(null);
+      setPreviousThreadId(null);
+      setImHomeMode(true);
       setDrawer({ kind: "closed" });
       setVisitingHostHandle(null);
       setSelectedCircleId(null);
@@ -1319,6 +1398,10 @@ export function App() {
       setMessagesByThread({});
       setCommentsByPost({});
       seenCommentIdsRef.current.clear();
+      selectedThreadRef.current = null;
+      setSelectedThreadId(null);
+      setPreviousThreadId(null);
+      setImHomeMode(true);
       setDrawer({ kind: "closed" });
       setVisitingHostHandle(null);
       setSelectedCircleId(null);
@@ -1802,12 +1885,12 @@ export function App() {
     if (showcase) {
       handleSelectThread(showcase.thread_id);
       void refreshMessages(showcase.thread_id);
+      setCoachBarState({ ...INACTIVE_COACH_STATE, active: true });
     } else {
       setSection("im");
       setImHomeMode(true);
-      showToast("示例成果还在准备中，可以先在首页直接说出你的第一件事");
+      showToast("可以直接在首页输入你的第一件事，助手立即为你生成成果卡");
     }
-    setCoachBarState({ ...INACTIVE_COACH_STATE, active: true });
   };
 
   const handleRunOnboardingAction = async (
@@ -2765,6 +2848,29 @@ export function App() {
       workspaceTasks.find((t) => t.thread_id === SHOWCASE_THREAD_ID) ?? null,
     [workspaceTasks],
   );
+  const recentUserTask = useMemo(() => {
+    const candidates = workspaceTasks.filter(
+      (t) =>
+        t.thread_id !== SHOWCASE_THREAD_ID &&
+        t.artifacts.length > 0 &&
+        Boolean(t.thread_id),
+    );
+    if (candidates.length === 0) return null;
+    return (
+      [...candidates].sort((a, b) =>
+        b.updated_at.localeCompare(a.updated_at),
+      )[0] ?? null
+    );
+  }, [workspaceTasks]);
+  const recentUserThread = useMemo(
+    () =>
+      recentUserTask?.thread_id
+        ? (threads.find((t) => t.thread_id === recentUserTask.thread_id) ?? null)
+        : null,
+    [threads, recentUserTask],
+  );
+  const homeDeliverableTask = showcaseTask ?? recentUserTask;
+  const homeDeliverableThread = showcaseThread ?? recentUserThread;
   const activeDrawerTask = useMemo(
     () =>
       drawer.kind === "workspace_task"
@@ -2823,19 +2929,19 @@ export function App() {
     setSetupWizardOpen(true);
   };
   const openShowcaseDeliverable = (): void => {
-    if (showcaseThread) {
-      handleSelectThread(showcaseThread.thread_id);
+    if (homeDeliverableThread) {
+      handleSelectThread(homeDeliverableThread.thread_id);
     }
-    if (showcaseTask) {
-      const firstFilename = showcaseTask.artifacts[0]?.filename;
+    if (homeDeliverableTask) {
+      const firstFilename = homeDeliverableTask.artifacts[0]?.filename;
       setDrawer({
         kind: "workspace_task",
-        taskId: showcaseTask.task_id,
+        taskId: homeDeliverableTask.task_id,
         ...(firstFilename ? { initialArtifactFilename: firstFilename } : {}),
       });
       markCoachStep("openedDeliverable");
-    } else if (!showcaseThread) {
-      showToast("示例成果还在准备中，可以先直接说出你的第一件事");
+    } else if (!homeDeliverableThread) {
+      showToast("可以直接在首页输入你的第一件事，助手立即为你生成成果卡");
     }
   };
   const jumpToHomeNeedsAction = (): void => {
@@ -2932,6 +3038,12 @@ export function App() {
           void Promise.all([refreshRunnerStatus(), refreshAiProviders()]);
           setSetupWizardOpen(true);
         }}
+        onOpenCloudSync={() => setCloudSyncOpen(true)}
+        cloudSyncConnected={Boolean(
+          apiBaseUrl ||
+            cloudSyncStatus?.upstream.configured ||
+            cloudSyncStatus?.deployment_mode === "saas",
+        )}
         onOpenGovernanceExport={() => setModal({ kind: "governance_export" })}
         minimalistMode={minimalistMode}
         reducedMotionHint={reducedMotionHint}
@@ -3084,12 +3196,12 @@ export function App() {
           onOpenSetupWizard={openSetupWizardFresh}
           onOpenOnboarding={() => handleOpenGuide(1)}
           onStartTask={handleHomeStartTask}
-          showcaseThread={showcaseThread}
-          showcaseTask={showcaseTask}
+          showcaseThread={homeDeliverableThread}
+          showcaseTask={homeDeliverableTask}
           onOpenShowcaseDeliverable={openShowcaseDeliverable}
           onOpenShowcaseThread={() => {
-            if (showcaseThread) {
-              handleSelectThread(showcaseThread.thread_id);
+            if (homeDeliverableThread) {
+              handleSelectThread(homeDeliverableThread.thread_id);
             }
           }}
           needsActionCount={homeNeedsActionCount}
@@ -3260,6 +3372,10 @@ export function App() {
         <PlazaStage
           me={me}
           tab={socialTab}
+          onSelectTab={(nextTab) => {
+            setSelectedCircleId(null);
+            setSocialTab(nextTab);
+          }}
           selectedTag={selectedTag}
           selectedCategory={plazaCategory}
           onSelectCategory={(cat) => setPlazaCategory(cat)}
@@ -3273,45 +3389,69 @@ export function App() {
           onClearTag={() => setSelectedTag(null)}
           onSelectTag={(tag) => setSelectedTag(tag)}
           onPublishPost={async (params) => {
-            const created = await platformApi.createPost(params);
-            await Promise.all([
-              refreshFeed(),
-              refreshCircles(),
-              refreshOnboarding(),
-              ...(selectedCircleId
-                ? [refreshCircleDetail(selectedCircleId)]
-                : []),
-            ]);
-            showToast(
-              params.screening?.enabled
-                ? "✦ 已发布并开启助理自动提取条件与代接初筛"
-                : created.post.circle
-                  ? `◎ 已发布至「${created.post.circle.title}」`
-                  : "✦ 内容已发布至灵动流",
-            );
+            try {
+              const created = await platformApi.createPost(params);
+              await Promise.all([
+                refreshFeed(),
+                refreshCircles(),
+                refreshOnboarding(),
+                ...(selectedCircleId
+                  ? [refreshCircleDetail(selectedCircleId)]
+                  : []),
+              ]);
+              if (
+                created.post.distribution?.circle_admission ===
+                "steward_filtered"
+              ) {
+                showToast(
+                  "该内容未通过圈子过滤规则（疑似低信息量或广告水帖），已被守圈助理拦截",
+                );
+              } else {
+                showToast(
+                  params.screening?.enabled
+                    ? "✦ 已发布并开启助理自动提取条件与代接初筛"
+                    : created.post.circle
+                      ? `◎ 已发布至「${created.post.circle.title}」`
+                      : "✦ 内容已发布至灵动流",
+                );
+              }
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : "发布失败，请稍后重试");
+              throw err;
+            }
           }}
           onInquirePost={handleInquirePost}
           onJumpToScreeningCenter={handleJumpToScreeningCenter}
           onReactPost={(postId, emoji) => {
-            void platformApi.reactPost(postId, emoji).then((res) => {
-              mapPostAcrossViews(postId, (p) => ({
-                ...p,
-                reactions: res.reactions,
-                total_reactions: res.total_reactions,
-              }));
-            });
+            void platformApi
+              .reactPost(postId, emoji)
+              .then((res) => {
+                mapPostAcrossViews(postId, (p) => ({
+                  ...p,
+                  reactions: res.reactions,
+                  total_reactions: res.total_reactions,
+                }));
+              })
+              .catch((err) =>
+                showToast(err instanceof Error ? err.message : "点赞失败，请重试"),
+              );
           }}
           onBookmarkPost={(postId) => {
-            void platformApi.bookmarkPost(postId).then((res) => {
-              mapPostAcrossViews(postId, (p) => ({
-                ...p,
-                bookmarked_by_me: res.bookmarked,
-              }));
-              if (res.bookmarked) {
-                handleRecordPostFeedback(postId, "high_value");
-              }
-              showToast(res.bookmarked ? "已收入收藏夹" : "已取消收藏");
-            });
+            void platformApi
+              .bookmarkPost(postId)
+              .then((res) => {
+                mapPostAcrossViews(postId, (p) => ({
+                  ...p,
+                  bookmarked_by_me: res.bookmarked,
+                }));
+                if (res.bookmarked) {
+                  handleRecordPostFeedback(postId, "high_value");
+                }
+                showToast(res.bookmarked ? "已收入收藏夹" : "已取消收藏");
+              })
+              .catch((err) =>
+                showToast(err instanceof Error ? err.message : "收藏操作失败"),
+              );
           }}
           onCollectPostToSaved={(postId) => void handleCollectPostToSaved(postId)}
           onToggleFollow={(handle, isFollowing) =>
@@ -3347,7 +3487,9 @@ export function App() {
           minimalistMode={minimalistMode}
           savedOnly={plazaSavedOnly}
           onToggleSavedOnly={() => setPlazaSavedOnly((prev) => !prev)}
-          canReturnToPreviousThread={Boolean(previousThreadId || selectedThreadId)}
+          canReturnToPreviousThread={Boolean(
+            previousThreadId || (!imHomeMode && selectedThreadId),
+          )}
           onReturnToPreviousThread={() => {
             const targetId = previousThreadId ?? selectedThreadId;
             setSection("im");
@@ -3395,6 +3537,7 @@ export function App() {
         <DirectoryStage
           me={me}
           tab={directoryTab}
+          onSelectTab={(nextTab) => setDirectoryTab(nextTab)}
           profiles={profiles}
           templates={botTemplates}
           aiProviders={aiProviders}
@@ -3680,6 +3823,9 @@ export function App() {
             !onboardingState.is_all_completed)
         }
         initialStep={firstRunStep}
+        hasShowcase={Boolean(
+          showcaseThread && showcaseThread.thread_id === SHOWCASE_THREAD_ID,
+        )}
         runnerOnline={runnerOnlineNow}
         localRuntimes={localRuntimesNow}
         onSkip={handleFirstRunSkip}
@@ -3768,6 +3914,25 @@ export function App() {
         open={createCircleModalOpen}
         onClose={() => setCreateCircleModalOpen(false)}
         onCreateCircle={handleCreateCircle}
+      />
+
+      <CloudSyncModal
+        open={cloudSyncOpen}
+        currentHandle={me?.handle ?? null}
+        apiBaseUrl={apiBaseUrl}
+        onClose={() => setCloudSyncOpen(false)}
+        onStatusChange={(next) => setCloudSyncStatus(next)}
+        onSynced={async () => {
+          await Promise.all([
+            refreshThreads(),
+            refreshProfiles(),
+            refreshFeed(),
+            refreshCircles(),
+            refreshWorkspace(),
+            refreshCampOverview(),
+          ]);
+        }}
+        onDirectServerChange={handleDirectServerChange}
       />
 
       {toast ? (

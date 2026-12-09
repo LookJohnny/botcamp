@@ -66,8 +66,13 @@ import {
   type PlatformRealtimeEvent,
 } from "./platform-events.js";
 import {
+  SESSION_COOKIE_NAME,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  extractSessionCookieToken,
   handlePlatformRoute,
   handlePlatformSseHttpRequest,
+  isCookieAuthAllowedForRequest,
   resolvePlatformActor,
   type BotSelfTestResult,
   type CloudProviderTestResult,
@@ -77,6 +82,8 @@ import {
   type RunnerControlDirective,
 } from "./platform-routes.js";
 import {
+  CloudSyncService,
+  assertSafeSyncUpstreamUrl,
   BC_LEDGER_ERROR_CODES,
   BC_LEDGER_TASK_STATE_LABELS,
   BOT_MEMORY_RULE_META,
@@ -403,6 +410,13 @@ import {
 } from "./platform-store.js";
 
 export {
+  CloudSyncService,
+  assertSafeSyncUpstreamUrl,
+  SESSION_COOKIE_NAME,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  extractSessionCookieToken,
+  isCookieAuthAllowedForRequest,
   BC_LEDGER_ERROR_CODES,
   BC_LEDGER_TASK_STATE_LABELS,
   BOT_MEMORY_RULE_META,
@@ -1031,6 +1045,10 @@ const STATIC_ASSET_ALLOWLIST: Readonly<
     filename: "app.js",
     contentType: "application/javascript; charset=utf-8",
   },
+  "/manifest.webmanifest": {
+    filename: "manifest.webmanifest",
+    contentType: "application/manifest+json; charset=utf-8",
+  },
 });
 
 const STATUS_LABELS_ZH: Readonly<Record<AuthoritativeTaskState, string>> =
@@ -1076,11 +1094,21 @@ const CLIENT_ASSET_MIME_TYPES: Readonly<Record<string, string>> = Object.freeze(
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
 });
 
 const GZIP_COMPRESSIBLE_ASSET_EXTS = new Set<string>([".js", ".mjs", ".css"]);
 
 const ALLOWED_HTTP_METHODS = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS";
+const CORS_ALLOWED_HEADERS =
+  "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-Correlation-Id, X-Actor-Handle";
+const CORS_EXPOSED_HEADERS =
+  "Content-Type, Authorization, Last-Event-ID, Content-Disposition";
 
 const SECURITY_RESPONSE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   "x-content-type-options": "nosniff",
@@ -1089,8 +1117,135 @@ const SECURITY_RESPONSE_HEADERS: Readonly<Record<string, string>> = Object.freez
   "permissions-policy": "camera=(), microphone=(), geolocation=()",
 });
 
+function isLoopbackOrDesktopWebViewOrigin(parsed: URL): boolean {
+  const proto = parsed.protocol.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    (proto === "http:" || proto === "https:") &&
+    (host === "127.0.0.1" || host === "localhost" || host === "::1")
+  ) {
+    return true;
+  }
+  if (
+    (proto === "capacitor:" || proto === "tauri:" || proto === "app:") &&
+    host === "localhost"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveAllowedCorsOrigin(
+  originHeader: string | undefined,
+  explicitAllowlist: readonly string[],
+): string | null {
+  const rawOrigin = originHeader?.trim();
+  if (!rawOrigin || rawOrigin.toLowerCase() === "null") {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    return null;
+  }
+
+  const normalizedOrigin = parsed.origin;
+  const envOrigins = (process.env["BOTCAMP_CORS_ORIGINS"] ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+
+  const combined = [...explicitAllowlist, ...envOrigins];
+  for (const allowed of combined) {
+    if (allowed === "*") {
+      return "*";
+    }
+    try {
+      if (new URL(allowed).origin === normalizedOrigin) {
+        return normalizedOrigin;
+      }
+    } catch {
+      if (allowed === rawOrigin) {
+        return rawOrigin;
+      }
+    }
+  }
+
+  if (isLoopbackOrDesktopWebViewOrigin(parsed)) {
+    return rawOrigin;
+  }
+
+  return null;
+}
+
+function buildCorsHeaders(
+  allowedOrigin: string,
+  isPreflight: boolean,
+): Record<string, string> {
+  return {
+    "access-control-allow-origin": allowedOrigin,
+    "access-control-allow-methods": ALLOWED_HTTP_METHODS,
+    "access-control-allow-headers": CORS_ALLOWED_HEADERS,
+    "access-control-expose-headers": CORS_EXPOSED_HEADERS,
+    ...(allowedOrigin !== "*" ? { vary: "Origin" } : {}),
+    ...(isPreflight ? { "access-control-max-age": "600" } : {}),
+  };
+}
+
+function mergeResponseHeadersWithCors(
+  existingHeaders: Readonly<Record<string, string>> | undefined,
+  allowedOrigin: string | null,
+  isPreflight: boolean,
+): Readonly<Record<string, string>> | undefined {
+  if (!allowedOrigin) {
+    return existingHeaders;
+  }
+  const cors = buildCorsHeaders(allowedOrigin, isPreflight);
+  const merged: Record<string, string> = { ...(existingHeaders ?? {}) };
+  for (const [k, v] of Object.entries(cors)) {
+    if (k === "vary" && merged["vary"]) {
+      const existingParts = merged["vary"]
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (!existingParts.some((p) => p.toLowerCase() === "origin")) {
+        existingParts.push("Origin");
+      }
+      merged["vary"] = existingParts.join(", ");
+    } else {
+      merged[k] = v;
+    }
+  }
+  return Object.freeze(merged);
+}
+
 function applySecurityResponseHeaders(res: ServerResponse): void {
   for (const [k, v] of Object.entries(SECURITY_RESPONSE_HEADERS)) {
+    res.setHeader(k, v);
+  }
+}
+
+function applyCorsHeadersToServerResponse(
+  res: ServerResponse,
+  allowedOrigin: string | null,
+  isPreflight: boolean,
+): void {
+  if (!allowedOrigin) {
+    return;
+  }
+  const cors = buildCorsHeaders(allowedOrigin, isPreflight);
+  for (const [k, v] of Object.entries(cors)) {
+    if (k === "vary") {
+      const current = res.getHeader("vary");
+      if (typeof current === "string" && current.trim().length > 0) {
+        if (!current.toLowerCase().includes("origin")) {
+          res.setHeader("vary", `${current}, Origin`);
+        }
+        continue;
+      }
+    }
     res.setHeader(k, v);
   }
 }
@@ -1228,6 +1383,7 @@ export class BotCampApiGateway {
   private readonly allowDevImpersonation: boolean;
   private readonly allowUnsignedSandboxWebhooks: boolean;
   private readonly billingWebhookSecret: string | null;
+  private readonly corsAllowedOrigins: readonly string[];
   private readonly devBootstrapDeviceId: string | null;
   private readonly webPublicDir: string;
   private readonly webClientDir: string;
@@ -1288,10 +1444,16 @@ export class BotCampApiGateway {
     readonly cloudLlmFetch?: typeof fetch;
     readonly cloudLlmDriver?: CloudLlmDriver;
     readonly defaultSourceProjectDir?: string;
+    readonly allowLoopbackSync?: boolean;
+    readonly cloudSyncFetch?: typeof fetch;
+    readonly corsAllowedOrigins?: readonly string[];
   }) {
     this.deploymentMode = options?.deploymentMode ?? "saas";
     this.allowDevImpersonation = options?.allowDevImpersonation ?? true;
     this.billingWebhookSecret = options?.billingWebhookSecret?.trim() || null;
+    this.corsAllowedOrigins = Object.freeze([
+      ...(options?.corsAllowedOrigins ?? []),
+    ]);
     this.allowUnsignedSandboxWebhooks =
       options?.allowUnsignedSandboxWebhooks ??
       (this.allowDevImpersonation &&
@@ -1328,6 +1490,12 @@ export class BotCampApiGateway {
           : {}),
         ...(this.billingWebhookSecret !== null
           ? { billingWebhookSecret: this.billingWebhookSecret }
+          : {}),
+        ...(options?.allowLoopbackSync !== undefined
+          ? { allowLoopbackSync: options.allowLoopbackSync }
+          : {}),
+        ...(options?.cloudSyncFetch !== undefined
+          ? { cloudSyncFetch: options.cloudSyncFetch }
           : {}),
       });
     this.cloudLlmDriver =
@@ -1776,7 +1944,8 @@ export class BotCampApiGateway {
         "Task-scoped data-plane grants cannot access general collaboration or platform endpoints.",
       );
     }
-    for (const token of [bearerToken, queryToken]) {
+    const cookieToken = extractSessionCookieToken(headers["cookie"]);
+    for (const token of [bearerToken, queryToken, cookieToken]) {
       if (token === null || token.length === 0) {
         continue;
       }
@@ -1958,6 +2127,29 @@ export class BotCampApiGateway {
       }
     }
 
+    if (pathWithoutQuery === "/manifest.webmanifest") {
+      const clientManifest = path.resolve(
+        this.webClientDir,
+        "manifest.webmanifest",
+      );
+      const clientRel = path.relative(this.webClientDir, clientManifest);
+      if (
+        !clientRel.startsWith("..") &&
+        !path.isAbsolute(clientRel) &&
+        fs.existsSync(clientManifest)
+      ) {
+        return {
+          status: 200,
+          body: fs.readFileSync(clientManifest, "utf8"),
+          contentType: "application/manifest+json; charset=utf-8",
+          headers: Object.freeze({
+            ...SECURITY_RESPONSE_HEADERS,
+            "cache-control": "no-cache",
+          }),
+        };
+      }
+    }
+
     // 2. Safely serve Vite-built static assets under `/assets/<single-filename>`
     const assetMatch = /^\/assets\/([a-zA-Z0-9._-]+)$/.exec(pathWithoutQuery);
     if (assetMatch) {
@@ -2014,7 +2206,7 @@ export class BotCampApiGateway {
       }
       return {
         status: 200,
-        body: cached.raw.toString("utf8"),
+        body: compressible ? cached.raw.toString("utf8") : cached.raw,
         contentType,
         headers: Object.freeze({
           ...SECURITY_RESPONSE_HEADERS,
@@ -2393,11 +2585,16 @@ export class BotCampApiGateway {
 
     try {
       if (req.method === "GET" && pathname === "/healthz") {
+        const dbOk = this.platformStore.pingDatabase();
         return {
-          status: 200,
+          status: dbOk ? 200 : 503,
           body: {
-            ok: true,
+            status: dbOk ? "ok" : "degraded",
+            ok: dbOk,
+            db_ok: dbOk,
             deployment_mode: this.deploymentMode,
+            server_instance_id:
+              this.platformStore.cloudSync.getServerInstanceId(),
             external_cloud_phone_home: false,
             storage_backend: this.platformStore.getStorageBackendMetadata(),
           },
@@ -2405,11 +2602,16 @@ export class BotCampApiGateway {
       }
 
       if (req.method === "GET" && pathname === "/readyz") {
+        const dbOk = this.platformStore.pingDatabase();
         return {
-          status: 200,
+          status: dbOk ? 200 : 503,
           body: {
-            ready: true,
+            status: dbOk ? "ok" : "unavailable",
+            ready: dbOk,
+            db_ok: dbOk,
             deployment_mode: this.deploymentMode,
+            server_instance_id:
+              this.platformStore.cloudSync.getServerInstanceId(),
           },
         };
       }
@@ -3704,10 +3906,15 @@ export class BotCampApiGateway {
       // When `allowDevImpersonation` is false (prod / disableDemoSeed), strictly reject `x-principal-id`
       // and require a verified Bearer session token!
       let resolvedPrincipalId: string | undefined;
+      const cookieFallbackToken =
+        bearerToken === null && isCookieAuthAllowedForRequest(req.method, headers)
+          ? extractSessionCookieToken(headers["cookie"])
+          : null;
+      const effectiveSessionToken = bearerToken ?? cookieFallbackToken;
       if (!this.allowDevImpersonation) {
-        if (bearerToken !== null) {
+        if (effectiveSessionToken !== null) {
           const actor =
-            this.platformStore.resolveActorBySessionToken(bearerToken);
+            this.platformStore.resolveActorBySessionToken(effectiveSessionToken);
           if (actor) {
             resolvedPrincipalId = actor.actor_id;
           }
@@ -3717,9 +3924,10 @@ export class BotCampApiGateway {
         resolvedPrincipalId =
           headerPrincipalId && headerPrincipalId.length > 0
             ? headerPrincipalId
-            : bearerToken !== null
-              ? this.platformStore.resolveActorBySessionToken(bearerToken)
-                  ?.actor_id
+            : effectiveSessionToken !== null
+              ? this.platformStore.resolveActorBySessionToken(
+                  effectiveSessionToken,
+                )?.actor_id
               : this.defaultBrowserPrincipalId
                 ? this.defaultBrowserPrincipalId
                 : undefined;
@@ -4493,15 +4701,43 @@ export class BotCampApiGateway {
     const normalizedHeaders = normalizeRequestHeaders(params.headers);
     const correlationId =
       normalizedHeaders["x-correlation-id"] ?? "corr_default_v1";
+    const allowedCorsOrigin = resolveAllowedCorsOrigin(
+      normalizedHeaders["origin"],
+      this.corsAllowedOrigins,
+    );
     const rawBody = params.rawBody ?? "";
+
+    const upperMethod = params.method.toUpperCase();
+    if (upperMethod === "OPTIONS") {
+      const optHeaders = mergeResponseHeadersWithCors(
+        {
+          ...SECURITY_RESPONSE_HEADERS,
+          allow: ALLOWED_HTTP_METHODS,
+        },
+        allowedCorsOrigin,
+        true,
+      );
+      return {
+        status: 204,
+        contentType: "text/plain; charset=utf-8",
+        ...(optHeaders ? { headers: optHeaders } : {}),
+        body: "",
+      };
+    }
 
     let parsedBody: unknown = undefined;
     if (rawBody.trim().length > 0) {
       try {
         parsedBody = JSON.parse(rawBody) as unknown;
       } catch {
+        const errHeaders = mergeResponseHeadersWithCors(
+          SECURITY_RESPONSE_HEADERS,
+          allowedCorsOrigin,
+          false,
+        );
         return {
           status: 400,
+          ...(errHeaders ? { headers: errHeaders } : {}),
           body: new BotCampApiError(
             API_ERROR_CODES.VALIDATION_FAILED,
             400,
@@ -4511,18 +4747,6 @@ export class BotCampApiGateway {
       }
     }
 
-    const upperMethod = params.method.toUpperCase();
-    if (upperMethod === "OPTIONS") {
-      return {
-        status: 204,
-        contentType: "text/plain; charset=utf-8",
-        headers: Object.freeze({
-          ...SECURITY_RESPONSE_HEADERS,
-          allow: ALLOWED_HTTP_METHODS,
-        }),
-        body: "",
-      };
-    }
     if (
       upperMethod !== "GET" &&
       upperMethod !== "HEAD" &&
@@ -4531,12 +4755,17 @@ export class BotCampApiGateway {
       upperMethod !== "PUT" &&
       upperMethod !== "DELETE"
     ) {
-      return {
-        status: 405,
-        headers: Object.freeze({
+      const methodHeaders = mergeResponseHeadersWithCors(
+        {
           ...SECURITY_RESPONSE_HEADERS,
           allow: ALLOWED_HTTP_METHODS,
-        }),
+        },
+        allowedCorsOrigin,
+        false,
+      );
+      return {
+        status: 405,
+        ...(methodHeaders ? { headers: methodHeaders } : {}),
         body: new BotCampApiError(
           API_ERROR_CODES.VALIDATION_FAILED,
           405,
@@ -4547,13 +4776,25 @@ export class BotCampApiGateway {
 
     const method: ApiGatewayRequest["method"] =
       upperMethod === "HEAD" ? "GET" : upperMethod;
-    return this.dispatch({
+    const response = await this.dispatch({
       method,
       path: params.url,
       headers: normalizedHeaders,
       body: parsedBody,
       rawBody,
     });
+    if (!allowedCorsOrigin) {
+      return response;
+    }
+    const mergedHeaders = mergeResponseHeadersWithCors(
+      response.headers,
+      allowedCorsOrigin,
+      false,
+    );
+    return {
+      ...response,
+      ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+    };
   }
 
   createNodeHttpServer(): Server {
@@ -4566,10 +4807,15 @@ export class BotCampApiGateway {
       const rawMethod = (req.method ?? "GET").toUpperCase();
       const correlationId =
         normalizedHeaders["x-correlation-id"] ?? "corr_default_v1";
+      const allowedCorsOrigin = resolveAllowedCorsOrigin(
+        normalizedHeaders["origin"],
+        this.corsAllowedOrigins,
+      );
       const parsedUrl = safeParseGatewayUrl(req.url ?? "/");
       if (!parsedUrl) {
         res.statusCode = 400;
         applySecurityResponseHeaders(res);
+        applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
         res.setHeader("content-type", "application/json; charset=utf-8");
         res.end(
           JSON.stringify(
@@ -4586,6 +4832,7 @@ export class BotCampApiGateway {
       // Real-time SSE stream (`GET /v1/platform/events`) stays open without request body buffering
       if (rawMethod === "GET" && parsedUrl.pathname === "/v1/platform/events") {
         applySecurityResponseHeaders(res);
+        applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
         const bearerToken = extractBearerToken(
           normalizedHeaders["authorization"],
         );

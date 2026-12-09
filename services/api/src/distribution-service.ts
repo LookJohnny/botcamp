@@ -1377,6 +1377,10 @@ export class DistributionService {
       ),
       consumed_count: stats?.consumed_count ?? 0,
       high_value_count: stats?.high_value_count ?? 0,
+      circle_admission:
+        enrich.circle_admission === "steward_filtered"
+          ? "steward_filtered"
+          : "admitted",
     });
 
     return {
@@ -1392,12 +1396,9 @@ export class DistributionService {
 
   isPostStewardFilteredForViewer(
     postId: string,
-    authorActorId: string,
-    viewerActorId: string | null,
+    _authorActorId: string,
+    _viewerActorId: string | null,
   ): boolean {
-    if (viewerActorId && viewerActorId === authorActorId) {
-      return false;
-    }
     const row = this.db
       .prepare(
         "SELECT circle_admission FROM dist_post_enrichments WHERE post_id = ?",
@@ -1944,6 +1945,13 @@ export class DistributionService {
         `Enrichment for post "${postId}" not found.`,
       );
     }
+    if (enrich.primary_circle_id !== circle.circle_id) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Cannot curate or pin a post that does not belong to this Circle.",
+      );
+    }
 
     const explicitEssence = patch?.is_essence;
     const explicitPinned = patch?.is_pinned;
@@ -2057,8 +2065,8 @@ export class DistributionService {
       reason_zh: row.reason_zh,
       highlights: Object.freeze(safeJsonParse<string[]>(row.highlights_json, [])),
       status: (row.status as CirclePairingView["status"]) ?? "suggested",
-      screening_session_id: row.screening_session_id,
-      thread_id: threadId,
+      screening_session_id: involvesMe ? row.screening_session_id : null,
+      thread_id: involvesMe ? threadId : null,
       post_a: toSnippet(postASnap, actorA, enrichA?.content_modality),
       post_b: toSnippet(postBSnap, actorB, enrichB?.content_modality),
       involves_me: involvesMe,

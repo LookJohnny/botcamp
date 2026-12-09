@@ -168,6 +168,17 @@ export function InspectorDrawer({
     setPreviewVariantId(null);
   }, [workbenchTaskId]);
 
+  useEffect(() => {
+    if (state.kind === "closed") return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [state.kind, onClose]);
+
   if (state.kind === "closed") {
     return null;
   }
@@ -204,6 +215,7 @@ export function InspectorDrawer({
                   <Avatar
                     hue={actor.avatar_hue}
                     emoji={actor.avatar_emoji}
+                    label={actor.display_name}
                     size={72}
                     kind={actor.kind}
                     onlineState={actor.online_state}
@@ -285,8 +297,12 @@ export function InspectorDrawer({
                 </div>
               </div>
 
-              {/* Visit Host Camp CTA (Hidden in Minimalist Focus Mode) */}
-              {!minimalistMode && onVisitHostCamp ? (
+              {/* Visit Host Camp CTA (shown only for own profile or own bots to avoid no-op self-loop) */}
+              {!minimalistMode &&
+              onVisitHostCamp &&
+              me &&
+              (actor.handle === me.handle ||
+                (actor.kind === "bot" && actor.owner_handle === me.handle)) ? (
                 <button
                   type="button"
                   className="bc-btn"
@@ -308,9 +324,9 @@ export function InspectorDrawer({
                     )
                   }
                 >
-                  {me && actor.handle === me.handle
+                  {actor.handle === me.handle
                     ? "回到我的工作室"
-                    : "去 TA 的工作室"}
+                    : "在我的工作室查看该助理"}
                 </button>
               ) : null}
 
@@ -639,6 +655,7 @@ export function InspectorDrawer({
             <Avatar
               hue={groupThread.avatar_hue}
               emoji={groupThread.avatar_emoji}
+              label={groupThread.title}
               size={64}
               kind={groupThread.thread_kind}
             />
@@ -728,6 +745,7 @@ export function InspectorDrawer({
                   <Avatar
                     hue={member.avatar_hue}
                     emoji={member.avatar_emoji}
+                    label={member.display_name}
                     size={34}
                     kind={member.kind}
                     onlineState={member.online_state}

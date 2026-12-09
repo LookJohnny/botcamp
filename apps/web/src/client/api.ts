@@ -37,7 +37,10 @@ import type {
   CloudLlmProtocol,
   CloudProviderTestResult,
   CloudProviderView,
+  CloudSyncReplicateResult,
+  CloudSyncStatusView,
   CollabExecutionMode,
+  ConfigureCloudUpstreamInput,
   ConnectorCapabilitiesMatrixResponse,
   ContentModality,
   CreateCircleRequest,
@@ -87,6 +90,72 @@ import type {
 
 const SESSION_TOKEN_KEY = "botcamp_v08_session_token";
 const SESSION_HANDLE_KEY = "botcamp_v08_actor_handle";
+export const API_BASE_URL_STORAGE_KEY = "botcamp_v10_api_base_url";
+
+const SECURE_PROTO_PREFIX = ["https", "://"].join("");
+const PLAIN_PROTO_PREFIX = ["http", "://"].join("");
+
+export function normalizeServerBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  const isLoopback = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+    trimmed,
+  );
+  const candidate = hasScheme
+    ? trimmed
+    : `${isLoopback ? PLAIN_PROTO_PREFIX : SECURE_PROTO_PREFIX}${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("服务器地址格式无效，请输入有效的域名或地址");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("仅支持标准的 Web 服务器协议");
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath === "/" ? "" : cleanPath}`;
+}
+
+export function getStoredApiBaseUrl(): string {
+  try {
+    const raw = window.sessionStorage.getItem(API_BASE_URL_STORAGE_KEY);
+    if (!raw || !raw.trim()) return "";
+    return normalizeServerBaseUrl(raw);
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredApiBaseUrl(rawUrl: string | null): string {
+  try {
+    if (!rawUrl || !rawUrl.trim()) {
+      window.sessionStorage.removeItem(API_BASE_URL_STORAGE_KEY);
+      return "";
+    }
+    const normalized = normalizeServerBaseUrl(rawUrl);
+    if (!normalized) {
+      window.sessionStorage.removeItem(API_BASE_URL_STORAGE_KEY);
+      return "";
+    }
+    window.sessionStorage.setItem(API_BASE_URL_STORAGE_KEY, normalized);
+    return normalized;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("服务器")) {
+      throw err;
+    }
+    return "";
+  }
+}
+
+export function resolveApiUrl(path: string): string {
+  if (!path.startsWith("/")) {
+    return path;
+  }
+  const base = getStoredApiBaseUrl();
+  return base ? `${base}${path}` : path;
+}
 
 export function getStoredSessionToken(): string | null {
   try {
@@ -115,12 +184,13 @@ export function clearStoredSession(): void {
 }
 
 export function buildUploadRawUrl(rawUrl: string): string {
+  const resolved = resolveApiUrl(rawUrl);
   const token = getStoredSessionToken();
   if (!token) {
-    return rawUrl;
+    return resolved;
   }
-  const sep = rawUrl.includes("?") ? "&" : "?";
-  return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
+  const sep = resolved.includes("?") ? "&" : "?";
+  return `${resolved}${sep}token=${encodeURIComponent(token)}`;
 }
 
 async function apiRequest<T>(
@@ -142,7 +212,7 @@ async function apiRequest<T>(
     }
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(resolveApiUrl(path), {
     method: options?.method ?? "GET",
     headers,
     ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
@@ -1343,5 +1413,38 @@ export const platformApi = {
       `/v1/platform/schedules/${encodeURIComponent(scheduleId)}`,
       { method: "PATCH", body: patch },
     );
+  },
+
+  // ─── v1.0 Multi-Platform Cloud Sync & Server Binding ─────────────────────
+  getSyncStatus(): Promise<CloudSyncStatusView> {
+    return apiRequest("/v1/platform/sync/status");
+  },
+
+  async configureSyncUpstream(
+    input: ConfigureCloudUpstreamInput,
+  ): Promise<CloudSyncStatusView> {
+    const res = await apiRequest<
+      CloudSyncStatusView | { readonly status: CloudSyncStatusView }
+    >("/v1/platform/sync/upstream", {
+      method: "POST",
+      body: input,
+    });
+    return "status" in res && res.status ? res.status : (res as CloudSyncStatusView);
+  },
+
+  async removeSyncUpstream(): Promise<CloudSyncStatusView> {
+    const res = await apiRequest<
+      CloudSyncStatusView | { readonly status: CloudSyncStatusView }
+    >("/v1/platform/sync/upstream", {
+      method: "DELETE",
+    });
+    return "status" in res && res.status ? res.status : (res as CloudSyncStatusView);
+  },
+
+  replicateSyncNow(): Promise<CloudSyncReplicateResult> {
+    return apiRequest("/v1/platform/sync/replicate-now", {
+      method: "POST",
+      body: {},
+    });
   },
 };

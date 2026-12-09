@@ -186,6 +186,17 @@ export function GoldenPathModals({
     return undefined;
   }, [state]);
 
+  useEffect(() => {
+    if (state.kind === "none") return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [state.kind, onClose]);
+
   if (state.kind === "none") {
     return null;
   }

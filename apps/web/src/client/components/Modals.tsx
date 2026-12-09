@@ -190,6 +190,17 @@ export function Modals({
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
+    if (modal.kind === "none") return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modal.kind, onClose]);
+
+  useEffect(() => {
     if (modal.kind === "register") {
       setAuthMode(me ? "register" : "login");
     }
@@ -472,6 +483,7 @@ export function Modals({
                 <Avatar
                   hue={item.actor.avatar_hue}
                   emoji={item.actor.avatar_emoji}
+                  label={item.actor.display_name}
                   size={36}
                   kind={item.actor.kind}
                   onlineState={item.actor.online_state}
@@ -562,6 +574,7 @@ export function Modals({
                     <Avatar
                       hue={item.actor.avatar_hue}
                       emoji={item.actor.avatar_emoji}
+                      label={item.actor.display_name}
                       size={32}
                       kind={item.actor.kind}
                     />
@@ -727,6 +740,7 @@ export function Modals({
                     <Avatar
                       hue={item.actor.avatar_hue}
                       emoji={item.actor.avatar_emoji}
+                      label={item.actor.display_name}
                       size={32}
                       kind={item.actor.kind}
                     />

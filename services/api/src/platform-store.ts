@@ -25,7 +25,12 @@ import {
   type DistributionMilestoneNotice,
   type FeedPaginationAction,
   type PostDistributionMeta,
+  type SyncCustomBotItem,
 } from "@botcamp/contracts";
+import {
+  CloudSyncService,
+  assertSafeSyncUpstreamUrl,
+} from "./cloud-sync-service.js";
 import {
   CIRCLE_STEWARD_PRESETS,
   DistributionService,
@@ -290,6 +295,8 @@ import {
 } from "./bc-golden-paths.js";
 
 export {
+  CloudSyncService,
+  assertSafeSyncUpstreamUrl,
   BC_LEDGER_ERROR_CODES,
   BC_LEDGER_TASK_STATE_LABELS,
   BOT_MEMORY_RULE_META,
@@ -1423,6 +1430,8 @@ export interface PlatformStoreOptions {
   readonly cleanWorkspaceBootstrap?: boolean;
   readonly deploymentMode?: "saas" | "private";
   readonly billingWebhookSecret?: string | null;
+  readonly allowLoopbackSync?: boolean;
+  readonly cloudSyncFetch?: typeof fetch;
 }
 
 interface ActorRow {
@@ -2752,6 +2761,7 @@ export class PlatformStore {
   readonly governance: GovernanceAndSharingService;
   readonly billing: BillingAndEntitlementsSandbox;
   readonly distribution: DistributionService;
+  readonly cloudSync: CloudSyncService;
   private readonly db: DatabaseSync;
   private closed = false;
   private inTransaction = false;
@@ -2873,6 +2883,41 @@ export class PlatformStore {
           ),
       },
     });
+    this.cloudSync = new CloudSyncService({
+      db: this.db,
+      runInTransaction: (fn) => this.runInTransaction(fn),
+      host: {
+        deploymentMode: this.deploymentMode,
+        ensureSavedMessagesThreadId: (actorId) =>
+          this.ensureSavedMessagesThread(actorId).thread_id,
+        createSyncedBot: ({ ownerActorId, item }) =>
+          this.createSyncedBotActorInternal(ownerActorId, item),
+        createSyncedCircle: ({ creatorActorId, item }) =>
+          this.distribution.createCircle({
+            creatorActorId,
+            slug: item.slug,
+            title: item.title,
+            manifesto: item.manifesto,
+            steward_rules_zh: item.steward_rules_zh,
+            mineral_tone: item.mineral_tone,
+            geo_city: item.geo_city,
+            ...(item.domain_tags !== undefined
+              ? { domain_tags: item.domain_tags }
+              : {}),
+            createdAt: item.updated_at,
+          }),
+        joinExistingCircle: ({ circleIdOrSlug, actorId }) =>
+          this.distribution.joinCircle(circleIdOrSlug, actorId),
+        syncStewardBotPromptForCircle: (syncParams) =>
+          this.syncStewardBotPromptInternal(syncParams),
+      },
+      ...(options?.allowLoopbackSync !== undefined
+        ? { allowLoopbackSync: options.allowLoopbackSync }
+        : {}),
+      ...(options?.cloudSyncFetch !== undefined
+        ? { fetchImpl: options.cloudSyncFetch }
+        : {}),
+    });
 
     // Always seed immutable built-in provider templates (even when autoSeed=false in prod)
     this.ensureDefaultCloudProviders();
@@ -2925,7 +2970,26 @@ export class PlatformStore {
       return;
     }
     this.closed = true;
+    try {
+      this.cloudSync.close();
+    } catch {
+      // Ignore cleanup errors during close
+    }
     this.db.close();
+  }
+
+  pingDatabase(): boolean {
+    if (this.closed) {
+      return false;
+    }
+    try {
+      const row = this.db.prepare("SELECT 1 AS ok").get() as
+        | { readonly ok?: number }
+        | undefined;
+      return row?.ok === 1;
+    } catch {
+      return false;
+    }
   }
 
   getStorageBackendMetadata(): PlatformStorageBackendMetadata {
@@ -3739,6 +3803,12 @@ export class PlatformStore {
   ): ActorRow {
     const trimmed = explicitHandle?.trim().replace(/^@+/, "") ?? "";
     if (trimmed.length > 0) {
+      if (
+        trimmed === "screening_helper" &&
+        !this.getActorRowByHandle("screening_helper")
+      ) {
+        return this.ensureDefaultScreeningBotRow();
+      }
       const target = this.requireActorRowByHandle(trimmed);
       if (target.kind !== "bot") {
         throw new BotCampApiError(
@@ -3903,6 +3973,22 @@ export class PlatformStore {
       )
       .run(new Date().toISOString(), trimmed);
     return this.mapActorRow(row);
+  }
+
+  revokeSessionToken(token: string): boolean {
+    const trimmed = token.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    const nowIso = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE platform_sessions
+         SET revoked_at = COALESCE(revoked_at, ?)
+         WHERE session_token = ?`,
+      )
+      .run(nowIso, trimmed);
+    return Number(res.changes ?? 0) > 0;
   }
 
   resolveActorByHandle(rawHandle: string): PublicActorView | null {
@@ -5326,6 +5412,7 @@ export class PlatformStore {
     readonly threadId: string;
     readonly actorId: string;
     readonly handles: readonly string[];
+    readonly selfSubscribeOnly?: boolean;
   }): {
     readonly thread: PlatformThreadSummary;
     readonly addedHandles: readonly string[];
@@ -5333,11 +5420,28 @@ export class PlatformStore {
     readonly memberActorIds: readonly string[];
   } {
     const inviter = this.requireActorRowById(params.actorId);
+    const isSelfSubscribe =
+      params.selfSubscribeOnly === true &&
+      params.handles.length === 1 &&
+      params.handles[0]?.trim().replace(/^@+/, "").toLowerCase() ===
+        inviter.handle.toLowerCase();
     const { thread } = this.requireThreadMembership(
       params.threadId,
       params.actorId,
-      true,
+      isSelfSubscribe,
     );
+
+    if (
+      thread.thread_kind === "channel" &&
+      !isSelfSubscribe &&
+      thread.created_by_actor_id !== params.actorId
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only the channel owner can add other subscribers to a channel.",
+      );
+    }
 
     if (thread.thread_kind === "direct" || thread.is_saved_messages === 1) {
       throw new BotCampApiError(
@@ -7147,6 +7251,11 @@ export class PlatformStore {
             WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
             ORDER BY ma.rowid DESC LIMIT 1
           ), '') != 'admin_remove'
+          AND COALESCE((
+            SELECT e.circle_admission FROM dist_post_enrichments e
+            WHERE e.post_id = p.post_id
+            LIMIT 1
+          ), 'admitted') != 'steward_filtered'
           AND (
             LOWER(p.title) LIKE ? ESCAPE '\\'
             OR LOWER(p.body) LIKE ? ESCAPE '\\'
@@ -8461,19 +8570,38 @@ export class PlatformStore {
   ): readonly PlatformSocialCommentView[] {
     const post = this.db
       .prepare(
-        "SELECT post_id, channel_thread_id FROM social_posts WHERE post_id = ?",
+        "SELECT post_id, author_actor_id, channel_thread_id FROM social_posts WHERE post_id = ?",
       )
       .get(postId) as
-      | { readonly post_id: string; readonly channel_thread_id: string | null }
+      | {
+          readonly post_id: string;
+          readonly author_actor_id: string;
+          readonly channel_thread_id: string | null;
+        }
       | undefined;
-    if (!post) {
+    if (
+      !post ||
+      this.governance.isTargetModeratedRemoved("post", post.post_id) ||
+      this.distribution.isPostStewardFilteredForViewer(
+        post.post_id,
+        post.author_actor_id,
+        viewerActorId ?? null,
+      )
+    ) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
         404,
         `Post "${postId}" not found.`,
       );
     }
-    if (viewerActorId !== undefined) {
+    if (viewerActorId) {
+      if (this.governance.isActorBlockedBy(viewerActorId, post.author_actor_id)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Post "${postId}" not found.`,
+        );
+      }
       this.assertCanAccessSocialPostChannel(
         post.channel_thread_id,
         viewerActorId,
@@ -12611,6 +12739,54 @@ export class PlatformStore {
     );
   }
 
+  assertActorCanAccessHandoffThreadIfPresent(
+    threadId: string,
+    actorId: string,
+  ): void {
+    const exists = this.db
+      .prepare("SELECT 1 FROM im_threads WHERE thread_id = ? LIMIT 1")
+      .get(threadId);
+    if (exists) {
+      this.requireThreadMembership(threadId, actorId, false);
+    }
+  }
+
+  assertActorCanAccessHandoffTaskIfPresent(
+    taskId: string,
+    actorId: string,
+  ): void {
+    const row = this.db
+      .prepare(
+        "SELECT requested_by_actor_id, assigned_bot_actor_id, thread_id FROM workspace_tasks WHERE task_id = ? LIMIT 1",
+      )
+      .get(taskId) as
+      | {
+          readonly requested_by_actor_id: string;
+          readonly assigned_bot_actor_id: string;
+          readonly thread_id: string | null;
+        }
+      | undefined;
+    if (!row) {
+      return;
+    }
+    if (row.requested_by_actor_id === actorId) {
+      return;
+    }
+    const bot = this.getActorRowById(row.assigned_bot_actor_id);
+    if (bot?.owner_actor_id === actorId) {
+      return;
+    }
+    if (row.thread_id) {
+      this.requireThreadMembership(row.thread_id, actorId, false);
+      return;
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+      403,
+      `You do not have access to workspace task "${taskId}".`,
+    );
+  }
+
   getSocialPostById(
     postId: string,
     viewerActorId: string | null = null,
@@ -12618,10 +12794,21 @@ export class PlatformStore {
     const row = this.db
       .prepare("SELECT * FROM social_posts WHERE post_id = ?")
       .get(postId) as PostRow | undefined;
-    if (!row) {
+    if (
+      !row ||
+      this.governance.isTargetModeratedRemoved("post", row.post_id) ||
+      this.distribution.isPostStewardFilteredForViewer(
+        row.post_id,
+        row.author_actor_id,
+        viewerActorId,
+      )
+    ) {
       return null;
     }
     if (viewerActorId !== null) {
+      if (this.governance.isActorBlockedBy(viewerActorId, row.author_actor_id)) {
+        return null;
+      }
       this.assertCanAccessSocialPostChannel(
         row.channel_thread_id,
         viewerActorId,
@@ -16602,6 +16789,7 @@ export class PlatformStore {
     const highlightedBotIds = new Set<string>();
     const cleanThreadId = params.threadId?.trim() ?? "";
     if (cleanThreadId.length > 0) {
+      this.requireThreadMembership(cleanThreadId, params.viewerActorId, true);
       const memberRows = this.db
         .prepare(
           `SELECT m.actor_id FROM im_members m
@@ -16778,9 +16966,24 @@ export class PlatformStore {
       const mastery = this.getBotMastery(bot.actor_id);
       const pendingEscalation =
         pendingEscalationByBotId.get(bot.actor_id) ?? null;
-      const liveActivity =
+      const isViewerOwnedBot = bot.owner_handle === viewer.handle;
+      const rawLiveActivity =
         params.activityTracker?.getBotActivity(bot.actor_id) ??
         dbFallbackActivities.get(bot.actor_id) ??
+        null;
+      const canViewerSeeLiveActivity =
+        rawLiveActivity !== null &&
+        (isViewerOwnedBot ||
+          (rawLiveActivity.active_thread_id !== null &&
+            Boolean(
+              this.getMemberRow(
+                rawLiveActivity.active_thread_id,
+                params.viewerActorId,
+              ),
+            )) ||
+          (rawLiveActivity.active_thread_id === null && !bot.owner_handle));
+      const liveActivity =
+        (canViewerSeeLiveActivity ? rawLiveActivity : null) ??
         buildAmbientShowcaseActivityForBot({
           handle: bot.handle,
           displayName: bot.display_name,
@@ -17655,6 +17858,13 @@ export class PlatformStore {
     if (ownedBots[0]) {
       return ownedBots[0];
     }
+    const existingSharedBot =
+      this.getActorRowByHandle("screening_helper") ??
+      this.getActorRowByHandle("guide") ??
+      this.getActorRowByHandle("doc_helper");
+    if (existingSharedBot) {
+      return existingSharedBot;
+    }
     return this.ensureDefaultScreeningBotRow();
   }
 
@@ -17880,16 +18090,59 @@ export class PlatformStore {
     });
   }
 
-  getLatestScreeningPostForHost(hostActorId: string): PostRow | null {
-    const row = this.db
+  private isPostPubliclyShowcaseableForViewer(
+    post: PostRow,
+    viewerActorId: string | null,
+  ): boolean {
+    if (this.governance.isTargetModeratedRemoved("post", post.post_id)) {
+      return false;
+    }
+    if (
+      this.distribution.isPostStewardFilteredForViewer(
+        post.post_id,
+        post.author_actor_id,
+        viewerActorId,
+      )
+    ) {
+      return false;
+    }
+    if (
+      viewerActorId &&
+      this.governance.isActorBlockedBy(viewerActorId, post.author_actor_id)
+    ) {
+      return false;
+    }
+    if (!post.channel_thread_id) {
+      return true;
+    }
+    const ch = this.db
+      .prepare("SELECT is_public FROM im_threads WHERE thread_id = ? LIMIT 1")
+      .get(post.channel_thread_id) as { readonly is_public: number } | undefined;
+    if (ch?.is_public === 1) {
+      return true;
+    }
+    if (!viewerActorId) {
+      return false;
+    }
+    return Boolean(this.getMemberRow(post.channel_thread_id, viewerActorId));
+  }
+
+  getLatestScreeningPostForHost(
+    hostActorId: string,
+    viewerActorId: string | null = null,
+  ): PostRow | null {
+    const rows = this.db
       .prepare(
         `SELECT * FROM social_posts
          WHERE author_actor_id = ? AND screening_enabled = 1
          ORDER BY created_at DESC
-         LIMIT 1`,
+         LIMIT 12`,
       )
-      .get(hostActorId) as PostRow | undefined;
-    return row ?? null;
+      .all(hostActorId) as unknown as PostRow[];
+    return (
+      rows.find((r) => this.isPostPubliclyShowcaseableForViewer(r, viewerActorId)) ??
+      null
+    );
   }
 
   /**
@@ -17918,12 +18171,15 @@ export class PlatformStore {
         `SELECT * FROM social_posts
          WHERE author_actor_id = ?
          ORDER BY screening_enabled DESC, created_at DESC
-         LIMIT 6`,
+         LIMIT 24`,
       )
       .all(host.actor_id) as unknown as PostRow[];
-    const openPosts = openPostRows.map((p) =>
-      this.hydratePostRow(p, viewer.actor_id),
-    );
+    const openPosts = openPostRows
+      .filter((p) =>
+        this.isPostPubliclyShowcaseableForViewer(p, viewer.actor_id),
+      )
+      .slice(0, 6)
+      .map((p) => this.hydratePostRow(p, viewer.actor_id));
 
     const receptionPublic = this.mapActorRow(receptionBot);
     const receptionVillager =
@@ -18048,21 +18304,19 @@ export class PlatformStore {
           templateId: receptionBot.bot_template_id ?? null,
         });
       const mastery = this.getBotMastery(receptionBot.actor_id);
-      const openPostsCount = (
-        this.db
-          .prepare(
-            "SELECT COUNT(*) AS cnt FROM social_posts WHERE author_actor_id = ?",
-          )
-          .get(hostRow.actor_id) as { readonly cnt: number }
-      ).cnt;
-      const topPost = this.db
+      const hostPostRows = this.db
         .prepare(
-          `SELECT title FROM social_posts
+          `SELECT * FROM social_posts
            WHERE author_actor_id = ?
            ORDER BY screening_enabled DESC, created_at DESC
-           LIMIT 1`,
+           LIMIT 24`,
         )
-        .get(hostRow.actor_id) as { readonly title: string } | undefined;
+        .all(hostRow.actor_id) as unknown as PostRow[];
+      const visibleHostPosts = hostPostRows.filter((p) =>
+        this.isPostPubliclyShowcaseableForViewer(p, viewer.actor_id),
+      );
+      const openPostsCount = visibleHostPosts.length;
+      const topPost = visibleHostPosts[0];
 
       const tagline = topPost?.title
         ? `热招/热聊：${topPost.title.slice(0, 28)}`
@@ -21087,6 +21341,54 @@ export class PlatformStore {
   // Sovereign Information Distribution & Autonomous Circles API
   // ═══════════════════════════════════════════════════════════════════════════
 
+  private createSyncedBotActorInternal(
+    ownerActorId: string,
+    item: SyncCustomBotItem,
+  ): string {
+    const handle = normalizeHandle(item.handle);
+    const actorId = `act_bot_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const ts = item.updated_at || new Date().toISOString();
+    const villagerSpec = resolveDefaultVillagerForBot({
+      handle,
+      displayName: item.display_name,
+      roleTitle: item.role_title || "专属 AI 助理",
+      templateId: null,
+    });
+    const slashCommands = [
+      { cmd: "/help", desc: `查看 ${item.display_name} 的能力说明` },
+    ];
+    this.db
+      .prepare(
+        `INSERT INTO platform_actors (
+           actor_id, handle, display_name, kind, avatar_hue, avatar_emoji,
+           bio, role_title, password_hash, is_demo_account, owner_actor_id,
+           bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
+           cloud_model, system_prompt, default_permission_profile,
+           slash_commands_json, online_state, bot_template_id,
+           bot_ask_questions, bot_reject_rules, villager_spec_json,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, ?, 'builtin', NULL, 'builtin-helper', NULL, NULL, ?, 'read_only_probe', ?, 'online', NULL, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        actorId,
+        handle,
+        item.display_name,
+        item.avatar_hue,
+        item.avatar_emoji || "🤖",
+        item.bio,
+        item.role_title,
+        ownerActorId,
+        item.system_prompt,
+        JSON.stringify(slashCommands),
+        item.ask_questions,
+        item.reject_rules,
+        JSON.stringify(villagerSpec),
+        ts,
+        ts,
+      );
+    return actorId;
+  }
+
   private createStewardBotActorInternal(params: {
     readonly ownerActorId: string;
     readonly slug: string;
@@ -21390,6 +21692,16 @@ export class PlatformStore {
       params.circleIdOrSlug,
       params.pairingId,
     );
+    if (
+      params.actorId !== pairing.actor_a_id &&
+      params.actorId !== pairing.actor_b_id
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only the two matched post authors can initiate a pairing connection.",
+      );
+    }
 
     const targetPostId =
       params.actorId === pairing.actor_a_id

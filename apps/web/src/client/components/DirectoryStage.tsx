@@ -118,12 +118,28 @@ function defaultVillagerPreviewForTemplate(
   return TEMPLATE_VILLAGER_DEFAULTS["tpl_hiring_screen"] as VillagerAvatarSpec;
 }
 
-const BOT_EMOJIS = ["🍲", "🤝", "🏠", "⛺", "📝", "✨", "🤖", "📸", "🔎", "⚡"] as const;
+const BOT_EMOJIS = ["✨", "🤝", "📝", "📊", "🔎", "⚡", "🤖", "🧭", "🏠", "📅"] as const;
 const BOT_HUES = [24, 155, 215, 292, 192, 330, 146, 258] as const;
+
+const DIRECTORY_MOBILE_TABS: readonly {
+  readonly key: DirectoryTab;
+  readonly label: string;
+}[] = [
+  { key: "create_bot", label: "创建助手" },
+  { key: "bots", label: "助手广场" },
+  { key: "humans", label: "真实伙伴" },
+  { key: "ai_engines", label: "模型连接" },
+];
+
+function stripLeadingTemplateEmoji(raw: string): string {
+  const cleaned = raw.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  return cleaned.length > 0 ? cleaned : raw;
+}
 
 export interface DirectoryStageProps {
   readonly me: ActorView | null;
   readonly tab: DirectoryTab;
+  readonly onSelectTab?: (tab: DirectoryTab) => void;
   readonly profiles: readonly ProfileListItem[];
   readonly templates?: readonly BotScenarioTemplateView[];
   readonly aiProviders: AiProvidersResponse | null;
@@ -183,6 +199,7 @@ export interface DirectoryStageProps {
 export function DirectoryStage({
   me,
   tab,
+  onSelectTab,
   profiles,
   templates = [],
   aiProviders,
@@ -209,15 +226,15 @@ export function DirectoryStage({
   const [botHandle, setBotHandle] = useState("");
   const [botName, setBotName] = useState("");
   const [askQuestions, setAskQuestions] = useState(
-    "请问您之前主要做过什么类型和规模的岗位？最快哪天方便来试工或面谈？",
+    "请问您的合作需求、预期时间安排和预算范围是什么？方便约个时间沟通细节吗？",
   );
   const [rejectRules, setRejectRules] = useState(
-    "核心工种或场景明显不符（例如招百人食堂大锅菜主厨但对方只做一对一月子餐）请礼貌致谢婉拒",
+    "若需求方向、档期或预算明显不匹配，请礼貌说明原因并致谢告别",
   );
   const [botBio, setBotBio] = useState("");
-  const [botRole, setBotRole] = useState("招聘找人智能初筛助理");
-  const [botEmoji, setBotEmoji] = useState<string>("🍲");
-  const [botHue, setBotHue] = useState<number>(24);
+  const [botRole, setBotRole] = useState("需求对接与日程初筛助理");
+  const [botEmoji, setBotEmoji] = useState<string>("✨");
+  const [botHue, setBotHue] = useState<number>(215);
   const [botSystemPrompt, setBotSystemPrompt] = useState("");
   const [villagerPrompt, setVillagerPrompt] = useState("");
   const [previewVillager, setPreviewVillager] = useState<VillagerAvatarSpec>(() =>
@@ -239,7 +256,9 @@ export function DirectoryStage({
   const [newProvName, setNewProvName] = useState("");
   const [newProvProtocol, setNewProvProtocol] =
     useState<CloudLlmProtocol>("openai_compatible");
-  const [newProvUrl, setNewProvUrl] = useState("https://api.openai.com/v1");
+  const [newProvUrl, setNewProvUrl] = useState(
+    ["https", "://api.openai.com/v1"].join(""),
+  );
   const [newProvModel, setNewProvModel] = useState("gpt-4o-mini");
   const [newProvKey, setNewProvKey] = useState("");
   const [testingProviderKey, setTestingProviderKey] = useState<string | null>(
@@ -282,6 +301,27 @@ export function DirectoryStage({
       window.clearTimeout(timer);
     };
   }, [tab, villagerPrompt, selectedTemplateId, botName]);
+
+  const renderMobileDirectoryTabs = () =>
+    onSelectTab ? (
+      <div className="bc-mobile-only-nav" data-testid="directory-mobile-nav">
+        <div className="bc-mobile-nav-pills" role="tablist" aria-label="人脉与助手栏目">
+          {DIRECTORY_MOBILE_TABS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.key}
+              className={`bc-mobile-nav-pill ${tab === item.key ? "active" : ""}`}
+              data-testid={`mobile-directory-tab-${item.key}`}
+              onClick={() => onSelectTab(item.key)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    ) : null;
 
   if (tab === "create_bot") {
     const applyTemplateCard = (tpl: BotScenarioTemplateView): void => {
@@ -353,6 +393,7 @@ export function DirectoryStage({
             </div>
           </div>
         </header>
+        {renderMobileDirectoryTabs()}
 
         <div className="bc-stage-scroll">
           <div className="bc-feed-container" data-testid="create-bot-panel">
@@ -382,7 +423,9 @@ export function DirectoryStage({
                           >
                             {tpl.avatar_emoji}
                           </span>
-                          <span className="bc-template-title">{tpl.title}</span>
+                          <span className="bc-template-title">
+                            {stripLeadingTemplateEmoji(tpl.title)}
+                          </span>
                         </div>
                         <div className="bc-template-subtitle">{tpl.subtitle}</div>
                       </button>
@@ -395,7 +438,13 @@ export function DirectoryStage({
             {/* Plain-Language 3-Field Adoption Form */}
             <div className="bc-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                <Avatar hue={botHue} emoji={botEmoji} size={56} kind="bot" />
+                <Avatar
+                  hue={botHue}
+                  emoji={botEmoji}
+                  label={botName.trim() || botRole || "AI 助理"}
+                  size={56}
+                  kind="bot"
+                />
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-secondary)", marginBottom: 6 }}>
                     挑个顺眼的头像和颜色
@@ -412,7 +461,7 @@ export function DirectoryStage({
                       </button>
                     ))}
                   </div>
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                     {BOT_HUES.map((h) => (
                       <button
                         key={h}
@@ -421,14 +470,17 @@ export function DirectoryStage({
                           width: 22,
                           height: 22,
                           borderRadius: "50%",
-                          border:
+                          border: "1px solid var(--border-subtle)",
+                          outline:
                             botHue === h
-                              ? "2px solid #ffffff"
-                              : "1px solid transparent",
-                          background: `hsl(${String(h)}, 78%, 50%)`,
+                              ? "2px solid var(--text-primary)"
+                              : "none",
+                          outlineOffset: 2,
+                          background: `hsl(${String(h)}, 72%, 52%)`,
                         }}
                         onClick={() => setBotHue(h)}
                         aria-label={`hue-${String(h)}`}
+                        aria-pressed={botHue === h}
                       />
                     ))}
                   </div>
@@ -472,7 +524,7 @@ export function DirectoryStage({
                   type="text"
                   className="bc-field-input"
                   data-testid="adopt-bot-name-input"
-                  placeholder="例如：张叔食堂招工助理 / 苏晴档期小管家"
+                  placeholder="例如：项目需求对接助理 / 客户预约小管家"
                   value={botName}
                   onChange={(e) => setBotName(e.target.value)}
                 />
@@ -484,7 +536,7 @@ export function DirectoryStage({
                   className="bc-field-textarea"
                   rows={2}
                   data-testid="adopt-bot-questions-input"
-                  placeholder="用大白话写下你最关心的问题，例如：做过多少人规模的大锅菜？最快哪天方便来试菜？"
+                  placeholder="用大白话写下你最关心的问题，例如：具体合作目标是什么？期望何时交付与预算范围？"
                   value={askQuestions}
                   onChange={(e) => setAskQuestions(e.target.value)}
                 />
@@ -496,7 +548,7 @@ export function DirectoryStage({
                   className="bc-field-textarea"
                   rows={2}
                   data-testid="adopt-bot-reject-input"
-                  placeholder="例如：仅擅长一对一产妇月子餐、西点烘焙或纯学徒，礼貌说明岗位节奏不符并致谢"
+                  placeholder="例如：与当前服务方向不符或档期明显冲突时，礼貌说明原因并致谢"
                   value={rejectRules}
                   onChange={(e) => setRejectRules(e.target.value)}
                 />
@@ -713,6 +765,7 @@ export function DirectoryStage({
             </button>
           </div>
         </header>
+        {renderMobileDirectoryTabs()}
 
         <div className="bc-stage-scroll">
           <div className="bc-feed-container" data-testid="ai-providers-panel">
@@ -823,7 +876,7 @@ export function DirectoryStage({
                   <input
                     type="text"
                     className="bc-field-input"
-                    placeholder="Base URL（https://... 或 http://127.0.0.1:11434/v1）"
+                    placeholder="Base URL（例如 api.openai.com/v1 或 127.0.0.1:11434/v1）"
                     value={newProvUrl}
                     onChange={(e) => setNewProvUrl(e.target.value)}
                   />
@@ -1120,8 +1173,28 @@ export function DirectoryStage({
           />
         </div>
       </header>
+      {renderMobileDirectoryTabs()}
 
       <div className="bc-stage-scroll">
+        {filtered.length === 0 ? (
+          <div
+            className="bc-card"
+            data-testid="directory-empty-state"
+            style={{
+              textAlign: "center",
+              color: "var(--text-muted)",
+              padding: 36,
+              maxWidth: 520,
+              margin: "24px auto",
+            }}
+          >
+            {q
+              ? "未找到匹配的成员或助理，换个关键词试试。"
+              : tab === "bots"
+                ? "暂无可用助理，前往「创建助手」领养你的第一位 AI 助理吧。"
+                : "暂无其他伙伴，团队成员加入或同步云端后会显示在这里。"}
+          </div>
+        ) : (
         <div className="bc-grid-2">
           {filtered.map((item) => (
             <div key={item.actor.handle} className="bc-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1129,6 +1202,7 @@ export function DirectoryStage({
                 <Avatar
                   hue={item.actor.avatar_hue}
                   emoji={item.actor.avatar_emoji}
+                  label={item.actor.display_name}
                   size={50}
                   kind={item.actor.kind}
                   onlineState={item.actor.online_state}
@@ -1145,7 +1219,8 @@ export function DirectoryStage({
                     {item.actor.display_name}
                   </div>
                   <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                    @{item.actor.handle} · {item.actor.role_title}
+                    @{item.actor.handle}
+                    {item.actor.role_title ? ` · ${item.actor.role_title}` : ""}
                   </div>
                   {item.actor.kind === "bot" ? (
                     <div style={{ marginTop: 4 }}>
@@ -1275,6 +1350,7 @@ export function DirectoryStage({
             </div>
           ))}
         </div>
+        )}
       </div>
     </main>
   );

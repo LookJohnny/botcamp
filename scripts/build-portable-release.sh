@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.0.0}"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
+  exit 1
+fi
+
+OUT_DIR="$REPO_ROOT/out/release"
+BUNDLE_BASENAME="BotCamp-${VERSION}-portable"
+STAGE_ROOT="$OUT_DIR/portable-staging"
+BUNDLE_DIR="$STAGE_ROOT/$BUNDLE_BASENAME"
+TARBALL_FILENAME="${BUNDLE_BASENAME}.tar.gz"
+TARBALL_PATH="$OUT_DIR/$TARBALL_FILENAME"
+
+if [[ "${BOTCAMP_SKIP_BUILD:-0}" != "1" ]]; then
+  echo "==> [1/4] Building all BotCamp workspaces..."
+  pnpm build
+else
+  echo "==> [1/4] Reusing existing workspace build outputs..."
+fi
+
+echo "==> [2/4] Staging cross-platform portable bundle ($BUNDLE_BASENAME)..."
+rm -rf "$STAGE_ROOT" "$TARBALL_PATH"
+mkdir -p "$BUNDLE_DIR/bin" "$OUT_DIR"
+
+REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" node --input-type=module - <<'NODE_STAGE'
+import fs from "node:fs";
+import path from "node:path";
+
+const repoRoot = path.resolve(process.env.REPO_ROOT_ENV);
+const bundleDir = path.resolve(process.env.BUNDLE_DIR_ENV);
+const version = process.env.VERSION_ENV || "1.0.0";
+
+const WORKSPACE_PACKAGES = [
+  "agent-adapter",
+  "content",
+  "contracts",
+  "oar-host",
+  "policy",
+  "provider-clients",
+  "runtime-extensions",
+  "sync",
+  "task-core",
+];
+
+function copySanitizedPackageJson(srcPkgPath, destPkgPath) {
+  const raw = JSON.parse(fs.readFileSync(srcPkgPath, "utf8"));
+  if (raw.exports && typeof raw.exports === "object" && raw.exports["."] && typeof raw.exports["."] === "object") {
+    delete raw.exports["."]["@botcamp/source"];
+  }
+  fs.mkdirSync(path.dirname(destPkgPath), { recursive: true });
+  fs.writeFileSync(destPkgPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+}
+
+function copyDirectoryRequired(srcDir, destDir) {
+  if (!fs.existsSync(srcDir)) {
+    throw new Error(`Missing required build directory: ${srcDir}`);
+  }
+  fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  fs.cpSync(srcDir, destDir, { recursive: true, verbatimSymlinks: true });
+}
+
+function collectReachablePnpmVirtualDirs(pnpmRoot, entrySymlinkPath) {
+  const visited = new Set();
+  function visitRealDir(realPkgDir) {
+    const rel = path.relative(pnpmRoot, realPkgDir);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return;
+    const virtualDir = rel.split(path.sep)[0];
+    if (!virtualDir || visited.has(virtualDir)) return;
+    visited.add(virtualDir);
+    const nmDir = path.join(pnpmRoot, virtualDir, "node_modules");
+    if (!fs.existsSync(nmDir)) return;
+    for (const entry of fs.readdirSync(nmDir, { withFileTypes: true })) {
+      const full = path.join(nmDir, entry.name);
+      if (entry.name.startsWith("@") && entry.isDirectory()) {
+        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+          const subFull = path.join(full, sub.name);
+          if (sub.isSymbolicLink()) {
+            visitRealDir(fs.realpathSync(subFull));
+          }
+        }
+      } else if (entry.isSymbolicLink()) {
+        visitRealDir(fs.realpathSync(full));
+      }
+    }
+  }
+  if (fs.existsSync(entrySymlinkPath)) {
+    visitRealDir(fs.realpathSync(entrySymlinkPath));
+  }
+  return visited;
+}
+
+// Root legal/meta files & deploy baseline
+for (const relFile of [
+  "LICENSE",
+  "NOTICE",
+  "package.json",
+  "README.md",
+  path.join("deploy", "docker-compose.cloud.yml"),
+  path.join("deploy", "Caddyfile"),
+  path.join("deploy", "README.md"),
+]) {
+  const src = path.join(repoRoot, relFile);
+  if (fs.existsSync(src)) {
+    const dest = path.join(bundleDir, relFile);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+  }
+}
+fs.writeFileSync(path.join(bundleDir, "VERSION"), `${version}\n`, "utf8");
+
+// Stage services (api + worker)
+for (const svc of ["api", "worker"]) {
+  copySanitizedPackageJson(
+    path.join(repoRoot, "services", svc, "package.json"),
+    path.join(bundleDir, "services", svc, "package.json"),
+  );
+  copyDirectoryRequired(
+    path.join(repoRoot, "services", svc, "dist"),
+    path.join(bundleDir, "services", svc, "dist"),
+  );
+}
+const migrationsDir = path.join(repoRoot, "services", "api", "migrations");
+if (fs.existsSync(migrationsDir)) {
+  copyDirectoryRequired(migrationsDir, path.join(bundleDir, "services", "api", "migrations"));
+}
+
+// Stage apps (web + runner)
+copySanitizedPackageJson(
+  path.join(repoRoot, "apps", "web", "package.json"),
+  path.join(bundleDir, "apps", "web", "package.json"),
+);
+const webDistClient = path.join(repoRoot, "apps", "web", "dist", "client");
+if (fs.existsSync(webDistClient)) {
+  copyDirectoryRequired(webDistClient, path.join(bundleDir, "apps", "web", "dist", "client"));
+}
+const webPublic = path.join(repoRoot, "apps", "web", "public");
+if (fs.existsSync(webPublic)) {
+  copyDirectoryRequired(webPublic, path.join(bundleDir, "apps", "web", "public"));
+}
+
+copySanitizedPackageJson(
+  path.join(repoRoot, "apps", "runner", "package.json"),
+  path.join(bundleDir, "apps", "runner", "package.json"),
+);
+copyDirectoryRequired(
+  path.join(repoRoot, "apps", "runner", "dist"),
+  path.join(bundleDir, "apps", "runner", "dist"),
+);
+
+// Stage workspace packages + relative node_modules/@botcamp/* links
+const rootBotcampScope = path.join(bundleDir, "node_modules", "@botcamp");
+fs.mkdirSync(rootBotcampScope, { recursive: true });
+for (const pkg of WORKSPACE_PACKAGES) {
+  copySanitizedPackageJson(
+    path.join(repoRoot, "packages", pkg, "package.json"),
+    path.join(bundleDir, "packages", pkg, "package.json"),
+  );
+  copyDirectoryRequired(
+    path.join(repoRoot, "packages", pkg, "dist"),
+    path.join(bundleDir, "packages", pkg, "dist"),
+  );
+  const linkPath = path.join(rootBotcampScope, pkg);
+  const relTarget = path.relative(rootBotcampScope, path.join(bundleDir, "packages", pkg));
+  fs.symlinkSync(relTarget, linkPath, "dir");
+}
+
+// Stage cross-platform production .pnpm virtual store closure for @botiverse/oar
+const pnpmSrcRoot = path.join(repoRoot, "node_modules", ".pnpm");
+const oarSymlink = path.join(repoRoot, "packages", "oar-host", "node_modules", "@botiverse", "oar");
+const virtualDirs = collectReachablePnpmVirtualDirs(pnpmSrcRoot, oarSymlink);
+const pnpmDestRoot = path.join(bundleDir, "node_modules", ".pnpm");
+fs.mkdirSync(pnpmDestRoot, { recursive: true });
+for (const virtualDir of virtualDirs) {
+  fs.cpSync(path.join(pnpmSrcRoot, virtualDir), path.join(pnpmDestRoot, virtualDir), {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
+}
+if (fs.existsSync(oarSymlink)) {
+  const oarReal = fs.realpathSync(oarSymlink);
+  const relFromPnpm = path.relative(pnpmSrcRoot, oarReal);
+  const destOarReal = path.join(pnpmDestRoot, relFromPnpm);
+  const destBotiverseScope = path.join(bundleDir, "packages", "oar-host", "node_modules", "@botiverse");
+  fs.mkdirSync(destBotiverseScope, { recursive: true });
+  const relOarLink = path.relative(destBotiverseScope, destOarReal);
+  fs.symlinkSync(relOarLink, path.join(destBotiverseScope, "oar"), "dir");
+}
+
+console.log(
+  JSON.stringify({
+    event: "portable_bundle_staged",
+    version,
+    bundle_dir: bundleDir,
+    workspace_packages: WORKSPACE_PACKAGES.length,
+    pnpm_prod_virtual_dirs: virtualDirs.size,
+  }),
+);
+NODE_STAGE
+
+cat > "$BUNDLE_DIR/bin/botcamp" <<'LAUNCHER'
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_script_dir() {
+  local source="${BASH_SOURCE[0]}"
+  while [[ -L "$source" ]]; do
+    local dir
+    dir="$(cd -P "$(dirname "$source")" && pwd)"
+    source="$(readlink "$source")"
+    [[ "$source" != /* ]] && source="$dir/$source"
+  done
+  cd -P "$(dirname "$source")/.." && pwd
+}
+
+BOTCAMP_HOME="$(resolve_script_dir)"
+VERSION="1.0.0"
+if [[ -f "$BOTCAMP_HOME/VERSION" ]]; then
+  VERSION="$(tr -d '[:space:]' < "$BOTCAMP_HOME/VERSION")"
+fi
+
+require_node24() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Error: Node.js >= 24 is required to run BotCamp portable CLI." >&2
+    exit 1
+  fi
+  local major
+  major="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
+  if [[ "$major" -lt 24 ]]; then
+    echo "Error: BotCamp requires Node.js >= 24 (detected: $(node -v))." >&2
+    exit 1
+  fi
+}
+
+print_usage() {
+  cat <<EOF
+BotCamp Portable CLI v${VERSION} (Linux / macOS / Windows WSL)
+
+Usage:
+  botcamp start  [--host 127.0.0.1] [--port 4020] [--data-dir ~/.botcamp-data]
+                 Start full local workstation stack (API + Web UI + Worker + Runner)
+  botcamp server [--host 0.0.0.0] [--port 4020] [--data-dir ~/.botcamp-data]
+                 Start BotCamp Cloud / API Server (headless server mode)
+  botcamp runner [pair <code|uri> [--once]]
+                 Start local Runner daemon or pair against a remote Cloud Server
+  botcamp worker [--help]
+                 Start background lifecycle GC worker
+  botcamp version
+                 Show BotCamp version
+  botcamp help
+                 Show this help message
+
+Key Environment Variables:
+  HOST, PORT, BOTCAMP_PLATFORM_DB_PATH, BOTCAMP_DEPLOYMENT_MODE,
+  BOTCAMP_DISABLE_DEMO_SEED, BOTCAMP_CORS_ORIGINS, BOTCAMP_API_URL
+EOF
+}
+
+CMD="${1:-help}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+case "$CMD" in
+  -h|--help|help)
+    print_usage
+    exit 0
+    ;;
+  -v|--version|version)
+    echo "BotCamp ${VERSION} portable"
+    exit 0
+    ;;
+  server)
+    require_node24
+    HOST_VAL="${HOST:-0.0.0.0}"
+    PORT_VAL="${PORT:-4020}"
+    DATA_DIR=""
+    PASS_ARGS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --host) HOST_VAL="${2:?--host requires a value}"; shift 2 ;;
+        --port) PORT_VAL="${2:?--port requires a value}"; shift 2 ;;
+        --data-dir) DATA_DIR="${2:?--data-dir requires a value}"; shift 2 ;;
+        *) PASS_ARGS+=("$1"); shift ;;
+      esac
+    done
+    export HOST="$HOST_VAL"
+    export PORT="$PORT_VAL"
+    if [[ -n "$DATA_DIR" ]]; then
+      mkdir -p "$DATA_DIR"
+      export BOTCAMP_PLATFORM_DB_PATH="$DATA_DIR/platform.sqlite"
+    elif [[ -z "${BOTCAMP_PLATFORM_DB_PATH:-}" ]]; then
+      mkdir -p "$HOME/.botcamp-data"
+      export BOTCAMP_PLATFORM_DB_PATH="$HOME/.botcamp-data/platform.sqlite"
+    fi
+    cd "$BOTCAMP_HOME"
+    exec node "$BOTCAMP_HOME/services/api/dist/cli.js" "${PASS_ARGS[@]}"
+    ;;
+  worker)
+    require_node24
+    cd "$BOTCAMP_HOME"
+    exec node "$BOTCAMP_HOME/services/worker/dist/cli.js" "$@"
+    ;;
+  runner)
+    require_node24
+    cd "$BOTCAMP_HOME"
+    exec node "$BOTCAMP_HOME/apps/runner/dist/cli.js" "$@"
+    ;;
+  start)
+    require_node24
+    HOST_VAL="${HOST:-127.0.0.1}"
+    PORT_VAL="${PORT:-4020}"
+    DATA_DIR="${BOTCAMP_DATA_DIR:-$HOME/.botcamp-data}"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --host) HOST_VAL="${2:?--host requires a value}"; shift 2 ;;
+        --port) PORT_VAL="${2:?--port requires a value}"; shift 2 ;;
+        --data-dir) DATA_DIR="${2:?--data-dir requires a value}"; shift 2 ;;
+        -h|--help) print_usage; exit 0 ;;
+        *) echo "Unknown option for 'botcamp start': $1" >&2; exit 1 ;;
+      esac
+    done
+    mkdir -p "$DATA_DIR"
+    export HOST="$HOST_VAL"
+    export PORT="$PORT_VAL"
+    export BOTCAMP_PLATFORM_DB_PATH="${BOTCAMP_PLATFORM_DB_PATH:-$DATA_DIR/platform.sqlite}"
+    export BOTCAMP_API_URL="${BOTCAMP_API_URL:-http://${HOST_VAL}:${PORT_VAL}}"
+    export BOTCAMP_RUNNER_STATE_DIR="${BOTCAMP_RUNNER_STATE_DIR:-$DATA_DIR}"
+
+    cd "$BOTCAMP_HOME"
+    PIDS=()
+    cleanup_stack() {
+      for pid in "${PIDS[@]:-}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+          kill "$pid" 2>/dev/null || true
+        fi
+      done
+      wait 2>/dev/null || true
+    }
+    trap cleanup_stack INT TERM EXIT
+
+    echo "==> Starting BotCamp local stack on http://${HOST_VAL}:${PORT_VAL} (data: ${DATA_DIR})"
+    node "$BOTCAMP_HOME/services/api/dist/cli.js" &
+    PIDS+=($!)
+    node "$BOTCAMP_HOME/services/worker/dist/cli.js" &
+    PIDS+=($!)
+    if [[ "${BOTCAMP_DISABLE_RUNNER:-0}" != "1" ]]; then
+      node "$BOTCAMP_HOME/apps/runner/dist/cli.js" &
+      PIDS+=($!)
+    fi
+
+    wait "${PIDS[0]}"
+    ;;
+  *)
+    echo "Unknown command: '$CMD'" >&2
+    echo "" >&2
+    print_usage >&2
+    exit 1
+    ;;
+esac
+LAUNCHER
+
+chmod 755 "$BUNDLE_DIR/bin/botcamp"
+
+echo "==> [3/4] Running standalone portable bundle smoke test..."
+"$BUNDLE_DIR/bin/botcamp" version
+"$BUNDLE_DIR/bin/botcamp" --help >/dev/null
+node --input-type=module -e "
+  const mod = await import('${BUNDLE_DIR}/services/api/dist/index.js');
+  if (typeof mod.BotCampApiGateway !== 'function' || typeof mod.CloudSyncService !== 'function') {
+    throw new Error('Portable bundle missing BotCampApiGateway or CloudSyncService export');
+  }
+  const gw = new mod.BotCampApiGateway({ autoSeedPlatform: false });
+  const health = await gw.dispatch({ method: 'GET', path: '/healthz' });
+  gw.close();
+  if (health.status !== 200 || !health.body.db_ok) {
+    throw new Error('Portable bundle /healthz check failed');
+  }
+  console.log('Portable bundle smoke test OK:', JSON.stringify({ status: health.status, db_ok: health.body.db_ok }));
+"
+
+echo "==> [4/4] Archiving $TARBALL_FILENAME and updating SHA256SUMS.txt..."
+tar -czf "$TARBALL_PATH" -C "$STAGE_ROOT" "$BUNDLE_BASENAME"
+rm -rf "$STAGE_ROOT"
+
+compute_sha256() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1"
+  else
+    node -e "
+      const crypto = require('node:crypto');
+      const fs = require('node:fs');
+      const h = crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex');
+      console.log(h + '  ' + process.argv[1]);
+    " "$1"
+  fi
+}
+
+(
+  cd "$OUT_DIR"
+  NEW_LINE="$(compute_sha256 "$TARBALL_FILENAME")"
+  if [[ -f "SHA256SUMS.txt" ]]; then
+    grep -v "  ${TARBALL_FILENAME}\$" "SHA256SUMS.txt" > "SHA256SUMS.txt.tmp" || true
+    mv "SHA256SUMS.txt.tmp" "SHA256SUMS.txt"
+  fi
+  echo "$NEW_LINE" >> "SHA256SUMS.txt"
+)
+
+echo "==> Done!"
+ls -lh "$TARBALL_PATH" "$OUT_DIR/SHA256SUMS.txt"
+grep "$TARBALL_FILENAME" "$OUT_DIR/SHA256SUMS.txt"

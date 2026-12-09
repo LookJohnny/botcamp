@@ -1460,6 +1460,7 @@ export interface PostDistributionMeta {
   readonly implicit_criteria: ImplicitMatchCriteria | null;
   readonly consumed_count: number;
   readonly high_value_count: number;
+  readonly circle_admission?: "admitted" | "steward_filtered";
 }
 
 export interface CircleSummaryView {
@@ -1550,4 +1551,51 @@ export interface CreateCircleRequest {
   readonly domain_tags?: readonly string[];
   readonly steward_rules_zh: string;
   readonly steward_display_name?: string;
+}
+
+// ─── v1.0 Multi-Platform Cloud Sync Types ────────────────────────────────────
+
+export interface CloudSyncUpstreamState {
+  readonly configured: boolean;
+  readonly upstream_url: string | null;
+  readonly remote_handle: string | null;
+  readonly auto_sync: boolean;
+  readonly last_pulled_seq: number;
+  readonly last_pushed_seq: number;
+  readonly last_synced_at: string | null;
+  readonly last_error: string | null;
+}
+
+export interface CloudSyncEntityCounts {
+  readonly saved_messages: number;
+  readonly bookmarks: number;
+  readonly custom_bots: number;
+  readonly tasks: number;
+  readonly circles_joined: number;
+}
+
+export interface CloudSyncStatusView {
+  readonly deployment_mode: "saas" | "private";
+  readonly server_instance_id: string;
+  readonly latest_sync_seq: number;
+  readonly actor_handle: string;
+  readonly upstream: CloudSyncUpstreamState;
+  readonly counts: CloudSyncEntityCounts;
+}
+
+export interface CloudSyncReplicateResult {
+  readonly status: CloudSyncStatusView;
+  readonly pulled_items: number;
+  readonly pushed_items: number;
+  readonly synced_at: string;
+}
+
+export interface ConfigureCloudUpstreamInput {
+  readonly upstream_url: string;
+  readonly remote_handle?: string;
+  readonly password?: string;
+  readonly remote_token?: string;
+  readonly auto_sync?: boolean;
+  readonly register_if_missing?: boolean;
+  readonly display_name?: string;
 }

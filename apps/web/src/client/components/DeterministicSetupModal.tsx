@@ -186,6 +186,17 @@ export function DeterministicSetupModal({
     setPairError(null);
   }, [open, snapshot.recommendedStepId, snapshot.readyTools, snapshot.tools]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   // Poll `platformApi.getRunnerPairIntent(pair_id)` every 3s while modal is open & pending
   useEffect(() => {
     if (!open || !pairIntent || pairStatus !== "pending") {

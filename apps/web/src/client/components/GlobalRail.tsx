@@ -2,6 +2,7 @@ import {
   Bot,
   Boxes,
   Check,
+  Cloud,
   Compass,
   Download,
   Inbox,
@@ -14,7 +15,7 @@ import {
   Sun,
   UserPlus,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   ActorView,
   LocalRuntimeInspection,
@@ -50,6 +51,8 @@ export interface GlobalRailProps {
   readonly onOpenRegisterModal: () => void;
   readonly onOpenRunnerControl: () => void;
   readonly onOpenSetupWizard?: () => void;
+  readonly onOpenCloudSync?: () => void;
+  readonly cloudSyncConnected?: boolean;
   readonly onOpenGovernanceExport?: () => void;
   readonly minimalistMode?: boolean;
   readonly reducedMotionHint?: boolean;
@@ -77,6 +80,8 @@ export function GlobalRail({
   onOpenRegisterModal,
   onOpenRunnerControl,
   onOpenSetupWizard,
+  onOpenCloudSync,
+  cloudSyncConnected = false,
   onOpenGovernanceExport,
   minimalistMode = false,
   reducedMotionHint = false,
@@ -84,6 +89,18 @@ export function GlobalRail({
 }: GlobalRailProps) {
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!settingsMenuOpen && !accountMenuOpen) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        setSettingsMenuOpen(false);
+        setAccountMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [settingsMenuOpen, accountMenuOpen]);
   const matchingBadgeCount = matchedScreeningCount + pendingDecisionCount;
 
   const readyRuntimeLabels = localRuntimes
@@ -156,6 +173,7 @@ export function GlobalRail({
           type="button"
           className={`bc-rail-btn ${section === "workspace" ? "active" : ""}`}
           data-testid="rail-workspace"
+          aria-label="待办"
           onClick={() => onSelectSection("workspace")}
           title="对接中心：查看需要你处理的事项与人选"
         >
@@ -419,6 +437,35 @@ export function GlobalRail({
                   <span className="bc-rail-menu-pill">已上手</span>
                 )}
               </button>
+
+              {onOpenCloudSync ? (
+                <button
+                  type="button"
+                  className="bc-rail-menu-item"
+                  data-testid="open-cloud-sync-btn"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenCloudSync();
+                  }}
+                >
+                  <span
+                    className="bc-rail-menu-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  >
+                    <Cloud size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>云端同步与服务器</span>
+                  </span>
+                  <span
+                    className="bc-rail-menu-pill"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                  >
+                    <span
+                      className={`bc-status-dot ${cloudSyncConnected ? "ready" : "missing"}`}
+                    />
+                    {cloudSyncConnected ? "已连接云端" : "本机模式"}
+                  </span>
+                </button>
+              ) : null}
 
               {onOpenGovernanceExport ? (
                 <button

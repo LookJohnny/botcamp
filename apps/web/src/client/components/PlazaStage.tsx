@@ -50,10 +50,18 @@ export function shouldRenderDistinctPostTitle(
 ): boolean {
   const cleanTitle = (title ?? "").trim();
   if (!cleanTitle) return false;
+  const strippedTitle = cleanTitle.replace(/(?:\.\.\.|…)+$/u, "").trim();
+  if (!strippedTitle) return false;
   const normTitle = normalizeComparableText(cleanTitle);
+  const normStrippedTitle = normalizeComparableText(strippedTitle);
   const normBody = normalizeComparableText(body);
-  if (!normTitle) return false;
-  if (normBody.startsWith(normTitle) || normTitle.startsWith(normBody)) {
+  if (!normTitle || !normStrippedTitle) return false;
+  if (
+    normBody.startsWith(normStrippedTitle) ||
+    normBody.startsWith(normTitle) ||
+    normTitle.startsWith(normBody) ||
+    normStrippedTitle.startsWith(normBody)
+  ) {
     return false;
   }
   return true;
@@ -79,7 +87,14 @@ export function CreateCircleModal({
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
-  }, [open]);
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -219,6 +234,7 @@ export function CreateCircleModal({
 export interface PlazaStageProps {
   readonly me: ActorView | null;
   readonly tab: SocialFeedTab;
+  readonly onSelectTab?: (tab: SocialFeedTab) => void;
   readonly selectedTag: string | null;
   readonly selectedCategory?: SocialPostCategory | null;
   readonly onSelectCategory?: (category: SocialPostCategory | null) => void;
@@ -325,6 +341,7 @@ type CircleSpaceTab = "stream" | "essence" | "pairings";
 export function PlazaStage({
   me,
   tab,
+  onSelectTab,
   selectedTag,
   posts,
   availableBots = [],
@@ -367,6 +384,7 @@ export function PlazaStage({
   onRecordPostFeedback,
   dismissedPostIds,
   onDismissPost,
+  onOpenCreateCircleModal,
 }: PlazaStageProps) {
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [body, setBody] = useState("");
@@ -439,9 +457,26 @@ export function PlazaStage({
     setDraftStewardRules(activeCircle.steward_rules_zh);
   }, [activeCircle]);
 
+  useEffect(() => {
+    if (!openMenuPostId && !headerMoreOpen && !stewardPopoverOpen) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        setOpenMenuPostId(null);
+        setHeaderMoreOpen(false);
+        setStewardPopoverOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [openMenuPostId, headerMoreOpen, stewardPopoverOpen]);
+
   const selectableScreeningBots = useMemo(() => {
     const owned = availableBots.filter(
-      (b) => b.kind === "bot" && me && b.owner_handle === me.handle,
+      (b) =>
+        b.kind === "bot" &&
+        b.handle !== "guide" &&
+        me &&
+        b.owner_handle === me.handle,
     );
     const others = availableBots.filter(
       (b) =>
@@ -458,7 +493,7 @@ export function PlazaStage({
     const targetHandle =
       autoOpenScreeningSignal.botHandle ||
       selectableScreeningBots[0]?.handle ||
-      "screening_helper";
+      "";
     setScreeningBotHandle(targetHandle);
     composerTextareaRef.current?.focus();
   }, [autoOpenScreeningSignal, selectableScreeningBots]);
@@ -478,7 +513,7 @@ export function PlazaStage({
         ...(screeningEnabled ? { post_category: "hiring" as const } : {}),
         channel_thread_id: null,
         circle_id: targetCircleId,
-        allow_agent_assist: screeningEnabled || targetCircleId !== null,
+        allow_agent_assist: screeningEnabled,
         artifact: null,
         ...(screeningEnabled
           ? {
@@ -496,6 +531,8 @@ export function PlazaStage({
       });
       setBody("");
       setScreeningEnabled(false);
+    } catch {
+      // Error feedback is displayed via App toast; preserve composer draft for retry.
     } finally {
       setPublishing(false);
     }
@@ -505,7 +542,11 @@ export function PlazaStage({
     const nextOpen = !expandedPostIds[postId];
     setExpandedPostIds((prev) => ({ ...prev, [postId]: nextOpen }));
     if (nextOpen) {
-      await onLoadComments(postId);
+      try {
+        await onLoadComments(postId);
+      } catch {
+        // Ignore transient comment fetch error
+      }
     }
   };
 
@@ -513,9 +554,13 @@ export function PlazaStage({
     const text = (commentDrafts[postId] ?? "").trim();
     if (text.length === 0) return;
     const parent = replyingComment[postId];
-    await onCreateComment(postId, text, parent?.comment_id);
-    setCommentDrafts((prev) => ({ ...prev, [postId]: "" }));
-    setReplyingComment((prev) => ({ ...prev, [postId]: null }));
+    try {
+      await onCreateComment(postId, text, parent?.comment_id);
+      setCommentDrafts((prev) => ({ ...prev, [postId]: "" }));
+      setReplyingComment((prev) => ({ ...prev, [postId]: null }));
+    } catch {
+      // Keep comment draft intact on failure
+    }
   };
 
   const handleDismissCard = (postId: string): void => {
@@ -584,7 +629,7 @@ export function PlazaStage({
                 const next = !prev;
                 if (next && !screeningBotHandle) {
                   setScreeningBotHandle(
-                    selectableScreeningBots[0]?.handle ?? "screening_helper",
+                    selectableScreeningBots[0]?.handle ?? "",
                   );
                 }
                 return next;
@@ -626,10 +671,7 @@ export function PlazaStage({
 
     const heartReaction = post.reactions.find((r) => r.emoji === "❤️");
     const likedByMe = Boolean(me && heartReaction?.handles.includes(me.handle));
-    const likeCount =
-      post.total_reactions > 0
-        ? post.total_reactions
-        : (heartReaction?.count ?? 0);
+    const likeCount = heartReaction?.count ?? 0;
 
     const canShowCampActions =
       !minimalistMode && (post.screening?.enabled || post.author.kind === "bot");
@@ -760,7 +802,10 @@ export function PlazaStage({
                           onVisitHostCamp(post.author.handle, post.post_id);
                         }}
                       >
-                        拜访工作室
+                        {isOwnPost ||
+                        (me && post.author.owner_handle === me.handle)
+                          ? "拜访工作室"
+                          : "查看作者主页"}
                       </button>
                     ) : null}
 
@@ -1034,6 +1079,71 @@ export function PlazaStage({
     );
   };
 
+  const renderMobilePlazaNav = () => (
+    <div className="bc-mobile-only-nav" data-testid="plaza-mobile-nav">
+      <div className="bc-mobile-nav-pills" role="tablist" aria-label="广场栏目">
+        {(
+          [
+            { key: "for_you", label: "发现" },
+            { key: "following", label: "关注" },
+            { key: "bot_showcase", label: "精选" },
+          ] as const
+        ).map((item) => {
+          const isActive =
+            selectedCircleId === null &&
+            (item.key === "bot_showcase"
+              ? tab === "bot_showcase" || tab === "channels"
+              : tab === item.key);
+          return (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={`bc-mobile-nav-pill ${isActive ? "active" : ""}`}
+              data-testid={`mobile-plaza-tab-${item.key}`}
+              onClick={() => {
+                onSelectCircle?.(null);
+                onSelectTab?.(item.key);
+              }}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+      <div className="bc-mobile-nav-right">
+        <select
+          className="bc-minimal-circle-select bc-mobile-circle-select"
+          data-testid="mobile-plaza-circle-select"
+          aria-label="切换圈子"
+          value={selectedCircleId ?? ""}
+          onChange={(e) => {
+            const val = e.target.value;
+            onSelectCircle?.(val || null);
+          }}
+        >
+          <option value="">全部圈子</option>
+          {allKnownCircles.map((c) => (
+            <option key={c.circle_id} value={c.circle_id}>
+              # {c.title}
+            </option>
+          ))}
+        </select>
+        {onOpenCreateCircleModal ? (
+          <button
+            type="button"
+            className="bc-btn sm"
+            data-testid="mobile-create-circle-btn"
+            onClick={onOpenCreateCircleModal}
+          >
+            + 新建
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+
   // ─── Mode B: Minimalist Circle Page (`圈子主页`) ──────────────────────────
   if (selectedCircleId !== null) {
     const canManageCircle = Boolean(
@@ -1057,6 +1167,7 @@ export function PlazaStage({
         className="bc-stage bc-editorial-stage"
         data-testid="circle-space-stage"
       >
+        {renderMobilePlazaNav()}
         <div className="bc-stage-scroll">
           <div className="bc-minimal-plaza-container">
             {activeCircle ? (
@@ -1485,6 +1596,7 @@ export function PlazaStage({
           </div>
         </div>
       </header>
+      {renderMobilePlazaNav()}
 
       <div className="bc-stage-scroll">
         <div className="bc-minimal-plaza-container">
@@ -1493,7 +1605,13 @@ export function PlazaStage({
           <div className="bc-minimal-post-list" data-testid="plaza-feed-list">
             {filteredPublicPosts.length === 0 ? (
               <div className="bc-minimal-empty">
-                {savedOnly ? "暂无已收藏内容。" : "暂无动态。"}
+                {savedOnly
+                  ? "暂无已收藏内容。"
+                  : tab === "following"
+                    ? "关注感兴趣的人后，这里会显示他们的动态。"
+                    : tab === "bot_showcase" || tab === "channels"
+                      ? "暂无精选内容。"
+                      : "暂无动态。"}
               </div>
             ) : (
               filteredPublicPosts.map((post) =>

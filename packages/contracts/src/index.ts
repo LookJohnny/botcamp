@@ -4,6 +4,7 @@ export * from "./capabilities.js";
 export * from "./experience.js";
 export * from "./v07-core.js";
 export * from "./distribution.js";
+export * from "./cloud-sync.js";
 
 export type PackageLayer = "app" | "service" | "package";
 

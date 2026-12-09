@@ -1,4 +1,4 @@
-name: Release macOS Desktop DMG
+name: Release macOS Desktop DMG & Portable Bundle
 
 on:
   push:
@@ -33,33 +33,55 @@ jobs:
       - name: Run quality & clean-room verification
         run: pnpm check
 
-      - name: Build and self-test macOS BotCamp.app + DMG
+      - name: Build and self-test macOS BotCamp.app + DMG (+ Portable Bundle)
         run: |
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             REL_VER="${GITHUB_REF_NAME#v}"
           else
             REL_VER="${{ inputs.version || '1.0.0' }}"
           fi
-          BOTCAMP_RELEASE_VERSION="$REL_VER" bash scripts/build-macos-dmg.sh
+          export BOTCAMP_RELEASE_VERSION="$REL_VER"
+          bash scripts/build-macos-dmg.sh
+          if [[ -f scripts/build-portable-release.sh ]]; then
+            BOTCAMP_SKIP_BUILD=1 bash scripts/build-portable-release.sh
+          fi
+          (
+            cd out/release
+            shopt -s nullglob
+            targets=( *.dmg *.tar.gz )
+            if (( ${#targets[@]} > 0 )); then
+              shasum -a 256 "${targets[@]}" > SHA256SUMS.txt
+            fi
+          )
 
-      - name: Upload DMG artifact
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BotCamp-macos-dmg
+          name: BotCamp-release-bundles
           path: |
             out/release/*.dmg
+            out/release/*.tar.gz
+            out/release/dmg-installer-mockup.png
             out/release/SHA256SUMS.txt
+            scripts/install-cloud-or-cli.sh
 
-      - name: Attach DMG to GitHub Release on tag push
+      - name: Attach DMG & Portable bundles to GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          shopt -s nullglob
           TAG="${GITHUB_REF_NAME}"
+          ASSETS=( out/release/*.dmg out/release/*.tar.gz )
+          if [[ -f scripts/install-cloud-or-cli.sh ]]; then
+            ASSETS+=( scripts/install-cloud-or-cli.sh )
+          fi
+          ASSETS+=( out/release/SHA256SUMS.txt )
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/release/*.dmg out/release/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" out/release/*.dmg out/release/SHA256SUMS.txt \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "BotCamp ${TAG}" \
               --generate-notes
           fi

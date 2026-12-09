@@ -119,7 +119,17 @@ async function probeLocalRuntimes(
   orientDepth: "local" | "account",
 ): Promise<readonly ConnectionInspection[]> {
   const env = buildProbeEnv();
-  const cwd = process.cwd();
+  const preferredCwd = (process.env["BOTCAMP_RUNNER_WORKSPACES_DIR"] ?? "").trim();
+  let cwd = os.tmpdir();
+  if (preferredCwd.length > 0) {
+    try {
+      fs.mkdirSync(preferredCwd, { recursive: true });
+      fs.accessSync(preferredCwd, fs.constants.W_OK);
+      cwd = preferredCwd;
+    } catch {
+      cwd = os.tmpdir();
+    }
+  }
   const adapters = [
     new ControlledOarAdapter({
       runtimeFamily: "codex",
@@ -649,6 +659,11 @@ async function main(): Promise<void> {
 
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
+  if (process.env["BOTCAMP_EXIT_ON_STDIN_EOF"] === "1") {
+    process.stdin.resume();
+    process.stdin.on("end", () => shutdown("SIGTERM"));
+    process.stdin.on("close", () => shutdown("SIGTERM"));
+  }
 }
 
 const invokedEntry = process.argv[1]

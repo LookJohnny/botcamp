@@ -55,7 +55,7 @@ func renderIconPNG(pixelSize: Int, pointSize: Int) -> Data? {
   }
   cg.restoreGState()
 
-  // Subtle warm-stone inner highlight border
+  // Subtle warm-stone inner highlight border + top specular rim for dark-mode & DMG contrast
   let strokeInset = max(0.75, s * 0.004)
   let innerRect = bodyRect.insetBy(dx: strokeInset, dy: strokeInset)
   let innerPath = NSBezierPath(
@@ -64,8 +64,15 @@ func renderIconPNG(pixelSize: Int, pointSize: Int) -> Data? {
     yRadius: max(2.0, radius - strokeInset)
   )
   innerPath.lineWidth = max(1.0, s * 0.008)
-  NSColor(calibratedRed: 0.98, green: 0.976, blue: 0.965, alpha: 0.14).setStroke()
+  NSColor(calibratedRed: 0.98, green: 0.976, blue: 0.965, alpha: 0.16).setStroke()
   innerPath.stroke()
+
+  cg.saveGState()
+  cg.clip(to: CGRect(x: bodyRect.minX, y: bodyRect.midY, width: bodyRect.width, height: bodyRect.height * 0.52))
+  innerPath.lineWidth = max(1.0, s * 0.009)
+  NSColor(calibratedRed: 0.99, green: 0.988, blue: 0.98, alpha: 0.14).setStroke()
+  innerPath.stroke()
+  cg.restoreGState()
 
   // BotCamp 4-point spark emblem (matches GlobalRail SVG brand badge in 24x24 space)
   let mapX: (CGFloat) -> CGFloat = { vx in

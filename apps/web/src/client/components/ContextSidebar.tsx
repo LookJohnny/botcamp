@@ -151,15 +151,26 @@ export const RECRUITMENT_DEMO_TITLE_KEYWORDS: readonly string[] = [
 export function isRecruitmentDemoThread(t: ThreadSummary): boolean {
   if (t.thread_id === "thr_v15_product_showcase") return false;
   if (t.is_saved_messages === true) return false;
-  if (t.is_screening_thread === true || t.screening_session) return true;
-  if (t.thread_id.startsWith("thr_scr_")) return true;
+  if (
+    t.thread_id === "thr_scr_seed_alice_wangshifu" ||
+    t.thread_id === "thr_scr_seed_alice_lijie" ||
+    t.thread_id.startsWith("thr_scr_seed_")
+  ) {
+    return true;
+  }
   if (
     t.thread_kind === "direct" &&
     t.peer_actor?.handle === "zhang_recruit_bot"
   ) {
     return true;
   }
-  return RECRUITMENT_DEMO_TITLE_KEYWORDS.some((kw) => t.title.includes(kw));
+  if (
+    LEGACY_DEMO_THREAD_IDS.has(t.thread_id) &&
+    RECRUITMENT_DEMO_TITLE_KEYWORDS.some((kw) => t.title.includes(kw))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function isLegacyDemoThread(t: ThreadSummary): boolean {
@@ -175,8 +186,14 @@ export function isLegacyDemoThread(t: ThreadSummary): boolean {
   ) {
     return true;
   }
+  // Only fold legacy seeded screening sessions; real user screening threads stay in primary.
   const scr = t.screening_session?.status;
-  if (scr === "mismatched" || scr === "collecting") return true;
+  if (
+    t.thread_id.startsWith("thr_scr_seed_") &&
+    (scr === "mismatched" || scr === "collecting")
+  ) {
+    return true;
+  }
   if (
     t.thread_kind === "channel" &&
     (t.title.includes("周末生活") || t.title.includes("同城招工"))

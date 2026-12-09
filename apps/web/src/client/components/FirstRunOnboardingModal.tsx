@@ -224,6 +224,7 @@ export interface FirstRunSubmitParams {
 export interface FirstRunOnboardingModalProps {
   readonly open: boolean;
   readonly initialStep?: FirstRunStep;
+  readonly hasShowcase?: boolean;
   readonly runnerOnline: boolean;
   readonly localRuntimes: readonly LocalRuntimeInspection[];
   readonly onSkip: () => void;
@@ -615,6 +616,7 @@ function WelcomePreviewCard({
 export function FirstRunOnboardingModal({
   open,
   initialStep = 1,
+  hasShowcase = true,
   runnerOnline,
   localRuntimes,
   onSkip,
@@ -906,14 +908,16 @@ export function FirstRunOnboardingModal({
                     ← 上一步
                   </button>
                   <div className="bc-first-run-footer-right">
-                    <button
-                      type="button"
-                      className="bc-btn"
-                      data-testid="first-run-view-showcase-btn"
-                      onClick={onViewShowcase}
-                    >
-                      直接打开现成双方案成果示例 →
-                    </button>
+                    {hasShowcase ? (
+                      <button
+                        type="button"
+                        className="bc-btn"
+                        data-testid="first-run-view-showcase-btn"
+                        onClick={onViewShowcase}
+                      >
+                        直接打开现成双方案成果示例 →
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="bc-btn primary"
@@ -958,14 +962,25 @@ export function FirstRunOnboardingModal({
                   >
                     ← 回去试做第一件事
                   </button>
-                  <button
-                    type="button"
-                    className="bc-btn primary"
-                    data-testid="first-run-step3-showcase-btn"
-                    onClick={onViewShowcase}
-                  >
-                    打开示例成果亲手试试 →
-                  </button>
+                  {hasShowcase ? (
+                    <button
+                      type="button"
+                      className="bc-btn primary"
+                      data-testid="first-run-step3-showcase-btn"
+                      onClick={onViewShowcase}
+                    >
+                      打开示例成果亲手试试 →
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="bc-btn primary"
+                      data-testid="first-run-step3-showcase-btn"
+                      onClick={() => setStep(2)}
+                    >
+                      开始我的第一件事 →
+                    </button>
+                  )}
                 </footer>
               </section>
             ) : null}

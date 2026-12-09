@@ -197,7 +197,7 @@ export function NewTaskHomeStage({
   const variantCount = showcaseTask?.variant_candidates?.length ?? 0;
   const pendingConfirmCount = showcaseTask?.pending_confirmations?.length ?? 0;
   const showcaseTitle = stripLeadingEmoji(
-    showcaseThread?.title ?? "客户产品介绍与方案协作",
+    showcaseTask?.title || showcaseThread?.title || "客户产品介绍与方案协作",
   );
   const showcaseMeta = [
     variantCount >= 2 ? "方案 A / B 待确认" : null,

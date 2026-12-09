@@ -1,0 +1,24 @@
+{
+  "name": "BotCamp",
+  "short_name": "BotCamp",
+  "description": "BotCamp 是以人为主的 AI 团队协作与工作室平台：在一个界面完成对话、任务派发、成果批注审阅与跨助手协同。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#FAF9F6",
+  "background_color": "#FAF9F6",
+  "icons": [
+    {
+      "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj48cmVjdCB3aWR0aD0iNTEyIiBoZWlnaHQ9IjUxMiIgcng9IjExMiIgZmlsbD0iIzE4MTgxQiIvPjxwYXRoIGQ9Ik0yNTYgOTZjOSA4MiA1NCAxMjcgMTM2IDEzNi04MiA5LTEyNyA1NC0xMzYgMTM2LTktODItNTQtMTI3LTEzNi0xMzYgODItOSAxMjctNTQgMTM2LTEzNloiIGZpbGw9IiNGQUY5RjYiLz48Y2lyY2xlIGN4PSIzODQiIGN5PSIzODQiIHI9IjMyIiBmaWxsPSIjRkFGOUY2IiBvcGFjaXR5PSIwLjU1Ii8+PC9zdmc+",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj48cmVjdCB3aWR0aD0iNTEyIiBoZWlnaHQ9IjUxMiIgcng9IjExMiIgZmlsbD0iIzE4MTgxQiIvPjxwYXRoIGQ9Ik0yNTYgOTZjOSA4MiA1NCAxMjcgMTM2IDEzNi04MiA5LTEyNyA1NC0xMzYgMTM2LTktODItNTQtMTI3LTEzNi0xMzYgODItOSAxMjctNTQgMTM2LTEzNloiIGZpbGw9IiNGQUY5RjYiLz48Y2lyY2xlIGN4PSIzODQiIGN5PSIzODQiIHI9IjMyIiBmaWxsPSIjRkFGOUY2IiBvcGFjaXR5PSIwLjU1Ii8+PC9zdmc+",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

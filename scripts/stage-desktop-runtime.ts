@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -13,6 +14,61 @@ const WORKSPACE_PACKAGES = [
   "task-core",
 ] as const;
 
+function assertMacOsSelfContainedNodeBinary(nodeBinaryPath: string): void {
+  if (process.platform !== "darwin") {
+    return;
+  }
+  const output = execFileSync("otool", ["-L", nodeBinaryPath], {
+    encoding: "utf8",
+  });
+  const lines = output.split(/\r?\n/).slice(1);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const libPath = trimmed.split(" (")[0]?.trim() ?? "";
+    if (
+      libPath &&
+      !libPath.startsWith("/System/Library/") &&
+      !libPath.startsWith("/usr/lib/")
+    ) {
+      throw new Error(
+        `Refusing to bundle non-standalone Node binary (${nodeBinaryPath}): links external dylib "${libPath}". Use an official standalone Node 24 binary.`,
+      );
+    }
+  }
+}
+
+function pruneNonTargetPlatformFiles(rootDir: string): void {
+  const hostArch = process.arch; // e.g. "arm64" or "x64"
+  function walk(dir: string): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (
+          /^(linux|win32|android|freebsd)-(arm64|x64|ia32|arm)/.test(
+            entry.name,
+          ) ||
+          (entry.name === "darwin-x64" && hostArch === "arm64") ||
+          (entry.name === "darwin-arm64" && hostArch === "x64")
+        ) {
+          fs.rmSync(full, { recursive: true, force: true });
+          continue;
+        }
+        walk(full);
+      } else if (entry.isFile() && entry.name === "doom.wasm") {
+        fs.rmSync(full, { force: true });
+      }
+    }
+  }
+  walk(rootDir);
+}
 function copySanitizedPackageJson(srcPkgPath: string, destPkgPath: string): void {
   const raw = JSON.parse(fs.readFileSync(srcPkgPath, "utf8")) as Record<
     string,
@@ -104,7 +160,8 @@ function main(): void {
   fs.mkdirSync(appOut, { recursive: true });
   fs.mkdirSync(runtimeBinOut, { recursive: true });
 
-  // 1. Copy standalone Node 24 runtime binary
+  // 1. Validate & copy standalone Node 24 runtime binary
+  assertMacOsSelfContainedNodeBinary(nodeBinaryPath);
   const destNode = path.join(runtimeBinOut, "node");
   fs.copyFileSync(nodeBinaryPath, destNode);
   fs.chmodSync(destNode, 0o755);
@@ -204,6 +261,7 @@ function main(): void {
       { recursive: true, verbatimSymlinks: true },
     );
   }
+  pruneNonTargetPlatformFiles(pnpmDestRoot);
 
   if (fs.existsSync(oarSymlink)) {
     const oarReal = fs.realpathSync(oarSymlink);

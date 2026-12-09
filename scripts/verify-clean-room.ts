@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   buildDependencyManifest,
+  scanInstalledPackages,
   serializeDependencyManifest,
   type DependencyManifest,
 } from "./generate-dependency-manifest.ts";
@@ -455,15 +456,24 @@ function checkDependenciesAndManifest(
   }
 
   let prodChecked = 0;
+  const hostInstalledIndex = scanInstalledPackages(rootDir);
 
   for (const dep of computedManifest.dependencies) {
-    // Check ALL dependencies (prod and dev) for Raft/FSL/BUSL
+    const depKey = `${dep.name}@${dep.version}`;
+    const hostInstalled = hostInstalledIndex.get(depKey);
+    const effectiveLicense = hostInstalled ? hostInstalled.license : dep.license;
+
+    // Check ALL dependencies (prod and dev, including host-installed platform-optional binaries) for Raft/FSL/BUSL
     for (const pattern of FORBIDDEN_RAFT_PATTERNS) {
-      if (pattern.regex.test(dep.name) || pattern.regex.test(dep.license)) {
+      if (
+        pattern.regex.test(dep.name) ||
+        pattern.regex.test(dep.license) ||
+        pattern.regex.test(effectiveLicense)
+      ) {
         violations.push({
           rule: "raft-restricted-source",
-          file: dep.packageJsonPath ?? "pnpm-lock.yaml",
-          message: `Forbidden restricted dependency or license: ${dep.name}@${dep.version} (${dep.license}) matched "${pattern.label}".`,
+          file: hostInstalled?.packageJsonPath ?? dep.packageJsonPath ?? "pnpm-lock.yaml",
+          message: `Forbidden restricted dependency or license: ${dep.name}@${dep.version} (${effectiveLicense}) matched "${pattern.label}".`,
         });
       }
     }
@@ -474,7 +484,7 @@ function checkDependenciesAndManifest(
 
     prodChecked += 1;
 
-    if (!dep.installed) {
+    if (!dep.installed && !hostInstalled) {
       if (
         dep.license === "PLATFORM_OPTIONAL_NOT_INSTALLED" &&
         dep.optional &&
@@ -490,11 +500,11 @@ function checkDependenciesAndManifest(
       continue;
     }
 
-    if (!isAllowedProductionSpdxExpression(dep.license)) {
+    if (!isAllowedProductionSpdxExpression(effectiveLicense)) {
       violations.push({
         rule: "license-whitelist",
-        file: dep.packageJsonPath ?? manifestRelPath,
-        message: `Disallowed or unknown production dependency license for ${dep.name}@${dep.version}: "${dep.license}".`,
+        file: hostInstalled?.packageJsonPath ?? dep.packageJsonPath ?? manifestRelPath,
+        message: `Disallowed or unknown production dependency license for ${dep.name}@${dep.version}: "${effectiveLicense}".`,
       });
     }
   }

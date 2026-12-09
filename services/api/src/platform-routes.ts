@@ -3,7 +3,11 @@ import {
   redactSensitiveDiagnostics,
   type ConnectionInspection,
 } from "@botcamp/agent-adapter";
-import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
+import {
+  API_ERROR_CODES,
+  BotCampApiError,
+  type SyncDeltaBundle,
+} from "@botcamp/contracts";
 import type { BotOrchestrator } from "./bot-orchestrator.js";
 import type { CloudLlmDriver } from "./cloud-llm-driver.js";
 import {
@@ -251,11 +255,122 @@ function decodeSegment(raw: string | undefined): string {
   }
 }
 
+export const SESSION_COOKIE_NAME = "botcamp_session";
+const SESSION_COOKIE_MAX_AGE_SECONDS = 2_592_000; // 30 days
+
+export function extractSessionCookieToken(
+  cookieHeader: string | undefined,
+): string | null {
+  if (!cookieHeader || cookieHeader.trim().length === 0) {
+    return null;
+  }
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name !== SESSION_COOKIE_NAME) continue;
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (rawVal.length === 0) return null;
+    try {
+      const decoded = decodeURIComponent(rawVal).trim();
+      return decoded.length > 0 ? decoded : null;
+    } catch {
+      return rawVal;
+    }
+  }
+  return null;
+}
+
+export function buildSessionCookieHeader(
+  token: string,
+  reqHeaders?: Readonly<Record<string, string | undefined>>,
+): string {
+  const isHttps =
+    reqHeaders?.["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() ===
+    "https";
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${String(SESSION_COOKIE_MAX_AGE_SECONDS)}${isHttps ? "; Secure" : ""}`;
+}
+
+export function buildClearSessionCookieHeader(
+  reqHeaders?: Readonly<Record<string, string | undefined>>,
+): string {
+  const isHttps =
+    reqHeaders?.["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() ===
+    "https";
+  return `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${isHttps ? "; Secure" : ""}`;
+}
+
+/**
+ * CSRF protection for cookie-authenticated requests:
+ * - Safe methods (`GET`, `HEAD`) are always permitted to fall back to `botcamp_session`.
+ * - Mutating methods (`POST`, `PUT`, `PATCH`, `DELETE`) permit cookie fallback ONLY when
+ *   `Sec-Fetch-Site` is `same-origin` or `none` (when present) AND `Origin` (when present)
+ *   matches the target `Host` (`x-forwarded-host` / `host`).
+ */
+export function isCookieAuthAllowedForRequest(
+  method: string,
+  headers: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const upper = method.toUpperCase();
+  if (upper === "GET" || upper === "HEAD") {
+    return true;
+  }
+
+  const secFetchSite = headers["sec-fetch-site"]?.trim().toLowerCase();
+  if (
+    secFetchSite &&
+    secFetchSite !== "same-origin" &&
+    secFetchSite !== "none"
+  ) {
+    return false;
+  }
+
+  const requestHost = (
+    headers["x-forwarded-host"]?.split(",")[0] ??
+    headers["host"] ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+
+  const origin = headers["origin"]?.trim();
+  if (origin !== undefined && origin.length > 0) {
+    if (origin.toLowerCase() === "null") {
+      return false;
+    }
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (requestHost.length > 0) {
+        return originHost === requestHost;
+      }
+      return secFetchSite === "same-origin";
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = headers["referer"]?.trim();
+  if (referer && requestHost.length > 0) {
+    try {
+      const refererHost = new URL(referer).host.toLowerCase();
+      if (refererHost !== requestHost) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function resolvePlatformActor(params: {
   readonly ctx: PlatformRouteContext;
   readonly headers: Readonly<Record<string, string | undefined>>;
   readonly bearerToken: string | null;
   readonly searchParams?: URLSearchParams;
+  readonly method?: string;
 }): PublicActorView {
   const queryToken = params.searchParams?.get("token")?.trim() || null;
   const effectiveToken = params.bearerToken ?? queryToken;
@@ -270,6 +385,24 @@ export function resolvePlatformActor(params: {
       );
     }
     return actor;
+  }
+
+  const cookieToken = extractSessionCookieToken(params.headers["cookie"]);
+  if (
+    cookieToken !== null &&
+    isCookieAuthAllowedForRequest(params.method ?? "GET", params.headers)
+  ) {
+    const cookieActor = params.ctx.store.resolveActorBySessionToken(cookieToken);
+    if (cookieActor) {
+      return cookieActor;
+    }
+    if (!params.ctx.allowDevImpersonation) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.UNAUTHORIZED,
+        401,
+        "Invalid or expired platform session cookie.",
+      );
+    }
   }
 
   // Fail-closed in production / disableDemoSeed mode: strictly reject x-actor-handle, ?handle=, and demo fallback!
@@ -471,6 +604,22 @@ export async function handlePlatformRoute(
   ctx: PlatformRouteContext,
 ): Promise<PlatformRouteResponse | null> {
   const { method, pathname, searchParams, headers, bearerToken } = req;
+
+  if (method === "GET" && (pathname === "/healthz" || pathname === "/readyz")) {
+    const dbOk = ctx.store.pingDatabase();
+    return {
+      status: dbOk ? 200 : 503,
+      body: Object.freeze({
+        status: dbOk ? "ok" : "unavailable",
+        ok: dbOk,
+        ready: dbOk,
+        db_ok: dbOk,
+        deployment_mode: ctx.store.deploymentMode,
+        server_instance_id: ctx.store.cloudSync.getServerInstanceId(),
+      }),
+    };
+  }
+
   if (!pathname.startsWith("/v1/platform/")) {
     return null;
   }
@@ -480,7 +629,10 @@ export async function handlePlatformRoute(
   if (method === "GET" && pathname === "/v1/platform/auth/accounts") {
     if (!ctx.allowDevImpersonation) {
       const queryToken = searchParams.get("token")?.trim() || null;
-      const effectiveToken = bearerToken ?? queryToken;
+      const cookieToken = isCookieAuthAllowedForRequest(method, headers)
+        ? extractSessionCookieToken(headers["cookie"])
+        : null;
+      const effectiveToken = bearerToken ?? queryToken ?? cookieToken;
       if (
         effectiveToken === null ||
         !ctx.store.resolveActorBySessionToken(effectiveToken)
@@ -533,7 +685,13 @@ export async function handlePlatformRoute(
       }),
     });
 
-    return { status: 201, body: result };
+    return {
+      status: 201,
+      headers: Object.freeze({
+        "set-cookie": buildSessionCookieHeader(result.session_token, headers),
+      }),
+      body: result,
+    };
   }
 
   if (method === "POST" && pathname === "/v1/platform/auth/login") {
@@ -544,7 +702,31 @@ export async function handlePlatformRoute(
       handle,
       ...(password !== undefined ? { password } : {}),
     });
-    return { status: 200, body: result };
+    return {
+      status: 200,
+      headers: Object.freeze({
+        "set-cookie": buildSessionCookieHeader(result.session_token, headers),
+      }),
+      body: result,
+    };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/auth/logout") {
+    const cookieToken = isCookieAuthAllowedForRequest(method, headers)
+      ? extractSessionCookieToken(headers["cookie"])
+      : null;
+    const tokenToRevoke = bearerToken ?? cookieToken;
+    const revoked =
+      tokenToRevoke !== null
+        ? ctx.store.revokeSessionToken(tokenToRevoke)
+        : false;
+    return {
+      status: 200,
+      headers: Object.freeze({
+        "set-cookie": buildClearSessionCookieHeader(headers),
+      }),
+      body: Object.freeze({ ok: true, revoked }),
+    };
   }
 
   // Public / optionally authenticated share resolution (`GET /v1/platform/shares/:token`)
@@ -555,7 +737,10 @@ export async function handlePlatformRoute(
     const shareToken = decodeSegment(shareResolveMatch[1]);
     let viewer: PublicActorView | null = null;
     const queryToken = searchParams.get("token")?.trim() || null;
-    const effectiveToken = bearerToken ?? queryToken;
+    const cookieToken = isCookieAuthAllowedForRequest(method, headers)
+      ? extractSessionCookieToken(headers["cookie"])
+      : null;
+    const effectiveToken = bearerToken ?? queryToken ?? cookieToken;
     const explicitHandle =
       headers["x-actor-handle"]?.trim() ||
       searchParams.get("handle")?.trim() ||
@@ -566,6 +751,7 @@ export async function handlePlatformRoute(
         headers,
         bearerToken,
         searchParams,
+        method,
       });
     }
     const viewerSpaceIds = viewer
@@ -598,6 +784,7 @@ export async function handlePlatformRoute(
     headers,
     bearerToken,
     searchParams,
+    method,
   });
 
   // Non-streaming snapshot fallback if `/v1/platform/events` is invoked via dispatch()
@@ -1263,6 +1450,7 @@ export async function handlePlatformRoute(
       threadId,
       actorId: me.actor_id,
       handles: [me.handle],
+      selfSubscribeOnly: true,
     });
     return {
       status: 200,
@@ -2383,7 +2571,9 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "social.post.updated",
       actorHandle: me.handle,
-      targetActorIds: null,
+      targetActorIds: ctx.store.getSocialPostEventTargetActorIdsByPostId(
+        res.post.post_id,
+      ),
       payload: Object.freeze({
         post_id: res.post.post_id,
         update_kind: "forward",
@@ -2858,10 +3048,18 @@ export async function handlePlatformRoute(
     if (threadId !== null) {
       ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
     }
-    const rawBotHandle =
+    const explicitBotHandle =
       asOptionalString(payload["assigned_bot_handle"])?.trim().replace(/^@+/, "") ||
-      asOptionalString(payload["bot_handle"])?.trim().replace(/^@+/, "") ||
+      asOptionalString(payload["bot_handle"])?.trim().replace(/^@+/, "");
+    const defaultBotHandle =
+      ctx.store.resolveActorByHandle("agy_coder")?.handle ??
+      ctx.store
+        .listBotActors()
+        .find((b) => b.owner_handle === me.handle)?.handle ??
+      ctx.store.resolveActorByHandle("doc_helper")?.handle ??
+      ctx.store.listBotActors()[0]?.handle ??
       "agy_coder";
+    const rawBotHandle = explicitBotHandle || defaultBotHandle;
     const botActor = ctx.store.resolveActorByHandle(rawBotHandle);
     if (!botActor) {
       throw new BotCampApiError(
@@ -4744,6 +4942,18 @@ export async function handlePlatformRoute(
         `Account "@${bot.handle}" is not a Bot villager.`,
       );
     }
+    const seededShowcaseHandles = new Set(["laozhang_hr", "suqing_desk"]);
+    if (
+      bot.owner_handle &&
+      bot.owner_handle !== me.handle &&
+      !seededShowcaseHandles.has(bot.handle)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `You cannot dispatch another user's Bot "@${bot.handle}".`,
+      );
+    }
 
     const rawZone = payload["zone"];
     const validDemoActivities = new Set<CampActivityKind>([
@@ -6352,6 +6562,12 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
     const taskId = asOptionalString(payload["task_id"])?.trim() ?? "";
     const threadId = asOptionalString(payload["thread_id"])?.trim() || null;
+    if (threadId !== null) {
+      ctx.store.assertActorCanAccessHandoffThreadIfPresent(threadId, me.actor_id);
+    }
+    if (taskId.length > 0) {
+      ctx.store.assertActorCanAccessHandoffTaskIfPresent(taskId, me.actor_id);
+    }
 
     const resolveActorRef = (
       idField: string,
@@ -7070,6 +7286,90 @@ export async function handlePlatformRoute(
     };
   }
 
+  // ─── Multi-Platform Cloud Sync Engine (`/v1/platform/sync/*`) ────────────
+
+  if (method === "GET" && pathname === "/v1/platform/sync/status") {
+    return {
+      status: 200,
+      body: ctx.store.cloudSync.getStatus(me.actor_id),
+    };
+  }
+
+  if (method === "GET" && pathname === "/v1/platform/sync/pull") {
+    const rawSince = searchParams.get("since_seq")?.trim();
+    const sinceSeq =
+      rawSince && /^\d+$/.test(rawSince) ? Number.parseInt(rawSince, 10) : 0;
+    const rawLimit = searchParams.get("limit")?.trim();
+    const limit =
+      rawLimit && /^\d+$/.test(rawLimit) ? Number.parseInt(rawLimit, 10) : 200;
+    return {
+      status: 200,
+      body: ctx.store.cloudSync.pullDelta(me.actor_id, sinceSeq, limit),
+    };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/sync/push") {
+    const payload = asObject(req.body);
+    const clientDeviceId =
+      asOptionalString(payload["client_device_id"]) ??
+      headers["x-client-device-id"] ??
+      "";
+    const idempotencyKey =
+      asOptionalString(payload["idempotency_key"]) ??
+      headers["idempotency-key"] ??
+      "";
+    const result = ctx.store.cloudSync.pushDelta(me.actor_id, {
+      client_device_id: clientDeviceId,
+      idempotency_key: idempotencyKey,
+      bundle: payload["bundle"] as SyncDeltaBundle,
+    });
+    return { status: 200, body: result };
+  }
+
+  if (
+    (method === "PUT" || method === "POST") &&
+    pathname === "/v1/platform/sync/upstream"
+  ) {
+    const payload = asObject(req.body);
+    const upstreamUrl = asOptionalString(payload["upstream_url"]) ?? "";
+    const remoteHandle =
+      asOptionalString(payload["remote_handle"]) ??
+      asOptionalString(payload["handle"]);
+    const password = asOptionalString(payload["password"]);
+    const remoteToken =
+      asOptionalString(payload["remote_token"]) ??
+      asOptionalString(payload["token"]) ??
+      asOptionalString(payload["access_token"]);
+    const registerIfMissing = asOptionalBoolean(payload["register_if_missing"]);
+    const displayName = asOptionalString(payload["display_name"]);
+    const autoSync = asOptionalBoolean(payload["auto_sync"]);
+
+    const status = await ctx.store.cloudSync.configureUpstream(me.actor_id, {
+      upstream_url: upstreamUrl,
+      ...(remoteHandle !== undefined ? { remote_handle: remoteHandle } : {}),
+      ...(password !== undefined ? { password } : {}),
+      ...(remoteToken !== undefined ? { remote_token: remoteToken } : {}),
+      ...(registerIfMissing !== undefined
+        ? { register_if_missing: registerIfMissing }
+        : {}),
+      ...(displayName !== undefined ? { display_name: displayName } : {}),
+      ...(autoSync !== undefined ? { auto_sync: autoSync } : {}),
+    });
+    return { status: 200, body: status };
+  }
+
+  if (method === "DELETE" && pathname === "/v1/platform/sync/upstream") {
+    return {
+      status: 200,
+      body: ctx.store.cloudSync.removeUpstream(me.actor_id),
+    };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/sync/replicate-now") {
+    const result = await ctx.store.cloudSync.replicateWithUpstream(me.actor_id);
+    return { status: 200, body: result };
+  }
+
   if (method === "GET" && pathname === "/v1/platform/account/export") {
     // BC05 + BC10 + BC11 Invariant: Always-allowed full personal JSON data export,
     // even when quota_exhausted, downgraded, trial-expired, canceled, or private self-hosted!
@@ -7119,6 +7419,7 @@ export function handlePlatformSseHttpRequest(params: {
       headers: normalizedHeaders,
       bearerToken,
       searchParams: parsedUrl.searchParams,
+      method: "GET",
     });
 
     const rawSince =

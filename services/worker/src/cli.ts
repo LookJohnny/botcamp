@@ -113,6 +113,11 @@ function main(): void {
 
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
+  if (process.env["BOTCAMP_EXIT_ON_STDIN_EOF"] === "1") {
+    process.stdin.resume();
+    process.stdin.on("end", () => shutdown("SIGTERM"));
+    process.stdin.on("close", () => shutdown("SIGTERM"));
+  }
 }
 
 const invokedEntry = process.argv[1]

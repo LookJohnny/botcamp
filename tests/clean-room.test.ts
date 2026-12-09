@@ -3,7 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { writeDependencyManifest } from "../scripts/generate-dependency-manifest.ts";
+import {
+  buildDependencyManifest,
+  serializeDependencyManifest,
+  writeDependencyManifest,
+} from "../scripts/generate-dependency-manifest.ts";
 import {
   isAllowedProductionSpdxExpression,
   verifyCleanRoom,
@@ -313,5 +317,109 @@ describe("clean-room & safety static gate", () => {
     const cli = runVerifyCli(fixture);
     expect(cli.status).not.toBe(0);
     expect(cli.stderr).toContain("[forbidden-permission-bypass]");
+  });
+
+  it("produces byte-identical dependency manifests across macOS/Linux/Windows platform-optional packages and CRLF/LF lockfiles", () => {
+    const createPlatformVariantFixture = (params: {
+      readonly installedOptionalPkg: "@esbuild/darwin-arm64" | "@esbuild/linux-x64";
+      readonly lineEnding: "\n" | "\r\n";
+    }): string => {
+      const dir = createCleanFixtureRepo();
+      const lockLines = [
+        "lockfileVersion: '9.0'",
+        "importers:",
+        "  packages/oar-host:",
+        "    dependencies:",
+        "      safe-runtime-dep:",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
+        "    optionalDependencies:",
+        "      '@esbuild/darwin-arm64':",
+        "        specifier: 0.25.0",
+        "        version: 0.25.0",
+        "      '@esbuild/linux-x64':",
+        "        specifier: 0.25.0",
+        "        version: 0.25.0",
+        "      '@esbuild/win32-x64':",
+        "        specifier: 0.25.0",
+        "        version: 0.25.0",
+        "packages:",
+        "  safe-runtime-dep@1.0.0:",
+        "    resolution: {integrity: sha512-c2FmZS1ydW50aW1lLWRlcA==}",
+        "  '@esbuild/darwin-arm64@0.25.0':",
+        "    resolution: {integrity: sha512-ZGFyd2luLWFybTY0}",
+        "    os: [darwin]",
+        "    cpu: [arm64]",
+        "  '@esbuild/linux-x64@0.25.0':",
+        "    resolution: {integrity: sha512-bGludXgteDY0}",
+        "    os: [linux]",
+        "    cpu: [x64]",
+        "  '@esbuild/win32-x64@0.25.0':",
+        "    resolution: {integrity: sha512-d2luMzIteDY0}",
+        "    os: [win32]",
+        "    cpu: [x64]",
+        "snapshots:",
+        "  safe-runtime-dep@1.0.0: {}",
+        "  '@esbuild/darwin-arm64@0.25.0':",
+        "    optional: true",
+        "  '@esbuild/linux-x64@0.25.0':",
+        "    optional: true",
+        "  '@esbuild/win32-x64@0.25.0':",
+        "    optional: true",
+        "",
+      ];
+      fs.writeFileSync(
+        path.join(dir, "pnpm-lock.yaml"),
+        lockLines.join(params.lineEnding),
+      );
+
+      const [scope, pkgName] = params.installedOptionalPkg.split("/");
+      const optDir = path.join(dir, "node_modules", scope as string, pkgName as string);
+      fs.mkdirSync(optDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(optDir, "package.json"),
+        JSON.stringify(
+          {
+            name: params.installedOptionalPkg,
+            version: "0.25.0",
+            license: "MIT",
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+      fs.writeFileSync(path.join(optDir, "LICENSE"), "MIT License\n");
+      return dir;
+    };
+
+    const darwinFixture = createPlatformVariantFixture({
+      installedOptionalPkg: "@esbuild/darwin-arm64",
+      lineEnding: "\n",
+    });
+    const linuxFixture = createPlatformVariantFixture({
+      installedOptionalPkg: "@esbuild/linux-x64",
+      lineEnding: "\r\n",
+    });
+
+    const darwinManifest = buildDependencyManifest(darwinFixture);
+    const linuxManifest = buildDependencyManifest(linuxFixture);
+
+    const darwinSerialized = serializeDependencyManifest(darwinManifest);
+    const linuxSerialized = serializeDependencyManifest(linuxManifest);
+
+    expect(darwinSerialized).toBe(linuxSerialized);
+    expect(darwinManifest.summary.platformSkippedOptionalPackages).toBe(3);
+    expect(darwinManifest.summary.installedPackages).toBe(1);
+
+    // Committing the manifest generated on macOS must pass clean-room verification on Linux with zero drift
+    fs.mkdirSync(path.join(linuxFixture, "third-party"), { recursive: true });
+    fs.writeFileSync(
+      path.join(linuxFixture, "third-party", "dependency-manifest.json"),
+      darwinSerialized,
+      "utf8",
+    );
+    const crossOsReport = verifyCleanRoom(linuxFixture);
+    expect(crossOsReport.violations).toEqual([]);
+    expect(crossOsReport.ok).toBe(true);
   });
 });

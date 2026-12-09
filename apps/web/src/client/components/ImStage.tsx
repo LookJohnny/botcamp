@@ -1583,8 +1583,8 @@ export function ImStage({
         />
       ) : null}
 
-      {/* Interactive 3-Step Onboarding Card for @guide */}
-      {isGuideDirectThread ? (
+      {/* Interactive 3-Step Onboarding Card for @guide (hidden once onboarding is completed) */}
+      {isGuideDirectThread && !onboardingState?.is_all_completed ? (
         <section
           className="bc-guide-onboarding-card"
           data-testid="guide-onboarding-card"
@@ -1699,7 +1699,7 @@ export function ImStage({
                   onClick={() => {
                     onChangeDraft(
                       thread.thread_id,
-                      "帮我建一个招工厂大锅饭厨师的初筛助理，叫张叔招工小帮手，月子餐和纯学徒不要，问清哪天能试菜",
+                      "帮我建一个需求对接与预约接待助理，优先核清合作范围和交付时间，明显不符礼貌婉拒",
                     );
                     textareaRef.current?.focus();
                   }}
@@ -2759,7 +2759,7 @@ export function ImStage({
               rows={1}
               placeholder={
                 isGuideDirectThread
-                  ? "直接打字问引导助手，或说“帮我建个招大锅饭厨师的助理”..."
+                  ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
                   : screeningSession
                     ? screeningSession.status === "handed_off"
                       ? "已转入真人直聊，直接发消息沟通细节..."

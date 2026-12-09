@@ -374,6 +374,7 @@ export function WorkspaceStage({
                           <Avatar
                             hue={peer.avatar_hue}
                             emoji={peer.avatar_emoji}
+                            label={peer.display_name}
                             size={44}
                             kind={peer.kind}
                             onlineState={peer.online_state}
@@ -409,10 +410,8 @@ export function WorkspaceStage({
                                     width: 24,
                                     height: 24,
                                     borderRadius: "50%",
-                                    background:
-                                      "linear-gradient(145deg, #fffdf6, #eef7ea)",
-                                    border:
-                                      "1px solid rgba(92, 168, 122, 0.42)",
+                                    background: "var(--bg-elevated)",
+                                    border: "1px solid var(--border-subtle)",
                                     display: "inline-flex",
                                     alignItems: "center",
                                     justifyContent: "center",
@@ -662,8 +661,8 @@ export function WorkspaceStage({
                                 fontWeight: 700,
                                 color:
                                   coachFeedback.kind === "ok"
-                                    ? "#1f6a3a"
-                                    : "#b91c1c",
+                                    ? "var(--accent-green)"
+                                    : "var(--accent-rose)",
                               }}
                             >
                               {coachFeedback.text}
@@ -713,6 +712,7 @@ export function WorkspaceStage({
                       <Avatar
                         hue={task.assigned_bot.avatar_hue}
                         emoji={task.assigned_bot.avatar_emoji}
+                        label={task.assigned_bot.display_name}
                         size={40}
                         kind="bot"
                         villager={minimalistMode ? null : task.assigned_bot.villager}

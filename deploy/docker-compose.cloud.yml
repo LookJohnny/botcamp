@@ -1,0 +1,86 @@
+# BotCamp 1-Command Public Cloud Server Deployment (Zero External Postgres Required)
+#
+# Stack:
+#   - api    : BotCamp API Gateway, Cloud Sync Engine & Web/PWA Server (durable SQLite WAL volume)
+#   - worker : Background staging/artifact lifecycle GC worker
+#   - caddy  : Automatic HTTPS reverse proxy with unbuffered SSE streaming (`flush_interval -1`)
+#
+# Quick Start (on any VPS / Cloud VM with Docker Compose v2):
+#   BOTCAMP_DOMAIN=cloud.yourdomain.com docker compose -f deploy/docker-compose.cloud.yml up -d --build
+#
+# Plain HTTP testing (no domain required):
+#   docker compose -f deploy/docker-compose.cloud.yml up -d --build
+
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["node", "services/api/dist/cli.js"]
+    restart: unless-stopped
+    expose:
+      - "4020"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4020"
+      BOTCAMP_DEPLOYMENT_MODE: saas
+      BOTCAMP_PUBLIC_DIRECTORY_ENABLED: "true"
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
+      BOTCAMP_CORS_ORIGINS: ${BOTCAMP_CORS_ORIGINS:-}
+      BOTCAMP_BILLING_WEBHOOK_SECRET: ${BOTCAMP_BILLING_WEBHOOK_SECRET:-}
+    volumes:
+      - botcamp_cloud_data:/app/.botcamp-data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4020/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["node", "services/worker/dist/cli.js"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      BOTCAMP_DEPLOYMENT_MODE: saas
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      BOTCAMP_WORKER_SWEEP_MS: ${BOTCAMP_WORKER_SWEEP_MS:-15000}
+    volumes:
+      - botcamp_cloud_data:/app/.botcamp-data
+    depends_on:
+      api:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${BOTCAMP_HTTP_PORT:-80}:80"
+      - "${BOTCAMP_HTTPS_PORT:-443}:443"
+      - "${BOTCAMP_HTTPS_PORT:-443}:443/udp"
+    environment:
+      BOTCAMP_DOMAIN: ${BOTCAMP_DOMAIN:-:80}
+      CADDY_EMAIL: ${CADDY_EMAIL:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - botcamp_caddy_data:/data
+      - botcamp_caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  botcamp_cloud_data:
+  botcamp_caddy_data:
+  botcamp_caddy_config:

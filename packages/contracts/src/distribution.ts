@@ -75,6 +75,7 @@ export interface PostDistributionMeta {
   readonly implicit_criteria: ImplicitMatchCriteria | null;
   readonly consumed_count: number;
   readonly high_value_count: number;
+  readonly circle_admission?: CircleAdmissionStatus;
 }
 
 export interface CircleSummaryView {

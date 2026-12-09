@@ -1,7 +1,106 @@
 import Cocoa
+import CryptoKit
 import Darwin
 import Security
 import WebKit
+
+private let MAX_LOG_FILE_BYTES: UInt64 = 5 * 1024 * 1024
+
+struct DesktopConfig: Codable, Equatable {
+  var remoteServerURL: String?
+}
+
+private func desktopConfigFileURL(in dataDir: URL) -> URL {
+  dataDir.appendingPathComponent("desktop-config.json")
+}
+
+private func normalizeRemoteServerURL(_ raw: String?) -> URL? {
+  guard let rawText = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !rawText.isEmpty else {
+    return nil
+  }
+
+  var candidate = rawText
+  if !candidate.contains("://") {
+    let lower = candidate.lowercased()
+    if lower.hasPrefix("127.0.0.1") || lower.hasPrefix("localhost") {
+      candidate = "http://\(candidate)"
+    } else {
+      candidate = "https://\(candidate)"
+    }
+  }
+
+  while candidate.hasSuffix("/") {
+    candidate.removeLast()
+  }
+
+  guard var comps = URLComponents(string: candidate),
+        let scheme = comps.scheme?.lowercased(),
+        (scheme == "http" || scheme == "https"),
+        let host = comps.host,
+        !host.isEmpty,
+        comps.user == nil,
+        comps.password == nil else {
+    return nil
+  }
+
+  comps.fragment = nil
+  comps.query = nil
+  if comps.path == "/" {
+    comps.path = ""
+  }
+  return comps.url
+}
+
+private func formatServerHostLabel(_ url: URL) -> String {
+  let host = url.host ?? url.absoluteString
+  if let port = url.port {
+    let scheme = url.scheme?.lowercased() ?? "https"
+    let isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+    if !isDefaultPort {
+      return "\(host):\(port)"
+    }
+  }
+  return host
+}
+
+private func shortOriginKey(for url: URL?) -> String {
+  guard let remote = url else { return "local" }
+  let canonical = "\(remote.scheme?.lowercased() ?? "https")://\(remote.host?.lowercased() ?? ""):\(remote.port ?? 0)"
+  let digest = SHA256.hash(data: Data(canonical.utf8))
+  return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+}
+
+private func loadDesktopConfig(in dataDir: URL) -> DesktopConfig {
+  if let envOverride = ProcessInfo.processInfo.environment["BOTCAMP_REMOTE_SERVER_URL"],
+     let validEnvURL = normalizeRemoteServerURL(envOverride) {
+    return DesktopConfig(remoteServerURL: validEnvURL.absoluteString)
+  }
+
+  let url = desktopConfigFileURL(in: dataDir)
+  guard let data = try? Data(contentsOf: url),
+        let decoded = try? JSONDecoder().decode(DesktopConfig.self, from: data) else {
+    return DesktopConfig(remoteServerURL: nil)
+  }
+  if let normalized = normalizeRemoteServerURL(decoded.remoteServerURL) {
+    return DesktopConfig(remoteServerURL: normalized.absoluteString)
+  }
+  return DesktopConfig(remoteServerURL: nil)
+}
+
+private func saveDesktopConfig(_ config: DesktopConfig, in dataDir: URL) throws {
+  try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+  var sanitized = DesktopConfig(remoteServerURL: nil)
+  if let normalized = normalizeRemoteServerURL(config.remoteServerURL) {
+    sanitized.remoteServerURL = normalized.absoluteString
+  }
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+  let data = try encoder.encode(sanitized)
+  let fileURL = desktopConfigFileURL(in: dataDir)
+  try data.write(to: fileURL, options: .atomic)
+  try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+}
 
 private func isLoopbackPortOccupied(_ port: UInt16) -> Bool {
   let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -68,6 +167,18 @@ private func resolveDataDirectory() -> URL {
   return base.appendingPathComponent("BotCamp", isDirectory: true)
 }
 
+private func acquireSingleInstanceLock(in dataDir: URL) -> Int32? {
+  try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+  let lockPath = dataDir.appendingPathComponent("desktop.lock").path
+  let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+  if fd < 0 { return nil }
+  if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+    close(fd)
+    return nil
+  }
+  return fd
+}
+
 private func loadOrCreateDesktopRunnerSecret(in dataDir: URL) throws -> String {
   let secretURL = dataDir.appendingPathComponent("desktop-runner.secret")
   if let existing = try? String(contentsOf: secretURL, encoding: .utf8)
@@ -90,17 +201,42 @@ private func loadOrCreateDesktopRunnerSecret(in dataDir: URL) throws -> String {
   return token
 }
 
+private func synchronousGet(url: URL) -> (Data, HTTPURLResponse)? {
+  let sem = DispatchSemaphore(value: 0)
+  var result: (Data, HTTPURLResponse)?
+  var req = URLRequest(url: url)
+  req.timeoutInterval = 1.5
+  let session = URLSession(configuration: .ephemeral)
+  defer { session.finishTasksAndInvalidate() }
+  let task = session.dataTask(with: req) { data, response, _ in
+    if let d = data, let http = response as? HTTPURLResponse {
+      result = (d, http)
+    }
+    sem.signal()
+  }
+  task.resume()
+  _ = sem.wait(timeout: .now() + 2.0)
+  return result
+}
+
 final class RuntimeSupervisor {
   let port: UInt16
   let dataDir: URL
-  let baseURL: URL
+  let localBaseURL: URL
+  let remoteServerURL: URL?
+  var activeWorkspaceURL: URL {
+    remoteServerURL ?? localBaseURL
+  }
+
   private var children: [Process] = []
   private var logHandles: [FileHandle] = []
+  private var stdinPipes: [Pipe] = []
 
-  init() throws {
+  init(remoteServerURL: URL? = nil) throws {
     self.port = chooseAvailableLoopbackPort(preferred: 4020)
     self.dataDir = resolveDataDirectory()
-    self.baseURL = URL(string: "http://127.0.0.1:\(self.port)")!
+    self.localBaseURL = URL(string: "http://127.0.0.1:\(self.port)")!
+    self.remoteServerURL = remoteServerURL
 
     let fm = FileManager.default
     let logsDir = dataDir.appendingPathComponent("logs", isDirectory: true)
@@ -149,33 +285,73 @@ final class RuntimeSupervisor {
     var seen = Set<String>()
     env["PATH"] = mergedPath.filter { seen.insert($0).inserted }.joined(separator: ":")
 
-    env["HOST"] = "127.0.0.1"
-    env["PORT"] = String(port)
-    env["BOTCAMP_API_PORT"] = String(port)
-    env["BOTCAMP_API_URL"] = baseURL.absoluteString
-    env["BOTCAMP_PLATFORM_DB_PATH"] = dataDir.appendingPathComponent("platform.sqlite").path
-    env["BOTCAMP_RUNNER_DB_PATH"] = dataDir.appendingPathComponent("runner-ledger.sqlite").path
-    env["BOTCAMP_RUNNER_PAIR_FILE"] = dataDir.appendingPathComponent("runner-device.json").path
     env["BOTCAMP_RUNNER_WORKSPACES_DIR"] = dataDir.appendingPathComponent("workspaces").path
     env["BOTCAMP_RUNNER_PORT"] = "0"
     env["BOTCAMP_DEVICE_ID"] = "macos_desktop_runner"
     env["BOTCAMP_DEVICE_CREDENTIAL"] = secret
+    env["BOTCAMP_EXIT_ON_STDIN_EOF"] = "1"
 
-    try spawnNodeService(
+    if let remoteURL = remoteServerURL {
+      // Hybrid Cloud Mode: WKWebView connects directly to remote Cloud Server while
+      // embedded local Runner connects to BOTCAMP_API_URL = remoteURL so local Mac
+      // assistants can pair and execute jobs for the user's Cloud account.
+      let originHash = shortOriginKey(for: remoteURL)
+      env["BOTCAMP_API_URL"] = remoteURL.absoluteString
+      env["BOTCAMP_RUNNER_DB_PATH"] = dataDir.appendingPathComponent("runner-ledger-\(originHash).sqlite").path
+      env["BOTCAMP_RUNNER_PAIR_FILE"] = dataDir.appendingPathComponent("runner-device-\(originHash).json").path
+
+      _ = try spawnNodeService(
+        name: "runner",
+        nodeBin: nodeBin,
+        appDir: appDir,
+        scriptRelPath: "apps/runner/dist/cli.js",
+        env: env
+      )
+      return
+    }
+
+    // Default Local Workstation Mode: run embedded API + Worker + Runner on 127.0.0.1:<port>
+    // (supports full offline operation AND bidirectional /v1/platform/sync/* cloud replication)
+    env["HOST"] = "127.0.0.1"
+    env["PORT"] = String(port)
+    env["BOTCAMP_API_PORT"] = String(port)
+    env["BOTCAMP_API_URL"] = localBaseURL.absoluteString
+    env["BOTCAMP_PLATFORM_DB_PATH"] = dataDir.appendingPathComponent("platform.sqlite").path
+    env["BOTCAMP_RUNNER_DB_PATH"] = dataDir.appendingPathComponent("runner-ledger.sqlite").path
+    env["BOTCAMP_RUNNER_PAIR_FILE"] = dataDir.appendingPathComponent("runner-device.json").path
+
+    let apiProc = try spawnNodeService(
       name: "api",
       nodeBin: nodeBin,
       appDir: appDir,
       scriptRelPath: "services/api/dist/cli.js",
       env: env
     )
-    try spawnNodeService(
+
+    let accountsURL = localBaseURL.appendingPathComponent("v1/platform/auth/accounts")
+    let apiDeadline = Date().addingTimeInterval(8.0)
+    while Date() < apiDeadline {
+      if !apiProc.isRunning {
+        throw NSError(
+          domain: "BotCampDesktop",
+          code: 4,
+          userInfo: [NSLocalizedDescriptionKey: "Embedded API gateway exited early (status \(apiProc.terminationStatus)). Inspect \(dataDir.appendingPathComponent("logs/api.log").path)."]
+        )
+      }
+      if let (_, resp) = synchronousGet(url: accountsURL), resp.statusCode == 200 {
+        break
+      }
+      Thread.sleep(forTimeInterval: 0.08)
+    }
+
+    _ = try spawnNodeService(
       name: "worker",
       nodeBin: nodeBin,
       appDir: appDir,
       scriptRelPath: "services/worker/dist/cli.js",
       env: env
     )
-    try spawnNodeService(
+    _ = try spawnNodeService(
       name: "runner",
       nodeBin: nodeBin,
       appDir: appDir,
@@ -200,13 +376,25 @@ final class RuntimeSupervisor {
     return nil
   }
 
+  private func rotateLogIfOversized(_ logURL: URL) {
+    let fm = FileManager.default
+    guard let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+          let size = attrs[.size] as? UInt64,
+          size > MAX_LOG_FILE_BYTES else {
+      return
+    }
+    let prevURL = logURL.deletingPathExtension().appendingPathExtension("prev.log")
+    try? fm.removeItem(at: prevURL)
+    try? fm.moveItem(at: logURL, to: prevURL)
+  }
+
   private func spawnNodeService(
     name: String,
     nodeBin: URL,
     appDir: URL,
     scriptRelPath: String,
     env: [String: String]
-  ) throws {
+  ) throws -> Process {
     let scriptURL = appDir.appendingPathComponent(scriptRelPath)
     guard FileManager.default.fileExists(atPath: scriptURL.path) else {
       throw NSError(
@@ -217,6 +405,7 @@ final class RuntimeSupervisor {
     }
 
     let logURL = dataDir.appendingPathComponent("logs/\(name).log")
+    rotateLogIfOversized(logURL)
     if !FileManager.default.fileExists(atPath: logURL.path) {
       FileManager.default.createFile(atPath: logURL.path, contents: nil)
     }
@@ -225,6 +414,10 @@ final class RuntimeSupervisor {
     proc.arguments = [scriptURL.path]
     proc.currentDirectoryURL = appDir
     proc.environment = env
+
+    let stdinPipe = Pipe()
+    proc.standardInput = stdinPipe
+    stdinPipes.append(stdinPipe)
 
     if let fh = try? FileHandle(forWritingTo: logURL) {
       _ = try? fh.seekToEnd()
@@ -235,9 +428,14 @@ final class RuntimeSupervisor {
 
     try proc.run()
     children.append(proc)
+    return proc
   }
 
   func stopAll() {
+    for pipe in stdinPipes {
+      try? pipe.fileHandleForWriting.close()
+    }
+    stdinPipes.removeAll()
     for proc in children where proc.isRunning {
       proc.terminate()
     }
@@ -258,13 +456,28 @@ final class RuntimeSupervisor {
 
 private func runHeadlessSelfTest() -> Int32 {
   do {
-    let supervisor = try RuntimeSupervisor()
+    // Verify DesktopConfig persistence & URL normalization round-trip
+    let dataDir = resolveDataDirectory()
+    try saveDesktopConfig(DesktopConfig(remoteServerURL: "https://cloud.botcamp.example.com/"), in: dataDir)
+    let loadedCloud = loadDesktopConfig(in: dataDir)
+    guard loadedCloud.remoteServerURL == "https://cloud.botcamp.example.com" else {
+      fputs("Self-test failed: DesktopConfig cloud URL normalization mismatch (\(loadedCloud.remoteServerURL ?? "nil"))\n", stderr)
+      return 1
+    }
+    try saveDesktopConfig(DesktopConfig(remoteServerURL: nil), in: dataDir)
+    let loadedLocal = loadDesktopConfig(in: dataDir)
+    guard loadedLocal.remoteServerURL == nil else {
+      fputs("Self-test failed: DesktopConfig local reset mismatch\n", stderr)
+      return 1
+    }
+
+    let supervisor = try RuntimeSupervisor(remoteServerURL: nil)
     try supervisor.start()
     defer { supervisor.stopAll() }
 
-    let rootURL = URL(string: "\(supervisor.baseURL.absoluteString)/") ?? supervisor.baseURL
-    let accountsURL = supervisor.baseURL.appendingPathComponent("v1/platform/auth/accounts")
-    let deadline = Date().addingTimeInterval(20.0)
+    let rootURL = URL(string: "\(supervisor.activeWorkspaceURL.absoluteString)/") ?? supervisor.activeWorkspaceURL
+    let accountsURL = supervisor.activeWorkspaceURL.appendingPathComponent("v1/platform/auth/accounts")
+    let deadline = Date().addingTimeInterval(15.0)
     var htmlOk = false
     var apiOk = false
 
@@ -282,10 +495,10 @@ private func runHeadlessSelfTest() -> Int32 {
         apiOk = true
       }
       if htmlOk && apiOk {
-        print("{\"status\":\"ok\",\"url\":\"\(supervisor.baseURL.absoluteString)\",\"self_test\":\"passed\"}")
+        print("{\"status\":\"ok\",\"url\":\"\(supervisor.activeWorkspaceURL.absoluteString)\",\"hybrid_config\":\"verified\",\"self_test\":\"passed\"}")
         return 0
       }
-      Thread.sleep(forTimeInterval: 0.15)
+      Thread.sleep(forTimeInterval: 0.12)
     }
 
     fputs("Self-test timed out waiting for embedded BotCamp gateway (htmlOk=\(htmlOk), apiOk=\(apiOk))\n", stderr)
@@ -296,38 +509,38 @@ private func runHeadlessSelfTest() -> Int32 {
   }
 }
 
-private func synchronousGet(url: URL) -> (Data, HTTPURLResponse)? {
-  let sem = DispatchSemaphore(value: 0)
-  var result: (Data, HTTPURLResponse)?
-  var req = URLRequest(url: url)
-  req.timeoutInterval = 1.5
-  let session = URLSession(configuration: .ephemeral)
-  defer { session.finishTasksAndInvalidate() }
-  let task = session.dataTask(with: req) { data, response, _ in
-    if let d = data, let http = response as? HTTPURLResponse {
-      result = (d, http)
-    }
-    sem.signal()
-  }
-  task.resume()
-  _ = sem.wait(timeout: .now() + 2.0)
-  return result
-}
-
-final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate {
+final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandler {
   private var supervisor: RuntimeSupervisor?
   private var window: NSWindow?
   private var webView: WKWebView?
+  private var lockFd: Int32?
+  private var modeStatusMenuItem: NSMenuItem?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    let dataDir = resolveDataDirectory()
+    guard let acquiredFd = acquireSingleInstanceLock(in: dataDir) else {
+      let currentPid = ProcessInfo.processInfo.processIdentifier
+      for running in NSRunningApplication.runningApplications(withBundleIdentifier: "io.botcamp.desktop")
+        where running.processIdentifier != currentPid {
+        running.activate(options: [.activateAllWindows])
+      }
+      NSApp.terminate(nil)
+      return
+    }
+    self.lockFd = acquiredFd
+
+    let config = loadDesktopConfig(in: dataDir)
+    let remoteURL = normalizeRemoteServerURL(config.remoteServerURL)
+
     setupMainMenu()
 
     do {
-      let sup = try RuntimeSupervisor()
+      let sup = try RuntimeSupervisor(remoteServerURL: remoteURL)
       try sup.start()
       self.supervisor = sup
-      createMainWindow(baseURL: sup.baseURL)
-      pollUntilReadyAndLoad(baseURL: sup.baseURL, attemptsRemaining: 120)
+      updateModeIndicators()
+      createMainWindow(dataDir: sup.dataDir, remoteURL: sup.remoteServerURL)
+      loadActiveWorkspace()
     } catch {
       let alert = NSAlert()
       alert.alertStyle = .critical
@@ -344,9 +557,143 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
 
   func applicationWillTerminate(_ notification: Notification) {
     supervisor?.stopAll()
+    if let fd = lockFd {
+      flock(fd, LOCK_UN)
+      close(fd)
+      lockFd = nil
+    }
   }
 
-  private func createMainWindow(baseURL: URL) {
+  private func modeIndicatorTitle(for remoteURL: URL?) -> String {
+    if let remote = remoteURL {
+      return "当前模式：云端服务器 (\(formatServerHostLabel(remote)))"
+    }
+    return "当前模式：本机独立工作区"
+  }
+
+  private func updateModeIndicators() {
+    let remoteURL = supervisor?.remoteServerURL
+    modeStatusMenuItem?.title = modeIndicatorTitle(for: remoteURL)
+    if let remote = remoteURL {
+      window?.title = "BotCamp — \(formatServerHostLabel(remote))"
+    } else {
+      window?.title = "BotCamp"
+    }
+  }
+
+  private func loadActiveWorkspace() {
+    guard let target = supervisor?.activeWorkspaceURL else { return }
+    let loadURL = target.path.isEmpty ? (URL(string: "\(target.absoluteString)/") ?? target) : target
+    webView?.load(URLRequest(url: loadURL))
+  }
+
+  private func isTrustedWorkspaceURL(_ url: URL) -> Bool {
+    guard let host = url.host?.lowercased() else { return false }
+    if host == "127.0.0.1" || host == "localhost" {
+      return true
+    }
+    if let remoteHost = supervisor?.remoteServerURL?.host?.lowercased(), host == remoteHost {
+      return true
+    }
+    return false
+  }
+
+  private func sessionSnapshotFileURL(in dataDir: URL, remoteURL: URL?) -> URL {
+    let key = shortOriginKey(for: remoteURL)
+    if key == "local" {
+      return dataDir.appendingPathComponent("webview-session.json")
+    }
+    return dataDir.appendingPathComponent("webview-session-\(key).json")
+  }
+
+  private func loadSavedSessionJSON(in dataDir: URL, remoteURL: URL?) -> String {
+    let url = sessionSnapshotFileURL(in: dataDir, remoteURL: remoteURL)
+    guard let raw = try? String(contentsOf: url, encoding: .utf8),
+          let data = raw.data(using: .utf8),
+          (try? JSONSerialization.jsonObject(with: data)) is [String: String] else {
+      return "{}"
+    }
+    return raw
+  }
+
+  private func saveSessionSnapshot(_ dict: [String: String], in dataDir: URL, remoteURL: URL?) {
+    let url = sessionSnapshotFileURL(in: dataDir, remoteURL: remoteURL)
+    guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+          let text = String(data: data, encoding: .utf8) else {
+      return
+    }
+    try? text.write(to: url, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+
+  private func buildBridgeUserScript(dataDir: URL, remoteURL: URL?) -> WKUserScript {
+    let savedJSON = loadSavedSessionJSON(in: dataDir, remoteURL: remoteURL)
+    let bridgeJS = """
+    (function() {
+      try {
+        var initial = \(savedJSON);
+        if (initial && typeof initial === "object") {
+          Object.keys(initial).forEach(function(k) {
+            if (window.sessionStorage.getItem(k) === null) {
+              window.sessionStorage.setItem(k, String(initial[k]));
+            }
+          });
+        }
+        function syncSnapshot() {
+          var snap = {};
+          for (var i = 0; i < window.sessionStorage.length; i++) {
+            var k = window.sessionStorage.key(i);
+            if (k && (k.indexOf("botcamp_") === 0 || k.indexOf("bc_") === 0)) {
+              snap[k] = window.sessionStorage.getItem(k) || "";
+            }
+          }
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.botcampSessionSync) {
+            window.webkit.messageHandlers.botcampSessionSync.postMessage(snap);
+          }
+        }
+        var origSet = Storage.prototype.setItem;
+        var origRemove = Storage.prototype.removeItem;
+        var origClear = Storage.prototype.clear;
+        Storage.prototype.setItem = function(k, v) {
+          origSet.call(this, k, v);
+          if (this === window.sessionStorage) syncSnapshot();
+        };
+        Storage.prototype.removeItem = function(k) {
+          origRemove.call(this, k);
+          if (this === window.sessionStorage) syncSnapshot();
+        };
+        Storage.prototype.clear = function() {
+          origClear.call(this);
+          if (this === window.sessionStorage) syncSnapshot();
+        };
+      } catch (_) {}
+
+      // Native NSSavePanel bridge for client-generated blob:/data: <a download> links
+      document.addEventListener("click", function(ev) {
+        var el = ev.target && ev.target.closest ? ev.target.closest("a[download]") : null;
+        if (!el) return;
+        var href = el.getAttribute("href") || "";
+        if (href.indexOf("blob:") !== 0 && href.indexOf("data:") !== 0) return;
+        if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.botcampSaveBlob) return;
+        ev.preventDefault();
+        var filename = el.getAttribute("download") || "botcamp-export";
+        fetch(href).then(function(r) { return r.blob(); }).then(function(blob) {
+          var reader = new FileReader();
+          reader.onloadend = function() {
+            var res = String(reader.result || "");
+            var comma = res.indexOf(",");
+            var b64 = comma >= 0 ? res.slice(comma + 1) : res;
+            window.webkit.messageHandlers.botcampSaveBlob.postMessage({ filename: filename, base64: b64 });
+          };
+          reader.readAsDataURL(blob);
+        }).catch(function() {});
+      }, true);
+    })();
+    """
+    return WKUserScript(source: bridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+  }
+
+  private func createMainWindow(dataDir: URL, remoteURL: URL?) {
     let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let width = min(1380.0, max(1024.0, screenFrame.width * 0.9))
     let height = min(860.0, max(680.0, screenFrame.height * 0.88))
@@ -358,12 +705,17 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
       backing: .buffered,
       defer: false
     )
-    win.title = "BotCamp"
     win.minSize = NSSize(width: 960, height: 640)
     win.backgroundColor = NSColor(calibratedRed: 0.980, green: 0.976, blue: 0.965, alpha: 1.0)
     win.center()
 
+    let userContent = WKUserContentController()
+    userContent.add(self, name: "botcampSessionSync")
+    userContent.add(self, name: "botcampSaveBlob")
+    userContent.addUserScript(buildBridgeUserScript(dataDir: dataDir, remoteURL: remoteURL))
+
     let config = WKWebViewConfiguration()
+    config.userContentController = userContent
     config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
     let wv = WKWebView(frame: win.contentView?.bounds ?? rect, configuration: config)
@@ -372,51 +724,123 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     wv.navigationDelegate = self
     wv.setValue(false, forKey: "drawsBackground")
 
-    let bootHTML = """
-    <!doctype html>
-    <html lang="zh-CN">
-    <head><meta charset="utf-8"><style>
-      html,body{margin:0;height:100%;background:#FAF9F6;color:#18181B;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:flex;align-items:center;justify-content:center}
-      .box{display:flex;flex-direction:column;align-items:center;gap:12px}
-      .dot{width:8px;height:8px;border-radius:50%;background:#18181B;opacity:.45;animation:p 1.1s ease-in-out infinite}
-      .label{font-size:13px;color:#71717A;letter-spacing:.01em}
-      @keyframes p{0%,100%{opacity:.25;transform:scale(.92)}50%{opacity:.85;transform:scale(1.06)}}
-    </style></head>
-    <body><div class="box"><div class="dot"></div><div class="label">正在启动本地工作区…</div></div></body>
-    </html>
-    """
-    wv.loadHTMLString(bootHTML, baseURL: baseURL)
-
     win.contentView = wv
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
 
     self.window = win
     self.webView = wv
+    updateModeIndicators()
   }
 
-  private func pollUntilReadyAndLoad(baseURL: URL, attemptsRemaining: Int) {
-    let probeURL = baseURL.appendingPathComponent("v1/platform/auth/accounts")
-    var req = URLRequest(url: probeURL)
-    req.timeoutInterval = 1.0
+  private func applyServerModeSwitch(newRemoteURL: URL?) {
+    let dataDir = supervisor?.dataDir ?? resolveDataDirectory()
+    let previousRemoteURL = supervisor?.remoteServerURL
 
-    URLSession.shared.dataTask(with: req) { [weak self] _, response, _ in
-      if let http = response as? HTTPURLResponse, http.statusCode == 200 {
-        DispatchQueue.main.async {
-          self?.webView?.load(URLRequest(url: baseURL))
+    if previousRemoteURL?.absoluteString == newRemoteURL?.absoluteString {
+      loadActiveWorkspace()
+      return
+    }
+
+    do {
+      try saveDesktopConfig(DesktopConfig(remoteServerURL: newRemoteURL?.absoluteString), in: dataDir)
+      supervisor?.stopAll()
+
+      let nextSupervisor = try RuntimeSupervisor(remoteServerURL: newRemoteURL)
+      try nextSupervisor.start()
+      self.supervisor = nextSupervisor
+
+      if let uc = webView?.configuration.userContentController {
+        uc.removeAllUserScripts()
+        uc.addUserScript(buildBridgeUserScript(dataDir: dataDir, remoteURL: newRemoteURL))
+      }
+
+      updateModeIndicators()
+      loadActiveWorkspace()
+    } catch {
+      // Roll back cleanly to previous mode if starting the new runtime failed
+      try? saveDesktopConfig(DesktopConfig(remoteServerURL: previousRemoteURL?.absoluteString), in: dataDir)
+      if let fallback = try? RuntimeSupervisor(remoteServerURL: previousRemoteURL) {
+        try? fallback.start()
+        self.supervisor = fallback
+      }
+      updateModeIndicators()
+
+      let errAlert = NSAlert()
+      errAlert.alertStyle = .warning
+      errAlert.messageText = "切换工作区模式失败"
+      errAlert.informativeText = error.localizedDescription
+      errAlert.addButton(withTitle: "确定")
+      errAlert.runModal()
+    }
+  }
+
+  @objc private func promptCloudServerConfiguration() {
+    let alert = NSAlert()
+    alert.alertStyle = .informational
+    alert.messageText = "连接云端服务器 / 多端同步"
+    alert.informativeText =
+      "连接远程 BotCamp 云端服务器后，桌面端将直连云端多端实时工作区，同时本机内置 Runner 仍会在后台安全运行并指向该云端服务器，方便云端账号配对调用本机助理。\n\n切回本机独立模式时，所有数据保存在本机，也可在工作区「设置 → 云端同步与服务器」中配置双向增量同步。"
+
+    let inputField = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 26))
+    inputField.placeholderString = "https://your-botcamp-cloud.example.com"
+    inputField.stringValue = supervisor?.remoteServerURL?.absoluteString ?? ""
+    inputField.font = NSFont.systemFont(ofSize: 13.0)
+    alert.accessoryView = inputField
+
+    alert.addButton(withTitle: "连接云端服务器")
+    alert.addButton(withTitle: "切回本机独立模式")
+    alert.addButton(withTitle: "取消")
+
+    let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+      guard let self = self else { return }
+      if response == .alertFirstButtonReturn {
+        let raw = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let validURL = normalizeRemoteServerURL(raw) else {
+          let invalidAlert = NSAlert()
+          invalidAlert.alertStyle = .warning
+          invalidAlert.messageText = "无效的云端服务器地址"
+          invalidAlert.informativeText = "请输入完整的 http:// 或 https:// 服务器地址，例如：https://your-botcamp-cloud.example.com"
+          invalidAlert.addButton(withTitle: "确定")
+          invalidAlert.runModal()
+          return
         }
-        return
+        self.applyServerModeSwitch(newRemoteURL: validURL)
+      } else if response == .alertSecondButtonReturn {
+        self.applyServerModeSwitch(newRemoteURL: nil)
       }
-      guard attemptsRemaining > 1 else {
-        DispatchQueue.main.async {
-          self?.webView?.load(URLRequest(url: baseURL))
+    }
+
+    if let win = window, win.isVisible {
+      alert.window.initialFirstResponder = inputField
+      alert.beginSheetModal(for: win, completionHandler: handleResponse)
+    } else {
+      alert.window.initialFirstResponder = inputField
+      handleResponse(alert.runModal())
+    }
+  }
+
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    if message.name == "botcampSessionSync",
+       let dict = message.body as? [String: String],
+       let sup = supervisor {
+      saveSessionSnapshot(dict, in: sup.dataDir, remoteURL: sup.remoteServerURL)
+      return
+    }
+    if message.name == "botcampSaveBlob",
+       let payload = message.body as? [String: Any],
+       let filename = payload["filename"] as? String,
+       let base64 = payload["base64"] as? String,
+       let data = Data(base64Encoded: base64, options: [.ignoreUnknownCharacters]) {
+      let panel = NSSavePanel()
+      panel.nameFieldStringValue = filename
+      panel.canCreateDirectories = true
+      panel.beginSheetModal(for: window ?? NSWindow()) { response in
+        if response == .OK, let destURL = panel.url {
+          try? data.write(to: destURL, options: .atomic)
         }
-        return
       }
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-        self?.pollUntilReadyAndLoad(baseURL: baseURL, attemptsRemaining: attemptsRemaining - 1)
-      }
-    }.resume()
+    }
   }
 
   // Native macOS Finder open-file panel for <input type="file">
@@ -435,7 +859,52 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     }
   }
 
-  // Open target="_blank" external links in user's default browser
+  func webView(
+    _ webView: WKWebView,
+    runJavaScriptAlertPanelWithMessage message: String,
+    initiatedByFrame frame: WKFrameInfo,
+    completionHandler: @escaping () -> Void
+  ) {
+    let alert = NSAlert()
+    alert.messageText = "BotCamp"
+    alert.informativeText = message
+    alert.addButton(withTitle: "确定")
+    alert.runModal()
+    completionHandler()
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    runJavaScriptConfirmPanelWithMessage message: String,
+    initiatedByFrame frame: WKFrameInfo,
+    completionHandler: @escaping (Bool) -> Void
+  ) {
+    let alert = NSAlert()
+    alert.messageText = "BotCamp"
+    alert.informativeText = message
+    alert.addButton(withTitle: "确定")
+    alert.addButton(withTitle: "取消")
+    completionHandler(alert.runModal() == .alertFirstButtonReturn)
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    runJavaScriptTextInputPanelWithPrompt prompt: String,
+    defaultText: String?,
+    initiatedByFrame frame: WKFrameInfo,
+    completionHandler: @escaping (String?) -> Void
+  ) {
+    let alert = NSAlert()
+    alert.messageText = prompt
+    let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+    input.stringValue = defaultText ?? ""
+    alert.accessoryView = input
+    alert.addButton(withTitle: "确定")
+    alert.addButton(withTitle: "取消")
+    completionHandler(alert.runModal() == .alertFirstButtonReturn ? input.stringValue : nil)
+  }
+
+  // Open target="_blank" external links in user's default browser while keeping workspace links in-app
   func webView(
     _ webView: WKWebView,
     createWebViewWith configuration: WKWebViewConfiguration,
@@ -443,7 +912,7 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if let url = navigationAction.request.url {
-      if url.host == "127.0.0.1" || url.host == "localhost" {
+      if isTrustedWorkspaceURL(url) {
         webView.load(navigationAction.request)
       } else {
         NSWorkspace.shared.open(url)
@@ -457,11 +926,15 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     decidePolicyFor navigationAction: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
+    if navigationAction.shouldPerformDownload {
+      decisionHandler(.download)
+      return
+    }
     if let url = navigationAction.request.url,
        let scheme = url.scheme?.lowercased(),
        (scheme == "http" || scheme == "https"),
        navigationAction.navigationType == .linkActivated,
-       url.host != "127.0.0.1" && url.host != "localhost" {
+       !isTrustedWorkspaceURL(url) {
       NSWorkspace.shared.open(url)
       decisionHandler(.cancel)
       return
@@ -469,16 +942,61 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     decisionHandler(.allow)
   }
 
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationResponse: WKNavigationResponse,
+    decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+  ) {
+    if let http = navigationResponse.response as? HTTPURLResponse,
+       let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
+       disp.lowercased().contains("attachment") {
+      decisionHandler(.download)
+      return
+    }
+    if !navigationResponse.canShowMIMEType {
+      decisionHandler(.download)
+      return
+    }
+    decisionHandler(.allow)
+  }
+
+  func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+    download.delegate = self
+  }
+
+  func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+    download.delegate = self
+  }
+
+  func download(
+    _ download: WKDownload,
+    decideDestinationUsing response: URLResponse,
+    suggestedFilename: String,
+    completionHandler: @escaping (URL?) -> Void
+  ) {
+    let panel = NSSavePanel()
+    panel.nameFieldStringValue = suggestedFilename
+    panel.canCreateDirectories = true
+    panel.beginSheetModal(for: window ?? NSWindow()) { result in
+      if result == .OK, let dest = panel.url {
+        try? FileManager.default.removeItem(at: dest)
+        completionHandler(dest)
+      } else {
+        completionHandler(nil)
+      }
+    }
+  }
+
   @objc private func reloadWorkspace() {
-    if let url = supervisor?.baseURL {
-      webView?.load(URLRequest(url: url))
+    if supervisor?.activeWorkspaceURL != nil {
+      loadActiveWorkspace()
     } else {
       webView?.reload()
     }
   }
 
   @objc private func openInDefaultBrowser() {
-    if let url = supervisor?.baseURL {
+    if let url = supervisor?.activeWorkspaceURL {
       NSWorkspace.shared.open(url)
     }
   }
@@ -497,6 +1015,23 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     let appMenu = NSMenu()
     appMenu.addItem(withTitle: "关于 BotCamp", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
     appMenu.addItem(NSMenuItem.separator())
+
+    let statusItem = NSMenuItem(title: modeIndicatorTitle(for: supervisor?.remoteServerURL), action: nil, keyEquivalent: "")
+    statusItem.isEnabled = false
+    appMenu.addItem(statusItem)
+    self.modeStatusMenuItem = statusItem
+
+    let cloudItem = NSMenuItem(
+      title: "连接云端服务器 / 多端同步…",
+      action: #selector(promptCloudServerConfiguration),
+      keyEquivalent: "K"
+    )
+    cloudItem.keyEquivalentModifierMask = [.command, .shift]
+    cloudItem.target = self
+    appMenu.addItem(cloudItem)
+
+    appMenu.addItem(NSMenuItem.separator())
+
     let reloadItem = NSMenuItem(title: "刷新工作区", action: #selector(reloadWorkspace), keyEquivalent: "r")
     reloadItem.target = self
     appMenu.addItem(reloadItem)

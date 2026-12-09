@@ -91,6 +91,10 @@ function toPosixRelative(rootDir: string, absolutePath: string): string {
   return path.relative(rootDir, absolutePath).split(path.sep).join("/");
 }
 
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function stripPeerSuffix(snapshotKey: string): string {
   const parenIndex = snapshotKey.indexOf("(");
   return parenIndex === -1 ? snapshotKey : snapshotKey.slice(0, parenIndex);
@@ -152,10 +156,7 @@ function extractSpdxLicense(pkgJson: Record<string, unknown>): string {
   return "UNKNOWN";
 }
 
-function collectLegalFiles(
-  rootDir: string,
-  pkgDir: string,
-): {
+function collectLegalFiles(pkgDir: string): {
   readonly licenseFiles: readonly string[];
   readonly noticeFiles: readonly string[];
 } {
@@ -171,10 +172,14 @@ function collectLegalFiles(
       return;
     }
 
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => compareCodePoints(a.name, b.name));
 
     for (const entry of entries) {
-      if (entry.name === "node_modules" || entry.name === ".git") {
+      if (
+        entry.name === "node_modules" ||
+        entry.name === ".git" ||
+        entry.isSymbolicLink()
+      ) {
         continue;
       }
       const fullPath = path.join(currentDir, entry.name);
@@ -195,16 +200,16 @@ function collectLegalFiles(
         continue;
       }
       if (NOTICE_FILE_PATTERN.test(entry.name)) {
-        noticeFiles.push(toPosixRelative(rootDir, fullPath));
+        noticeFiles.push(toPosixRelative(pkgDir, fullPath));
       } else if (LICENSE_FILE_PATTERN.test(entry.name)) {
-        licenseFiles.push(toPosixRelative(rootDir, fullPath));
+        licenseFiles.push(toPosixRelative(pkgDir, fullPath));
       }
     }
   }
 
   walk(pkgDir, 0);
-  licenseFiles.sort((a, b) => a.localeCompare(b));
-  noticeFiles.sort((a, b) => a.localeCompare(b));
+  licenseFiles.sort(compareCodePoints);
+  noticeFiles.sort(compareCodePoints);
 
   return { licenseFiles, noticeFiles };
 }
@@ -239,12 +244,14 @@ function registerPackageDir(
   const relativePkgJson = toPosixRelative(rootDir, pkgJsonFile);
 
   const existing = index.get(key);
-  // Keep deterministic lexicographically smallest path if duplicate peer variants exist in .pnpm
-  if (existing && existing.packageJsonPath.localeCompare(relativePkgJson) <= 0) {
+  if (
+    existing &&
+    compareCodePoints(existing.packageJsonPath, relativePkgJson) <= 0
+  ) {
     return;
   }
 
-  const { licenseFiles, noticeFiles } = collectLegalFiles(rootDir, pkgDir);
+  const { licenseFiles, noticeFiles } = collectLegalFiles(pkgDir);
   index.set(key, {
     name,
     version,
@@ -259,6 +266,7 @@ function scanNodeModulesDir(
   rootDir: string,
   nodeModulesDir: string,
   index: Map<string, InstalledPackageInfo>,
+  skipSymlinks: boolean,
 ): void {
   if (!fs.existsSync(nodeModulesDir)) {
     return;
@@ -271,10 +279,13 @@ function scanNodeModulesDir(
     return;
   }
 
-  entries.sort((a, b) => a.name.localeCompare(b.name));
+  entries.sort((a, b) => compareCodePoints(a.name, b.name));
 
   for (const entry of entries) {
     if (entry.name === ".pnpm" || entry.name.startsWith(".")) {
+      continue;
+    }
+    if (skipSymlinks && entry.isSymbolicLink()) {
       continue;
     }
     const entryPath = path.join(nodeModulesDir, entry.name);
@@ -285,8 +296,11 @@ function scanNodeModulesDir(
       } catch {
         continue;
       }
-      scopedEntries.sort((a, b) => a.name.localeCompare(b.name));
+      scopedEntries.sort((a, b) => compareCodePoints(a.name, b.name));
       for (const scoped of scopedEntries) {
+        if (skipSymlinks && scoped.isSymbolicLink()) {
+          continue;
+        }
         const pkgDir = path.join(entryPath, scoped.name);
         registerPackageDir(rootDir, pkgDir, index);
       }
@@ -306,7 +320,7 @@ export function scanInstalledPackages(
     const storeEntries = fs
       .readdirSync(pnpmStoreDir, { withFileTypes: true })
       .filter((e) => e.isDirectory() && e.name !== "node_modules")
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => compareCodePoints(a.name, b.name));
 
     for (const storeEntry of storeEntries) {
       const innerNodeModules = path.join(
@@ -314,12 +328,12 @@ export function scanInstalledPackages(
         storeEntry.name,
         "node_modules",
       );
-      scanNodeModulesDir(rootDir, innerNodeModules, index);
+      scanNodeModulesDir(rootDir, innerNodeModules, index, true);
     }
   }
 
-  // Also scan direct node_modules (supports flat node_modules layouts and minimal fixtures)
-  scanNodeModulesDir(rootDir, path.join(rootDir, "node_modules"), index);
+  // Also scan direct real directories in root node_modules (supports flat node_modules fixtures)
+  scanNodeModulesDir(rootDir, path.join(rootDir, "node_modules"), index, true);
 
   return index;
 }
@@ -434,8 +448,8 @@ export function buildDependencyManifest(rootDir: string): DependencyManifest {
   const sortedPackageKeys = Object.keys(lockPackages).sort((a, b) => {
     const parsedA = parsePackageKey(a);
     const parsedB = parsePackageKey(b);
-    const byName = parsedA.name.localeCompare(parsedB.name);
-    return byName !== 0 ? byName : parsedA.version.localeCompare(parsedB.version);
+    const byName = compareCodePoints(parsedA.name, parsedB.name);
+    return byName !== 0 ? byName : compareCodePoints(parsedA.version, parsedB.version);
   });
 
   for (const pkgKey of sortedPackageKeys) {
@@ -448,7 +462,7 @@ export function buildDependencyManifest(rootDir: string): DependencyManifest {
     if (prodReachable.has(pkgKey)) {
       scopes.push("prod");
     }
-    scopes.sort((a, b) => a.localeCompare(b));
+    scopes.sort(compareCodePoints);
 
     if (scopes.includes("prod")) {
       productionCount += 1;
@@ -457,39 +471,46 @@ export function buildDependencyManifest(rootDir: string): DependencyManifest {
     }
 
     const installedInfo = installedIndex.get(pkgKey);
-    const optional = optionalKeys.has(pkgKey) || isPlatformFiltered(meta);
+    const platformFiltered = isPlatformFiltered(meta);
+    const optional = optionalKeys.has(pkgKey) || platformFiltered;
+    const isPlatformOptional = optional && platformFiltered;
 
     let license: string;
-    if (installedInfo) {
-      installedCount += 1;
-      license = installedInfo.license;
-    } else if (optional && isPlatformFiltered(meta)) {
+    let isRecordedInstalled = false;
+    if (isPlatformOptional) {
+      // Canonical OS-independent representation so committed manifest never drifts across darwin/linux/win32 runners
       platformSkippedCount += 1;
       license = "PLATFORM_OPTIONAL_NOT_INSTALLED";
+    } else if (installedInfo) {
+      installedCount += 1;
+      isRecordedInstalled = true;
+      license = installedInfo.license;
     } else {
       license = "MISSING_ON_DISK";
     }
 
-    const platformConstraints: PlatformConstraints | undefined =
-      isPlatformFiltered(meta)
-        ? {
-            ...(meta.os && meta.os.length > 0 ? { os: [...meta.os] } : {}),
-            ...(meta.cpu && meta.cpu.length > 0 ? { cpu: [...meta.cpu] } : {}),
-          }
-        : undefined;
+    const platformConstraints: PlatformConstraints | undefined = platformFiltered
+      ? {
+          ...(meta.os && meta.os.length > 0 ? { os: [...meta.os] } : {}),
+          ...(meta.cpu && meta.cpu.length > 0 ? { cpu: [...meta.cpu] } : {}),
+        }
+      : undefined;
 
     entries.push({
       name,
       version,
       scopes,
-      installed: Boolean(installedInfo),
+      installed: isRecordedInstalled,
       optional,
       ...(platformConstraints ? { platformConstraints } : {}),
       license,
       integrity: meta.resolution?.integrity ?? "UNKNOWN_INTEGRITY",
-      packageJsonPath: installedInfo ? installedInfo.packageJsonPath : null,
-      licenseFiles: installedInfo ? installedInfo.licenseFiles : [],
-      noticeFiles: installedInfo ? installedInfo.noticeFiles : [],
+      packageJsonPath:
+        isRecordedInstalled && installedInfo ? "package.json" : null,
+      licenseFiles:
+        isRecordedInstalled && installedInfo ? installedInfo.licenseFiles : [],
+      noticeFiles:
+        isRecordedInstalled && installedInfo ? installedInfo.noticeFiles : [],
     });
   }
 

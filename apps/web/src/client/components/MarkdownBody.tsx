@@ -25,7 +25,7 @@ function CodeBlock({ language, code }: CodeBlockProps) {
           className="bc-hover-btn"
           onClick={handleCopy}
           title="复制代码"
-          style={{ fontSize: "11px", color: "#cbd5e1" }}
+          style={{ fontSize: "11px", color: "var(--text-secondary)" }}
         >
           {copied ? <Check size={13} /> : <Copy size={13} />}
           <span>{copied ? "已复制" : "复制"}</span>

@@ -459,7 +459,18 @@ export function OfficeStage(props: OfficeStageProps) {
     rendererRef.current?.invalidate();
   }, []);
 
+  const openSidePanel = useCallback(
+    (next: PanelState) => {
+      resetOverview();
+      setComposerOpen(false);
+      setCompareCard(null);
+      setPanel(next);
+    },
+    [resetOverview],
+  );
+
   const focusDesk = useCallback((handle: string) => {
+    setPanel({ kind: "none" });
     setSelectedDesk(handle);
     setFocusedView(true);
     setDeskDraft("");
@@ -683,10 +694,10 @@ export function OfficeStage(props: OfficeStageProps) {
       setComposerOpen(true);
     } else if (target?.kind === "review") {
       audioRef.current?.playDeskSelect();
-      setPanel({ kind: "review", taskId: null });
+      openSidePanel({ kind: "review", taskId: null });
     } else if (target?.kind === "archive") {
       audioRef.current?.playDeskSelect();
-      setPanel({ kind: "archive", taskId: null });
+      openSidePanel({ kind: "archive", taskId: null });
     } else if (target?.kind === "meeting") {
       showToast("把任务卡拖进玻璃会议室：两位专家各出一版方案对比");
     }
@@ -942,7 +953,7 @@ export function OfficeStage(props: OfficeStageProps) {
             type="button"
             className={`bc-office-metric link ${office.metrics.needsYou > 0 ? "attn" : ""}`}
             data-testid="office-metric-review"
-            onClick={() => setPanel({ kind: "review", taskId: null })}
+            onClick={() => openSidePanel({ kind: "review", taskId: null })}
           >
             <b>{office.metrics.needsYou}</b> 待你审阅
           </button>
@@ -951,7 +962,7 @@ export function OfficeStage(props: OfficeStageProps) {
             type="button"
             className="bc-office-metric link"
             data-testid="office-metric-shipped"
-            onClick={() => setPanel({ kind: "archive", taskId: null })}
+            onClick={() => openSidePanel({ kind: "archive", taskId: null })}
           >
             <b>{office.metrics.shippedThisWeek}</b> 本周交付
           </button>

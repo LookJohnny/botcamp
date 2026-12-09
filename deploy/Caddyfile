@@ -1,0 +1,33 @@
+# BotCamp Public Cloud Reverse Proxy (Caddy 2)
+# - Automatic Let's Encrypt HTTPS when BOTCAMP_DOMAIN is set to a public domain (e.g. cloud.example.com)
+# - Plain HTTP on :80 by default when BOTCAMP_DOMAIN is unset (local / behind upstream TLS terminator)
+# - Dedicated unbuffered SSE reverse proxy (`flush_interval -1`) for `/v1/platform/events`
+
+{
+	email {$CADDY_EMAIL}
+}
+
+{$BOTCAMP_DOMAIN::80} {
+	# Real-time Server-Sent Events stream: disable buffering & response compression
+	handle /v1/platform/events* {
+		reverse_proxy api:4020 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# All API routes, Cloud Sync delta endpoints, health probes, and Web/PWA static assets
+	handle {
+		encode zstd gzip
+		reverse_proxy api:4020 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+}

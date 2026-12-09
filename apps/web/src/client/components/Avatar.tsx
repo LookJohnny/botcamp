@@ -1,12 +1,20 @@
 import {
   BarChart3,
   Bookmark,
+  Bot,
+  Briefcase,
+  Calendar,
+  Camera,
   Compass,
   FileText,
+  Handshake,
   Hash,
+  Home,
   MessageSquare,
+  Search,
   Sparkles,
   User,
+  Zap,
 } from "lucide-react";
 import type { CSSProperties } from "react";
 import type {
@@ -145,15 +153,24 @@ export function Avatar({
     );
   }
 
+  const safeHue = Math.abs(Math.round(hue || 0)) % 360;
   const squareRadius = kind === "bot" ? "9px" : "8px";
   const style: CSSProperties = {
     width: `${String(size)}px`,
     height: `${String(size)}px`,
     borderRadius: isSquareBadge ? squareRadius : "50%",
-    background: isSquareBadge ? "var(--bg-elevated)" : avatarGradient(hue),
-    border: isSquareBadge
-      ? "1px solid var(--border-subtle)"
-      : "1px solid var(--bc-avatar-border, rgba(24, 24, 27, 0.09))",
+    background:
+      kind === "bot"
+        ? `hsla(${String(safeHue)}, 52%, 52%, 0.14)`
+        : isSquareBadge
+          ? "var(--bg-elevated)"
+          : avatarGradient(hue),
+    border:
+      kind === "bot"
+        ? `1px solid hsla(${String(safeHue)}, 52%, 52%, 0.28)`
+        : isSquareBadge
+          ? "1px solid var(--border-subtle)"
+          : "1px solid var(--bc-avatar-border, rgba(24, 24, 27, 0.09))",
     color:
       kind === "bot"
         ? "var(--text-primary)"
@@ -184,8 +201,32 @@ export function Avatar({
           <BarChart3 size={iconSize} strokeWidth={1.65} aria-hidden="true" />
         );
       }
-      if (emoji === "📝" || combinedHint.includes("小文")) {
+      if (emoji === "📝" || emoji === "📋" || combinedHint.includes("小文")) {
         return <FileText size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "🤝") {
+        return <Handshake size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "🏠") {
+        return <Home size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "📅" || emoji === "⛺") {
+        return <Calendar size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "🤖") {
+        return <Bot size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "🔎") {
+        return <Search size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "⚡") {
+        return <Zap size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "📸") {
+        return <Camera size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+      }
+      if (emoji === "💼" || emoji === "🍲") {
+        return <Briefcase size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
       }
       return <Sparkles size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
     }

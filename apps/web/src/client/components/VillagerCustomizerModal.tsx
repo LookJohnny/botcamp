@@ -106,6 +106,17 @@ export function VillagerCustomizerModal({
     }
   }, [open, initialBotHandle, villagers]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open || !draftSpec) {
     return null;
   }

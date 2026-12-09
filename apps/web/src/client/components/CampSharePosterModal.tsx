@@ -595,14 +595,16 @@ function renderPosterToCanvas(params: {
     cursorY += 36;
   }
 
-  // Wrapped Summary
-  ctx.fillStyle = "#5c4632";
-  ctx.font = `500 17px ${fontStack}`;
-  const summaryLines = wrapTextLines(ctx, params.postSummary, 532, 3);
-  cursorY += 4;
-  for (const line of summaryLines) {
-    ctx.fillText(line, 94, cursorY);
-    cursorY += 27;
+  // Wrapped Summary (skip when empty / deduplicated against title)
+  if (params.postSummary.trim().length > 0) {
+    ctx.fillStyle = "#5c4632";
+    ctx.font = `500 17px ${fontStack}`;
+    const summaryLines = wrapTextLines(ctx, params.postSummary, 532, 3);
+    cursorY += 4;
+    for (const line of summaryLines) {
+      ctx.fillText(line, 94, cursorY);
+      cursorY += 27;
+    }
   }
 
   // Tag pills at bottom of inset box
@@ -721,15 +723,39 @@ export function CampSharePosterModal({
     post.author.villager ??
     DEFAULT_CAMP_MASCOT;
 
+  const rawTitle = post.title.trim();
+  const cleanBodyText = sanitizePosterText(post.body);
+  const strippedRawTitle = rawTitle.replace(/(?:\.\.\.|…)+$/u, "").trim();
+  const normCompare = (value: string): string =>
+    value
+      .replace(/[\s,，.。!！?？:：;；\-—()（）【】[\]「」『』"'“”‘’·・]+/gu, "")
+      .toLowerCase();
+  const normTitle = normCompare(strippedRawTitle);
+  const normBody = normCompare(cleanBodyText);
+  const titleRepeatsBody = Boolean(
+    normTitle &&
+      normBody &&
+      (normBody.startsWith(normTitle) || normTitle.startsWith(normBody)),
+  );
   const postTitle =
-    post.title.trim() ||
+    (titleRepeatsBody && cleanBodyText.length > 0 && cleanBodyText.length <= 96
+      ? cleanBodyText
+      : rawTitle) ||
     post.screening?.goal?.trim() ||
     `${hostName} 的 BotCamp 工作室招募邀请`;
-  const postSummary = sanitizePosterText(
-    post.screening?.goal?.trim()
+  const candidateSummary = sanitizePosterText(
+    post.screening?.goal?.trim() && !titleRepeatsBody
       ? `${post.screening.goal.trim()} · ${post.body}`
       : post.body,
   ).slice(0, 140);
+  const normSummary = normCompare(candidateSummary);
+  const postSummary =
+    titleRepeatsBody ||
+    (normTitle &&
+      normSummary &&
+      (normSummary === normTitle || normTitle.startsWith(normSummary)))
+      ? ""
+      : candidateSummary;
   const passCode = buildPassCode(post.post_id);
   const categoryLabel = post.post_category
     ? CATEGORY_LABEL_MAP[post.post_category]
@@ -788,7 +814,7 @@ export function CampSharePosterModal({
         guardianName: effectiveGuardianName,
         villager: effectiveVillager,
         postTitle,
-        postSummary: postSummary || "欢迎来到我的 BotCamp 智能体工作室，先和我的接待专家聊聊吧！",
+        postSummary,
         tags: previewTags,
         passCode,
         isScreening: Boolean(post.screening?.enabled),
@@ -837,13 +863,19 @@ export function CampSharePosterModal({
       className="bc-modal-backdrop"
       data-testid="camp-share-poster-modal"
       onClick={onClose}
+      role="presentation"
     >
       <div
         className="bc-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="camp-share-poster-heading"
         style={{
-          maxWidth: 500,
-          padding: 18,
-          gap: 14,
+          maxWidth: 488,
+          maxHeight: "90vh",
+          overflowY: "auto",
+          padding: 16,
+          gap: 11,
           background: "var(--bg-surface)",
         }}
         onClick={(e) => e.stopPropagation()}
@@ -858,7 +890,10 @@ export function CampSharePosterModal({
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <div>
-              <div style={{ fontSize: "15px", fontWeight: 800 }}>
+              <div
+                id="camp-share-poster-heading"
+                style={{ fontSize: "15px", fontWeight: 800 }}
+              >
                 BotCamp 智能体工作室邀请海报
               </div>
               <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
@@ -881,17 +916,18 @@ export function CampSharePosterModal({
         <div
           style={{
             position: "relative",
-            borderRadius: 22,
-            padding: "16px 18px 14px",
+            borderRadius: 20,
+            padding: "13px 16px 12px",
             background:
               "linear-gradient(165deg, #fffef8 0%, #fbf3df 56%, #ecf7e9 100%)",
-            border: "2.5px solid #d5ba88",
-            boxShadow: "0 14px 32px rgba(45, 34, 18, 0.22)",
+            border: "2px solid #d5ba88",
+            boxShadow: "0 12px 26px rgba(45, 34, 18, 0.2)",
             color: "#3a2718",
             overflow: "hidden",
             display: "flex",
             flexDirection: "column",
-            gap: 12,
+            gap: 9,
+            flexShrink: 0,
           }}
         >
           {/* Top Campfire Crest + Host Badge */}
@@ -954,13 +990,13 @@ export function CampSharePosterModal({
           >
             <div
               style={{
-                width: 132,
-                height: 132,
+                width: 102,
+                height: 102,
                 borderRadius: "50%",
                 background:
                   "radial-gradient(circle at 38% 28%, #ffffff 0%, #f1f9eb 62%, #d8efd2 100%)",
-                border: "2.5px solid #8bc499",
-                boxShadow: "0 8px 20px rgba(72, 122, 82, 0.2)",
+                border: "2px solid #8bc499",
+                boxShadow: "0 6px 16px rgba(72, 122, 82, 0.18)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -969,7 +1005,7 @@ export function CampSharePosterModal({
             >
               <VillagerSprite
                 spec={effectiveVillager}
-                size={112}
+                size={88}
                 activityKind="celebrating"
               />
             </div>
@@ -1024,7 +1060,7 @@ export function CampSharePosterModal({
           >
             <div
               style={{
-                fontSize: "15.5px",
+                fontSize: "15px",
                 fontWeight: 800,
                 color: "#2f1f12",
                 lineHeight: 1.35,
@@ -1032,15 +1068,17 @@ export function CampSharePosterModal({
             >
               {postTitle}
             </div>
-            <div
-              style={{
-                fontSize: "12.5px",
-                color: "#5c4632",
-                lineHeight: 1.5,
-              }}
-            >
-              {postSummary || "欢迎来到智能体工作室，接待专家随时在线沟通！"}
-            </div>
+            {postSummary ? (
+              <div
+                style={{
+                  fontSize: "12.5px",
+                  color: "#5c4632",
+                  lineHeight: 1.5,
+                }}
+              >
+                {postSummary}
+              </div>
+            ) : null}
             {previewTags.length > 0 ? (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
                 {previewTags.map((tag) => (
