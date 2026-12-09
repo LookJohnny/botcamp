@@ -386,11 +386,21 @@ export function ContextSidebar({
         .filter((tid): tid is string => Boolean(tid)),
     );
 
+    const isHostScreeningActionable = (t: ThreadSummary): boolean => {
+      const s = t.screening_session;
+      if (!s) return false;
+      if (me && s.host.handle !== me.handle) return false;
+      return (
+        s.status === "matched" ||
+        s.status === "borderline" ||
+        (s.status as string) === "pending_host_confirm"
+      );
+    };
+
     const threadNeedsAction = (t: ThreadSummary): boolean =>
       t.pending_decision_count > 0 ||
       t.unread_mention_count > 0 ||
-      t.screening_session?.status === "matched" ||
-      t.screening_session?.status === "borderline" ||
+      isHostScreeningActionable(t) ||
       pendingTaskThreadIds.has(t.thread_id);
 
     const needsActionCount = threads.filter(threadNeedsAction).length;
@@ -743,7 +753,7 @@ export function ContextSidebar({
             ) : null}
           </button>
 
-          {savedThreadId && onJumpToSavedMessages ? (
+          {onJumpToSavedMessages ? (
             <button
               type="button"
               className={`bc-folder-tab ${isSavedFilterActive ? "active" : ""}`}

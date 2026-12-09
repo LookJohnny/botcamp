@@ -32,6 +32,12 @@ import type {
  *   "✨ 内置产品与表格助手（小文 / 小数）" · "🟢 免安装 · 已就绪" → <Sparkles /> + dot 免安装就绪
  *   "👤 默认单助手" · "🤝 分工完成" · "⚖️ 比较两个方案" → plain segmented labels
  *   "🚀 发送并生成我的成果卡" → 发送并生成我的成果卡 <ArrowRight />
+ *   "欢迎来到 BotCamp · 像发消息一样把工作交给助手"
+ *   "不用填命令路径、端口或模型名。系统已自动检测这台电脑上的助手，首次不安装任何工具也能直接开始："
+ *   "内置产品与表格助手（小文 / 小数）" · "立即可用，支持单助手、分工完成与双方案对比"
+ *   "已就绪" · "待登录" · "未检测到" · "去登录 / 配对" · "扫码或短码配对"
+ *   "挑一件小事马上试跑（点选模板或直接输入你的目标）"
+ *   "你的资料与一句话目标" · "已连接助手自动准备环境" · "可划词批注的成果文档"
  */
 
 export const UI_SHELL_VERSION_STORAGE_KEY = "bc_ui_shell_version";
@@ -263,9 +269,21 @@ function WelcomePreviewCard({
       readonly title: string;
       readonly caption: string;
     }[] = [
-      { icon: FileText, title: "你的资料与一句话目标", caption: "拖入文档、表格或直接描述" },
-      { icon: Terminal, title: "已连接助手自动准备环境", caption: "本机助手或内置助手接手" },
-      { icon: MessageSquareText, title: "可划词批注的成果文档", caption: "选中即改，版本自动保留" },
+      {
+        icon: MessageSquareText,
+        title: "一句话交代任务、右侧纸面划词改稿",
+        caption: "拖入文档或表格说清目标，生成的稿件选中哪句改哪句",
+      },
+      {
+        icon: Sparkles,
+        title: "圈子发合作、专属 AI 助理先问清来意",
+        caption: "按你的门槛自动接待咨询与婉拒推销，合适再推到「待办」",
+      },
+      {
+        icon: Bookmark,
+        title: "常用介绍存「我的收藏」、多端云同步随时调用",
+        caption: "发帖与派活时一键引用常用资料，换设备也能无缝接着用",
+      },
     ];
     return (
       <div
@@ -653,6 +671,7 @@ export function FirstRunOnboardingModal({
   if (!open) return null;
 
   const detected = buildFirstRunDetectedAssistants(localRuntimes, runnerOnline);
+  const readyLocalCount = detected.filter((item) => item.tone === "ready").length;
   const activeStarter =
     starterIndex !== null ? (FIRST_RUN_STARTERS[starterIndex] ?? null) : null;
 
@@ -727,10 +746,10 @@ export function FirstRunOnboardingModal({
             {step === 1 ? (
               <section className="bc-first-run-body">
                 <h2 className="bc-first-run-title">
-                  欢迎来到 BotCamp · 像发消息一样把工作交给助手
+                  欢迎来到 BotCamp · 把写稿、对接与资料整理交给专属 AI 助理
                 </h2>
                 <p className="bc-first-run-subtitle">
-                  不用填命令路径、端口或模型名。系统已自动检测这台电脑上的助手，首次不安装任何工具也能直接开始：
+                  无需任何复杂配置，开箱即可完成日常工作与合作接待：一句话交代任务并在右侧纸面划词改稿，去圈子发合作让专属助理先问清来意，还能把常用介绍存进「我的收藏」随时一键引用。
                 </p>
 
                 <div
@@ -743,10 +762,10 @@ export function FirstRunOnboardingModal({
                     </span>
                     <div className="bc-first-run-assistant-main">
                       <div className="bc-first-run-assistant-name">
-                        内置产品与表格助手（小文 / 小数）
+                        写作与表格小助理（小文 / 小数）
                       </div>
                       <div className="bc-first-run-assistant-desc">
-                        立即可用，支持单助手、分工完成与双方案对比
+                        一句话生成方案、表格或网页草稿，右侧纸面划词即可逐句修改
                       </div>
                     </div>
                     <span
@@ -758,52 +777,57 @@ export function FirstRunOnboardingModal({
                     </span>
                   </div>
 
-                  {detected.map((assistant) => (
-                    <div
-                      key={assistant.connectorId}
-                      className={`bc-first-run-assistant-card ${assistant.tone}`}
-                      data-testid={`first-run-assistant-${assistant.connectorId}`}
-                    >
-                      <span className="bc-first-run-assistant-icon" aria-hidden="true">
-                        <Terminal size={15} strokeWidth={1.75} />
-                      </span>
-                      <div className="bc-first-run-assistant-main">
-                        <div className="bc-first-run-assistant-name">
-                          本机 {assistant.displayName}
-                        </div>
-                        <span
-                          className={`bc-first-run-status-pill ${assistant.tone}`}
-                          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                        >
-                          <span
-                            className={`bc-status-dot ${
-                              assistant.tone === "ready"
-                                ? "ready"
-                                : assistant.tone === "needs_login"
-                                  ? "needs_login"
-                                  : "missing"
-                            }`}
-                            aria-hidden="true"
-                          />
-                          <span>{assistant.statusLabel}</span>
-                        </span>
+                  <div className="bc-first-run-assistant-card builtin ready">
+                    <span className="bc-first-run-assistant-icon" aria-hidden="true">
+                      <Bookmark size={15} strokeWidth={1.75} />
+                    </span>
+                    <div className="bc-first-run-assistant-main">
+                      <div className="bc-first-run-assistant-name">
+                        圈子 AI 代接待 &amp;「我的收藏」知识夹
                       </div>
-                      {assistant.tone === "ready" ? (
-                        <span className="bc-first-run-connected-tag">
-                          {assistant.actionLabel}
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="bc-btn sm"
-                          data-testid={`first-run-pair-${assistant.connectorId}`}
-                          onClick={onOpenSetupWizard}
-                        >
-                          {assistant.actionLabel}
-                        </button>
-                      )}
+                      <div className="bc-first-run-assistant-desc">
+                        发合作帖由助理按门槛先问清预算与来意；常用介绍存收藏，多端云同步一键调用
+                      </div>
                     </div>
-                  ))}
+                    <span
+                      className="bc-first-run-status-pill ready"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                    >
+                      <span className="bc-status-dot ready" aria-hidden="true" />
+                      <span>开箱即用</span>
+                    </span>
+                  </div>
+
+                  <div
+                    className={`bc-first-run-assistant-card ${readyLocalCount > 0 ? "ready" : "missing"}`}
+                    data-testid="first-run-assistant-custom-connect"
+                  >
+                    <span className="bc-first-run-assistant-icon" aria-hidden="true">
+                      <Terminal size={15} strokeWidth={1.75} />
+                    </span>
+                    <div className="bc-first-run-assistant-main">
+                      <div className="bc-first-run-assistant-name">
+                        连接自有模型密钥或电脑常驻助手（可选）
+                      </div>
+                      <div className="bc-first-run-assistant-desc">
+                        {readyLocalCount > 0
+                          ? `已连接 ${String(readyLocalCount)} 位电脑助手，可随时协同处理`
+                          : "不连接也能完整体验；之后随时可在左下角「设置」里绑定"}
+                      </div>
+                    </div>
+                    {readyLocalCount > 0 ? (
+                      <span className="bc-first-run-connected-tag">已连接</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="bc-btn sm"
+                        data-testid="first-run-open-setup-btn"
+                        onClick={onOpenSetupWizard}
+                      >
+                        按需连接
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <footer className="bc-first-run-footer">
@@ -938,20 +962,20 @@ export function FirstRunOnboardingModal({
             {step === 3 ? (
               <section className="bc-first-run-body">
                 <h2 className="bc-first-run-title">
-                  成果出来后，像改文档一样直接改，满意再交给它长期做
+                  划词改稿、圈子代接待与「我的收藏」三步闭环
                 </h2>
                 <ol className="bc-first-run-gesture-list">
                   <li>
-                    <strong>打开成果</strong>
-                    <span>划选任意段落或点表格单元格，写下想怎么改</span>
+                    <strong>右侧纸面划词改稿</strong>
+                    <span>打开成果后划选任意句子或点表格单元格，写下想怎么改，或对比方案 A / B 一键采用</span>
                   </li>
                   <li>
-                    <strong>采用这一版 / 继续修改</strong>
-                    <span>两个方案对比着看，挑一版采用，或让助手按批注再改一轮</span>
+                    <strong>圈子发合作 · 专属 AI 助理先问清来意</strong>
+                    <span>在广场圈子发需求时开启「AI 代接待」，助理按你的门槛先问清预算与交期，合适再推到「待办」</span>
                   </li>
                   <li>
-                    <strong>以后交给它 / 设为定时任务</strong>
-                    <span>满意后把这次的做法存成习惯，下次一句话就能复用</span>
+                    <strong>常用介绍存「我的收藏」· 多端云同步随时调用</strong>
+                    <span>把项目介绍、合作说明存进「我的收藏」，发帖与派活时点「📚 引用我的收藏」一键插入</span>
                   </li>
                 </ol>
                 <footer className="bc-first-run-footer">
@@ -960,27 +984,32 @@ export function FirstRunOnboardingModal({
                     className="bc-btn ghost"
                     onClick={() => setStep(2)}
                   >
-                    ← 回去试做第一件事
+                    ← 上一步
                   </button>
-                  {hasShowcase ? (
+                  <div className="bc-first-run-footer-right">
+                    {hasShowcase ? (
+                      <button
+                        type="button"
+                        className="bc-btn"
+                        data-testid="first-run-step3-showcase-btn"
+                        onClick={onViewShowcase}
+                      >
+                        打开示例成果亲手试试
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="bc-btn primary"
-                      data-testid="first-run-step3-showcase-btn"
-                      onClick={onViewShowcase}
-                    >
-                      打开示例成果亲手试试 →
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="bc-btn primary"
-                      data-testid="first-run-step3-showcase-btn"
-                      onClick={() => setStep(2)}
+                      data-testid={
+                        hasShowcase
+                          ? "first-run-step3-finish-btn"
+                          : "first-run-step3-showcase-btn"
+                      }
+                      onClick={onSkip}
                     >
                       开始我的第一件事 →
                     </button>
-                  )}
+                  </div>
                 </footer>
               </section>
             ) : null}

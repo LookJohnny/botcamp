@@ -31,6 +31,7 @@ import {
   applyStatusMeta,
   changeKindSymbol,
   formatShortTime,
+  humanizeTaskStatusLabel,
 } from "../utils.js";
 import { resolveTaskStageBadge } from "../ux-state.js";
 import { Avatar } from "./Avatar.js";
@@ -104,7 +105,7 @@ export function WorkspaceStage({
   screeningFilter = "all",
   onSelectScreeningFilter,
   screeningSessions = [],
-  screeningCounts = null,
+  screeningCounts: _screeningCounts = null,
   onTakeoverScreening,
   onDeclineScreening,
   onCoachScreeningBot,
@@ -148,6 +149,9 @@ export function WorkspaceStage({
   const [coachingFeedbackBySession, setCoachingFeedbackBySession] = useState<
     Record<string, { readonly kind: "ok" | "err"; readonly text: string }>
   >({});
+  const [rolePerspective, setRolePerspective] = useState<"host" | "applicant">(
+    "host",
+  );
 
   const submitCoachingRule = async (params: {
     readonly botHandle: string;
@@ -197,35 +201,89 @@ export function WorkspaceStage({
   const selected =
     tasks.find((t) => t.task_id === selectedTaskId) ?? tasks[0] ?? null;
 
+  const hostSessions = screeningSessions.filter((s) =>
+    me ? s.host.handle === me.handle : true,
+  );
+  const applicantSessions = screeningSessions.filter((s) =>
+    Boolean(me && s.applicant.handle === me.handle && s.host.handle !== me.handle),
+  );
+  const effectivePerspective: "host" | "applicant" =
+    rolePerspective === "host" &&
+    hostSessions.length === 0 &&
+    applicantSessions.length > 0
+      ? "applicant"
+      : rolePerspective;
+  const scopedSessions =
+    effectivePerspective === "host" ? hostSessions : applicantSessions;
+
+  const countByStatus = (
+    list: readonly typeof screeningSessions[number][],
+    predicate: (s: typeof screeningSessions[number]) => boolean,
+  ): number => list.filter(predicate).length;
+
+  const hostMatchedActionableCount = countByStatus(
+    hostSessions,
+    (s) =>
+      s.status === "matched" ||
+      s.status === "borderline" ||
+      (s.status as string) === "pending_host_confirm",
+  );
+
   const filterPills: readonly {
     readonly key: ScreeningFilterTab;
     readonly label: string;
     readonly count: number;
   }[] = [
-    { key: "all", label: "全部", count: screeningCounts?.total ?? screeningSessions.length },
-    { key: "matched", label: "✅ 推荐本人接手", count: screeningCounts?.matched_count ?? 0 },
+    { key: "all", label: "全部", count: scopedSessions.length },
+    {
+      key: "matched",
+      label:
+        effectivePerspective === "host"
+          ? "✅ 推荐本人接手"
+          : "✅ 已通过初筛",
+      count: countByStatus(scopedSessions, (s) => s.status === "matched"),
+    },
     {
       key: "active",
-      label: "⏳ 了解中&待确认",
-      count:
-        (screeningCounts?.collecting_count ?? 0) +
-        (screeningCounts?.borderline_count ?? 0),
+      label:
+        effectivePerspective === "host"
+          ? "⏳ 了解中&待确认"
+          : "⏳ 对方助理接待中",
+      count: countByStatus(
+        scopedSessions,
+        (s) =>
+          s.status === "collecting" ||
+          s.status === "borderline" ||
+          (s.status as string) === "pending_host_confirm",
+      ),
     },
     {
       key: "mismatched",
-      label: "❌ 方向不符已婉拒",
-      count:
-        (screeningCounts?.mismatched_count ?? 0) +
-        (screeningCounts?.declined_count ?? 0),
+      label:
+        effectivePerspective === "host"
+          ? "❌ 方向不符已婉拒"
+          : "🗂️ 未匹配已结束",
+      count: countByStatus(
+        scopedSessions,
+        (s) => s.status === "mismatched" || s.status === "declined",
+      ),
     },
-    { key: "handed_off", label: "💬 已接手直聊", count: screeningCounts?.handed_off_count ?? 0 },
+    {
+      key: "handed_off",
+      label: "💬 已接手直聊",
+      count: countByStatus(scopedSessions, (s) => s.status === "handed_off"),
+    },
   ];
 
-  const visibleSessions = screeningSessions.filter((s) => {
+  const visibleSessions = scopedSessions.filter((s) => {
     if (screeningFilter === "all") return true;
     if (screeningFilter === "matched") return s.status === "matched";
     if (screeningFilter === "active")
-      return s.status === "collecting" || s.status === "borderline";
+      return (
+        s.status === "collecting" ||
+        s.status === "borderline" ||
+        (s.status as string) === "pending_host_confirm"
+      );
     if (screeningFilter === "mismatched")
       return s.status === "mismatched" || s.status === "declined";
     return s.status === "handed_off";
@@ -237,13 +295,15 @@ export function WorkspaceStage({
         <div className="bc-workspace-header-title">
           <div className="bc-stage-title">
             {subTab === "screening"
-              ? "对接中心 · AI 智能初筛名单"
-              : "高级协作产物与代码 Diff 审阅"}
+              ? "对接中心 · AI 初筛待办与咨询进展"
+              : "任务成果与变更确认"}
           </div>
           <div className="bc-stage-subtitle">
             {subTab === "screening"
-              ? "AI 助理已经帮你听懂来意并过滤方向不符的咨询，只把最对口的人选呈现在这里等你本人一键接手"
-              : "审阅受控隔离副本变更 Diff，安全写回本地目录或回滚，验收满意后一键发布成果回动态广场"}
+              ? effectivePerspective === "host"
+                ? "AI 助理已按你的门槛先问清来意并过滤推销，契合人选呈现在这里等你本人一键接手"
+                : "查看你向他人合作帖发起的咨询进展；通过初筛后对方主理人会接手与你直聊"
+              : "审阅任务成果与目录变更，确认无误后写回本地目录或一键发布回广场"}
           </div>
         </div>
 
@@ -273,8 +333,8 @@ export function WorkspaceStage({
             onClick={() => onSelectSubTab?.("screening")}
           >
             AI 初筛对接名单
-            {(screeningCounts?.matched_count ?? 0) > 0
-              ? ` (${String(screeningCounts?.matched_count ?? 0)})`
+            {hostMatchedActionableCount > 0
+              ? ` (${String(hostMatchedActionableCount)})`
               : ""}
           </button>
           <button
@@ -309,6 +369,39 @@ export function WorkspaceStage({
         <div className="bc-feed-container">
           {subTab === "screening" ? (
             <>
+              <div
+                className="bc-screening-perspective-bar"
+                role="tablist"
+                aria-label="初筛视角切换"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectivePerspective === "host"}
+                  className={`bc-screening-perspective-tab ${effectivePerspective === "host" ? "active" : ""}`}
+                  data-testid="screening-perspective-host-btn"
+                  onClick={() => setRolePerspective("host")}
+                >
+                  <span>别人找我的初筛待办（主理人视角）</span>
+                  <span className="bc-filter-count-pill">
+                    {String(hostSessions.length)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectivePerspective === "applicant"}
+                  className={`bc-screening-perspective-tab ${effectivePerspective === "applicant" ? "active" : ""}`}
+                  data-testid="screening-perspective-applicant-btn"
+                  onClick={() => setRolePerspective("applicant")}
+                >
+                  <span>我发起的咨询进展（投递方视角）</span>
+                  <span className="bc-filter-count-pill">
+                    {String(applicantSessions.length)}
+                  </span>
+                </button>
+              </div>
+
               <div className="bc-category-filter-bar">
                 {filterPills.map((pill) => (
                   <button
@@ -324,7 +417,9 @@ export function WorkspaceStage({
 
               {visibleSessions.length === 0 ? (
                 <div className="bc-card" style={{ textAlign: "center", color: "var(--text-muted)", padding: 40 }}>
-                  当前筛选下暂无 AI 初筛记录。去「广场」发一条带初筛的需求帖，或点击他人需求帖体验应聘对接吧！
+                  {effectivePerspective === "host"
+                    ? "当前暂无别人找你的初筛待办。去「广场」发一条开启「AI 代接待」的合作帖，助理就会先帮你问清来意！"
+                    : "当前暂无你发起的咨询记录。在「广场」看到感兴趣的合作帖时，点「感兴趣」即可与对方接待助理沟通！"}
                 </div>
               ) : (
                 visibleSessions.map((session) => {
@@ -443,7 +538,11 @@ export function WorkspaceStage({
                             </span>
                           ) : null}
                           <span className={`bc-scr-status-pill ${session.status}`}>
-                            {session.status_label_zh}
+                            {!isHost && session.status === "matched"
+                              ? "已通过初筛 · 待主理人接手"
+                              : !isHost && session.status === "borderline"
+                                ? "已记录意向 · 待主理人确认"
+                                : session.status_label_zh}
                           </span>
                         </div>
                       </div>
@@ -451,7 +550,9 @@ export function WorkspaceStage({
                       {session.reason_summary || session.applicant_summary ? (
                         <div className="bc-screening-reason-box">
                           <div className="bc-screening-reason-label">
-                            🤖 AI 给你的大白话判断理由
+                            {isHost
+                              ? "🤖 AI 给你的大白话判断理由"
+                              : "💬 对方 AI 助理接待进展"}
                           </div>
                           <div className="bc-screening-reason-text">
                             {session.reason_summary || session.applicant_summary}
@@ -725,11 +826,12 @@ export function WorkspaceStage({
                           <span className="bc-version-pill">v{String(task.revision)}</span>
                         </div>
                         <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                          由 {task.requested_by.display_name} 委派给 @{task.assigned_bot.handle} ·{" "}
+                          由 {task.requested_by.display_name} 委派给 @{task.assigned_bot.handle}
                           {task.permission_profile === "managed_workspace"
-                            ? "受控隔离副本"
-                            : "只读分析"}{" "}
-                          · {formatShortTime(task.updated_at)}
+                            ? " · 受控隔离副本"
+                            : ""}{" "}
+                          · {humanizeTaskStatusLabel(task.status, task.status_label_zh)} ·{" "}
+                          {formatShortTime(task.updated_at)}
                         </div>
                       </div>
                     </div>
@@ -807,7 +909,7 @@ export function WorkspaceStage({
                             <span>{art.filename}</span>
                             {art.unified_diff ? (
                               <span style={{ color: "var(--accent-amber)", fontSize: "11px" }}>
-                                Diff
+                                变更对比
                               </span>
                             ) : null}
                           </button>
@@ -823,7 +925,7 @@ export function WorkspaceStage({
                       onClick={() => onInspectTask(task.task_id)}
                     >
                       <FileCode2 size={14} />
-                      <span>在右侧抽屉审阅完整代码 &amp; Diff</span>
+                      <span>在右侧工作台审阅成果与改动对比</span>
                     </button>
 
                     {task.thread_id ? (

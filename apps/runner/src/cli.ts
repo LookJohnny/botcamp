@@ -82,19 +82,20 @@ export function formatRunnerCliUsage(): string {
     "BotCamp Local Runner CLI",
     "",
     "Usage:",
-    "  node apps/runner/dist/cli.js [options]",
-    "  node apps/runner/dist/cli.js pair <short_code|offer_uri> [--once]",
+    "  node apps/runner/dist/cli.js [--api-url <url>] [options]",
+    "  node apps/runner/dist/cli.js [--api-url <url>] pair <short_code|offer_uri> [--once]",
     "",
     "Options:",
-    "  -h, --help    Show this help message and exit",
-    "  --once        Exit after completing device pairing",
+    "  -h, --help          Show this help message and exit",
+    "  --api-url <url>     Explicit target BotCamp API URL",
+    "  --once              Exit after completing device pairing",
     "",
     "Environment variables:",
-    `  BOTCAMP_API_URL                     API gateway URL (default: ${DEFAULT_API_URL})`,
+    `  BOTCAMP_API_URL                     API gateway URL (defaults to saved ~/.botcamp/runner-pairing.json api_url, or ${DEFAULT_API_URL})`,
     `  BOTCAMP_RUNNER_PORT                 Loopback control port, 0 for ephemeral (default: ${String(DEFAULT_RUNNER_PORT)})`,
     "  BOTCAMP_RUNNER_DB_PATH              SQLite ledger path or ':memory:' (default: ~/.botcamp/runner-ledger.sqlite)",
     "  BOTCAMP_RUNNER_STATE_DIR            Directory for default runner-ledger.sqlite",
-    "  BOTCAMP_RUNNER_PAIR_FILE            Paired credential JSON path (default: ~/.botcamp-runner-device.json)",
+    "  BOTCAMP_RUNNER_PAIR_FILE            Paired credential JSON path (default: ~/.botcamp/runner-pairing.json)",
     "  BOTCAMP_RUNNER_WORKSPACES_DIR       Isolated attempt workspaces root",
     "  BOTCAMP_RUNNER_SOURCE_DIR           Optional default source project directory",
     "  BOTCAMP_RUNNER_ALLOWED_SOURCE_ROOTS Optional PATH-delimited allowlist of permitted source roots",
@@ -154,7 +155,7 @@ async function probeLocalRuntimes(
   return Object.freeze(inspections);
 }
 
-interface SavedRunnerPairRecord {
+export interface SavedRunnerPairRecord {
   readonly device_id: string;
   readonly credential_token: string;
   readonly owner_handle?: string;
@@ -162,15 +163,57 @@ interface SavedRunnerPairRecord {
   readonly paired_at?: string;
 }
 
-function resolveRunnerPairFilePath(): string {
-  const custom = (process.env["BOTCAMP_RUNNER_PAIR_FILE"] ?? "").trim();
+export function normalizeRunnerApiUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
+export function isLocalEmbeddedDesktopToken(
+  token: string | undefined,
+): boolean {
+  const trimmed = (token ?? "").trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return (
+    trimmed.startsWith("bcc_mac_") ||
+    trimmed === DEFAULT_DEV_DEVICE_CREDENTIAL ||
+    trimmed.startsWith("bcc_dev_local_runner")
+  );
+}
+
+export function isRemoteRunnerApiUrl(apiUrl: string): boolean {
+  try {
+    const parsed = new URL(apiUrl);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host !== "127.0.0.1" &&
+      host !== "localhost" &&
+      host !== "::1" &&
+      host !== "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resolveRunnerPairFilePath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  homeDir: string = os.homedir(),
+): string {
+  const custom = (env["BOTCAMP_RUNNER_PAIR_FILE"] ?? "").trim();
   if (custom.length > 0) {
     return path.resolve(custom);
   }
-  return path.join(os.homedir(), ".botcamp-runner-device.json");
+  return path.join(homeDir, ".botcamp", "runner-pairing.json");
 }
 
-function loadSavedRunnerPairRecord(
+function resolveLegacyRunnerPairFilePath(
+  homeDir: string = os.homedir(),
+): string {
+  return path.join(homeDir, ".botcamp-runner-device.json");
+}
+
+export function loadSavedRunnerPairRecord(
   pairFilePath: string,
 ): SavedRunnerPairRecord | null {
   try {
@@ -194,8 +237,9 @@ function loadSavedRunnerPairRecord(
       ...(typeof parsed["owner_handle"] === "string"
         ? { owner_handle: parsed["owner_handle"] }
         : {}),
-      ...(typeof parsed["api_url"] === "string"
-        ? { api_url: parsed["api_url"] }
+      ...(typeof parsed["api_url"] === "string" &&
+      parsed["api_url"].trim().length > 0
+        ? { api_url: normalizeRunnerApiUrl(parsed["api_url"]) }
         : {}),
       ...(typeof parsed["paired_at"] === "string"
         ? { paired_at: parsed["paired_at"] }
@@ -204,6 +248,164 @@ function loadSavedRunnerPairRecord(
   } catch {
     return null;
   }
+}
+
+export interface ParsedRunnerCliArgs {
+  readonly help: boolean;
+  readonly once: boolean;
+  readonly apiUrlFlag: string | null;
+  readonly positionalArgs: readonly string[];
+}
+
+export function parseRunnerCliArgs(
+  rawArgs: readonly string[],
+): ParsedRunnerCliArgs {
+  const cliArgs = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+  let help = false;
+  let once = false;
+  let apiUrlFlag: string | null = null;
+  const positionalArgs: string[] = [];
+
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i] ?? "";
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
+    if (arg === "--once") {
+      once = true;
+      continue;
+    }
+    if (arg === "--api-url") {
+      const next = (cliArgs[i + 1] ?? "").trim();
+      if (next.length === 0 || next.startsWith("-")) {
+        throw new Error("--api-url requires a non-empty URL argument.");
+      }
+      apiUrlFlag = normalizeRunnerApiUrl(next);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--api-url=")) {
+      const val = arg.slice("--api-url=".length).trim();
+      if (val.length === 0) {
+        throw new Error("--api-url requires a non-empty URL argument.");
+      }
+      apiUrlFlag = normalizeRunnerApiUrl(val);
+      continue;
+    }
+    if (!arg.startsWith("-")) {
+      positionalArgs.push(arg);
+    }
+  }
+
+  return Object.freeze({
+    help,
+    once,
+    apiUrlFlag,
+    positionalArgs: Object.freeze(positionalArgs),
+  });
+}
+
+export interface ResolvedRunnerStartupConfig {
+  readonly apiUrl: string;
+  readonly pairFilePath: string;
+  readonly deviceId: string;
+  readonly deviceCredential: string;
+  readonly pairedRecord: SavedRunnerPairRecord | null;
+}
+
+export function resolveRunnerStartupConfig(params?: {
+  readonly apiUrlFlag?: string | null;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+}): ResolvedRunnerStartupConfig {
+  const env = params?.env ?? process.env;
+  const homeDir = params?.homeDir ?? os.homedir();
+  const hasCustomPairFileEnv =
+    (env["BOTCAMP_RUNNER_PAIR_FILE"] ?? "").trim().length > 0;
+  const pairFilePath = resolveRunnerPairFilePath(env, homeDir);
+  const defaultHomePairFile = path.join(
+    homeDir,
+    ".botcamp",
+    "runner-pairing.json",
+  );
+  const legacyHomePairFile = resolveLegacyRunnerPairFilePath(homeDir);
+
+  const explicitEnvApiUrl = (env["BOTCAMP_API_URL"] ?? "").trim();
+  const explicitApiUrl =
+    params?.apiUrlFlag && params.apiUrlFlag.trim().length > 0
+      ? normalizeRunnerApiUrl(params.apiUrlFlag)
+      : explicitEnvApiUrl.length > 0
+        ? normalizeRunnerApiUrl(explicitEnvApiUrl)
+        : null;
+
+  let savedRecord = loadSavedRunnerPairRecord(pairFilePath);
+  if (!savedRecord && !hasCustomPairFileEnv) {
+    savedRecord = loadSavedRunnerPairRecord(legacyHomePairFile);
+  }
+  if (
+    !savedRecord &&
+    hasCustomPairFileEnv &&
+    explicitApiUrl !== null &&
+    isRemoteRunnerApiUrl(explicitApiUrl) &&
+    pairFilePath !== defaultHomePairFile
+  ) {
+    const candidateHomeRecord = loadSavedRunnerPairRecord(defaultHomePairFile);
+    if (
+      candidateHomeRecord?.api_url &&
+      normalizeRunnerApiUrl(candidateHomeRecord.api_url) === explicitApiUrl
+    ) {
+      savedRecord = candidateHomeRecord;
+    }
+  }
+
+  const apiUrl =
+    explicitApiUrl ??
+    (savedRecord?.api_url && savedRecord.api_url.trim().length > 0
+      ? normalizeRunnerApiUrl(savedRecord.api_url)
+      : DEFAULT_API_URL);
+
+  const savedApiUrl =
+    savedRecord?.api_url && savedRecord.api_url.trim().length > 0
+      ? normalizeRunnerApiUrl(savedRecord.api_url)
+      : null;
+  const savedMatchesTargetApi =
+    savedRecord !== null && (savedApiUrl === null || savedApiUrl === apiUrl);
+
+  const envCred = (env["BOTCAMP_DEVICE_CREDENTIAL"] ?? "").trim();
+  const devEnvCred = (env["BOTCAMP_DEV_DEVICE_CREDENTIAL"] ?? "").trim();
+  const envCredIsEmptyOrLocalEmbedded =
+    envCred.length === 0 || isLocalEmbeddedDesktopToken(envCred);
+  const devCredIsEmptyOrLocalEmbedded =
+    devEnvCred.length === 0 || isLocalEmbeddedDesktopToken(devEnvCred);
+
+  const preferPairedRecord =
+    savedMatchesTargetApi &&
+    savedRecord !== null &&
+    envCredIsEmptyOrLocalEmbedded &&
+    (envCred.length > 0 || devCredIsEmptyOrLocalEmbedded);
+
+  const effectivePairedRecord =
+    preferPairedRecord && savedRecord !== null ? savedRecord : null;
+
+  const deviceId =
+    effectivePairedRecord?.device_id ||
+    (env["BOTCAMP_DEVICE_ID"] ?? DEFAULT_DEVICE_ID).trim() ||
+    DEFAULT_DEVICE_ID;
+  const deviceCredential = (
+    effectivePairedRecord?.credential_token ||
+    envCred ||
+    devEnvCred ||
+    DEFAULT_DEV_DEVICE_CREDENTIAL
+  ).trim();
+
+  return Object.freeze({
+    apiUrl,
+    pairFilePath,
+    deviceId,
+    deviceCredential,
+    pairedRecord: effectivePairedRecord,
+  });
 }
 
 export async function exchangeRunnerPairShortCode(params: {
@@ -311,10 +513,8 @@ export async function exchangeRunnerPairShortCode(params: {
 }
 
 async function main(): Promise<void> {
-  const rawCliArgs = process.argv.slice(2);
-  const cliArgs =
-    rawCliArgs[0] === "--" ? rawCliArgs.slice(1) : rawCliArgs;
-  if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
+  const parsedArgs = parseRunnerCliArgs(process.argv.slice(2));
+  if (parsedArgs.help) {
     console.log(formatRunnerCliUsage());
     return;
   }
@@ -331,41 +531,32 @@ async function main(): Promise<void> {
     process.env["BOTCAMP_RUNNER_PORT"],
     DEFAULT_RUNNER_PORT,
   );
-  const apiUrl = (process.env["BOTCAMP_API_URL"] ?? DEFAULT_API_URL)
-    .trim()
-    .replace(/\/+$/, "");
+  let startupConfig = resolveRunnerStartupConfig({
+    apiUrlFlag: parsedArgs.apiUrlFlag,
+    env: process.env,
+  });
 
-  const onceFlag = cliArgs.includes("--once");
-  const positionalArgs = cliArgs.filter((arg) => !arg.startsWith("-"));
-  const pairFilePath = resolveRunnerPairFilePath();
-
-  let pairedRecord: SavedRunnerPairRecord | null = null;
-  if (positionalArgs[0] === "pair" && positionalArgs[1]) {
-    pairedRecord = await exchangeRunnerPairShortCode({
-      apiUrl,
-      shortCodeOrOffer: positionalArgs[1],
-      pairFilePath,
+  if (
+    parsedArgs.positionalArgs[0] === "pair" &&
+    parsedArgs.positionalArgs[1]
+  ) {
+    const exchanged = await exchangeRunnerPairShortCode({
+      apiUrl: startupConfig.apiUrl,
+      shortCodeOrOffer: parsedArgs.positionalArgs[1],
+      pairFilePath: startupConfig.pairFilePath,
     });
-    if (onceFlag) {
+    if (parsedArgs.once) {
       return;
     }
-  } else if (
-    !process.env["BOTCAMP_DEVICE_CREDENTIAL"] &&
-    !process.env["BOTCAMP_DEV_DEVICE_CREDENTIAL"]
-  ) {
-    pairedRecord = loadSavedRunnerPairRecord(pairFilePath);
+    startupConfig = Object.freeze({
+      ...startupConfig,
+      deviceId: exchanged.device_id,
+      deviceCredential: exchanged.credential_token,
+      pairedRecord: exchanged,
+    });
   }
 
-  const deviceId =
-    pairedRecord?.device_id ||
-    (process.env["BOTCAMP_DEVICE_ID"] ?? DEFAULT_DEVICE_ID).trim() ||
-    DEFAULT_DEVICE_ID;
-  const deviceCredential = (
-    pairedRecord?.credential_token ??
-    process.env["BOTCAMP_DEVICE_CREDENTIAL"] ??
-    process.env["BOTCAMP_DEV_DEVICE_CREDENTIAL"] ??
-    DEFAULT_DEV_DEVICE_CREDENTIAL
-  ).trim();
+  const { apiUrl, deviceId, deviceCredential } = startupConfig;
   const orientDepth: "local" | "account" =
     process.env["BOTCAMP_OAR_ORIENT_DEPTH"] === "account" ? "account" : "local";
   const heartbeatIntervalMs = parsePositiveInt(

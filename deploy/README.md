@@ -1,22 +1,22 @@
 # BotCamp Deployment Guide
 
-This directory provides production-ready Docker Compose stacks for running BotCamp as a personal/team Cloud Server, full PostgreSQL-backed SaaS deployment, or air-gapped private instance:
+This directory provides production-ready Docker Compose stacks for running BotCamp as a personal/team Cloud Server, direct port-`4020` SaaS gateway, or air-gapped private instance — all powered by BotCamp v1.x's durable single-node **SQLite WAL** engine (`platform.sqlite`) with zero external database container overhead:
 
-- **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage). **Zero external Postgres required** to get started on any VPS or cloud VM.
-- **[`docker-compose.saas.yml`](./docker-compose.saas.yml)** — Multi-service SaaS deployment with PostgreSQL 17 and API/Web UI on port `4020`.
+- **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage).
+- **[`docker-compose.saas.yml`](./docker-compose.saas.yml)** — Direct SaaS API & Web UI deployment (`api` + `worker` on port `4020` backed by durable SQLite WAL storage, ready to sit behind an existing ALB / Nginx / Cloudflare Tunnel).
 - **[`docker-compose.private.yml`](./docker-compose.private.yml)** — Air-gapped private deployment on an isolated Docker `internal: true` bridge network (`botcamp_airgapped`) with zero external SaaS sync or public directory exposure.
 
-All Docker configurations build from the multi-stage root [`Dockerfile`](../Dockerfile), run as the non-root `node` user, disable demo seeding (`BOTCAMP_DISABLE_DEMO_SEED=true`), and persist SQLite platform state in a named Docker volume mounted at `/app/.botcamp-data`.
+All Docker configurations build from the multi-stage root [`Dockerfile`](../Dockerfile), run as the non-root `node` user, enforce clean production workspace defaults (`BOTCAMP_CLEAN_WORKSPACE=true`, `BOTCAMP_DISABLE_DEMO_SEED=true`), and persist SQLite WAL platform state in a shared volume (`platform.sqlite`).
 
 ## Prerequisites
 
 - Docker Engine >= 24 with Docker Compose v2 (`docker compose`)
 - For `docker-compose.cloud.yml` HTTPS: a DNS `A`/`AAAA` record pointing `BOTCAMP_DOMAIN` to your VPS (ports `80` and `443` open)
-- For `docker-compose.saas.yml` / `docker-compose.private.yml`: a strong `POSTGRES_PASSWORD` exported in your shell or `.env` file
+- No external PostgreSQL service, `DATABASE_URL`, or `POSTGRES_PASSWORD` is needed in BotCamp v1.x.
 
 ## Quick Start
 
-### 1. Public Cloud Server (1 Command, Zero Postgres, Automatic HTTPS)
+### 1. Public Cloud Server (1 Command, Automatic HTTPS)
 
 ```bash
 export BOTCAMP_DOMAIN="cloud.yourdomain.com"
@@ -47,7 +47,7 @@ Once live, any client can connect or synchronize with your Cloud Server:
 
 ### 2. Portable Cross-Platform CLI & Server Bundle (Linux / macOS / Windows WSL)
 
-You can also run BotCamp without Docker using Node.js >= 24:
+You can also run BotCamp without Docker using Node.js >= 24 (`botcamp server` automatically defaults `BOTCAMP_CLEAN_WORKSPACE=true` and `BOTCAMP_DISABLE_DEMO_SEED=true`):
 
 ```bash
 # Build portable release tarball (out/release/BotCamp-1.0.0-portable.tar.gz)
@@ -56,21 +56,21 @@ bash scripts/build-portable-release.sh
 # Install the portable CLI (`botcamp start|server|runner|worker`)
 bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.0.0-portable.tar.gz
 
-# Start a local workstation stack or standalone server
+# Start a local workstation stack or standalone clean production server
 botcamp start
-botcamp server --host 0.0.0.0 --port 4020 --data-dir /var/lib/botcamp
+botcamp server --host 0.0.0.0 --port 4020 --data-dir /data
 ```
 
-### 3. SaaS Mode (with PostgreSQL 17)
+### 3. Direct Port-4020 SaaS Mode (Behind Existing Ingress / Reverse Proxy)
 
 ```bash
-export POSTGRES_PASSWORD="replace-with-a-strong-random-password"
 docker compose -f deploy/docker-compose.saas.yml up -d --build
 ```
 
 Verify the API & Web UI on `http://127.0.0.1:4020`:
 
 ```bash
+curl -fsS http://127.0.0.1:4020/healthz
 docker compose -f deploy/docker-compose.saas.yml ps
 docker compose -f deploy/docker-compose.saas.yml logs -f api worker
 ```
@@ -78,21 +78,35 @@ docker compose -f deploy/docker-compose.saas.yml logs -f api worker
 ### 4. Air-Gapped Private Mode
 
 ```bash
-export POSTGRES_PASSWORD="replace-with-a-strong-random-password"
 docker compose -f deploy/docker-compose.private.yml up -d --build
 ```
 
 The private compose network sets `internal: true` and disables public directory and external SaaS sync (`BOTCAMP_PUBLIC_DIRECTORY_ENABLED=false`, `BOTCAMP_EXTERNAL_SAAS_SYNC=false`). Place your internal reverse proxy or ingress on the `botcamp_airgapped` network to route traffic to `api:4020`.
 
-## Persistence & Backups
+## Persistence & Safe Online SQLite WAL Backups
 
-| Volume | Mount Path | Purpose |
+| Volume / Host Mount | Container Path | Purpose |
 | --- | --- | --- |
-| `botcamp_cloud_data` / `botcamp_data` | `/app/.botcamp-data` | Persistent SQLite WAL database (`BOTCAMP_PLATFORM_DB_PATH=/app/.botcamp-data/platform.sqlite`), cloud sync cursors, and platform state |
-| `botcamp_caddy_data` | `/data` | Caddy automatic TLS certificates and ACME account state |
-| `botcamp_pg_data` / `botcamp_private_pg_data` | `/var/lib/postgresql/data` | PostgreSQL 17 data directory (SaaS / Private compose stacks) |
+| `botcamp_cloud_data` / `botcamp_data` (or host `/data`) | `/app/.botcamp-data` (or `/data`) | Durable SQLite WAL database (`platform.sqlite`), cloud sync cursors, uploads, and platform state |
+| `botcamp_caddy_data` | `/data` (in `caddy`) | Caddy automatic TLS certificates and ACME account state |
 
-Back up `/app/.botcamp-data/platform.sqlite` while the `api` container is stopped (or via SQLite online `VACUUM INTO` backup) before major upgrades.
+Because SQLite runs in `WAL` (`Write-Ahead Logging`) mode, **never** copy `platform.sqlite` alone with `cp` while writes are active without checkpointing or using SQLite's atomic online backup command.
+
+Run a safe, zero-downtime hot backup at any time using `sqlite3 .backup`:
+
+```bash
+# Host / bind-mounted volume at /data/platform.sqlite:
+sqlite3 /data/platform.sqlite ".backup '/data/backup.sqlite'"
+
+# Named Docker volume (/app/.botcamp-data/platform.sqlite):
+docker run --rm -v botcamp_data:/data alpine:3.20 \
+  sh -c "apk add --no-cache sqlite >/dev/null && sqlite3 /data/platform.sqlite \".backup '/data/backup.sqlite'\""
+```
+
+## Storage Architecture & Horizontal PostgreSQL Roadmap
+
+- **BotCamp v1.x (Current — Single-Node Durable SQLite WAL)**: All production state lives in `platform.sqlite` with `WAL` journaling, tuned page cache, and composite indexes tuned for 10k–50k posts and thousands of concurrent sessions on a single VPS or private VM. Earlier compose templates included an unused `postgres` container (`DATABASE_URL` / `POSTGRES_PASSWORD`); this has been removed in v1.1 so operators do not run or back up an idle database container.
+- **BotCamp v2.x Roadmap (Horizontal Multi-Replica PostgreSQL)**: For multi-region active-active API replicas and horizontal write sharding beyond a single node's NVMe IOPS, a native PostgreSQL storage adapter (`DATABASE_URL` + Row-Level Security policies) and automated `platform.sqlite -> PostgreSQL` migration tool are planned on the v2.x enterprise roadmap.
 
 ## Key Environment Variables
 
@@ -103,28 +117,29 @@ Back up `/app/.botcamp-data/platform.sqlite` while the `api` container is stoppe
 | `BOTCAMP_DOMAIN` | `:80` | Public domain for Caddy automatic HTTPS (`docker-compose.cloud.yml`) |
 | `CADDY_EMAIL` | *(optional)* | Contact email for Let's Encrypt certificate notices |
 | `BOTCAMP_DEPLOYMENT_MODE` | `saas` / `private` | Deployment profile |
+| `BOTCAMP_CLEAN_WORKSPACE` | `true` | Starts clean multi-user workspace without sample threads or demo posts |
 | `BOTCAMP_DISABLE_DEMO_SEED` | `true` | Disables demo auto-seed, demo auto-login, and dev impersonation |
-| `BOTCAMP_PLATFORM_DB_PATH` | `/app/.botcamp-data/platform.sqlite` | Persistent SQLite database path |
+| `BOTCAMP_PLATFORM_DB_PATH` | `/app/.botcamp-data/platform.sqlite` | Persistent SQLite WAL database path (e.g. `/data/platform.sqlite` on bare-metal) |
 | `BOTCAMP_CORS_ORIGINS` | *(empty)* | Comma-separated additional allowed browser origins for cross-origin Bearer API clients |
 | `BOTCAMP_ALLOW_LOOPBACK_SYNC` | `false` | Set `true` only if syncing against a loopback server in production mode |
 | `BOTCAMP_CLOUD_SYNC_INTERVAL_MS` | `60000` | Periodic background replication interval (ms) when `auto_sync` is enabled |
 | `BOTCAMP_WORKER_SWEEP_MS` | `15000` | Background worker GC sweep interval (ms) |
-| `POSTGRES_PASSWORD` | *(required for SaaS/Private)* | PostgreSQL password (no insecure default) |
 
 ## Pairing a Local Runner
 
 The Runner daemon runs on a user workstation (not exposed publicly), connects outbound to your Cloud or local API gateway, and exposes a loopback-only control plane on `127.0.0.1:4318`.
 
 ```bash
-# Pair once using a short code or offer URI generated in the Web UI
-BOTCAMP_API_URL=https://cloud.yourdomain.com pnpm start:runner -- pair <short_code> --once
+# Pair once using a short code or offer URI generated in the Web UI (saves ~/.botcamp/runner-pairing.json)
+pnpm start:runner -- --api-url https://cloud.yourdomain.com pair <short_code> --once
 
-# Start the local Runner daemon
-BOTCAMP_API_URL=https://cloud.yourdomain.com pnpm start:runner
+# Subsequent starts automatically use the saved api_url & credential from ~/.botcamp/runner-pairing.json
+pnpm start:runner
 ```
 
 Optional Runner hardening environment variables:
 
 - `BOTCAMP_RUNNER_PORT`: Loopback control port (`4318` default, `0` for an ephemeral port)
 - `BOTCAMP_RUNNER_DB_PATH`: SQLite ledger path (defaults to `~/.botcamp/runner-ledger.sqlite`)
+- `BOTCAMP_RUNNER_PAIR_FILE`: Paired credential JSON path (defaults to `~/.botcamp/runner-pairing.json`)
 - `BOTCAMP_RUNNER_ALLOWED_SOURCE_ROOTS`: `PATH`-delimited allowlist of local directories permitted for managed workspaces

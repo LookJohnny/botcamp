@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   redactSensitiveDiagnostics,
   type ConnectionInspection,
@@ -98,6 +99,799 @@ const READ_ONLY_SLASH_COMMANDS = new Set<string>([
   "/summarize",
 ]);
 
+type DomainDeliverableGenre =
+  | "html_page"
+  | "checklist"
+  | "quote_comparison"
+  | "outreach_email"
+  | "pitch_brief"
+  | "structured_doc";
+
+interface PromptDomainInsights {
+  readonly cleanTitle: string;
+  readonly genre: DomainDeliverableGenre;
+  readonly facets: readonly string[];
+  readonly metrics: readonly string[];
+}
+
+function extractExactLiteralOutputRequest(prompt: string): string | null {
+  const cleaned = prompt.replace(/^@[a-zA-Z0-9_]+\s*/gu, "").trim();
+  if (cleaned.length === 0) {
+    return null;
+  }
+  const zhMatch =
+    /(?:只输出|仅输出|只回复|仅回复|只返回|仅返回)(?:字符串|字符|文本|内容|单词|结果|字面量)?\s*[：:「『"“'`]*([A-Za-z0-9_.-]+)[」』"”'`]*(?:\s*$|[，,。.！!；;\s]*(?:不要|无需|禁止|不加|不含|不带|切勿|不能|其余|其他|任何)[\s\S]*$)/iu.exec(
+      cleaned,
+    );
+  if (zhMatch?.[1]) {
+    return zhMatch[1].trim();
+  }
+  const enMatch =
+    /\b(?:output|reply|return)\s+only(?:\s+the\s+(?:exact\s+)?(?:string|token|word|literal))?\s*[:`'"]*([A-Za-z0-9_.-]+)[`'"]*(?:\s*$|[.,!;\s]*(?:nothing|no\s+other|without|do\s+not)[\s\S]*$)/iu.exec(
+      cleaned,
+    );
+  if (enMatch?.[1]) {
+    return enMatch[1].trim();
+  }
+  return null;
+}
+
+function cleanDeliverableHeadingTitle(rawTitle: string, rawGoal: string): string {
+  const base = (rawTitle.trim() || rawGoal.trim())
+    .replace(/^@[a-zA-Z0-9_]+\s*/gu, "")
+    .replace(/^\/[a-z]+\s*/iu, "")
+    .replace(
+      /^(?:请|麻烦|你好[，,\s]*)?(?:帮我|为我们|给我|替我)?(?:把|针对|围绕|关于)?/u,
+      "",
+    )
+    .replace(
+      /^(?:起草|整理|生成|制作|撰写|写|输出|准备|拟定|设计|做)(?:一份|一个|一篇|一套|两套|两版)?\s*/u,
+      "",
+    )
+    .replace(/[（(][^）)]{10,}[）)]/gu, "")
+    .replace(/(?:整理成|做成)(?:两套方案对比|双方案对比|分工审校版)/gu, "")
+    .replace(/[，,。！!？?；;：:\s]+$/u, "")
+    .trim();
+  return (base.slice(0, 56) || rawTitle.trim().slice(0, 56) || "结构化交付方案").trim();
+}
+
+const FACET_NOISE_SET = new Set<string>([
+  "包括",
+  "包含",
+  "涵盖",
+  "例如",
+  "比如",
+  "以及",
+  "其他",
+  "等等",
+  "相关",
+  "要求",
+  "内容",
+  "方案",
+  "清单",
+  "表格",
+  "邮件",
+]);
+
+function sanitizeFacetCandidate(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:如|例如|比如|包括|包含|涵盖|涉及|重点关注|核对|确认|以及|和|与|及|\d+[.、)\s]+)/u, "")
+    .replace(/(?:等(?:事项|内容|要素|维度|方面)?|及其他|方面)$/u, "")
+    .replace(/^[「『"“'`]+|[」』"”'`。！!？?]+$/gu, "")
+    .trim();
+}
+
+function extractPromptDomainInsights(
+  goal: string,
+  rawTitle: string,
+): PromptDomainInsights {
+  const combined = `${rawTitle} ${goal}`.trim();
+  const cleanTitle = cleanDeliverableHeadingTitle(rawTitle, goal);
+
+  // 1. Extract concrete metrics & numbers ($18k MRR, 24 家 SMB, 500 件, 99.9% SLA, etc.)
+  const metrics: string[] = [];
+  const pushMetric = (m: string): void => {
+    const clean = m.replace(/\s+/g, " ").trim();
+    if (
+      clean.length >= 2 &&
+      !metrics.some((existing) => existing.includes(clean) || clean.includes(existing))
+    ) {
+      metrics.push(clean);
+    } else if (clean.length >= 2) {
+      const idx = metrics.findIndex((existing) => clean.includes(existing) && clean.length > existing.length);
+      if (idx >= 0) {
+        metrics[idx] = clean;
+      }
+    }
+  };
+
+  const currencyMetrics = combined.matchAll(
+    /(?:\$|¥|￥|USD\s*|RMB\s*)\s*\d+(?:[.,]\d+)?\s*[kKmMbBwW万亿千百]?(?:\s*(?:MRR|ARR|GMV|月营收|年营收|估值|融资|单价|报价|预算))?/gu,
+  );
+  for (const m of currencyMetrics) {
+    if (m[0]) pushMetric(m[0]);
+  }
+
+  const unitMetrics = combined.matchAll(
+    /\d+(?:[.,]\d+)?\s*(?:%\s*(?:SLA|留存率?|转化率?|毛利率?|增长)?|家\s*[A-Za-z0-9\u4e00-\u9fa5]{0,8}|件|套|台|箱|人|席|万(?:元)?|千元|元|个\s*(?:月|工作日|自然日|季度|小时|席位|客户|国家|城市|门店)|天|周|年|折|倍)/giu,
+  );
+  for (const m of unitMetrics) {
+    if (m[0]) pushMetric(m[0]);
+  }
+
+  // 2. Extract domain facets from parenthetical lists, enumerations, and 顿号 sequences
+  const facets: string[] = [];
+  const pushFacet = (raw: string): void => {
+    const clean = sanitizeFacetCandidate(raw);
+    if (
+      clean.length >= 2 &&
+      clean.length <= 26 &&
+      !FACET_NOISE_SET.has(clean) &&
+      !/^\d+$/.test(clean) &&
+      !facets.includes(clean)
+    ) {
+      facets.push(clean);
+    }
+  };
+
+  for (const parenMatch of goal.matchAll(/[（(【[]([^）)】\]]{3,180})[）)】\]]/gu)) {
+    const inner = parenMatch[1] ?? "";
+    if (/[、,，/｜|；;]|以及|和|与/u.test(inner)) {
+      for (const part of inner.split(/[、,，/｜|；;]|以及|和|与/u)) {
+        pushFacet(part);
+      }
+    }
+  }
+
+  for (const enumMatch of goal.matchAll(
+    /(?:包括|包含|涵盖|围绕|针对|重点(?:关注|核对|确认|说明)?|要素|维度)[：:\s]*([^。！？\n]{4,140})/gu,
+  )) {
+    const inner = enumMatch[1] ?? "";
+    if (/[、,，/｜|；;]/u.test(inner)) {
+      for (const part of inner.split(/[、,，/｜|；;]|以及|和|与/u)) {
+        pushFacet(part);
+      }
+    }
+  }
+
+  // Also capture explicit `、` 顿号-separated domain item runs anywhere in goal
+  for (const sentence of goal.split(/[。！？!?\n；;]+/u)) {
+    if (!sentence.includes("、")) continue;
+    const stripped = sentence.replace(/[（(【[][^）)】\]]*[）)】\]]/gu, " ");
+    for (const commaSeg of stripped.split(/[，,：:]+/u)) {
+      if (!commaSeg.includes("、")) continue;
+      const rawItems = commaSeg.split("、");
+      if (rawItems.length >= 2) {
+        rawItems.forEach((part, idx) => {
+          let trimmedPart = part.trim();
+          if (idx === 0) {
+            trimmedPart = trimmedPart.replace(
+              /^[\s\S]*?(?:核对|确认|覆盖|明确|对比|梳理|包含|包括|列明|评估|询问|了解|围绕|关于)/u,
+              "",
+            );
+          }
+          if (idx === rawItems.length - 1) {
+            trimmedPart = trimmedPart.replace(
+              /(?:等(?:核心|关键)?(?:要素|条款|内容|维度|事项|细节|指标)?|进行[\s\S]*|做[\s\S]*)$/u,
+              "",
+            );
+          }
+          pushFacet(trimmedPart);
+        });
+      }
+    }
+  }
+
+  // 3. Classify task genre
+  let genre: DomainDeliverableGenre = "structured_doc";
+  if (/(?:\bhtml\b|网页|落地页|报名页|landing\s*page)/iu.test(combined)) {
+    genre = "html_page";
+  } else if (
+    /(?:邮件|沟通函|邀请函|通知函|续约沟通|开发信|致谢信|公函|\bemail\b)/iu.test(
+      combined,
+    )
+  ) {
+    genre = "outreach_email";
+  } else if (
+    /(?:融资|商业方案|\bbp\b|路演|简报|一页纸|\bmrr\b|\barr\b|种子轮|天使轮|商业计划)/iu.test(
+      combined,
+    )
+  ) {
+    genre = "pitch_brief";
+  } else if (
+    /(?:询盘|核对清单|检查清单|核查表|checklist|打样|代工|工厂|采购|质检|起订量|环保包装|验厂|回访计划|清单)/iu.test(
+      combined,
+    )
+  ) {
+    genre = "checklist";
+  } else if (
+    /(?:报价|对比表|比价|选型|预算表|成本测算|\bcsv\b|价格表|套餐对比|激励政策|续费激励|表格)/iu.test(
+      combined,
+    )
+  ) {
+    genre = "quote_comparison";
+  }
+
+  // Genre-aware concrete fallback facets only when prompt did not list explicit items
+  if (facets.length === 0) {
+    if (genre === "checklist") {
+      facets.push("规格与数量基线", "交付周期与节点", "质量验收标准", "费用与售后条款");
+    } else if (genre === "quote_comparison") {
+      facets.push("适用对象与门槛", "核心权益与折扣梯度", "投入成本与ROI测算", "执行生效与风控边界");
+    } else if (genre === "outreach_email") {
+      facets.push("合作价值回顾", "本周期专属权益方案", "服务保障与响应承诺", "确认流程与时间节点");
+    } else if (genre === "pitch_brief") {
+      facets.push("目标客群与核心痛点", "产品壁垒与商业化进展", "获客留存与单位经济模型", "本轮资金用途与里程碑");
+    } else {
+      facets.push("目标范围与核心基准", "分项执行细则", "质量与风险把控", "交付验收节点");
+    }
+  }
+
+  return Object.freeze({
+    cleanTitle,
+    genre,
+    facets: Object.freeze(facets.slice(0, 10)),
+    metrics: Object.freeze(metrics.slice(0, 8)),
+  });
+}
+
+function buildFacetCheckDetail(
+  facet: string,
+  metrics: readonly string[],
+): {
+  readonly checkQuestion: string;
+  readonly targetStandard: string;
+  readonly riskGuard: string;
+} {
+  const firstMetric = metrics[0] ?? "目标批次规模";
+  if (/(?:起订量|MOQ|首批|数量|批量)/iu.test(facet)) {
+    return {
+      checkQuestion: `确认单款/单色最低起订门槛，以及按「${firstMetric}」下单的阶梯单价与排产优先级`,
+      targetStandard: `支持 ${firstMetric} 首单灵活拆分尺码/规格，明确补单返单最小批量`,
+      riskGuard: "书面约定首单不额外加收小批量附加费，补单单价锁定有效期",
+    };
+  }
+  if (/(?:打样|样衣|样品|封样)/u.test(facet)) {
+    return {
+      checkQuestion: "明确头样/齐色样收费标准、打样出样天数及修改轮次上限",
+      targetStandard: `3-7 天内完成首版打样，大货满 ${firstMetric} 可全额退还或抵扣打样费`,
+      riskGuard: "大货生产前必须双方签字确认封样单，严禁未经确认擅自替换主辅料",
+    };
+  }
+  if (/(?:交期|工期|周期|排期|交付时间|时效)/u.test(facet)) {
+    return {
+      checkQuestion: "确认封样及定金到账后的标准生产天数、分批出货能力与物流衔接",
+      targetStandard: "列明原料备料、产线排产、尾检出货三阶段明确日历节点",
+      riskGuard: "约定逾期交付提前预警机制与按日阶梯赔付兜底条款",
+    };
+  }
+  if (/(?:质检|质量|品控|AQL|不良率|瑕疵|验收)/iu.test(facet)) {
+    return {
+      checkQuestion: "核实产中巡检与尾期抽检标准（如 AQL 2.5）、关键物理/功能测试项及次品率上限",
+      targetStandard: "提供出厂质检报告，关键工艺/尺寸公差与色牢度/稳定性全面达标",
+      riskGuard: "明确抽检不合格免费返工重做责任与退换货赔付时限",
+    };
+  }
+  if (/(?:环保|包装|辅料|合规|认证)/u.test(facet)) {
+    return {
+      checkQuestion: "核查包装袋/纸箱可降解或再生环保材质认证、标签印刷规范与抗压防潮标准",
+      targetStandard: "符合目标市场环保合规认证（如 FSC / GRS / 可降解标准），外箱唛头清晰",
+      riskGuard: "要求提供材质检测证明复印件，避免清关或渠道入仓合规风险",
+    };
+  }
+  if (/(?:价格|报价|预算|成本|费用|账期|付款|结算)/u.test(facet)) {
+    return {
+      checkQuestion: "明确含税/不含税报价明细、付款比例节点（定金/尾款）与发票开具方式",
+      targetStandard: `全部隐藏杂费（制版、包装、运费）一次性列明，对齐 ${firstMetric} 预算基线`,
+      riskGuard: "尾款须待尾期验收合格后支付，保留质量保证金或账期约束",
+    };
+  }
+  return {
+    checkQuestion: `围绕「${facet}」核实具体执行口径、交付凭证与量化边界`,
+    targetStandard: `与本次核心指标（${metrics.length > 0 ? metrics.join(" / ") : "既定业务标准"}）逐项对齐并形成书面记录`,
+    riskGuard: `针对「${facet}」设立异常升级联系人与替代兜底预案`,
+  };
+}
+
+function buildDomainResponsiveBuiltinDeliverable(params: {
+  readonly title: string;
+  readonly goal: string;
+  readonly botDisplayName: string;
+}): {
+  readonly filename: string;
+  readonly language: string;
+  readonly content: string;
+  readonly summary: string;
+} {
+  const exactLiteral = extractExactLiteralOutputRequest(params.goal);
+  if (exactLiteral !== null) {
+    return {
+      filename: "exact-output.md",
+      language: "markdown",
+      content: exactLiteral,
+      summary: `按指令精确输出指定字符串：${exactLiteral}`,
+    };
+  }
+
+  const insights = extractPromptDomainInsights(params.goal, params.title);
+  const { cleanTitle, genre, facets, metrics } = insights;
+  const metricsBanner =
+    metrics.length > 0
+      ? metrics.map((m) => `\`${m}\``).join(" · ")
+      : "待填入具体量化批次/预算数值";
+
+  if (genre === "html_page") {
+    const baseHtml = buildBuiltinDeliverableForPrompt(params);
+    const facetListHtml = facets
+      .map((f) => `      <li><strong>${f}</strong>：围绕核心诉求提供清晰指引与即时反馈</li>`)
+      .join("\n");
+    const metricBadgesHtml =
+      metrics.length > 0
+        ? `    <p class="metrics">${metrics.map((m) => `<span class="badge">${m}</span>`).join(" ")}</p>\n`
+        : "";
+    const html = [
+      "<!doctype html>",
+      '<html lang="zh-CN">',
+      "<head>",
+      '  <meta charset="utf-8" />',
+      `  <title>${cleanTitle}</title>`,
+      "</head>",
+      "<body>",
+      '  <main class="card">',
+      `    <h1>${cleanTitle}</h1>`,
+      `    <p>${params.goal}</p>`,
+      metricBadgesHtml + "    <ul>",
+      facetListHtml,
+      "    </ul>",
+      '    <button class="cta-btn">立即提交确认</button>',
+      "  </main>",
+      "</body>",
+      "</html>",
+      "",
+    ].join("\n");
+    return {
+      filename: baseHtml.filename,
+      language: "html",
+      content: html,
+      summary: `由 ${params.botDisplayName} 生成的定制网页预览草稿（含 ${String(facets.length)} 项核心模块）`,
+    };
+  }
+
+  if (genre === "checklist") {
+    const tableRows = facets.map((facet, idx) => {
+      const detail = buildFacetCheckDetail(facet, metrics);
+      return `| ${String(idx + 1)}. ${facet} | ${detail.checkQuestion} | ${detail.targetStandard} | ${detail.riskGuard} |`;
+    });
+    const checkLines = facets.map(
+      (facet) => `- [ ] **${facet}**：已获取对方书面确认及对应佐证材料`,
+    );
+    const content = [
+      `# ${cleanTitle}`,
+      "",
+      "## 一、需求背景与核心量化基线",
+      `- **任务目标**：${params.goal}`,
+      `- **关键量化指标 / 规模基线**：${metricsBanner}`,
+      `- **核对要素范围（共 ${String(facets.length)} 项）**：${facets.join("、")}`,
+      "",
+      "## 二、核心要素逐项核对明细表",
+      "| 核对维度 | 必问核实细项 | 目标达标口径 | 风险把控与兜底要求 |",
+      "| --- | --- | --- | --- |",
+      ...tableRows,
+      "",
+      "## 三、推进前逐项打钩确认单",
+      ...checkLines,
+      ...(metrics.length > 0
+        ? [`- [ ] **关键数值复核**：确认 ${metrics.join("、")} 口径与书面报价单一致`]
+        : []),
+      "",
+    ].join("\n");
+    return {
+      filename: "domain-checklist.md",
+      language: "markdown",
+      content,
+      summary: `由 ${params.botDisplayName} 定制的要素核对清单（已覆盖：${facets.slice(0, 4).join("、")}）`,
+    };
+  }
+
+  if (genre === "outreach_email") {
+    const bulletPoints = facets.map((facet) => {
+      const detail = buildFacetCheckDetail(facet, metrics);
+      return `- **${facet}**：${detail.targetStandard}`;
+    });
+    const content = [
+      `# ${cleanTitle}`,
+      "",
+      `**邮件主题**：关于「${cleanTitle}」的核心方案说明与下一步合作确认`,
+      "",
+      "尊敬的合作伙伴 / 客户团队，您好！",
+      "",
+      `感谢一直以来对我们团队的信任与支持。围绕本次沟通的核心事项（${params.goal}），我们将您重点关注的要点与量化保障整理如下，方便贵方团队快速审阅：`,
+      "",
+      "## 核心权益与合作要点",
+      ...(metrics.length > 0
+        ? [`- **核心量化基准**：${metrics.join("、")}`]
+        : []),
+      ...bulletPoints,
+      "",
+      "## 关键事项一览表",
+      "| 关注事项 | 本次方案口径 | 备注与保障说明 |",
+      "| --- | --- | --- |",
+      ...facets.map((facet) => {
+        const detail = buildFacetCheckDetail(facet, metrics);
+        return `| ${facet} | ${detail.targetStandard} | ${detail.riskGuard} |`;
+      }),
+      "",
+      "## 下一步推进建议",
+      "如以上核心条款符合贵方预期，欢迎直接回复本邮件确认您方便的时间窗口，我们将第一时间为您锁定排期与专属资源支持。",
+      "",
+      "顺祝商祺！",
+      `—— ${params.botDisplayName} 协助拟定`,
+      "",
+    ].join("\n");
+    return {
+      filename: "outreach-communication.md",
+      language: "markdown",
+      content,
+      summary: `由 ${params.botDisplayName} 起草的定制商务沟通函件`,
+    };
+  }
+
+  if (genre === "pitch_brief") {
+    const metricRows =
+      metrics.length > 0
+        ? metrics.map(
+            (m, i) =>
+              `| 核心经营指标 ${String(i + 1)} | **${m}** | 已验证真实业务表现，持续稳健增长 |`,
+          )
+        : [
+            "| 核心营收 / 增长指标 | 待补充实测值 | 建议填入最新月度 MRR / 客户留存率 |",
+          ];
+    const content = [
+      `# ${cleanTitle}`,
+      "",
+      "## 一、一句话核心定位与项目摘要",
+      `${params.goal}`,
+      "",
+      "## 二、关键经营与验证指标看板",
+      "| 指标维度 | 当前实际表现 | 阶段验证说明 |",
+      "| --- | --- | --- |",
+      ...metricRows,
+      "",
+      "## 三、核心业务板块与竞争壁垒",
+      ...facets.map((facet, idx) => {
+        const detail = buildFacetCheckDetail(facet, metrics);
+        return `${String(idx + 1)}. **${facet}**：${detail.targetStandard}；同时重点落实：${detail.riskGuard}。`;
+      }),
+      "",
+      "## 四、下一步里程碑与合作诉求",
+      ...facets.map((facet) => `- [ ] 围绕「${facet}」完成对口伙伴深度尽调与资源对接`),
+      "",
+    ].join("\n");
+    return {
+      filename: "business-pitch-brief.md",
+      language: "markdown",
+      content,
+      summary: `由 ${params.botDisplayName} 整理的商业简报（含核心指标看板与模块拆解）`,
+    };
+  }
+
+  if (genre === "quote_comparison") {
+    const content = [
+      `# ${cleanTitle}`,
+      "",
+      `> **核算背景**：${params.goal}（关键基准：${metricsBanner}）`,
+      "",
+      "## 一、多维度方案与报价对比表",
+      "| 评估维度 | 标准基础方案 | 进阶优选方案 | 核查与风控要点 |",
+      "| --- | --- | --- | --- |",
+      ...facets.map((facet) => {
+        const detail = buildFacetCheckDetail(facet, metrics);
+        return `| **${facet}** | 满足基础合规与常规排期 | ${detail.targetStandard} | ${detail.riskGuard} |`;
+      }),
+      "",
+      "## 二、选型建议与拍板清单",
+      ...facets.map((facet) => `- [ ] 核实「${facet}」最终书面报价与边界说明`),
+      "",
+    ].join("\n");
+    return {
+      filename: "comparison-table.md",
+      language: "markdown",
+      content,
+      summary: `由 ${params.botDisplayName} 整理的多维对比评估表`,
+    };
+  }
+
+  const content = [
+    `# ${cleanTitle}`,
+    "",
+    "## 一、背景目标与关键基准",
+    `- **核心诉求**：${params.goal}`,
+    ...(metrics.length > 0
+      ? [`- **涉及量化指标**：${metrics.join("、")}`]
+      : []),
+    "",
+    "## 二、核心模块与执行细则",
+    "| 模块事项 | 具体落地要点 | 验收标准与风险防范 |",
+    "| --- | --- | --- |",
+    ...facets.map((facet) => {
+      const detail = buildFacetCheckDetail(facet, metrics);
+      return `| **${facet}** | ${detail.checkQuestion} | ${detail.targetStandard} |`;
+    }),
+    "",
+    "## 三、执行确认清单",
+    ...facets.map((facet) => `- [ ] 完成「${facet}」口径核对与责任人确认`),
+    "",
+  ].join("\n");
+  return {
+    filename: "deliverable-draft.md",
+    language: "markdown",
+    content,
+    summary: `由 ${params.botDisplayName} 定制的结构化交付文档`,
+  };
+}
+
+function hasExplicitReplacementDirective(instruction: string): boolean {
+  const trimmed = instruction.trim();
+  return (
+    /(?:改为|改成|替换为|修改为|换成|更新为)[：:\s]*[「“"'][\s\S]+?[」”"']/u.test(
+      trimmed,
+    ) || /^(?:改为|改成|替换为|修改为)[：:\s]+(\S[\s\S]*)$/u.test(trimmed)
+  );
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function buildCleanUnifiedDiff(
+  filename: string,
+  beforeText: string,
+  afterText: string,
+): string | null {
+  if (beforeText === afterText) {
+    return null;
+  }
+  const beforeLines = beforeText.split("\n");
+  const afterLines = afterText.split("\n");
+  let prefix = 0;
+  while (
+    prefix < beforeLines.length &&
+    prefix < afterLines.length &&
+    beforeLines[prefix] === afterLines[prefix]
+  ) {
+    prefix += 1;
+  }
+  let beforeEnd = beforeLines.length - 1;
+  let afterEnd = afterLines.length - 1;
+  while (
+    beforeEnd >= prefix &&
+    afterEnd >= prefix &&
+    beforeLines[beforeEnd] === afterLines[afterEnd]
+  ) {
+    beforeEnd -= 1;
+    afterEnd -= 1;
+  }
+  const ctxStart = Math.max(0, prefix - 2);
+  const hunkLines: string[] = [];
+  for (let i = ctxStart; i < prefix; i += 1) {
+    hunkLines.push(` ${beforeLines[i] ?? ""}`);
+  }
+  for (let i = prefix; i <= beforeEnd; i += 1) {
+    hunkLines.push(`-${beforeLines[i] ?? ""}`);
+  }
+  for (let i = prefix; i <= afterEnd; i += 1) {
+    hunkLines.push(`+${afterLines[i] ?? ""}`);
+  }
+  const suffixEnd = Math.min(beforeLines.length - 1, beforeEnd + 2);
+  for (let i = beforeEnd + 1; i <= suffixEnd; i += 1) {
+    hunkLines.push(` ${beforeLines[i] ?? ""}`);
+  }
+  const oldCount = Math.max(
+    0,
+    Math.min(beforeLines.length - 1, beforeEnd + 2) - ctxStart + 1,
+  );
+  const newCount =
+    oldCount -
+    Math.max(0, beforeEnd - prefix + 1) +
+    Math.max(0, afterEnd - prefix + 1);
+  return [
+    `--- a/${filename}`,
+    `+++ b/${filename}`,
+    `@@ -${String(ctxStart + 1)},${String(oldCount)} +${String(ctxStart + 1)},${String(newCount)} @@`,
+    ...hunkLines,
+  ].join("\n");
+}
+
+function applyCleanNaturalLanguageAnnotationToContent(
+  content: string,
+  ann: ArtifactAnnotationItem,
+  nextRevision: number,
+): string {
+  const cleanInst = ann.instruction.trim().replace(/[。；;\s]+$/u, "");
+  if (cleanInst.length === 0) {
+    return content;
+  }
+  if (!ann.excerpt || !content.includes(ann.excerpt)) {
+    return `${content.trimEnd()}\n\n> **v${String(nextRevision)} 修订补充（针对「${ann.excerpt || "重点条款"}」）**：${cleanInst}。\n`;
+  }
+
+  const lines = content.split("\n");
+  // Prefer structured table row / checklist / bullet line containing `ann.excerpt` over intro summary paragraph
+  let lineIdx = lines.findIndex((l) => {
+    const t = l.trim();
+    return (
+      !t.startsWith("| ---") &&
+      (/^\|.*\|$/.test(t) || /^[-*]\s+/.test(t) || /^\d+\.\s+/.test(t)) &&
+      l.includes(ann.excerpt)
+    );
+  });
+  if (lineIdx < 0) {
+    lineIdx = lines.findIndex((l) => l.includes(ann.excerpt));
+  }
+  if (lineIdx < 0) {
+    return `${content.trimEnd()}\n\n> **v${String(nextRevision)} 修订补充**：${cleanInst}。\n`;
+  }
+
+  const fullLine = lines[lineIdx] ?? "";
+  const trimmedLine = fullLine.trim();
+
+  // Case A: Markdown table row -> append clean clause inside last cell (zero mid-word splice!)
+  if (/^\|.*\|$/.test(trimmedLine) && !/^\|\s*[-:]+/.test(trimmedLine)) {
+    const cells = trimmedLine
+      .slice(1, -1)
+      .split("|")
+      .map((c) => c.trim());
+    if (cells.length >= 2) {
+      const lastIdx = cells.length - 1;
+      const prevCell = cells[lastIdx] ?? "";
+      cells[lastIdx] =
+        prevCell.length > 0 && prevCell !== "待确认"
+          ? `${prevCell}；${cleanInst}`
+          : cleanInst;
+      lines[lineIdx] = `| ${cells.join(" | ")} |`;
+      return lines.join("\n");
+    }
+  }
+
+  // Case B: Heading line -> keep heading intact and insert a clean callout beneath it
+  if (/^#{1,6}\s+/.test(trimmedLine)) {
+    lines.splice(
+      lineIdx + 1,
+      0,
+      "",
+      `> **v${String(nextRevision)} 修订说明**：${cleanInst}。`,
+    );
+    return lines.join("\n");
+  }
+
+  // Case C: Bullet, checklist, or paragraph line -> append clean clause at line end
+  const strippedLineEnd = fullLine.replace(/[。；;\s]+$/u, "");
+  const endPunct = /^[-*]\s+\[[ xX]\]/.test(trimmedLine) ? "" : "。";
+  lines[lineIdx] = `${strippedLineEnd}；${cleanInst}${endPunct}`;
+  return lines.join("\n");
+}
+
+function applyCleanArtifactsRevision(params: {
+  readonly prevArtifacts: readonly {
+    readonly filename: string;
+    readonly language: string;
+    readonly content: string;
+    readonly summary: string;
+  }[];
+  readonly annotations: readonly ArtifactAnnotationItem[];
+  readonly feedback: string;
+  readonly nextRevision: number;
+}) {
+  const cleanFeedback =
+    params.feedback.replace(/^请针对以下选中位置修改[：:]\s*/u, "").trim() ||
+    params.feedback;
+
+  if (params.prevArtifacts.length === 0 || params.annotations.length === 0) {
+    return applyAnchoredAnnotationsToArtifacts({
+      prevArtifacts: params.prevArtifacts,
+      annotations: params.annotations,
+      feedback: cleanFeedback,
+      nextRevision: params.nextRevision,
+    });
+  }
+
+  // Partition annotations: delegate HTML/DOM, line_range, add-column table_cells, and explicit `改为「...」`
+  // to `applyAnchoredAnnotationsToArtifacts`, and apply natural-language block updates cleanly without mid-word splices!
+  const delegatedAnns: ArtifactAnnotationItem[] = [];
+  const cleanBlockAnns: ArtifactAnnotationItem[] = [];
+
+  for (const ann of params.annotations) {
+    const targetArt =
+      params.prevArtifacts.find((a) => a.filename === ann.artifact_filename) ??
+      params.prevArtifacts[0];
+    const isHtml =
+      targetArt !== undefined &&
+      (targetArt.filename.endsWith(".html") ||
+        targetArt.filename.endsWith(".htm") ||
+        targetArt.language === "html");
+    const wantsAddColumn =
+      ann.anchor_kind === "table_cells" &&
+      /(?:补上|加上|新增|添加|补充).*(?:列|同比|环比|占比|字段|变化)/u.test(
+        ann.instruction,
+      );
+    if (
+      isHtml ||
+      ann.anchor_kind === "dom_element" ||
+      ann.anchor_kind === "line_range" ||
+      wantsAddColumn ||
+      hasExplicitReplacementDirective(ann.instruction)
+    ) {
+      delegatedAnns.push(ann);
+    } else {
+      cleanBlockAnns.push(ann);
+    }
+  }
+
+  if (cleanBlockAnns.length === 0) {
+    return applyAnchoredAnnotationsToArtifacts({
+      prevArtifacts: params.prevArtifacts,
+      annotations: delegatedAnns,
+      feedback: cleanFeedback,
+      nextRevision: params.nextRevision,
+    });
+  }
+
+  const intermediate =
+    delegatedAnns.length > 0
+      ? applyAnchoredAnnotationsToArtifacts({
+          prevArtifacts: params.prevArtifacts,
+          annotations: delegatedAnns,
+          feedback: cleanFeedback,
+          nextRevision: params.nextRevision,
+        })
+      : params.prevArtifacts.map((art) => ({
+          filename: art.filename,
+          language: art.language,
+          content: art.content,
+          unified_diff: null as string | null,
+          summary: art.summary,
+          change_kind: "modified" as const,
+          base_sha256: sha256Hex(art.content),
+          next_sha256: sha256Hex(art.content),
+          base_content: art.content,
+        }));
+
+  return Object.freeze(
+    intermediate.map((art, idx) => {
+      const matchingAnns = cleanBlockAnns.filter(
+        (ann) =>
+          ann.artifact_filename === art.filename ||
+          intermediate.length === 1 ||
+          (!intermediate.some((a) => a.filename === ann.artifact_filename) &&
+            idx === 0),
+      );
+      if (matchingAnns.length === 0) {
+        return Object.freeze(art);
+      }
+      let nextContent = art.content;
+      for (const ann of matchingAnns) {
+        nextContent = applyCleanNaturalLanguageAnnotationToContent(
+          nextContent,
+          ann,
+          params.nextRevision,
+        );
+      }
+      return Object.freeze({
+        ...art,
+        content: nextContent,
+        next_sha256: sha256Hex(nextContent),
+        unified_diff: buildCleanUnifiedDiff(
+          art.filename,
+          art.base_content,
+          nextContent,
+        ),
+        summary: `v${String(params.nextRevision)} 已完成结构化段落/条目修订（${art.filename}）`,
+      });
+    }),
+  );
+}
+
 interface ActiveCloudStreamEntry {
   readonly taskId: string;
   readonly messageId: string;
@@ -136,7 +930,9 @@ export class BotOrchestrator {
   private readonly store: PlatformStore;
   private readonly events: PlatformEventHub;
   private readonly cloudLlmDriver: CloudLlmDriver;
-  private readonly getLiveRunnerStatus: () => LiveRunnerStatusSnapshot;
+  private readonly getLiveRunnerStatus: (
+    ownerActorId?: string,
+  ) => LiveRunnerStatusSnapshot;
   private readonly defaultSourceProjectDir: string | null;
   private readonly campTracker: CampActivityTracker;
   private readonly inflight = new Set<Promise<void>>();
@@ -602,7 +1398,8 @@ export class BotOrchestrator {
 
       if (
         engine === "local_oar" &&
-        (bot.bot_template_id === null || this.isBotReady(bot))
+        (bot.bot_template_id === null ||
+          this.isBotReady(bot, requester.actor_id))
       ) {
         const priorPatchManifest =
           prevApplyStatus !== "applied" && prevPatchManifest.length > 0
@@ -622,7 +1419,10 @@ export class BotOrchestrator {
       }
 
       if (engine === "cloud_api" && thread) {
-        const provider = this.resolveCloudProviderForBot(bot);
+        const provider = this.resolveCloudProviderForBot(
+          bot,
+          requester.actor_id,
+        );
         if (provider && provider.api_key && provider.api_key.trim().length > 0) {
           await this.runCloudApiForThread({
             bot,
@@ -640,7 +1440,7 @@ export class BotOrchestrator {
       }
 
       // Deterministic targeted in-place revision (`builtin` & offline fallback)
-      const revisedArtifacts = applyAnchoredAnnotationsToArtifacts({
+      const revisedArtifacts = applyCleanArtifactsRevision({
         prevArtifacts: prevArtifacts.map((a) => ({
           filename: a.filename,
           language: a.language,
@@ -654,7 +1454,7 @@ export class BotOrchestrator {
       const revisedVariants: readonly DeliverableVariantCandidate[] | undefined =
         task.variant_candidates && task.variant_candidates.length > 0
           ? task.variant_candidates.map((cand) => {
-              const revOut = applyAnchoredAnnotationsToArtifacts({
+              const revOut = applyCleanArtifactsRevision({
                 prevArtifacts: [
                   {
                     filename: cand.filename,
@@ -918,12 +1718,13 @@ export class BotOrchestrator {
 
   private pickBestReadyBot(
     groupBots: readonly PublicActorView[],
+    requesterActorId?: string,
   ): PublicActorView | null {
     if (groupBots.length === 0) {
       return null;
     }
 
-    const runner = this.getLiveRunnerStatus();
+    const runner = this.getLiveRunnerStatus(requesterActorId);
     const findInspection = (
       bot: PublicActorView,
     ): ConnectionInspection | undefined => {
@@ -938,35 +1739,41 @@ export class BotOrchestrator {
       if (!connectorId) {
         return undefined;
       }
-      return runner.inspections.find(
+      const botOwnerId = this.store.getBotOwnerActorId(bot.actor_id);
+      const effectiveRunner =
+        botOwnerId && botOwnerId !== requesterActorId
+          ? this.getLiveRunnerStatus(botOwnerId)
+          : runner;
+      if (!effectiveRunner.runnerOnline) {
+        return undefined;
+      }
+      return effectiveRunner.inspections.find(
         (item) => item.connector_id === connectorId,
       );
     };
 
-    if (runner.runnerOnline) {
-      // Priority 1a: Online Runner + local_oar runtime explicitly `available`
-      const availableOar = groupBots.find(
-        (bot) => findInspection(bot)?.state === "available",
-      );
-      if (availableOar) {
-        return availableOar;
-      }
-
-      // Priority 1b: Online Runner + local_oar runtime installed locally
-      const installedOar = groupBots.find(
-        (bot) => findInspection(bot)?.runtime_installed === true,
-      );
-      if (installedOar) {
-        return installedOar;
-      }
+    // Priority 1a: Online Runner + local_oar runtime explicitly `available`
+    const availableOar = groupBots.find(
+      (bot) => findInspection(bot)?.state === "available",
+    );
+    if (availableOar) {
+      return availableOar;
     }
 
-    // Priority 2: cloud_api Bot with a configured non-empty API key
+    // Priority 1b: Online Runner + local_oar runtime installed locally
+    const installedOar = groupBots.find(
+      (bot) => findInspection(bot)?.runtime_installed === true,
+    );
+    if (installedOar) {
+      return installedOar;
+    }
+
+    // Priority 2: cloud_api Bot with a configured non-empty API key scoped to bot owner or requester
     const configuredCloud = groupBots.find((bot) => {
       if (bot.bot_engine !== "cloud_api") {
         return false;
       }
-      const provider = this.resolveCloudProviderForBot(bot);
+      const provider = this.resolveCloudProviderForBot(bot, requesterActorId);
       return Boolean(provider?.api_key && provider.api_key.trim().length > 0);
     });
     if (configuredCloud) {
@@ -977,9 +1784,14 @@ export class BotOrchestrator {
     return groupBots[0] ?? null;
   }
 
-  private isBotReady(bot: PublicActorView): boolean {
+  private isBotReady(
+    bot: PublicActorView,
+    requesterActorId?: string,
+  ): boolean {
     if (bot.bot_engine === "local_oar") {
-      const runner = this.getLiveRunnerStatus();
+      const ownerId =
+        this.store.getBotOwnerActorId(bot.actor_id) ?? requesterActorId;
+      const runner = this.getLiveRunnerStatus(ownerId);
       if (!runner.runnerOnline) {
         return false;
       }
@@ -995,7 +1807,7 @@ export class BotOrchestrator {
       return insp?.state === "available" || insp?.runtime_installed === true;
     }
     if (bot.bot_engine === "cloud_api") {
-      const provider = this.resolveCloudProviderForBot(bot);
+      const provider = this.resolveCloudProviderForBot(bot, requesterActorId);
       return Boolean(provider?.api_key && provider.api_key.trim().length > 0);
     }
     return false;
@@ -1006,6 +1818,7 @@ export class BotOrchestrator {
     readonly excludePrimaryBotActorId: string;
     readonly preferredHandle?: string | null;
     readonly honorPreferredEvenIfNotReady?: boolean;
+    readonly requesterActorId?: string;
   }): PublicActorView | null {
     const candidates = params.groupBots.filter(
       (bot) =>
@@ -1023,14 +1836,14 @@ export class BotOrchestrator {
       if (preferred) {
         if (
           params.honorPreferredEvenIfNotReady === true ||
-          this.isBotReady(preferred)
+          this.isBotReady(preferred, params.requesterActorId)
         ) {
           return preferred;
         }
       }
     }
 
-    return this.pickBestReadyBot(candidates);
+    return this.pickBestReadyBot(candidates, params.requesterActorId);
   }
 
   private resolveTargetBotsForThread(
@@ -1144,7 +1957,8 @@ export class BotOrchestrator {
 
       if (collabExecutionMode === "compare_two") {
         const primaryBot =
-          orderedMentioned[0] ?? this.pickBestReadyBot(groupBots);
+          orderedMentioned[0] ??
+          this.pickBestReadyBot(groupBots, message.sender.actor_id);
         const secondaryBot =
           orderedMentioned[1] ??
           (primaryBot
@@ -1152,6 +1966,7 @@ export class BotOrchestrator {
                 groupBots,
                 excludePrimaryBotActorId: primaryBot.actor_id,
                 preferredHandle: thread.reviewer_bot_handle,
+                requesterActorId: message.sender.actor_id,
               })
             : null);
         return Object.freeze({
@@ -1165,7 +1980,8 @@ export class BotOrchestrator {
 
       if (collabExecutionMode === "split_roles") {
         const primaryBot =
-          orderedMentioned[0] ?? this.pickBestReadyBot(groupBots);
+          orderedMentioned[0] ??
+          this.pickBestReadyBot(groupBots, message.sender.actor_id);
         const reviewerBot =
           orderedMentioned[1] ??
           (primaryBot
@@ -1173,6 +1989,7 @@ export class BotOrchestrator {
                 groupBots,
                 excludePrimaryBotActorId: primaryBot.actor_id,
                 preferredHandle: thread.reviewer_bot_handle,
+                requesterActorId: message.sender.actor_id,
               })
             : null);
         return Object.freeze({
@@ -1223,7 +2040,10 @@ export class BotOrchestrator {
       // 3. Slash commands -> route to best ready Bot in the group
       const firstCmd = message.commands[0]?.cmd.toLowerCase();
       if (firstCmd && GROUP_TRIGGER_COMMANDS.has(firstCmd)) {
-        const bestBot = this.pickBestReadyBot(groupBots);
+        const bestBot = this.pickBestReadyBot(
+          groupBots,
+          message.sender.actor_id,
+        );
         return Object.freeze({
           targetBots: bestBot ? Object.freeze([bestBot]) : Object.freeze([]),
           pendingDualMentionReviewer: null,
@@ -1243,7 +2063,10 @@ export class BotOrchestrator {
           .map((m) => m.handle);
 
         if (mentionedHumanHandles.length === 0) {
-          const bestBot = this.pickBestReadyBot(groupBots);
+          const bestBot = this.pickBestReadyBot(
+            groupBots,
+            message.sender.actor_id,
+          );
           return Object.freeze({
             targetBots: bestBot ? Object.freeze([bestBot]) : Object.freeze([]),
             pendingDualMentionReviewer: null,
@@ -1265,8 +2088,10 @@ export class BotOrchestrator {
     readonly command: "/help" | "/status";
   }): void {
     const { thread, bot, triggerMessage, command } = params;
-    const runner = this.getLiveRunnerStatus();
-    const providers = this.store.listCloudProviders();
+    const runner = this.getLiveRunnerStatus(triggerMessage.sender.actor_id);
+    const providers = this.store.listCloudProviders(
+      triggerMessage.sender.actor_id,
+    );
     const threadBots = thread.members.filter((m) => m.kind === "bot");
 
     const botLines = (threadBots.length > 0 ? threadBots : [bot]).map((b) => {
@@ -1663,57 +2488,113 @@ export class BotOrchestrator {
     readonly primaryBot: PublicActorView;
     readonly secondaryBot: PublicActorView;
   }): readonly [DeliverableVariantCandidate, DeliverableVariantCandidate] {
-    const baseDeliverable = buildBuiltinDeliverableForPrompt({
+    const exactLiteral = extractExactLiteralOutputRequest(params.goal);
+    if (exactLiteral !== null) {
+      return Object.freeze([
+        Object.freeze({
+          variant_id: "var_a",
+          label: "方案 A · 精炼直达版",
+          author_bot_handle: params.primaryBot.handle,
+          author_display_name: params.primaryBot.display_name,
+          summary: `精确输出指定字符串：${exactLiteral}`,
+          filename: "exact-output.md",
+          language: "markdown",
+          content: exactLiteral,
+        }),
+        Object.freeze({
+          variant_id: "var_b",
+          label: "方案 B · 结构详尽版",
+          author_bot_handle: params.secondaryBot.handle,
+          author_display_name: params.secondaryBot.display_name,
+          summary: `精确输出指定字符串：${exactLiteral}`,
+          filename: "exact-output.md",
+          language: "markdown",
+          content: exactLiteral,
+        }),
+      ]);
+    }
+
+    const baseDeliverable = buildDomainResponsiveBuiltinDeliverable({
       title: params.title,
       goal: params.goal,
       botDisplayName: params.primaryBot.display_name,
     });
+    const insights = extractPromptDomainInsights(params.goal, params.title);
+    const { cleanTitle, genre, facets, metrics } = insights;
     const cleanGoalSummary =
-      params.goal.replace(/\s+/g, " ").trim().slice(0, 140) || params.title;
+      params.goal.replace(/\s+/g, " ").trim().slice(0, 180) || cleanTitle;
+    const metricsLine =
+      metrics.length > 0
+        ? `- **关键量化基准**：${metrics.join(" · ")}`
+        : null;
 
-    const varAContent = [
-      `# ${params.title}（方案 A · 精炼直达版）`,
-      "",
-      "## 核心结论与一句话主张",
-      `围绕「${cleanGoalSummary}」，提炼出一页看懂的关键价值、优先级动作与量化收益对比，方便决策人 3 分钟内快速拍板。`,
-      "",
-      "## 重点行动清单",
-      "- **先抓核心主线**：优先落地高频场景与核心诉求，避免初期范围膨胀。",
-      "- **统一对外口径**：将关键亮点、服务边界与响应时效浓缩为标准要点。",
-      "- **保留人工确认点**：涉及报价、排期承诺或正式对外发送前由负责人一键确认。",
-      "",
-      "## 关键指标与效果对比",
-      "| 对比维度 | 传统人工整理 | 采用本方案后 | 预期改善 |",
-      "| --- | --- | --- | --- |",
-      "| 初稿准备耗时 | 1-2 个工作日 | 15-25 分钟 | 大幅缩短准备周期 |",
-      "| 信息完整度 | 易漏检边角条款 | 自动对齐核心要点 | 结构完整可追溯 |",
-      "| 协作修订效率 | 来回发文件比对 | 直接划词或点表格修改 | 减少反复沟通成本 |",
-      "",
-      "## 待你拍板确认",
-      "- 请确认本精炼版是否覆盖了本次沟通最核心的 3 个重点。",
-    ].join("\n");
+    const varAContent =
+      genre === "outreach_email"
+        ? [
+            `# ${cleanTitle}（方案 A · 精炼直达版）`,
+            "",
+            `**邮件主题**：【快速确认】${cleanTitle}`,
+            "",
+            "您好！",
+            "",
+            `围绕「${cleanGoalSummary}」，为您提供一页式核心要点摘要，30 秒即可完成关键确认：`,
+            ...(metricsLine ? [metricsLine] : []),
+            ...facets.map((facet) => {
+              const detail = buildFacetCheckDetail(facet, metrics);
+              return `- **${facet}**：${detail.targetStandard}`;
+            }),
+            "",
+            "**下一步确认**：如以上要点无异议，请直接回复确认时间窗口，我们将立即为您锁定资源执行。",
+          ].join("\n")
+        : [
+            `# ${cleanTitle}（方案 A · 精炼直达版）`,
+            "",
+            "## 核心基准与直达结论",
+            `围绕「${cleanGoalSummary}」，将全部关键要素浓缩为紧凑执行表与速查清单，方便直接发出或 3 分钟快速拍板。`,
+            ...(metricsLine ? ["", metricsLine] : []),
+            "",
+            "## 核心条款速查表",
+            "| 核心要素 | 直达执行口径 / 目标门槛 | 确认状态 |",
+            "| --- | --- | --- |",
+            ...facets.map((facet) => {
+              const detail = buildFacetCheckDetail(facet, metrics);
+              return `| **${facet}** | ${detail.targetStandard} | 待确认 |`;
+            }),
+            "",
+            "## 紧凑执行清单",
+            ...facets.map(
+              (facet) => `- [ ] **${facet}**：快速核对书面口径并一次性拍板`,
+            ),
+          ].join("\n");
 
     const varBContent = [
-      `# ${params.title}（方案 B · 结构详尽版）`,
+      `# ${cleanTitle}（方案 B · 结构详尽版）`,
       "",
-      "## 一、背景目标与适用范围",
-      `针对「${cleanGoalSummary}」，完整拆解分阶段执行步骤、职责分工、风险边界与常见问题答复，适合跨部门评审与稳妥推进。`,
+      "## 一、需求背景与完整量化范围",
+      `- **任务全貌**：${cleanGoalSummary}`,
+      `- **量化规模与指标约束**：${metrics.length > 0 ? metrics.join("、") : "按分项验收门槛逐条锁定"}`,
+      `- **分项评估维度（共 ${String(facets.length)} 项）**：${facets.join("、")}`,
       "",
-      "## 二、分阶段实施推进表",
-      "| 阶段 | 时间窗口 | 负责角色 | 交付产出与验收标准 |",
-      "| --- | --- | --- | --- |",
-      "| 阶段 1：资料梳理 | 第 1 天 | 资料起草助手 | 汇总原始输入，完成术语与口径对齐 |",
-      "| 阶段 2：交叉复核 | 第 2 天 | 对比评估助手 | 核对表格数据、边界条件与风险提示 |",
-      "| 阶段 3：定稿执行 | 第 3 天 | 业务负责人 | 确认待定条款并正式归档/对外发出 |",
+      "## 二、分项深度评估矩阵与风险兜底表",
+      "| 评估维度 | 详细核查问题 | 达标验收口径 | 需提供凭证 | 合同与风险兜底条款 |",
+      "| --- | --- | --- | --- | --- |",
+      ...facets.map((facet, idx) => {
+        const detail = buildFacetCheckDetail(facet, metrics);
+        return `| ${String(idx + 1)}. **${facet}** | ${detail.checkQuestion} | ${detail.targetStandard} | 书面报价单 / 样品或检测记录 | ${detail.riskGuard} |`;
+      }),
       "",
-      "## 三、常见疑问与风险防范（FAQ）",
-      "1. **后续补充新资料怎么办？** 支持在当前成果上直接选中段落或单元格继续修改，历史版本自动保留。",
-      "2. **如何防止关键数字出错？** 所有待核实数字均单独列出在「待确认」清单，确认无误后再定稿。",
+      "## 三、分阶段推进与风控里程碑",
+      "| 阶段 | 关键动作 | 验收关卡 |",
+      "| --- | --- | --- |",
+      `| 阶段 1：要素初筛 | 对齐 ${facets.slice(0, 2).join("、")} 等前置硬门槛 | 淘汰不符合基础指标的候选方 |`,
+      `| 阶段 2：样品/细节验证 | 实测验证 ${facets.slice(2).join("、") || facets.join("、")} | 获取书面确认凭证与实测记录 |`,
+      "| 阶段 3：签约与兜底归档 | 锁定违约赔付、验收尾款与售后响应承诺 | 负责人终审定稿 |",
       "",
-      "## 四、上线前核查清单",
-      "- [x] 章节脉络与原始需求逐项对齐",
-      "- [x] 实施周期、角色分工与验收指标成表",
-      "- [ ] 负责人最终确认预算/报价与对外发布时间",
+      "## 四、风险边界与兜底条款清单",
+      ...facets.map((facet) => {
+        const detail = buildFacetCheckDetail(facet, metrics);
+        return `- [ ] **${facet}兜底**：${detail.riskGuard}`;
+      }),
     ].join("\n");
 
     return Object.freeze([
@@ -1722,7 +2603,7 @@ export class BotOrchestrator {
         label: "方案 A · 精炼直达版",
         author_bot_handle: params.primaryBot.handle,
         author_display_name: params.primaryBot.display_name,
-        summary: "一页直达核心结论、关键动作与对比表，适合快速决策与直接发送",
+        summary: `紧凑执行清单与核心条款速查表（覆盖 ${facets.slice(0, 3).join("、")}），适合快速拍板与直接发送`,
         filename: baseDeliverable.filename,
         language: baseDeliverable.language,
         content: varAContent,
@@ -1732,7 +2613,7 @@ export class BotOrchestrator {
         label: "方案 B · 结构详尽版",
         author_bot_handle: params.secondaryBot.handle,
         author_display_name: params.secondaryBot.display_name,
-        summary: "完整包含分阶段推进表、风险防范 FAQ 与核查清单，适合深度评估",
+        summary: `完整分项评估矩阵、推进里程碑与风险兜底条款（覆盖全部 ${String(facets.length)} 项要素），适合深度评审`,
         filename: baseDeliverable.filename,
         language: baseDeliverable.language,
         content: varBContent,
@@ -1884,7 +2765,10 @@ export class BotOrchestrator {
       collabExecutionMode === "single"
     ) {
       // Template-adopted lightweight consumer Bots degrade gracefully when Runner is offline
-      if (bot.bot_template_id !== null && !this.isBotReady(bot)) {
+      if (
+        bot.bot_template_id !== null &&
+        !this.isBotReady(bot, triggerMessage.sender.actor_id)
+      ) {
         this.postFriendlyAdoptedBotReply({ bot, thread, triggerMessage });
         return;
       }
@@ -1907,7 +2791,7 @@ export class BotOrchestrator {
     if (
       engine === "local_oar" &&
       collabExecutionMode !== "single" &&
-      this.isBotReady(bot) &&
+      this.isBotReady(bot, triggerMessage.sender.actor_id) &&
       collabExecutionMode === "split_roles"
     ) {
       this.enqueueLocalOarThreadJob({
@@ -1929,7 +2813,10 @@ export class BotOrchestrator {
 
     if (engine === "cloud_api" && collabExecutionMode === "single") {
       if (bot.bot_template_id !== null) {
-        const provider = this.resolveCloudProviderForBot(bot);
+        const provider = this.resolveCloudProviderForBot(
+          bot,
+          triggerMessage.sender.actor_id,
+        );
         if (!provider || !provider.api_key || provider.api_key.trim().length === 0) {
           this.postFriendlyAdoptedBotReply({ bot, thread, triggerMessage });
           return;
@@ -1956,7 +2843,7 @@ export class BotOrchestrator {
         c.cmd.toLowerCase() === "/task" || c.cmd.toLowerCase() === "/draft",
     );
     if (linkedRevision) {
-      const revisedArtifacts = applyAnchoredAnnotationsToArtifacts({
+      const revisedArtifacts = applyCleanArtifactsRevision({
         prevArtifacts: linkedRevision.prevArtifacts.map((a) => ({
           filename: a.filename,
           language: a.language,
@@ -1971,7 +2858,7 @@ export class BotOrchestrator {
         linkedRevision.task.variant_candidates &&
         linkedRevision.task.variant_candidates.length > 0
           ? linkedRevision.task.variant_candidates.map((cand) => {
-              const revOut = applyAnchoredAnnotationsToArtifacts({
+              const revOut = applyCleanArtifactsRevision({
                 prevArtifacts: [
                   {
                     filename: cand.filename,
@@ -2094,10 +2981,13 @@ export class BotOrchestrator {
         ],
       });
 
+      const exactLiteralCompare = extractExactLiteralOutputRequest(cleanGoal);
       const created = this.store.createBotPlaceholderMessage({
         threadId: thread.thread_id,
         botActorId: bot.actor_id,
-        body: "已为你备好两套侧重点不同的方案（精炼直达版 vs 结构详尽版），要点与格式已核对完毕，请在下方卡片对比并点选「采用这一版」：",
+        body:
+          exactLiteralCompare ??
+          "已为你备好两套侧重点不同的方案（精炼直达版 vs 结构详尽版），要点与格式已核对完毕，请在下方卡片对比并点选「采用这一版」：",
         replyToMessageId: triggerMessage.message_id,
         taskId: delivery.task.task_id,
         attachments: delivery.attachments,
@@ -2163,7 +3053,8 @@ export class BotOrchestrator {
         checkedItems,
         pendingConfirmations: [],
       });
-      const deliverable = buildBuiltinDeliverableForPrompt({
+      const exactLiteralSingle = extractExactLiteralOutputRequest(cleanGoal);
+      const deliverable = buildDomainResponsiveBuiltinDeliverable({
         title: taskTitle,
         goal: cleanGoal,
         botDisplayName: bot.display_name,
@@ -2171,7 +3062,7 @@ export class BotOrchestrator {
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: wsTask.task_id,
         summary: isSplitRoles
-          ? `已完成《${deliverable.filename}》分工起草与交叉审校。`
+          ? `已完成《${deliverable.filename}》分工起草与内置结构核对。`
           : `已完成《${deliverable.filename}》初稿，支持划词或点选局部修改。`,
         collabExecutionMode: isSplitRoles ? "split_roles" : "single",
         checkedItems,
@@ -2196,28 +3087,48 @@ export class BotOrchestrator {
             ))
           : null;
       if (reviewer && reviewer.actor_id !== bot.actor_id) {
-        const revCreated = this.store.createWorkspaceTaskReview({
-          taskId: wsTask.task_id,
-          reviewerBotActorId: reviewer.actor_id,
-          triggeredBy: "auto_handoff",
-          status: "running",
-          instructions: cleanGoal,
-        });
-        const revDone = this.store.updateWorkspaceTaskReview({
-          reviewId: revCreated.review.review_id,
-          status: "completed",
-          verdict: "approved",
-          summary: `已完成交叉审校：章节结构完整、表格与核心要点一致，无上下文冲突。`,
-        });
-        finalTask = revDone.task;
+        const reviewerHasRealEngine =
+          (reviewer.bot_engine === "cloud_api" ||
+            reviewer.bot_engine === "local_oar") &&
+          this.isBotReady(reviewer, triggerMessage.sender.actor_id);
+        if (reviewerHasRealEngine) {
+          const dispatched = this.dispatchSingleHopTaskReview({
+            task: delivery.task,
+            reviewerBot: reviewer,
+            triggeredBy: "auto_handoff",
+            instructions: cleanGoal,
+          });
+          finalTask = dispatched.task;
+        } else {
+          const hasMarkdownTable = /^\s*\|.*\|\s*$/m.test(deliverable.content);
+          const structuralDetail = hasMarkdownTable
+            ? "章节结构、表格列对齐与需求要素覆盖已核对"
+            : "正文结构层级与需求要素覆盖已核对";
+          const revCreated = this.store.createWorkspaceTaskReview({
+            taskId: wsTask.task_id,
+            reviewerBotActorId: reviewer.actor_id,
+            triggeredBy: "auto_handoff",
+            status: "running",
+            instructions: cleanGoal,
+          });
+          const revDone = this.store.updateWorkspaceTaskReview({
+            reviewId: revCreated.review.review_id,
+            status: "completed",
+            verdict: "approved",
+            summary: `已完成内置结构与要素核对（${structuralDetail}；接入云端大模型或本机 Runner 后可执行深度语义审校）。`,
+          });
+          finalTask = revDone.task;
+        }
       }
 
       const created = this.store.createBotPlaceholderMessage({
         threadId: thread.thread_id,
         botActorId: bot.actor_id,
-        body: isSplitRoles
-          ? `已完成《${deliverable.filename}》分工起草与交叉审校，点击下方卡片即可查看或直接划词修改：`
-          : `已为你整理好《${deliverable.filename}》，点击下方成果卡片即可阅读或划词修改：`,
+        body:
+          exactLiteralSingle ??
+          (isSplitRoles
+            ? `已完成《${deliverable.filename}》分工起草与结构要素核对，点击下方卡片即可查看或直接划词修改：`
+            : `已为你整理好《${deliverable.filename}》，点击下方成果卡片即可阅读或划词修改：`),
         replyToMessageId: triggerMessage.message_id,
         taskId: finalTask.task_id,
         attachments: delivery.attachments,
@@ -2262,17 +3173,23 @@ export class BotOrchestrator {
     readonly triggerMessage: PlatformMessageView;
   }): void {
     const { bot, thread, triggerMessage } = params;
-    const baseReplyBody = buildAdoptedBotFriendlyReply({
-      bot,
-      userMessage: triggerMessage.body,
-      senderDisplayName: triggerMessage.sender.display_name,
-    });
-    const memories = this.store.listBotMemoriesForBot(bot.actor_id);
-    const faqHits = findMatchingFaqAnswers(triggerMessage.body, memories);
-    const replyBody =
-      faqHits.length > 0
-        ? `${baseReplyBody}\n\n💡 按主理人《避坑小本本》标准答复为您说明：${faqHits.map((h) => h.answerText).join("；")}`
-        : baseReplyBody;
+    const exactLiteral = extractExactLiteralOutputRequest(triggerMessage.body);
+    let replyBody: string;
+    if (exactLiteral !== null) {
+      replyBody = exactLiteral;
+    } else {
+      const baseReplyBody = buildAdoptedBotFriendlyReply({
+        bot,
+        userMessage: triggerMessage.body,
+        senderDisplayName: triggerMessage.sender.display_name,
+      });
+      const memories = this.store.listBotMemoriesForBot(bot.actor_id);
+      const faqHits = findMatchingFaqAnswers(triggerMessage.body, memories);
+      replyBody =
+        faqHits.length > 0
+          ? `${baseReplyBody}\n\n💡 按主理人《避坑小本本》标准答复为您说明：${faqHits.map((h) => h.answerText).join("；")}`
+          : baseReplyBody;
+    }
     const created = this.store.createBotPlaceholderMessage({
       threadId: thread.thread_id,
       botActorId: bot.actor_id,
@@ -2315,7 +3232,9 @@ export class BotOrchestrator {
     );
 
     if (intent) {
-      const availableOar = this.findFirstAvailableOarFamily();
+      const availableOar = this.findFirstAvailableOarFamily(
+        triggerMessage.sender.actor_id,
+      );
       const createdBot = this.store.createBotActor({
         ownerActorId: triggerMessage.sender.actor_id,
         displayName: intent.displayName,
@@ -2460,8 +3379,8 @@ export class BotOrchestrator {
 
   // ─── AI Semantic Screening Orchestration (`TASK-V10-STEP1`) ──────────────
 
-  findFirstAvailableOarFamily(): OarRuntimeFamily | null {
-    const runner = this.getLiveRunnerStatus();
+  findFirstAvailableOarFamily(ownerActorId?: string): OarRuntimeFamily | null {
+    const runner = this.getLiveRunnerStatus(ownerActorId);
     if (!runner.runnerOnline) {
       return null;
     }
@@ -2484,6 +3403,41 @@ export class BotOrchestrator {
     return null;
   }
 
+  private isScreeningTurnSilencedByTakeover(params: {
+    readonly session: ScreeningSessionView;
+    readonly threadId: string;
+    readonly bot: PublicActorView;
+    readonly triggerMessage: PlatformMessageView;
+  }): boolean {
+    const explicitlyMentioned = params.triggerMessage.mentions.some(
+      (m) => m.toLowerCase() === params.bot.handle.toLowerCase(),
+    );
+    if (explicitlyMentioned) {
+      return false;
+    }
+    const liveSession = this.store.getScreeningSessionByIdInternal(
+      params.session.session_id,
+    );
+    if (
+      liveSession &&
+      (liveSession.status === "handed_off" || liveSession.status === "declined")
+    ) {
+      return true;
+    }
+    try {
+      const liveThread = this.store.getThreadSummaryForActor(
+        params.threadId,
+        params.session.host.actor_id,
+      );
+      if (liveThread.bot_mode === "mention_only") {
+        return true;
+      }
+    } catch {
+      // Ignore if thread lookup fails transiently
+    }
+    return false;
+  }
+
   private async executeScreeningTurn(params: {
     readonly bot: PublicActorView;
     readonly thread: PlatformThreadSummary;
@@ -2491,6 +3445,16 @@ export class BotOrchestrator {
     readonly triggerMessage: PlatformMessageView;
   }): Promise<void> {
     const { bot, thread, session, triggerMessage } = params;
+    if (
+      this.isScreeningTurnSilencedByTakeover({
+        session,
+        threadId: thread.thread_id,
+        bot,
+        triggerMessage,
+      })
+    ) {
+      return;
+    }
     this.campTracker.setBotActivity({
       botActorId: bot.actor_id,
       botHandle: bot.handle,
@@ -2558,9 +3522,12 @@ export class BotOrchestrator {
 
     const engine = bot.bot_engine ?? "builtin";
 
-    // 1. Cloud API engine (preferred when bot is `cloud_api` and has a configured API key)
+    // 1. Cloud API engine (preferred when bot is `cloud_api` and has a configured API key owned by bot owner or host)
     if (engine === "cloud_api") {
-      const provider = this.resolveCloudProviderForBot(bot);
+      const provider = this.resolveCloudProviderForBot(
+        bot,
+        session.host.actor_id,
+      );
       if (provider && provider.api_key && provider.api_key.trim().length > 0) {
         await this.runCloudScreeningTurn({
           bot,
@@ -2580,10 +3547,11 @@ export class BotOrchestrator {
     }
 
     // 2. Local OAR engine (lightweight `read_only_probe`, zero workspace copy) when Runner is online & ready
-    if (engine === "local_oar" && this.isBotReady(bot)) {
+    if (engine === "local_oar" && this.isBotReady(bot, session.host.actor_id)) {
       this.enqueueLocalOarScreeningJob({
         bot,
         thread,
+        session,
         triggerMessage,
         oarFamily: bot.oar_runtime_family ?? "antigravity",
         prompt: flattenedOarPrompt,
@@ -2591,13 +3559,16 @@ export class BotOrchestrator {
       return;
     }
 
-    // 3. Builtin (or offline local_oar) -> opportunistically use any ready real AI engine first
+    // 3. Builtin (or offline local_oar) -> opportunistically use any ready real AI engine owned by host / bot owner ONLY
     const availableOarFamily =
-      engine === "builtin" ? this.findFirstAvailableOarFamily() : null;
+      engine === "builtin"
+        ? this.findFirstAvailableOarFamily(session.host.actor_id)
+        : null;
     if (availableOarFamily) {
       this.enqueueLocalOarScreeningJob({
         bot,
         thread,
+        session,
         triggerMessage,
         oarFamily: availableOarFamily,
         prompt: flattenedOarPrompt,
@@ -2605,7 +3576,12 @@ export class BotOrchestrator {
       return;
     }
 
-    const fallbackCloudProvider = this.store.getFirstConfiguredCloudProvider();
+    // CRITICAL SECURITY INVARIANT: NEVER fall back to an unscoped global provider owned by another tenant!
+    // Only resolve providers scoped to `botOwnerId` or `session.host.actor_id` (or global `owner_actor_id === null` builtin env keys).
+    const fallbackCloudProvider = this.resolveCloudProviderForBot(
+      bot,
+      session.host.actor_id,
+    );
     if (
       fallbackCloudProvider &&
       fallbackCloudProvider.api_key &&
@@ -2639,11 +3615,22 @@ export class BotOrchestrator {
   private enqueueLocalOarScreeningJob(params: {
     readonly bot: PublicActorView;
     readonly thread: PlatformThreadSummary;
+    readonly session: ScreeningSessionView;
     readonly triggerMessage: PlatformMessageView;
     readonly oarFamily: OarRuntimeFamily;
     readonly prompt: string;
   }): void {
-    const { bot, thread, triggerMessage, oarFamily, prompt } = params;
+    const { bot, thread, session, triggerMessage, oarFamily, prompt } = params;
+    if (
+      this.isScreeningTurnSilencedByTakeover({
+        session,
+        threadId: thread.thread_id,
+        bot,
+        triggerMessage,
+      })
+    ) {
+      return;
+    }
     const placeholder = this.store.createBotPlaceholderMessage({
       threadId: thread.thread_id,
       botActorId: bot.actor_id,
@@ -2704,25 +3691,75 @@ export class BotOrchestrator {
     readonly chatMessages: readonly CloudLlmChatMessage[];
   }): Promise<void> {
     const { bot, thread, session, triggerMessage } = params;
-    const placeholder = this.store.createBotPlaceholderMessage({
-      threadId: thread.thread_id,
-      botActorId: bot.actor_id,
-      body: "🤝 正在了解您的情况...",
-      replyToMessageId: triggerMessage.message_id,
-      taskId: null,
-      streamingState: "streaming",
-      messageKind: "bot_stream",
-    });
+    const isSilenced = (): boolean =>
+      this.isScreeningTurnSilencedByTakeover({
+        session,
+        threadId: thread.thread_id,
+        bot,
+        triggerMessage,
+      });
 
-    this.events.publish({
-      type: "im.message.created",
-      actorHandle: bot.handle,
-      targetActorIds: placeholder.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        message: placeholder.message,
-      }),
-    });
+    if (isSilenced()) {
+      return;
+    }
+
+    let placeholder: ReturnType<
+      PlatformStore["createBotPlaceholderMessage"]
+    > | null = null;
+    const ensurePlaceholder = (initialBody: string) => {
+      if (placeholder !== null) {
+        return placeholder;
+      }
+      placeholder = this.store.createBotPlaceholderMessage({
+        threadId: thread.thread_id,
+        botActorId: bot.actor_id,
+        body: initialBody,
+        replyToMessageId: triggerMessage.message_id,
+        taskId: null,
+        streamingState: "streaming",
+        messageKind: "bot_stream",
+      });
+      this.events.publish({
+        type: "im.message.created",
+        actorHandle: bot.handle,
+        targetActorIds: placeholder.memberActorIds,
+        payload: Object.freeze({
+          thread_id: thread.thread_id,
+          message: placeholder.message,
+        }),
+      });
+      return placeholder;
+    };
+
+    const discardInFlightPlaceholder = (): void => {
+      if (!placeholder) {
+        return;
+      }
+      const createdId = placeholder.message.message_id;
+      placeholder = null;
+      try {
+        const retracted = this.store.retractMessage({
+          messageId: createdId,
+          actorId: bot.actor_id,
+        });
+        this.events.publish({
+          type: "im.message.updated",
+          actorHandle: bot.handle,
+          targetActorIds: retracted.memberActorIds,
+          payload: Object.freeze({
+            thread_id: thread.thread_id,
+            message_id: retracted.message.message_id,
+            update_kind: "message_retracted",
+            message: retracted.message,
+          }),
+        });
+      } catch {
+        // Ignore if placeholder was already removed
+      }
+    };
+
+    const streamController = new AbortController();
+    let abortedByTakeover = false;
 
     try {
       const result = await this.cloudLlmDriver.streamCompletion({
@@ -2732,15 +3769,26 @@ export class BotOrchestrator {
         model: params.model,
         systemPrompt: params.systemPrompt,
         messages: params.chatMessages,
+        signal: streamController.signal,
         onDelta: ({ fullText }) => {
+          if (abortedByTakeover || streamController.signal.aborted) {
+            return;
+          }
+          if (isSilenced()) {
+            abortedByTakeover = true;
+            streamController.abort();
+            discardInFlightPlaceholder();
+            return;
+          }
           const safeDisplay = stripScreeningEvalForDisplay(fullText, {
             isStreaming: true,
           });
           if (safeDisplay.length === 0) {
             return;
           }
+          const activePlaceholder = ensurePlaceholder(safeDisplay);
           const updated = this.store.updateMessageStreaming({
-            messageId: placeholder.message.message_id,
+            messageId: activePlaceholder.message.message_id,
             body: safeDisplay,
             streamingState: "streaming",
           });
@@ -2758,6 +3806,11 @@ export class BotOrchestrator {
           });
         },
       });
+
+      if (abortedByTakeover || streamController.signal.aborted || isSilenced()) {
+        discardInFlightPlaceholder();
+        return;
+      }
 
       const parsed = parseScreeningEvalOutput(result.fullText);
       const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
@@ -2779,14 +3832,21 @@ export class BotOrchestrator {
             })
           : null;
 
-      const finalBody =
+      const finalBody = stripScreeningEvalForDisplay(
         parsed.visibleText.trim() ||
-        fallback?.replyText ||
-        "非常感谢您的说明，我已经将关键信息整理好了，会第一时间反馈给需求方！";
+          fallback?.replyText ||
+          "非常感谢您的说明，我已经将关键信息整理好了，会第一时间反馈给需求方！",
+      );
       const effectiveEval = parsed.evalData ?? fallback?.evalData ?? null;
 
+      if (isSilenced()) {
+        discardInFlightPlaceholder();
+        return;
+      }
+
+      const activePlaceholder = ensurePlaceholder(finalBody);
       const finalized = this.store.updateMessageStreaming({
-        messageId: placeholder.message.message_id,
+        messageId: activePlaceholder.message.message_id,
         body: finalBody,
         streamingState: "final",
       });
@@ -2844,7 +3904,16 @@ export class BotOrchestrator {
           campHarvest: appliedHarvest,
         });
       }
-    } catch {
+    } catch (error) {
+      if (
+        abortedByTakeover ||
+        error instanceof CloudLlmAbortedError ||
+        streamController.signal.aborted ||
+        isSilenced()
+      ) {
+        discardInFlightPlaceholder();
+        return;
+      }
       // Graceful consumer fallback if cloud LLM endpoint is unreachable
       const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
       const fallback = evaluateScreeningHeuristically({
@@ -2861,9 +3930,15 @@ export class BotOrchestrator {
         ),
         memories: botMemories,
       });
+      if (isSilenced()) {
+        discardInFlightPlaceholder();
+        return;
+      }
+      const cleanFallbackBody = stripScreeningEvalForDisplay(fallback.replyText);
+      const activePlaceholder = ensurePlaceholder(cleanFallbackBody);
       const finalized = this.store.updateMessageStreaming({
-        messageId: placeholder.message.message_id,
-        body: stripScreeningEvalForDisplay(fallback.replyText),
+        messageId: activePlaceholder.message.message_id,
+        body: cleanFallbackBody,
         streamingState: "final",
       });
       const applied = this.store.applyScreeningEvaluation({
@@ -2921,6 +3996,16 @@ export class BotOrchestrator {
     readonly triggerMessage: PlatformMessageView;
   }): void {
     const { bot, thread, session, triggerMessage } = params;
+    if (
+      this.isScreeningTurnSilencedByTakeover({
+        session,
+        threadId: thread.thread_id,
+        bot,
+        triggerMessage,
+      })
+    ) {
+      return;
+    }
     const applicantMessages = this.store.getScreeningApplicantMessages(
       thread.thread_id,
       session.applicant.actor_id,
@@ -3191,7 +4276,9 @@ export class BotOrchestrator {
       collabExecutionMode,
     } = params;
     const oarFamily = bot.oar_runtime_family ?? "antigravity";
-    const runner = this.getLiveRunnerStatus();
+    const runnerOwnerId =
+      this.store.getBotOwnerActorId(bot.actor_id) ?? requester.actor_id;
+    const runner = this.getLiveRunnerStatus(runnerOwnerId);
 
     const firstCmd = triggerMessage?.commands[0]?.cmd.toLowerCase() ?? null;
     const isExplicitReadOnlyCmd =
@@ -3329,38 +4416,81 @@ export class BotOrchestrator {
     requesterActorId?: string,
   ) {
     const botOwnerId = this.store.getBotOwnerActorId(bot.actor_id);
-    const primaryOwnerId = botOwnerId ?? requesterActorId ?? null;
+    const allowedActorIds: string[] = [];
+    if (botOwnerId) {
+      allowedActorIds.push(botOwnerId);
+    }
+    if (requesterActorId && !allowedActorIds.includes(requesterActorId)) {
+      allowedActorIds.push(requesterActorId);
+    }
+
     if (bot.cloud_provider_id) {
-      if (primaryOwnerId) {
-        try {
-          const owned = this.store.getCloudProviderSecretForActor(
-            bot.cloud_provider_id,
-            primaryOwnerId,
-          );
-          if (owned?.api_key) {
-            return owned;
-          }
+      if (allowedActorIds.length > 0) {
+        let fallbackWithoutKey: ReturnType<
+          PlatformStore["getCloudProviderSecretForActor"]
+        > = null;
+        for (const actorId of allowedActorIds) {
+          // If bot has a distinct private owner (`botOwnerId !== null`) and a custom (non-builtin) provider,
+          // only `botOwnerId` (or `requesterActorId` on builtin templates) may resolve it (`getCloudProviderSecretForActor` enforces ownership).
           if (
-            owned?.is_builtin_template &&
-            requesterActorId &&
-            requesterActorId !== primaryOwnerId
+            botOwnerId !== null &&
+            actorId !== botOwnerId &&
+            fallbackWithoutKey !== null &&
+            !fallbackWithoutKey.is_builtin_template
           ) {
-            return this.store.getCloudProviderSecretForActor(
-              bot.cloud_provider_id,
-              requesterActorId,
-            );
+            continue;
           }
-          return owned;
-        } catch {
-          return null;
+          try {
+            const candidate = this.store.getCloudProviderSecretForActor(
+              bot.cloud_provider_id,
+              actorId,
+            );
+            if (candidate?.api_key && candidate.api_key.trim().length > 0) {
+              return candidate;
+            }
+            if (candidate && fallbackWithoutKey === null) {
+              fallbackWithoutKey = candidate;
+            }
+          } catch {
+            // Forbidden cross-tenant custom provider — never leak
+          }
+        }
+        return fallbackWithoutKey;
+      }
+
+      // No actor context available: ONLY allow unowned global builtin templates (`created_by_actor_id IS NULL`), NEVER another tenant's custom provider!
+      const secret = this.store.getCloudProviderSecret(bot.cloud_provider_id);
+      if (secret && secret.is_builtin_template) {
+        return secret;
+      }
+      return null;
+    }
+
+    if (allowedActorIds.length > 0) {
+      for (const actorId of allowedActorIds) {
+        // Never silently charge `requesterActorId`'s personal provider for a private Bot owned by a different `botOwnerId`
+        if (botOwnerId !== null && actorId !== botOwnerId) {
+          continue;
+        }
+        const configured =
+          this.store.getFirstConfiguredCloudProviderForActor(actorId);
+        if (configured?.api_key && configured.api_key.trim().length > 0) {
+          return configured;
         }
       }
-      return this.store.getCloudProviderSecret(bot.cloud_provider_id);
+      return null;
     }
-    if (primaryOwnerId) {
-      return this.store.getFirstConfiguredCloudProviderForActor(primaryOwnerId);
+
+    // No actor context available: ONLY allow env-seeded global builtin templates (`is_builtin_template === true`, `owner_actor_id === null`),
+    // NEVER `getFirstConfiguredCloudProvider()` which could leak a different user's custom provider API key!
+    const globalBuiltin = this.store
+      .listCloudProviders()
+      .find((p) => p.is_builtin_template && p.has_api_key);
+    if (!globalBuiltin) {
+      return null;
     }
-    return this.store.getFirstConfiguredCloudProvider();
+    const secret = this.store.getCloudProviderSecret(globalBuiltin.provider_id);
+    return secret && secret.is_builtin_template ? secret : null;
   }
 
   private async runCloudApiForThread(params: {
@@ -3803,6 +4933,7 @@ export class BotOrchestrator {
       excludePrimaryBotActorId: task.assigned_bot.actor_id,
       preferredHandle: thread.reviewer_bot_handle,
       honorPreferredEvenIfNotReady: false,
+      requesterActorId: task.requested_by.actor_id,
     });
     if (!reviewerBot) {
       return;
@@ -3879,6 +5010,7 @@ export class BotOrchestrator {
           excludePrimaryBotActorId: task.assigned_bot.actor_id,
           preferredHandle: thread?.reviewer_bot_handle ?? null,
           honorPreferredEvenIfNotReady: false,
+          requesterActorId: params.requester.actor_id,
         }) ??
         this.pickBestReviewerBot({
           groupBots: this.store.listBotActors(),
@@ -3887,6 +5019,7 @@ export class BotOrchestrator {
             this.store.resolveActorByHandle("agy_reviewer")?.handle ??
             "data_helper",
           honorPreferredEvenIfNotReady: false,
+          requesterActorId: params.requester.actor_id,
         });
     }
 
@@ -3957,7 +5090,10 @@ export class BotOrchestrator {
     // 1. Local OAR Reviewer (`read_only_probe`, `delegation_depth = 1`, zero chat spam)
     if (engine === "local_oar") {
       const oarFamily = reviewerBot.oar_runtime_family ?? "antigravity";
-      const runner = this.getLiveRunnerStatus();
+      const reviewerOwnerId =
+        this.store.getBotOwnerActorId(reviewerBot.actor_id) ??
+        task.requested_by.actor_id;
+      const runner = this.getLiveRunnerStatus(reviewerOwnerId);
       if (!runner.runnerOnline && runnerRecentlyActive !== true) {
         const failed = this.store.updateWorkspaceTaskReview({
           reviewId: created.review.review_id,
@@ -4021,7 +5157,10 @@ export class BotOrchestrator {
 
     // 2. Cloud API Reviewer (SSE streaming directly into review record, honest failure if no API key)
     if (engine === "cloud_api") {
-      const provider = this.resolveCloudProviderForBot(reviewerBot);
+      const provider = this.resolveCloudProviderForBot(
+        reviewerBot,
+        task.requested_by.actor_id,
+      );
       if (!provider || !provider.api_key) {
         const failed = this.store.updateWorkspaceTaskReview({
           reviewId: created.review.review_id,

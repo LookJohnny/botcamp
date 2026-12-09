@@ -8,7 +8,9 @@ import {
   MessageSquare,
   MoreHorizontal,
   RefreshCw,
+  Search,
   Settings,
+  Sparkles,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -23,6 +25,7 @@ import type {
   DistributionFeedbackKind,
   DistributionMilestoneNotice,
   FeedPaginationAction,
+  MessageView,
   PostArtifact,
   PublicReusableTemplateSummary,
   SocialCommentView,
@@ -36,6 +39,63 @@ import { formatShortTime } from "../utils.js";
 import { Avatar } from "./Avatar.js";
 import { CampSharePosterModal } from "./CampSharePosterModal.js";
 import { MarkdownBody } from "./MarkdownBody.js";
+import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
+
+const NON_RECEPTIONIST_BOT_HANDLES = new Set([
+  "guide",
+  "doc_helper",
+  "data_helper",
+  "agy_coder",
+  "claude_reviewer",
+  "codex_fixer",
+]);
+
+function isDisallowedReceptionistBot(bot: ActorView): boolean {
+  const handle = bot.handle.toLowerCase();
+  if (NON_RECEPTIONIST_BOT_HANDLES.has(handle)) return true;
+  if (bot.display_name === "文档助手" || bot.display_name === "数据助手") {
+    return true;
+  }
+  return false;
+}
+
+function inferPostCategoryForPublish(
+  bodyText: string,
+  screeningEnabled: boolean,
+): SocialPostCategory | undefined {
+  if (/(?:招聘|招人|招工|急聘|诚聘|全职|兼职|月薪|年薪|岗位)/u.test(bodyText)) {
+    return "hiring";
+  }
+  if (screeningEnabled) {
+    return "service";
+  }
+  return undefined;
+}
+
+function resolvePosterGuardianName(
+  post: SocialPostView | null,
+  selectableBots: readonly ActorView[],
+  me: ActorView | null,
+): string | undefined {
+  if (!post) return undefined;
+  const boundBot = post.screening?.bot ?? null;
+  if (boundBot && !isDisallowedReceptionistBot(boundBot)) {
+    return boundBot.display_name;
+  }
+  if (
+    post.author.kind === "bot" &&
+    !isDisallowedReceptionistBot(post.author)
+  ) {
+    return post.author.display_name;
+  }
+  if (me && post.author.handle === me.handle) {
+    const ownCustom = selectableBots.find(
+      (b) => b.owner_handle === me.handle && !isDisallowedReceptionistBot(b),
+    );
+    if (ownCustom) return ownCustom.display_name;
+  }
+  return post.screening?.enabled ? "默认接待小助理" : undefined;
+}
 
 function normalizeComparableText(raw: string): string {
   return raw
@@ -263,6 +323,9 @@ export interface PlazaStageProps {
     readonly allow_agent_assist?: boolean;
     readonly artifact: PostArtifact | null;
     readonly screening?: SocialPostScreeningInput | null;
+    readonly screening_bot_handle?: string | null;
+    readonly screening_questions?: string;
+    readonly screening_reject_rules?: string;
   }) => Promise<void>;
   readonly onInquirePost?: (postId: string) => Promise<void>;
   readonly onJumpToScreeningCenter?: () => void;
@@ -334,6 +397,8 @@ export interface PlazaStageProps {
   readonly onDismissPost?: (postId: string) => void;
   readonly onSendPostToStudio?: (post: SocialPostView) => void;
   readonly onOpenCreateCircleModal?: () => void;
+  readonly savedNotes?: readonly MessageView[] | undefined;
+  readonly onOpenSavedMessages?: (() => void) | undefined;
 }
 
 type CircleSpaceTab = "stream" | "essence" | "pairings";
@@ -385,15 +450,23 @@ export function PlazaStage({
   dismissedPostIds,
   onDismissPost,
   onOpenCreateCircleModal,
+  savedNotes = [],
+  onOpenSavedMessages,
 }: PlazaStageProps) {
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const publishingRef = useRef(false);
   const [body, setBody] = useState("");
   const [composerCircleId, setComposerCircleId] = useState<string>(
     selectedCircleId ?? "",
   );
   const [screeningEnabled, setScreeningEnabled] = useState(false);
   const [screeningBotHandle, setScreeningBotHandle] = useState<string>("");
+  const [screeningQuestions, setScreeningQuestions] = useState<string>("");
+  const [screeningRejectRules, setScreeningRejectRules] = useState<string>("");
   const [publishing, setPublishing] = useState(false);
+  const [plazaSearchQuery, setPlazaSearchQuery] = useState<string>("");
+  const [aiScreeningOnly, setAiScreeningOnly] = useState<boolean>(false);
 
   const [inquiringPostId, setInquiringPostId] = useState<string | null>(null);
   const [connectingPairingId, setConnectingPairingId] = useState<string | null>(
@@ -474,66 +547,109 @@ export function PlazaStage({
     const owned = availableBots.filter(
       (b) =>
         b.kind === "bot" &&
-        b.handle !== "guide" &&
+        !isDisallowedReceptionistBot(b) &&
         me &&
         b.owner_handle === me.handle,
     );
-    const others = availableBots.filter(
+    const sharedReceptionists = availableBots.filter(
       (b) =>
         b.kind === "bot" &&
-        b.handle !== "guide" &&
-        (!me || b.owner_handle !== me.handle),
+        !isDisallowedReceptionistBot(b) &&
+        (!me || b.owner_handle !== me.handle) &&
+        (b.handle.includes("screen") ||
+          b.handle.includes("recept") ||
+          Boolean(b.bot_ask_questions?.trim()) ||
+          Boolean(b.bot_reject_rules?.trim())),
     );
-    return [...owned, ...others];
+    return [...owned, ...sharedReceptionists];
   }, [availableBots, me]);
+
+  const preferredDefaultScreeningBot = useMemo(() => {
+    if (!me) return null;
+    return (
+      selectableScreeningBots.find((b) => b.owner_handle === me.handle) ?? null
+    );
+  }, [selectableScreeningBots, me]);
+
+  const applyScreeningBotDefaults = (nextHandle: string): void => {
+    setScreeningBotHandle(nextHandle);
+    const chosen = selectableScreeningBots.find((b) => b.handle === nextHandle);
+    if (chosen) {
+      if (!screeningQuestions.trim() && chosen.bot_ask_questions?.trim()) {
+        setScreeningQuestions(chosen.bot_ask_questions.trim());
+      }
+      if (!screeningRejectRules.trim() && chosen.bot_reject_rules?.trim()) {
+        setScreeningRejectRules(chosen.bot_reject_rules.trim());
+      }
+    }
+  };
 
   useEffect(() => {
     if (!autoOpenScreeningSignal || autoOpenScreeningSignal.nonce === 0) return;
     setScreeningEnabled(true);
-    const targetHandle =
-      autoOpenScreeningSignal.botHandle ||
-      selectableScreeningBots[0]?.handle ||
-      "";
-    setScreeningBotHandle(targetHandle);
+    const candidateHandle =
+      autoOpenScreeningSignal.botHandle &&
+      selectableScreeningBots.some(
+        (b) => b.handle === autoOpenScreeningSignal.botHandle,
+      )
+        ? autoOpenScreeningSignal.botHandle
+        : (preferredDefaultScreeningBot?.handle ?? "");
+    applyScreeningBotDefaults(candidateHandle);
     composerTextareaRef.current?.focus();
-  }, [autoOpenScreeningSignal, selectableScreeningBots]);
+  }, [autoOpenScreeningSignal, selectableScreeningBots, preferredDefaultScreeningBot]);
 
   const handlePublish = async (): Promise<void> => {
-    if (body.trim().length === 0 || publishing) return;
+    if (body.trim().length === 0 || publishing || publishingRef.current) return;
+    publishingRef.current = true;
     setPublishing(true);
     try {
+      const trimmedBody = body.trim();
       const targetCircleId =
         composerCircleId.trim().length > 0 ? composerCircleId.trim() : null;
       const defaultBot = selectableScreeningBots.find(
         (b) => b.handle === screeningBotHandle,
       );
+      const effectiveBotHandle =
+        screeningBotHandle.trim().length > 0 ? screeningBotHandle.trim() : null;
+      const effectiveQuestions =
+        screeningQuestions.trim() || defaultBot?.bot_ask_questions?.trim() || "";
+      const effectiveRejectRules =
+        screeningRejectRules.trim() || defaultBot?.bot_reject_rules?.trim() || "";
+      const inferredCategory = inferPostCategoryForPublish(
+        trimmedBody,
+        screeningEnabled,
+      );
       await onPublishPost({
         title: "",
-        body: body.trim(),
-        ...(screeningEnabled ? { post_category: "hiring" as const } : {}),
+        body: trimmedBody,
+        ...(inferredCategory ? { post_category: inferredCategory } : {}),
         channel_thread_id: null,
         circle_id: targetCircleId,
         allow_agent_assist: screeningEnabled,
         artifact: null,
         ...(screeningEnabled
           ? {
+              screening_bot_handle: effectiveBotHandle,
+              screening_questions: effectiveQuestions,
+              screening_reject_rules: effectiveRejectRules,
               screening: {
                 enabled: true,
-                ...(screeningBotHandle.trim().length > 0
-                  ? { bot_handle: screeningBotHandle.trim() }
-                  : {}),
-                goal: body.trim().slice(0, 400),
-                questions: defaultBot?.bot_ask_questions?.trim() ?? "",
-                reject_rules: defaultBot?.bot_reject_rules?.trim() ?? "",
+                ...(effectiveBotHandle ? { bot_handle: effectiveBotHandle } : {}),
+                goal: trimmedBody.slice(0, 400),
+                questions: effectiveQuestions,
+                reject_rules: effectiveRejectRules,
               },
             }
           : {}),
       });
       setBody("");
       setScreeningEnabled(false);
+      setScreeningQuestions("");
+      setScreeningRejectRules("");
     } catch {
       // Error feedback is displayed via App toast; preserve composer draft for retry.
     } finally {
+      publishingRef.current = false;
       setPublishing(false);
     }
   };
@@ -597,10 +713,65 @@ export function PlazaStage({
         className="bc-minimal-composer-textarea"
         rows={2}
         data-testid="plaza-body-input"
-        placeholder="分享动态或发布信息…"
+        placeholder="分享动态、合作需求或项目进展…"
         value={body}
         onChange={(e) => setBody(e.target.value)}
       />
+
+      {screeningEnabled ? (
+        <div
+          className="bc-plaza-screening-drawer"
+          data-testid="plaza-screening-config-panel"
+        >
+          <div className="bc-plaza-screening-drawer-head">
+            <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
+            <span>AI 代接待设置 · 有人点「感兴趣」时由助理先帮你礼貌问清来意</span>
+          </div>
+          <div className="bc-plaza-screening-grid">
+            <label className="bc-plaza-screening-field">
+              <span className="bc-plaza-screening-label">由哪位助理接待</span>
+              <select
+                className="bc-field-select bc-plaza-screening-select"
+                data-testid="plaza-screening-bot-select"
+                value={screeningBotHandle}
+                onChange={(e) => applyScreeningBotDefaults(e.target.value)}
+              >
+                <option value="">默认接待小助理（免配置即用）</option>
+                {selectableScreeningBots.map((b) => (
+                  <option key={b.handle} value={b.handle}>
+                    {b.display_name} (@{b.handle})
+                    {me && b.owner_handle === me.handle ? " · 我的专属助理" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="bc-plaza-screening-field">
+              <span className="bc-plaza-screening-label">重点帮我问清什么（选填）</span>
+              <input
+                type="text"
+                className="bc-field-input"
+                data-testid="plaza-screening-questions-input"
+                placeholder="例如：起订量、预算范围、期望交期"
+                value={screeningQuestions}
+                onChange={(e) => setScreeningQuestions(e.target.value)}
+              />
+            </label>
+
+            <label className="bc-plaza-screening-field">
+              <span className="bc-plaza-screening-label">遇到什么情况礼貌婉拒（选填）</span>
+              <input
+                type="text"
+                className="bc-field-input"
+                data-testid="plaza-screening-reject-input"
+                placeholder="例如：纯广告推销或预算低于门槛请礼貌致谢"
+                value={screeningRejectRules}
+                onChange={(e) => setScreeningRejectRules(e.target.value)}
+              />
+            </label>
+          </div>
+        </div>
+      ) : null}
 
       <div className="bc-minimal-composer-bar">
         <div className="bc-minimal-composer-left">
@@ -624,13 +795,12 @@ export function PlazaStage({
             className={`bc-minimal-assist-toggle ${screeningEnabled ? "active" : ""}`}
             data-testid="plaza-screening-toggle"
             aria-pressed={screeningEnabled}
+            aria-expanded={screeningEnabled}
             onClick={() => {
               setScreeningEnabled((prev) => {
                 const next = !prev;
-                if (next && !screeningBotHandle) {
-                  setScreeningBotHandle(
-                    selectableScreeningBots[0]?.handle ?? "",
-                  );
+                if (next && !screeningBotHandle && preferredDefaultScreeningBot) {
+                  applyScreeningBotDefaults(preferredDefaultScreeningBot.handle);
                 }
                 return next;
               });
@@ -639,6 +809,19 @@ export function PlazaStage({
             <span className="bc-minimal-assist-dot" aria-hidden="true" />
             <span>AI 代接待</span>
           </button>
+
+          <SavedNotesQuickPicker
+            savedNotes={savedNotes}
+            buttonClassName="bc-minimal-assist-toggle"
+            testIdPrefix="plaza"
+            onOpenSavedMessages={onOpenSavedMessages}
+            onInsertNote={(noteText) => {
+              setBody((prev) =>
+                prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${noteText}` : noteText,
+              );
+              composerTextareaRef.current?.focus();
+            }}
+          />
         </div>
 
         <button
@@ -1480,12 +1663,11 @@ export function PlazaStage({
               posterPost?.author.villager ??
               null
             }
-            guardianName={
-              posterPost?.screening?.bot?.display_name ??
-              (posterPost?.author.kind === "bot"
-                ? posterPost.author.display_name
-                : undefined)
-            }
+            guardianName={resolvePosterGuardianName(
+              posterPost,
+              selectableScreeningBots,
+              me,
+            )}
             onClose={() => setPosterPost(null)}
           />
         ) : null}
@@ -1494,9 +1676,26 @@ export function PlazaStage({
   }
 
   // ─── Mode A: Minimalist Discovery Feed (`发现`) ──────────────────────────
+  const normalizedPlazaSearch = plazaSearchQuery.trim().toLowerCase();
   const filteredPublicPosts = (
     savedOnly ? posts.filter((p) => p.bookmarked_by_me) : posts
-  ).filter((p) => !isPostDismissed(p.post_id));
+  )
+    .filter((p) => !isPostDismissed(p.post_id))
+    .filter((p) => (!aiScreeningOnly ? true : Boolean(p.screening?.enabled)))
+    .filter((p) => {
+      if (!normalizedPlazaSearch) return true;
+      const haystack = [
+        p.title,
+        p.body,
+        p.author.display_name,
+        p.author.handle,
+        p.circle?.title ?? "",
+        ...p.tags,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(normalizedPlazaSearch);
+    });
 
   const discoveryTitle =
     tab === "following"
@@ -1523,6 +1722,40 @@ export function PlazaStage({
           </div>
 
           <div className="bc-minimal-discovery-actions">
+            <div className="bc-plaza-search-box">
+              <Search size={13} strokeWidth={1.8} aria-hidden="true" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                className="bc-plaza-search-input"
+                data-testid="plaza-search-input"
+                placeholder="搜索动态、圈子或关键词…"
+                aria-label="搜索广场动态"
+                value={plazaSearchQuery}
+                onChange={(e) => setPlazaSearchQuery(e.target.value)}
+              />
+              {plazaSearchQuery ? (
+                <button
+                  type="button"
+                  className="bc-plaza-search-clear"
+                  aria-label="清空搜索"
+                  onClick={() => setPlazaSearchQuery("")}
+                >
+                  <X size={12} />
+                </button>
+              ) : null}
+            </div>
+
+            <button
+              type="button"
+              className={`bc-plaza-filter-chip ${aiScreeningOnly ? "active" : ""}`}
+              data-testid="plaza-ai-screening-filter-btn"
+              aria-pressed={aiScreeningOnly}
+              onClick={() => setAiScreeningOnly((prev) => !prev)}
+            >
+              <span className="bc-minimal-assist-dot" aria-hidden="true" />
+              <span>仅看可 AI 对接</span>
+            </button>
             {onRefreshFeed ? (
               <button
                 type="button"
@@ -1652,12 +1885,11 @@ export function PlazaStage({
             posterPost?.author.villager ??
             null
           }
-          guardianName={
-            posterPost?.screening?.bot?.display_name ??
-            (posterPost?.author.kind === "bot"
-              ? posterPost.author.display_name
-              : undefined)
-          }
+          guardianName={resolvePosterGuardianName(
+            posterPost,
+            selectableScreeningBots,
+            me,
+          )}
           onClose={() => setPosterPost(null)}
         />
       ) : null}

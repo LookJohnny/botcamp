@@ -121,9 +121,7 @@ export function CloudSyncModal({
 
   if (!open) return null;
 
-  const isCloudConnected = Boolean(
-    apiBaseUrl || status?.upstream.configured || status?.deployment_mode === "saas",
-  );
+  const isCloudConnected = Boolean(apiBaseUrl || status?.upstream.configured);
 
   const handleSaveUpstream = async (): Promise<void> => {
     const rawUrl = upstreamUrl.trim();
@@ -300,7 +298,11 @@ export function CloudSyncModal({
                 className={`bc-status-dot ${isCloudConnected ? "ready" : "missing"}`}
                 aria-hidden="true"
               />
-              <span>{isCloudConnected ? "已连接云端" : "本机模式"}</span>
+              <span>
+                {isCloudConnected
+                  ? "已连接云端同步"
+                  : "本机独立模式 · 未绑定云端"}
+              </span>
             </span>
             <button
               type="button"
@@ -313,6 +315,15 @@ export function CloudSyncModal({
             </button>
           </div>
         </div>
+
+        {status?.upstream.last_error ? (
+          <div
+            className="bc-cloud-inline-warn"
+            data-testid="cloud-sync-last-error"
+          >
+            最近同步异常：{status.upstream.last_error}
+          </div>
+        ) : null}
 
         {/* Mode Switcher */}
         <div className="bc-segmented bc-cloud-sync-tabs" role="tablist" aria-label="同步与连接模式">

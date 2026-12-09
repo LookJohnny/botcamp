@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.0.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.1.0}"
 MODE="cli"
 TARBALL_PATH=""
 CHECKSUM_FILE=""
@@ -10,7 +10,7 @@ BIN_DIR="${BOTCAMP_BIN_DIR:-$HOME/.local/bin}"
 CLOUD_DIR="${BOTCAMP_CLOUD_DIR:-$HOME/botcamp-cloud}"
 CLOUD_DOMAIN="${BOTCAMP_DOMAIN:-:80}"
 CADDY_EMAIL_VAL="${CADDY_EMAIL:-}"
-RELEASE_REPO="${BOTCAMP_RELEASE_REPO:-botcamp/botcamp}"
+RELEASE_REPO="${BOTCAMP_RELEASE_REPO:-LookJohnny/botcamp}"
 TARBALL_URL="${BOTCAMP_TARBALL_URL:-}"
 DRY_RUN="0"
 
@@ -43,7 +43,7 @@ General Options:
 
 Examples:
   # Install portable CLI from local build output
-  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.0.0-portable.tar.gz
+  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.1.0-portable.tar.gz
 
   # Deploy 1-command public Cloud Server on a VPS
   bash scripts/install-cloud-or-cli.sh --mode cloud --domain cloud.yourdomain.com --email ops@yourdomain.com

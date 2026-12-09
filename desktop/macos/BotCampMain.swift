@@ -64,9 +64,49 @@ private func formatServerHostLabel(_ url: URL) -> String {
   return host
 }
 
+private func canonicalWebOrigin(for url: URL) -> String? {
+  guard let scheme = url.scheme?.lowercased(),
+        (scheme == "http" || scheme == "https"),
+        let rawHost = url.host?.lowercased(),
+        !rawHost.isEmpty else {
+    return nil
+  }
+  let host = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
+  let defaultPort = (scheme == "https") ? 443 : 80
+  let port = url.port ?? defaultPort
+  if port == defaultPort {
+    return "\(scheme)://\(host)"
+  }
+  return "\(scheme)://\(host):\(port)"
+}
+
+private func canonicalSecurityOrigin(_ securityOrigin: WKSecurityOrigin) -> String? {
+  let scheme = securityOrigin.`protocol`.lowercased()
+  guard (scheme == "http" || scheme == "https"),
+        !securityOrigin.host.isEmpty else {
+    return nil
+  }
+  let rawHost = securityOrigin.host.lowercased()
+  let host = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
+  let defaultPort = (scheme == "https") ? 443 : 80
+  let port = (securityOrigin.port > 0) ? securityOrigin.port : defaultPort
+  if port == defaultPort {
+    return "\(scheme)://\(host)"
+  }
+  return "\(scheme)://\(host):\(port)"
+}
+
+private func jsonEncodedStringLiteral(_ value: String) -> String {
+  guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+        let arrayJSON = String(data: data, encoding: .utf8),
+        arrayJSON.count >= 2 else {
+    return "\"\""
+  }
+  return String(arrayJSON.dropFirst().dropLast())
+}
+
 private func shortOriginKey(for url: URL?) -> String {
-  guard let remote = url else { return "local" }
-  let canonical = "\(remote.scheme?.lowercased() ?? "https")://\(remote.host?.lowercased() ?? ""):\(remote.port ?? 0)"
+  guard let remote = url, let canonical = canonicalWebOrigin(for: remote) else { return "local" }
   let digest = SHA256.hash(data: Data(canonical.utf8))
   return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
 }
@@ -266,7 +306,7 @@ final class RuntimeSupervisor {
       )
     }
 
-    let secret = try loadOrCreateDesktopRunnerSecret(in: dataDir)
+    let isCloudMode = (remoteServerURL != nil)
     var env = ProcessInfo.processInfo.environment
     let home = NSHomeDirectory()
     let extraPaths = [
@@ -287,18 +327,19 @@ final class RuntimeSupervisor {
 
     env["BOTCAMP_RUNNER_WORKSPACES_DIR"] = dataDir.appendingPathComponent("workspaces").path
     env["BOTCAMP_RUNNER_PORT"] = "0"
-    env["BOTCAMP_DEVICE_ID"] = "macos_desktop_runner"
-    env["BOTCAMP_DEVICE_CREDENTIAL"] = secret
     env["BOTCAMP_EXIT_ON_STDIN_EOF"] = "1"
 
-    if let remoteURL = remoteServerURL {
+    if isCloudMode, let remoteURL = remoteServerURL {
       // Hybrid Cloud Mode: WKWebView connects directly to remote Cloud Server while
       // embedded local Runner connects to BOTCAMP_API_URL = remoteURL so local Mac
       // assistants can pair and execute jobs for the user's Cloud account.
+      // IMPORTANT: Do NOT inject local embedded BOTCAMP_DEVICE_CREDENTIAL here so
+      // remote pairing credentials in ~/.botcamp/runner-pairing.json take effect.
+      env.removeValue(forKey: "BOTCAMP_DEVICE_CREDENTIAL")
+      env.removeValue(forKey: "BOTCAMP_DEV_DEVICE_CREDENTIAL")
       let originHash = shortOriginKey(for: remoteURL)
       env["BOTCAMP_API_URL"] = remoteURL.absoluteString
       env["BOTCAMP_RUNNER_DB_PATH"] = dataDir.appendingPathComponent("runner-ledger-\(originHash).sqlite").path
-      env["BOTCAMP_RUNNER_PAIR_FILE"] = dataDir.appendingPathComponent("runner-device-\(originHash).json").path
 
       _ = try spawnNodeService(
         name: "runner",
@@ -312,6 +353,9 @@ final class RuntimeSupervisor {
 
     // Default Local Workstation Mode: run embedded API + Worker + Runner on 127.0.0.1:<port>
     // (supports full offline operation AND bidirectional /v1/platform/sync/* cloud replication)
+    let secret = try loadOrCreateDesktopRunnerSecret(in: dataDir)
+    env["BOTCAMP_DEVICE_ID"] = "macos_desktop_runner"
+    env["BOTCAMP_DEVICE_CREDENTIAL"] = secret
     env["HOST"] = "127.0.0.1"
     env["PORT"] = String(port)
     env["BOTCAMP_API_PORT"] = String(port)
@@ -470,6 +514,12 @@ private func runHeadlessSelfTest() -> Int32 {
       fputs("Self-test failed: DesktopConfig local reset mismatch\n", stderr)
       return 1
     }
+    guard canonicalWebOrigin(for: URL(string: "https://cloud.botcamp.example.com:443/workspace")!) == "https://cloud.botcamp.example.com",
+          canonicalWebOrigin(for: URL(string: "http://cloud.botcamp.example.com/workspace")!) != "https://cloud.botcamp.example.com",
+          canonicalWebOrigin(for: URL(string: "http://127.0.0.1:4020/")!) != canonicalWebOrigin(for: URL(string: "http://127.0.0.1:4021/")!) else {
+      fputs("Self-test failed: canonicalWebOrigin full-origin isolation check failed\n", stderr)
+      return 1
+    }
 
     let supervisor = try RuntimeSupervisor(remoteServerURL: nil)
     try supervisor.start()
@@ -539,7 +589,7 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
       try sup.start()
       self.supervisor = sup
       updateModeIndicators()
-      createMainWindow(dataDir: sup.dataDir, remoteURL: sup.remoteServerURL)
+      createMainWindow(dataDir: sup.dataDir, activeWorkspaceURL: sup.activeWorkspaceURL, remoteURL: sup.remoteServerURL)
       loadActiveWorkspace()
     } catch {
       let alert = NSAlert()
@@ -588,14 +638,22 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
   }
 
   private func isTrustedWorkspaceURL(_ url: URL) -> Bool {
-    guard let host = url.host?.lowercased() else { return false }
-    if host == "127.0.0.1" || host == "localhost" {
-      return true
+    guard let candidateOrigin = canonicalWebOrigin(for: url),
+          let activeURL = supervisor?.activeWorkspaceURL,
+          let trustedOrigin = canonicalWebOrigin(for: activeURL) else {
+      return false
     }
-    if let remoteHost = supervisor?.remoteServerURL?.host?.lowercased(), host == remoteHost {
-      return true
+    return candidateOrigin == trustedOrigin
+  }
+
+  private func isTrustedFrame(_ frameInfo: WKFrameInfo) -> Bool {
+    guard frameInfo.isMainFrame,
+          let frameOrigin = canonicalSecurityOrigin(frameInfo.securityOrigin),
+          let activeURL = supervisor?.activeWorkspaceURL,
+          let trustedOrigin = canonicalWebOrigin(for: activeURL) else {
+      return false
     }
-    return false
+    return frameOrigin == trustedOrigin
   }
 
   private func sessionSnapshotFileURL(in dataDir: URL, remoteURL: URL?) -> URL {
@@ -626,10 +684,16 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
   }
 
-  private func buildBridgeUserScript(dataDir: URL, remoteURL: URL?) -> WKUserScript {
+  private func buildBridgeUserScript(dataDir: URL, activeWorkspaceURL: URL, remoteURL: URL?) -> WKUserScript {
     let savedJSON = loadSavedSessionJSON(in: dataDir, remoteURL: remoteURL)
+    let expectedOrigin = canonicalWebOrigin(for: activeWorkspaceURL) ?? ""
+    let expectedOriginLiteral = jsonEncodedStringLiteral(expectedOrigin)
     let bridgeJS = """
     (function() {
+      var expectedOrigin = \(expectedOriginLiteral);
+      if (!expectedOrigin || !window.location || String(window.location.origin || "").toLowerCase() !== expectedOrigin) {
+        return;
+      }
       try {
         var initial = \(savedJSON);
         if (initial && typeof initial === "object") {
@@ -693,7 +757,7 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     return WKUserScript(source: bridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
   }
 
-  private func createMainWindow(dataDir: URL, remoteURL: URL?) {
+  private func createMainWindow(dataDir: URL, activeWorkspaceURL: URL, remoteURL: URL?) {
     let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let width = min(1380.0, max(1024.0, screenFrame.width * 0.9))
     let height = min(860.0, max(680.0, screenFrame.height * 0.88))
@@ -712,7 +776,7 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     let userContent = WKUserContentController()
     userContent.add(self, name: "botcampSessionSync")
     userContent.add(self, name: "botcampSaveBlob")
-    userContent.addUserScript(buildBridgeUserScript(dataDir: dataDir, remoteURL: remoteURL))
+    userContent.addUserScript(buildBridgeUserScript(dataDir: dataDir, activeWorkspaceURL: activeWorkspaceURL, remoteURL: remoteURL))
 
     let config = WKWebViewConfiguration()
     config.userContentController = userContent
@@ -752,7 +816,7 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
 
       if let uc = webView?.configuration.userContentController {
         uc.removeAllUserScripts()
-        uc.addUserScript(buildBridgeUserScript(dataDir: dataDir, remoteURL: newRemoteURL))
+        uc.addUserScript(buildBridgeUserScript(dataDir: dataDir, activeWorkspaceURL: nextSupervisor.activeWorkspaceURL, remoteURL: newRemoteURL))
       }
 
       updateModeIndicators()
@@ -821,6 +885,9 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
   }
 
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard isTrustedFrame(message.frameInfo) else {
+      return
+    }
     if message.name == "botcampSessionSync",
        let dict = message.body as? [String: String],
        let sup = supervisor {
@@ -933,7 +1000,7 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     if let url = navigationAction.request.url,
        let scheme = url.scheme?.lowercased(),
        (scheme == "http" || scheme == "https"),
-       navigationAction.navigationType == .linkActivated,
+       (navigationAction.navigationType == .linkActivated || navigationAction.targetFrame?.isMainFrame == true),
        !isTrustedWorkspaceURL(url) {
       NSWorkspace.shared.open(url)
       decisionHandler(.cancel)

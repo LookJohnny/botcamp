@@ -9,18 +9,21 @@ import {
   PanelLeft,
   Paperclip,
   Table2,
+  UserCircle2,
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type {
   ActorView,
   CollabExecutionMode,
   LocalRuntimeInspection,
+  MessageView,
   ThreadSummary,
   WorkspaceTask,
 } from "../types.js";
 import { resolveFirstRunAssistantName } from "./FirstRunOnboardingModal.js";
+import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
 
 /**
  * BotCamp v2.0 Centered Task-First Home Stage (Linear / Claude Desktop-grade).
@@ -108,6 +111,9 @@ export interface NewTaskHomeStageProps {
   readonly needsActionCount: number;
   readonly onJumpToNeedsAction: () => void;
   readonly onMobileBackToThreads?: () => void;
+  readonly onOpenAccountSwitch?: (() => void) | undefined;
+  readonly savedNotes?: readonly MessageView[] | undefined;
+  readonly onOpenSavedMessages?: (() => void) | undefined;
 }
 
 export function resolveHomeAssistantStatusLabel(
@@ -154,14 +160,26 @@ export function NewTaskHomeStage({
   needsActionCount,
   onJumpToNeedsAction,
   onMobileBackToThreads,
+  onOpenAccountSwitch,
+  savedNotes = [],
+  onOpenSavedMessages,
 }: NewTaskHomeStageProps) {
   const [text, setText] = useState("");
   const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
   const [files, setFiles] = useState<readonly File[]>([]);
   const [dragging, setDragging] = useState(false);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const cleanDisplayName = useMemo(() => {
+    if (!me?.display_name) return "";
+    return me.display_name
+      .replace(/^[\s·・,，.。:：\-—|]+/gu, "")
+      .replace(/[\s·・,，]+$/gu, "")
+      .trim();
+  }, [me?.display_name]);
 
   const addFiles = (list: FileList | readonly File[]): void => {
     const incoming = Array.from(list);
@@ -178,7 +196,8 @@ export function NewTaskHomeStage({
 
   const send = async (overrideBody?: string, overrideMode?: CollabExecutionMode): Promise<void> => {
     const body = (overrideBody ?? text).trim();
-    if ((!body && files.length === 0) || sending) return;
+    if ((!body && files.length === 0) || sending || sendingRef.current) return;
+    sendingRef.current = true;
     setSending(true);
     try {
       await onStartTask({
@@ -190,17 +209,22 @@ export function NewTaskHomeStage({
       setFiles([]);
       setCollabMode("single");
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
 
   const variantCount = showcaseTask?.variant_candidates?.length ?? 0;
+  const isShowcaseVariantPending =
+    variantCount >= 2 &&
+    showcaseTask?.status !== "accepted" &&
+    !showcaseTask?.selected_variant_id;
   const pendingConfirmCount = showcaseTask?.pending_confirmations?.length ?? 0;
   const showcaseTitle = stripLeadingEmoji(
     showcaseTask?.title || showcaseThread?.title || "客户产品介绍与方案协作",
   );
   const showcaseMeta = [
-    variantCount >= 2 ? "方案 A / B 待确认" : null,
+    isShowcaseVariantPending ? "方案 A / B 待确认" : null,
     pendingConfirmCount > 0
       ? `${String(pendingConfirmCount)} 项报价待确认`
       : null,
@@ -260,6 +284,20 @@ export function NewTaskHomeStage({
           <span className="bc-home-breadcrumb">新任务工作台</span>
         </div>
         <div className="bc-home-topbar-right">
+          {me && onOpenAccountSwitch ? (
+            <button
+              type="button"
+              className="bc-home-account-pill"
+              data-testid="home-account-switch-btn"
+              title="切换已有账号或创建你自己的专属身份"
+              onClick={onOpenAccountSwitch}
+            >
+              <UserCircle2 size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span className="bc-home-account-pill-label">
+                当前身份：{cleanDisplayName || me.display_name} (@{me.handle}) · 切换 / 创建我的账号
+              </span>
+            </button>
+          ) : null}
           <button
             type="button"
             className={`bc-home-status-pill ${runnerOnline ? "online" : ""}`}
@@ -287,9 +325,8 @@ export function NewTaskHomeStage({
 
       <div className="bc-home-scroll">
         <div className="bc-home-hero">
-          <div className="bc-home-greeting">
-            {greetingByHour()}
-            {me ? `，${me.display_name}` : ""}
+          <div className="bc-home-greeting" data-testid="home-greeting-pill">
+            {`${greetingByHour()}${cleanDisplayName ? `，${cleanDisplayName}` : ""}`}
           </div>
           <h1 className="bc-home-title">今天想把什么事交给助手？</h1>
           <p className="bc-home-subtitle">
@@ -358,6 +395,21 @@ export function NewTaskHomeStage({
                   onChange={(e) => {
                     if (e.target.files) addFiles(e.target.files);
                     e.target.value = "";
+                  }}
+                />
+                <SavedNotesQuickPicker
+                  savedNotes={savedNotes}
+                  buttonClassName="bc-home-attach-btn"
+                  testIdPrefix="home"
+                  onOpenSavedMessages={onOpenSavedMessages}
+                  onInsertNote={(noteText) => {
+                    setText((prev) =>
+                      prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${noteText}` : noteText,
+                    );
+                    window.requestAnimationFrame(() => {
+                      autoGrow();
+                      textareaRef.current?.focus();
+                    });
                   }}
                 />
                 <div className="bc-home-mode-pills" role="radiogroup" aria-label="协作方式">

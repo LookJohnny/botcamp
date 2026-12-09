@@ -199,12 +199,15 @@ const EVENT_STRONG_REGEX =
   /(组局|约徒步|集合|线下应援|观影团|夜跑|露营局|报名|余\s*\d+\s*[席位人名额]|拼团出发|桌游局|读书会|线下聚会|周末约徒步|约爬山)/g;
 
 const DEMAND_STRONG_REGEX =
-  /(求租|寻室友|求合租|诚聘|招工|招募|寻找[^\n。！？]{0,20}融资|寻找[^\n。！？]{0,20}合伙|寻[^\n。！？]{0,16}(?:种子轮|天使轮|领投|融资|合伙人|联创)|求推荐|求搭子|找搭子|寻搭子|收票|求购|急求|诚寻)/g;
+  /(求租|寻室友|求合租|诚聘|招工|招募|寻找[^\n。！？]{0,20}融资|寻找[^\n。！？]{0,20}合伙|寻[^\n。！？]{0,16}(?:种子轮|天使轮|领投|融资|合伙人|联创)|求推荐|求搭子|找搭子|寻搭子|收票|求购|急求|诚寻|急需|采购|寻源|寻找|(?:采购|合作|定制|外包|对接|研发|打样|生产|项目|业务|供应链|包装|找人|求购)需求|(?<!满足[^\n。！？]{0,6})需求(?!分析|文档|评审|清单|总结)|需要(?:寻找|采购|对接|合作|定制|找|一家|一位|专业|具备|支持|有[^\n。！？]{0,10}(?:经验|能力|资质|产能)))/g;
+
+const DEMAND_SOFT_NEED_REGEX =
+  /(?<!不)需要(?!注意|穿|带|提前|核对|确认|拍照|准备|预约|留意|防滑|警惕|小心|区分|了解)/g;
 
 const SUPPLY_STRONG_REGEX =
-  /(个人转租|房东直租|直租|无中介费|转手|闲置出|可接单|可提供|本人提供|团队提供|我们提供|对外提供|提供[^\n。！？]{0,24}(?:服务|方案|开发|设计|拍摄|咨询|辅导|租住|房源|样机|POC|合作|产品|设备|场地|技术)|出票|急转|转租|整租出租|主卧出租|次卧出租|原价出|低价出|转让|可承接|开源发布|开放合作)/gi;
+  /(个人转租|房东直租|直租|无中介费|转手|闲置出|可接单|可提供|本人提供|团队提供|我们提供|对外提供|(?<!(?:需要|希望|要求|必须|能否|可否))提供[^\n。！？]{0,24}(?:服务|方案|开发|设计|拍摄|咨询|辅导|租住|房源|样机|POC|合作|产品|设备|场地|技术|打样|代工|包装|产能|供应链)|出票|急转|转租|整租出租|主卧出租|次卧出租|原价出|低价出|转让|可承接|开源发布|开放合作)/gi;
 
-const SUPPLY_TITLE_PROVIDE_REGEX = /提供/g;
+const SUPPLY_TITLE_PROVIDE_REGEX = /(?<!(?:需要|希望|要求|必须|能否|可否))提供/g;
 
 const STORY_GUIDE_REGEX =
   /(攻略|指南|避坑指南|避雷指南|探店|实测|笔记|日记|复盘|repo|合集|手冲|风味|路线图|补给点|测评|心得|经验分享|踩坑总结)/gi;
@@ -233,7 +236,9 @@ function detectContentModality(title: string, body: string): ContentModality {
 
   let demandScore =
     countRegexMatches(title, DEMAND_STRONG_REGEX) * 4.0 +
-    countRegexMatches(body, DEMAND_STRONG_REGEX) * 2.8;
+    countRegexMatches(body, DEMAND_STRONG_REGEX) * 2.8 +
+    countRegexMatches(title, DEMAND_SOFT_NEED_REGEX) * 2.6 +
+    countRegexMatches(body, DEMAND_SOFT_NEED_REGEX) * 1.5;
 
   let supplyScore =
     countRegexMatches(title, SUPPLY_STRONG_REGEX) * 3.5 +
@@ -252,13 +257,23 @@ function detectContentModality(title: string, body: string): ContentModality {
     alertScore = 0;
   }
 
-  // If the post clearly opens with a seeking intent ("求租...只看个人转租/无中介费"), demand must win over supply
-  if (/(求租|寻室友|求合租|收票|求购|诚聘|招工|求搭子|找搭子|寻搭子|寻找[^\n。！？]{0,20}(?:融资|合伙))/.test(head)) {
+  // If the post clearly opens with a seeking intent ("求租...只看个人转租/无中介费", "采购/寻源/寻找/求推荐/需求"), demand must win over supply
+  const opensWithSelfSupply =
+    /(?:转租本人|我的房子|本人转租|房东本人|本人提供|我们提供|团队提供|对外提供|可提供|可承接)/.test(
+      head,
+    ) ||
+    (/(?:个人转租|房东直租)/.test(title) && !/(?:求租|寻室友|求合租)/.test(title));
+  if (
+    !opensWithSelfSupply &&
+    /(求租|寻室友|求合租|收票|求购|诚聘|招工|求搭子|找搭子|寻搭子|采购|寻源|求推荐|急需|寻找|需求)/.test(
+      head,
+    )
+  ) {
     demandScore += 3.5;
-    if (/(只看|优先|希望|接受|想要)[^\n。！？]{0,12}(?:个人转租|房东直租|直租|无中介费)/.test(combined)) {
+    if (/(只看|优先|希望|接受|想要|需要|要求)[^\n。！？]{0,12}(?:个人转租|房东直租|直租|无中介费|提供|承接|支持)/.test(combined)) {
       supplyScore *= 0.35;
     }
-    if (/(求租|寻室友|求合租)/.test(head) && !/(转租本人|我的房子|本人转租|房东本人)/.test(head)) {
+    if (/(求租|寻室友|求合租|采购|寻源|求推荐|寻找)/.test(head)) {
       supplyScore *= 0.4;
     }
   }
@@ -399,6 +414,20 @@ const DOMAIN_KEYWORD_LEXICON: readonly string[] = Object.freeze([
   "观影团",
   "原价转",
   "闲置",
+  "采购",
+  "寻源",
+  "供应商",
+  "打样",
+  "起订量",
+  "供应链",
+  "代工",
+  "环保包装",
+  "包装",
+  "质检",
+  "出海",
+  "外贸",
+  "定制",
+  "合作",
 ]);
 
 function extractKeywords(

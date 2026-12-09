@@ -65,6 +65,20 @@ export function basenameFromPath(dirPath: string): string {
   return parts[parts.length - 1] ?? trimmed;
 }
 
+export function humanizeTaskStatusLabel(
+  status: string,
+  rawLabel: string | undefined,
+): string {
+  if (status === "waiting_approval") {
+    return "待你确认";
+  }
+  const cleaned = (rawLabel ?? "").replace(/\s*Diff\b/gi, "").trim();
+  if (cleaned === "待审批" || cleaned === "待审批变更") {
+    return "待你确认";
+  }
+  return cleaned || "处理中";
+}
+
 export function applyStatusMeta(
   status: WorkspaceApplyStatus,
 ): { readonly label: string; readonly tone: string } | null {

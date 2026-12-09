@@ -246,7 +246,7 @@ export function GoldenPathModals({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <BookmarkPlus size={18} color="var(--accent-sky)" />
               <span style={{ fontWeight: 800, fontSize: "15.5px" }}>
-                📌 以后交给它 · 一键沉淀本次修改经验
+                以后交给它 · 一键沉淀本次修改经验
               </span>
             </div>
             <button

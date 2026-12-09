@@ -14,7 +14,6 @@ import {
   FolderKanban,
   Forward,
   Handshake,
-  Lock,
   MessageCircle,
   MoreHorizontal,
   PanelLeft,
@@ -66,6 +65,7 @@ import {
 import { Avatar } from "./Avatar.js";
 import { CampMiniPiP } from "./CampMiniPiP.js";
 import { MarkdownBody } from "./MarkdownBody.js";
+import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
 import { TaskReviewsPanel } from "./TaskReviewsPanel.js";
 
 const QUICK_EMOJIS = ["👍", "❤️", "🔥", "🚀", "👀"] as const;
@@ -254,6 +254,10 @@ export interface ImStageProps {
   readonly onReopenOnboarding?: () => void;
   readonly sidebarCollapsed?: boolean;
   readonly onToggleSidebar?: () => void;
+  readonly savedNotes?: readonly MessageView[] | undefined;
+  readonly onOpenSavedMessages?: (() => void) | undefined;
+  readonly previewVariantByTask?: Readonly<Record<string, string>> | undefined;
+  readonly onPreviewTaskVariant?: ((taskId: string, variantId: string) => void) | undefined;
 }
 
 /** v1.6 Step 3 interactive spotlight guide state (driven by App.tsx). */
@@ -406,9 +410,14 @@ export function ImStage({
   onReopenOnboarding,
   sidebarCollapsed = false,
   onToggleSidebar,
+  savedNotes = [],
+  onOpenSavedMessages,
+  previewVariantByTask: externalPreviewVariantByTask,
+  onPreviewTaskVariant,
 }: ImStageProps) {
   const [replyTarget, setReplyTarget] = useState<MessageView | null>(null);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [togglingBotMode, setTogglingBotMode] = useState(false);
   const [togglingCollabMode, setTogglingCollabMode] = useState(false);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
@@ -434,9 +443,18 @@ export function ImStage({
   const [expandedBodyMsgIds, setExpandedBodyMsgIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
-  const [previewVariantByTask, setPreviewVariantByTask] = useState<
+  const [localPreviewVariantByTask, setLocalPreviewVariantByTask] = useState<
     Record<string, string>
   >({});
+  const previewVariantByTask =
+    externalPreviewVariantByTask ?? localPreviewVariantByTask;
+  const setPreviewVariantForTask = (taskId: string, variantId: string): void => {
+    setLocalPreviewVariantByTask((prev) => ({
+      ...prev,
+      [taskId]: variantId,
+    }));
+    onPreviewTaskVariant?.(taskId, variantId);
+  };
   const [selectingVariantTaskId, setSelectingVariantTaskId] = useState<
     string | null
   >(null);
@@ -592,6 +610,7 @@ export function ImStage({
 
   const othersTyping = activeTypers.filter((t) => t.handle !== me?.handle);
 
+  const isSavedMessagesThread = Boolean(thread.is_saved_messages);
   const isGuideDirectThread =
     thread.thread_kind === "direct" && thread.peer_actor?.handle === "guide";
   const screeningSession =
@@ -674,10 +693,11 @@ export function ImStage({
   const handleSubmit = async (): Promise<void> => {
     const trimmed = draft.trim();
     const hasPendingFiles = pendingUploads.length > 0;
-    if ((trimmed.length === 0 && !hasPendingFiles) || sending) {
+    if ((trimmed.length === 0 && !hasPendingFiles) || sending || sendingRef.current) {
       return;
     }
-    const effectiveCollabMode = collabMode;
+    sendingRef.current = true;
+    const effectiveCollabMode = isSavedMessagesThread ? "single" : collabMode;
     setSending(true);
     try {
       const attachments: MessageAttachment[] = pendingUploads.map((up) => ({
@@ -709,6 +729,7 @@ export function ImStage({
         err instanceof Error ? err.message : "消息发送失败，草稿与重试入口已保留",
       );
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -875,10 +896,7 @@ export function ImStage({
                     className={`bc-variant-tab ${isSelectedTab ? "active" : ""}`}
                     data-testid={`variant-tab-${cand.variant_id}`}
                     onClick={() =>
-                      setPreviewVariantByTask((prev) => ({
-                        ...prev,
-                        [task.task_id]: cand.variant_id,
-                      }))
+                      setPreviewVariantForTask(task.task_id, cand.variant_id)
                     }
                   >
                     <span className="bc-variant-tab-label">{cand.label}</span>
@@ -954,7 +972,6 @@ export function ImStage({
                     data-testid="owner-only-approval-badge"
                     title={`群成员可直接起草或提出修改建议；确认落盘/对外执行需由负责人 @${task.authority_owner_handle ?? ""} 拍板`}
                   >
-                    <Lock size={11} />
                     <span>🔒 待 @{task.authority_owner_handle} 拍板</span>
                   </span>
                 ) : null}
@@ -1750,7 +1767,9 @@ export function ImStage({
             <div className="bc-screening-bar-top">
               <span className={`bc-scr-status-pill ${screeningSession.status}`}>
                 {screeningSession.status === "matched"
-                  ? "✅ 高度匹配 · 推荐本人接手"
+                  ? isScreeningApplicant
+                    ? "✅ 已通过初筛 · 等待对方主理人接手"
+                    : "✅ 高度匹配 · 推荐本人接手"
                   : screeningSession.status === "mismatched"
                     ? "❌ 方向不符 · AI 已礼貌说明"
                     : screeningSession.status === "handed_off"
@@ -1758,7 +1777,9 @@ export function ImStage({
                       : screeningSession.status === "declined"
                         ? "🗂️ 已礼貌婉拒归档"
                         : screeningSession.status === "borderline"
-                          ? "🤔 部分匹配 · 待人工确认"
+                          ? isScreeningApplicant
+                            ? "⏳ 对方主理人正在确认中"
+                            : "🤔 部分匹配 · 待人工确认"
                           : "⏳ AI 助理正在了解情况"}
               </span>
               {screeningSession.match_score !== null ? (
@@ -2130,7 +2151,6 @@ export function ImStage({
                                   onOpenTemplateModal(fwdTemplate);
                                 }}
                               >
-                                <Sparkles size={13} />
                                 <span>✨ 照这个做</span>
                               </button>
                             </div>
@@ -2595,7 +2615,7 @@ export function ImStage({
             </div>
           ) : null}
 
-          {collabMode !== "single" && selectedCollabMeta ? (
+          {!isSavedMessagesThread && collabMode !== "single" && selectedCollabMeta ? (
             <div
               className="bc-composer-mode-chip"
               data-testid="composer-collab-active-chip"
@@ -2697,60 +2717,80 @@ export function ImStage({
               <Paperclip size={16} />
             </button>
 
-            <div className="bc-composer-mode-wrap">
-              <button
-                type="button"
-                className={`bc-composer-mode-btn ${
-                  collabMode !== "single" || collabMenuOpen ? "active" : ""
-                }`}
-                data-testid="composer-collab-mode-btn"
-                aria-expanded={collabMenuOpen}
-                title="选择本次任务由一位还是多位助手配合完成"
-                onClick={() => setCollabMenuOpen((prev) => !prev)}
-              >
-                <span>{selectedCollabMeta?.shortLabel ?? "单助手"}</span>
-                <ChevronDown size={13} />
-              </button>
+            {!isSavedMessagesThread ? (
+              <div className="bc-composer-mode-wrap">
+                <button
+                  type="button"
+                  className={`bc-composer-mode-btn ${
+                    collabMode !== "single" || collabMenuOpen ? "active" : ""
+                  }`}
+                  data-testid="composer-collab-mode-btn"
+                  aria-expanded={collabMenuOpen}
+                  title="选择本次任务由一位还是多位助手配合完成"
+                  onClick={() => setCollabMenuOpen((prev) => !prev)}
+                >
+                  <span>{selectedCollabMeta?.shortLabel ?? "单助手"}</span>
+                  <ChevronDown size={13} />
+                </button>
 
-              {collabMenuOpen ? (
-                <>
-                  <div
-                    style={{ position: "fixed", inset: 0, zIndex: 80 }}
-                    onClick={() => setCollabMenuOpen(false)}
-                  />
-                  <div
-                    className="bc-composer-mode-popover"
-                    data-testid="composer-collab-mode-popover"
-                  >
-                    {COLLAB_MODE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.mode}
-                        type="button"
-                        className={`bc-composer-mode-option ${
-                          collabMode === opt.mode ? "selected" : ""
-                        }`}
-                        data-testid={`collab-option-${opt.mode}`}
-                        onClick={() => {
-                          setCollabMode(opt.mode);
-                          setCollabMenuOpen(false);
-                          textareaRef.current?.focus();
-                        }}
-                      >
-                        <div className="bc-composer-mode-opt-title">
-                          <span>{opt.shortLabel}</span>
-                          {collabMode === opt.mode ? (
-                            <Check size={14} color="var(--text-primary)" />
-                          ) : null}
-                        </div>
-                        <div className="bc-composer-mode-opt-desc">
-                          {opt.description}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </>
-              ) : null}
-            </div>
+                {collabMenuOpen ? (
+                  <>
+                    <div
+                      style={{ position: "fixed", inset: 0, zIndex: 80 }}
+                      onClick={() => setCollabMenuOpen(false)}
+                    />
+                    <div
+                      className="bc-composer-mode-popover"
+                      data-testid="composer-collab-mode-popover"
+                    >
+                      {COLLAB_MODE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.mode}
+                          type="button"
+                          className={`bc-composer-mode-option ${
+                            collabMode === opt.mode ? "selected" : ""
+                          }`}
+                          data-testid={`collab-option-${opt.mode}`}
+                          onClick={() => {
+                            setCollabMode(opt.mode);
+                            setCollabMenuOpen(false);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <div className="bc-composer-mode-opt-title">
+                            <span>{opt.shortLabel}</span>
+                            {collabMode === opt.mode ? (
+                              <Check size={14} color="var(--text-primary)" />
+                            ) : null}
+                          </div>
+                          <div className="bc-composer-mode-opt-desc">
+                            {opt.description}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+
+            {!isSavedMessagesThread ? (
+              <SavedNotesQuickPicker
+                savedNotes={savedNotes}
+                buttonClassName="bc-composer-mode-btn"
+                label="📚 引用我的收藏"
+                testIdPrefix="im"
+                onOpenSavedMessages={onOpenSavedMessages}
+                onInsertNote={(noteText) => {
+                  const nextDraft =
+                    draft.trim().length > 0
+                      ? `${draft.trimEnd()}\n\n${noteText}`
+                      : noteText;
+                  onChangeDraft(thread.thread_id, nextDraft);
+                  textareaRef.current?.focus();
+                }}
+              />
+            ) : null}
 
             <textarea
               ref={textareaRef}
@@ -2758,15 +2798,17 @@ export function ImStage({
               data-testid="im-composer-input"
               rows={1}
               placeholder={
-                isGuideDirectThread
-                  ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
-                  : screeningSession
-                    ? screeningSession.status === "handed_off"
-                      ? "已转入真人直聊，直接发消息沟通细节..."
-                      : isScreeningApplicant
-                        ? "直接回复助理的问题，介绍你的经验或需求..."
-                        : "发消息插话，或点击上方「🤝 本人一键接手直聊」..."
-                    : "拖入资料，或直接说想做什么（如：整理成客户能看懂的产品介绍）..."
+                isSavedMessagesThread
+                  ? "记录一条常用资料、项目介绍或备忘（仅自己可见，发帖与派活时可一键引用）…"
+                  : isGuideDirectThread
+                    ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
+                    : screeningSession
+                      ? screeningSession.status === "handed_off"
+                        ? "已转入真人直聊，直接发消息沟通细节..."
+                        : isScreeningApplicant
+                          ? "直接回复助理的问题，介绍你的经验或需求..."
+                          : "发消息插话，或点击上方「🤝 本人一键接手直聊」..."
+                      : "拖入资料，或直接说想做什么（如：整理成客户能看懂的产品介绍）..."
               }
               value={draft}
               onChange={(e) => {

@@ -843,16 +843,6 @@ export function OfficeStage(props: OfficeStageProps) {
     if (inFlightTaskRef.current === targetTaskId) return;
     inFlightTaskRef.current = targetTaskId;
     setBusyTaskId(targetTaskId);
-    setStampFeedback("approved");
-    audioRef.current?.playStampApprove();
-    // Let the rubber-stamp ink impression land visibly before archiving!
-    await new Promise<void>((resolve) => {
-      scheduleTimer(resolve, 420);
-    });
-    if (!mountedRef.current) {
-      if (inFlightTaskRef.current === targetTaskId) inFlightTaskRef.current = null;
-      return;
-    }
     try {
       if (chosenVariant) {
         // Backend select-variant accepts the task (accept = true); do not call onAcceptTask again.
@@ -862,14 +852,17 @@ export function OfficeStage(props: OfficeStageProps) {
       } else {
         await onAcceptTask(targetTaskId);
       }
-      if (mountedRef.current) {
-        showToast("已盖章批准，精装归档至作品书架");
-      }
+      if (!mountedRef.current) return;
+      // Only show rubber-stamp ink impression AFTER server returns 2xx success!
+      setStampFeedback("approved");
+      audioRef.current?.playStampApprove();
+      showToast("已盖章批准，精装归档至作品书架");
+      await new Promise<void>((resolve) => {
+        scheduleTimer(resolve, 420);
+      });
     } catch (err) {
       if (mountedRef.current) {
-        if (activePanelTaskIdRef.current === targetTaskId) {
-          setStampFeedback(null);
-        }
+        setStampFeedback(null);
         showToast(err instanceof Error ? err.message : "盖章归档失败，请重试");
       }
     } finally {
@@ -1592,23 +1585,14 @@ export function OfficeStage(props: OfficeStageProps) {
                       if (inFlightTaskRef.current === targetTaskId) return;
                       inFlightTaskRef.current = targetTaskId;
                       setBusyTaskId(targetTaskId);
-                      setStampFeedback("revised");
-                      audioRef.current?.playStampRevise();
-                      await new Promise<void>((resolve) => {
-                        scheduleTimer(resolve, 360);
-                      });
-                      if (!mountedRef.current) {
-                        if (inFlightTaskRef.current === targetTaskId) {
-                          inFlightTaskRef.current = null;
-                        }
-                        return;
-                      }
                       try {
                         await onReviseTask(targetTaskId, {
                           annotations,
                           ...(summaryNote ? { feedback: summaryNote } : {}),
                         });
                         if (mountedRef.current) {
+                          setStampFeedback("revised");
+                          audioRef.current?.playStampRevise();
                           showToast("已盖修订章，文件夹送回工位返工");
                           const r = rendererRef.current;
                           const desk = deskByHandle.get(targetBotHandle.toLowerCase());
@@ -1616,12 +1600,13 @@ export function OfficeStage(props: OfficeStageProps) {
                             r.world.sendCourier("review", `desk:${desk.handle}`);
                             r.invalidate();
                           }
+                          await new Promise<void>((resolve) => {
+                            scheduleTimer(resolve, 360);
+                          });
                         }
                       } catch (err) {
                         if (mountedRef.current) {
-                          if (activePanelTaskIdRef.current === targetTaskId) {
-                            setStampFeedback(null);
-                          }
+                          setStampFeedback(null);
                           showToast(err instanceof Error ? err.message : "提交批注修订失败，请重试");
                         }
                       } finally {

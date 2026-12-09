@@ -51,7 +51,21 @@ export interface SyncSavedNoteItem {
   readonly message_kind?: "text" | "forward";
   readonly created_at: string;
   readonly updated_at: string;
+  readonly deleted?: boolean;
+  readonly deleted_at?: string | null;
 }
+
+export type SyncedSavedNoteItem = SyncSavedNoteItem;
+
+export interface SyncBookmarkItem {
+  readonly post_id: string;
+  readonly created_at?: string;
+  readonly updated_at: string;
+  readonly deleted?: boolean;
+  readonly deleted_at?: string | null;
+}
+
+export type SyncedBookmarkItem = SyncBookmarkItem;
 
 export type SyncBotMemoryRuleKind =
   | "must_ask"
@@ -135,7 +149,11 @@ export interface SyncCircleItem {
   readonly domain_tags?: readonly string[];
   readonly joined?: boolean;
   readonly updated_at: string;
+  readonly deleted?: boolean;
+  readonly deleted_at?: string | null;
 }
+
+export type SyncedCircleMembershipItem = SyncCircleItem;
 
 export interface SyncReadCursorItem {
   readonly thread_id: string;
@@ -146,6 +164,7 @@ export interface SyncReadCursorItem {
 export interface SyncDeltaBundle {
   readonly preferences: SyncPreferencesItem | null;
   readonly saved_notes: readonly SyncSavedNoteItem[];
+  readonly bookmarks?: readonly SyncBookmarkItem[];
   readonly custom_bots: readonly SyncCustomBotItem[];
   readonly tasks: readonly SyncTaskItem[];
   readonly circles: readonly SyncCircleItem[];

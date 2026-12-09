@@ -6,6 +6,7 @@ import {
   Compass,
   Download,
   Inbox,
+  KeyRound,
   Laptop,
   Link2,
   MessageSquare,
@@ -50,6 +51,7 @@ export interface GlobalRailProps {
   readonly onSwitchAccount: (account: SwitchableAccount) => void;
   readonly onOpenRegisterModal: () => void;
   readonly onOpenRunnerControl: () => void;
+  readonly onOpenAiEngines?: () => void;
   readonly onOpenSetupWizard?: () => void;
   readonly onOpenCloudSync?: () => void;
   readonly cloudSyncConnected?: boolean;
@@ -79,6 +81,7 @@ export function GlobalRail({
   onSwitchAccount,
   onOpenRegisterModal,
   onOpenRunnerControl,
+  onOpenAiEngines,
   onOpenSetupWizard,
   onOpenCloudSync,
   cloudSyncConnected = false,
@@ -146,13 +149,14 @@ export function GlobalRail({
           type="button"
           className={`bc-rail-btn ${section === "im" ? "active" : ""}`}
           data-testid="rail-im"
+          aria-label="消息"
           onClick={() => onSelectSection("im")}
           title="聊天消息与协作会话"
         >
           <MessageSquare size={18} strokeWidth={1.65} />
           <span>消息</span>
           {totalUnreadCount > 0 ? (
-            <span className="bc-rail-badge">
+            <span className="bc-rail-badge" aria-hidden="true">
               {totalUnreadCount > 99 ? "99+" : String(totalUnreadCount)}
             </span>
           ) : null}
@@ -162,6 +166,7 @@ export function GlobalRail({
           type="button"
           className={`bc-rail-btn ${section === "plaza" ? "active" : ""}`}
           data-testid="rail-plaza"
+          aria-label="广场"
           onClick={() => onSelectSection("plaza")}
           title="发现广场：合作需求、精选模板与经验分享"
         >
@@ -180,7 +185,7 @@ export function GlobalRail({
           <Inbox size={18} strokeWidth={1.65} />
           <span>待办</span>
           {matchingBadgeCount > 0 ? (
-            <span className="bc-rail-badge amber">
+            <span className="bc-rail-badge amber" aria-hidden="true">
               {String(matchingBadgeCount)}
             </span>
           ) : null}
@@ -191,13 +196,14 @@ export function GlobalRail({
             type="button"
             className={`bc-rail-btn bc-rail-camp-btn ${section === "camp" ? "active" : ""}`}
             data-testid="rail-camp"
+            aria-label="工作室"
             onClick={() => onSelectSection("camp")}
             title="工作室：把任务交给你的助手团队，审阅并归档成果"
           >
             <Boxes size={18} strokeWidth={1.65} />
             <span>工作室</span>
             {campUncollectedCount > 0 ? (
-              <span className="bc-rail-badge camp">
+              <span className="bc-rail-badge camp" aria-hidden="true">
                 {String(campUncollectedCount)}
               </span>
             ) : null}
@@ -214,6 +220,7 @@ export function GlobalRail({
             settingsMenuOpen || section === "directory" ? "active" : ""
           }`}
           data-testid="rail-settings-btn"
+          aria-label="设置"
           aria-expanded={settingsMenuOpen}
           onClick={() => {
             setAccountMenuOpen(false);
@@ -243,6 +250,7 @@ export function GlobalRail({
             type="button"
             className="bc-account-btn"
             data-testid="account-switcher-btn"
+            aria-label={`当前账号 ${me.display_name}`}
             onClick={() => {
               setSettingsMenuOpen(false);
               setAccountMenuOpen((prev) => !prev);
@@ -325,6 +333,27 @@ export function GlobalRail({
                 </span>
                 <span className="bc-rail-menu-pill">人脉助理</span>
               </button>
+
+              {onOpenAiEngines ? (
+                <button
+                  type="button"
+                  className="bc-rail-menu-item"
+                  data-testid="rail-ai-providers-btn"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenAiEngines();
+                  }}
+                >
+                  <span
+                    className="bc-rail-menu-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  >
+                    <KeyRound size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>模型服务商 (API Key)</span>
+                  </span>
+                  <span className="bc-rail-menu-pill">密钥配置</span>
+                </button>
+              ) : null}
 
               <button
                 type="button"
@@ -462,7 +491,7 @@ export function GlobalRail({
                     <span
                       className={`bc-status-dot ${cloudSyncConnected ? "ready" : "missing"}`}
                     />
-                    {cloudSyncConnected ? "已连接云端" : "本机模式"}
+                    {cloudSyncConnected ? "已连接云端同步" : "本机独立模式"}
                   </span>
                 </button>
               ) : null}

@@ -365,6 +365,209 @@ export function isCookieAuthAllowedForRequest(
   return true;
 }
 
+const LOGIN_RATE_LIMIT_WINDOW_MS = 60_000;
+const LOGIN_RATE_LIMIT_MAX_FAILURES = 15;
+const failedLoginWindowsByStore = new WeakMap<
+  PlatformStore,
+  Map<string, number[]>
+>();
+
+function getFailedLoginStoreMap(store: PlatformStore): Map<string, number[]> {
+  let map = failedLoginWindowsByStore.get(store);
+  if (!map) {
+    map = new Map<string, number[]>();
+    failedLoginWindowsByStore.set(store, map);
+  }
+  return map;
+}
+
+function extractClientIpForRateLimit(
+  headers: Readonly<Record<string, string | undefined>>,
+): string {
+  const xff = headers["x-forwarded-for"]?.split(",")[0]?.trim();
+  if (xff) return xff;
+  const realIp = headers["x-real-ip"]?.trim();
+  if (realIp) return realIp;
+  return "local";
+}
+
+function buildLoginRateLimitKeys(
+  handle: string,
+  headers: Readonly<Record<string, string | undefined>>,
+): readonly string[] {
+  const normHandle = handle.trim().replace(/^@+/, "").toLowerCase() || "_";
+  const ip = extractClientIpForRateLimit(headers);
+  return [`h:${normHandle}`, `ip_h:${ip}::${normHandle}`];
+}
+
+function assertLoginNotRateLimited(
+  store: PlatformStore,
+  handle: string,
+  headers: Readonly<Record<string, string | undefined>>,
+): void {
+  const map = getFailedLoginStoreMap(store);
+  const nowMs = Date.now();
+  for (const key of buildLoginRateLimitKeys(handle, headers)) {
+    const timestamps = map.get(key);
+    if (!timestamps) continue;
+    const recent = timestamps.filter(
+      (ts) => nowMs - ts < LOGIN_RATE_LIMIT_WINDOW_MS,
+    );
+    if (recent.length === 0) {
+      map.delete(key);
+    } else {
+      map.set(key, recent);
+      if (recent.length >= LOGIN_RATE_LIMIT_MAX_FAILURES) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.RATE_LIMITED,
+          429,
+          "Too many failed login attempts. Please wait 60 seconds and try again.",
+          true,
+        );
+      }
+    }
+  }
+}
+
+function recordFailedLoginAttempt(
+  store: PlatformStore,
+  handle: string,
+  headers: Readonly<Record<string, string | undefined>>,
+): void {
+  const map = getFailedLoginStoreMap(store);
+  const nowMs = Date.now();
+  if (map.size > 5_000) {
+    for (const [k, list] of map.entries()) {
+      const fresh = list.filter(
+        (ts) => nowMs - ts < LOGIN_RATE_LIMIT_WINDOW_MS,
+      );
+      if (fresh.length === 0) {
+        map.delete(k);
+      } else {
+        map.set(k, fresh);
+      }
+    }
+  }
+  for (const key of buildLoginRateLimitKeys(handle, headers)) {
+    const recent = (map.get(key) ?? []).filter(
+      (ts) => nowMs - ts < LOGIN_RATE_LIMIT_WINDOW_MS,
+    );
+    recent.push(nowMs);
+    map.set(key, recent);
+  }
+}
+
+function clearFailedLoginAttempts(
+  store: PlatformStore,
+  handle: string,
+  headers: Readonly<Record<string, string | undefined>>,
+): void {
+  const map = getFailedLoginStoreMap(store);
+  for (const key of buildLoginRateLimitKeys(handle, headers)) {
+    map.delete(key);
+  }
+}
+
+function parseOptionalPasswordStrict(
+  payload: Record<string, unknown>,
+): string | undefined {
+  if (
+    !Object.prototype.hasOwnProperty.call(payload, "password") ||
+    payload["password"] === undefined
+  ) {
+    return undefined;
+  }
+  if (typeof payload["password"] !== "string") {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "password": expected a string.',
+    );
+  }
+  return payload["password"];
+}
+
+function parseCollabExecutionModeStrict(
+  payload: Record<string, unknown>,
+): CollabExecutionMode | undefined {
+  if (
+    !Object.prototype.hasOwnProperty.call(payload, "collab_execution_mode") ||
+    payload["collab_execution_mode"] === undefined ||
+    payload["collab_execution_mode"] === null
+  ) {
+    return undefined;
+  }
+  if (typeof payload["collab_execution_mode"] !== "string") {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "collab_execution_mode": expected "single", "split_roles", "lead_reviewer", or "compare_two".',
+    );
+  }
+  const trimmed = payload["collab_execution_mode"].trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (
+    trimmed === "single" ||
+    trimmed === "split_roles" ||
+    trimmed === "compare_two"
+  ) {
+    return trimmed;
+  }
+  if (trimmed === "lead_reviewer") {
+    return "split_roles";
+  }
+  throw new BotCampApiError(
+    API_ERROR_CODES.VALIDATION_FAILED,
+    400,
+    `Invalid "collab_execution_mode": "${trimmed}". Expected "single", "split_roles", "lead_reviewer", or "compare_two".`,
+  );
+}
+
+function deriveRequestApiBaseUrl(
+  headers: Readonly<Record<string, string | undefined>>,
+): string | null {
+  const host = (
+    headers["x-forwarded-host"]?.split(",")[0] ??
+    headers["host"] ??
+    ""
+  ).trim();
+  if (host.length > 0 && !/[\s\r\n"'`\\]/.test(host)) {
+    const xfProto = headers["x-forwarded-proto"]
+      ?.split(",")[0]
+      ?.trim()
+      .toLowerCase();
+    let proto = xfProto === "https" || xfProto === "http" ? xfProto : "";
+    if (!proto) {
+      const origin = headers["origin"]?.trim();
+      if (origin) {
+        try {
+          const parsed = new URL(origin);
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+            proto = parsed.protocol.slice(0, -1);
+          }
+        } catch {
+          // Ignore malformed Origin header
+        }
+      }
+    }
+    return `${proto || "http"}://${host}`;
+  }
+  const origin = headers["origin"]?.trim();
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed Origin header
+    }
+  }
+  return null;
+}
+
 export function resolvePlatformActor(params: {
   readonly ctx: PlatformRouteContext;
   readonly headers: Readonly<Record<string, string | undefined>>;
@@ -388,10 +591,14 @@ export function resolvePlatformActor(params: {
   }
 
   const cookieToken = extractSessionCookieToken(params.headers["cookie"]);
-  if (
-    cookieToken !== null &&
-    isCookieAuthAllowedForRequest(params.method ?? "GET", params.headers)
-  ) {
+  if (cookieToken !== null) {
+    if (!isCookieAuthAllowedForRequest(params.method ?? "GET", params.headers)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Cross-site cookie request blocked by CSRF origin check.",
+      );
+    }
     const cookieActor = params.ctx.store.resolveActorBySessionToken(cookieToken);
     if (cookieActor) {
       return cookieActor;
@@ -659,13 +866,13 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
     const handle = asOptionalString(payload["handle"]) ?? "";
     const displayName = asOptionalString(payload["display_name"]) ?? "";
-    const password = asOptionalString(payload["password"]);
+    const password = parseOptionalPasswordStrict(payload);
     const bio = asOptionalString(payload["bio"]);
     const roleTitle = asOptionalString(payload["role_title"]);
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
     const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
 
-    const result = ctx.store.registerHumanAccount({
+    const result = await ctx.store.registerHumanAccountAsync({
       handle,
       display_name: displayName,
       ...(password !== undefined ? { password } : {}),
@@ -697,25 +904,35 @@ export async function handlePlatformRoute(
   if (method === "POST" && pathname === "/v1/platform/auth/login") {
     const payload = asObject(req.body);
     const handle = asOptionalString(payload["handle"]) ?? "";
-    const password = asOptionalString(payload["password"]);
-    const result = ctx.store.loginHumanAccount({
-      handle,
-      ...(password !== undefined ? { password } : {}),
-    });
-    return {
-      status: 200,
-      headers: Object.freeze({
-        "set-cookie": buildSessionCookieHeader(result.session_token, headers),
-      }),
-      body: result,
-    };
+    const password = parseOptionalPasswordStrict(payload);
+    assertLoginNotRateLimited(ctx.store, handle, headers);
+    try {
+      const result = await ctx.store.loginHumanAccountAsync({
+        handle,
+        ...(password !== undefined ? { password } : {}),
+      });
+      clearFailedLoginAttempts(ctx.store, handle, headers);
+      return {
+        status: 200,
+        headers: Object.freeze({
+          "set-cookie": buildSessionCookieHeader(result.session_token, headers),
+        }),
+        body: result,
+      };
+    } catch (err) {
+      if (err instanceof BotCampApiError && err.httpStatus === 401) {
+        recordFailedLoginAttempt(ctx.store, handle, headers);
+      }
+      throw err;
+    }
   }
 
   if (method === "POST" && pathname === "/v1/platform/auth/logout") {
+    const queryToken = searchParams.get("token")?.trim() || null;
     const cookieToken = isCookieAuthAllowedForRequest(method, headers)
       ? extractSessionCookieToken(headers["cookie"])
       : null;
-    const tokenToRevoke = bearerToken ?? cookieToken;
+    const tokenToRevoke = bearerToken ?? queryToken ?? cookieToken;
     const revoked =
       tokenToRevoke !== null
         ? ctx.store.revokeSessionToken(tokenToRevoke)
@@ -918,10 +1135,16 @@ export async function handlePlatformRoute(
     const kind: "all" | "human" | "bot" =
       rawKind === "human" || rawKind === "bot" ? rawKind : "all";
     const q = searchParams.get("q") ?? undefined;
+    const rawLimit = searchParams.get("limit");
+    const limit =
+      rawLimit && /^\d+$/.test(rawLimit)
+        ? Number.parseInt(rawLimit, 10)
+        : undefined;
     const items = ctx.store.listProfiles({
       viewerActorId: me.actor_id,
       kind,
       ...(q !== undefined ? { q } : {}),
+      ...(limit !== undefined ? { limit } : {}),
     });
     return { status: 200, body: Object.freeze({ items }) };
   }
@@ -1506,15 +1729,7 @@ export async function handlePlatformRoute(
       const forwardedMessageId =
         asOptionalString(payload["forwarded_message_id"]) ?? null;
       const taskId = asOptionalString(payload["task_id"]) ?? null;
-      const rawCollabExecMode = asOptionalString(
-        payload["collab_execution_mode"],
-      )?.trim();
-      const collabExecutionMode: CollabExecutionMode | undefined =
-        rawCollabExecMode === "single" ||
-        rawCollabExecMode === "split_roles" ||
-        rawCollabExecMode === "compare_two"
-          ? rawCollabExecMode
-          : undefined;
+      const collabExecutionMode = parseCollabExecutionModeStrict(payload);
       const headerIdempotencyKey = headers["idempotency-key"]?.trim() || null;
       const bodyIdempotencyKey =
         asOptionalString(payload["idempotency_key"])?.trim() || null;
@@ -2097,7 +2312,8 @@ export async function handlePlatformRoute(
       rawScope === "messages" ||
       rawScope === "posts" ||
       rawScope === "artifacts" ||
-      rawScope === "actors"
+      rawScope === "actors" ||
+      rawScope === "circles"
         ? rawScope
         : "all";
     const threadId = searchParams.get("thread_id")?.trim() || null;
@@ -2256,6 +2472,14 @@ export async function handlePlatformRoute(
         ? null
         : asOptionalString(payload["circle_id"]);
     const allowAgentAssist = asOptionalBoolean(payload["allow_agent_assist"]);
+    const screeningBotHandle =
+      payload["screening_bot_handle"] === null
+        ? null
+        : asOptionalString(payload["screening_bot_handle"]);
+    const screeningQuestions = asOptionalString(payload["screening_questions"]);
+    const screeningRejectRules = asOptionalString(
+      payload["screening_reject_rules"],
+    );
     const tags = asStringArray(payload["tags"]);
 
     let screening: SocialPostScreeningInput | null | undefined;
@@ -2300,6 +2524,9 @@ export async function handlePlatformRoute(
       channelThreadId,
       ...(circleId !== undefined ? { circleId } : {}),
       ...(allowAgentAssist !== undefined ? { allowAgentAssist } : {}),
+      ...(screeningBotHandle !== undefined ? { screeningBotHandle } : {}),
+      ...(screeningQuestions !== undefined ? { screeningQuestions } : {}),
+      ...(screeningRejectRules !== undefined ? { screeningRejectRules } : {}),
       ...(tags !== undefined ? { tags } : {}),
       artifact: payload["artifact"],
       ...(screening !== undefined ? { screening } : {}),
@@ -3108,6 +3335,7 @@ export async function handlePlatformRoute(
     );
     const targetDeviceId =
       asOptionalString(payload["target_device_id"])?.trim() || null;
+    const collabExecutionMode = parseCollabExecutionModeStrict(payload);
 
     const effectiveIdempotencyKey =
       headers["idempotency-key"]?.trim() ||
@@ -3136,6 +3364,7 @@ export async function handlePlatformRoute(
         assignedBotActorId: botActor.actor_id,
         permissionProfile,
         sourceProjectDir,
+        ...(collabExecutionMode !== undefined ? { collabExecutionMode } : {}),
       });
       try {
         const ledgerTask = ctx.store.ledger.createLedgerTask({
@@ -3157,6 +3386,32 @@ export async function handlePlatformRoute(
           externalVendorAccountRef,
           estimatedPlatformFeeCny: estimatedPlatformFeeCny ?? null,
         });
+        if (collabExecutionMode !== undefined && ctx.orchestrator) {
+          const dispatchThreadId =
+            threadId ??
+            ctx.store.createOrGetDirectThread(me.actor_id, botActor.handle)
+              .thread.thread_id;
+          const sent = ctx.store.sendMessage({
+            threadId: dispatchThreadId,
+            senderActorId: me.actor_id,
+            body: `@${botActor.handle} /task ${goal}`,
+            taskId: wsTask.task_id,
+          });
+          ctx.events.publish({
+            type: "im.message.created",
+            actorHandle: me.handle,
+            targetActorIds: sent.memberActorIds,
+            payload: Object.freeze({
+              thread_id: dispatchThreadId,
+              message: sent.message,
+            }),
+          });
+          ctx.orchestrator.onHumanThreadMessage({
+            threadId: dispatchThreadId,
+            message: sent.message,
+            collabExecutionMode,
+          });
+        }
         return {
           status: 201,
           body: Object.freeze({ task: wsTask, ledger_task: ledgerTask }),
@@ -3193,6 +3448,9 @@ export async function handlePlatformRoute(
           external_vendor_account_ref: externalVendorAccountRef,
           estimated_platform_fee_cny: estimatedPlatformFeeCny ?? null,
           target_device_id: targetDeviceId,
+          ...(collabExecutionMode !== undefined
+            ? { collab_execution_mode: collabExecutionMode }
+            : {}),
         },
         handler: createTaskNow,
       });
@@ -3758,10 +4016,12 @@ export async function handlePlatformRoute(
     const ttlMs =
       asOptionalNumber(payload["ttl_ms"]) ??
       (ttlSeconds !== undefined ? ttlSeconds * 1000 : undefined);
+    const apiBaseUrl = deriveRequestApiBaseUrl(headers);
     const created = ctx.store.createRunnerPairIntent({
       ownerActorId: me.actor_id,
       ...(deviceLabel !== undefined ? { deviceLabel } : {}),
       ...(ttlMs !== undefined ? { ttlMs } : {}),
+      ...(apiBaseUrl !== null ? { apiBaseUrl } : {}),
     });
     return { status: 201, body: created };
   }
@@ -4308,13 +4568,36 @@ export async function handlePlatformRoute(
     const rejectRules = asOptionalString(payload["reject_rules"]);
     const villagerPrompt = asOptionalString(payload["villager_prompt"]);
     const villager = asOptionalVillagerPatch(payload["villager"]);
-    const rawEngine = asOptionalString(payload["bot_engine"])?.trim();
-    const botEngine: BotEngineKind | "auto" =
-      rawEngine === "local_oar" ||
-      rawEngine === "cloud_api" ||
-      rawEngine === "builtin"
-        ? rawEngine
-        : "auto";
+    let botEngine: BotEngineKind | "auto" = "auto";
+    if (
+      Object.prototype.hasOwnProperty.call(payload, "bot_engine") &&
+      payload["bot_engine"] !== undefined &&
+      payload["bot_engine"] !== null
+    ) {
+      if (typeof payload["bot_engine"] !== "string") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "bot_engine": expected "auto", "local_oar", "cloud_api", or "builtin".',
+        );
+      }
+      const rawEngine = payload["bot_engine"].trim();
+      if (rawEngine.length === 0 || rawEngine === "auto") {
+        botEngine = "auto";
+      } else if (
+        rawEngine === "local_oar" ||
+        rawEngine === "cloud_api" ||
+        rawEngine === "builtin"
+      ) {
+        botEngine = rawEngine;
+      } else {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "bot_engine": "${rawEngine}". Expected "auto", "local_oar", "cloud_api", or "builtin".`,
+        );
+      }
+    }
     const rawOar = asOptionalString(payload["oar_runtime_family"]);
     const oarRuntimeFamily: OarRuntimeFamily | null =
       rawOar === "antigravity" || rawOar === "claude" || rawOar === "codex"
@@ -4793,13 +5076,34 @@ export async function handlePlatformRoute(
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
     const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
     const systemPrompt = asOptionalString(payload["system_prompt"]);
-    const rawEngine = asOptionalString(payload["bot_engine"]);
-    const botEngine: BotEngineKind | undefined =
-      rawEngine === "local_oar" ||
-      rawEngine === "cloud_api" ||
-      rawEngine === "builtin"
-        ? rawEngine
-        : undefined;
+    let botEngine: BotEngineKind | undefined;
+    if (
+      Object.prototype.hasOwnProperty.call(payload, "bot_engine") &&
+      payload["bot_engine"] !== undefined &&
+      payload["bot_engine"] !== null
+    ) {
+      if (typeof payload["bot_engine"] !== "string") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "bot_engine": expected "local_oar", "cloud_api", or "builtin".',
+        );
+      }
+      const rawEngine = payload["bot_engine"].trim();
+      if (
+        rawEngine === "local_oar" ||
+        rawEngine === "cloud_api" ||
+        rawEngine === "builtin"
+      ) {
+        botEngine = rawEngine;
+      } else {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "bot_engine": "${rawEngine}". Expected "local_oar", "cloud_api", or "builtin".`,
+        );
+      }
+    }
     const rawOar = payload["oar_runtime_family"];
     const oarRuntimeFamily: OarRuntimeFamily | null | undefined =
       rawOar === null

@@ -1,23 +1,13 @@
-# BotCamp SaaS Production Deployment Baseline
+# BotCamp SaaS Production Deployment Baseline (v1.x Durable SQLite WAL)
+# Note: BotCamp v1.x persists all state in durable SQLite WAL (/app/.botcamp-data/platform.sqlite);
+# no unused postgres:17-alpine container or DATABASE_URL is required (horizontal PostgreSQL is on the v2 roadmap).
 services:
-  postgres:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_DB: botcamp
-      POSTGRES_USER: botcamp
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
-    volumes:
-      - botcamp_pg_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U botcamp"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
   api:
     build:
       context: ..
+      dockerfile: Dockerfile
     command: ["node", "services/api/dist/cli.js"]
+    restart: unless-stopped
     ports:
       - "4020:4020"
     environment:
@@ -26,28 +16,41 @@ services:
       PORT: "4020"
       BOTCAMP_DEPLOYMENT_MODE: saas
       BOTCAMP_PUBLIC_DIRECTORY_ENABLED: "true"
+      BOTCAMP_CLEAN_WORKSPACE: "true"
       BOTCAMP_DISABLE_DEMO_SEED: "true"
       BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
-      DATABASE_URL: postgres://botcamp:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/botcamp
     volumes:
       - botcamp_data:/app/.botcamp-data
-    depends_on:
-      postgres:
-        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4020/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   worker:
     build:
       context: ..
+      dockerfile: Dockerfile
     command: ["node", "services/worker/dist/cli.js"]
+    restart: unless-stopped
     environment:
       NODE_ENV: production
       BOTCAMP_DEPLOYMENT_MODE: saas
+      BOTCAMP_CLEAN_WORKSPACE: "true"
       BOTCAMP_DISABLE_DEMO_SEED: "true"
-      DATABASE_URL: postgres://botcamp:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/botcamp
+      BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
+    volumes:
+      - botcamp_data:/app/.botcamp-data
     depends_on:
-      postgres:
+      api:
         condition: service_healthy
 
 volumes:
   botcamp_data:
-  botcamp_pg_data:

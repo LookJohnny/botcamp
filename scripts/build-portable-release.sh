@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.0.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.1.0}"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
   exit 1
@@ -257,7 +257,8 @@ Usage:
 
 Key Environment Variables:
   HOST, PORT, BOTCAMP_PLATFORM_DB_PATH, BOTCAMP_DEPLOYMENT_MODE,
-  BOTCAMP_DISABLE_DEMO_SEED, BOTCAMP_CORS_ORIGINS, BOTCAMP_API_URL
+  BOTCAMP_CLEAN_WORKSPACE, BOTCAMP_DISABLE_DEMO_SEED,
+  BOTCAMP_CORS_ORIGINS, BOTCAMP_API_URL
 EOF
 }
 
@@ -291,6 +292,8 @@ case "$CMD" in
     done
     export HOST="$HOST_VAL"
     export PORT="$PORT_VAL"
+    export BOTCAMP_CLEAN_WORKSPACE="${BOTCAMP_CLEAN_WORKSPACE:-true}"
+    export BOTCAMP_DISABLE_DEMO_SEED="${BOTCAMP_DISABLE_DEMO_SEED:-true}"
     if [[ -n "$DATA_DIR" ]]; then
       mkdir -p "$DATA_DIR"
       export BOTCAMP_PLATFORM_DB_PATH="$DATA_DIR/platform.sqlite"

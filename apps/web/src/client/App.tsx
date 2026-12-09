@@ -308,6 +308,9 @@ export function App() {
   const [typingByThread, setTypingByThread] = useState<
     Record<string, readonly ActiveTyper[]>
   >({});
+  const [previewVariantByTask, setPreviewVariantByTask] = useState<
+    Record<string, string>
+  >({});
 
   const [feedPosts, setFeedPosts] = useState<readonly SocialPostView[]>([]);
   const [availableTags, setAvailableTags] = useState<readonly string[]>([]);
@@ -879,7 +882,18 @@ export function App() {
               setSessionToken(existingToken);
             }
             return;
-          } catch {
+          } catch (bootSessionErr: unknown) {
+            const status = (bootSessionErr as { readonly status?: number })?.status;
+            if (status !== 401) {
+              if (!cancelled) {
+                setBootError(
+                  bootSessionErr instanceof Error
+                    ? bootSessionErr.message
+                    : "网络连接暂时波动，请点击重试恢复当前会话",
+                );
+              }
+              return;
+            }
             clearStoredSession();
             setSessionToken(null);
             setSelectedThreadId(null);
@@ -1335,7 +1349,7 @@ export function App() {
     try {
       const res = await platformApi.login({ handle: account.handle });
       setStoredSession(res.session_token, res.actor.handle);
-      setSessionToken(res.session_token);
+      setThreads([]);
       setMessagesByThread({});
       setTypingByThread({});
       setCommentsByPost({});
@@ -1350,6 +1364,7 @@ export function App() {
       setCircleDetail(null);
       setDismissedPostIds(new Set());
       await loadAllForActiveSession();
+      setSessionToken(res.session_token);
       showToast(`已切换为 ${res.actor.display_name} (@${res.actor.handle})`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "切换账号失败");
@@ -1366,7 +1381,7 @@ export function App() {
     try {
       const res = await platformApi.register(params);
       setStoredSession(res.session_token, res.actor.handle);
-      setSessionToken(res.session_token);
+      setThreads([]);
       setMessagesByThread({});
       setCommentsByPost({});
       seenCommentIdsRef.current.clear();
@@ -1380,6 +1395,7 @@ export function App() {
       setCircleDetail(null);
       setDismissedPostIds(new Set());
       await loadAllForActiveSession();
+      setSessionToken(res.session_token);
       showToast(`欢迎加入 BotCamp，${res.actor.display_name} (@${res.actor.handle})！`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "注册失败");
@@ -1394,7 +1410,7 @@ export function App() {
     try {
       const res = await platformApi.login({ handle, password });
       setStoredSession(res.session_token, res.actor.handle);
-      setSessionToken(res.session_token);
+      setThreads([]);
       setMessagesByThread({});
       setCommentsByPost({});
       seenCommentIdsRef.current.clear();
@@ -1408,6 +1424,7 @@ export function App() {
       setCircleDetail(null);
       setDismissedPostIds(new Set());
       await loadAllForActiveSession();
+      setSessionToken(res.session_token);
       showToast(`欢迎回来，${res.actor.display_name}！`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "密码校验失败");
@@ -1455,13 +1472,18 @@ export function App() {
     rethrow = false,
   ): Promise<void> => {
     try {
-      const res = await platformApi.approveTask(taskId);
+      const targetTask = workspaceTasks.find((t) => t.task_id === taskId);
+      const res = await platformApi.approveTask(taskId, {
+        ...(targetTask?.revision !== undefined
+          ? { expected_revision: targetTask.revision }
+          : {}),
+      });
       await Promise.all([refreshWorkspace(), refreshThreads()]);
       if (selectedThreadId) await refreshMessages(selectedThreadId);
       showToast(
         res.disk_apply_queued
           ? "⏳ 已提交批准，本机 Runner 正在预检并写入本地目录..."
-          : "已批准变更 Diff，任务转为已交付！",
+          : "已确认批准，任务转为已交付！",
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "批准失败");
@@ -1573,7 +1595,12 @@ export function App() {
     rethrow = false,
   ): Promise<void> => {
     try {
-      await platformApi.acceptTask(taskId);
+      const targetTask = workspaceTasks.find((t) => t.task_id === taskId);
+      await platformApi.acceptTask(taskId, {
+        ...(targetTask?.revision !== undefined
+          ? { expected_revision: targetTask.revision }
+          : {}),
+      });
       await Promise.all([refreshWorkspace(), refreshThreads()]);
       if (selectedThreadId) await refreshMessages(selectedThreadId);
       showToast("已正式验收任务产物！");
@@ -1583,6 +1610,13 @@ export function App() {
     }
   };
 
+  const handlePreviewTaskVariant = useCallback(
+    (taskId: string, variantId: string): void => {
+      setPreviewVariantByTask((prev) => ({ ...prev, [taskId]: variantId }));
+    },
+    [],
+  );
+
   const handleSelectTaskVariant = async (
     taskId: string,
     variantId: string,
@@ -1590,6 +1624,7 @@ export function App() {
     rethrow = false,
   ): Promise<void> => {
     try {
+      setPreviewVariantByTask((prev) => ({ ...prev, [taskId]: variantId }));
       await platformApi.selectTaskVariant(taskId, {
         variant_id: variantId,
         accept,
@@ -1781,13 +1816,13 @@ export function App() {
       const res = await platformApi.collectToSaved({ message_id: messageId });
       await refreshThreads();
       setMessagesByThread((prev) => {
-        const list = prev[res.thread.thread_id];
-        if (!list) return prev;
+        const list = prev[res.thread.thread_id] ?? [];
         if (list.some((m) => m.message_id === res.message.message_id)) {
           return prev;
         }
         return { ...prev, [res.thread.thread_id]: [...list, res.message] };
       });
+      void refreshMessages(res.thread.thread_id);
       showToast("⭐ 已收入「我的收藏」");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "收入收藏失败");
@@ -1799,13 +1834,13 @@ export function App() {
       const res = await platformApi.collectToSaved({ post_id: postId });
       await refreshThreads();
       setMessagesByThread((prev) => {
-        const list = prev[res.thread.thread_id];
-        if (!list) return prev;
+        const list = prev[res.thread.thread_id] ?? [];
         if (list.some((m) => m.message_id === res.message.message_id)) {
           return prev;
         }
         return { ...prev, [res.thread.thread_id]: [...list, res.message] };
       });
+      void refreshMessages(res.thread.thread_id);
       showToast("⭐ 已将广场动态收入「我的收藏」");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "收入收藏失败");
@@ -2576,13 +2611,18 @@ export function App() {
     readonly ruleText: string;
     readonly sessionId: string;
   }): Promise<void> => {
-    await platformApi.addBotPlaybookRule(params.botHandle, {
-      rule_kind: params.ruleKind,
-      rule_text: params.ruleText,
-      source_session_id: params.sessionId,
-    });
-    await refreshCampOverview();
-    showToast("✨ 已记入小助理《避坑小本本》(+10 ⚡ 工作室动态)！");
+    try {
+      await platformApi.addBotPlaybookRule(params.botHandle, {
+        rule_kind: params.ruleKind,
+        rule_text: params.ruleText,
+        source_session_id: params.sessionId,
+      });
+      await refreshCampOverview();
+      showToast("✨ 已记入小助理《避坑小本本》(+10 工作室动态)！");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "保存经验规则失败");
+      throw err;
+    }
   };
 
   const handleSendMessageOptimistic = async (params: {
@@ -2649,6 +2689,9 @@ export function App() {
             : m,
         ),
       }));
+      if (params.body.trim().startsWith("/")) {
+        showToast(errMsg);
+      }
       throw err;
     }
   };
@@ -2826,7 +2869,17 @@ export function App() {
     }
     return map;
   }, [feedPosts]);
-  const matchedScreeningCount = screeningCounts?.matched_count ?? 0;
+  const matchedScreeningCount = useMemo(
+    () =>
+      screeningSessions.filter(
+        (s) =>
+          Boolean(me && s.host.handle === me.handle) &&
+          (s.status === "matched" ||
+            s.status === "borderline" ||
+            (s.status as string) === "pending_host_confirm"),
+      ).length,
+    [screeningSessions, me],
+  );
   const selectedThread = useMemo(
     () => threads.find((t) => t.thread_id === selectedThreadId) ?? null,
     [threads, selectedThreadId],
@@ -2839,6 +2892,132 @@ export function App() {
     () => threads.find((t) => t.is_saved_messages === true) ?? null,
     [threads],
   );
+  const savedThreadId = savedMessagesThread?.thread_id ?? null;
+  const savedNotes = useMemo(
+    () => (savedThreadId ? (messagesByThread[savedThreadId] ?? []) : []),
+    [savedThreadId, messagesByThread],
+  );
+
+  useEffect(() => {
+    if (!sessionToken || !savedThreadId) return;
+    if (messagesByThread[savedThreadId] !== undefined) return;
+    void refreshMessages(savedThreadId).catch(() => {});
+  }, [sessionToken, savedThreadId, messagesByThread, refreshMessages]);
+
+  const handleOpenSavedMessages = useCallback((): void => {
+    setSection("im");
+    setImHomeMode(false);
+    setMobileImView("chat");
+    if (savedMessagesThread) {
+      handleSelectThread(savedMessagesThread.thread_id);
+      return;
+    }
+    if (me) {
+      void platformApi
+        .openDirectThread(me.handle)
+        .then(async (res) => {
+          await refreshThreads();
+          handleSelectThread(res.thread.thread_id);
+        })
+        .catch(() => undefined);
+    }
+  }, [savedMessagesThread, me, handleSelectThread, refreshThreads]);
+
+  // Global Cmd+K / Ctrl+K quick search & universal Escape overlay dismissal
+  useEffect(() => {
+    const onGlobalKeyDown = (ev: KeyboardEvent): void => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        if (section === "plaza") {
+          const plazaInput = document.querySelector<HTMLInputElement>(
+            '[data-testid="plaza-search-input"]',
+          );
+          if (plazaInput) {
+            plazaInput.focus();
+            plazaInput.select();
+            return;
+          }
+        }
+        setSidebarCollapsed(false);
+        if (section !== "im") {
+          setSection("im");
+        }
+        if (typeof window !== "undefined" && window.innerWidth <= 768) {
+          setMobileImView("threads");
+        }
+        window.requestAnimationFrame(() => {
+          const globalInput = document.querySelector<HTMLInputElement>(
+            '[data-testid="global-search-input"]',
+          );
+          globalInput?.focus();
+          globalInput?.select();
+        });
+        return;
+      }
+
+      if (ev.key === "Escape" && !ev.defaultPrevented) {
+        if (cloudSyncOpen) {
+          setCloudSyncOpen(false);
+          return;
+        }
+        if (createCircleModalOpen) {
+          setCreateCircleModalOpen(false);
+          return;
+        }
+        if (customizerBotHandle !== null) {
+          setCustomizerBotHandle(null);
+          return;
+        }
+        if (goldenModal.kind !== "none") {
+          setGoldenModal({ kind: "none" });
+          return;
+        }
+        if (setupWizardOpen) {
+          setSetupWizardOpen(false);
+          return;
+        }
+        if (modal.kind !== "none") {
+          if (modal.kind !== "register" || me !== null) {
+            setModal({ kind: "none" });
+          }
+          return;
+        }
+        const onboardingVisible =
+          manualFirstRunOpen ||
+          (firstRunOpen &&
+            onboardingState !== null &&
+            !onboardingState.is_all_completed);
+        if (onboardingVisible) {
+          handleFirstRunSkip();
+          return;
+        }
+        if (campPipOpen) {
+          setCampPipOpen(false);
+          return;
+        }
+        if (drawer.kind !== "closed") {
+          setDrawer({ kind: "closed" });
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [
+    section,
+    cloudSyncOpen,
+    createCircleModalOpen,
+    customizerBotHandle,
+    goldenModal.kind,
+    setupWizardOpen,
+    modal.kind,
+    me,
+    manualFirstRunOpen,
+    firstRunOpen,
+    onboardingState,
+    campPipOpen,
+    drawer.kind,
+    handleFirstRunSkip,
+  ]);
   const showcaseThread = useMemo(
     () => threads.find((t) => t.thread_id === SHOWCASE_THREAD_ID) ?? null,
     [threads],
@@ -3034,15 +3213,17 @@ export function App() {
           void refreshRunnerStatus();
           setModal({ kind: "runner_control" });
         }}
+        onOpenAiEngines={() => {
+          setSection("directory");
+          setDirectoryTab("ai_engines");
+        }}
         onOpenSetupWizard={() => {
           void Promise.all([refreshRunnerStatus(), refreshAiProviders()]);
           setSetupWizardOpen(true);
         }}
         onOpenCloudSync={() => setCloudSyncOpen(true)}
         cloudSyncConnected={Boolean(
-          apiBaseUrl ||
-            cloudSyncStatus?.upstream.configured ||
-            cloudSyncStatus?.deployment_mode === "saas",
+          apiBaseUrl || cloudSyncStatus?.upstream.configured,
         )}
         onOpenGovernanceExport={() => setModal({ kind: "governance_export" })}
         minimalistMode={minimalistMode}
@@ -3050,8 +3231,8 @@ export function App() {
         onToggleMinimalistMode={handleToggleMinimalistMode}
       />
 
-      {/* Pane 2: Dynamic Context Sidebar (310px; hidden on full-screen Camp Island) */}
-      {section !== "camp" ? (
+      {/* Pane 2: Dynamic Context Sidebar (hidden on full-screen Camp & Docking Center) */}
+      {section !== "camp" && section !== "workspace" ? (
         <ContextSidebar
           section={section}
           me={me}
@@ -3129,11 +3310,7 @@ export function App() {
           minimalistMode={minimalistMode}
           draftsByThread={draftsByThread}
           savedThreadId={savedMessagesThread?.thread_id ?? null}
-          onJumpToSavedMessages={() => {
-            if (savedMessagesThread) {
-              handleSelectThread(savedMessagesThread.thread_id);
-            }
-          }}
+          onJumpToSavedMessages={handleOpenSavedMessages}
           onOpenSetupWizard={() => {
             void Promise.all([refreshRunnerStatus(), refreshAiProviders()]);
             setSetupWizardOpen(true);
@@ -3207,6 +3384,9 @@ export function App() {
           needsActionCount={homeNeedsActionCount}
           onJumpToNeedsAction={jumpToHomeNeedsAction}
           onMobileBackToThreads={() => setMobileImView("threads")}
+          onOpenAccountSwitch={() => setModal({ kind: "register" })}
+          savedNotes={savedNotes}
+          onOpenSavedMessages={handleOpenSavedMessages}
         />
       ) : section === "im" || (section === "camp" && minimalistMode) ? (
         <ImStage
@@ -3367,6 +3547,10 @@ export function App() {
           }}
           onCollectAllCampHarvests={handleCollectAllCampHarvestsFromPip}
           onMobileBackToThreads={() => setMobileImView("threads")}
+          savedNotes={savedNotes}
+          onOpenSavedMessages={handleOpenSavedMessages}
+          previewVariantByTask={previewVariantByTask}
+          onPreviewTaskVariant={handlePreviewTaskVariant}
         />
       ) : section === "plaza" ? (
         <PlazaStage
@@ -3532,6 +3716,8 @@ export function App() {
           onDismissPost={handleDismissPost}
           onSendPostToStudio={handleSendPostToStudio}
           onOpenCreateCircleModal={() => setCreateCircleModalOpen(true)}
+          savedNotes={savedNotes}
+          onOpenSavedMessages={handleOpenSavedMessages}
         />
       ) : section === "directory" ? (
         <DirectoryStage
@@ -3732,6 +3918,12 @@ export function App() {
         }}
         onVisitHostCamp={handleVisitHostCamp}
         minimalistMode={minimalistMode}
+        previewVariantId={
+          activeDrawerTask
+            ? (previewVariantByTask[activeDrawerTask.task_id] ?? null)
+            : null
+        }
+        onPreviewTaskVariant={handlePreviewTaskVariant}
       />
 
       {/* Cozy Camp Villager Customizer Workshop Modal */}

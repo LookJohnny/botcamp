@@ -576,7 +576,7 @@ export function classifyLocalRuntimeHonestFailure(
       displayName: meta.name,
       channelKind: "authorized_cli_oar",
       failureCode: "runner_offline_unknown",
-      badgeLabel: "设备离线状态未知 (runner_offline_unknown)",
+      badgeLabel: "常驻进程未在线",
       honestSummary:
         "本机 Runner 心跳断开，无法实时确认该 CLI 安装或登录状态，不自动假定可用。",
       recoveryAction: "先在本机终端运行 pnpm start:runner 恢复心跳后再重新探测。",
@@ -609,7 +609,7 @@ export function classifyLocalRuntimeHonestFailure(
       displayName: meta.name,
       channelKind: "authorized_cli_oar",
       failureCode: "available",
-      badgeLabel: "已就绪 (available)",
+      badgeLabel: "已就绪",
       honestSummary: `本机受控探测通过（${rt.runtime_version || "已验证版本"}），凭据仅留在本机原厂客户端。`,
       recoveryAction: "可直接发起低影响只读验证任务；平台不收取额外模型费。",
       feeMode: "external_unobserved",
@@ -625,7 +625,7 @@ export function classifyLocalRuntimeHonestFailure(
       displayName: meta.name,
       channelKind: "authorized_cli_oar",
       failureCode: "not_installed",
-      badgeLabel: "未安装 (not_installed)",
+      badgeLabel: "未安装",
       honestSummary: "本机未检测到可执行 CLI，BotCamp 不会将其包装为已连接。",
       recoveryAction: `${meta.installHint}，完成后点击「重新探测连接」。`,
       feeMode: "external_unobserved",
@@ -640,7 +640,7 @@ export function classifyLocalRuntimeHonestFailure(
     displayName: meta.name,
     channelKind: "authorized_cli_oar",
     failureCode: "needs_login",
-    badgeLabel: "需登录授权 (needs_login)",
+    badgeLabel: "待登录授权",
     honestSummary:
       "已检测到本机 CLI，但尚未完成原厂账号登录或授权已失效。请勿在聊天框粘贴密码或密钥。",
     recoveryAction: `请在本机终端执行 ${meta.loginCmd} 完成登录，再点击「重新探测连接」。`,
@@ -679,8 +679,8 @@ export function evaluateSetupChecklist(params: {
             channelKind: "authorized_cli_oar",
             failureCode: runnerOnline ? "not_installed" : "runner_offline_unknown",
             badgeLabel: runnerOnline
-              ? "未安装 (not_installed)"
-              : "设备离线状态未知 (runner_offline_unknown)",
+              ? "未安装"
+              : "常驻进程未在线",
             honestSummary: runnerOnline
               ? "Runner 在线但未探测到本机 OAR CLI。"
               : "尚未收到本机 Runner 心跳，设备离线时状态保持未知，不伪造已连接。",
@@ -703,7 +703,7 @@ export function evaluateSetupChecklist(params: {
           displayName: `${prov.display_name}（通用模型 API）`,
           channelKind: "official_model_api",
           failureCode: "available",
-          badgeLabel: "已配置密钥 (API Key ready)",
+          badgeLabel: "已保存密钥",
           honestSummary: `已配置掩码密钥（${prov.api_key_masked ?? "已脱敏"}），仅提供通用模型推理，不等同于原生办公 Agent 接入，且不支持本机文件写回。`,
           recoveryAction: "可在模型引擎页点击「测试连通性」进行实时校验。",
           feeMode: "external_unobserved",
@@ -716,7 +716,7 @@ export function evaluateSetupChecklist(params: {
           displayName: `${prov.display_name}（通用模型 API）`,
           channelKind: "official_model_api",
           failureCode: "missing_api_key",
-          badgeLabel: "缺少 API Key (missing_api_key)",
+          badgeLabel: "待配置密钥",
           honestSummary:
             "尚未填入该模型厂商的 API Key；未配置前不会假装云端模型已就绪。",
           recoveryAction:
@@ -743,10 +743,10 @@ export function evaluateSetupChecklist(params: {
       ? "paused"
       : "available";
   const connectivityLabel = !runnerOnline
-    ? "设备离线状态未知 (runner_offline_unknown)"
+    ? "本机常驻进程未在线"
     : runnerPaused
       ? "本机 Runner 已暂停接单"
-      : "本机 Runner 在线且已连接";
+      : "本机 Runner 已在线";
 
   const steps: SetupStepEvaluation[] = [
     {
@@ -764,7 +764,7 @@ export function evaluateSetupChecklist(params: {
         ? `检测到本机 Runner（${params.runnerStatus?.device_id ?? "local"}）在线，已自动跳过手动安装步骤。`
         : runnerPaused
           ? "本机 Runner 当前处于暂停接单状态，恢复接单后可领取本地任务。"
-          : "本机 Runner 当前离线（runner_offline_unknown）；若仅阅读/聊天或仅用云端模型，可直接跳过。",
+          : "本机常驻进程当前离线；若仅阅读/聊天或仅用云端模型，可直接跳过。",
     },
     {
       stepId: "tool_auth_check",

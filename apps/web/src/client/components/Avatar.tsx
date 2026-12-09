@@ -44,6 +44,16 @@ function normalizeSourceName(raw: string | undefined): string {
   return text;
 }
 
+export function extractDisplayEmoji(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/\p{Extended_Pictographic}/u.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
 export function extractAvatarInitial(
   label?: string,
   title?: string,
@@ -102,9 +112,10 @@ export function Avatar({
   const combinedHint = `${label ?? ""} ${title ?? ""}`;
 
   const isSaved =
-    emoji === "⭐" ||
     combinedHint.includes("我的收藏") ||
-    (label !== undefined && label.trim() === "收藏");
+    (label !== undefined && label.trim() === "收藏") ||
+    (emoji === "⭐" && kind !== "human" && !label);
+  const customEmoji = extractDisplayEmoji(emoji);
   const isDocOrTask =
     emoji === "📋" || emoji === "📝" || emoji === "⚡" || emoji === "📄";
   const isSquareBadge =
@@ -187,6 +198,20 @@ export function Avatar({
   const renderGlyph = () => {
     if (isSaved) {
       return <Bookmark size={iconSize} strokeWidth={1.65} aria-hidden="true" />;
+    }
+    if ((kind === "human" || kind === "direct" || kind === "bot") && customEmoji) {
+      return (
+        <span
+          className="bc-avatar-emoji"
+          aria-hidden="true"
+          style={{
+            fontSize: `${String(Math.max(13, Math.round(size * 0.52)))}px`,
+            lineHeight: 1,
+          }}
+        >
+          {customEmoji}
+        </span>
+      );
     }
     if (kind === "bot") {
       if (emoji === "🧭" || combinedHint.includes("引导")) {

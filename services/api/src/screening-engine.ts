@@ -95,6 +95,11 @@ export function stripScreeningEvalForDisplay(
   let cleaned = rawText.replace(COMPLETE_EVAL_BLOCK_REGEX, "");
   cleaned = cleaned.replace(OPEN_EVAL_BLOCK_REGEX, "");
   cleaned = cleaned.replace(/SCREENING_EVAL>>>/gi, "");
+  // Never leak raw internal numeric match score badges in visitor-facing bubbles
+  cleaned = cleaned.replace(
+    /[（(【[]?\s*(?:内部)?(?:AI\s*)?匹配(?:度|评分|得分|分值)\s*[：:]?\s*\d{1,3}\s*分(?:\s*[/／]\s*100\s*分?)?\s*[）)】\]]?/gu,
+    "",
+  );
 
   if (options?.isStreaming === true) {
     // Trim any partial trailing prefix of `<<<SCREENING_EVAL` (length >= 2, e.g. `<<`, `<<<`, `<<<SCR`)
@@ -123,6 +128,14 @@ function normalizeEvalStatus(raw: unknown): ScreeningEvalStatus | null {
     lower === "mismatched"
   ) {
     return lower;
+  }
+  if (
+    lower === "unmatched" ||
+    lower === "polite_decline" ||
+    lower === "declined" ||
+    lower === "rejected"
+  ) {
+    return "mismatched";
   }
   return null;
 }
@@ -286,13 +299,14 @@ export function buildScreeningSystemPrompt(ctx: ScreeningPromptContext): string 
     ...(memoriesBlock.length > 0 ? ["", memoriesBlock] : []),
     "",
     "【沟通与判断原则】",
-    `1. 始终以温暖、尊重、真诚、生活化的中文直接回复对方（${ctx.applicantDisplayName}），切勿居高临下，也不要说出任何技术黑话或系统内部字段。`,
-    "2. 精准识别语义背后的本质场景差异（例如：招聘 200 人电子厂食堂大锅饭快炒主厨 vs 擅长一对一产妇月子餐精细调理的厨师，虽然都叫厨师，但体量、出餐节奏与工作场景完全不同，应判定为 mismatched 并礼貌解释差异）。",
-    "3. 分情况回复：",
-    "   - 若方向明显不符（mismatched）：礼貌肯定对方的专长，清晰温和地说明场景差异，感谢对方关注，不浪费双方精力；",
-    "   - 若信息还不够完整（collecting）或部分符合还差关键点（borderline）：亲切追问 1~2 句最关键的问题；",
-    `   - 若高度匹配（matched）：热情告知对方很符合要求，已经把亮点摘要发给「${ctx.hostDisplayName}」，主人查看后会尽快本人接手直接沟通。`,
-    "4. 请务必在整段回复的最末尾附上下列结构化评估块（系统会自动剥离解析，绝不会展示给对方；请保证 JSON 合法、单层字段完整）：",
+    `1. 始终以温暖、尊重、真诚、生活化的中文直接回复对方（${ctx.applicantDisplayName}），切勿居高临下，也不要说出任何技术黑话或系统内部字段。根据「${ctx.title}」的实际业务语境（如投融资、供应链寻源、商业合作、生活服务或岗位招聘）自然交流，非招聘帖切勿生搬硬套“应聘/岗位/入职”等招聘措辞。`,
+    "2. 硬性门槛与否定词优先拦截：必须先检查对方是否触犯硬性数字门槛（如“至少/不少于 X 家/年/元/件”“低于 X 婉拒”）或明确否定核心能力（如“不会/不懂/没做过/无经验/达不到”）。一旦明确违反最低数量/预算/年限门槛或否定关键技能，必须判定为 mismatched 且 score <= 32，绝不能因为出现关键词而给高分！",
+    "3. 精准识别语义背后的本质场景差异（例如：招聘 200 人电子厂食堂大锅饭快炒主厨 vs 擅长一对一产妇月子餐精细调理的厨师，虽然都叫厨师，但体量、出餐节奏与工作场景完全不同，应判定为 mismatched 并礼貌解释差异）。",
+    "4. 分情况回复（严禁在对访客可见的回复正文中透露“匹配度 XX 分”等内部数字评分！）：",
+    "   - 若触犯硬门槛或方向明显不符（mismatched）：礼貌肯定对方的专长或坦诚沟通，温和说明门槛或方向差异，感谢对方关注；",
+    "   - 若信息还不够完整（collecting）或部分符合还差关键点（borderline）：结合主理人实际设定的问题亲切追问 1~2 句；",
+    `   - 若高度匹配（matched）：热情告知对方很契合需求，已经把亮点摘要发给「${ctx.hostDisplayName}」，主理人查看后会尽快本人接手直接沟通。`,
+    "5. 请务必在整段回复的最末尾附上下列结构化评估块（系统会自动剥离解析，绝不会展示给对方；请保证 JSON 合法、单层字段完整）：",
     EVAL_START_TAG,
     `{"status":"matched"|"borderline"|"mismatched"|"collecting","score":88,"applicant_summary":"一句话概括对方背景与意向","reason_summary":"用大白话向主人说明判断依据与场景匹配度","highlights":["要点1","要点2"]}`,
     EVAL_END_TAG,
@@ -398,21 +412,85 @@ const GENERIC_REJECT_STOPWORDS = new Set<string>([
   "以及",
 ]);
 
-const NEGATION_PREFIX_REGEX = /(?:不是|不做|并非|非|没做过|不只是|不仅做过)$/;
+const DOUBLE_POSITIVE_MASK_REGEX =
+  /(?:不低于|不少于|不亚于|不只是|不仅做过|不仅|不止|不可或缺|不得不|没问题|没有问题|毫无问题)/gu;
+
+const EXPANDED_NEGATION_CUE_REGEX =
+  /(?:完全不会|根本不会|并不会|也不会|不会|不懂|不太懂|不擅长|不熟悉|不了解|没学过|没写过|没用过|没接触过|没做过|没有做过|从未做过|从来没做过|没掌过勺|毫无|零经验|无经验|没有经验|并无|没有|缺乏|缺少|低于|不足|少于|不到|不够|达不到|未达到|不满足|不符合|不具备|不是|并非|不做|不接|不能|无法)/u;
+
+const SUFFIX_NEGATION_CUE_REGEX =
+  /^\s*(?:完全|实在|确实|真的|基本|几乎|还|暂|目前)?\s*(?:不会|不懂|不擅长|不熟悉|没做过|没有做过|没学过|没接触过|没有经验|无经验|零经验|达不到|不满足|不符合|不够|不足|低于|少于|缺乏)/u;
+
+function maskNonNegationIdioms(clause: string): string {
+  return clause.replace(DOUBLE_POSITIVE_MASK_REGEX, (m) =>
+    " ".repeat(m.length),
+  );
+}
+
+function splitIntoScreeningClauses(text: string): readonly string[] {
+  return text
+    .split(/[。！？!?\n；;，,]+|(?:但是|不过|然而|但(?![是]))/u)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function analyzeTermOccurrences(
+  haystack: string,
+  term: string,
+): { readonly hasUnnegated: boolean; readonly hasNegated: boolean } {
+  const cleanTerm = term.trim().toLowerCase();
+  if (cleanTerm.length === 0) {
+    return { hasUnnegated: false, hasNegated: false };
+  }
+  const clauses = splitIntoScreeningClauses(haystack.toLowerCase());
+  let hasUnnegated = false;
+  let hasNegated = false;
+
+  for (const clause of clauses) {
+    let idx = clause.indexOf(cleanTerm);
+    while (idx !== -1) {
+      // Ensure short ASCII tokens (e.g. "go", "ai", "js") match on word boundaries
+      const isAsciiToken = /^[a-z0-9_+-]+$/.test(cleanTerm);
+      if (isAsciiToken) {
+        const prevChar = idx > 0 ? (clause[idx - 1] ?? "") : "";
+        const nextChar =
+          idx + cleanTerm.length < clause.length
+            ? (clause[idx + cleanTerm.length] ?? "")
+            : "";
+        if (/[a-z0-9_]/.test(prevChar) || /[a-z0-9_]/.test(nextChar)) {
+          idx = clause.indexOf(cleanTerm, idx + cleanTerm.length);
+          continue;
+        }
+      }
+
+      const maskedClause = maskNonNegationIdioms(clause);
+      const before = maskedClause.slice(0, idx);
+      const after = maskedClause.slice(idx + cleanTerm.length);
+      const isNeg =
+        EXPANDED_NEGATION_CUE_REGEX.test(before) ||
+        SUFFIX_NEGATION_CUE_REGEX.test(after);
+      if (isNeg) {
+        hasNegated = true;
+      } else {
+        hasUnnegated = true;
+      }
+      idx = clause.indexOf(cleanTerm, idx + cleanTerm.length);
+    }
+  }
+
+  return { hasUnnegated, hasNegated };
+}
 
 function containsTermUnnegated(haystack: string, term: string): boolean {
-  if (term.length === 0) {
-    return false;
-  }
-  let idx = haystack.indexOf(term);
-  while (idx !== -1) {
-    const prefix = haystack.slice(Math.max(0, idx - 6), idx);
-    if (!NEGATION_PREFIX_REGEX.test(prefix)) {
-      return true;
-    }
-    idx = haystack.indexOf(term, idx + term.length);
-  }
-  return false;
+  return analyzeTermOccurrences(haystack, term).hasUnnegated;
+}
+
+function containsTermExplicitlyNegated(
+  haystack: string,
+  term: string,
+): boolean {
+  const res = analyzeTermOccurrences(haystack, term);
+  return res.hasNegated && !res.hasUnnegated;
 }
 
 function extractRejectPhrases(rejectRules: string): readonly string[] {
@@ -502,9 +580,31 @@ function extractPositiveDomainTokens(criteriaText: string): readonly string[] {
     "合租",
     "供货",
     "供应链",
+    "代工",
+    "打样",
+    "跨境",
+    "独立站",
+    "出海",
+    "投流",
+    "投放",
+    "直播",
+    "私域",
+    "融资",
+    "投资",
+    "种子轮",
+    "天使轮",
     "食材",
     "合作",
     "餐饮",
+    "后端开发",
+    "前端开发",
+    "全栈开发",
+    "客户端",
+    "小程序",
+    "大模型",
+    "算法",
+    "数据分析",
+    "自动化",
     "开发",
     "全栈",
     "前端",
@@ -515,21 +615,477 @@ function extractPositiveDomainTokens(criteriaText: string): readonly string[] {
     "文案",
     "翻译",
     "咨询",
+    "财税",
+    "法务",
   ];
   const matched: string[] = [];
   for (const token of domainCatalog) {
-    if (criteriaText.includes(token)) {
+    if (criteriaText.includes(token) && !matched.includes(token)) {
       matched.push(token);
     }
   }
-  // Also collect English/alphanumeric tokens (len >= 3)
-  const enMatches = criteriaText.toLowerCase().match(/[a-z][a-z0-9_+-]{2,}/g) ?? [];
+  // Collect explicit skill phrases after requirement verbs (e.g. "熟悉 Python 与后端微服务", "精通跨境电商投放")
+  const skillClauseMatches = criteriaText.matchAll(
+    /(?:熟悉|精通|擅长|掌握|具备|需有|必须懂|要求懂)\s*([A-Za-z0-9_+#.\-\u4e00-\u9fa5、/与和及\s]{2,24})/gu,
+  );
+  for (const m of skillClauseMatches) {
+    const rawGroup = m[1] ?? "";
+    const parts = rawGroup
+      .split(/[、/，,。；;\s]|与|和|以及|及|或/u)
+      .map((s) =>
+        s
+          .trim()
+          .replace(/(?:经验|能力|背景|技术|开发经验|优先|以上)$/u, "")
+          .trim(),
+      )
+      .filter((s) => s.length >= 2 && s.length <= 12);
+    for (const part of parts) {
+      const normalized = /^[A-Za-z0-9_+#.-]+$/.test(part)
+        ? part.toLowerCase()
+        : part;
+      if (!GENERIC_REJECT_STOPWORDS.has(normalized) && !matched.includes(normalized)) {
+        matched.push(normalized);
+      }
+    }
+  }
+  // Also collect English/alphanumeric tokens (len >= 2 for tech/business acronyms like go, js, ts, ai, bd, pr, qa)
+  const enStopwords = new Set([
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "have",
+    "are",
+    "not",
+  ]);
+  const enMatches =
+    criteriaText.toLowerCase().match(/[a-z][a-z0-9_+#.-]{1,}/g) ?? [];
   for (const en of enMatches) {
-    if (!matched.includes(en)) {
+    if (!enStopwords.has(en) && !matched.includes(en)) {
       matched.push(en);
     }
   }
   return Object.freeze(matched);
+}
+
+type CanonicalThresholdUnitFamily =
+  | "money_cny"
+  | "money_usd"
+  | "orgs"
+  | "years"
+  | "people"
+  | "items"
+  | "days"
+  | "count";
+
+interface NumericThresholdRule {
+  readonly family: CanonicalThresholdUnitFamily;
+  readonly topicTag: "budget" | "salary" | "revenue" | "general";
+  readonly minNormalized: number;
+  readonly rawNumberText: string;
+  readonly rawUnitText: string;
+  readonly sourceClause: string;
+}
+
+interface ApplicantNumericMention {
+  readonly family: CanonicalThresholdUnitFamily;
+  readonly topicTag: "budget" | "salary" | "revenue" | "general";
+  readonly normalizedValue: number;
+  readonly rawLabel: string;
+}
+
+const CN_DIGIT_MAP: Readonly<Record<string, number>> = Object.freeze({
+  零: 0,
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+});
+
+function parseFlexibleNumber(raw: string): number | null {
+  const cleaned = raw.replace(/,/g, "").trim();
+  if (cleaned.length === 0) {
+    return null;
+  }
+  if (cleaned === "半") {
+    return 0.5;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(cleaned)) {
+    const val = Number.parseFloat(cleaned);
+    return Number.isFinite(val) ? val : null;
+  }
+  if (cleaned === "百" || cleaned === "上百") return 100;
+  if (cleaned === "几百") return 300;
+  if (cleaned === "千" || cleaned === "上千") return 1000;
+  if (cleaned === "几千") return 3000;
+  if (cleaned === "十") return 10;
+  if (cleaned === "十几") return 12;
+
+  let total = 0;
+  let current = 0;
+  let matchedAny = false;
+  for (const ch of cleaned) {
+    const digit = CN_DIGIT_MAP[ch];
+    if (digit !== undefined) {
+      current = digit;
+      matchedAny = true;
+    } else if (ch === "十") {
+      total += (current === 0 ? 1 : current) * 10;
+      current = 0;
+      matchedAny = true;
+    } else if (ch === "百") {
+      total += (current === 0 ? 1 : current) * 100;
+      current = 0;
+      matchedAny = true;
+    } else if (ch === "千") {
+      total += (current === 0 ? 1 : current) * 1000;
+      current = 0;
+      matchedAny = true;
+    } else {
+      return null;
+    }
+  }
+  total += current;
+  return matchedAny ? total : null;
+}
+
+function classifyNumericTopic(
+  contextSlice: string,
+): "budget" | "salary" | "revenue" | "general" {
+  const lower = contextSlice.toLowerCase();
+  if (/(?:月薪|底薪|年薪|薪资|工资)/.test(lower)) {
+    return "salary";
+  }
+  if (/(?:mrr|arr|gmv|营收|流水|收入|销售额)/.test(lower)) {
+    return "revenue";
+  }
+  if (/(?:预算|报价|费用|单价|客单价|起投|投资额|金额)/.test(lower)) {
+    return "budget";
+  }
+  return "general";
+}
+
+function normalizeThresholdUnit(
+  rawUnit: string,
+  contextSlice: string,
+): { readonly family: CanonicalThresholdUnitFamily; readonly scale: number } | null {
+  const u = rawUnit.trim();
+  const lowerCtx = contextSlice.toLowerCase();
+  const hasUsdCue = /(?:\$|usd|美元|美金|刀|mrr|arr)/.test(lowerCtx);
+
+  switch (u) {
+    case "元":
+    case "块":
+    case "RMB":
+    case "rmb":
+      return { family: hasUsdCue ? "money_usd" : "money_cny", scale: 1 };
+    case "美元":
+    case "美金":
+      return { family: "money_usd", scale: 1 };
+    case "千元":
+      return { family: "money_cny", scale: 1000 };
+    case "万":
+    case "万元":
+    case "w":
+    case "W":
+      return { family: hasUsdCue ? "money_usd" : "money_cny", scale: 10_000 };
+    case "k":
+    case "K":
+      return { family: hasUsdCue ? "money_usd" : "money_cny", scale: 1000 };
+    case "家":
+      return { family: "orgs", scale: 1 };
+    case "万家":
+      return { family: "orgs", scale: 10_000 };
+    case "年":
+      return { family: "years", scale: 1 };
+    case "个月":
+      return { family: "years", scale: 1 / 12 };
+    case "人":
+    case "名":
+      return { family: "people", scale: 1 };
+    case "万人":
+      return { family: "people", scale: 10_000 };
+    case "件":
+    case "套":
+    case "台":
+    case "箱":
+    case "单":
+      return { family: "items", scale: 1 };
+    case "万件":
+      return { family: "items", scale: 10_000 };
+    case "天":
+      return { family: "days", scale: 1 };
+    case "个":
+      return { family: "count", scale: 1 };
+    default:
+      return null;
+  }
+}
+
+const UNIT_CAPTURE_SOURCE =
+  "(万人|万件|万家|万元|万|千元|美元|美金|元|块|RMB|rmb|k|K|w|W|家|年|个月|人|名|件|套|台|箱|单|天|个)";
+const NUM_CAPTURE_SOURCE =
+  "(\\d+(?:[.,]\\d+)?|半|[零一二两三四五六七八九十百千]+)";
+
+function extractNumericMinimumThresholds(params: {
+  readonly criteriaText: string;
+  readonly questionsText: string;
+  readonly rejectText: string;
+  readonly memories: readonly ScreeningMemoryRuleInput[];
+}): readonly NumericThresholdRule[] {
+  const rules: NumericThresholdRule[] = [];
+  const addRule = (
+    numRaw: string,
+    unitRaw: string,
+    fullText: string,
+    matchIndex: number,
+    matchLen: number,
+  ): void => {
+    const parsedNum = parseFlexibleNumber(numRaw);
+    if (parsedNum === null || parsedNum <= 0) {
+      return;
+    }
+    const ctxStart = Math.max(0, matchIndex - 18);
+    const ctxEnd = Math.min(fullText.length, matchIndex + matchLen + 18);
+    const contextSlice = fullText.slice(ctxStart, ctxEnd);
+    const normUnit = normalizeThresholdUnit(unitRaw, contextSlice);
+    if (!normUnit) {
+      return;
+    }
+    const minNormalized = parsedNum * normUnit.scale;
+    const topicTag = classifyNumericTopic(contextSlice);
+    const existingIdx = rules.findIndex(
+      (r) => r.family === normUnit.family && r.topicTag === topicTag,
+    );
+    const candidate: NumericThresholdRule = {
+      family: normUnit.family,
+      topicTag,
+      minNormalized,
+      rawNumberText: numRaw,
+      rawUnitText: unitRaw,
+      sourceClause: contextSlice.replace(/\s+/g, " ").trim(),
+    };
+    if (existingIdx >= 0) {
+      const prev = rules[existingIdx];
+      if (prev && candidate.minNormalized > prev.minNormalized) {
+        rules[existingIdx] = candidate;
+      }
+    } else {
+      rules.push(candidate);
+    }
+  };
+
+  const memoryRejectText = params.memories
+    .filter((m) => m.rule_kind === "pitfall_avoid")
+    .map((m) => m.rule_text)
+    .join("；");
+  const memoryAskText = params.memories
+    .filter((m) => m.rule_kind === "must_ask")
+    .map((m) => m.rule_text)
+    .join("；");
+
+  const positiveSources = [
+    params.criteriaText,
+    params.questionsText,
+    params.rejectText,
+    memoryAskText,
+    memoryRejectText,
+  ].filter((s) => s.trim().length > 0);
+
+  // 1. Prefix minimum floors: 至少 / 不少于 / 不低于 / 最低 / 起订量 / 大于 / >= ...
+  const minPrefixRegex = new RegExp(
+    `(?:至少(?:有|具备|达到|服务|做过)?|不少于|不低于|最低|门槛(?:为)?|起订量?(?:为)?|MOQ\\s*[:：]?|大于|超过|满|>=|≥)\\s*(?:\\$|¥|￥)?\\s*${NUM_CAPTURE_SOURCE}\\s*${UNIT_CAPTURE_SOURCE}`,
+    "giu",
+  );
+  // 2. Suffix minimum floors: X 年以上 / X 件起订 / X 家及以上
+  const minSuffixRegex = new RegExp(
+    `(?:\\$|¥|￥)?\\s*${NUM_CAPTURE_SOURCE}\\s*${UNIT_CAPTURE_SOURCE}\\s*(?:及以上|以上|起订|起步)`,
+    "giu",
+  );
+
+  for (const src of positiveSources) {
+    for (const m of src.matchAll(minPrefixRegex)) {
+      if (m[1] && m[2] && m.index !== undefined) {
+        addRule(m[1], m[2], src, m.index, m[0].length);
+      }
+    }
+    for (const m of src.matchAll(minSuffixRegex)) {
+      if (m[1] && m[2] && m.index !== undefined) {
+        addRule(m[1], m[2], src, m.index, m[0].length);
+      }
+    }
+  }
+
+  // 3. Reject floors in rejectRules / pitfall_avoid: 少于 / 低于 / 不足 / 不到 / < X unit
+  const rejectFloorInRejectRulesRegex = new RegExp(
+    `(?:少于|低于|不足|不到|未满|小于|<=|≤|<)\\s*(?:\\$|¥|￥)?\\s*${NUM_CAPTURE_SOURCE}\\s*${UNIT_CAPTURE_SOURCE}`,
+    "giu",
+  );
+  for (const rejSrc of [params.rejectText, memoryRejectText]) {
+    if (rejSrc.trim().length === 0) continue;
+    for (const m of rejSrc.matchAll(rejectFloorInRejectRulesRegex)) {
+      if (m[1] && m[2] && m.index !== undefined) {
+        addRule(m[1], m[2], rejSrc, m.index, m[0].length);
+      }
+    }
+  }
+
+  // 4. Reject floors stated inside goal / questionsToAsk with explicit decline verb
+  const rejectFloorWithVerbRegex = new RegExp(
+    `(?:少于|低于|不足|不到|未满|小于|<=|≤|<)\\s*(?:\\$|¥|￥)?\\s*${NUM_CAPTURE_SOURCE}\\s*${UNIT_CAPTURE_SOURCE}[^。；;\\n]{0,24}?(?:拒绝|婉拒|谢绝|不考虑|暂不考虑|不符|不接|不收|免谈|排除)`,
+    "giu",
+  );
+  for (const src of [params.criteriaText, params.questionsText]) {
+    if (src.trim().length === 0) continue;
+    for (const m of src.matchAll(rejectFloorWithVerbRegex)) {
+      if (m[1] && m[2] && m.index !== undefined) {
+        addRule(m[1], m[2], src, m.index, m[0].length);
+      }
+    }
+  }
+
+  return Object.freeze(rules);
+}
+
+function extractApplicantNumericMentions(
+  applicantText: string,
+): readonly ApplicantNumericMention[] {
+  const mentions: ApplicantNumericMention[] = [];
+
+  if (/(?:零经验|无经验|没有经验|完全没做过|刚毕业没经验)/u.test(applicantText)) {
+    mentions.push({
+      family: "years",
+      topicTag: "general",
+      normalizedValue: 0,
+      rawLabel: "0年（无相关经验）",
+    });
+  }
+  if (/(?:0\s*家|零客户|还没有客户案例|没有企业客户|暂无客户案例)/u.test(applicantText)) {
+    mentions.push({
+      family: "orgs",
+      topicTag: "general",
+      normalizedValue: 0,
+      rawLabel: "0家",
+    });
+  }
+  if (/半年/u.test(applicantText)) {
+    mentions.push({
+      family: "years",
+      topicTag: "general",
+      normalizedValue: 0.5,
+      rawLabel: "半年",
+    });
+  }
+
+  const mentionRegex = new RegExp(
+    `(?:\\$|¥|￥)?\\s*${NUM_CAPTURE_SOURCE}\\s*${UNIT_CAPTURE_SOURCE}`,
+    "giu",
+  );
+  for (const m of applicantText.matchAll(mentionRegex)) {
+    const numRaw = m[1];
+    const unitRaw = m[2];
+    if (!numRaw || !unitRaw || m.index === undefined) {
+      continue;
+    }
+    const parsedNum = parseFlexibleNumber(numRaw);
+    if (parsedNum === null || parsedNum < 0) {
+      continue;
+    }
+    const ctxStart = Math.max(0, m.index - 18);
+    const ctxEnd = Math.min(applicantText.length, m.index + m[0].length + 12);
+    const ctxSlice = applicantText.slice(ctxStart, ctxEnd);
+    const normUnit = normalizeThresholdUnit(unitRaw, ctxSlice);
+    if (!normUnit) {
+      continue;
+    }
+    // If applicant says "不到 3 年" / "不足 5000 元" / "少于 3 家", discount slightly below stated number
+    const prefixSlice = applicantText.slice(Math.max(0, m.index - 6), m.index);
+    const isStrictlyLess = /(?:不到|不足|少于|低于|未满|<\s*)$/u.test(
+      prefixSlice,
+    );
+    const effectiveVal = isStrictlyLess
+      ? Math.max(0, parsedNum * normUnit.scale * 0.8)
+      : parsedNum * normUnit.scale;
+    mentions.push({
+      family: normUnit.family,
+      topicTag: classifyNumericTopic(ctxSlice),
+      normalizedValue: effectiveVal,
+      rawLabel: `${isStrictlyLess ? "不足" : ""}${numRaw}${unitRaw}`,
+    });
+  }
+
+  return Object.freeze(mentions);
+}
+
+function findViolatedNumericThreshold(
+  thresholds: readonly NumericThresholdRule[],
+  applicantMentions: readonly ApplicantNumericMention[],
+): {
+  readonly rule: NumericThresholdRule;
+  readonly actual: ApplicantNumericMention;
+} | null {
+  if (thresholds.length === 0 || applicantMentions.length === 0) {
+    return null;
+  }
+  for (const rule of thresholds) {
+    const sameFamily = applicantMentions.filter((m) => m.family === rule.family);
+    if (sameFamily.length === 0) {
+      continue;
+    }
+    const topicMatched =
+      rule.topicTag !== "general"
+        ? sameFamily.filter(
+            (m) => m.topicTag === rule.topicTag || m.topicTag === "general",
+          )
+        : sameFamily;
+    if (topicMatched.length === 0) {
+      continue;
+    }
+    // Use the highest relevant figure the applicant cited for that metric so e.g. "做过1家大厂和3家SMB" (=3) isn't unfairly penalized,
+    // while "只有 1 家" (=1 vs >=3) or "预算 100 元" (=100 vs >=5000) clearly triggers!
+    let bestCandidate = topicMatched[0];
+    if (!bestCandidate) {
+      continue;
+    }
+    for (const item of topicMatched) {
+      if (item.normalizedValue > bestCandidate.normalizedValue) {
+        bestCandidate = item;
+      }
+    }
+    if (bestCandidate.normalizedValue < rule.minNormalized) {
+      return { rule, actual: bestCandidate };
+    }
+  }
+  return null;
+}
+
+function inferDefaultQuestionsForContext(
+  title: string,
+  criteriaSummary: string,
+): string {
+  const combined = `${title} ${criteriaSummary}`;
+  if (/(?:融资|投资|种子轮|天使轮|MRR|ARR|BP|路演|基金|机构)/iu.test(combined)) {
+    return "方便简单介绍下贵方关注的赛道阶段、单笔合作/投资规模，以及希望重点交流的方向吗？";
+  }
+  if (/(?:代工|供应链|采购|询盘|起订量|供货|渠道|商务合作|品牌合作)/iu.test(combined)) {
+    return "方便简单说明下您的需求数量/合作规模、期望交期以及大致预算范围吗？";
+  }
+  if (/(?:招聘|急招|诚招|主厨|厨师|工程师|开发|设计师|岗位|月薪)/iu.test(combined)) {
+    return "方便简单介绍下您的相关实战经验，以及最快可沟通或到岗的时间安排吗？";
+  }
+  const cleanTitle = title.replace(/^(?:咨询对接|应聘\/咨询|迎宾初筛)[：:]\s*/u, "").trim();
+  return cleanTitle.length > 0
+    ? `围绕「${cleanTitle}」，方便简单介绍下您的具体诉求、关键条件与时间安排吗？`
+    : "方便简单介绍下您的具体来意、核心诉求与时间安排吗？";
 }
 
 function extractHighlightsFromApplicantText(
@@ -928,11 +1484,19 @@ export function evaluateScreeningHeuristically(
     .map((m) => m.rule_text.trim());
   const baseQuestionsText =
     input.questionsToAsk.trim() ||
-    "方便简单介绍下您的相关经验、时间安排或合作意向吗？";
+    inferDefaultQuestionsForContext(input.title, input.criteriaSummary);
   const questionsText =
     mustAskMemories.length > 0
-      ? `${baseQuestionsText}\n（📋 主理人特别交代必问：${mustAskMemories.slice(0, 2).join("；")}）`
+      ? `${baseQuestionsText}\n（📋 主理人补充了解项：${mustAskMemories.slice(0, 2).join("；")}）`
       : baseQuestionsText;
+  const cleanContextTitle = input.title
+    .replace(/^(?:咨询对接|应聘\/咨询|迎宾初筛)[：:]\s*/u, "")
+    .trim();
+  const isHiringContext =
+    /(?:招聘|急招|诚招|招工|主厨|厨师|岗位|月薪|应聘|入职|试菜)/u.test(
+      criteriaText,
+    );
+  const contextNounZh = isHiringContext ? "岗位要求" : "对接需求";
 
   const allApplicantText = input.applicantMessages
     .map((m) => m.trim())
@@ -948,17 +1512,21 @@ export function evaluateScreeningHeuristically(
       allApplicantText,
     );
   if (allApplicantText.length === 0 || isBriefGreeting) {
+    const contextIntro =
+      input.sourceKind === "post" && cleanContextTitle.length > 0
+        ? `关于「${cleanContextTitle}」，为了帮您和「${input.hostDisplayName}」更高效地对齐，想先向您确认一下：`
+        : `为了帮您和「${input.hostDisplayName}」更高效地对接，想先向您了解一下：`;
     return Object.freeze({
       replyText: appendFaqSupplement(
-        `您好 ${input.applicantDisplayName}！很高兴收到您的消息。为了帮您和「${input.hostDisplayName}」更高效地对接，麻烦方便回复一下：${questionsText}`,
+        `您好 ${input.applicantDisplayName}！很高兴收到您的消息。${contextIntro}${questionsText}`,
         faqHits,
       ),
       evalData: Object.freeze({
         status: "collecting",
         score: null,
         applicant_summary: "对方刚打招呼，暂未提供具体背景或意向细节。",
-        reason_summary: "信息尚不完整，助理已先礼貌询问核心确认问题。",
-        highlights: Object.freeze(["已建立对话，等待对方补充具体背景与意向"]),
+        reason_summary: "信息尚不完整，助理已结合您的初筛问题礼貌引导补充。",
+        highlights: Object.freeze(["已建立对话，等待对方补充具体情况"]),
       }),
     });
   }
@@ -967,10 +1535,10 @@ export function evaluateScreeningHeuristically(
   const pitfallHit = matchPitfallAvoidMemories(allApplicantText, memories);
   if (pitfallHit) {
     const summary = summarizeApplicantText(allApplicantText);
-    const goalLabel = (input.criteriaSummary || input.title).trim();
+    const goalLabel = (input.criteriaSummary || cleanContextTitle || input.title).trim();
     const reason = `对方描述命中主理人《避坑小本本》谢绝规则「${pitfallHit.ruleText}」（触发关键词：${pitfallHit.matchedPhrases.slice(0, 3).join("、")}），与「${goalLabel}」方向不符，助理已礼貌谢绝并为您把关。`;
     const replyText = appendFaqSupplement(
-      `非常感谢您的联系与坦诚沟通，${input.applicantDisplayName}！不过「${input.hostDisplayName}」这次的核心需求是「${goalLabel}」，而且主理人在《避坑小本本》中特别交代过：「${pitfallHit.ruleText}」。对照您提到的「${pitfallHit.matchedPhrases.slice(0, 2).join("、")}」情况，这次确实和岗位/需求不太契合，为了不耽误您宝贵时间先诚恳向您说明，祝您接下来一切顺利！`,
+      `非常感谢您的联系与坦诚沟通，${input.applicantDisplayName}！不过「${input.hostDisplayName}」这次的核心需求是「${goalLabel}」，且特别说明过「${pitfallHit.ruleText}」。对照您提到的「${pitfallHit.matchedPhrases.slice(0, 2).join("、")}」情况，和本次${contextNounZh}不太契合，为了不耽误您宝贵时间先诚恳向您说明，祝您接下来一切顺利！`,
       faqHits,
     );
     return Object.freeze({
@@ -987,7 +1555,94 @@ export function evaluateScreeningHeuristically(
     });
   }
 
-  // 1. Flagship culinary semantic contrast: Bulk canteen stir-fry vs Postpartum / Pastry / Fine Dining / Apprentice
+  // 0.6. Hard numeric minimum thresholds (goal / questionsToAsk / rejectRules / memories) BEFORE positive keyword accumulation!
+  const numericThresholds = extractNumericMinimumThresholds({
+    criteriaText,
+    questionsText: input.questionsToAsk,
+    rejectText,
+    memories,
+  });
+  const applicantNumbers = extractApplicantNumericMentions(allApplicantText);
+  const numericViolation = findViolatedNumericThreshold(
+    numericThresholds,
+    applicantNumbers,
+  );
+  if (numericViolation) {
+    const summary = summarizeApplicantText(allApplicantText);
+    const ratio =
+      numericViolation.rule.minNormalized > 0
+        ? numericViolation.actual.normalizedValue /
+          numericViolation.rule.minNormalized
+        : 0;
+    const score = Math.max(
+      14,
+      Math.min(30, Math.round(16 + Math.max(0, Math.min(1, ratio)) * 12)),
+    );
+    const requiredText = `至少 ${numericViolation.rule.rawNumberText}${numericViolation.rule.rawUnitText}`;
+    const actualText = numericViolation.actual.rawLabel;
+    const reason = `对方当前条件（${actualText}）未达到您设定的硬性门槛（${requiredText}），助理已礼貌说明门槛差异并完成把关。`;
+    const replyText = appendFaqSupplement(
+      `非常感谢您的坦诚沟通，${input.applicantDisplayName}！「${input.hostDisplayName}」在本次「${cleanContextTitle || input.title}」中明确要求门槛为${requiredText}，对照您目前提到的情况（${actualText}），暂时还达不到本次合作的最低硬性标准。为了不耽误您的宝贵精力，先礼貌向您说明，后续若有更契合的机会欢迎随时再交流！`,
+      faqHits,
+    );
+    return Object.freeze({
+      replyText,
+      evalData: Object.freeze({
+        status: "mismatched",
+        score,
+        applicant_summary: summary,
+        reason_summary: reason,
+        highlights: extractHighlightsFromApplicantText(allApplicantText, [
+          `未达硬性门槛：当前 ${actualText}（要求 ${requiredText}）`,
+        ]),
+      }),
+    });
+  }
+
+  // 0.7. Profile gatekeeper & explicit ad/spam rejection BEFORE positive keyword accumulation
+  const rejectsAds =
+    /(?:推销|广告|刷单|中介|推广|引流|卖课|贷款)/.test(rejectText) ||
+    input.sourceKind === "profile";
+  const hitAdSignals = AD_SPAM_SIGNALS.filter((sig) =>
+    containsTermUnnegated(allApplicantText, sig),
+  );
+  if (rejectsAds && hitAdSignals.length > 0) {
+    const summary = summarizeApplicantText(allApplicantText);
+    const reason = `对方来意包含推广/推销广告特征（${hitAdSignals.slice(0, 3).join("、")}），已按初筛规则礼貌婉拒，未打扰主理人。`;
+    const replyText = appendFaqSupplement(
+      `您好 ${input.applicantDisplayName}，感谢您的联系。目前「${input.hostDisplayName}」这边暂时没有相关推广或推销类合作需求，就不耽误您宝贵时间啦，祝您工作顺利！`,
+      faqHits,
+    );
+    return Object.freeze({
+      replyText,
+      evalData: Object.freeze({
+        status: "mismatched",
+        score: 16,
+        applicant_summary: summary,
+        reason_summary: reason,
+        highlights: Object.freeze([
+          `触发排除规则：${hitAdSignals.slice(0, 3).join("、")}`,
+        ]),
+      }),
+    });
+  }
+
+  // 0.8. Explicit negated core skills/requirements & generic rejectRules BEFORE positive accumulation
+  const positiveDomainTokens = extractPositiveDomainTokens(
+    `${criteriaText} ${input.questionsToAsk}`,
+  );
+  const negatedDomainTokens = positiveDomainTokens.filter((tok) =>
+    containsTermExplicitlyNegated(applicantLower, tok.toLowerCase()),
+  );
+  const hitPositiveTokens = positiveDomainTokens.filter((tok) =>
+    containsTermUnnegated(applicantLower, tok.toLowerCase()),
+  );
+  const rejectPhrases = extractRejectPhrases(rejectText);
+  const hitRejectPhrases = rejectPhrases.filter((phrase) =>
+    containsTermUnnegated(applicantLower, phrase.toLowerCase()),
+  );
+
+  // Flagship culinary semantic contrast: Bulk canteen stir-fry vs Postpartum / Pastry / Fine Dining / Apprentice
   const criteriaNeedsBulkCanteen = BULK_CANTEEN_CHEF_SIGNALS.some((sig) =>
     criteriaText.includes(sig),
   );
@@ -1004,7 +1659,9 @@ export function evaluateScreeningHeuristically(
     if (matchedMismatchClusters.length > 0 && applicantBulkHits.length === 0) {
       const mismatchLabels = matchedMismatchClusters.map((c) => c.label).join("、");
       const matchedKeywords = matchedMismatchClusters
-        .flatMap((c) => c.keywords.filter((kw) => containsTermUnnegated(allApplicantText, kw)))
+        .flatMap((c) =>
+          c.keywords.filter((kw) => containsTermUnnegated(allApplicantText, kw)),
+        )
         .slice(0, 4);
       const summary = summarizeApplicantText(allApplicantText);
       const reason = `应聘者主要擅长${mismatchLabels}（提及：${matchedKeywords.join("、")}），与本岗位所需的「食堂大锅饭快炒 / 百人级批量出餐」工作场景与技能方向不匹配。`;
@@ -1027,83 +1684,13 @@ export function evaluateScreeningHeuristically(
         }),
       });
     }
-
-    if (applicantBulkHits.length >= 2) {
-      const hasExp = /(\d+|[一二两三四五六七八九十]+)\s*年/.test(allApplicantText);
-      const hasAvailability =
-        /(?:试菜|上岗|入职|后天|明天|下周|随时|这周|周末)/.test(allApplicantText);
-      const score = Math.min(
-        96,
-        82 +
-          Math.min(6, applicantBulkHits.length * 2) +
-          (hasExp ? 4 : 0) +
-          (hasAvailability ? 4 : 0),
-      );
-      const summary = summarizeApplicantText(allApplicantText);
-      const reason = `应聘者具备扎实的大食堂/工厂大锅菜快炒实战经验（命中核心要素：${applicantBulkHits.slice(0, 5).join("、")}）${hasAvailability ? "，且明确了试菜/到岗时间" : ""}，与「${input.criteriaSummary || input.title}」高度契合，建议本人立即接手沟通。`;
-      const replyText = appendFaqSupplement(
-        `太好了，${input.applicantDisplayName}！您的经验非常对口——有${applicantBulkHits.slice(0, 3).join("、")}的实战功底${hasAvailability ? "，时间安排也很明确" : ""}，和「${input.hostDisplayName}」这边要找的食堂大锅饭主厨非常契合！我已经把您的关键信息整理成推荐卡片第一时间发给「${input.hostDisplayName}」本人了，他看到后会尽快直接进来和您聊试菜和待遇细节，请稍等片刻～`,
-        faqHits,
-      );
-
-      return Object.freeze({
-        replyText,
-        evalData: Object.freeze({
-          status: "matched",
-          score,
-          applicant_summary: summary,
-          reason_summary: reason,
-          highlights: extractHighlightsFromApplicantText(allApplicantText, [
-            `核心对口：${applicantBulkHits.slice(0, 4).join(" / ")}`,
-          ]),
-        }),
-      });
-    }
   }
 
-  // 2. Profile gatekeeper & explicit ad/spam rejection
-  const rejectsAds =
-    /(?:推销|广告|刷单|中介|推广|引流|卖课|贷款)/.test(rejectText) ||
-    input.sourceKind === "profile";
-  const hitAdSignals = AD_SPAM_SIGNALS.filter((sig) =>
-    containsTermUnnegated(allApplicantText, sig),
-  );
-  if (rejectsAds && hitAdSignals.length > 0) {
-    const summary = summarizeApplicantText(allApplicantText);
-    const reason = `对方来意包含推广/推销广告特征（${hitAdSignals.slice(0, 3).join("、")}），已按迎宾初筛规则礼貌婉拒，未打扰主人。`;
-    const replyText = appendFaqSupplement(
-      `您好 ${input.applicantDisplayName}，感谢您的联系。目前「${input.hostDisplayName}」这边暂时没有相关推广或推销类需求，就不耽误您宝贵时间啦，祝您工作顺利！`,
-      faqHits,
-    );
-    return Object.freeze({
-      replyText,
-      evalData: Object.freeze({
-        status: "mismatched",
-        score: 16,
-        applicant_summary: summary,
-        reason_summary: reason,
-        highlights: Object.freeze([
-          `触发排除规则：${hitAdSignals.slice(0, 3).join("、")}`,
-        ]),
-      }),
-    });
-  }
-
-  // 3. Generic explicit reject_rules check
-  const rejectPhrases = extractRejectPhrases(rejectText);
-  const hitRejectPhrases = rejectPhrases.filter((phrase) =>
-    containsTermUnnegated(applicantLower, phrase.toLowerCase()),
-  );
-  const positiveDomainTokens = extractPositiveDomainTokens(criteriaText);
-  const hitPositiveTokens = positiveDomainTokens.filter((tok) =>
-    containsTermUnnegated(applicantLower, tok.toLowerCase()),
-  );
-
-  if (hitRejectPhrases.length > 0 && hitPositiveTokens.length <= 1) {
+  if (hitRejectPhrases.length > 0 && applicantBulkHits.length < 2) {
     const summary = summarizeApplicantText(allApplicantText);
     const reason = `对方描述命中了您设置的排除条件（${hitRejectPhrases.slice(0, 3).join("、")}），与核心要求「${input.criteriaSummary || input.title}」方向不符。`;
     const replyText = appendFaqSupplement(
-      `非常感谢您抽空沟通，${input.applicantDisplayName}！对照「${input.hostDisplayName}」这边本次的具体要求，您在${hitRejectPhrases.slice(0, 2).join("、")}方面的背景和这次的需求方向略有差异，为了不耽误彼此时间，先诚恳向您说明一下。祝您接下来一切顺利！`,
+      `非常感谢您抽空沟通，${input.applicantDisplayName}！对照「${input.hostDisplayName}」这边关于「${cleanContextTitle || input.title}」的具体要求，您提到的「${hitRejectPhrases.slice(0, 2).join("、")}」情况与本次${contextNounZh}略有差异，为了不耽误彼此时间，先诚恳向您说明一下。祝您接下来一切顺利！`,
       faqHits,
     );
     return Object.freeze({
@@ -1114,7 +1701,83 @@ export function evaluateScreeningHeuristically(
         applicant_summary: summary,
         reason_summary: reason,
         highlights: extractHighlightsFromApplicantText(allApplicantText, [
-          `触发不匹配条件：${hitRejectPhrases.slice(0, 3).join("、")}`,
+          `触发排除条件：${hitRejectPhrases.slice(0, 3).join("、")}`,
+        ]),
+      }),
+    });
+  }
+
+  if (negatedDomainTokens.length > 0) {
+    const summary = summarizeApplicantText(allApplicantText);
+    const negLabels = negatedDomainTokens.slice(0, 3).join("、");
+    if (negatedDomainTokens.length >= 2 || hitPositiveTokens.length <= 1) {
+      const score = Math.max(15, 28 - negatedDomainTokens.length * 4);
+      const reason = `对方明确表示不具备或未接触过核心要求项（${negLabels}），与「${input.criteriaSummary || input.title}」关键条件不符。`;
+      const replyText = appendFaqSupplement(
+        `非常感谢您的坦诚说明，${input.applicantDisplayName}！由于「${input.hostDisplayName}」这次在「${cleanContextTitle || input.title}」中对 ${negLabels} 有比较明确的硬性需求，目前的方向可能暂时不太契合。为了不耽误您的时间先礼貌和您同步一声，祝您后续一切顺利！`,
+        faqHits,
+      );
+      return Object.freeze({
+        replyText,
+        evalData: Object.freeze({
+          status: "mismatched",
+          score,
+          applicant_summary: summary,
+          reason_summary: reason,
+          highlights: extractHighlightsFromApplicantText(allApplicantText, [
+            `明确缺少关键条件：${negLabels}`,
+          ]),
+        }),
+      });
+    }
+
+    // Partial match with one negated item -> borderline follow-up (NEVER matched / 90+)
+    const reason = `对方具备部分相关背景（${hitPositiveTokens.slice(0, 3).join("、")}），但明确表示缺少 ${negLabels}，建议进一步确认是否可接受。`;
+    const replyText = appendFaqSupplement(
+      `谢谢您的坦诚介绍，${input.applicantDisplayName}！了解到您在 ${hitPositiveTokens.slice(0, 2).join("、")} 方面有不错的基础，同时目前暂未涉及 ${negLabels}。为了帮「${input.hostDisplayName}」更准确地评估，还想顺便确认一下：${questionsText}`,
+      faqHits,
+    );
+    return Object.freeze({
+      replyText,
+      evalData: Object.freeze({
+        status: "borderline",
+        score: 52,
+        applicant_summary: summary,
+        reason_summary: reason,
+        highlights: extractHighlightsFromApplicantText(allApplicantText, [
+          `部分符合，但缺少：${negLabels}`,
+        ]),
+      }),
+    });
+  }
+
+  if (criteriaNeedsBulkCanteen && applicantBulkHits.length >= 2) {
+    const hasExp = /(\d+|[一二两三四五六七八九十]+)\s*年/.test(allApplicantText);
+    const hasAvailability =
+      /(?:试菜|上岗|入职|后天|明天|下周|随时|这周|周末)/.test(allApplicantText);
+    const score = Math.min(
+      96,
+      82 +
+        Math.min(6, applicantBulkHits.length * 2) +
+        (hasExp ? 4 : 0) +
+        (hasAvailability ? 4 : 0),
+    );
+    const summary = summarizeApplicantText(allApplicantText);
+    const reason = `应聘者具备扎实的大食堂/工厂大锅菜快炒实战经验（命中核心要素：${applicantBulkHits.slice(0, 5).join("、")}）${hasAvailability ? "，且明确了试菜/到岗时间" : ""}，与「${input.criteriaSummary || input.title}」高度契合，建议本人立即接手沟通。`;
+    const replyText = appendFaqSupplement(
+      `太好了，${input.applicantDisplayName}！您的经验非常对口——有${applicantBulkHits.slice(0, 3).join("、")}的实战功底${hasAvailability ? "，时间安排也很明确" : ""}，和「${input.hostDisplayName}」这边要找的食堂大锅饭主厨非常契合！我已经把您的关键信息整理成推荐卡片第一时间发给「${input.hostDisplayName}」本人了，他看到后会尽快直接进来和您聊试菜和待遇细节，请稍等片刻～`,
+      faqHits,
+    );
+
+    return Object.freeze({
+      replyText,
+      evalData: Object.freeze({
+        status: "matched",
+        score,
+        applicant_summary: summary,
+        reason_summary: reason,
+        highlights: extractHighlightsFromApplicantText(allApplicantText, [
+          `核心对口：${applicantBulkHits.slice(0, 4).join(" / ")}`,
         ]),
       }),
     });
@@ -1122,7 +1785,7 @@ export function evaluateScreeningHeuristically(
 
   // 4. Positive matching evaluation for general posts & profile gatekeeper
   const hasConcreteDetails =
-    /(\d+|[一二两三四五六七八九十]+)\s*(?:年|人|万|千|元|块|天|周|个月|小时)/.test(
+    /(\d+|[一二两三四五六七八九十]+)\s*(?:家|年|人|万|千|元|块|k|K|件|天|周|个月|小时)/.test(
       allApplicantText,
     ) ||
     /(?:合作|预算|项目|档期|时间|方案|需求|报价|供货|试菜|上岗|预约|约个时间|聊聊|对接)/.test(
@@ -1144,9 +1807,9 @@ export function evaluateScreeningHeuristically(
     const reason =
       input.sourceKind === "profile"
         ? `对方来意清晰、合作意向具体且无广告推销风险，符合迎宾初筛要求，推荐「${input.hostDisplayName}」本人接手直接聊。`
-        : `对方背景与「${input.criteriaSummary || input.title}」高度契合（关键匹配：${hitPositiveTokens.slice(0, 4).join("、") || "意向明确且信息完整"}），推荐主人直接接手沟通。`;
+        : `对方情况与「${input.criteriaSummary || input.title}」高度契合（关键匹配：${hitPositiveTokens.slice(0, 4).join("、") || "意向明确且信息完整"}），推荐主理人直接接手沟通。`;
     const replyText = appendFaqSupplement(
-      `非常感谢您的详细介绍，${input.applicantDisplayName}！听下来您的情况和「${input.hostDisplayName}」这边的需求非常契合。我已经把重点整理成摘要推荐给「${input.hostDisplayName}」本人了，他看到后会第一时间直接接手和您沟通细节，请稍候～`,
+      `非常感谢您的详细介绍，${input.applicantDisplayName}！听下来您的情况和「${input.hostDisplayName}」这边关于「${cleanContextTitle || input.title}」的需求非常契合。我已经把重点整理成摘要推荐给「${input.hostDisplayName}」本人了，主理人看到后会第一时间直接接手和您沟通细节，请稍候～`,
       faqHits,
     );
 
@@ -1167,12 +1830,12 @@ export function evaluateScreeningHeuristically(
     });
   }
 
-  // 5. Partial / borderline match — ask one polite clarifying question
+  // 5. Partial / borderline match — ask polite clarifying question using host's actual questionsToAsk
   if (hitPositiveTokens.length >= 1 || allApplicantText.length >= 14) {
     const summary = summarizeApplicantText(allApplicantText);
-    const reason = `对方表达了初步意向，但还缺少部分关键确认信息（如具体规模/预算/时间安排），助理已继续礼貌核实。`;
+    const reason = `对方表达了初步意向，但还缺少部分关键确认信息，助理已按您设置的问题继续礼貌核实。`;
     const replyText = appendFaqSupplement(
-      `谢谢您的回复，${input.applicantDisplayName}！大概了解您的意向了，为了帮「${input.hostDisplayName}」更准确地判断，想再请教您一下：${questionsText}`,
+      `谢谢您的分享，${input.applicantDisplayName}！已经初步了解您的情况了。为了帮您和「${input.hostDisplayName}」更高效地推进「${cleanContextTitle || input.title}」，还想进一步请教您：${questionsText}`,
       faqHits,
     );
     return Object.freeze({
@@ -1183,7 +1846,7 @@ export function evaluateScreeningHeuristically(
         applicant_summary: summary,
         reason_summary: reason,
         highlights: extractHighlightsFromApplicantText(allApplicantText, [
-          "已表达意向，待补充细节确认",
+          "已表达初步意向，待补充关键细节确认",
         ]),
       }),
     });
@@ -1193,7 +1856,7 @@ export function evaluateScreeningHeuristically(
   const summary = summarizeApplicantText(allApplicantText);
   return Object.freeze({
     replyText: appendFaqSupplement(
-      `收到啦，${input.applicantDisplayName}！为了更快帮您对接到「${input.hostDisplayName}」，方便再补充说明一下吗：${questionsText}`,
+      `收到啦，${input.applicantDisplayName}！关于「${cleanContextTitle || input.title}」，为了更快帮您对接到「${input.hostDisplayName}」，方便再补充说明一下吗：${questionsText}`,
       faqHits,
     ),
     evalData: Object.freeze({

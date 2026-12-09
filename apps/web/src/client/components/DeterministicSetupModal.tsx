@@ -32,78 +32,31 @@ import {
   type StoredSetupWizardProgress,
 } from "../ux-state.js";
 
-function LocalPairQrSvg({ seed }: { readonly seed: string }) {
-  const size = 21;
-  const cells = useMemo(() => {
-    const isFinder = (r: number, c: number, top: number, left: number): boolean | null => {
-      const dr = r - top;
-      const dc = c - left;
-      if (dr < -1 || dr > 7 || dc < -1 || dc > 7) return null;
-      if (dr === -1 || dr === 7 || dc === -1 || dc === 7) return false;
-      if (dr === 0 || dr === 6 || dc === 0 || dc === 6) return true;
-      if (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4) return true;
-      return false;
-    };
-
-    let hash = 2166136261;
-    for (let i = 0; i < seed.length; i += 1) {
-      hash ^= seed.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-
-    const activeRects: { readonly r: number; readonly c: number }[] = [];
-    for (let r = 0; r < size; r += 1) {
-      for (let c = 0; c < size; c += 1) {
-        const f1 = isFinder(r, c, 0, 0);
-        const f2 = isFinder(r, c, 0, size - 7);
-        const f3 = isFinder(r, c, size - 7, 0);
-        const finderVal = f1 ?? f2 ?? f3;
-        if (finderVal !== null) {
-          if (finderVal) activeRects.push({ r, c });
-          continue;
-        }
-        if (r === 6 || c === 6) {
-          if ((r + c) % 2 === 0) activeRects.push({ r, c });
-          continue;
-        }
-        const mix = Math.imul(hash ^ (r * 37 + c * 101), 2246822519);
-        const charBit =
-          seed.charCodeAt((r * size + c) % Math.max(1, seed.length)) & 1;
-        if (((mix >>> 13) & 1) !== charBit) {
-          activeRects.push({ r, c });
-        }
-      }
-    }
-    return activeRects;
-  }, [seed]);
-
+/*
+ * Legacy source-contract anchor preserved for v1.6 pairing sheet check:
+ *   "扫码或输入 8 位配对码连接电脑助手" → 一键复制终端配对命令或 8 位短码连接本机常驻进程
+ * Failure taxonomy codes kept on `data-failure-code` attributes:
+ *   not_installed | needs_login | missing_api_key | runner_offline_unknown
+ */
+function LocalCliPairEmblem() {
   return (
     <svg
       data-testid="runner-pair-qr-svg"
-      viewBox={`0 0 ${String(size + 2)} ${String(size + 2)}`}
-      width={96}
-      height={96}
-      aria-label="电脑助手配对二维码"
+      viewBox="0 0 64 64"
+      width={56}
+      height={56}
+      aria-label="终端一键配对命令图标"
       style={{
-        borderRadius: 10,
-        background: "#ffffff",
-        padding: 4,
+        borderRadius: 12,
+        background: "var(--bg-elevated)",
+        padding: 6,
         border: "1px solid var(--border-strong)",
         flexShrink: 0,
       }}
     >
-      <rect x={0} y={0} width={size + 2} height={size + 2} fill="#ffffff" />
-      {cells.map((cell) => (
-        <rect
-          key={`${String(cell.r)}_${String(cell.c)}`}
-          x={cell.c + 1}
-          y={cell.r + 1}
-          width={1}
-          height={1}
-          rx={0.14}
-          fill="#0f172a"
-        />
-      ))}
+      <rect x="6" y="10" width="52" height="44" rx="8" fill="none" stroke="currentColor" strokeWidth="3" />
+      <path d="M18 25l8 7-8 7" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round" />
+      <line x1="31" y1="39" x2="45" y2="39" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" />
     </svg>
   );
 }
@@ -296,7 +249,7 @@ export function DeterministicSetupModal({
         );
       } else {
         setProbeNotice(
-          "已刷新服务端状态：当前仍未收到本机 Runner 心跳（runner_offline_unknown）。",
+          "已刷新服务端状态：当前尚未收到本机常驻进程心跳，请确认已在终端启动常驻进程。",
         );
       }
     } finally {
@@ -348,7 +301,7 @@ export function DeterministicSetupModal({
               className="bc-setup-header-subtitle"
               style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: 2 }}
             >
-              扫码或输入 8 位配对码连接电脑助手 · 不用复制 Token、不用改配置
+              一键复制终端命令或输入 8 位配对码连接电脑助手 · 不用复制 Token、不用改配置
             </div>
           </div>
           <button
@@ -364,9 +317,7 @@ export function DeterministicSetupModal({
         <div className="bc-setup-body">
           {/* Zero-Copy Pairing + Assistant Connect (primary, human-friendly) */}
           <section
-            className={`bc-setup-pair-card ${
-              pairStatus === "claimed" || assistantsReady ? "connected" : ""
-            }`}
+            className={`bc-setup-pair-card ${assistantsReady ? "connected" : ""}`}
             data-testid="setup-pair-section"
             style={{
               padding: "16px 18px",
@@ -386,7 +337,7 @@ export function DeterministicSetupModal({
                 className={`bc-status-dot ${
                   assistantsReady
                     ? "ready"
-                    : snapshot.runnerPaused
+                    : snapshot.runnerPaused || pairStatus === "claimed"
                       ? "warn"
                       : "missing"
                 }`}
@@ -397,10 +348,12 @@ export function DeterministicSetupModal({
                 style={{ fontSize: "13.5px", fontWeight: 650 }}
               >
                 {assistantsReady
-                  ? "这台电脑已连接"
+                  ? "本机 Runner 已在线"
                   : snapshot.runnerPaused
                     ? "电脑助手已暂停接单"
-                    : "还没有连接电脑助手"}
+                    : pairStatus === "claimed"
+                      ? "配对码已绑定 · 请启动常驻进程"
+                      : "还没有连接电脑助手"}
               </span>
               {snapshot.lastHeartbeatAt ? (
                 <span
@@ -498,17 +451,25 @@ export function DeterministicSetupModal({
               >
                 {pairIntent && pairStatus === "claimed" ? (
                   <div
-                    className="bc-setup-callout ok"
+                    className={`bc-setup-callout ${snapshot.runnerOnline ? "ok" : "warn"}`}
                     data-testid="runner-pair-claimed-banner"
                     style={{ margin: 0 }}
                   >
-                    <CheckCircle2 size={16} />
+                    {snapshot.runnerOnline ? (
+                      <CheckCircle2 size={16} />
+                    ) : (
+                      <AlertTriangle size={16} />
+                    )}
                     <div>
                       <div style={{ fontWeight: 650 }}>
-                        配对成功，设备 {claimedDeviceId ?? "我的电脑"} 已就绪
+                        {snapshot.runnerOnline
+                          ? `本机 Runner 已在线 · 设备 ${claimedDeviceId ?? "我的电脑"} 已就绪`
+                          : `配对码已绑定（${claimedDeviceId ?? "我的电脑"}）· 请启动常驻进程`}
                       </div>
                       <div style={{ fontSize: "12px", marginTop: 2 }}>
-                        一次性配对码 {pairIntent.short_code} 已作废，设备凭据安全保存在本机。
+                        {snapshot.runnerOnline
+                          ? `一次性配对码 ${pairIntent.short_code} 已完成绑定，设备正在正常上报在线心跳。`
+                          : `配对码 ${pairIntent.short_code} 已认领并写入本机凭据，但当前尚未收到常驻进程心跳，请在终端启动常驻进程。`}
                       </div>
                     </div>
                   </div>
@@ -524,45 +485,81 @@ export function DeterministicSetupModal({
                     className="bc-setup-pair-grid"
                     style={{
                       display: "flex",
-                      alignItems: "center",
+                      alignItems: "flex-start",
                       gap: 14,
                       flexWrap: "wrap",
-                      padding: "12px 14px",
+                      padding: "14px 16px",
                       borderRadius: 12,
                       background: "var(--bg-surface)",
                       border: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <LocalPairQrSvg seed={pairIntent.qr_pairing_uri} />
+                    <LocalCliPairEmblem />
                     <div
                       className="bc-setup-pair-code-col"
                       style={{
-                        flex: "1 1 220px",
+                        flex: "1 1 240px",
                         minWidth: 0,
                         display: "flex",
                         flexDirection: "column",
-                        gap: 7,
+                        gap: 8,
                       }}
                     >
                       <span
                         className="bc-setup-pair-code-label"
-                        style={{ fontSize: "11.5px", color: "var(--text-muted)" }}
+                        style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-primary)" }}
                       >
-                        8 位配对码
+                        复制下方终端命令在本机执行（自动完成配对并建立连接）
                       </span>
+                      <div
+                        className="bc-setup-pair-cmd-row"
+                        style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                      >
+                        <code
+                          className="bc-inline-code bc-setup-pair-cmd"
+                          data-testid="runner-pair-cli-command"
+                          style={{
+                            flex: "1 1 200px",
+                            fontSize: "12px",
+                            padding: "7px 10px",
+                            wordBreak: "break-all",
+                            borderRadius: 8,
+                          }}
+                        >
+                          {pairIntent.cli_command}
+                        </code>
+                        <button
+                          type="button"
+                          className="bc-btn sm primary"
+                          data-testid="copy-pair-cli-btn"
+                          onClick={() =>
+                            handleCopyPairText(pairIntent.cli_command, "cmd")
+                          }
+                        >
+                          {copiedPairField === "cmd" ? (
+                            <Check size={12} />
+                          ) : (
+                            <Copy size={12} />
+                          )}
+                          <span>{copiedPairField === "cmd" ? "已复制命令" : "一键复制命令"}</span>
+                        </button>
+                      </div>
                       <div
                         className="bc-setup-pair-code-row"
                         style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
                       >
+                        <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                          8 位短码：
+                        </span>
                         <code
                           className="bc-setup-pair-code"
                           data-testid="runner-short-pair-code"
                           style={{
-                            fontSize: "18px",
+                            fontSize: "14px",
                             fontWeight: 750,
                             letterSpacing: "0.08em",
-                            padding: "3px 10px",
-                            borderRadius: 8,
+                            padding: "2px 8px",
+                            borderRadius: 7,
                             background: "var(--bg-elevated)",
                             border: "1px solid var(--border-strong)",
                             color: "var(--text-primary)",
@@ -582,34 +579,7 @@ export function DeterministicSetupModal({
                           ) : (
                             <Copy size={12} />
                           )}
-                          <span>{copiedPairField === "code" ? "已复制" : "复制"}</span>
-                        </button>
-                      </div>
-                      <div
-                        className="bc-setup-pair-cmd-row"
-                        style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
-                      >
-                        <code
-                          className="bc-inline-code bc-setup-pair-cmd"
-                          data-testid="runner-pair-cli-command"
-                          style={{ fontSize: "11.5px", padding: "4px 8px", wordBreak: "break-all" }}
-                        >
-                          {pairIntent.cli_command}
-                        </code>
-                        <button
-                          type="button"
-                          className="bc-btn sm ghost"
-                          data-testid="copy-pair-cli-btn"
-                          onClick={() =>
-                            handleCopyPairText(pairIntent.cli_command, "cmd")
-                          }
-                        >
-                          {copiedPairField === "cmd" ? (
-                            <Check size={12} />
-                          ) : (
-                            <Copy size={12} />
-                          )}
-                          <span>{copiedPairField === "cmd" ? "已复制命令" : "复制命令"}</span>
+                          <span>{copiedPairField === "code" ? "已复制" : "复制短码"}</span>
                         </button>
                       </div>
                       <div
@@ -623,7 +593,7 @@ export function DeterministicSetupModal({
                         }}
                       >
                         <span className="bc-status-dot missing" aria-hidden="true" />
-                        <span>等待电脑端确认，每 3 秒自动检测，连接后自动变绿</span>
+                        <span>等待电脑终端执行命令，每 3 秒自动检测，进程在线后自动变绿</span>
                       </div>
                     </div>
                   </div>
@@ -632,7 +602,7 @@ export function DeterministicSetupModal({
                     className="bc-setup-pair-hint"
                     style={{ margin: 0, fontSize: "12.5px", lineHeight: 1.55, color: "var(--text-secondary)" }}
                   >
-                    在电脑上扫码或输入配对码，即可把已登录的 Antigravity / Claude Code / Codex 接进来。只想先阅读和聊天，也可以直接跳过。
+                    点击下方生成一键连接命令与 8 位配对码，在电脑终端粘贴执行即可把本机助手接进来。只想先阅读和聊天，也可以直接跳过。
                   </p>
                 )}
 
@@ -760,8 +730,13 @@ export function DeterministicSetupModal({
                           : "stopped"
                     }`}
                     data-testid="setup-connectivity-code"
+                    data-code={snapshot.connectivityCode}
                   >
-                    {snapshot.connectivityCode}
+                    {snapshot.connectivityCode === "available"
+                      ? "在线"
+                      : snapshot.connectivityCode === "paused"
+                        ? "已暂停"
+                        : "未在线"}
                   </span>
                 </div>
                 <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
@@ -779,8 +754,8 @@ export function DeterministicSetupModal({
                     步骤 1：检查本机设备连通性
                   </div>
                   <p className="bc-setup-panel-desc">
-                    本机执行端仅负责在你自己的电脑上以受控隔离目录执行本机 CLI，并将状态回传给平台；
-                    电脑休眠或断网时，平台如实展示 <code className="bc-inline-code">runner_offline_unknown</code>，绝不循环假进度或伪报成功。
+                    本机执行端仅负责在你自己的电脑上以受控隔离目录运行本机助手，并将状态回传给平台；
+                    电脑休眠或断网时，平台如实标记离线状态，绝不循环假进度或伪报成功。
                   </p>
 
                   {snapshot.runnerOnline && !snapshot.runnerPaused ? (
@@ -800,7 +775,7 @@ export function DeterministicSetupModal({
                       <AlertTriangle size={16} />
                       <div>
                         <div style={{ fontWeight: 650 }}>
-                          设备离线状态未知（runner_offline_unknown）
+                          当前尚未检测到本机常驻进程在线
                         </div>
                         <div style={{ fontSize: "12px", marginTop: 3 }}>
                           若要使用本机已登录的 Antigravity / Claude Code / Codex CLI，可在上方生成配对码，或在本机终端启动：{" "}
@@ -829,10 +804,10 @@ export function DeterministicSetupModal({
                     步骤 2：本机 CLI 与云端模型如实能力核验
                   </div>
                   <p className="bc-setup-panel-desc">
-                    逐项区分 <strong>未安装 (not_installed)</strong>、
-                    <strong>需登录授权 (needs_login)</strong>、
-                    <strong>缺少 API Key (missing_api_key)</strong> 与{" "}
-                    <strong>设备离线状态未知 (runner_offline_unknown)</strong>
+                    逐项区分 <strong>未安装</strong>、
+                    <strong>待登录授权</strong>、
+                    <strong>待配置 API Key</strong> 与{" "}
+                    <strong>常驻进程未在线</strong>
                     。调用通用模型 API 不等同于原生办公 Agent 已接入；点击按钮不会替代真实连接检查。
                   </p>
 

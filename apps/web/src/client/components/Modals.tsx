@@ -267,7 +267,7 @@ export function Modals({
           {authMode === "login" ? (
             <>
               <div>
-                <label className="bc-field-label">账号句柄 @handle</label>
+                <label className="bc-field-label">专属账号标识 @用户名</label>
                 <input
                   type="text"
                   className="bc-field-input"
@@ -320,7 +320,7 @@ export function Modals({
           ) : (
             <>
               <div>
-                <label className="bc-field-label">唯一句柄 @handle（小写字母/数字/下划线）</label>
+                <label className="bc-field-label">专属账号标识 @用户名（小写字母/数字/下划线）</label>
                 <input
                   type="text"
                   className="bc-field-input"
@@ -799,7 +799,7 @@ export function Modals({
           <div className="bc-modal-header">
             <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <FolderGit2 size={18} color="var(--accent-sky)" />
-              <span>📁 绑定本机项目目录</span>
+              <span>绑定本机项目目录</span>
             </span>
             <button type="button" className="bc-hover-btn" onClick={onClose}>
               <X size={18} />
@@ -807,7 +807,7 @@ export function Modals({
           </div>
 
           <div style={{ fontSize: "12.5px", color: "var(--text-secondary)", lineHeight: 1.55 }}>
-            绑定后，当前会话「{modal.thread.title}」内的本机 OAR Bot（Antigravity / Claude / Codex）将在隔离副本中运行并生成代码 Diff；
+            绑定后，当前会话「{modal.thread.title}」内的本机助手将在隔离副本中运行并生成改动对比；
             在你点击 <strong>「批准并写入本地目录」</strong> 前，原工程目录保持 0 字节改动，写入后也支持一键安全回滚。
           </div>
 
@@ -928,7 +928,7 @@ export function Modals({
           <div className="bc-modal-header">
             <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <Cpu size={18} color="var(--accent-sky)" />
-              <span>🖥 本机 Runner 控制与运行时诊断中心</span>
+              <span>本机 Runner 控制与运行时诊断中心</span>
             </span>
             <button type="button" className="bc-hover-btn" onClick={onClose}>
               <X size={18} />
@@ -1188,6 +1188,18 @@ export function Modals({
       : [];
     const liveStates = capabilitiesData?.live_runtime_states ?? [];
 
+    const connectorNameById = new Map(
+      (capabilitiesData?.connectors ?? []).map((c) => [c.connector_id, c.display_name]),
+    );
+
+    const sanitizeInternalSpecJargon = (raw: string): string =>
+      raw
+        .replace(/\(?\bBC\d{2}\b\)?[：:·\s-]*/gi, "")
+        .replace(/\(?\bpending_qualification\b\)?/gi, "待接入评估")
+        .replace(/\(?\brunner_offline_unknown\b\)?/gi, "常驻进程未在线")
+        .replace(/\(?\bunverified_product\b\)?/gi, "暂未开放接入")
+        .trim();
+
     const localizePriceStatus = (status: string): string => {
       if (status === "baseline_free") return "永久免费";
       if (status === "core_free_hypothesis") return "免费开放";
@@ -1272,8 +1284,10 @@ export function Modals({
                 lineHeight: 1.55,
               }}
             >
-              {entitlementsData?.catalog.notice_zh ??
-                "Pro（¥39/月或¥390/年）与 Team（¥69/人/月或¥690/人/年）均为待验证报价假设；平台订阅与第三方模型费用分开，未验证第三方办公 Agent 不进入收费权益。"}
+              {sanitizeInternalSpecJargon(
+                entitlementsData?.catalog.notice_zh ??
+                  "Pro（¥39/月或¥390/年）与 Team（¥69/人/月或¥690/人/年）均为待验证报价假设；平台订阅与第三方模型费用分开，未验证第三方办公 Agent 不进入收费权益。",
+              )}
             </div>
 
             {planEntries.length > 0 ? (
@@ -1349,7 +1363,7 @@ export function Modals({
                   <div key={st.connector_id} className="bc-runner-matrix-row">
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ fontSize: "12.5px", fontWeight: 700 }}>
-                        {st.connector_id}
+                        {connectorNameById.get(st.connector_id) ?? st.connector_id}
                         {st.native_office_agent ? (
                           <span
                             style={{
@@ -1370,7 +1384,7 @@ export function Modals({
                           marginTop: 2,
                         }}
                       >
-                        {st.reason}
+                        {sanitizeInternalSpecJargon(st.reason)}
                       </div>
                     </div>
                     <span
@@ -1383,7 +1397,7 @@ export function Modals({
                             : "stopped"
                       }`}
                     >
-                      {st.badge_label_zh}
+                      {sanitizeInternalSpecJargon(st.badge_label_zh)}
                     </span>
                   </div>
                 ))}

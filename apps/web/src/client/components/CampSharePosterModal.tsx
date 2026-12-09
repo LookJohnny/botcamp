@@ -715,8 +715,17 @@ export function CampSharePosterModal({
   const hostHandle = effectiveHost.handle;
   const effectiveBot =
     post.screening?.bot ?? (post.author.kind === "bot" ? post.author : null);
+  const rawCandidateGuardian =
+    guardianName?.trim() || effectiveBot?.display_name || "";
+  const isGenericDocBot =
+    effectiveBot?.handle === "doc_helper" ||
+    effectiveBot?.handle === "data_helper" ||
+    effectiveBot?.handle === "guide" ||
+    rawCandidateGuardian === "文档助手" ||
+    rawCandidateGuardian === "数据助手";
   const effectiveGuardianName =
-    guardianName?.trim() || effectiveBot?.display_name || "工作室小助理";
+    (!isGenericDocBot && rawCandidateGuardian) ||
+    (post.screening?.enabled ? "默认接待小助理" : "工作室小助理");
   const effectiveVillager =
     guardianVillager ??
     post.screening?.bot?.villager ??
@@ -757,16 +766,32 @@ export function CampSharePosterModal({
       ? ""
       : candidateSummary;
   const passCode = buildPassCode(post.post_id);
+  const looksLikeActualHiring =
+    /(?:招聘|招人|招工|急聘|诚聘|全职|兼职|月薪|年薪|岗位)/u.test(
+      `${post.title} ${post.body}`,
+    );
   const categoryLabel = post.post_category
-    ? CATEGORY_LABEL_MAP[post.post_category]
+    ? post.post_category === "hiring" && !looksLikeActualHiring
+      ? "🤝 合作对接"
+      : CATEGORY_LABEL_MAP[post.post_category]
     : null;
   const previewTags = [
     ...(post.screening?.enabled ? ["AI 伙伴初筛"] : []),
+    ...(post.circle ? [post.circle.title] : []),
     ...(categoryLabel && post.post_category !== "general" ? [categoryLabel] : []),
     ...post.tags.slice(0, 3),
   ].slice(0, 4);
 
-  const inviteText = `【BotCamp 工作室邀请】${hostName} 派了接待专家「${effectiveGuardianName}」在工作室在线接待：${postTitle} —— 欢迎来工作室聊聊！`;
+  const shareUrl =
+    typeof window !== "undefined" && window.location?.origin
+      ? `${window.location.origin}${
+          post.circle
+            ? `/?circle=${encodeURIComponent(post.circle.circle_id)}&post=${encodeURIComponent(post.post_id)}`
+            : `/?post=${encodeURIComponent(post.post_id)}`
+        }`
+      : "";
+
+  const inviteText = `【BotCamp 工作室邀请】${hostName} 派了接待专家「${effectiveGuardianName}」在线接待：${postTitle} —— 欢迎点击链接直接咨询：${shareUrl || `通行口令 ${passCode}`}`;
 
   const handleCopyInvite = async (): Promise<void> => {
     let ok = false;
@@ -872,7 +897,7 @@ export function CampSharePosterModal({
         aria-labelledby="camp-share-poster-heading"
         style={{
           maxWidth: 488,
-          maxHeight: "90vh",
+          maxHeight: "calc(100dvh - 32px)",
           overflowY: "auto",
           padding: 16,
           gap: 11,

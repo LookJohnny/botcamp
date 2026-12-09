@@ -71,11 +71,48 @@ export function formatSseFrame(event: PlatformRealtimeEvent): string {
  */
 export class PlatformEventHub {
   private nextSeq = 1;
+  private readonly serverEpoch = `ep_${randomUUID().slice(0, 12)}`;
   private readonly subscribers = new Map<string, SubscriberEntry>();
   private readonly history: StoredRealtimeEvent[] = [];
   private readonly typingEntries = new Map<string, TypingEntry>();
   private readonly activeSseCleanups = new Set<() => void>();
+  private readonly sseKeepaliveWriters = new Set<() => void>();
+  private sharedHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
+
+  getServerEpoch(): string {
+    return this.serverEpoch;
+  }
+
+  private ensureSharedHeartbeatRunning(): void {
+    if (
+      this.closed ||
+      this.sharedHeartbeatTimer !== null ||
+      this.sseKeepaliveWriters.size === 0
+    ) {
+      return;
+    }
+    this.sharedHeartbeatTimer = setInterval(() => {
+      for (const writeKeepalive of [...this.sseKeepaliveWriters]) {
+        try {
+          writeKeepalive();
+        } catch {
+          // Isolate broken writer from shared heartbeat loop
+        }
+      }
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+    this.sharedHeartbeatTimer.unref();
+  }
+
+  private stopSharedHeartbeatIfIdle(): void {
+    if (
+      this.sseKeepaliveWriters.size === 0 &&
+      this.sharedHeartbeatTimer !== null
+    ) {
+      clearInterval(this.sharedHeartbeatTimer);
+      this.sharedHeartbeatTimer = null;
+    }
+  }
 
   publish<T>(params: {
     readonly type: PlatformEventType;
@@ -336,6 +373,7 @@ export class PlatformEventHub {
       payload: Object.freeze({
         handle: actorHandle,
         latest_seq: this.getLatestSeq(),
+        server_epoch: this.serverEpoch,
       }),
     });
     writeSafe(formatSseFrame(welcomeEvent));
@@ -350,10 +388,11 @@ export class PlatformEventHub {
       writeSafe(formatSseFrame(event));
     });
 
-    const keepaliveTimer = setInterval(() => {
+    const writeKeepalive = (): void => {
       writeSafe(": keepalive\n\n");
-    }, SSE_KEEPALIVE_INTERVAL_MS);
-    keepaliveTimer.unref();
+    };
+    this.sseKeepaliveWriters.add(writeKeepalive);
+    this.ensureSharedHeartbeatRunning();
 
     let cleaned = false;
     const cleanup = (): void => {
@@ -361,7 +400,8 @@ export class PlatformEventHub {
         return;
       }
       cleaned = true;
-      clearInterval(keepaliveTimer);
+      this.sseKeepaliveWriters.delete(writeKeepalive);
+      this.stopSharedHeartbeatIfIdle();
       unsubscribe();
       this.activeSseCleanups.delete(cleanup);
       if (!res.writableEnded && !res.destroyed) {
@@ -379,6 +419,11 @@ export class PlatformEventHub {
 
   close(): void {
     this.closed = true;
+    if (this.sharedHeartbeatTimer !== null) {
+      clearInterval(this.sharedHeartbeatTimer);
+      this.sharedHeartbeatTimer = null;
+    }
+    this.sseKeepaliveWriters.clear();
     for (const entry of this.typingEntries.values()) {
       clearTimeout(entry.timer);
     }

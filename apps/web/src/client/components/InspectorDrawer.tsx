@@ -8,7 +8,6 @@ import {
   Download,
   FileText,
   FolderGit2,
-  Lock,
   Megaphone,
   MessageCircle,
   Palette,
@@ -37,6 +36,7 @@ import {
   changeKindSymbol,
   engineLabelForBot,
   formatShortTime,
+  humanizeTaskStatusLabel,
 } from "../utils.js";
 import { ArtifactAnnotatableViewer } from "./ArtifactAnnotatableViewer.js";
 import { Avatar } from "./Avatar.js";
@@ -88,6 +88,8 @@ export interface InspectorDrawerProps {
   readonly onOpenVillagerCustomizer?: (botHandle: string) => void;
   readonly onVisitHostCamp?: (hostHandle: string) => void;
   readonly minimalistMode?: boolean;
+  readonly previewVariantId?: string | null | undefined;
+  readonly onPreviewTaskVariant?: ((taskId: string, variantId: string) => void) | undefined;
 }
 
 export function InspectorDrawer({
@@ -121,6 +123,8 @@ export function InspectorDrawer({
   onOpenVillagerCustomizer,
   onVisitHostCamp,
   minimalistMode = false,
+  previewVariantId: externalPreviewVariantId,
+  onPreviewTaskVariant,
 }: InspectorDrawerProps) {
   const [selectedArtifactIdx, setSelectedArtifactIdx] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -129,7 +133,14 @@ export function InspectorDrawer({
   const [submittingRevise, setSubmittingRevise] = useState(false);
   const [handoffing, setHandoffing] = useState(false);
   const [selectingVariant, setSelectingVariant] = useState(false);
-  const [previewVariantId, setPreviewVariantId] = useState<string | null>(null);
+  const [localPreviewVariantId, setLocalPreviewVariantId] = useState<string | null>(null);
+  const previewVariantId = externalPreviewVariantId ?? localPreviewVariantId;
+  const setPreviewVariantId = (nextVariantId: string | null): void => {
+    setLocalPreviewVariantId(nextVariantId);
+    if (task && nextVariantId) {
+      onPreviewTaskVariant?.(task.task_id, nextVariantId);
+    }
+  };
   const [testingBot, setTestingBot] = useState(false);
   const [botTestResult, setBotTestResult] = useState<BotSelfTestResult | null>(
     null,
@@ -165,7 +176,7 @@ export function InspectorDrawer({
   // Only reset the previewed candidate when a different task is opened (not on polling refreshes).
   const workbenchTaskId = task?.task_id ?? null;
   useEffect(() => {
-    setPreviewVariantId(null);
+    setLocalPreviewVariantId(null);
   }, [workbenchTaskId]);
 
   useEffect(() => {
@@ -770,12 +781,6 @@ export function InspectorDrawer({
 
   // ─── Workspace Task / Diff / Artifact Inspector Mode ────────────────────
   const activeArtifact = task?.artifacts[selectedArtifactIdx] ?? null;
-  const previousArtifactContent =
-    activeArtifact && !previewVariantId && task?.previous_artifacts
-      ? (task.previous_artifacts.find(
-          (a) => a.filename === activeArtifact.filename,
-        )?.content ?? null)
-      : null;
   const applyMeta = task ? applyStatusMeta(task.apply_status) : null;
   const isDiskApplyApproval = Boolean(
     task?.source_project_dir &&
@@ -799,14 +804,17 @@ export function InspectorDrawer({
       task.selected_variant_id === activeVariant.variant_id &&
       task.status === "accepted",
   );
-  // Previewing a candidate the user explicitly switched to shows its own draft on the paper.
+  // Previewing a candidate (including synced compare_two selection) shows its draft on the paper.
   const paperDoc =
-    hasTwoVariants && previewVariantId && activeVariant
+    hasTwoVariants && activeVariant && (previewVariantId || task?.selected_variant_id)
       ? {
           filename: activeVariant.filename,
           language: activeVariant.language,
           content: activeVariant.content,
-          unifiedDiff: undefined,
+          unifiedDiff:
+            activeArtifact && activeArtifact.filename === activeVariant.filename
+              ? activeArtifact.unified_diff
+              : undefined,
         }
       : activeArtifact
         ? {
@@ -816,6 +824,22 @@ export function InspectorDrawer({
             unifiedDiff: activeArtifact.unified_diff,
           }
         : null;
+  const previousArtifactContent = (() => {
+    if (!paperDoc || !task) return null;
+    if (task.previous_artifacts && task.previous_artifacts.length > 0) {
+      const exactMatch = task.previous_artifacts.find(
+        (a) => a.filename === paperDoc.filename,
+      );
+      if (exactMatch) return exactMatch.content;
+      if (hasTwoVariants || (task.revision ?? 1) >= 2) {
+        return task.previous_artifacts[0]?.content ?? null;
+      }
+    }
+    if ((task.revision ?? 1) >= 2 && activeArtifact?.base_content) {
+      return activeArtifact.base_content;
+    }
+    return null;
+  })();
   const canRevise =
     task !== null &&
     (task.status === "waiting_approval" ||
@@ -950,13 +974,13 @@ export function InspectorDrawer({
           <>
             <div className="bc-workbench-meta">
               <span className={`bc-status-dot ${task.status}`} aria-hidden="true" />
-              <span>{task.status_label_zh}</span>
-              <span className="bc-workbench-meta-sep">·</span>
-              <span>
-                {task.permission_profile === "managed_workspace"
-                  ? "受控隔离副本"
-                  : "只读分析"}
-              </span>
+              <span>{humanizeTaskStatusLabel(task.status, task.status_label_zh)}</span>
+              {task.permission_profile === "managed_workspace" ? (
+                <>
+                  <span className="bc-workbench-meta-sep">·</span>
+                  <span>受控隔离副本</span>
+                </>
+              ) : null}
               {applyMeta ? (
                 <span className={`bc-apply-badge ${applyMeta.tone}`}>
                   {applyMeta.label}
@@ -1051,7 +1075,6 @@ export function InspectorDrawer({
                     data-testid="owner-only-approval-badge"
                     title={`群成员可直接起草或提出修改建议；确认落盘/对外执行需由负责人 @${task.authority_owner_handle ?? ""} 拍板`}
                   >
-                    <Lock size={12} />
                     <span>🔒 待 @{task.authority_owner_handle} 拍板</span>
                   </div>
                 ) : (

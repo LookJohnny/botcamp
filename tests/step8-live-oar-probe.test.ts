@@ -387,9 +387,13 @@ describe("Step 8 (TASK-V07-STEP8): @botcamp/oar-host Deep OAR orient() Unwrappin
   it(
     "live host probe: calls real @botiverse/oar@0.143.0 orient() for codex/claude/antigravity and truthfully reflects missing, unsupported, failed, and installed CLIs (AT-03, AT-16)",
     async () => {
-      // 1. Deterministic minimal-PATH live probe: guarantees codex is absent from PATH -> not_found -> disconnected + 409
+      // 1. Deterministic minimal-PATH live probe: guarantees codex is absent from PATH & HOME/.local/bin -> not_found -> disconnected + 409
+      const isolatedEmptyHome = fs.mkdtempSync(
+        path.join(os.tmpdir(), "bc-oar-empty-home-"),
+      );
       const minimalEnv: Readonly<Record<string, string | null>> = {
         PATH: "/usr/bin:/bin",
+        HOME: isolatedEmptyHome,
         OAR_CODEX_BIN: null,
       };
       const minimalCodexSnap = await probeLocalEnvironment({
@@ -436,6 +440,7 @@ describe("Step 8 (TASK-V07-STEP8): @botcamp/oar-host Deep OAR orient() Unwrappin
         code: API_ERROR_CODES.CONNECTOR_NOT_VERIFIED,
         httpStatus: 409,
       });
+      fs.rmSync(isolatedEmptyHome, { recursive: true, force: true });
 
       // 2. Live host probe across codex, claude, antigravity using host PATH + ~/.local/bin
       const localBinDir = path.join(os.homedir(), ".local", "bin");

@@ -8,7 +8,7 @@ const BOT_SELF_LOG_REGEX =
   /(?:\[HEARTBEAT\]|\[CRON\]|\[TRACE\]|\[DEBUG\]|status=200\s+ok|heartbeat\s+ok|polling\s+feed\s+\d+\s+items|stack\s*trace:|at\s+Object\.<anonymous>|TypeError:\s+Cannot\s+read|UnhandledPromiseRejection)/i;
 
 const HARD_SPAM_REGEX =
-  /(兼职刷单|日赚\d{3,4}|稳赚不赔|内幕必涨|高返佣|加vx领福利|博彩|赌球|代开发票|灰产|拉人头返现|躺赚月入过万|免费领内部股)/i;
+  /(兼职刷单|日赚\d{3,4}|稳赚不赔|内幕必涨|高返佣|加vx领福利|加微信领资料|加微领资料|贷款办理|无抵押贷款|信用贷款|秒批贷款|精准获客|获客软件|低价促销|全场低价促销|清仓大甩卖|博彩|赌球|代开发票|灰产|拉人头返现|躺赚月入过万|免费领内部股)/i;
 
 const CHECKIN_WATER_REGEX =
   /(签到|打卡水经验|水经验|每日一顶|混脸熟|路过顶一下|顶顶顶|冒泡打卡|来了来了|纯水|暖贴|每日打卡|签个到|水一贴|水一帖|^ddd?$|^顶一个$)/i;
@@ -44,6 +44,241 @@ const NEGATED_BROKER_MENTION_REGEX =
 
 const NEGATED_SCALPER_MENTION_REGEX =
   /(?:谢绝黄牛|拒绝黄牛|不接黄牛|防黄牛|无溢价|不溢价|谢绝溢价|原价转)/;
+
+const GENERIC_EXCLUSION_STOPWORDS = new Set<string>([
+  "内容",
+  "信息",
+  "帖子",
+  "水帖",
+  "水文",
+  "项目",
+  "行为",
+  "消息",
+  "东西",
+  "其他",
+  "一切",
+  "所有",
+  "相关",
+  "无特殊限制",
+  "无限制",
+  "特殊限制",
+  "情况",
+  "问题",
+  "方式",
+  "以及",
+  "或者",
+  "并且",
+  "以上",
+  "以下",
+  "打卡",
+  "签到",
+  "水经验",
+  "纯签到",
+  "纯签到水帖",
+  "无实质内容",
+  "无实质内容水帖",
+  "中介",
+  "房产中介",
+  "黄牛",
+  "广告",
+  "引流",
+  "推销",
+  "宣传",
+  "软广",
+  "空洞模板",
+  "商业",
+  "低价",
+  "免费",
+  "多套",
+]);
+
+const GENERIC_AD_STEMS = new Set<string>([
+  "纯",
+  "商业",
+  "低价",
+  "免费",
+  "无",
+  "空洞",
+  "模板",
+  "多套",
+  "房产",
+  "公寓",
+  "团购",
+  "刷榜",
+  "概念",
+  "所有",
+  "任何",
+  "一切",
+  "硬",
+  "软",
+]);
+
+function extractCustomExclusionTerms(rules: string): readonly string[] {
+  if (!rules || rules.trim().length === 0) {
+    return [];
+  }
+  const clauses: string[] = [];
+  const prefixRegex =
+    /(?:严禁发布|禁止发布|不得发布|一律拒绝|静默拦截|严格拦截|静默过滤|禁止|严禁|排除|拒绝|不收|不允许|不接|谢绝|拦截|过滤)\s*[:：]?\s*([^。！？!?\n；;]+)/g;
+  for (const m of rules.matchAll(prefixRegex)) {
+    if (m[1]) {
+      clauses.push(m[1]);
+    }
+  }
+  const suffixRegex =
+    /([^。！？!?\n；;]{2,36}?)(?:一律拒绝|一律拦截|一律不收|一律禁止|一概拒绝|一概不收)/g;
+  for (const m of rules.matchAll(suffixRegex)) {
+    if (m[1]) {
+      clauses.push(m[1]);
+    }
+  }
+
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const addTerm = (raw: string): void => {
+    const clean = raw
+      .replace(/^["'“”‘’「」《》【】()（）\s]+|["'“”‘’「」《》【】()（）\s]+$/g, "")
+      .trim();
+    if (clean.length < 2 || clean.length > 20) {
+      return;
+    }
+    if (/(?:低于|少于|不足|不少于|不低于|至少|最低)\s*\d/.test(clean)) {
+      return;
+    }
+    const lower = clean.toLowerCase();
+    if (GENERIC_EXCLUSION_STOPWORDS.has(lower) || seen.has(lower)) {
+      return;
+    }
+    seen.add(lower);
+    terms.push(clean);
+  };
+
+  for (const clause of clauses) {
+    for (const part of clause.split(/[、，,/|｜及和与或]+/)) {
+      let token = part.trim();
+      if (!token) continue;
+      const strippedLead = token.replace(
+        /^(?:任何|所有|一切|纯|发|发布|讨论|涉及|关于|各类|各种)+/,
+        "",
+      );
+      if (strippedLead.length >= 2) {
+        token = strippedLead;
+      }
+      const strippedTail = token.replace(
+        /(?:等内容|类内容|类帖子|类信息|类产品|类项目|帖子|信息|行为|贴|帖|等)+$/,
+        "",
+      );
+      if (strippedTail.length >= 2) {
+        token = strippedTail;
+      }
+      addTerm(token);
+
+      const adSuffixMatch = token.match(
+        /^(.{2,14}?)(?:广告|推销|宣传|引流|软广|代理|通稿|水文|水帖|倒票|骗局)$/,
+      );
+      if (adSuffixMatch?.[1]) {
+        const stem = adSuffixMatch[1].trim();
+        if (stem.length >= 2 && !GENERIC_AD_STEMS.has(stem.toLowerCase())) {
+          addTerm(stem);
+        }
+      }
+    }
+  }
+
+  return terms;
+}
+
+function containsUnnegatedTerm(full: string, term: string): boolean {
+  const lowerFull = full.toLowerCase();
+  const lowerTerm = term.toLowerCase();
+  if (!lowerTerm) {
+    return false;
+  }
+  let pos = lowerFull.indexOf(lowerTerm);
+  while (pos !== -1) {
+    const before = lowerFull.slice(Math.max(0, pos - 8), pos);
+    const after = lowerFull.slice(
+      pos + lowerTerm.length,
+      Math.min(lowerFull.length, pos + lowerTerm.length + 6),
+    );
+    const negatedBefore =
+      /(?:无|免|不|非|防|谢绝|拒绝|禁止|严禁|远离|曝光|避雷|避坑|抵制|打击|警惕|谨防|别信|别找|不要|没有|并非)[^。！？!?\n；;，,]{0,4}$/.test(
+        before,
+      );
+    const negatedAfter = /^(?:勿扰|免谈|退散|骗局|避雷|避坑|黑名单|禁止)/.test(
+      after,
+    );
+    if (!negatedBefore && !negatedAfter) {
+      return true;
+    }
+    pos = lowerFull.indexOf(lowerTerm, pos + lowerTerm.length);
+  }
+  return false;
+}
+
+function parseMonetaryUnitMultiplier(unit: string | undefined): number {
+  const u = (unit ?? "").trim().toLowerCase();
+  if (u === "万" || u === "w") return 10_000;
+  if (u === "k" || u === "千") return 1_000;
+  return 1;
+}
+
+function extractRuleBudgetFloorYuan(rules: string): number | null {
+  if (!rules || rules.trim().length === 0) {
+    return null;
+  }
+  let maxFloor: number | null = null;
+  const patterns: readonly RegExp[] = [
+    /(?:预算|金额|单笔|客单价|报价|起投|投资|项目|费用|租金|月薪|薪资|订单|合作)?\s*(?:不少于|不低于|至少|最低|>=|≥)\s*(\d+(?:\.\d+)?)\s*(万|w|W|k|K|千|元|块)?(?!\s*(?:字|张|人|家|年|天|小时|公里|米|位|个|件|套|次|篇|条))/gi,
+    /(?:低于|少于|不足|小于|<)\s*(\d+(?:\.\d+)?)\s*(万|w|W|k|K|千|元|块)?(?!\s*(?:字|张|人|家|年|天|小时|公里|米|位|个|件|套|次|篇|条))[^。！？\n；;]{0,20}(?:拒绝|拦截|不收|不允许|不接|过滤|排除|一律拒绝|婉拒)/gi,
+  ];
+  for (const regex of patterns) {
+    for (const m of rules.matchAll(regex)) {
+      const rawNum = m[1];
+      const unit = m[2];
+      if (!rawNum) continue;
+      const num = Number.parseFloat(rawNum);
+      if (!Number.isFinite(num) || num <= 0) continue;
+      // Ignore small unitless counts unless explicitly monetary or >= 100
+      if (!unit && num < 100) continue;
+      const yuan = Math.round(num * parseMonetaryUnitMultiplier(unit));
+      if (yuan >= 50 && (maxFloor === null || yuan > maxFloor)) {
+        maxFloor = yuan;
+      }
+    }
+  }
+  return maxFloor;
+}
+
+function extractPostMonetaryAmountsYuan(full: string): readonly number[] {
+  const amounts: number[] = [];
+  const pushAmount = (rawNum: string | undefined, unit: string | undefined): void => {
+    if (!rawNum) return;
+    const num = Number.parseFloat(rawNum);
+    if (!Number.isFinite(num) || num <= 0) return;
+    amounts.push(Math.round(num * parseMonetaryUnitMultiplier(unit)));
+  };
+
+  for (const m of full.matchAll(
+    /(\d+(?:\.\d+)?)\s*(万|w|W)(?!\s*(?:人|次|粉丝|播放|阅读|公里|米|平米|㎡|吨|件|套|台|个))/g,
+  )) {
+    pushAmount(m[1], m[2]);
+  }
+  for (const m of full.matchAll(
+    /(\d+(?:\.\d+)?)\s*([kK千])(?![mMgG米克公里瓦])/g,
+  )) {
+    pushAmount(m[1], m[2]);
+  }
+  for (const m of full.matchAll(/(\d+(?:\.\d+)?)\s*(?:元|块)(?![\d])/g)) {
+    pushAmount(m[1], "元");
+  }
+  for (const m of full.matchAll(
+    /(?:预算|报价|费用|价格|单笔|投资|租金|月租|月薪|薪资|总价|出价|给到)\s*[:：约]?\s*(\d{2,7})(?!\s*(?:万|w|W|k|K|千|%|小时|天|年|人|件|套|个|米|公里))/g,
+  )) {
+    pushAmount(m[1], "元");
+  }
+  return amounts;
+}
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -343,6 +578,43 @@ export function evaluateStewardAdmissionAndQuality(
       steward_verified_label: null,
       steward_audit_note_zh: "守圈助理已静默拦截：检测到高风险垃圾广告或引流灰产。",
     });
+  }
+
+  // 6b. Custom Circle Steward exclusion clauses & budget floors parsed from `steward_rules_zh`
+  if (rules.trim().length > 0) {
+    const customExclusions = extractCustomExclusionTerms(rules);
+    for (const exclTerm of customExclusions) {
+      if (containsUnnegatedTerm(full, exclTerm)) {
+        return Object.freeze({
+          admission: "steward_filtered",
+          discard_reason: "hard_spam",
+          quality_score: 0,
+          slop_score: 0.9,
+          essence_eligible: false,
+          steward_verified_label: null,
+          steward_audit_note_zh: `守圈助理已静默拦截：命中圈子自定义禁止规则「${exclTerm}」。`,
+        });
+      }
+    }
+
+    const budgetFloorYuan = extractRuleBudgetFloorYuan(rules);
+    if (budgetFloorYuan !== null) {
+      const postAmounts = extractPostMonetaryAmountsYuan(full);
+      if (postAmounts.length > 0) {
+        const maxStatedAmount = Math.max(...postAmounts);
+        if (maxStatedAmount < budgetFloorYuan) {
+          return Object.freeze({
+            admission: "steward_filtered",
+            discard_reason: "hard_spam",
+            quality_score: 0,
+            slop_score: 0.86,
+            essence_eligible: false,
+            steward_verified_label: null,
+            steward_audit_note_zh: `守圈助理已静默拦截：帖子金额（${String(maxStatedAmount)}元）低于圈子规则门槛（不少于 ${String(budgetFloorYuan)}元）。`,
+          });
+        }
+      }
+    }
   }
 
   // 7. AI slop / ungrounded hype / forbidden soft-ad gate

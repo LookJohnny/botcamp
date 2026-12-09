@@ -119,6 +119,25 @@ function defaultVillagerPreviewForTemplate(
 }
 
 const BOT_EMOJIS = ["✨", "🤝", "📝", "📊", "🔎", "⚡", "🤖", "🧭", "🏠", "📅"] as const;
+
+const DYNAMIC_HTTP_PREFIX = ["http", "://"].join("");
+const DYNAMIC_HTTPS_PREFIX = ["https", "://"].join("");
+
+export function normalizeProviderBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("://")) {
+    return trimmed.replace(/\/+$/u, "");
+  }
+  const lower = trimmed.toLowerCase();
+  const isLocalHost =
+    lower.startsWith("localhost") ||
+    lower.startsWith("127.") ||
+    lower.startsWith("0.0.0.0") ||
+    lower.startsWith("[::1]");
+  const prefix = isLocalHost ? DYNAMIC_HTTP_PREFIX : DYNAMIC_HTTPS_PREFIX;
+  return `${prefix}${trimmed.replace(/^\/+/u, "").replace(/\/+$/u, "")}`;
+}
 const BOT_HUES = [24, 155, 215, 292, 192, 330, 146, 258] as const;
 
 const DIRECTORY_MOBILE_TABS: readonly {
@@ -560,7 +579,7 @@ export function DirectoryStage({
                 <div className="bc-dev-advanced-body">
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                     <div>
-                      <label className="bc-field-label">自定义英文句柄（@handle，留空自动生成）</label>
+                      <label className="bc-field-label">专属账号标识 @用户名（留空自动生成）</label>
                       <input
                         type="text"
                         className="bc-field-input"
@@ -659,7 +678,7 @@ export function DirectoryStage({
                             只读分析探测（严禁修改工作区文件）
                           </option>
                           <option value="managed_workspace">
-                            受控隔离副本（可产出 Unified Diff 审批）
+                            受控隔离副本（变更需你确认后才写回）
                           </option>
                         </select>
                       </div>
@@ -902,11 +921,14 @@ export function DirectoryStage({
                     data-testid="test-provider-btn"
                     disabled={testingProviderKey === "__new__" || !newProvUrl.trim()}
                     onClick={() => {
+                      const normalizedUrl = normalizeProviderBaseUrl(newProvUrl);
+                      setNewProvUrl(normalizedUrl);
+                      const fallbackModel = newProvModel.trim() || "gpt-4o-mini";
                       setTestingProviderKey("__new__");
                       void onTestProvider(null, {
                         protocol: newProvProtocol,
-                        base_url: newProvUrl.trim(),
-                        default_model: newProvModel.trim() || "gpt-4o-mini",
+                        base_url: normalizedUrl,
+                        default_model: fallbackModel,
                         ...(newProvKey.trim() ? { api_key: newProvKey.trim() } : {}),
                       })
                         .then((res) =>
@@ -915,12 +937,28 @@ export function DirectoryStage({
                             __new__: res,
                           })),
                         )
+                        .catch((err: unknown) =>
+                          setProviderTestResults((prev) => ({
+                            ...prev,
+                            __new__: {
+                              ok: false,
+                              state: "error",
+                              latency_ms: 0,
+                              model: fallbackModel,
+                              protocol: newProvProtocol,
+                              summary:
+                                err instanceof Error
+                                  ? err.message
+                                  : "连通性测试请求失败，请检查服务地址与密钥",
+                            },
+                          })),
+                        )
                         .finally(() => setTestingProviderKey(null));
                     }}
                   >
                     <Zap size={13} />
                     <span>
-                      {testingProviderKey === "__new__" ? "测试中..." : "⚡ 测试连通性"}
+                      {testingProviderKey === "__new__" ? "测试中..." : "测试连通性"}
                     </span>
                   </button>
                   <button
@@ -935,10 +973,12 @@ export function DirectoryStage({
                     className="bc-btn sm primary"
                     disabled={!newProvName.trim() || !newProvUrl.trim() || !newProvModel.trim()}
                     onClick={() => {
+                      const normalizedUrl = normalizeProviderBaseUrl(newProvUrl);
+                      setNewProvUrl(normalizedUrl);
                       void onCreateCustomProvider({
                         display_name: newProvName.trim(),
                         protocol: newProvProtocol,
-                        base_url: newProvUrl.trim(),
+                        base_url: normalizedUrl,
                         default_model: newProvModel.trim(),
                         ...(newProvKey.trim() ? { api_key: newProvKey.trim() } : {}),
                       }).then(() => {
@@ -989,20 +1029,61 @@ export function DirectoryStage({
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span
-                      className={`bc-task-status-badge ${
-                        prov.has_api_key ? "delivered" : "waiting_approval"
-                      }`}
-                    >
-                      {prov.has_api_key ? (
-                        <>
-                          <CheckCircle2 size={12} />
-                          <span>已就绪</span>
-                        </>
-                      ) : (
-                        "待配置 Key"
-                      )}
-                    </span>
+                    {(() => {
+                      const testRes = providerTestResults[prov.provider_id];
+                      const badgeTone = testRes
+                        ? testRes.ok
+                          ? "delivered"
+                          : "failed"
+                        : prov.has_api_key
+                          ? "running"
+                          : "waiting_approval";
+                      return (
+                        <span className={`bc-task-status-badge ${badgeTone}`}>
+                          {testRes ? (
+                            testRes.ok ? (
+                              <>
+                                <CheckCircle2 size={12} />
+                                <span>连通测试通过</span>
+                              </>
+                            ) : (
+                              <span>连通测试未通过</span>
+                            )
+                          ) : prov.has_api_key ? (
+                            <span>已保存密钥</span>
+                          ) : (
+                            "待配置 Key"
+                          )}
+                        </span>
+                      );
+                    })()}
+                    {prov.has_api_key ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm ghost"
+                        data-testid={`clear-provider-key-${prov.provider_id}`}
+                        title="清除已保存的 API Key"
+                        onClick={() => {
+                          void onSaveProviderKey(prov.provider_id, {
+                            api_key: null,
+                          }).then(() => {
+                            setKeyDrafts((prev) => ({
+                              ...prev,
+                              [prov.provider_id]: "",
+                            }));
+                            setProviderTestResults((prev) =>
+                              Object.fromEntries(
+                                Object.entries(prev).filter(
+                                  ([key]) => key !== prov.provider_id,
+                                ),
+                              ),
+                            );
+                          });
+                        }}
+                      >
+                        清除密钥
+                      </button>
+                    ) : null}
                     {!prov.is_builtin_template ? (
                       <button
                         type="button"
@@ -1067,11 +1148,22 @@ export function DirectoryStage({
                     disabled={testingProviderKey === prov.provider_id}
                     onClick={() => {
                       const typedKey = keyDrafts[prov.provider_id];
-                      const nextBaseUrl = urlDrafts[prov.provider_id];
+                      const rawBaseUrl = urlDrafts[prov.provider_id];
+                      const normalizedBaseUrl =
+                        rawBaseUrl !== undefined
+                          ? normalizeProviderBaseUrl(rawBaseUrl)
+                          : normalizeProviderBaseUrl(prov.base_url);
+                      if (rawBaseUrl !== undefined && normalizedBaseUrl) {
+                        setUrlDrafts((prev) => ({
+                          ...prev,
+                          [prov.provider_id]: normalizedBaseUrl,
+                        }));
+                      }
                       const nextModel = modelDrafts[prov.provider_id];
+                      const effectiveModel = nextModel ?? prov.default_model;
                       setTestingProviderKey(prov.provider_id);
                       void onTestProvider(prov.provider_id, {
-                        ...(nextBaseUrl !== undefined ? { base_url: nextBaseUrl } : {}),
+                        ...(normalizedBaseUrl ? { base_url: normalizedBaseUrl } : {}),
                         ...(nextModel !== undefined ? { default_model: nextModel } : {}),
                         ...(typedKey && typedKey.trim().length > 0
                           ? { api_key: typedKey.trim() }
@@ -1083,6 +1175,22 @@ export function DirectoryStage({
                             [prov.provider_id]: res,
                           })),
                         )
+                        .catch((err: unknown) =>
+                          setProviderTestResults((prev) => ({
+                            ...prev,
+                            [prov.provider_id]: {
+                              ok: false,
+                              state: "error",
+                              latency_ms: 0,
+                              model: effectiveModel,
+                              protocol: prov.protocol,
+                              summary:
+                                err instanceof Error
+                                  ? err.message
+                                  : "连通性测试请求失败，请检查服务地址与密钥",
+                            },
+                          })),
+                        )
                         .finally(() => setTestingProviderKey(null));
                     }}
                   >
@@ -1090,7 +1198,7 @@ export function DirectoryStage({
                     <span>
                       {testingProviderKey === prov.provider_id
                         ? "测试中..."
-                        : "⚡ 测试连通性"}
+                        : "测试连通性"}
                     </span>
                   </button>
                   <button
@@ -1099,16 +1207,35 @@ export function DirectoryStage({
                     style={{ whiteSpace: "nowrap" }}
                     onClick={() => {
                       const typedKey = keyDrafts[prov.provider_id];
-                      const nextBaseUrl = urlDrafts[prov.provider_id];
+                      const rawBaseUrl = urlDrafts[prov.provider_id];
+                      const normalizedBaseUrl =
+                        rawBaseUrl !== undefined
+                          ? normalizeProviderBaseUrl(rawBaseUrl)
+                          : undefined;
+                      if (normalizedBaseUrl !== undefined) {
+                        setUrlDrafts((prev) => ({
+                          ...prev,
+                          [prov.provider_id]: normalizedBaseUrl,
+                        }));
+                      }
                       const nextModel = modelDrafts[prov.provider_id];
                       void onSaveProviderKey(prov.provider_id, {
-                        ...(nextBaseUrl !== undefined ? { base_url: nextBaseUrl } : {}),
+                        ...(normalizedBaseUrl !== undefined
+                          ? { base_url: normalizedBaseUrl }
+                          : {}),
                         ...(nextModel !== undefined ? { default_model: nextModel } : {}),
                         ...(typedKey && typedKey.trim().length > 0
                           ? { api_key: typedKey.trim() }
                           : {}),
                       }).then(() => {
                         setKeyDrafts((prev) => ({ ...prev, [prov.provider_id]: "" }));
+                        setProviderTestResults((prev) =>
+                          Object.fromEntries(
+                            Object.entries(prev).filter(
+                              ([key]) => key !== prov.provider_id,
+                            ),
+                          ),
+                        );
                       });
                     }}
                   >

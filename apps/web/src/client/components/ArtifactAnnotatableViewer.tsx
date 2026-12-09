@@ -2116,15 +2116,11 @@ export function ArtifactAnnotatableViewer({
     onDraftPinsChange?.(annotationsQueue);
   }, [annotationsQueue, onDraftPinsChange]);
 
-  // Focus instruction input smoothly when inline popover opens
+  // Focus instruction input without scrolling viewport away from selected paragraph
   useEffect(() => {
     if (!activeDraftTarget) return;
     const handle = window.setTimeout(() => {
-      instructionInputRef.current?.focus();
-      popoverRef.current?.scrollIntoView({
-        behavior: "smooth",
-        block: "nearest",
-      });
+      instructionInputRef.current?.focus({ preventScroll: true });
     }, 20);
     return () => window.clearTimeout(handle);
   }, [activeDraftTarget]);
@@ -2481,7 +2477,7 @@ export function ArtifactAnnotatableViewer({
             onClick={() => setActiveTab("source")}
           >
             <Code2 size={13} />
-            <span>源码</span>
+            {surfaceKind === "code" ? <span>源码</span> : <span>Markdown 原文</span>}
           </button>
         </div>
 
@@ -2578,7 +2574,10 @@ export function ArtifactAnnotatableViewer({
             className="bc-viewer-rich"
           >
             <div className="bc-viewer-rich-hint">
-              <span>划选任意句子即可批注；悬停段落可整段提修改</span>
+              <span>
+                划选任意句子即可批注
+                <span className="bc-desktop-hover-clause">；悬停段落可整段提修改</span>
+              </span>
               <span>共 {String(richBlocks.length)} 段</span>
             </div>
 
@@ -3121,6 +3120,9 @@ export function ArtifactAnnotatableViewer({
             }
           }}
           style={{
+            position: "sticky",
+            bottom: 12,
+            zIndex: 45,
             borderRadius: 14,
             border: "1px solid var(--accent-blue)",
             background: "var(--bg-elevated)",
@@ -3193,7 +3195,7 @@ export function ArtifactAnnotatableViewer({
                   setInstructionInput((prev) =>
                     prev.trim().length === 0 ? chip : `${prev.trim()}；${chip}`,
                   );
-                  instructionInputRef.current?.focus();
+                  instructionInputRef.current?.focus({ preventScroll: true });
                 }}
                 style={{
                   padding: "4px 9px",

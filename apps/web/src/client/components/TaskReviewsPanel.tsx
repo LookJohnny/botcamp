@@ -126,7 +126,7 @@ export function TaskReviewsPanel({
                       <span>
                         {revisingReviewId === review.review_id
                           ? "提交返工..."
-                          : "⚡ 按复核意见返工"}
+                          : "按复核意见返工"}
                       </span>
                     </button>
                   ) : null}
@@ -149,7 +149,7 @@ export function TaskReviewsPanel({
                   <span>
                     {revisingReviewId === review.review_id
                       ? "提交返工..."
-                      : "⚡ 按复核意见返工"}
+                      : "按复核意见返工"}
                   </span>
                 </button>
               </div>

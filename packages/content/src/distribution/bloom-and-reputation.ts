@@ -1,12 +1,31 @@
 import type { AuthorCircleTrustInput, CirclePresetTemplate } from "./types.js";
 
 /**
- * 262,144 bits = 8,192 Uint32 words = exactly 32 KB per daily bucket.
+ * Legacy compact bucket size: 262,144 bits = 8,192 Uint32 words = 32 KB per daily bucket.
  */
-const BITS_PER_DAY_BUCKET = 262_144;
-const BIT_INDEX_MASK = BITS_PER_DAY_BUCKET - 1;
-const WORDS_PER_DAY_BUCKET = BITS_PER_DAY_BUCKET >>> 5;
+const LEGACY_BITS_PER_DAY_BUCKET = 262_144;
+const LEGACY_WORDS_PER_DAY_BUCKET = LEGACY_BITS_PER_DAY_BUCKET >>> 5;
+
+/**
+ * Production high-scale bucket size: 2,097,152 bits = 65,536 Uint32 words = 256 KB per daily bucket,
+ * sized for 10k-50k DAU impression volume without daily filter saturation.
+ */
+export const DEFAULT_BLOOM_BITS = 2_097_152;
 const HASH_PROBES_K = 4;
+
+function normalizePowerOfTwoBits(requestedBits: number): number {
+  const minBits = 1_024;
+  const maxBits = 1 << 26; // 67,108,864 bits (8 MB cap)
+  if (!Number.isFinite(requestedBits) || requestedBits <= minBits) {
+    return minBits;
+  }
+  const clamped = Math.min(Math.floor(requestedBits), maxBits);
+  let pow = minBits;
+  while (pow < clamped && pow < maxBits) {
+    pow <<= 1;
+  }
+  return pow;
+}
 
 /**
  * Formats a Unix epoch timestamp (ms) into a sortable UTC `YYYYMMDD` day key.
@@ -44,18 +63,38 @@ function hashPair32(key: string): readonly [number, number] {
 
 /**
  * Per-day rolling Bloom filter for 7-day zero-repeat Discovery impression dedup.
- * Each daily bucket allocates a compact 32 KB `Uint32Array` (262,144 bits, k=4 hashes
- * over `${viewerActorId}:${groupId}`).
+ * Supports configurable power-of-two bucket sizes (defaulting to legacy 262,144 bits / 32 KB
+ * for unit-test compatibility, and `DEFAULT_BLOOM_BITS = 2,097,152` bits / 256 KB in production
+ * for 10k-50k DAU impression volume without saturation).
  */
 export class RollingImpressionBloom {
   private readonly buckets = new Map<string, Uint32Array>();
+  private readonly bitsPerBucket: number;
+  private readonly bitIndexMask: number;
+  private readonly wordsPerBucket: number;
 
-  static readonly BITS_PER_BUCKET = BITS_PER_DAY_BUCKET;
-  static readonly BYTES_PER_BUCKET = WORDS_PER_DAY_BUCKET * 4;
+  static readonly BITS_PER_BUCKET = LEGACY_BITS_PER_DAY_BUCKET;
+  static readonly BYTES_PER_BUCKET = LEGACY_WORDS_PER_DAY_BUCKET * 4;
+  static readonly PRODUCTION_BITS_PER_BUCKET = DEFAULT_BLOOM_BITS;
+  static readonly PRODUCTION_BYTES_PER_BUCKET = DEFAULT_BLOOM_BITS >>> 3;
   static readonly HASH_COUNT = HASH_PROBES_K;
+
+  constructor(bitsPerBucket: number = LEGACY_BITS_PER_DAY_BUCKET) {
+    this.bitsPerBucket = normalizePowerOfTwoBits(bitsPerBucket);
+    this.bitIndexMask = this.bitsPerBucket - 1;
+    this.wordsPerBucket = this.bitsPerBucket >>> 5;
+  }
 
   static dayKeyFromTimestamp(timestampMs: number): string {
     return formatUtcDayKey(timestampMs);
+  }
+
+  get bucketBits(): number {
+    return this.bitsPerBucket;
+  }
+
+  get bytesPerBucket(): number {
+    return this.wordsPerBucket * 4;
   }
 
   get bucketCount(): number {
@@ -63,7 +102,7 @@ export class RollingImpressionBloom {
   }
 
   get memoryBytes(): number {
-    return this.buckets.size * WORDS_PER_DAY_BUCKET * 4;
+    return this.buckets.size * this.wordsPerBucket * 4;
   }
 
   /**
@@ -77,13 +116,13 @@ export class RollingImpressionBloom {
   ): void {
     let bucket = this.buckets.get(dayKey);
     if (!bucket) {
-      bucket = new Uint32Array(WORDS_PER_DAY_BUCKET);
+      bucket = new Uint32Array(this.wordsPerBucket);
       this.buckets.set(dayKey, bucket);
     }
 
     const [h1, h2] = hashPair32(`${viewerActorId}:${groupId}`);
     for (let i = 0; i < HASH_PROBES_K; i += 1) {
-      const bitIndex = (h1 + Math.imul(i, h2)) & BIT_INDEX_MASK;
+      const bitIndex = ((h1 + Math.imul(i, h2)) >>> 0) & this.bitIndexMask;
       const wordIndex = bitIndex >>> 5;
       const mask = 1 << (bitIndex & 31);
       bucket[wordIndex] = (bucket[wordIndex] ?? 0) | mask;
@@ -106,7 +145,7 @@ export class RollingImpressionBloom {
     const probeWords = new Uint32Array(HASH_PROBES_K);
     const probeMasks = new Uint32Array(HASH_PROBES_K);
     for (let i = 0; i < HASH_PROBES_K; i += 1) {
-      const bitIndex = (h1 + Math.imul(i, h2)) & BIT_INDEX_MASK;
+      const bitIndex = ((h1 + Math.imul(i, h2)) >>> 0) & this.bitIndexMask;
       probeWords[i] = bitIndex >>> 5;
       probeMasks[i] = 1 << (bitIndex & 31);
     }

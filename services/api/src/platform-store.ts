@@ -2,12 +2,17 @@ import {
   createHash,
   randomBytes,
   randomUUID,
+  scrypt,
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import {
+  DatabaseSync,
+  type SQLInputValue,
+  type StatementSync,
+} from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
@@ -1058,7 +1063,20 @@ export type PlatformSearchScope =
   | "messages"
   | "posts"
   | "artifacts"
-  | "actors";
+  | "actors"
+  | "circles";
+
+export interface PlatformSearchCircleHit {
+  readonly circle_id: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly monogram: string;
+  readonly mineral_tone: CircleMineralTone;
+  readonly manifesto: string;
+  readonly geo_city: string | null;
+  readonly member_count: number;
+  readonly snippet: string;
+}
 
 export interface PlatformSearchMessageHit {
   readonly message_id: string;
@@ -1107,12 +1125,14 @@ export interface PlatformGlobalSearchResult {
     readonly posts: number;
     readonly artifacts: number;
     readonly actors: number;
+    readonly circles: number;
     readonly total: number;
   };
   readonly messages: readonly PlatformSearchMessageHit[];
   readonly posts: readonly PlatformSearchPostHit[];
   readonly artifacts: readonly PlatformSearchArtifactHit[];
   readonly actors: readonly PlatformSearchActorHit[];
+  readonly circles: readonly PlatformSearchCircleHit[];
 }
 
 export interface WorkspaceTaskLogEntry {
@@ -1980,6 +2000,20 @@ function hashPassword(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = randomBytes(16).toString("hex");
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    scrypt(password, salt, 32, (err, key) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(key);
+      }
+    });
+  });
+  return `scrypt$${salt}$${derived.toString("hex")}`;
+}
+
 function verifyPassword(password: string, storedHash: string): boolean {
   const parts = storedHash.split("$");
   if (parts.length !== 3 || parts[0] !== "scrypt") {
@@ -1997,6 +2031,41 @@ function verifyPassword(password: string, storedHash: string): boolean {
   }
   return timingSafeEqual(actual, expected);
 }
+
+export async function verifyPasswordAsync(
+  password: string,
+  storedHash: string,
+): Promise<boolean> {
+  const parts = storedHash.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") {
+    return false;
+  }
+  const salt = parts[1];
+  const expectedHex = parts[2];
+  if (!salt || !expectedHex) {
+    return false;
+  }
+  const expected = Buffer.from(expectedHex, "hex");
+  const actual = await new Promise<Buffer>((resolve, reject) => {
+    scrypt(password, salt, expected.length, (err, key) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(key);
+      }
+    });
+  });
+  if (actual.length !== expected.length) {
+    return false;
+  }
+  return timingSafeEqual(actual, expected);
+}
+
+const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const SESSION_LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000; // 5 minutes
+const SESSION_CACHE_TTL_MS = 15 * 1000; // 15 seconds
+const SOCIAL_POST_BURST_WINDOW_MS = 30 * 1000; // 30 seconds
+const SOCIAL_POST_BURST_MAX = 20;
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw || raw.trim().length === 0) {
@@ -2763,6 +2832,18 @@ export class PlatformStore {
   readonly distribution: DistributionService;
   readonly cloudSync: CloudSyncService;
   private readonly db: DatabaseSync;
+  private readonly stmtCache = new Map<string, StatementSync>();
+  private readonly sessionCache = new Map<
+    string,
+    {
+      readonly actor: PublicActorView;
+      readonly actorId: string;
+      readonly cachedAtMs: number;
+      readonly expiresAtMs: number | null;
+    }
+  >();
+  private readonly sessionLastTouchMs = new Map<string, number>();
+  private readonly recentPostTimestampsByActor = new Map<string, number[]>();
   private closed = false;
   private inTransaction = false;
 
@@ -2784,6 +2865,8 @@ export class PlatformStore {
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
+      PRAGMA cache_size = -65536;
+      PRAGMA temp_store = MEMORY;
     `);
     this.initSchema();
     this.ledger = new BcTaskLedger({
@@ -2849,36 +2932,30 @@ export class PlatformStore {
           this.syncStewardBotPromptInternal(syncParams),
         getPostRowSnapshot: (postId) => this.getDistributionPostSnapshot(postId),
         getScreeningMatchedCount: (postId) => {
-          const r = this.db
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM screening_sessions
-               WHERE source_kind = 'post' AND source_post_id = ? AND status IN ('matched', 'handed_off')`,
-            )
-            .get(postId) as { readonly cnt: number } | undefined;
+          const r = this.prepareStmt(
+            `SELECT COUNT(*) AS cnt FROM screening_sessions
+             WHERE source_kind = 'post' AND source_post_id = ? AND status IN ('matched', 'handed_off')`,
+          ).get(postId) as { readonly cnt: number } | undefined;
           return r?.cnt ?? 0;
         },
         getPostUniqueRepliersCount: (postId) => {
-          const r = this.db
-            .prepare(
-              "SELECT COUNT(DISTINCT author_actor_id) AS cnt FROM social_comments WHERE post_id = ?",
-            )
-            .get(postId) as { readonly cnt: number } | undefined;
+          const r = this.prepareStmt(
+            "SELECT COUNT(DISTINCT author_actor_id) AS cnt FROM social_comments WHERE post_id = ?",
+          ).get(postId) as { readonly cnt: number } | undefined;
           return r?.cnt ?? 0;
         },
         getScreeningThreadIdForSession: (sessionId) => {
-          const r = this.db
-            .prepare("SELECT thread_id FROM screening_sessions WHERE session_id = ?")
-            .get(sessionId) as { readonly thread_id: string } | undefined;
+          const r = this.prepareStmt(
+            "SELECT thread_id FROM screening_sessions WHERE session_id = ?",
+          ).get(sessionId) as { readonly thread_id: string } | undefined;
           return r?.thread_id ?? null;
         },
         listFollowingActorIds: (viewerActorId) =>
           new Set<string>(
             (
-              this.db
-                .prepare(
-                  "SELECT followee_actor_id FROM platform_follows WHERE follower_actor_id = ?",
-                )
-                .all(viewerActorId) as { readonly followee_actor_id: string }[]
+              this.prepareStmt(
+                "SELECT followee_actor_id FROM platform_follows WHERE follower_actor_id = ?",
+              ).all(viewerActorId) as { readonly followee_actor_id: string }[]
             ).map((r) => r.followee_actor_id),
           ),
       },
@@ -2970,12 +3047,33 @@ export class PlatformStore {
       return;
     }
     this.closed = true;
+    this.stmtCache.clear();
+    this.sessionCache.clear();
+    this.sessionLastTouchMs.clear();
+    this.recentPostTimestampsByActor.clear();
     try {
       this.cloudSync.close();
     } catch {
       // Ignore cleanup errors during close
     }
     this.db.close();
+  }
+
+  private prepareStmt(sql: string): StatementSync {
+    let stmt = this.stmtCache.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  private invalidateSessionCacheForActor(actorId: string): void {
+    for (const [token, entry] of this.sessionCache.entries()) {
+      if (entry.actorId === actorId) {
+        this.sessionCache.delete(token);
+      }
+    }
   }
 
   pingDatabase(): boolean {
@@ -3080,7 +3178,8 @@ export class PlatformStore {
         actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
         created_at TEXT NOT NULL,
         last_seen_at TEXT NOT NULL,
-        revoked_at TEXT
+        revoked_at TEXT,
+        expires_at TEXT DEFAULT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_platform_sessions_actor ON platform_sessions(actor_id);
 
@@ -3701,6 +3800,9 @@ export class PlatformStore {
       }
     }
 
+    ensureColumns("platform_sessions", [
+      { name: "expires_at", definition: "TEXT DEFAULT NULL" },
+    ]);
     ensureColumns("workspace_tasks", [
       { name: "previous_artifacts_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
       { name: "last_annotations_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
@@ -3711,6 +3813,31 @@ export class PlatformStore {
       { name: "target_device_id", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureGoldenPathsSchema(this.db);
+
+    // 10k-50k single-node composite indexes covering hot EXPLAIN QUERY PLAN paths
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_actors_owner_kind_created ON platform_actors(owner_actor_id, kind, created_at);
+      CREATE INDEX IF NOT EXISTS idx_tasks_requester_updated ON workspace_tasks(requested_by_actor_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tasks_thread_decision ON workspace_tasks(thread_id, needs_user_decision);
+      CREATE INDEX IF NOT EXISTS idx_im_messages_task_seq ON im_messages(task_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_im_threads_kind_public ON im_threads(thread_kind, is_public);
+      CREATE INDEX IF NOT EXISTS idx_screening_kind_post_status ON screening_sessions(source_kind, source_post_id, status);
+      CREATE INDEX IF NOT EXISTS idx_social_posts_author_created ON social_posts(author_actor_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_social_posts_channel_created ON social_posts(channel_thread_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_runner_jobs_task_status ON runner_bot_jobs(task_id, status);
+      CREATE INDEX IF NOT EXISTS idx_runner_jobs_owner_status ON runner_bot_jobs(owner_actor_id, status);
+      CREATE INDEX IF NOT EXISTS idx_runner_jobs_msg_status ON runner_bot_jobs(bot_message_id, status);
+    `);
+
+    // Migrate shared system bots owned by `act_alice` in upgraded workspaces so they stay unowned (`owner_actor_id = NULL`)
+    this.db.exec(`
+      UPDATE platform_actors
+      SET owner_actor_id = NULL
+      WHERE kind = 'bot'
+        AND handle IN ('doc_helper', 'data_helper', 'screening_helper', 'guide', 'agy_architect', 'agy_reviewer', 'claude_reviewer')
+        AND owner_actor_id = 'act_alice';
+    `);
+    this.stmtCache.clear();
   }
 
   // ─── Internal Row Helpers ────────────────────────────────────────────────
@@ -3817,17 +3944,34 @@ export class PlatformStore {
           `指定的初筛助理 "@${target.handle}" 不是有效的 Bot 账号。`,
         );
       }
+      if (
+        target.owner_actor_id !== null &&
+        target.owner_actor_id !== ownerActorId
+      ) {
+        // Permit Circle steward bots belonging to a circle, otherwise block hijacking another user's private bot
+        const isCircleSteward =
+          this.prepareStmt(
+            "SELECT 1 FROM dist_circles WHERE steward_bot_actor_id = ? LIMIT 1",
+          ).get(target.actor_id) !== undefined;
+        if (!isCircleSteward) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            `无权使用他人私有的助理 "@${target.handle}" 作为代接待助理。`,
+          );
+        }
+      }
       return target;
     }
 
-    const ownedBot = this.db
-      .prepare(
-        `SELECT * FROM platform_actors
-         WHERE kind = 'bot' AND owner_actor_id = ?
-         ORDER BY created_at DESC
-         LIMIT 1`,
-      )
-      .get(ownerActorId) as ActorRow | undefined;
+    const ownedBot = this.prepareStmt(
+      `SELECT * FROM platform_actors
+       WHERE kind = 'bot'
+         AND owner_actor_id = ?
+         AND handle NOT IN ('doc_helper', 'data_helper', 'guide')
+       ORDER BY CASE WHEN bot_template_id IS NOT NULL THEN 0 ELSE 1 END ASC, created_at DESC
+       LIMIT 1`,
+    ).get(ownerActorId) as ActorRow | undefined;
     if (ownedBot) {
       return ownedBot;
     }
@@ -3836,9 +3980,9 @@ export class PlatformStore {
   }
 
   private getActorRowById(actorId: string): ActorRow | null {
-    const row = this.db
-      .prepare("SELECT * FROM platform_actors WHERE actor_id = ?")
-      .get(actorId) as ActorRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM platform_actors WHERE actor_id = ?",
+    ).get(actorId) as ActorRow | undefined;
     return row ?? null;
   }
 
@@ -3847,9 +3991,9 @@ export class PlatformStore {
     if (normalized.length === 0) {
       return null;
     }
-    const row = this.db
-      .prepare("SELECT * FROM platform_actors WHERE handle = ?")
-      .get(normalized) as ActorRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM platform_actors WHERE handle = ?",
+    ).get(normalized) as ActorRow | undefined;
     return row ?? null;
   }
 
@@ -3879,9 +4023,9 @@ export class PlatformStore {
   }
 
   private getThreadRow(threadId: string): ThreadRow | null {
-    const row = this.db
-      .prepare("SELECT * FROM im_threads WHERE thread_id = ?")
-      .get(threadId) as ThreadRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM im_threads WHERE thread_id = ?",
+    ).get(threadId) as ThreadRow | undefined;
     return row ?? null;
   }
 
@@ -3898,11 +4042,9 @@ export class PlatformStore {
   }
 
   private getMemberRow(threadId: string, actorId: string): MemberRow | null {
-    const row = this.db
-      .prepare(
-        "SELECT * FROM im_members WHERE thread_id = ? AND actor_id = ?",
-      )
-      .get(threadId, actorId) as MemberRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM im_members WHERE thread_id = ? AND actor_id = ?",
+    ).get(threadId, actorId) as MemberRow | undefined;
     return row ?? null;
   }
 
@@ -3939,13 +4081,16 @@ export class PlatformStore {
 
   private createSessionForActor(actorId: string, nowIso?: string): string {
     const ts = nowIso ?? new Date().toISOString();
+    const baseMs = Date.parse(ts);
+    const expiresAt = new Date(
+      (Number.isFinite(baseMs) ? baseMs : Date.now()) + DEFAULT_SESSION_TTL_MS,
+    ).toISOString();
     const token = `bcs_${randomBytes(24).toString("hex")}`;
-    this.db
-      .prepare(
-        `INSERT INTO platform_sessions (session_token, actor_id, created_at, last_seen_at, revoked_at)
-         VALUES (?, ?, ?, ?, NULL)`,
-      )
-      .run(token, actorId, ts, ts);
+    this.prepareStmt(
+      `INSERT INTO platform_sessions (session_token, actor_id, created_at, last_seen_at, revoked_at, expires_at)
+       VALUES (?, ?, ?, ?, NULL, ?)`,
+    ).run(token, actorId, ts, ts, expiresAt);
+    this.sessionLastTouchMs.set(token, Date.now());
     return token;
   }
 
@@ -3956,23 +4101,94 @@ export class PlatformStore {
     if (trimmed.length === 0) {
       return null;
     }
-    const row = this.db
-      .prepare(
-        `SELECT a.*
-         FROM platform_sessions s
-         JOIN platform_actors a ON a.actor_id = s.actor_id
-         WHERE s.session_token = ? AND s.revoked_at IS NULL`,
-      )
-      .get(trimmed) as ActorRow | undefined;
+    const nowMs = Date.now();
+    const cached = this.sessionCache.get(trimmed);
+    if (cached) {
+      if (cached.expiresAtMs !== null && cached.expiresAtMs <= nowMs) {
+        this.sessionCache.delete(trimmed);
+        this.sessionLastTouchMs.delete(trimmed);
+        return null;
+      }
+      if (nowMs - cached.cachedAtMs < SESSION_CACHE_TTL_MS) {
+        this.maybeTouchSessionLastSeen(trimmed, nowMs);
+        return cached.actor;
+      }
+    }
+
+    const row = this.prepareStmt(
+      `SELECT a.*, s.expires_at AS session_expires_at, s.last_seen_at AS session_last_seen_at
+       FROM platform_sessions s
+       JOIN platform_actors a ON a.actor_id = s.actor_id
+       WHERE s.session_token = ? AND s.revoked_at IS NULL`,
+    ).get(trimmed) as
+      | (ActorRow & {
+          readonly session_expires_at: string | null;
+          readonly session_last_seen_at: string;
+        })
+      | undefined;
     if (!row) {
+      this.sessionCache.delete(trimmed);
+      this.sessionLastTouchMs.delete(trimmed);
       return null;
     }
-    this.db
-      .prepare(
-        "UPDATE platform_sessions SET last_seen_at = ? WHERE session_token = ?",
-      )
-      .run(new Date().toISOString(), trimmed);
-    return this.mapActorRow(row);
+
+    const expiresAtMs =
+      row.session_expires_at && row.session_expires_at.trim().length > 0
+        ? Date.parse(row.session_expires_at)
+        : null;
+    if (
+      expiresAtMs !== null &&
+      Number.isFinite(expiresAtMs) &&
+      expiresAtMs <= nowMs
+    ) {
+      this.sessionCache.delete(trimmed);
+      this.sessionLastTouchMs.delete(trimmed);
+      return null;
+    }
+
+    if (!this.sessionLastTouchMs.has(trimmed)) {
+      const dbLastSeenMs = Date.parse(row.session_last_seen_at);
+      this.sessionLastTouchMs.set(
+        trimmed,
+        Number.isFinite(dbLastSeenMs) ? dbLastSeenMs : 0,
+      );
+    }
+    this.maybeTouchSessionLastSeen(trimmed, nowMs);
+
+    const actor = this.mapActorRow(row);
+    if (this.sessionCache.size >= 4_000 && !this.sessionCache.has(trimmed)) {
+      const oldestKey = this.sessionCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessionCache.delete(oldestKey);
+      }
+    }
+    this.sessionCache.set(trimmed, {
+      actor,
+      actorId: row.actor_id,
+      cachedAtMs: nowMs,
+      expiresAtMs:
+        expiresAtMs !== null && Number.isFinite(expiresAtMs)
+          ? expiresAtMs
+          : null,
+    });
+    return actor;
+  }
+
+  private maybeTouchSessionLastSeen(token: string, nowMs: number): void {
+    const lastTouch = this.sessionLastTouchMs.get(token) ?? 0;
+    if (nowMs - lastTouch < SESSION_LAST_SEEN_THROTTLE_MS) {
+      return;
+    }
+    this.sessionLastTouchMs.set(token, nowMs);
+    if (this.sessionLastTouchMs.size > 8_000) {
+      const oldest = this.sessionLastTouchMs.keys().next().value;
+      if (oldest !== undefined) {
+        this.sessionLastTouchMs.delete(oldest);
+      }
+    }
+    this.prepareStmt(
+      "UPDATE platform_sessions SET last_seen_at = ? WHERE session_token = ?",
+    ).run(new Date(nowMs).toISOString(), token);
   }
 
   revokeSessionToken(token: string): boolean {
@@ -3980,14 +4196,14 @@ export class PlatformStore {
     if (trimmed.length === 0) {
       return false;
     }
+    this.sessionCache.delete(trimmed);
+    this.sessionLastTouchMs.delete(trimmed);
     const nowIso = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE platform_sessions
-         SET revoked_at = COALESCE(revoked_at, ?)
-         WHERE session_token = ?`,
-      )
-      .run(nowIso, trimmed);
+    const res = this.prepareStmt(
+      `UPDATE platform_sessions
+       SET revoked_at = COALESCE(revoked_at, ?)
+       WHERE session_token = ?`,
+    ).run(nowIso, trimmed);
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -3998,6 +4214,85 @@ export class PlatformStore {
 
   getMe(actorId: string): PublicActorView {
     return this.mapActorRow(this.requireActorRowById(actorId));
+  }
+
+  private commitRegisteredHumanAccount(params: {
+    readonly handle: string;
+    readonly displayName: string;
+    readonly passwordHash: string | null;
+    readonly bio?: string;
+    readonly role_title?: string;
+    readonly avatar_hue?: number;
+    readonly avatar_emoji?: string;
+  }): AuthSessionResult {
+    const existing = this.getActorRowByHandle(params.handle);
+    if (existing) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `Handle "@${params.handle}" is already registered.`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const actorId = `act_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const hue =
+      typeof params.avatar_hue === "number" &&
+      Number.isFinite(params.avatar_hue)
+        ? Math.abs(Math.round(params.avatar_hue)) % 360
+        : computeDefaultHue(params.handle);
+    const emoji =
+      typeof params.avatar_emoji === "string" &&
+      params.avatar_emoji.trim().length > 0
+        ? params.avatar_emoji.trim().slice(0, 8)
+        : "🙂";
+    const bio = (params.bio ?? "").trim().slice(0, 280);
+    const roleTitle = (params.role_title ?? "社区成员").trim().slice(0, 80);
+
+    return this.runInTransaction(() => {
+      this.prepareStmt(
+        `INSERT INTO platform_actors (
+           actor_id, handle, display_name, kind, avatar_hue, avatar_emoji,
+           bio, role_title, password_hash, is_demo_account, owner_actor_id,
+           bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
+           system_prompt, default_permission_profile, slash_commands_json,
+           online_state, created_at, updated_at
+         ) VALUES (?, ?, ?, 'human', ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, '', NULL, '[]', 'online', ?, ?)`,
+      ).run(
+        actorId,
+        params.handle,
+        params.displayName,
+        hue,
+        emoji,
+        bio,
+        roleTitle,
+        params.passwordHash,
+        nowIso,
+        nowIso,
+      );
+
+      // Subscribe newly registered user to public channels so their inbox is immediately alive
+      const publicChannels = this.prepareStmt(
+        "SELECT thread_id FROM im_threads WHERE thread_kind = 'channel' AND is_public = 1",
+      ).all() as { readonly thread_id: string }[];
+      const insertMember = this.prepareStmt(
+        `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
+         VALUES (?, ?, 'subscriber', 0, 0, 0, ?)`,
+      );
+      for (const ch of publicChannels) {
+        insertMember.run(ch.thread_id, actorId, nowIso);
+      }
+
+      if (this.cleanWorkspaceBootstrap) {
+        this.ensureOnboardingProgressRow(actorId, null);
+      } else {
+        this.ensureGuideOnboardingThread(actorId);
+      }
+
+      const token = this.createSessionForActor(actorId, nowIso);
+      const actor = this.mapActorRow(this.requireActorRowById(actorId));
+      return Object.freeze({ session_token: token, actor });
+    });
   }
 
   registerHumanAccount(params: {
@@ -4018,7 +4313,6 @@ export class PlatformStore {
         "display_name must be between 1 and 64 characters.",
       );
     }
-
     const existing = this.getActorRowByHandle(handle);
     if (existing) {
       throw new BotCampApiError(
@@ -4028,71 +4322,72 @@ export class PlatformStore {
       );
     }
 
-    const rawPassword = params.password?.trim() ?? "";
+    // Preserve exact password string without trimming (consistent with login)
+    const rawPassword = params.password ?? "";
     const passwordHash =
       rawPassword.length > 0 ? hashPassword(rawPassword) : null;
-    const nowIso = new Date().toISOString();
-    const actorId = `act_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const hue =
-      typeof params.avatar_hue === "number" &&
-      Number.isFinite(params.avatar_hue)
-        ? Math.abs(Math.round(params.avatar_hue)) % 360
-        : computeDefaultHue(handle);
-    const emoji =
-      typeof params.avatar_emoji === "string" &&
-      params.avatar_emoji.trim().length > 0
-        ? params.avatar_emoji.trim().slice(0, 8)
-        : "🙂";
-    const bio = (params.bio ?? "").trim().slice(0, 280);
-    const roleTitle = (params.role_title ?? "社区成员").trim().slice(0, 80);
+    return this.commitRegisteredHumanAccount({
+      handle,
+      displayName,
+      passwordHash,
+      ...(params.bio !== undefined ? { bio: params.bio } : {}),
+      ...(params.role_title !== undefined
+        ? { role_title: params.role_title }
+        : {}),
+      ...(params.avatar_hue !== undefined
+        ? { avatar_hue: params.avatar_hue }
+        : {}),
+      ...(params.avatar_emoji !== undefined
+        ? { avatar_emoji: params.avatar_emoji }
+        : {}),
+    });
+  }
 
-    return this.runInTransaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO platform_actors (
-             actor_id, handle, display_name, kind, avatar_hue, avatar_emoji,
-             bio, role_title, password_hash, is_demo_account, owner_actor_id,
-             bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
-             system_prompt, default_permission_profile, slash_commands_json,
-             online_state, created_at, updated_at
-           ) VALUES (?, ?, ?, 'human', ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, '', NULL, '[]', 'online', ?, ?)`,
-        )
-        .run(
-          actorId,
-          handle,
-          displayName,
-          hue,
-          emoji,
-          bio,
-          roleTitle,
-          passwordHash,
-          nowIso,
-          nowIso,
-        );
-
-      // Subscribe newly registered user to public channels so their inbox is immediately alive
-      const publicChannels = this.db
-        .prepare(
-          "SELECT thread_id FROM im_threads WHERE thread_kind = 'channel' AND is_public = 1",
-        )
-        .all() as { readonly thread_id: string }[];
-      const insertMember = this.db.prepare(
-        `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
-         VALUES (?, ?, 'subscriber', 0, 0, 0, ?)`,
+  async registerHumanAccountAsync(params: {
+    readonly handle: string;
+    readonly display_name: string;
+    readonly password?: string;
+    readonly bio?: string;
+    readonly role_title?: string;
+    readonly avatar_hue?: number;
+    readonly avatar_emoji?: string;
+  }): Promise<AuthSessionResult> {
+    const handle = normalizeHandle(params.handle);
+    const displayName = params.display_name.trim();
+    if (displayName.length === 0 || displayName.length > 64) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "display_name must be between 1 and 64 characters.",
       );
-      for (const ch of publicChannels) {
-        insertMember.run(ch.thread_id, actorId, nowIso);
-      }
+    }
+    const existing = this.getActorRowByHandle(handle);
+    if (existing) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `Handle "@${handle}" is already registered.`,
+      );
+    }
 
-      if (this.cleanWorkspaceBootstrap) {
-        this.ensureOnboardingProgressRow(actorId, null);
-      } else {
-        this.ensureGuideOnboardingThread(actorId);
-      }
-
-      const token = this.createSessionForActor(actorId, nowIso);
-      const actor = this.mapActorRow(this.requireActorRowById(actorId));
-      return Object.freeze({ session_token: token, actor });
+    // Preserve exact password string without trimming and hash asynchronously via libuv threadpool
+    const rawPassword = params.password ?? "";
+    const passwordHash =
+      rawPassword.length > 0 ? await hashPasswordAsync(rawPassword) : null;
+    return this.commitRegisteredHumanAccount({
+      handle,
+      displayName,
+      passwordHash,
+      ...(params.bio !== undefined ? { bio: params.bio } : {}),
+      ...(params.role_title !== undefined
+        ? { role_title: params.role_title }
+        : {}),
+      ...(params.avatar_hue !== undefined
+        ? { avatar_hue: params.avatar_hue }
+        : {}),
+      ...(params.avatar_emoji !== undefined
+        ? { avatar_emoji: params.avatar_emoji }
+        : {}),
     });
   }
 
@@ -4122,11 +4417,52 @@ export class PlatformStore {
     }
 
     const nowIso = new Date().toISOString();
-    this.db
-      .prepare(
-        "UPDATE platform_actors SET online_state = 'online', updated_at = ? WHERE actor_id = ?",
-      )
-      .run(nowIso, row.actor_id);
+    this.prepareStmt(
+      "UPDATE platform_actors SET online_state = 'online', updated_at = ? WHERE actor_id = ?",
+    ).run(nowIso, row.actor_id);
+    this.invalidateSessionCacheForActor(row.actor_id);
+
+    const token = this.createSessionForActor(row.actor_id, nowIso);
+    const updated = this.requireActorRowById(row.actor_id);
+    return Object.freeze({
+      session_token: token,
+      actor: this.mapActorRow(updated),
+    });
+  }
+
+  async loginHumanAccountAsync(params: {
+    readonly handle: string;
+    readonly password?: string;
+  }): Promise<AuthSessionResult> {
+    const handle = normalizeHandle(params.handle);
+    const row = this.getActorRowByHandle(handle);
+    if (!row || row.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.UNAUTHORIZED,
+        401,
+        `Account "@${handle}" not found or cannot sign in directly.`,
+      );
+    }
+
+    if (row.password_hash !== null) {
+      const candidate = params.password ?? "";
+      if (
+        candidate.length === 0 ||
+        !(await verifyPasswordAsync(candidate, row.password_hash))
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.UNAUTHORIZED,
+          401,
+          `Invalid password for "@${handle}".`,
+        );
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    this.prepareStmt(
+      "UPDATE platform_actors SET online_state = 'online', updated_at = ? WHERE actor_id = ?",
+    ).run(nowIso, row.actor_id);
+    this.invalidateSessionCacheForActor(row.actor_id);
 
     const token = this.createSessionForActor(row.actor_id, nowIso);
     const updated = this.requireActorRowById(row.actor_id);
@@ -4283,6 +4619,7 @@ export class PlatformStore {
       this.markOnboardingStep(actorId, { step3PostPublished: true });
     }
 
+    this.invalidateSessionCacheForActor(actorId);
     return this.mapActorRow(this.requireActorRowById(actorId));
   }
 
@@ -4350,41 +4687,122 @@ export class PlatformStore {
     readonly viewerActorId: string;
     readonly kind?: "all" | "human" | "bot";
     readonly q?: string;
+    readonly limit?: number;
   }): readonly ProfileListItemView[] {
     const kind = params.kind ?? "all";
     const query = (params.q ?? "").trim().toLowerCase();
+    const limit = Math.min(
+      Math.max(Math.floor(params.limit ?? 200), 1),
+      500,
+    );
 
-    const rows = (
+    const whereParts: string[] = [];
+    const args: SQLInputValue[] = [];
+    if (kind !== "all") {
+      whereParts.push("kind = ?");
+      args.push(kind);
+    }
+    if (query.length > 0) {
+      const escaped = query.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const like = `%${escaped}%`;
+      whereParts.push(
+        `(LOWER(handle) LIKE ? ESCAPE '\\' OR LOWER(display_name) LIKE ? ESCAPE '\\' OR LOWER(role_title) LIKE ? ESCAPE '\\' OR LOWER(bio) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(connector_id, '')) LIKE ? ESCAPE '\\')`,
+      );
+      args.push(like, like, like, like, like);
+    }
+
+    const whereSql =
+      whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+    const orderSql =
       kind === "all"
-        ? this.db
-            .prepare(
-              "SELECT * FROM platform_actors ORDER BY kind DESC, is_demo_account DESC, created_at ASC",
-            )
-            .all()
-        : this.db
-            .prepare(
-              "SELECT * FROM platform_actors WHERE kind = ? ORDER BY is_demo_account DESC, created_at ASC",
-            )
-            .all(kind)
-    ) as unknown as ActorRow[];
+        ? "ORDER BY kind DESC, is_demo_account DESC, created_at ASC"
+        : "ORDER BY is_demo_account DESC, created_at ASC";
+    const rows = this.db
+      .prepare(`SELECT * FROM platform_actors ${whereSql} ${orderSql} LIMIT ?`)
+      .all(...args, limit) as unknown as ActorRow[];
 
-    const filtered =
-      query.length === 0
-        ? rows
-        : rows.filter((row) => {
-            const haystack =
-              `${row.handle} ${row.display_name} ${row.role_title} ${row.bio} ${row.connector_id ?? ""}`.toLowerCase();
-            return haystack.includes(query);
-          });
+    if (rows.length === 0) {
+      return Object.freeze([]);
+    }
+
+    // Batched follow & post counts (5 O(batch) queries instead of 5 × N individual N+1 queries)
+    const actorIds = rows.map((r) => r.actor_id);
+    const placeholders = actorIds.map(() => "?").join(", ");
+
+    const followersMap = new Map<string, number>();
+    for (const r of this.db
+      .prepare(
+        `SELECT followee_actor_id AS actor_id, COUNT(*) AS cnt
+         FROM platform_follows
+         WHERE followee_actor_id IN (${placeholders})
+         GROUP BY followee_actor_id`,
+      )
+      .all(...actorIds) as { readonly actor_id: string; readonly cnt: number }[]) {
+      followersMap.set(r.actor_id, r.cnt);
+    }
+
+    const followingMap = new Map<string, number>();
+    for (const r of this.db
+      .prepare(
+        `SELECT follower_actor_id AS actor_id, COUNT(*) AS cnt
+         FROM platform_follows
+         WHERE follower_actor_id IN (${placeholders})
+         GROUP BY follower_actor_id`,
+      )
+      .all(...actorIds) as { readonly actor_id: string; readonly cnt: number }[]) {
+      followingMap.set(r.actor_id, r.cnt);
+    }
+
+    const postsMap = new Map<string, number>();
+    for (const r of this.db
+      .prepare(
+        `SELECT author_actor_id AS actor_id, COUNT(*) AS cnt
+         FROM social_posts
+         WHERE author_actor_id IN (${placeholders})
+         GROUP BY author_actor_id`,
+      )
+      .all(...actorIds) as { readonly actor_id: string; readonly cnt: number }[]) {
+      postsMap.set(r.actor_id, r.cnt);
+    }
+
+    const viewerFollowingSet = new Set<string>();
+    const viewerFollowedBySet = new Set<string>();
+    if (params.viewerActorId) {
+      for (const r of this.db
+        .prepare(
+          `SELECT followee_actor_id AS actor_id
+           FROM platform_follows
+           WHERE follower_actor_id = ? AND followee_actor_id IN (${placeholders})`,
+        )
+        .all(params.viewerActorId, ...actorIds) as { readonly actor_id: string }[]) {
+        viewerFollowingSet.add(r.actor_id);
+      }
+      for (const r of this.db
+        .prepare(
+          `SELECT follower_actor_id AS actor_id
+           FROM platform_follows
+           WHERE followee_actor_id = ? AND follower_actor_id IN (${placeholders})`,
+        )
+        .all(params.viewerActorId, ...actorIds) as { readonly actor_id: string }[]) {
+        viewerFollowedBySet.add(r.actor_id);
+      }
+    }
 
     return Object.freeze(
-      filtered.map((row) => {
-        const stats = this.getFollowStats(row.actor_id, params.viewerActorId);
-        return Object.freeze({
+      rows.map((row) =>
+        Object.freeze({
           actor: this.mapActorRow(row),
-          ...stats,
-        });
-      }),
+          followers_count: followersMap.get(row.actor_id) ?? 0,
+          following_count: followingMap.get(row.actor_id) ?? 0,
+          posts_count: postsMap.get(row.actor_id) ?? 0,
+          is_following:
+            row.actor_id !== params.viewerActorId &&
+            viewerFollowingSet.has(row.actor_id),
+          is_followed_by:
+            row.actor_id !== params.viewerActorId &&
+            viewerFollowedBySet.has(row.actor_id),
+        }),
+      ),
     );
   }
 
@@ -4402,20 +4820,35 @@ export class PlatformStore {
     let directThreadId: string | null = null;
     if (target.actor_id !== params.viewerActorId) {
       const pairKey = buildDirectPairKey(params.viewerActorId, target.actor_id);
-      const dm = this.db
-        .prepare("SELECT thread_id FROM im_threads WHERE direct_pair_key = ?")
-        .get(pairKey) as { readonly thread_id: string } | undefined;
+      const dm = this.prepareStmt(
+        "SELECT thread_id FROM im_threads WHERE direct_pair_key = ?",
+      ).get(pairKey) as { readonly thread_id: string } | undefined;
       directThreadId = dm?.thread_id ?? null;
     }
 
-    const postRows = this.db
-      .prepare(
-        `SELECT * FROM social_posts
-         WHERE author_actor_id = ?
-         ORDER BY created_at DESC
-         LIMIT 12`,
-      )
-      .all(target.actor_id) as unknown as PostRow[];
+    const postRows = this.prepareStmt(
+      `SELECT p.* FROM social_posts p
+       LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id
+       LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
+       WHERE p.author_actor_id = ?
+         AND (
+           p.channel_thread_id IS NULL
+           OR ch.thread_id IS NULL
+           OR ch.is_public = 1
+           OR EXISTS (
+             SELECT 1 FROM im_members m
+             WHERE m.thread_id = p.channel_thread_id AND m.actor_id = ?
+           )
+         )
+         AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
+         AND COALESCE((
+           SELECT ma.action FROM bc_moderation_actions ma
+           WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
+           ORDER BY ma.rowid DESC LIMIT 1
+         ), '') != 'admin_remove'
+       ORDER BY p.created_at DESC
+       LIMIT 12`,
+    ).all(target.actor_id, params.viewerActorId) as unknown as PostRow[];
     const recentPosts = postRows.map((row) =>
       this.hydratePostRow(row, params.viewerActorId),
     );
@@ -6173,7 +6606,21 @@ export class PlatformStore {
     readonly deduplicated: boolean;
     readonly memberActorIds: readonly string[];
   } {
-    this.requireThreadMembership(params.threadId, params.senderActorId, false);
+    const { thread, member } = this.requireThreadMembership(
+      params.threadId,
+      params.senderActorId,
+      false,
+    );
+    if (
+      thread.thread_kind === "channel" &&
+      (!member || (member.role !== "owner" && member.role !== "admin"))
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only channel owners or admins can broadcast messages in a channel.",
+      );
+    }
     const rawBody = params.body.trim();
     if (rawBody.length > 16_000) {
       throw new BotCampApiError(
@@ -7051,7 +7498,8 @@ export class PlatformStore {
       params.scope === "messages" ||
       params.scope === "posts" ||
       params.scope === "artifacts" ||
-      params.scope === "actors"
+      params.scope === "actors" ||
+      params.scope === "circles"
         ? params.scope
         : "all";
     const limit = Math.min(Math.max(Math.floor(params.limit ?? 20), 1), 50);
@@ -7066,24 +7514,24 @@ export class PlatformStore {
           posts: 0,
           artifacts: 0,
           actors: 0,
+          circles: 0,
         }),
         messages: Object.freeze([]),
         posts: Object.freeze([]),
         artifacts: Object.freeze([]),
         actors: Object.freeze([]),
+        circles: Object.freeze([]),
       });
     }
 
     // Security invariant: pre-compute authorized threads BEFORE matching or counting
-    const authorizedThreadRows = this.db
-      .prepare(
-        `SELECT DISTINCT t.thread_id
-         FROM im_threads t
-         LEFT JOIN im_members m ON m.thread_id = t.thread_id AND m.actor_id = ?
-         WHERE m.actor_id IS NOT NULL
-            OR (t.thread_kind = 'channel' AND t.is_public = 1)`,
-      )
-      .all(params.viewerActorId) as { readonly thread_id: string }[];
+    const authorizedThreadRows = this.prepareStmt(
+      `SELECT DISTINCT t.thread_id
+       FROM im_threads t
+       LEFT JOIN im_members m ON m.thread_id = t.thread_id AND m.actor_id = ?
+       WHERE m.actor_id IS NOT NULL
+          OR (t.thread_kind = 'channel' AND t.is_public = 1)`,
+    ).all(params.viewerActorId) as { readonly thread_id: string }[];
     const authorizedThreadSet = new Set(
       authorizedThreadRows.map((r) => r.thread_id),
     );
@@ -7099,8 +7547,19 @@ export class PlatformStore {
     }
 
     const qLower = query.toLowerCase();
-    const escapedLike = qLower.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-    const likePattern = `%${escapedLike}%`;
+    const rawTokens = qLower
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0);
+    const searchTokens = Array.from(new Set(rawTokens)).slice(0, 8);
+    const tokenLikePatterns = searchTokens.map(
+      (tok) => `%${tok.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`,
+    );
+    const primaryToken = searchTokens[0] ?? qLower;
+    const textMatchesAllTokens = (text: string): boolean => {
+      const lower = text.toLowerCase();
+      return searchTokens.every((tok) => lower.includes(tok));
+    };
 
     const threadTitleCache = new Map<
       string,
@@ -7131,29 +7590,30 @@ export class PlatformStore {
       scopedThreadIds.length > 0
     ) {
       const placeholders = scopedThreadIds.map(() => "?").join(", ");
+      const msgTokenPredicates: string[] = [];
+      const msgTokenArgs: SQLInputValue[] = [];
+      for (const pat of tokenLikePatterns) {
+        msgTokenPredicates.push(`(
+          LOWER(m.body) LIKE ? ESCAPE '\\'
+          OR LOWER(m.attachments_json) LIKE ? ESCAPE '\\'
+          OR EXISTS (
+            SELECT 1 FROM platform_uploads u
+            WHERE u.thread_id = m.thread_id
+              AND u.text_excerpt IS NOT NULL
+              AND m.attachments_json LIKE '%' || u.upload_id || '%'
+              AND LOWER(u.text_excerpt) LIKE ? ESCAPE '\\'
+          )
+        )`);
+        msgTokenArgs.push(pat, pat, pat);
+      }
       const msgWhereSql = `
         FROM im_messages m
         JOIN platform_actors a ON a.actor_id = m.sender_actor_id
         WHERE m.thread_id IN (${placeholders})
           AND m.retracted_at IS NULL
-          AND (
-            LOWER(m.body) LIKE ? ESCAPE '\\'
-            OR LOWER(m.attachments_json) LIKE ? ESCAPE '\\'
-            OR EXISTS (
-              SELECT 1 FROM platform_uploads u
-              WHERE u.thread_id = m.thread_id
-                AND u.text_excerpt IS NOT NULL
-                AND m.attachments_json LIKE '%' || u.upload_id || '%'
-                AND LOWER(u.text_excerpt) LIKE ? ESCAPE '\\'
-            )
-          )
+          AND ${msgTokenPredicates.join(" AND ")}
       `;
-      const msgArgs: SQLInputValue[] = [
-        ...scopedThreadIds,
-        likePattern,
-        likePattern,
-        likePattern,
-      ];
+      const msgArgs: SQLInputValue[] = [...scopedThreadIds, ...msgTokenArgs];
       messagesCount = (
         this.db
           .prepare(`SELECT COUNT(*) AS cnt ${msgWhereSql}`)
@@ -7183,28 +7643,33 @@ export class PlatformStore {
         for (const r of msgRows) {
           const meta = resolveThreadMeta(r.thread_id);
           let snippetSource = r.body;
-          if (!r.body.toLowerCase().includes(qLower)) {
+          if (!textMatchesAllTokens(r.body)) {
             const atts = safeJsonParse<PlatformMessageAttachment[]>(
               r.attachments_json,
               [],
             );
             for (const att of atts) {
               if (att.upload_id) {
-                const up = this.db
-                  .prepare(
-                    "SELECT filename, text_excerpt FROM platform_uploads WHERE upload_id = ?",
-                  )
-                  .get(att.upload_id) as
+                const up = this.prepareStmt(
+                  "SELECT filename, text_excerpt FROM platform_uploads WHERE upload_id = ?",
+                ).get(att.upload_id) as
                   | {
                       readonly filename: string;
                       readonly text_excerpt: string | null;
                     }
                   | undefined;
-                if (up?.text_excerpt?.toLowerCase().includes(qLower)) {
+                if (
+                  up?.text_excerpt &&
+                  (up.text_excerpt.toLowerCase().includes(primaryToken) ||
+                    textMatchesAllTokens(`${r.body} ${up.text_excerpt}`))
+                ) {
                   snippetSource = `[${up.filename}] ${up.text_excerpt}`;
                   break;
                 }
-                if (up?.filename.toLowerCase().includes(qLower)) {
+                if (
+                  up?.filename &&
+                  up.filename.toLowerCase().includes(primaryToken)
+                ) {
                   snippetSource = `[附件 ${up.filename}] ${r.body}`;
                   break;
                 }
@@ -7220,7 +7685,7 @@ export class PlatformStore {
               seq: r.seq,
               sender_handle: r.sender_handle,
               sender_display_name: r.sender_display_name,
-              snippet: buildSearchSnippet(snippetSource, query),
+              snippet: buildSearchSnippet(snippetSource, primaryToken),
               created_at: r.created_at,
             }),
           );
@@ -7228,7 +7693,7 @@ export class PlatformStore {
       }
     }
 
-    // 2. Authorized Social Posts
+    // 2. Authorized Social Posts (tokenized multi-keyword AND match across title, body, tags, artifact, author)
     const postHits: PlatformSearchPostHit[] = [];
     let postsCount = 0;
     if ((scope === "all" || scope === "posts") && !params.threadId) {
@@ -7237,6 +7702,19 @@ export class PlatformStore {
         authIds.length > 0
           ? `(p.channel_thread_id IS NULL OR p.channel_thread_id IN (${authIds.map(() => "?").join(", ")}))`
           : "p.channel_thread_id IS NULL";
+      const postTokenPredicates: string[] = [];
+      const postTokenArgs: SQLInputValue[] = [];
+      for (const pat of tokenLikePatterns) {
+        postTokenPredicates.push(`(
+          LOWER(p.title) LIKE ? ESCAPE '\\'
+          OR LOWER(p.body) LIKE ? ESCAPE '\\'
+          OR LOWER(p.tags_json) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(p.artifact_json, '')) LIKE ? ESCAPE '\\'
+          OR LOWER(a.handle) LIKE ? ESCAPE '\\'
+          OR LOWER(a.display_name) LIKE ? ESCAPE '\\'
+        )`);
+        postTokenArgs.push(pat, pat, pat, pat, pat, pat);
+      }
       const postWhereSql = `
         FROM social_posts p
         JOIN platform_actors a ON a.actor_id = p.author_actor_id
@@ -7256,20 +7734,12 @@ export class PlatformStore {
             WHERE e.post_id = p.post_id
             LIMIT 1
           ), 'admitted') != 'steward_filtered'
-          AND (
-            LOWER(p.title) LIKE ? ESCAPE '\\'
-            OR LOWER(p.body) LIKE ? ESCAPE '\\'
-            OR LOWER(p.tags_json) LIKE ? ESCAPE '\\'
-            OR LOWER(COALESCE(p.artifact_json, '')) LIKE ? ESCAPE '\\'
-          )
+          AND ${postTokenPredicates.join(" AND ")}
       `;
       const postArgs: SQLInputValue[] = [
         ...authIds,
         params.viewerActorId,
-        likePattern,
-        likePattern,
-        likePattern,
-        likePattern,
+        ...postTokenArgs,
       ];
       postsCount = (
         this.db
@@ -7310,8 +7780,10 @@ export class PlatformStore {
               author_display_name: r.author_display_name,
               channel_title: r.channel_title,
               snippet: buildSearchSnippet(
-                r.body.toLowerCase().includes(qLower) ? r.body : `${r.title} ${r.body}`,
-                query,
+                r.body.toLowerCase().includes(primaryToken)
+                  ? r.body
+                  : `${r.title} ${r.body}`,
+                primaryToken,
               ),
               tags: Object.freeze(safeJsonParse<string[]>(r.tags_json, [])),
               created_at: r.created_at,
@@ -7333,24 +7805,27 @@ export class PlatformStore {
           : params.threadId
             ? "1 = 0"
             : "(wt.thread_id IS NULL AND wt.requested_by_actor_id = ?)";
+      const artTokenPredicates: string[] = [];
+      const artTokenArgs: SQLInputValue[] = [];
+      for (const pat of tokenLikePatterns) {
+        artTokenPredicates.push(`(
+          LOWER(wa.filename) LIKE ? ESCAPE '\\'
+          OR LOWER(wa.summary) LIKE ? ESCAPE '\\'
+          OR LOWER(wa.content) LIKE ? ESCAPE '\\'
+          OR LOWER(wt.title) LIKE ? ESCAPE '\\'
+        )`);
+        artTokenArgs.push(pat, pat, pat, pat);
+      }
       const artArgs: SQLInputValue[] = [
         ...scopedThreadIds,
         ...(params.threadId ? [] : [params.viewerActorId]),
-        likePattern,
-        likePattern,
-        likePattern,
-        likePattern,
+        ...artTokenArgs,
       ];
       const artWhereSql = `
         FROM workspace_artifacts wa
         JOIN workspace_tasks wt ON wt.task_id = wa.task_id
         WHERE ${threadClause}
-          AND (
-            LOWER(wa.filename) LIKE ? ESCAPE '\\'
-            OR LOWER(wa.summary) LIKE ? ESCAPE '\\'
-            OR LOWER(wa.content) LIKE ? ESCAPE '\\'
-            OR LOWER(wt.title) LIKE ? ESCAPE '\\'
-          )
+          AND ${artTokenPredicates.join(" AND ")}
       `;
       artifactsCount = (
         this.db
@@ -7380,7 +7855,7 @@ export class PlatformStore {
         }[];
 
         for (const r of artRows) {
-          const snippetText = r.content.toLowerCase().includes(qLower)
+          const snippetText = r.content.toLowerCase().includes(primaryToken)
             ? r.content
             : `${r.filename} — ${r.summary || r.task_title}`;
           artifactHits.push(
@@ -7391,7 +7866,7 @@ export class PlatformStore {
               task_title: r.task_title,
               filename: r.filename,
               language: r.language,
-              snippet: buildSearchSnippet(snippetText, query),
+              snippet: buildSearchSnippet(snippetText, primaryToken),
               created_at: r.created_at,
             }),
           );
@@ -7403,6 +7878,17 @@ export class PlatformStore {
     const actorHits: PlatformSearchActorHit[] = [];
     let actorsCount = 0;
     if ((scope === "all" || scope === "actors") && !params.threadId) {
+      const actorTokenPredicates: string[] = [];
+      const actorTokenArgs: SQLInputValue[] = [];
+      for (const pat of tokenLikePatterns) {
+        actorTokenPredicates.push(`(
+          LOWER(handle) LIKE ? ESCAPE '\\'
+          OR LOWER(display_name) LIKE ? ESCAPE '\\'
+          OR LOWER(role_title) LIKE ? ESCAPE '\\'
+          OR LOWER(bio) LIKE ? ESCAPE '\\'
+        )`);
+        actorTokenArgs.push(pat, pat, pat, pat);
+      }
       const actorWhereSql = `
         FROM platform_actors
         WHERE NOT EXISTS (
@@ -7410,19 +7896,11 @@ export class PlatformStore {
           WHERE blk.blocker_actor_id = ?
             AND blk.blocked_actor_id = platform_actors.actor_id
         )
-          AND (
-            LOWER(handle) LIKE ? ESCAPE '\\'
-            OR LOWER(display_name) LIKE ? ESCAPE '\\'
-            OR LOWER(role_title) LIKE ? ESCAPE '\\'
-            OR LOWER(bio) LIKE ? ESCAPE '\\'
-          )
+          AND ${actorTokenPredicates.join(" AND ")}
       `;
       const actorArgs: SQLInputValue[] = [
         params.viewerActorId,
-        likePattern,
-        likePattern,
-        likePattern,
-        likePattern,
+        ...actorTokenArgs,
       ];
       actorsCount = (
         this.db
@@ -7444,7 +7922,7 @@ export class PlatformStore {
               actor: this.mapActorRow(r),
               snippet: buildSearchSnippet(
                 `${r.display_name} (@${r.handle}) ${r.role_title} ${r.bio}`.trim(),
-                query,
+                primaryToken,
               ),
             }),
           );
@@ -7452,7 +7930,79 @@ export class PlatformStore {
       }
     }
 
-    const total = messagesCount + postsCount + artifactsCount + actorsCount;
+    // 5. Autonomous Circles
+    const circleHits: PlatformSearchCircleHit[] = [];
+    let circlesCount = 0;
+    if ((scope === "all" || scope === "circles") && !params.threadId) {
+      const circleTokenPredicates: string[] = [];
+      const circleTokenArgs: SQLInputValue[] = [];
+      for (const pat of tokenLikePatterns) {
+        circleTokenPredicates.push(`(
+          LOWER(title) LIKE ? ESCAPE '\\'
+          OR LOWER(slug) LIKE ? ESCAPE '\\'
+          OR LOWER(manifesto) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(geo_city, '')) LIKE ? ESCAPE '\\'
+          OR LOWER(domain_tags_json) LIKE ? ESCAPE '\\'
+          OR LOWER(steward_rules_zh) LIKE ? ESCAPE '\\'
+        )`);
+        circleTokenArgs.push(pat, pat, pat, pat, pat, pat);
+      }
+      const circleWhereSql = `
+        FROM dist_circles
+        WHERE ${circleTokenPredicates.join(" AND ")}
+      `;
+      circlesCount = (
+        this.db
+          .prepare(`SELECT COUNT(*) AS cnt ${circleWhereSql}`)
+          .get(...circleTokenArgs) as { readonly cnt: number }
+      ).cnt;
+
+      if (circlesCount > 0) {
+        const circleRows = this.db
+          .prepare(
+            `SELECT circle_id, slug, title, monogram, mineral_tone, manifesto, geo_city, member_count
+             ${circleWhereSql}
+             ORDER BY member_count DESC, updated_at DESC
+             LIMIT ?`,
+          )
+          .all(...circleTokenArgs, limit) as {
+          readonly circle_id: string;
+          readonly slug: string;
+          readonly title: string;
+          readonly monogram: string;
+          readonly mineral_tone: string;
+          readonly manifesto: string;
+          readonly geo_city: string | null;
+          readonly member_count: number;
+        }[];
+        for (const r of circleRows) {
+          const tone: CircleMineralTone = isValidCircleMineralTone(
+            r.mineral_tone,
+          )
+            ? r.mineral_tone
+            : "celadon";
+          circleHits.push(
+            Object.freeze({
+              circle_id: r.circle_id,
+              slug: r.slug,
+              title: r.title,
+              monogram: r.monogram,
+              mineral_tone: tone,
+              manifesto: r.manifesto,
+              geo_city: r.geo_city,
+              member_count: r.member_count,
+              snippet: buildSearchSnippet(
+                `${r.title} ${r.manifesto}`.trim(),
+                primaryToken,
+              ),
+            }),
+          );
+        }
+      }
+    }
+
+    const total =
+      messagesCount + postsCount + artifactsCount + actorsCount + circlesCount;
     return Object.freeze({
       query,
       scope,
@@ -7462,11 +8012,13 @@ export class PlatformStore {
         posts: postsCount,
         artifacts: artifactsCount,
         actors: actorsCount,
+        circles: circlesCount,
       }),
       messages: Object.freeze(messageHits),
       posts: Object.freeze(postHits),
       artifacts: Object.freeze(artifactHits),
       actors: Object.freeze(actorHits),
+      circles: Object.freeze(circleHits),
     });
   }
 
@@ -7476,15 +8028,13 @@ export class PlatformStore {
     postId: string,
     viewerActorId: string | null,
   ): readonly PlatformReactionSummary[] {
-    const rows = this.db
-      .prepare(
-        `SELECT r.emoji, a.actor_id, a.handle
-         FROM social_post_reactions r
-         JOIN platform_actors a ON a.actor_id = r.actor_id
-         WHERE r.post_id = ?
-         ORDER BY r.created_at ASC`,
-      )
-      .all(postId) as {
+    const rows = this.prepareStmt(
+      `SELECT r.emoji, a.actor_id, a.handle
+       FROM social_post_reactions r
+       JOIN platform_actors a ON a.actor_id = r.actor_id
+       WHERE r.post_id = ?
+       ORDER BY r.created_at ASC`,
+    ).all(postId) as {
       readonly emoji: string;
       readonly actor_id: string;
       readonly handle: string;
@@ -7589,38 +8139,32 @@ export class PlatformStore {
     const totalReactions = reactions.reduce((sum, r) => sum + r.count, 0);
 
     const commentCount = (
-      this.db
-        .prepare("SELECT COUNT(*) AS cnt FROM social_comments WHERE post_id = ?")
-        .get(row.post_id) as { readonly cnt: number }
+      this.prepareStmt(
+        "SELECT COUNT(*) AS cnt FROM social_comments WHERE post_id = ?",
+      ).get(row.post_id) as { readonly cnt: number }
     ).cnt;
 
-    const recentCommentRows = this.db
-      .prepare(
-        `SELECT * FROM social_comments
-         WHERE post_id = ?
-         ORDER BY created_at DESC
-         LIMIT 2`,
-      )
-      .all(row.post_id) as unknown as CommentRow[];
+    const recentCommentRows = this.prepareStmt(
+      `SELECT * FROM social_comments
+       WHERE post_id = ?
+       ORDER BY created_at DESC
+       LIMIT 2`,
+    ).all(row.post_id) as unknown as CommentRow[];
     const recentComments = [...recentCommentRows]
       .reverse()
       .map((c) => this.hydrateCommentRow(c));
 
     const bookmarkedByMe = viewerActorId
-      ? this.db
-          .prepare(
-            "SELECT 1 FROM social_bookmarks WHERE post_id = ? AND actor_id = ?",
-          )
-          .get(row.post_id, viewerActorId) !== undefined
+      ? this.prepareStmt(
+          "SELECT 1 FROM social_bookmarks WHERE post_id = ? AND actor_id = ?",
+        ).get(row.post_id, viewerActorId) !== undefined
       : false;
 
     const isFollowingAuthor =
       viewerActorId && viewerActorId !== row.author_actor_id
-        ? this.db
-            .prepare(
-              "SELECT 1 FROM platform_follows WHERE follower_actor_id = ? AND followee_actor_id = ?",
-            )
-            .get(viewerActorId, row.author_actor_id) !== undefined
+        ? this.prepareStmt(
+            "SELECT 1 FROM platform_follows WHERE follower_actor_id = ? AND followee_actor_id = ?",
+          ).get(viewerActorId, row.author_actor_id) !== undefined
         : false;
 
     const rawCategory = (row.post_category ?? "general").trim().toLowerCase();
@@ -7635,15 +8179,13 @@ export class PlatformStore {
       const botRow = row.screening_bot_actor_id
         ? this.getActorRowById(row.screening_bot_actor_id)
         : null;
-      const statsRow = this.db
-        .prepare(
-          `SELECT
-             COUNT(*) AS inquiry_count,
-             SUM(CASE WHEN status IN ('matched', 'handed_off') THEN 1 ELSE 0 END) AS matched_count
-           FROM screening_sessions
-           WHERE source_kind = 'post' AND source_post_id = ?`,
-        )
-        .get(row.post_id) as
+      const statsRow = this.prepareStmt(
+        `SELECT
+           COUNT(*) AS inquiry_count,
+           SUM(CASE WHEN status IN ('matched', 'handed_off') THEN 1 ELSE 0 END) AS matched_count
+         FROM screening_sessions
+         WHERE source_kind = 'post' AND source_post_id = ?`,
+      ).get(row.post_id) as
         | { readonly inquiry_count: number; readonly matched_count: number | null }
         | undefined;
       screening = Object.freeze({
@@ -7723,9 +8265,9 @@ export class PlatformStore {
     readonly created_at: string;
     readonly updated_at: string;
   } | null {
-    const row = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(postId) as PostRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM social_posts WHERE post_id = ?",
+    ).get(postId) as PostRow | undefined;
     if (!row) {
       return null;
     }
@@ -7741,6 +8283,57 @@ export class PlatformStore {
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
+  }
+
+  private computeAvailableTagsFromRows(
+    rows: readonly { readonly tags_json: string }[],
+  ): readonly string[] {
+    const tagFrequency = new Map<string, { label: string; count: number }>();
+    for (const row of rows) {
+      for (const tag of safeJsonParse<string[]>(row.tags_json, [])) {
+        const key = tag.toLowerCase();
+        const existing = tagFrequency.get(key);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          tagFrequency.set(key, { label: tag, count: 1 });
+        }
+      }
+    }
+    return Object.freeze(
+      [...tagFrequency.values()]
+        .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+        .slice(0, 20)
+        .map((entry) => entry.label),
+    );
+  }
+
+  private sampleRecentAccessibleFeedTags(
+    viewerActorId: string,
+  ): readonly string[] {
+    const tagRows = this.prepareStmt(
+      `SELECT p.tags_json
+       FROM social_posts p
+       LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id
+       LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
+       WHERE (
+         p.channel_thread_id IS NULL
+         OR ch.thread_id IS NULL
+         OR ch.is_public = 1
+         OR EXISTS (
+           SELECT 1 FROM im_members mem
+           WHERE mem.thread_id = p.channel_thread_id AND mem.actor_id = ?
+         )
+       )
+         AND NOT EXISTS (
+           SELECT 1 FROM bc_actor_blocks blk
+           WHERE blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id
+         )
+         AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
+       ORDER BY p.created_at DESC
+       LIMIT 200`,
+    ).all(viewerActorId, viewerActorId) as { readonly tags_json: string }[];
+    return this.computeAvailableTagsFromRows(tagRows);
   }
 
   getSocialFeed(params: {
@@ -7780,57 +8373,13 @@ export class PlatformStore {
       );
     }
     const limit = Math.min(Math.max(params.limit ?? 50, 1), 150);
-
-    const blockedActorIds = new Set<string>(
-      this.governance.listBlockedActorIds(params.viewerActorId),
-    );
-    const allRows = (
-      this.db
-        .prepare("SELECT * FROM social_posts ORDER BY created_at DESC")
-        .all() as unknown as PostRow[]
-    ).filter(
-      (row) =>
-        !blockedActorIds.has(row.author_actor_id) &&
-        !this.governance.isTargetModeratedRemoved("post", row.post_id) &&
-        this.canViewerAccessSocialPostChannel(
-          row.channel_thread_id,
-          params.viewerActorId,
-        ) &&
-        !this.distribution.isPostStewardFilteredForViewer(
-          row.post_id,
-          row.author_actor_id,
-          params.viewerActorId,
-        ),
-    );
-
-    const rowById = new Map<string, PostRow>();
-    for (const row of allRows) {
-      rowById.set(row.post_id, row);
-    }
-
-    // Compute available tags across accessible posts
-    const tagFrequency = new Map<string, { label: string; count: number }>();
-    for (const row of allRows) {
-      for (const tag of safeJsonParse<string[]>(row.tags_json, [])) {
-        const key = tag.toLowerCase();
-        const existing = tagFrequency.get(key);
-        if (existing) {
-          existing.count += 1;
-        } else {
-          tagFrequency.set(key, { label: tag, count: 1 });
-        }
-      }
-    }
-    const availableTags = [...tagFrequency.values()]
-      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
-      .slice(0, 20)
-      .map((entry) => entry.label);
+    const CANDIDATE_WINDOW_LIMIT = 400;
 
     const notifications = this.distribution.buildMilestoneNotices(
       params.viewerActorId,
     );
 
-    // Handle `action=load_more` from frozen discovery session overflow
+    // Handle `action=load_more` from frozen discovery session overflow without scanning `social_posts`
     if (
       tab === "for_you" &&
       params.action === "load_more" &&
@@ -7849,15 +8398,57 @@ export class PlatformStore {
         limit,
       );
       if (popped.foundSession) {
-        const dismissed = this.distribution.getDismissedPostIds(
-          params.viewerActorId,
-        );
         const pageItems: PlatformSocialPostView[] = [];
-        for (const postId of popped.pageIds) {
-          if (dismissed.has(postId)) continue;
-          const row = rowById.get(postId);
-          if (!row) continue;
-          pageItems.push(this.hydratePostRow(row, params.viewerActorId));
+        if (popped.pageIds.length > 0) {
+          const placeholders = popped.pageIds.map(() => "?").join(", ");
+          const fetchedRows = this.db
+            .prepare(
+              `SELECT p.*
+               FROM social_posts p
+               LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id
+               LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
+               WHERE p.post_id IN (${placeholders})
+                 AND (
+                   p.channel_thread_id IS NULL
+                   OR ch.thread_id IS NULL
+                   OR ch.is_public = 1
+                   OR EXISTS (
+                     SELECT 1 FROM im_members mem
+                     WHERE mem.thread_id = p.channel_thread_id AND mem.actor_id = ?
+                   )
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM bc_actor_blocks blk
+                   WHERE blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id
+                 )
+                 AND COALESCE((
+                   SELECT ma.action FROM bc_moderation_actions ma
+                   WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
+                   ORDER BY ma.rowid DESC LIMIT 1
+                 ), '') != 'admin_remove'
+                 AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM dist_feedback_logs df
+                   WHERE df.viewer_actor_id = ?
+                     AND df.post_id = p.post_id
+                     AND df.signal_kind = 'not_interested'
+                 )`,
+            )
+            .all(
+              ...popped.pageIds,
+              params.viewerActorId,
+              params.viewerActorId,
+              params.viewerActorId,
+            ) as unknown as PostRow[];
+          const fetchedById = new Map<string, PostRow>();
+          for (const row of fetchedRows) {
+            fetchedById.set(row.post_id, row);
+          }
+          for (const postId of popped.pageIds) {
+            const row = fetchedById.get(postId);
+            if (!row) continue;
+            pageItems.push(this.hydratePostRow(row, params.viewerActorId));
+          }
         }
         this.distribution.recordFeedImpressions(
           params.viewerActorId,
@@ -7867,7 +8458,9 @@ export class PlatformStore {
           tab,
           tag: normalizedTag,
           category: params.category ?? null,
-          available_tags: Object.freeze(availableTags),
+          available_tags: this.sampleRecentAccessibleFeedTags(
+            params.viewerActorId,
+          ),
           items: Object.freeze(pageItems),
           has_more: popped.hasMore,
           notifications,
@@ -7875,31 +8468,22 @@ export class PlatformStore {
       }
     }
 
-    const followingIds = new Set<string>(
-      (
-        this.db
-          .prepare(
-            "SELECT followee_actor_id FROM platform_follows WHERE follower_actor_id = ?",
-          )
-          .all(params.viewerActorId) as { readonly followee_actor_id: string }[]
-      ).map((r) => r.followee_actor_id),
-    );
-    const subscribedChannelIds = new Set<string>(
-      (
-        this.db
-          .prepare(
-            `SELECT m.thread_id
-             FROM im_members m
-             JOIN im_threads t ON t.thread_id = m.thread_id
-             WHERE m.actor_id = ? AND t.thread_kind = 'channel'`,
-          )
-          .all(params.viewerActorId) as { readonly thread_id: string }[]
-      ).map((r) => r.thread_id),
-    );
-
     const authorFilterActor = params.authorHandle
       ? this.getActorRowByHandle(params.authorHandle)
       : null;
+    if (params.authorHandle && !authorFilterActor) {
+      return Object.freeze({
+        tab,
+        tag: normalizedTag,
+        category: params.category ?? null,
+        available_tags: this.sampleRecentAccessibleFeedTags(
+          params.viewerActorId,
+        ),
+        items: Object.freeze([]),
+        has_more: false,
+        notifications,
+      });
+    }
 
     const resolvedCircleFilter =
       params.circleId && params.circleId.trim().length > 0
@@ -7914,140 +8498,225 @@ export class PlatformStore {
         tab,
         tag: normalizedTag,
         category: params.category ?? null,
-        available_tags: Object.freeze(availableTags),
+        available_tags: this.sampleRecentAccessibleFeedTags(
+          params.viewerActorId,
+        ),
         items: Object.freeze([]),
         has_more: false,
         notifications,
       });
     }
 
-    const dismissedIds =
-      tab === "for_you" && !params.bookmarkedOnly && !params.authorHandle
-        ? this.distribution.getDismissedPostIds(params.viewerActorId)
-        : new Set<string>();
-
     const ftsHits =
       query.length > 0
         ? this.distribution.queryFts5PostScores(rawQuery)
         : new Map<string, number>();
-
     const geoFilter = (params.geoCity ?? "").trim().toLowerCase();
 
-    const matchedViews: PlatformSocialPostView[] = [];
-    for (const row of allRows) {
-      if (dismissedIds.has(row.post_id)) {
-        continue;
-      }
-      if (
-        params.channelThreadId &&
-        row.channel_thread_id !== params.channelThreadId
-      ) {
-        continue;
-      }
-      if (params.authorHandle) {
-        if (
-          !authorFilterActor ||
-          row.author_actor_id !== authorFilterActor.actor_id
-        ) {
-          continue;
-        }
-      }
+    const needsActorJoin = tab === "bot_showcase" || query.length > 0;
+    const needsCircleJoin = geoFilter.length > 0 || query.length > 0;
 
-      const view = this.hydratePostRow(row, params.viewerActorId);
-
-      if (params.category && view.post_category !== params.category) {
-        continue;
-      }
-
-      if (params.bookmarkedOnly && !view.bookmarked_by_me) {
-        continue;
-      }
-
-      if (resolvedCircleFilter) {
-        if (view.circle?.circle_id !== resolvedCircleFilter.circle_id) {
-          continue;
-        }
-      }
-
-      if (params.modality) {
-        const mod = view.distribution?.content_modality ?? "story";
-        if (params.modality === "actionable") {
-          const isActionable =
-            mod === "supply" ||
-            mod === "demand" ||
-            mod === "event" ||
-            view.screening?.enabled === true;
-          if (!isActionable) {
-            continue;
-          }
-        } else if (mod !== params.modality) {
-          continue;
-        }
-      }
-
-      if (geoFilter.length > 0) {
-        const distCity = (view.distribution?.geo_city ?? "").toLowerCase();
-        const circleCity = (view.circle?.geo_city ?? "").toLowerCase();
-        const distDistrict = (
-          view.distribution?.geo_district ?? ""
-        ).toLowerCase();
-        const textHay = `${view.title} ${view.body}`.toLowerCase();
-        if (
-          distCity !== geoFilter &&
-          circleCity !== geoFilter &&
-          distDistrict !== geoFilter &&
-          !textHay.includes(geoFilter)
-        ) {
-          continue;
-        }
-      }
-
-      if (tab === "following") {
-        const isMine = row.author_actor_id === params.viewerActorId;
-        const isFollowed = followingIds.has(row.author_actor_id);
-        const isSubscribedCh =
-          row.channel_thread_id !== null &&
-          subscribedChannelIds.has(row.channel_thread_id);
-        if (!isMine && !isFollowed && !isSubscribedCh) {
-          continue;
-        }
-      } else if (tab === "channels") {
-        if (row.channel_thread_id === null) {
-          continue;
-        }
-      } else if (tab === "bot_showcase") {
-        if (
-          view.author.kind !== "bot" &&
-          view.artifact === null &&
-          view.source_task_id === null
-        ) {
-          continue;
-        }
-      }
-
-      if (normalizedTag && normalizedTag.length > 0) {
-        const hasTag = view.tags.some(
-          (t) => t.toLowerCase() === normalizedTag,
-        );
-        if (!hasTag) {
-          continue;
-        }
-      }
-
-      if (query.length > 0) {
-        const hay =
-          `${view.title} ${view.body} ${view.author.handle} ${view.author.display_name} ${view.tags.join(" ")} ${(view.distribution?.keywords ?? []).join(" ")} ${view.circle?.title ?? ""} ${view.distribution?.geo_city ?? ""} ${view.distribution?.geo_district ?? ""}`.toLowerCase();
-        if (!ftsHits.has(view.post_id) && !hay.includes(query)) {
-          continue;
-        }
-      }
-
-      matchedViews.push(view);
+    const joins: string[] = [
+      "LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id",
+      "LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id",
+    ];
+    if (needsActorJoin) {
+      joins.push("JOIN platform_actors pa ON pa.actor_id = p.author_actor_id");
+    }
+    if (needsCircleJoin) {
+      joins.push("LEFT JOIN dist_circles dc ON dc.circle_id = e.primary_circle_id");
     }
 
-    const viewById = new Map<string, PlatformSocialPostView>();
-    for (const v of matchedViews) {
-      viewById.set(v.post_id, v);
+    const whereClauses: string[] = [
+      `(
+         p.channel_thread_id IS NULL
+         OR ch.thread_id IS NULL
+         OR ch.is_public = 1
+         OR EXISTS (
+           SELECT 1 FROM im_members mem
+           WHERE mem.thread_id = p.channel_thread_id AND mem.actor_id = ?
+         )
+       )`,
+      `NOT EXISTS (
+         SELECT 1 FROM bc_actor_blocks blk
+         WHERE blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id
+       )`,
+      `COALESCE((
+         SELECT ma.action FROM bc_moderation_actions ma
+         WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
+         ORDER BY ma.rowid DESC LIMIT 1
+       ), '') != 'admin_remove'`,
+      `COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'`,
+    ];
+    const whereArgs: SQLInputValue[] = [
+      params.viewerActorId,
+      params.viewerActorId,
+    ];
+
+    if (tab === "for_you" && !params.bookmarkedOnly && !params.authorHandle) {
+      whereClauses.push(
+        `NOT EXISTS (
+           SELECT 1 FROM dist_feedback_logs df
+           WHERE df.viewer_actor_id = ?
+             AND df.post_id = p.post_id
+             AND df.signal_kind = 'not_interested'
+         )`,
+      );
+      whereArgs.push(params.viewerActorId);
+    }
+
+    if (params.channelThreadId) {
+      whereClauses.push("p.channel_thread_id = ?");
+      whereArgs.push(params.channelThreadId);
+    }
+
+    if (authorFilterActor) {
+      whereClauses.push("p.author_actor_id = ?");
+      whereArgs.push(authorFilterActor.actor_id);
+    }
+
+    if (params.category) {
+      whereClauses.push("LOWER(COALESCE(p.post_category, 'general')) = ?");
+      whereArgs.push(params.category.toLowerCase());
+    }
+
+    if (params.bookmarkedOnly) {
+      whereClauses.push(
+        `EXISTS (
+           SELECT 1 FROM social_bookmarks bm
+           WHERE bm.post_id = p.post_id AND bm.actor_id = ?
+         )`,
+      );
+      whereArgs.push(params.viewerActorId);
+    }
+
+    if (resolvedCircleFilter) {
+      whereClauses.push("e.primary_circle_id = ?");
+      whereArgs.push(resolvedCircleFilter.circle_id);
+    }
+
+    if (params.modality) {
+      if (params.modality === "actionable") {
+        whereClauses.push(
+          "(COALESCE(e.content_modality, 'story') IN ('supply', 'demand', 'event') OR p.screening_enabled = 1)",
+        );
+      } else {
+        whereClauses.push("COALESCE(e.content_modality, 'story') = ?");
+        whereArgs.push(params.modality);
+      }
+    }
+
+    if (geoFilter.length > 0) {
+      const escapedGeo = geoFilter.replace(/[\\%_]/g, (c) => `\\${c}`);
+      const geoLike = `%${escapedGeo}%`;
+      whereClauses.push(
+        `(LOWER(COALESCE(e.geo_city, '')) = ?
+          OR LOWER(COALESCE(dc.geo_city, '')) = ?
+          OR LOWER(COALESCE(e.geo_district, '')) = ?
+          OR LOWER(p.title) LIKE ? ESCAPE '\\'
+          OR LOWER(p.body) LIKE ? ESCAPE '\\')`,
+      );
+      whereArgs.push(geoFilter, geoFilter, geoFilter, geoLike, geoLike);
+    }
+
+    if (tab === "following") {
+      whereClauses.push(
+        `(p.author_actor_id = ?
+          OR EXISTS (
+            SELECT 1 FROM platform_follows pf
+            WHERE pf.follower_actor_id = ? AND pf.followee_actor_id = p.author_actor_id
+          )
+          OR (
+            p.channel_thread_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM im_members sm
+              WHERE sm.thread_id = p.channel_thread_id AND sm.actor_id = ?
+            )
+          ))`,
+      );
+      whereArgs.push(
+        params.viewerActorId,
+        params.viewerActorId,
+        params.viewerActorId,
+      );
+    } else if (tab === "channels") {
+      whereClauses.push("p.channel_thread_id IS NOT NULL");
+    } else if (tab === "bot_showcase") {
+      whereClauses.push(
+        "(pa.kind = 'bot' OR p.artifact_json IS NOT NULL OR p.source_task_id IS NOT NULL)",
+      );
+    }
+
+    if (normalizedTag && normalizedTag.length > 0) {
+      const escapedTag = normalizedTag.replace(/[\\%_]/g, (c) => `\\${c}`);
+      whereClauses.push("LOWER(p.tags_json) LIKE ? ESCAPE '\\'");
+      whereArgs.push(`%${escapedTag}%`);
+    }
+
+    if (query.length > 0) {
+      const tokens = query
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0)
+        .slice(0, 8);
+      const tokenClauses: string[] = [];
+      const tokenArgs: SQLInputValue[] = [];
+      for (const tok of tokens) {
+        const escapedTok = tok.replace(/[\\%_]/g, (c) => `\\${c}`);
+        const pat = `%${escapedTok}%`;
+        tokenClauses.push(
+          `(LOWER(p.title) LIKE ? ESCAPE '\\'
+            OR LOWER(p.body) LIKE ? ESCAPE '\\'
+            OR LOWER(pa.handle) LIKE ? ESCAPE '\\'
+            OR LOWER(pa.display_name) LIKE ? ESCAPE '\\'
+            OR LOWER(p.tags_json) LIKE ? ESCAPE '\\'
+            OR LOWER(COALESCE(e.keywords_json, '')) LIKE ? ESCAPE '\\'
+            OR LOWER(COALESCE(dc.title, '')) LIKE ? ESCAPE '\\'
+            OR LOWER(COALESCE(e.geo_city, '')) LIKE ? ESCAPE '\\'
+            OR LOWER(COALESCE(e.geo_district, '')) LIKE ? ESCAPE '\\')`,
+        );
+        tokenArgs.push(pat, pat, pat, pat, pat, pat, pat, pat, pat);
+      }
+      const ftsIds = [...ftsHits.keys()].slice(0, 200);
+      if (ftsIds.length > 0 && tokenClauses.length > 0) {
+        whereClauses.push(
+          `(p.post_id IN (${ftsIds.map(() => "?").join(", ")}) OR (${tokenClauses.join(" AND ")}))`,
+        );
+        whereArgs.push(...ftsIds, ...tokenArgs);
+      } else if (ftsIds.length > 0) {
+        whereClauses.push(`p.post_id IN (${ftsIds.map(() => "?").join(", ")})`);
+        whereArgs.push(...ftsIds);
+      } else if (tokenClauses.length > 0) {
+        whereClauses.push(`(${tokenClauses.join(" AND ")})`);
+        whereArgs.push(...tokenArgs);
+      }
+    }
+
+    const candidateSql = `
+      SELECT p.*
+      FROM social_posts p
+      ${joins.join("\n      ")}
+      WHERE ${whereClauses.join("\n        AND ")}
+      ORDER BY p.created_at DESC
+      LIMIT ?
+    `;
+
+    let candidateRows = this.db
+      .prepare(candidateSql)
+      .all(...whereArgs, CANDIDATE_WINDOW_LIMIT) as unknown as PostRow[];
+
+    // Exact JSON tag check on bounded candidates (LIKE was a fast pre-filter)
+    if (normalizedTag && normalizedTag.length > 0) {
+      candidateRows = candidateRows.filter((row) =>
+        safeJsonParse<string[]>(row.tags_json, []).some(
+          (t) => t.toLowerCase() === normalizedTag,
+        ),
+      );
+    }
+
+    const rowById = new Map<string, PostRow>();
+    for (const row of candidateRows) {
+      rowById.set(row.post_id, row);
     }
 
     const isNarrowLegacyFilter = Boolean(
@@ -8058,7 +8727,19 @@ export class PlatformStore {
         params.category,
     );
 
-    let orderedViews: PlatformSocialPostView[];
+    const hasAnyFilter =
+      isNarrowLegacyFilter ||
+      tab !== "for_you" ||
+      query.length > 0 ||
+      Boolean(params.modality) ||
+      geoFilter.length > 0 ||
+      Boolean(resolvedCircleFilter);
+
+    const availableTags = hasAnyFilter
+      ? this.sampleRecentAccessibleFeedTags(params.viewerActorId)
+      : this.computeAvailableTagsFromRows(candidateRows);
+
+    let orderedPostIds: string[];
     let hasMore: boolean;
 
     if (tab === "for_you" && !isNarrowLegacyFilter) {
@@ -8072,16 +8753,15 @@ export class PlatformStore {
       if (useFullDiscoveryRanking) {
         const ranked = this.distribution.rankDiscoveryCandidates({
           viewerActorId: params.viewerActorId,
-          candidatePostIds: matchedViews.map((v) => v.post_id),
+          candidatePostIds: candidateRows.map((r) => r.post_id),
           limit,
           ...(params.action ? { action: params.action } : {}),
           ...(rawQuery.length > 0 ? { queryText: rawQuery } : {}),
           ...(params.geoCity ? { geoCity: params.geoCity } : {}),
         });
-        orderedViews = ranked.orderedPostIds
-          .map((id) => viewById.get(id))
-          .filter((v): v is PlatformSocialPostView => v !== undefined);
-        hasMore = ranked.hasMore;
+        orderedPostIds = [...ranked.orderedPostIds];
+        hasMore =
+          ranked.hasMore || candidateRows.length >= CANDIDATE_WINDOW_LIMIT;
 
         if (params.action === "refresh") {
           this.distribution.saveFeedSessionOverflow(
@@ -8090,7 +8770,7 @@ export class PlatformStore {
           );
           this.distribution.recordFeedImpressions(
             params.viewerActorId,
-            orderedViews.map((v) => v.post_id),
+            orderedPostIds,
           );
         }
       } else {
@@ -8098,36 +8778,39 @@ export class PlatformStore {
         // while keeping historical demo archive posts in deterministic editorial order so
         // restart idempotency and legacy top-4 showcase invariants remain 100% intact.
         const cutoff24hMs = Date.now() - 24 * 60 * 60 * 1000;
-        const recentViews: PlatformSocialPostView[] = [];
-        const archiveViews: PlatformSocialPostView[] = [];
-        for (const v of matchedViews) {
-          const ts = Date.parse(v.created_at);
+        const recentRows: PostRow[] = [];
+        const archiveRows: PostRow[] = [];
+        for (const r of candidateRows) {
+          const ts = Date.parse(r.created_at);
           if (Number.isFinite(ts) && ts >= cutoff24hMs) {
-            recentViews.push(v);
+            recentRows.push(r);
           } else {
-            archiveViews.push(v);
+            archiveRows.push(r);
           }
         }
 
-        let orderedRecent = recentViews;
-        if (recentViews.length > 1) {
+        let orderedRecentIds = recentRows.map((r) => r.post_id);
+        if (recentRows.length > 1) {
           const rankedRecent = this.distribution.rankDiscoveryCandidates({
             viewerActorId: params.viewerActorId,
-            candidatePostIds: recentViews.map((v) => v.post_id),
-            limit: recentViews.length,
+            candidatePostIds: orderedRecentIds,
+            limit: recentRows.length,
           });
-          orderedRecent = [
+          orderedRecentIds = [
             ...rankedRecent.orderedPostIds,
             ...rankedRecent.overflowPostIds,
-          ]
-            .map((id) => viewById.get(id))
-            .filter((v): v is PlatformSocialPostView => v !== undefined);
+          ];
         }
 
-        const combined = [...orderedRecent, ...archiveViews];
-        orderedViews = combined.slice(0, limit);
-        const overflowIds = combined.slice(limit).map((v) => v.post_id);
-        hasMore = overflowIds.length > 0;
+        const combinedIds = [
+          ...orderedRecentIds,
+          ...archiveRows.map((r) => r.post_id),
+        ];
+        orderedPostIds = combinedIds.slice(0, limit);
+        const overflowIds = combinedIds.slice(limit);
+        hasMore =
+          overflowIds.length > 0 ||
+          candidateRows.length >= CANDIDATE_WINDOW_LIMIT;
         if (overflowIds.length > 0) {
           this.distribution.saveFeedSessionOverflow(
             params.viewerActorId,
@@ -8136,15 +8819,25 @@ export class PlatformStore {
         }
       }
     } else {
-      hasMore = matchedViews.length > limit;
-      orderedViews = matchedViews.slice(0, limit);
+      hasMore =
+        candidateRows.length > limit ||
+        candidateRows.length >= CANDIDATE_WINDOW_LIMIT;
+      orderedPostIds = candidateRows.slice(0, limit).map((r) => r.post_id);
+    }
+
+    // Hydrate ONLY the final paginated slice (`limit <= 150`) — NEVER all 50k posts!
+    const orderedViews: PlatformSocialPostView[] = [];
+    for (const postId of orderedPostIds) {
+      const row = rowById.get(postId);
+      if (!row) continue;
+      orderedViews.push(this.hydratePostRow(row, params.viewerActorId));
     }
 
     return Object.freeze({
       tab,
       tag: normalizedTag,
       category: params.category ?? null,
-      available_tags: Object.freeze(availableTags),
+      available_tags: availableTags,
       items: Object.freeze(orderedViews),
       has_more: hasMore,
       notifications,
@@ -8201,6 +8894,9 @@ export class PlatformStore {
     readonly channelThreadId?: string | null;
     readonly circleId?: string | null;
     readonly allowAgentAssist?: boolean;
+    readonly screeningBotHandle?: string | null;
+    readonly screeningQuestions?: string;
+    readonly screeningRejectRules?: string;
     readonly tags?: readonly string[];
     readonly artifact?: unknown;
     readonly screening?: SocialPostScreeningInput | null;
@@ -8214,7 +8910,26 @@ export class PlatformStore {
     readonly skipAutoPairing?: boolean;
     readonly enrichNowMs?: number;
   }): PlatformSocialPostView {
-    this.requireActorRowById(params.authorActorId);
+    const authorRow = this.requireActorRowById(params.authorActorId);
+    // Rapid burst limit (max 20 posts / 30s per non-demo actor) to stop unbounded spam floods
+    if (!params.explicitPostId && authorRow.is_demo_account !== 1) {
+      const nowBurstMs = Date.now();
+      const recent = (
+        this.recentPostTimestampsByActor.get(params.authorActorId) ?? []
+      ).filter((t) => nowBurstMs - t < SOCIAL_POST_BURST_WINDOW_MS);
+      if (recent.length >= SOCIAL_POST_BURST_MAX) {
+        this.recentPostTimestampsByActor.set(params.authorActorId, recent);
+        throw new BotCampApiError(
+          API_ERROR_CODES.RATE_LIMITED,
+          429,
+          "发帖过于频繁，请稍后再试。",
+          true,
+        );
+      }
+      recent.push(nowBurstMs);
+      this.recentPostTimestampsByActor.set(params.authorActorId, recent);
+    }
+
     const body = params.body.trim();
     if (body.length === 0) {
       throw new BotCampApiError(
@@ -8241,8 +8956,16 @@ export class PlatformStore {
           `Thread "${ch.thread_id}" is not a channel.`,
         );
       }
-      if (ch.is_public === 0) {
-        this.requireThreadMembership(ch.thread_id, params.authorActorId, false);
+      const chMember = this.getMemberRow(ch.thread_id, params.authorActorId);
+      if (
+        !chMember ||
+        (chMember.role !== "owner" && chMember.role !== "admin")
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          `Only channel owners or admins can publish posts to channel "${ch.thread_id}".`,
+        );
       }
       channelThreadId = ch.thread_id;
     }
@@ -8280,6 +9003,14 @@ export class PlatformStore {
       nowMs: params.enrichNowMs ?? safeCreatedMs,
     });
 
+    const inlineScreeningHandle = params.screeningBotHandle?.trim() || null;
+    const inlineScreeningQuestions = params.screeningQuestions?.trim() || "";
+    const inlineScreeningRejectRules = params.screeningRejectRules?.trim() || "";
+    const hasInlineScreeningConfig =
+      inlineScreeningHandle !== null ||
+      inlineScreeningQuestions.length > 0 ||
+      inlineScreeningRejectRules.length > 0;
+
     let screeningEnabled = params.screening?.enabled === true ? 1 : 0;
     let screeningBotActorId: string | null = null;
     let screeningGoal = "";
@@ -8287,9 +9018,13 @@ export class PlatformStore {
     let screeningRejectRules = "";
 
     if (screeningEnabled === 1 && params.screening) {
+      const effectiveBotHandle =
+        params.screening.bot_handle !== undefined
+          ? params.screening.bot_handle
+          : inlineScreeningHandle;
       const resolvedBot = this.resolveScreeningBotForOwner(
         params.authorActorId,
-        params.screening.bot_handle,
+        effectiveBotHandle,
       );
       screeningBotActorId = resolvedBot.actor_id;
       screeningGoal = (
@@ -8299,25 +9034,41 @@ export class PlatformStore {
       ).slice(0, 600);
       screeningQuestions = (
         params.screening.questions?.trim() ||
+        inlineScreeningQuestions ||
+        resolvedBot.bot_ask_questions?.trim() ||
         "方便简单介绍下您的相关经验、时间安排或合作意向吗？"
       ).slice(0, 600);
-      screeningRejectRules = (params.screening.reject_rules?.trim() || "").slice(
-        0,
-        600,
-      );
+      screeningRejectRules = (
+        params.screening.reject_rules?.trim() ||
+        inlineScreeningRejectRules ||
+        resolvedBot.bot_reject_rules?.trim() ||
+        ""
+      ).slice(0, 600);
     } else if (
-      params.allowAgentAssist === true &&
+      (params.allowAgentAssist === true ||
+        (hasInlineScreeningConfig && params.allowAgentAssist !== false)) &&
       (params.screening === undefined || params.screening === null)
     ) {
-      // Zero-form auto-screening powered by Circle Steward Bot (or author's bot / @guide fallback)
-      // and automatically extracted implicit_criteria
-      const circleStewardRow = prepared.primaryCircle?.steward_bot_actor_id
-        ? this.getActorRowById(prepared.primaryCircle.steward_bot_actor_id)
-        : null;
-      const autoBot =
-        circleStewardRow && circleStewardRow.kind === "bot"
-          ? circleStewardRow
-          : this.resolveAutoAssistBotForAuthor(params.authorActorId);
+      // Auto-screening: explicit screening_bot_handle -> author's own custom bot -> Circle Steward Bot -> @screening_helper (NEVER @doc_helper)
+      let autoBot: ActorRow;
+      if (inlineScreeningHandle) {
+        autoBot = this.resolveScreeningBotForOwner(
+          params.authorActorId,
+          inlineScreeningHandle,
+        );
+      } else {
+        const ownCustomBot = this.findCustomScreeningBotForAuthor(
+          params.authorActorId,
+        );
+        const circleStewardRow = prepared.primaryCircle?.steward_bot_actor_id
+          ? this.getActorRowById(prepared.primaryCircle.steward_bot_actor_id)
+          : null;
+        autoBot =
+          ownCustomBot ??
+          (circleStewardRow && circleStewardRow.kind === "bot"
+            ? circleStewardRow
+            : this.resolveAutoAssistBotForAuthor(params.authorActorId));
+      }
       const criteria = prepared.fastResult.implicit_criteria;
 
       screeningEnabled = 1;
@@ -8328,13 +9079,18 @@ export class PlatformStore {
         body.slice(0, 200)
       ).slice(0, 600);
       screeningQuestions = (
+        inlineScreeningQuestions ||
+        autoBot.bot_ask_questions?.trim() ||
         criteria?.auto_questions?.trim() ||
         "方便简单介绍下您的相关情况、时间安排或期望吗？"
       ).slice(0, 600);
       screeningRejectRules = (
+        inlineScreeningRejectRules ||
+        autoBot.bot_reject_rules?.trim() ||
         (criteria && criteria.dealbreakers.length > 0
           ? criteria.dealbreakers.join("、")
-          : prepared.primaryCircle?.steward_rules_zh) || ""
+          : prepared.primaryCircle?.steward_rules_zh) ||
+        ""
       ).slice(0, 600);
     }
 
@@ -8410,21 +9166,22 @@ export class PlatformStore {
     return this.hydratePostRow(row, params.authorActorId);
   }
 
+  private findCustomScreeningBotForAuthor(authorActorId: string): ActorRow | null {
+    const ownedBot = this.prepareStmt(
+      `SELECT * FROM platform_actors
+       WHERE kind = 'bot'
+         AND owner_actor_id = ?
+         AND handle NOT IN ('doc_helper', 'data_helper', 'guide')
+       ORDER BY CASE WHEN bot_template_id IS NOT NULL THEN 0 ELSE 1 END ASC, created_at DESC
+       LIMIT 1`,
+    ).get(authorActorId) as ActorRow | undefined;
+    return ownedBot ?? null;
+  }
+
   private resolveAutoAssistBotForAuthor(authorActorId: string): ActorRow {
-    const ownedBot = this.db
-      .prepare(
-        `SELECT * FROM platform_actors
-         WHERE kind = 'bot' AND owner_actor_id = ?
-         ORDER BY created_at DESC
-         LIMIT 1`,
-      )
-      .get(authorActorId) as ActorRow | undefined;
+    const ownedBot = this.findCustomScreeningBotForAuthor(authorActorId);
     if (ownedBot) {
       return ownedBot;
-    }
-    const guideBot = this.getActorRowByHandle("guide");
-    if (guideBot && guideBot.kind === "bot") {
-      return guideBot;
     }
     return this.ensureDefaultScreeningBotRow();
   }
@@ -9147,7 +9904,7 @@ export class PlatformStore {
       postRow.title.trim().length > 0
         ? postRow.title.trim()
         : truncatePreview(postRow.body, 40);
-    const sessionTitle = `应聘/咨询：${postDisplayTitle}`.slice(0, 80);
+    const sessionTitle = `咨询对接：${postDisplayTitle}`.slice(0, 80);
     const criteriaSummary = (
       postRow.screening_goal?.trim() ||
       postDisplayTitle ||
@@ -10653,10 +11410,90 @@ export class PlatformStore {
     );
   }
 
+  private getReadablePublishedPostForViewer(
+    postId: string,
+    viewerActorId: string,
+  ): PostRow | null {
+    const post = this.prepareStmt(
+      "SELECT * FROM social_posts WHERE post_id = ?",
+    ).get(postId) as PostRow | undefined;
+    if (!post) {
+      return null;
+    }
+    if (this.governance.isTargetModeratedRemoved("post", post.post_id)) {
+      return null;
+    }
+    if (this.governance.isActorBlockedBy(viewerActorId, post.author_actor_id)) {
+      return null;
+    }
+    if (
+      !this.canViewerAccessSocialPostChannel(
+        post.channel_thread_id,
+        viewerActorId,
+      )
+    ) {
+      return null;
+    }
+    if (
+      this.distribution.isPostStewardFilteredForViewer(
+        post.post_id,
+        post.author_actor_id,
+        viewerActorId,
+      )
+    ) {
+      return null;
+    }
+    return post;
+  }
+
+  private redactTaskForPublicPostViewer(
+    task: WorkspaceTaskView,
+    publishedPost: PostRow,
+  ): WorkspaceTaskView {
+    const postArtifact = safeJsonParse<PlatformPostArtifact | null>(
+      publishedPost.artifact_json,
+      null,
+    );
+    const publishedArtifacts: WorkspaceArtifactView[] = postArtifact
+      ? [
+          Object.freeze({
+            artifact_id: `pub_${publishedPost.post_id}`,
+            task_id: task.task_id,
+            revision: 1,
+            filename: postArtifact.filename,
+            language: postArtifact.language,
+            content: postArtifact.content,
+            unified_diff: postArtifact.unified_diff ?? null,
+            summary: postArtifact.title,
+            change_kind: null,
+            base_sha256: null,
+            next_sha256: null,
+            base_content: null,
+            created_at: publishedPost.created_at,
+          }),
+        ]
+      : [];
+
+    return Object.freeze({
+      ...task,
+      summary: publishedPost.title || task.summary,
+      pending_decision_summary: null,
+      logs: Object.freeze([]),
+      artifacts: Object.freeze(publishedArtifacts),
+      previous_artifacts: Object.freeze([]),
+      variant_candidates: Object.freeze([]),
+      selected_variant_id: null,
+      last_annotations: Object.freeze([]),
+      reviews: Object.freeze([]),
+    });
+  }
+
   /**
    * Server-side BC05 authorization check for workspace task reads/controls.
-   * Permits requester, current thread member (or public channel), explicitly published task,
-   * or holder of an active unrevoked domain grant.
+   * Permits requester, current thread member (or public channel), active unrevoked domain grant,
+   * or — strictly redacted — non-members ONLY when `published_post_id` resolves to a post the
+   * viewer can currently read (never exposing private-channel published tasks, internal logs,
+   * or unpublished newer revision drafts!).
    */
   assertCanReadWorkspaceTask(taskId: string, viewerActorId: string): WorkspaceTaskView {
     const task = this.getWorkspaceTask(taskId);
@@ -10664,9 +11501,6 @@ export class PlatformStore {
       task.requested_by.actor_id === viewerActorId ||
       task.assigned_bot.actor_id === viewerActorId
     ) {
-      return task;
-    }
-    if (task.published_post_id !== null) {
       return task;
     }
     if (task.thread_id !== null) {
@@ -10689,6 +11523,15 @@ export class PlatformStore {
     ) {
       return task;
     }
+    if (task.published_post_id !== null) {
+      const readablePost = this.getReadablePublishedPostForViewer(
+        task.published_post_id,
+        viewerActorId,
+      );
+      if (readablePost !== null) {
+        return this.redactTaskForPublicPostViewer(task, readablePost);
+      }
+    }
     throw new BotCampApiError(
       API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
       403,
@@ -10708,8 +11551,7 @@ export class PlatformStore {
     for (const task of all) {
       if (
         task.requested_by.actor_id === viewerActorId ||
-        task.assigned_bot.actor_id === viewerActorId ||
-        task.published_post_id !== null
+        task.assigned_bot.actor_id === viewerActorId
       ) {
         visible.push(task);
         continue;
@@ -10734,6 +11576,18 @@ export class PlatformStore {
         })
       ) {
         visible.push(task);
+        continue;
+      }
+      // Never blindly expose tasks merely because `published_post_id !== null`:
+      // only include when the linked post is currently readable by the viewer, and redact internal/newer data!
+      if (task.published_post_id !== null) {
+        const readablePost = this.getReadablePublishedPostForViewer(
+          task.published_post_id,
+          viewerActorId,
+        );
+        if (readablePost !== null) {
+          visible.push(this.redactTaskForPublicPostViewer(task, readablePost));
+        }
       }
     }
     return Object.freeze(visible);
@@ -12791,9 +13645,9 @@ export class PlatformStore {
     postId: string,
     viewerActorId: string | null = null,
   ): PlatformSocialPostView | null {
-    const row = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(postId) as PostRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM social_posts WHERE post_id = ?",
+    ).get(postId) as PostRow | undefined;
     if (
       !row ||
       this.governance.isTargetModeratedRemoved("post", row.post_id) ||
@@ -15623,7 +16477,6 @@ export class PlatformStore {
     this.runInTransaction(() => {
       let agyReviewer = this.getActorRowByHandle("agy_reviewer");
       if (!agyReviewer) {
-        const ownerRow = this.getActorRowById("act_alice");
         this.db
           .prepare(
             `INSERT OR IGNORE INTO platform_actors (
@@ -15632,14 +16485,13 @@ export class PlatformStore {
                bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
                cloud_model, system_prompt, default_permission_profile,
                slash_commands_json, online_state, created_at, updated_at
-             ) VALUES (?, 'agy_reviewer', ?, 'bot', 168, '🛡️', ?, ?, NULL, 0, ?, 'local_oar', 'antigravity', 'oar-antigravity-local', NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
+             ) VALUES (?, 'agy_reviewer', ?, 'bot', 168, '🛡️', ?, ?, NULL, 0, NULL, 'local_oar', 'antigravity', 'oar-antigravity-local', NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
           )
           .run(
             "act_agy_reviewer",
             "Antigravity 审计官",
             "直连本机 Antigravity OAR 引擎，以只读模式深度复核代码 Diff、安全边界、并发风险与测试覆盖，绝不修改工作区文件。",
             "代码安全与架构复核 Bot",
-            ownerRow ? ownerRow.actor_id : null,
             "你是 Antigravity 审计官，专注在只读模式下审阅代码 Diff、架构边界、安全风险与测试完备性，切勿修改磁盘文件。",
             JSON.stringify([
               { cmd: "/review", desc: "只读深度复核代码 Diff 与安全边界" },
@@ -16780,10 +17632,7 @@ export class PlatformStore {
     readonly activityTracker?: CampActivityTracker | null;
   }): CampOverviewView {
     const viewer = this.requireActorRowById(params.viewerActorId);
-    const allBots = this.listBotActors();
-    const botById = new Map<string, PublicActorView>(
-      allBots.map((b) => [b.actor_id, b]),
-    );
+    const allBotsRaw = this.listBotActors();
 
     // 1. Identify highlighted bots for optional `thread_id`
     const highlightedBotIds = new Set<string>();
@@ -16812,6 +17661,31 @@ export class PlatformStore {
         highlightedBotIds.add(scrRow.assistant_bot_actor_id);
       }
     }
+
+    // Multi-tenant isolation: never expose another user's private custom bots in viewer's 3D studio
+    const seededShowcaseHandles = new Set<string>([
+      "laozhang_hr",
+      "suqing_desk",
+      "agy_coder",
+      "deepseek_analyst",
+      "agy_reviewer",
+      "claude_reviewer",
+      "doc_helper",
+      "data_helper",
+      "screening_helper",
+      "guide",
+      "agy_architect",
+    ]);
+    const allBots = allBotsRaw.filter(
+      (b) =>
+        !b.owner_handle ||
+        b.owner_handle === viewer.handle ||
+        highlightedBotIds.has(b.actor_id) ||
+        (!this.cleanWorkspaceBootstrap && seededShowcaseHandles.has(b.handle)),
+    );
+    const botById = new Map<string, PublicActorView>(
+      allBots.map((b) => [b.actor_id, b]),
+    );
 
     // 2. Build DB-backed fallback activities for active reviews, running tasks & live screenings
     const dbFallbackActivities = new Map<string, VillagerLiveActivityView>();
@@ -17209,8 +18083,8 @@ export class PlatformStore {
     if (botRow.owner_actor_id !== null) {
       return botRow.owner_actor_id === viewerRow.actor_id;
     }
-    // Shared built-in demo bots (e.g. `@screening_helper`, `@guide`) can be coached by `@alice`
-    return viewerRow.handle === "alice";
+    // Shared unowned system bots (`owner_actor_id IS NULL`) allow any authenticated user to add `/remember` rules
+    return true;
   }
 
   private hydrateBotMemoryRow(
@@ -17473,6 +18347,17 @@ export class PlatformStore {
         API_ERROR_CODES.NOT_FOUND,
         404,
         `Playbook memory rule "${params.memoryId}" not found for "@${botRow.handle}".`,
+      );
+    }
+    if (
+      botRow.owner_actor_id === null &&
+      existing.owner_actor_id !== viewer.actor_id &&
+      viewer.handle !== "alice"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `只能删除自己为共享助手 "@${botRow.handle}" 添加的《避坑小本本》规则。`,
       );
     }
 
@@ -18389,7 +19274,7 @@ export class PlatformStore {
       // 2. Empty Saved Messages (`我的收藏`, 0 fake messages)
       this.ensureSavedMessagesThread(ownerRow.actor_id);
 
-      // 3. Three clean general-purpose built-in assistants (0 pre-populated threads or fake tasks)
+      // 3. Three clean general-purpose built-in shared assistants (owner_actor_id = NULL, 0 fake threads/tasks)
       const insertCleanBot = this.db.prepare(
         `INSERT OR IGNORE INTO platform_actors (
            actor_id, handle, display_name, kind, avatar_hue, avatar_emoji,
@@ -18397,7 +19282,7 @@ export class PlatformStore {
            bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
            cloud_model, system_prompt, default_permission_profile,
            slash_commands_json, online_state, created_at, updated_at
-         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, ?, 'builtin', NULL, ?, NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
+         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, NULL, 'builtin', NULL, ?, NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
       );
 
       insertCleanBot.run(
@@ -18408,7 +19293,6 @@ export class PlatformStore {
         "📝",
         "协助整理资料、起草文稿与提炼要点。",
         "文档与写作助手",
-        ownerRow.actor_id,
         null,
         "你是文档助手，协助用户整理资料、起草文稿、润色表达并提炼清晰要点。",
         JSON.stringify([
@@ -18427,7 +19311,6 @@ export class PlatformStore {
         "📊",
         "协助梳理表格、对比方案与归纳结论。",
         "分析与对比助手",
-        ownerRow.actor_id,
         null,
         "你是分析助手，协助用户分析数据表格、对比多套方案并输出结构化结论。",
         JSON.stringify([
@@ -18446,7 +19329,6 @@ export class PlatformStore {
         "🧭",
         "协助接待来访咨询、了解需求与解答常见问题。",
         "接待与咨询助手",
-        ownerRow.actor_id,
         "builtin-guide",
         "你是接待助手，礼貌清晰地接待来访咨询、了解对方需求并协助整理要点。",
         JSON.stringify([
@@ -18456,6 +19338,15 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
+
+      // Migrate pre-existing clean-workspace system bots that were previously attributed to `act_alice`
+      this.db.exec(`
+        UPDATE platform_actors
+        SET owner_actor_id = NULL
+        WHERE kind = 'bot'
+          AND handle IN ('doc_helper', 'data_helper', 'screening_helper', 'guide', 'agy_architect', 'agy_reviewer', 'claude_reviewer')
+          AND owner_actor_id = 'act_alice';
+      `);
 
       this.ensureBuiltinVillagerSpecs();
 
@@ -18608,7 +19499,7 @@ export class PlatformStore {
         "绑定本机 Claude OAR 引擎，擅长并发边界审计、安全合规复核与测试用例补全。",
         "安全与代码质量审阅专家",
         0,
-        "act_bob",
+        null,
         "local_oar",
         "claude",
         "oar-claude-local",
@@ -18818,6 +19709,7 @@ export class PlatformStore {
         isoAt(50),
       );
       insertMember.run("thr_ch_ai_workflows", "act_maya", "owner", 0, 1, isoAt(9));
+      insertMember.run("thr_ch_ai_workflows", "act_deepseek_analyst", "admin", 0, 1, isoAt(9));
       insertMember.run("thr_ch_ai_workflows", "act_alice", "subscriber", 0, 1, isoAt(9));
       insertMember.run("thr_ch_ai_workflows", "act_bob", "subscriber", 0, 1, isoAt(9));
 
@@ -19256,7 +20148,7 @@ export class PlatformStore {
       readonly source_project_dir?: string | null;
     },
     requestedBy: PublicActorView,
-    assignedBot: PublicActorView,
+    _assignedBot: PublicActorView,
   ): {
     readonly isGroupThread: boolean;
     readonly isProtectedGroupTask: boolean;
@@ -19316,11 +20208,6 @@ export class PlatformStore {
     } else if (botOwnerRow) {
       authorityActorId = botOwnerRow.actor_id;
       authorityHandle = botOwnerRow.handle;
-    } else if (threadOwner) {
-      authorityActorId = threadOwner.actor_id;
-      authorityHandle = threadOwner.handle;
-    } else if (assignedBot.owner_handle) {
-      authorityHandle = assignedBot.owner_handle;
     }
 
     return {
@@ -19378,6 +20265,7 @@ export class PlatformStore {
     readonly ownerActorId: string;
     readonly deviceLabel?: string;
     readonly ttlMs?: number;
+    readonly apiBaseUrl?: string | null;
   }): RunnerPairIntentCreatedView {
     const owner = this.requireActorRowById(params.ownerActorId);
     if (owner.kind !== "human") {
@@ -19438,6 +20326,12 @@ export class PlatformStore {
     // so browsers/proxies never transmit it in HTTP request URLs or server logs!
     const qrPairingUri = `botcamp://runner-pair?pair_id=${encodeURIComponent(pairId)}&short_code=${encodeURIComponent(shortCode)}#offer=${encodeURIComponent(rawOfferToken)}`;
 
+    const normalizedApiBase = params.apiBaseUrl?.trim().replace(/\/+$/, "") || "";
+    const cliCommand =
+      normalizedApiBase.length > 0
+        ? `BOTCAMP_API_URL=${normalizedApiBase} pnpm start:runner -- pair ${shortCode}`
+        : `pnpm start:runner -- pair ${shortCode}`;
+
     return Object.freeze({
       pair_id: pairId,
       short_code: shortCode,
@@ -19445,7 +20339,7 @@ export class PlatformStore {
       status: "pending" as const,
       expires_at: expiresAt,
       qr_pairing_uri: qrPairingUri,
-      cli_command: `pnpm start:runner -- pair ${shortCode}`,
+      cli_command: cliCommand,
     });
   }
 
@@ -20845,7 +21739,6 @@ export class PlatformStore {
     this.runInTransaction(() => {
       const aliceRow =
         this.getActorRowById("act_alice") ?? this.getActorRowByHandle("alice");
-      const ownerId = aliceRow ? aliceRow.actor_id : null;
 
       const insertBuiltinBot = this.db.prepare(
         `INSERT OR IGNORE INTO platform_actors (
@@ -20854,7 +21747,7 @@ export class PlatformStore {
            bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
            cloud_model, system_prompt, default_permission_profile,
            slash_commands_json, online_state, created_at, updated_at
-         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, ?, 'builtin', NULL, NULL, NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
+         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, NULL, 'builtin', NULL, NULL, NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
       );
 
       insertBuiltinBot.run(
@@ -20865,7 +21758,6 @@ export class PlatformStore {
         "📝",
         "擅长把多份产品文档、客户常见疑问与会议纪要整理成一眼能看懂的方案与介绍，支持划词或点选表格直接修改。",
         "资料整理与方案起草助手",
-        ownerId,
         "你是小文 · 产品方案助手，擅长将多份零散资料提炼为简洁、结构清晰的客户产品介绍与决策方案。",
         JSON.stringify([
           { cmd: "/draft", desc: "将多份资料整理成清晰方案" },
@@ -20883,7 +21775,6 @@ export class PlatformStore {
         "📊",
         "擅长核对试点统计表格、ROI 测算与多套方案优劣对比，帮团队快速看清差异并拍板采用。",
         "表格核对与多方案对比助手",
-        ownerId,
         "你是小数 · 对比评估助手，擅长核对业务统计表格、实施排期与多方案对比评估。",
         JSON.stringify([
           { cmd: "/analyze", desc: "核对统计表格与季度提升数据" },

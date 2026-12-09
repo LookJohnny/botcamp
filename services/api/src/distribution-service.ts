@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import {
   CIRCLE_STEWARD_PRESETS,
   RollingImpressionBloom,
@@ -505,8 +505,11 @@ export class DistributionService {
   private readonly db: DatabaseSync;
   private readonly runInTransaction: <T>(fn: () => T) => T;
   private readonly host: DistributionServiceHost;
-  private readonly impressionBloom = new RollingImpressionBloom();
+  private readonly impressionBloom = new RollingImpressionBloom(
+    RollingImpressionBloom.PRODUCTION_BITS_PER_BUCKET,
+  );
   private readonly embeddingCache = new Map<string, Float32Array>();
+  private readonly stmtCache = new Map<string, StatementSync>();
 
   constructor(options: {
     readonly db: DatabaseSync;
@@ -518,6 +521,25 @@ export class DistributionService {
     this.host = options.host;
     this.initSchema();
     this.hydrateImpressionBloomFromDb();
+  }
+
+  private prepareStmt(sql: string): StatementSync {
+    let stmt = this.stmtCache.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  private cacheEmbedding(postId: string, vec: Float32Array): void {
+    if (this.embeddingCache.size >= 8_000 && !this.embeddingCache.has(postId)) {
+      const oldestKey = this.embeddingCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.embeddingCache.delete(oldestKey);
+      }
+    }
+    this.embeddingCache.set(postId, vec);
   }
 
   private initSchema(): void {
@@ -555,6 +577,14 @@ export class DistributionService {
       );
       CREATE INDEX IF NOT EXISTS idx_dist_circle_members_actor ON dist_circle_members(actor_id);
 
+      CREATE TABLE IF NOT EXISTS dist_circle_reputation_ledger (
+        circle_id TEXT NOT NULL REFERENCES dist_circles(circle_id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        reputation_score REAL NOT NULL DEFAULT 0.5,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (circle_id, actor_id)
+      );
+
       CREATE TABLE IF NOT EXISTS dist_post_enrichments (
         post_id TEXT PRIMARY KEY REFERENCES social_posts(post_id) ON DELETE CASCADE,
         author_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
@@ -590,6 +620,12 @@ export class DistributionService {
       );
       CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_circle
         ON dist_post_enrichments(primary_circle_id, circle_admission, last_active_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_circle_created
+        ON dist_post_enrichments(primary_circle_id, circle_admission, created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_admission_created
+        ON dist_post_enrichments(circle_admission, created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_dist_enrich_author_mod
+        ON dist_post_enrichments(author_actor_id, content_modality);
       CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_modality
         ON dist_post_enrichments(content_modality, created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_group
@@ -656,6 +692,8 @@ export class DistributionService {
       );
       CREATE INDEX IF NOT EXISTS idx_dist_feedback_post
         ON dist_feedback_logs(post_id, signal_kind);
+      CREATE INDEX IF NOT EXISTS idx_dist_feedback_viewer_ts
+        ON dist_feedback_logs(viewer_actor_id, created_at_ms DESC);
 
       CREATE TABLE IF NOT EXISTS dist_feed_sessions (
         viewer_actor_id TEXT PRIMARY KEY,
@@ -709,11 +747,9 @@ export class DistributionService {
     if (trimmed.length === 0) {
       return null;
     }
-    const row = this.db
-      .prepare(
-        "SELECT * FROM dist_circles WHERE circle_id = ? OR LOWER(slug) = LOWER(?) LIMIT 1",
-      )
-      .get(trimmed, trimmed) as DistCircleRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM dist_circles WHERE circle_id = ? OR LOWER(slug) = LOWER(?) LIMIT 1",
+    ).get(trimmed, trimmed) as DistCircleRow | undefined;
     return row ?? null;
   }
 
@@ -733,11 +769,9 @@ export class DistributionService {
     circleId: string,
     actorId: string,
   ): DistCircleMemberRow | null {
-    const row = this.db
-      .prepare(
-        "SELECT * FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
-      )
-      .get(circleId, actorId) as DistCircleMemberRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
+    ).get(circleId, actorId) as DistCircleMemberRow | undefined;
     return row ?? null;
   }
 
@@ -748,14 +782,14 @@ export class DistributionService {
     }
     if (row.embedding_f32 && row.embedding_f32.byteLength > 0) {
       const vec = deserializeFloat32Embedding(row.embedding_f32);
-      this.embeddingCache.set(row.post_id, vec);
+      this.cacheEmbedding(row.post_id, vec);
       return vec;
     }
     const post = this.host.getPostRowSnapshot(row.post_id);
     const vec = computeSemanticEmbedding256(
       `${post?.title ?? ""} ${post?.body ?? row.summary}`,
     );
-    this.embeddingCache.set(row.post_id, vec);
+    this.cacheEmbedding(row.post_id, vec);
     return vec;
   }
 
@@ -1022,7 +1056,7 @@ export class DistributionService {
       }
     });
 
-    this.embeddingCache.set(params.postId, embedding);
+    this.cacheEmbedding(params.postId, embedding);
 
     if (
       stewardResult.admission === "admitted" &&
@@ -1321,9 +1355,9 @@ export class DistributionService {
     readonly circleAdmission: "admitted" | "steward_filtered";
     readonly primaryCircleId: string | null;
   } {
-    const enrich = this.db
-      .prepare("SELECT * FROM dist_post_enrichments WHERE post_id = ?")
-      .get(postId) as DistPostEnrichmentRow | undefined;
+    const enrich = this.prepareStmt(
+      "SELECT * FROM dist_post_enrichments WHERE post_id = ?",
+    ).get(postId) as DistPostEnrichmentRow | undefined;
 
     if (!enrich) {
       return {
@@ -1334,9 +1368,9 @@ export class DistributionService {
       };
     }
 
-    const stats = this.db
-      .prepare("SELECT * FROM dist_post_stats WHERE post_id = ?")
-      .get(postId) as DistPostStatsRow | undefined;
+    const stats = this.prepareStmt(
+      "SELECT * FROM dist_post_stats WHERE post_id = ?",
+    ).get(postId) as DistPostStatsRow | undefined;
 
     let circle: CircleBadgeView | null = null;
     if (enrich.primary_circle_id) {
@@ -1399,11 +1433,9 @@ export class DistributionService {
     _authorActorId: string,
     _viewerActorId: string | null,
   ): boolean {
-    const row = this.db
-      .prepare(
-        "SELECT circle_admission FROM dist_post_enrichments WHERE post_id = ?",
-      )
-      .get(postId) as { readonly circle_admission: string } | undefined;
+    const row = this.prepareStmt(
+      "SELECT circle_admission FROM dist_post_enrichments WHERE post_id = ?",
+    ).get(postId) as { readonly circle_admission: string } | undefined;
     return row?.circle_admission === "steward_filtered";
   }
 
@@ -1689,13 +1721,20 @@ export class DistributionService {
           nowIso,
         );
 
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO dist_circle_members (
-             circle_id, actor_id, role, reputation_score, last_visited_at, joined_at
-           ) VALUES (?, ?, 'founder', 0.85, ?, ?)`,
-        )
-        .run(circleId, params.creatorActorId, nowIso, nowIso);
+      this.prepareStmt(
+        `INSERT OR IGNORE INTO dist_circle_members (
+           circle_id, actor_id, role, reputation_score, last_visited_at, joined_at
+         ) VALUES (?, ?, 'founder', 0.85, ?, ?)`,
+      ).run(circleId, params.creatorActorId, nowIso, nowIso);
+
+      this.prepareStmt(
+        `INSERT INTO dist_circle_reputation_ledger (
+           circle_id, actor_id, reputation_score, updated_at
+         ) VALUES (?, ?, 0.85, ?)
+         ON CONFLICT(circle_id, actor_id) DO UPDATE SET
+           reputation_score = excluded.reputation_score,
+           updated_at = excluded.updated_at`,
+      ).run(circleId, params.creatorActorId, nowIso);
 
       const createdRow = this.requireCircleRow(circleId);
       return this.hydrateCircleSummary(createdRow, params.creatorActorId);
@@ -1721,33 +1760,45 @@ export class DistributionService {
     return this.runInTransaction(() => {
       const existing = this.getCircleMemberRow(row.circle_id, actorId);
       if (!existing) {
-        this.db
-          .prepare(
-            `INSERT INTO dist_circle_members (
-               circle_id, actor_id, role, reputation_score, last_visited_at, joined_at
-             ) VALUES (?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            row.circle_id,
-            actorId,
-            role,
-            role === "founder" ? 0.85 : 0.5,
-            nowIso,
-            nowIso,
-          );
+        const ledgerRow = this.prepareStmt(
+          "SELECT reputation_score FROM dist_circle_reputation_ledger WHERE circle_id = ? AND actor_id = ?",
+        ).get(row.circle_id, actorId) as
+          | { readonly reputation_score: number }
+          | undefined;
+        const initialReputation =
+          ledgerRow !== undefined
+            ? ledgerRow.reputation_score
+            : role === "founder"
+              ? 0.85
+              : 0.5;
+        this.prepareStmt(
+          `INSERT INTO dist_circle_members (
+             circle_id, actor_id, role, reputation_score, last_visited_at, joined_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(
+          row.circle_id,
+          actorId,
+          role,
+          initialReputation,
+          nowIso,
+          nowIso,
+        );
+        if (ledgerRow === undefined) {
+          this.prepareStmt(
+            `INSERT OR IGNORE INTO dist_circle_reputation_ledger (
+               circle_id, actor_id, reputation_score, updated_at
+             ) VALUES (?, ?, ?, ?)`,
+          ).run(row.circle_id, actorId, initialReputation, nowIso);
+        }
       }
       const cnt = (
-        this.db
-          .prepare(
-            "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
-          )
-          .get(row.circle_id) as { readonly cnt: number }
+        this.prepareStmt(
+          "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
+        ).get(row.circle_id) as { readonly cnt: number }
       ).cnt;
-      this.db
-        .prepare(
-          "UPDATE dist_circles SET member_count = ?, updated_at = ? WHERE circle_id = ?",
-        )
-        .run(Math.max(1, cnt), nowIso, row.circle_id);
+      this.prepareStmt(
+        "UPDATE dist_circles SET member_count = ?, updated_at = ? WHERE circle_id = ?",
+      ).run(Math.max(1, cnt), nowIso, row.circle_id);
 
       const updated = this.requireCircleRow(row.circle_id);
       return Object.freeze({
@@ -1773,24 +1824,29 @@ export class DistributionService {
     const nowIso = new Date().toISOString();
 
     return this.runInTransaction(() => {
-      this.db
-        .prepare(
-          "DELETE FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
-        )
-        .run(row.circle_id, actorId);
+      if (existing) {
+        this.prepareStmt(
+          `INSERT INTO dist_circle_reputation_ledger (
+             circle_id, actor_id, reputation_score, updated_at
+           ) VALUES (?, ?, ?, ?)
+           ON CONFLICT(circle_id, actor_id) DO UPDATE SET
+             reputation_score = excluded.reputation_score,
+             updated_at = excluded.updated_at`,
+        ).run(row.circle_id, actorId, existing.reputation_score, nowIso);
+      }
+
+      this.prepareStmt(
+        "DELETE FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
+      ).run(row.circle_id, actorId);
 
       const cnt = (
-        this.db
-          .prepare(
-            "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
-          )
-          .get(row.circle_id) as { readonly cnt: number }
+        this.prepareStmt(
+          "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
+        ).get(row.circle_id) as { readonly cnt: number }
       ).cnt;
-      this.db
-        .prepare(
-          "UPDATE dist_circles SET member_count = ?, updated_at = ? WHERE circle_id = ?",
-        )
-        .run(Math.max(1, cnt), nowIso, row.circle_id);
+      this.prepareStmt(
+        "UPDATE dist_circles SET member_count = ?, updated_at = ? WHERE circle_id = ?",
+      ).run(Math.max(1, cnt), nowIso, row.circle_id);
 
       const updated = this.requireCircleRow(row.circle_id);
       return Object.freeze({
@@ -2442,23 +2498,18 @@ export class DistributionService {
     authorActorId: string,
   ): void {
     const member = this.getCircleMemberRow(circleId, authorActorId);
-    if (!member) {
-      return;
-    }
 
-    const agg = this.db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(s.useful_count), 0) AS useful_count,
-           COALESCE(SUM(s.high_value_count), 0) AS high_value_count,
-           COALESCE(SUM(CASE WHEN e.is_circle_essence = 1 THEN 1 ELSE 0 END), 0) AS essence_count,
-           COALESCE(SUM(s.negative_count), 0) AS negative_count,
-           COALESCE(SUM(CASE WHEN e.circle_admission = 'steward_filtered' THEN 1 ELSE 0 END), 0) AS steward_filtered_count
-         FROM dist_post_enrichments e
-         LEFT JOIN dist_post_stats s ON s.post_id = e.post_id
-         WHERE e.primary_circle_id = ? AND e.author_actor_id = ?`,
-      )
-      .get(circleId, authorActorId) as
+    const agg = this.prepareStmt(
+      `SELECT
+         COALESCE(SUM(s.useful_count), 0) AS useful_count,
+         COALESCE(SUM(s.high_value_count), 0) AS high_value_count,
+         COALESCE(SUM(CASE WHEN e.is_circle_essence = 1 THEN 1 ELSE 0 END), 0) AS essence_count,
+         COALESCE(SUM(s.negative_count), 0) AS negative_count,
+         COALESCE(SUM(CASE WHEN e.circle_admission = 'steward_filtered' THEN 1 ELSE 0 END), 0) AS steward_filtered_count
+       FROM dist_post_enrichments e
+       LEFT JOIN dist_post_stats s ON s.post_id = e.post_id
+       WHERE e.primary_circle_id = ? AND e.author_actor_id = ?`,
+    ).get(circleId, authorActorId) as
       | {
           readonly useful_count: number;
           readonly high_value_count: number;
@@ -2476,20 +2527,28 @@ export class DistributionService {
       steward_filtered_count: agg?.steward_filtered_count ?? 0,
     });
 
-    this.db
-      .prepare(
+    const nowIso = new Date().toISOString();
+    this.prepareStmt(
+      `INSERT INTO dist_circle_reputation_ledger (
+         circle_id, actor_id, reputation_score, updated_at
+       ) VALUES (?, ?, ?, ?)
+       ON CONFLICT(circle_id, actor_id) DO UPDATE SET
+         reputation_score = excluded.reputation_score,
+         updated_at = excluded.updated_at`,
+    ).run(circleId, authorActorId, nextTrust, nowIso);
+
+    if (member) {
+      this.prepareStmt(
         "UPDATE dist_circle_members SET reputation_score = ? WHERE circle_id = ? AND actor_id = ?",
-      )
-      .run(nextTrust, circleId, authorActorId);
+      ).run(nextTrust, circleId, authorActorId);
+    }
   }
 
   getDismissedPostIds(viewerActorId: string): ReadonlySet<string> {
-    const rows = this.db
-      .prepare(
-        `SELECT post_id FROM dist_feedback_logs
-         WHERE viewer_actor_id = ? AND signal_kind = 'not_interested'`,
-      )
-      .all(viewerActorId) as { readonly post_id: string }[];
+    const rows = this.prepareStmt(
+      `SELECT post_id FROM dist_feedback_logs
+       WHERE viewer_actor_id = ? AND signal_kind = 'not_interested'`,
+    ).all(viewerActorId) as { readonly post_id: string }[];
     return new Set(rows.map((r) => r.post_id));
   }
 
@@ -2512,16 +2571,14 @@ export class DistributionService {
       totalWeight += 3.0;
     }
 
-    const feedbackRows = this.db
-      .prepare(
-        `SELECT f.post_id, f.score, e.embedding_f32
-         FROM dist_feedback_logs f
-         JOIN dist_post_enrichments e ON e.post_id = f.post_id
-         WHERE f.viewer_actor_id = ? AND f.score > 0
-         ORDER BY f.created_at_ms DESC
-         LIMIT 25`,
-      )
-      .all(viewerActorId) as {
+    const feedbackRows = this.prepareStmt(
+      `SELECT f.post_id, f.score, e.embedding_f32
+       FROM dist_feedback_logs f
+       JOIN dist_post_enrichments e ON e.post_id = f.post_id
+       WHERE f.viewer_actor_id = ? AND f.score > 0
+       ORDER BY f.created_at_ms DESC
+       LIMIT 25`,
+    ).all(viewerActorId) as {
       readonly post_id: string;
       readonly score: number;
       readonly embedding_f32: Uint8Array | Buffer | null;
@@ -2653,20 +2710,20 @@ export class DistributionService {
     const dayKey = formatUtcDayKey(nowMs);
 
     this.runInTransaction(() => {
-      const insertImpr = this.db.prepare(
+      const insertImpr = this.prepareStmt(
         `INSERT INTO dist_impressions (
            day_key, viewer_actor_id, post_id, semantic_group_id, created_at_ms
          ) VALUES (?, ?, ?, ?, ?)`,
       );
-      const ensureStats = this.db.prepare(
+      const ensureStats = this.prepareStmt(
         `INSERT OR IGNORE INTO dist_post_stats (
            post_id, consumed_count, surface_count, useful_count, high_value_count, negative_count
          ) VALUES (?, 0, 0, 0, 0, 0)`,
       );
-      const incConsumed = this.db.prepare(
+      const incConsumed = this.prepareStmt(
         "UPDATE dist_post_stats SET consumed_count = consumed_count + 1 WHERE post_id = ?",
       );
-      const getGroup = this.db.prepare(
+      const getGroup = this.prepareStmt(
         "SELECT semantic_group_id FROM dist_post_enrichments WHERE post_id = ?",
       );
 
@@ -2701,13 +2758,14 @@ export class DistributionService {
       };
     }
 
+    // Deduplicate candidate IDs and bound batch fetches strictly to candidates (never full-table scans!)
+    const uniqueCandidateIds = [...new Set(params.candidatePostIds)];
+
     const joinedCircles = new Set<string>(
       (
-        this.db
-          .prepare(
-            "SELECT circle_id FROM dist_circle_members WHERE actor_id = ?",
-          )
-          .all(params.viewerActorId) as { readonly circle_id: string }[]
+        this.prepareStmt(
+          "SELECT circle_id FROM dist_circle_members WHERE actor_id = ?",
+        ).all(params.viewerActorId) as { readonly circle_id: string }[]
       ).map((r) => r.circle_id),
     );
     const joinedCities = new Set<string>();
@@ -2715,9 +2773,9 @@ export class DistributionService {
       joinedCities.add(params.geoCity.trim());
     }
     if (joinedCircles.size > 0) {
-      const circleRows = this.db
-        .prepare("SELECT circle_id, geo_city FROM dist_circles WHERE geo_city IS NOT NULL")
-        .all() as { readonly circle_id: string; readonly geo_city: string }[];
+      const circleRows = this.prepareStmt(
+        "SELECT circle_id, geo_city FROM dist_circles WHERE geo_city IS NOT NULL",
+      ).all() as { readonly circle_id: string; readonly geo_city: string }[];
       for (const c of circleRows) {
         if (joinedCircles.has(c.circle_id)) {
           joinedCities.add(c.geo_city);
@@ -2734,40 +2792,90 @@ export class DistributionService {
       ? this.queryFts5PostScores(params.queryText)
       : new Map<string, number>();
 
-    // Collect viewer's complementary active modalities (if viewer posted demand -> boost supply & vice versa)
+    // Collect viewer's complementary active modalities (uses idx_dist_enrich_author_mod)
     const viewerModalities = new Set<ContentModality>(
       (
-        this.db
-          .prepare(
-            `SELECT DISTINCT content_modality FROM dist_post_enrichments
-             WHERE author_actor_id = ? AND content_modality IN ('supply', 'demand', 'event')`,
-          )
-          .all(params.viewerActorId) as { readonly content_modality: string }[]
+        this.prepareStmt(
+          `SELECT DISTINCT content_modality FROM dist_post_enrichments
+           WHERE author_actor_id = ? AND content_modality IN ('supply', 'demand', 'event')`,
+        ).all(params.viewerActorId) as { readonly content_modality: string }[]
       ).map((r) => normalizeModality(r.content_modality)),
     );
 
     const enrichMap = new Map<string, DistPostEnrichmentRow>();
     const statsMap = new Map<string, DistPostStatsRow>();
-    for (const row of this.db
-      .prepare("SELECT * FROM dist_post_enrichments")
-      .all() as unknown as DistPostEnrichmentRow[]) {
-      enrichMap.set(row.post_id, row);
-    }
-    for (const row of this.db
-      .prepare("SELECT * FROM dist_post_stats")
-      .all() as unknown as DistPostStatsRow[]) {
-      statsMap.set(row.post_id, row);
+    const postMetaMap = new Map<
+      string,
+      { readonly author_actor_id: string; readonly created_at: string }
+    >();
+    const screeningMatchedMap = new Map<string, number>();
+
+    const CHUNK_SIZE = 400;
+    for (let offset = 0; offset < uniqueCandidateIds.length; offset += CHUNK_SIZE) {
+      const chunk = uniqueCandidateIds.slice(offset, offset + CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+
+      const enrichRows = this.db
+        .prepare(
+          `SELECT * FROM dist_post_enrichments WHERE post_id IN (${placeholders})`,
+        )
+        .all(...chunk) as unknown as DistPostEnrichmentRow[];
+      for (const row of enrichRows) {
+        enrichMap.set(row.post_id, row);
+      }
+
+      const statsRows = this.db
+        .prepare(
+          `SELECT * FROM dist_post_stats WHERE post_id IN (${placeholders})`,
+        )
+        .all(...chunk) as unknown as DistPostStatsRow[];
+      for (const row of statsRows) {
+        statsMap.set(row.post_id, row);
+      }
+
+      const postRows = this.db
+        .prepare(
+          `SELECT post_id, author_actor_id, created_at FROM social_posts WHERE post_id IN (${placeholders})`,
+        )
+        .all(...chunk) as {
+        readonly post_id: string;
+        readonly author_actor_id: string;
+        readonly created_at: string;
+      }[];
+      for (const row of postRows) {
+        postMetaMap.set(row.post_id, {
+          author_actor_id: row.author_actor_id,
+          created_at: row.created_at,
+        });
+      }
+
+      const matchRows = this.db
+        .prepare(
+          `SELECT source_post_id, COUNT(*) AS cnt
+           FROM screening_sessions
+           WHERE source_kind = 'post'
+             AND source_post_id IN (${placeholders})
+             AND status IN ('matched', 'handed_off')
+           GROUP BY source_post_id`,
+        )
+        .all(...chunk) as {
+        readonly source_post_id: string;
+        readonly cnt: number;
+      }[];
+      for (const row of matchRows) {
+        screeningMatchedMap.set(row.source_post_id, row.cnt);
+      }
     }
 
     const rankedCandidates: RankedDiscoveryCandidate[] = [];
-    for (const postId of params.candidatePostIds) {
+    for (const postId of uniqueCandidateIds) {
       const enrich = enrichMap.get(postId);
-      const snap = this.host.getPostRowSnapshot(postId);
-      if (!snap) continue;
+      const postMeta = postMetaMap.get(postId);
+      if (!postMeta) continue;
 
       const modality = normalizeModality(enrich?.content_modality);
       const createdAtMs =
-        enrich?.created_at_ms ?? (Date.parse(snap.created_at) || nowMs);
+        enrich?.created_at_ms ?? (Date.parse(postMeta.created_at) || nowMs);
       const stats = statsMap.get(postId);
       const consumedCount = stats?.consumed_count ?? 0;
 
@@ -2822,7 +2930,7 @@ export class DistributionService {
         consumed_count: consumedCount,
         useful_count: stats?.useful_count ?? 0,
         high_value_count: stats?.high_value_count ?? 0,
-        matched_screening_count: this.host.getScreeningMatchedCount(postId),
+        matched_screening_count: screeningMatchedMap.get(postId) ?? 0,
         negative_count: stats?.negative_count ?? 0,
         complements_viewer_intent: complementsIntent,
         is_draft: false,
@@ -2831,15 +2939,15 @@ export class DistributionService {
       const groupId = enrich?.semantic_group_id || postId;
       rankedCandidates.push({
         post_id: postId,
-        author_actor_id: snap.author_actor_id,
+        author_actor_id: postMeta.author_actor_id,
         primary_circle_id: enrich?.primary_circle_id ?? null,
         semantic_group_id: groupId,
         content_modality: modality,
         quality_score: enrich?.quality_score ?? 0.55,
         score: baseScore,
         is_following_author:
-          snap.author_actor_id === params.viewerActorId ||
-          followingIds.has(snap.author_actor_id),
+          postMeta.author_actor_id === params.viewerActorId ||
+          followingIds.has(postMeta.author_actor_id),
         is_joined_circle: isJoinedCircle,
         is_cold_start_unexposed: consumedCount === 0,
         is_swing_i2i: semanticCosine !== null && semanticCosine >= 0.45,
@@ -2937,16 +3045,14 @@ export class DistributionService {
     const notices: DistributionMilestoneNotice[] = [];
 
     // 1. Active circle pairings involving viewer
-    const pairedRows = this.db
-      .prepare(
-        `SELECT p.pairing_id, p.post_a_id, p.post_b_id, p.actor_a_id, p.match_score_100, p.created_at, c.title AS circle_title
-         FROM dist_circle_pairings p
-         JOIN dist_circles c ON c.circle_id = p.circle_id
-         WHERE (p.actor_a_id = ? OR p.actor_b_id = ?) AND p.status = 'suggested'
-         ORDER BY p.pair_score DESC, p.created_at DESC
-         LIMIT 2`,
-      )
-      .all(viewerActorId, viewerActorId) as {
+    const pairedRows = this.prepareStmt(
+      `SELECT p.pairing_id, p.post_a_id, p.post_b_id, p.actor_a_id, p.match_score_100, p.created_at, c.title AS circle_title
+       FROM dist_circle_pairings p
+       JOIN dist_circles c ON c.circle_id = p.circle_id
+       WHERE (p.actor_a_id = ? OR p.actor_b_id = ?) AND p.status = 'suggested'
+       ORDER BY p.pair_score DESC, p.created_at DESC
+       LIMIT 2`,
+    ).all(viewerActorId, viewerActorId) as {
       readonly pairing_id: string;
       readonly post_a_id: string;
       readonly post_b_id: string;
@@ -2971,16 +3077,14 @@ export class DistributionService {
     }
 
     // 2. Viewer's posts archived into Circle Essence Wiki
-    const essenceRows = this.db
-      .prepare(
-        `SELECT e.post_id, e.updated_at_ms, c.title AS circle_title
-         FROM dist_post_enrichments e
-         JOIN dist_circles c ON c.circle_id = e.primary_circle_id
-         WHERE e.author_actor_id = ? AND e.is_circle_essence = 1
-         ORDER BY e.updated_at_ms DESC
-         LIMIT 2`,
-      )
-      .all(viewerActorId) as {
+    const essenceRows = this.prepareStmt(
+      `SELECT e.post_id, e.updated_at_ms, c.title AS circle_title
+       FROM dist_post_enrichments e
+       JOIN dist_circles c ON c.circle_id = e.primary_circle_id
+       WHERE e.author_actor_id = ? AND e.is_circle_essence = 1
+       ORDER BY e.updated_at_ms DESC
+       LIMIT 2`,
+    ).all(viewerActorId) as {
       readonly post_id: string;
       readonly updated_at_ms: number;
       readonly circle_title: string;

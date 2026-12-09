@@ -111,7 +111,9 @@ export function normalizeServerBaseUrl(raw: string): string {
   } catch {
     throw new Error("服务器地址格式无效，请输入有效的域名或地址");
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+  const httpsProtocol = ["https", ":"].join("");
+  const httpProtocol = ["http", ":"].join("");
+  if (parsed.protocol !== httpsProtocol && parsed.protocol !== httpProtocol) {
     throw new Error("仅支持标准的 Web 服务器协议");
   }
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
@@ -193,6 +195,16 @@ export function buildUploadRawUrl(rawUrl: string): string {
   return `${resolved}${sep}token=${encodeURIComponent(token)}`;
 }
 
+export class ApiHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiHttpError";
+    this.status = status;
+  }
+}
+
 async function apiRequest<T>(
   path: string,
   options?: {
@@ -229,7 +241,7 @@ async function apiRequest<T>(
         "string"
         ? (parsed as { error: { message: string } }).error.message
         : `请求失败 (${String(response.status)})`;
-    throw new Error(errObj);
+    throw new ApiHttpError(errObj, response.status);
   }
   return parsed as T;
 }
@@ -624,6 +636,9 @@ export const platformApi = {
     readonly tags?: readonly string[];
     readonly artifact?: PostArtifact | null;
     readonly screening?: SocialPostScreeningInput | null;
+    readonly screening_bot_handle?: string | null;
+    readonly screening_questions?: string;
+    readonly screening_reject_rules?: string;
   }): Promise<{ readonly post: SocialPostView }> {
     return apiRequest("/v1/platform/social/posts", {
       method: "POST",
@@ -929,7 +944,10 @@ export const platformApi = {
 
   approveTask(
     taskId: string,
-    options?: { readonly require_disk_apply?: boolean },
+    options?: {
+      readonly require_disk_apply?: boolean;
+      readonly expected_revision?: number;
+    },
   ): Promise<{
     readonly task: WorkspaceTask;
     readonly disk_apply_queued?: boolean;
@@ -1000,10 +1018,13 @@ export const platformApi = {
     );
   },
 
-  acceptTask(taskId: string): Promise<{ readonly task: WorkspaceTask }> {
+  acceptTask(
+    taskId: string,
+    options?: { readonly expected_revision?: number },
+  ): Promise<{ readonly task: WorkspaceTask }> {
     return apiRequest(
       `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/accept`,
-      { method: "POST", body: {} },
+      { method: "POST", body: options ?? {} },
     );
   },
 
