@@ -22,6 +22,16 @@ If a colleague needs to help price the order, share the requirements and referen
 
 For recurring requests, share the steps as a template. A teammate can reuse it for their next quote with their own files.
 
+## Fundraising without repeating the pitch
+
+A founder can write up the product, customer traction, and fundraising plans once, keep the introduction in Saved Messages, and send it to the investors they choose. Each fund can start with the questions that matter to it.
+
+Investors tell their assistant which criteria are **requirements** and which **metrics** they want to understand. For example:
+
+> For this fund, we only look at seed-stage enterprise software companies with at least three paying business customers. If both conditions hold, ask about renewals and how much revenue comes from the largest customer.
+
+Suppose the introduction reads: “We have six paying customers. Four came up for renewal this year, and three renewed.” The assistant can go straight to “What share of revenue comes from your largest customer?” The investor can read the summary, see why the company fits, and check the original exchange before deciding whether to meet. The first meeting can start with “Why did that fourth customer leave?”
+
 ## Who decides
 
 BotCamp is built by **Nous Technology (努斯科技)**. Our mission is to make AI safer. In a shared conversation, that comes down to a few practical decisions.
