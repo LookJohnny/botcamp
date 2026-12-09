@@ -1,0 +1,459 @@
+{
+  "schema_version": "1.0",
+  "project": "botcamp",
+  "companion_guide": "BotCamp_AGENT_IMPROVEMENT_GUIDE_2026-12-06.md",
+  "backlog_source": "BotCamp_Improvement_Backlog_2026-12-06.json",
+  "updated_at": "2026-12-06T05:55:00+08:00",
+  "timezone": "Asia/Shanghai",
+  "environment_snapshot": {
+    "os": "macOS 15.6.1 (Build 24G90 / Darwin 24.6.0)",
+    "arch": "arm64",
+    "cpu": "Apple M2 (8 cores)",
+    "memory_gb": 16,
+    "node_version": "v24.23.0",
+    "pnpm_version": "10.34.9",
+    "vitest_version": "5.1.2",
+    "oar_version": "0.143.0",
+    "postgres_cli_version": "17.11 (Homebrew)",
+    "docker_daemon_available": false
+  },
+  "overall_summary": {
+    "total_tasks": 16,
+    "verified_count": 11,
+    "blocked_count": 5,
+    "engineering_e0_e1_ready_count": 16,
+    "investment_decision": "DO_NOT_SCALE_YET / MAINTAIN_CONTROLLED_LOCAL_PILOT",
+    "real_external_users_observed": 0,
+    "real_external_revenue_cny": 0,
+    "production_release_authorized": false,
+    "note_zh": "严格按指南 §4.3 区分工程测试通过（E0/E1）与外部真实接入（E2）、外部真实用户观察（E3）及真实付费营收（E4）。BC07 已在非沙盒宿主 Runner (dev_local_runner_01, oar-antigravity-local 0.143.0 / antigravity 1.5.21) 完成单 Agent 真实端到端交付（E2）并修复移动端 390x844 单栏布局，故 BC07 升级为 verified（E3 外部用户引导观察未开展亦未宣称，符合 BC07 required_if 规则）。其余 5 项仍缺外部账号/多 Agent 凭证/真实外部用户/真实收款授权的任务（BC04、BC08、BC12、BC13、BC15）继续如实标为 blocked，严禁以 mock、沙盒或内部自测冒充真实验证。"
+  },
+  "tasks": [
+    {
+      "id": "BC00",
+      "title": "现状与证据盘点",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E0"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": [],
+      "depends_on": [],
+      "deliverables": [
+        "docs/botcamp/BC00/current-state.md",
+        "docs/botcamp/BC00/evidence-register.json",
+        "docs/botcamp/BC00/blockers.md"
+      ],
+      "implementation_files": [
+        "scripts/verify-clean-room.ts",
+        "scripts/generate-dependency-manifest.ts"
+      ],
+      "test_files": [
+        "tests/clean-room.test.ts",
+        "tests/step9-runnable-stack.test.ts"
+      ],
+      "remaining_external_inputs": []
+    },
+    {
+      "id": "BC01",
+      "title": "一页用户价值简报",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E0"],
+      "achieved_evidence_scopes": ["E0"],
+      "pending_evidence_scopes": [],
+      "depends_on": ["BC00"],
+      "deliverables": [
+        "docs/botcamp/BC01/value-brief.md",
+        "docs/botcamp/BC01/hypotheses.json"
+      ],
+      "implementation_files": [],
+      "test_files": [],
+      "remaining_external_inputs": [
+        "核心价值假设需在 BC12 经同意的真实外部用户观察（E3）中证伪或确认"
+      ]
+    },
+    {
+      "id": "BC02",
+      "title": "指标契约与事件验证",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E0", "E1"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": [],
+      "depends_on": ["BC00", "BC01"],
+      "deliverables": [
+        "docs/botcamp/BC02/metrics-contract.md",
+        "docs/botcamp/BC02/event-schema.json",
+        "docs/botcamp/BC02/event-validation.md"
+      ],
+      "implementation_files": [
+        "services/api/src/bc-telemetry.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts",
+        "services/api/src/index.ts"
+      ],
+      "test_files": [
+        "tests/bc02-telemetry-contract.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "生产遥测采集开启前需符合既有隐私与部署授权"
+      ]
+    },
+    {
+      "id": "BC03",
+      "title": "聊天与内容最短路径",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E1"],
+      "conditional_evidence_scopes": ["E3 (required_if: claim_real_user_content_validation)"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": ["E3 (conditional)"],
+      "depends_on": ["BC01", "BC02"],
+      "deliverables": [
+        "docs/botcamp/BC03/journey.md",
+        "docs/botcamp/BC03/ui-state-matrix.md",
+        "docs/botcamp/BC03/interaction-evidence.md"
+      ],
+      "implementation_files": [
+        "apps/web/src/client/ux-state.ts",
+        "apps/web/src/client/App.tsx",
+        "apps/web/src/client/components/GlobalRail.tsx",
+        "apps/web/src/client/components/ImStage.tsx",
+        "apps/web/src/client/components/PlazaStage.tsx"
+      ],
+      "test_files": [
+        "tests/bc03-bc07-bc15-ux-and-optional-theme.test.ts",
+        "tests/v09-step3-rich-im-search-uploads.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "尚未开展获同意的真实无 Agent 内容观察（E3），因此在 BC12 前不宣称真实用户已验证内容路径"
+      ]
+    },
+    {
+      "id": "BC04",
+      "title": "接入能力矩阵与适配契约",
+      "status": "blocked",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E0", "E1", "E2"],
+      "achieved_evidence_scopes": ["E0", "E1", "E2_antigravity_host_partial"],
+      "pending_evidence_scopes": ["E2"],
+      "depends_on": ["BC00", "BC01"],
+      "deliverables": [
+        "docs/botcamp/BC04/capabilities.json",
+        "docs/botcamp/BC04/adapter-contract.md",
+        "docs/botcamp/BC04/integration-evidence.md"
+      ],
+      "implementation_files": [
+        "services/api/src/bc-capabilities.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts",
+        "apps/web/src/client/components/Modals.tsx"
+      ],
+      "test_files": [
+        "tests/bc04-capabilities-and-adapter.test.ts",
+        "tests/step8-live-oar-probe.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "已完成 oar-antigravity-local (0.143.0 / antigravity 1.5.21) 宿主 E2 启动/完成/隔离文件访问/干净退出验证；其余连接器仍缺外部凭证：",
+        "已完成 claude auth login 的 Claude Code 合法测试账号及已安装登录的 Codex CLI 测试账号（BLK-02）",
+        "获授权的外部云端模型测试 API Key 与调用预算授权（BLK-01）",
+        "WorkBuddy / 千问办公 / 豆包工作官方开放接口规范、合作资质与测试账号（BLK-03，当前服务端严格 422 阻断）"
+      ]
+    },
+    {
+      "id": "BC05",
+      "title": "权限、数据域与付款归属",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E0", "E1"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": [],
+      "depends_on": ["BC00", "BC01"],
+      "deliverables": [
+        "docs/botcamp/BC05/authorization-matrix.md",
+        "docs/botcamp/BC05/resource-billing-contract.md",
+        "docs/botcamp/BC05/isolation-evidence.md"
+      ],
+      "implementation_files": [
+        "services/api/src/bc-task-ledger.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts",
+        "services/api/src/index.ts"
+      ],
+      "test_files": [
+        "tests/bc05-bc06-isolation-and-idempotency.test.ts",
+        "tests/v09-step5-scoped-grants-and-dual-storage.test.ts",
+        "tests/step7-live-postgres-rls.test.ts"
+      ],
+      "remaining_external_inputs": []
+    },
+    {
+      "id": "BC06",
+      "title": "任务账本与离线、重试、取消",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E1"],
+      "conditional_evidence_scopes": ["E2 (for any claimed external vendor cancel/reconcile)"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": ["E2 (external vendor cancel/reconcile)"],
+      "depends_on": ["BC02", "BC04", "BC05"],
+      "deliverables": [
+        "docs/botcamp/BC06/task-state-machine.md",
+        "docs/botcamp/BC06/idempotency-contract.md",
+        "docs/botcamp/BC06/failure-recovery-evidence.md"
+      ],
+      "implementation_files": [
+        "services/api/src/bc-task-ledger.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts",
+        "services/api/src/index.ts"
+      ],
+      "test_files": [
+        "tests/bc05-bc06-isolation-and-idempotency.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "针对具体第三方厂商声明支持远程取消或对账前，需使用授权账号补跑 E2 真实取消/恢复核验"
+      ]
+    },
+    {
+      "id": "BC07",
+      "title": "首次设置与单 Agent 真实交付",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E1", "E2"],
+      "conditional_evidence_scopes": ["E3 (required_if: claim_real_user_onboarding_validation)"],
+      "achieved_evidence_scopes": ["E0", "E1", "E2"],
+      "pending_evidence_scopes": ["E3 (conditional - not_performed / not claimed per required_if)"],
+      "depends_on": ["BC03", "BC04", "BC05", "BC06"],
+      "deliverables": [
+        "docs/botcamp/BC07/onboarding-flow.md",
+        "docs/botcamp/BC07/first-delivery-evidence.md",
+        "docs/botcamp/BC07/failure-copy-review.md"
+      ],
+      "implementation_files": [
+        "apps/web/src/client/components/DeterministicSetupModal.tsx",
+        "apps/web/src/client/components/ImStage.tsx",
+        "apps/web/src/client/styles.css",
+        "apps/web/src/client/ux-state.ts",
+        "apps/web/src/client/App.tsx"
+      ],
+      "test_files": [
+        "tests/bc03-bc07-bc15-ux-and-optional-theme.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "e2_verified_summary": "Live browser + host Runner (dev_local_runner_01, oar-antigravity-local 0.143.0 (antigravity/1.5.21), authenticated=true) completed Task 1 (thr_dm_alice_agy: HTTP 201, t_accept=360ms, t_complete=25,667ms in 0o555/read_only_probe workspace), Task 2 (thr_hq_supergroup: HTTP 201, t_accept=456ms, ~19,000ms), account export (227.1 kB), and mobile 390x844 responsive single-pane fix.",
+      "remaining_external_inputs": [
+        "E3 外部真实用户首次引导可用性观察未开展亦未宣称（按 BC07 required_if: claim_real_user_onboarding_validation 规则，未来开展早期小范围外部试用前须另获参与者书面知情同意）"
+      ]
+    },
+    {
+      "id": "BC08",
+      "title": "双 Agent 可控交接",
+      "status": "blocked",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E1", "E2"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": ["E2"],
+      "depends_on": ["BC07"],
+      "deliverables": [
+        "docs/botcamp/BC08/handoff-contract.md",
+        "docs/botcamp/BC08/two-agent-evidence.md"
+      ],
+      "implementation_files": [
+        "services/api/src/bc-governance-shares.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts"
+      ],
+      "test_files": [
+        "tests/bc08-bc09-handoff-and-governance.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "两个可完成目标分工的合法获授权真实 Agent 实例（如跨厂商 CLI 或获授权云端模型凭证），用于完成 E2 双 Agent 真实交付并评估是否具备净效率增益"
+      ]
+    },
+    {
+      "id": "BC09",
+      "title": "成果分享与邀请协作",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E1"],
+      "conditional_evidence_scopes": ["E3 (required_if: claim_real_spread_or_reuse)"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": ["E3 (conditional)"],
+      "depends_on": ["BC03", "BC05", "BC07"],
+      "deliverables": [
+        "docs/botcamp/BC09/sharing-policy.md",
+        "docs/botcamp/BC09/share-reuse-evidence.md",
+        "docs/botcamp/BC09/growth-loop-metrics.md"
+      ],
+      "implementation_files": [
+        "services/api/src/bc-governance-shares.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts"
+      ],
+      "test_files": [
+        "tests/bc08-bc09-handoff-and-governance.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "真实外部传播与模板复用观察需待获授权协作者加入 BC12（E3）；当前绝不宣称网络效应成立"
+      ]
+    },
+    {
+      "id": "BC10",
+      "title": "套餐权益、用量与支付沙盒",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E0", "E1"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": [],
+      "depends_on": ["BC02", "BC05"],
+      "deliverables": [
+        "docs/botcamp/BC10/entitlements.json",
+        "docs/botcamp/BC10/billing-contract.md",
+        "docs/botcamp/BC10/payment-sandbox-evidence.md",
+        "docs/botcamp/BC10/unit-cost-model.csv"
+      ],
+      "implementation_files": [
+        "services/api/src/bc-billing-sandbox.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts",
+        "apps/web/src/client/components/Modals.tsx",
+        "apps/web/src/client/components/GlobalRail.tsx"
+      ],
+      "test_files": [
+        "tests/bc10-entitlements-and-payment-sandbox.test.ts",
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "沙盒数据严禁计入真实收入；真实商户对账单、云厂商账单与税率需在 BC13 替换敏感性假设",
+        "Pro 年付用满配额敏感性负贡献 (-¥5.00/月) 须在开放真实收费前完成配额/定价校准"
+      ]
+    },
+    {
+      "id": "BC11",
+      "title": "SLO、性能与安全发布演练",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E1"],
+      "conditional_evidence_scopes": ["E2 (container compose host & external connector drills)"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": ["E2_docker_host_and_external_connectors"],
+      "depends_on": ["BC03", "BC06", "BC10"],
+      "deliverables": [
+        "docs/botcamp/BC11/slo-policy.md",
+        "docs/botcamp/BC11/performance-baseline.md",
+        "docs/botcamp/BC11/release-rollback-runbook.md",
+        "docs/botcamp/BC11/drill-evidence.md",
+        "docs/botcamp/BC11/dual-deployment-evidence.md"
+      ],
+      "implementation_files": [
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-routes.ts",
+        "services/api/src/index.ts"
+      ],
+      "test_files": [
+        "tests/bc11-sre-and-dual-deploy-drill.test.ts",
+        "tests/step9-runnable-stack.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "当前 macOS 宿主机无运行中的 Docker 守护进程，docker compose up 容器级双部署实机验收与 PostgreSQL 运行时切库需在目标 Docker 主机补测"
+      ]
+    },
+    {
+      "id": "BC12",
+      "title": "真实可用性与重复价值试点",
+      "status": "blocked",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E3"],
+      "achieved_evidence_scopes": ["E0"],
+      "pending_evidence_scopes": ["E3"],
+      "depends_on": ["BC08", "BC09", "BC11"],
+      "deliverables": [
+        "docs/botcamp/BC12/pilot-protocol.md",
+        "docs/botcamp/BC12/observation-log.csv",
+        "docs/botcamp/BC12/value-review.md"
+      ],
+      "implementation_files": [],
+      "test_files": [],
+      "remaining_external_inputs": [
+        "经授权招募 5–8 名真实个人参与者与 2–3 个小团队并取得知情同意（E3）",
+        "受控测试服务部署与 14 天试点支持/资源预算审批"
+      ]
+    },
+    {
+      "id": "BC13",
+      "title": "获授权的真实付费验证",
+      "status": "blocked",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E3", "E4"],
+      "achieved_evidence_scopes": ["E0"],
+      "pending_evidence_scopes": ["E3", "E4"],
+      "depends_on": ["BC10", "BC12"],
+      "deliverables": [
+        "docs/botcamp/BC13/price-test-protocol.md",
+        "docs/botcamp/BC13/payment-outcomes.csv",
+        "docs/botcamp/BC13/actual-contribution-review.md"
+      ],
+      "implementation_files": [],
+      "test_files": [],
+      "remaining_external_inputs": [
+        "完成 BC12 真实用户重复价值观察（E3）并校准 Pro 年付配额成本风险",
+        "真实合规支付商户配置、财务税务口径、目标报价客户与明确收款授权（E4）",
+        "实际云厂商、支付渠道账单与支持工时记录"
+      ]
+    },
+    {
+      "id": "BC14",
+      "title": "继续投入与扩量决策",
+      "status": "verified",
+      "engineering_e0_e1_status": "verified",
+      "decision_outcome": "DO_NOT_SCALE_YET / MAINTAIN_CONTROLLED_LOCAL_PILOT",
+      "decision_rule_applied": "decision_dependency_rule (early hold-scale decision permitted when E3/E4 evidence is missing or unit cost risks require calibration)",
+      "required_evidence_scopes": ["E0", "E1 (for hold-scale decision); E3+E4 required only to approve scale-up"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": ["E3 (to revisit scale-up)", "E4 (to revisit scale-up)"],
+      "depends_on": ["BC12", "BC13"],
+      "deliverables": [
+        "docs/botcamp/BC14/investment-decision.md",
+        "docs/botcamp/BC14/next-stage-plan.md"
+      ],
+      "implementation_files": [],
+      "test_files": [],
+      "remaining_external_inputs": [
+        "如需在未来重新评估扩量，须补齐 BC12（E3）真实观察、BC13（E4）实际收费与经营账单，并获得独立预算与发布授权"
+      ]
+    },
+    {
+      "id": "BC15",
+      "title": "可选主题与角色反馈实验",
+      "status": "blocked",
+      "engineering_e0_e1_status": "verified",
+      "required_evidence_scopes": ["E1", "E3"],
+      "achieved_evidence_scopes": ["E0", "E1"],
+      "pending_evidence_scopes": ["E3"],
+      "depends_on": ["BC12"],
+      "deliverables": [
+        "docs/botcamp/BC15/visual-experiment-protocol.md",
+        "docs/botcamp/BC15/optional-feedback-prototype.md",
+        "docs/botcamp/BC15/experiment-review.md"
+      ],
+      "implementation_files": [
+        "apps/web/src/client/ux-state.ts",
+        "apps/web/src/client/components/GlobalRail.tsx",
+        "apps/web/src/client/components/CampIslandStage.tsx"
+      ],
+      "test_files": [
+        "tests/bc03-bc07-bc15-ux-and-optional-theme.test.ts"
+      ],
+      "remaining_external_inputs": [
+        "需先完成前置任务 BC12 综合重复价值试点，并结合视觉设计备选方向与获授权真实参与者开展对照实验（E3）"
+      ]
+    }
+  ]
+}

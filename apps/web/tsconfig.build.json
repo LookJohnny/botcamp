@@ -7,6 +7,6 @@
     "outDir": "dist",
     "customConditions": []
   },
-  "include": ["src/**/*.ts"],
-  "exclude": ["tests/**/*.ts"]
+  "include": ["src/index.ts"],
+  "exclude": ["src/client/**", "tests/**/*.ts"]
 }

@@ -1,0 +1,463 @@
+{
+  "schema_version": "1.0",
+  "project": "botcamp",
+  "repository_root": "/Users/johnnyliu/Desktop/botcamp",
+  "git_commit": "0d2bbd1",
+  "audited_at": "2026-12-05T20:21:36Z",
+  "timezone_reference": "2026-12-06 (Asia/Shanghai)",
+  "environment": {
+    "os": "macOS (Darwin)",
+    "node_version": "v24.23.0",
+    "pnpm_version": "10.34.9",
+    "vitest_version": "5.1.2",
+    "oar_version": "0.143.0",
+    "postgres_cli_version": "17.11 (Homebrew)",
+    "docker_daemon_available": false
+  },
+  "status_enum": [
+    "implemented_e1",
+    "verified_e2_local",
+    "partial",
+    "planned",
+    "blocked_external"
+  ],
+  "subsystems": [
+    {
+      "subsystem_id": "clean_room_and_licenses",
+      "name": "净室隔离、第三方依赖清单与开源许可证门禁",
+      "status": "implemented_e1",
+      "evidence_scope": "E1",
+      "files": [
+        "scripts/verify-clean-room.ts",
+        "scripts/generate-dependency-manifest.ts",
+        "third-party/dependency-manifest.json",
+        "LICENSE",
+        "NOTICE",
+        "tests/clean-room.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm verify:clean-room",
+        "pnpm vitest run tests/clean-room.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "141 个工作区文件与 237 个生产依赖通过 SPDX 宽松许可证白名单、Web 运行时零 Node/OAR 泄漏以及核心包与 packages-optional 零耦合检查（0 违规）。",
+      "gaps": [
+        "后续新增依赖或部署组件时需持续运行 pnpm generate:manifest 与逐项核验。"
+      ]
+    },
+    {
+      "subsystem_id": "monorepo_build_and_test_gate",
+      "name": "Monorepo 构建、类型检查与本地自动化测试套件",
+      "status": "implemented_e1",
+      "evidence_scope": "E1",
+      "files": [
+        "package.json",
+        "pnpm-workspace.yaml",
+        "tsconfig.base.json",
+        "tsconfig.json"
+      ],
+      "verification_commands": [
+        "pnpm check",
+        "pnpm vitest run tests/step9-runnable-stack.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "16 个子包（apps/*、services/*、packages/*、packages-optional/*）均可完成 TypeScript 构建、ESLint 检查与 Vitest 自动化回归。",
+      "gaps": [
+        "全部自动化测试主要覆盖模拟或本机隔离环境（E1），不能替代真实外部供应商集成（E2）与真实用户观察（E3）。"
+      ]
+    },
+    {
+      "subsystem_id": "im_and_zero_agent_content",
+      "name": "即时消息会话、公开频道/广场阅读、收藏与受控检索",
+      "status": "partial",
+      "evidence_scope": "E1",
+      "files": [
+        "services/api/src/platform-routes.ts",
+        "services/api/src/platform-store.ts",
+        "services/api/src/platform-events.ts",
+        "packages/content/src/index.ts",
+        "packages/policy/src/two-stage-search.ts",
+        "packages/sync/src/index.ts",
+        "apps/web/src/client/components/ImStage.tsx",
+        "apps/web/src/client/components/PlazaStage.tsx",
+        "apps/web/public/index.html"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/step9-runnable-stack.test.ts",
+        "pnpm vitest run tests/v09-step3-rich-im-search-uploads.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "支持无需创建 Bot 或安装 Runner 直接进入会话、浏览广场/频道、保存收藏与按权限检索；SSE 支持断线按序号补发与撤回擦除。",
+      "gaps": [
+        "apps/web 缺少一键隐藏营地与角色表现的极简模式开关（BC03 / BC15）；",
+        "持久化 /v1/platform/social/* 缺少举报、拉黑屏蔽、管理员下架与发帖限流接口（BC09）；",
+        "尚未开展获同意的真实无 Agent 用户观察（E3）。"
+      ]
+    },
+    {
+      "subsystem_id": "platform_sqlite_store",
+      "name": "PlatformStore 本地 SQLite WAL 持久化存储",
+      "status": "implemented_e1",
+      "evidence_scope": "E1",
+      "files": [
+        "services/api/src/platform-store.ts",
+        "services/api/src/cli.ts",
+        "tests/v09-step5-scoped-grants-and-dual-storage.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/v09-step5-scoped-grants-and-dual-storage.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "基于 Node 24 内置 node:sqlite 实现 24 张平台表、WAL 并发读写、幂等列升级（ensureColumns）以及 /healthz 存储后端自描述。",
+      "gaps": [
+        "缺少在线备份与隔离恢复演练脚本（BC11）；",
+        "workspace_tasks 等表尚未包含显式 resource_domain_id 与四态 billing_mode 字段（BC05）。"
+      ]
+    },
+    {
+      "subsystem_id": "postgres_17_rls_migrations",
+      "name": "PostgreSQL 17 多资源域与双模强制行级安全（FORCE RLS）迁移",
+      "status": "partial",
+      "evidence_scope": "E1",
+      "files": [
+        "services/api/migrations/001_governance_and_rls.sql",
+        "services/api/migrations/002_agent_profiles_and_data_plane_v07.sql",
+        "services/api/migrations/003_platform_v09_dual_mode.sql",
+        "tests/step7-live-postgres-rls.test.ts",
+        "tests/v09-step5-scoped-grants-and-dual-storage.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/v09-step5-scoped-grants-and-dual-storage.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "001–003 SQL 迁移脚本建立 SECURITY DEFINER 辅助函数与 FORCE ROW LEVEL SECURITY；本机已安装 PostgreSQL 17.11，静态契约与宿主 psql 隔离验证通过。",
+      "gaps": [
+        "services/api 运行时代码尚未接入 DATABASE_URL PostgreSQL 客户端驱动（当前仅运行 SQLite）；",
+        "screening_sessions 等 6 张新表尚未同步写入 PostgreSQL 迁移脚本；",
+        "缺少版本化迁移执行 CLI 与回退兼容演练（BC11）。"
+      ]
+    },
+    {
+      "subsystem_id": "deployment_saas_compose",
+      "name": "SaaS 容器化部署编排基线",
+      "status": "partial",
+      "evidence_scope": "E0",
+      "files": [
+        "Dockerfile",
+        "deploy/docker-compose.saas.yml",
+        "tests/step9-runnable-stack.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/step9-runnable-stack.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "已具备 node:24-alpine 多阶段 Dockerfile 与 postgres:17-alpine + api + worker 编排配置，通过静态一致性测试。",
+      "gaps": [
+        "当前机器无 Docker 守护进程，尚未在干净容器环境执行实际构建、启动、升级、备份恢复与核心旅程验收（BC11）；",
+        "api 与 worker 容器注入了 DATABASE_URL 但代码尚未消费该连接串。"
+      ]
+    },
+    {
+      "subsystem_id": "deployment_private_airgapped",
+      "name": "自托管（private）内网隔离部署编排基线",
+      "status": "partial",
+      "evidence_scope": "E0",
+      "files": [
+        "Dockerfile",
+        "deploy/docker-compose.private.yml",
+        "apps/web/public/index.html",
+        "packages/policy/src/index.ts",
+        "tests/step9-runnable-stack.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/step9-runnable-stack.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "配置 internal: true 隔离网桥、禁用外部 SaaS 同步与公开目录，静态前端零外部 CDN 引用，PolicyEngine 隔离非本实例公开资料。",
+      "gaps": [
+        "尚未在干净内网隔离容器中完成实际安装、单 Agent 交付、升级与备份恢复验收（BC11）；",
+        "deploy/docker-compose.private.yml 需明确宿主机/内网网关端口暴露或反向代理配置说明。"
+      ]
+    },
+    {
+      "subsystem_id": "local_runner_and_scoped_data_plane",
+      "name": "本地 Runner 守护进程、受控工作区与短期哈希授权数据面",
+      "status": "implemented_e1",
+      "evidence_scope": "E1",
+      "files": [
+        "apps/runner/src/cli.ts",
+        "apps/runner/src/local-control-plane.ts",
+        "apps/runner/src/managed-workspace.ts",
+        "apps/runner/src/bot-job-worker.ts",
+        "apps/runner/src/data-plane-transfer.ts",
+        "packages/policy/src/scoped-data-plane.ts",
+        "tests/v09-step5-scoped-grants-and-dual-storage.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/v09-step5-scoped-grants-and-dual-storage.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "严格分离设备控制凭证（x-device-credential）与单次作业短期数据面令牌（x-task-grant-token，仅存 SHA-256 哈希），支持只读输入挂载、SHA-256 防篡改、子进程敏感环境变量剥离、完结/急停/撤回即刻销毁令牌以及源码基线冲突阻断（409）。",
+      "gaps": [
+        "Runner 离线超过 60s 时，PlatformStore.requestStopRunnerJob 会过早将未获确认的作业直接标为 stopped（需在 BC06 修复为 stop_requested / outcome_unknown）。"
+      ]
+    },
+    {
+      "subsystem_id": "oar_antigravity_local_connector",
+      "name": "本地 Antigravity 连接器（oar-antigravity-local）",
+      "status": "verified_e2_local",
+      "evidence_scope": "E2",
+      "files": [
+        "packages/oar-host/src/index.ts",
+        "packages/oar-host/src/permission-guard.ts",
+        "apps/runner/src/cli.ts",
+        "tests/step8-live-oar-probe.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/step8-live-oar-probe.test.ts",
+        "agy --version"
+      ],
+      "verified_at": "2026-12-05T20:21:55Z",
+      "summary": "本机已安装 /Users/johnnyliu/.local/bin/agy (1.5.21)，宿主 Runner 实测 account 深度探针返回 state=available、runtime_installed=true、authenticated=true（OAR 0.143.0）。",
+      "gaps": [
+        "仍需在 BC04 / BC07 按统一能力矩阵逐项留存启动、流式、取消、断线恢复与移动端查看成果的完整 E2 交付记录。"
+      ]
+    },
+    {
+      "subsystem_id": "oar_claude_local_connector",
+      "name": "本地 Claude Code 连接器（oar-claude-local）",
+      "status": "blocked_external",
+      "evidence_scope": "E1",
+      "files": [
+        "packages/oar-host/src/index.ts",
+        "tests/step8-live-oar-probe.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/step8-live-oar-probe.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:38Z",
+      "summary": "宿主 Runner 探针识别到 claude/2.1.318 (Claude Code) 已安装但处于未登录状态（state=needs_login, authenticated=false），受控门禁正确返回 409 CONNECTOR_NOT_VERIFIED。",
+      "gaps": [
+        "阻塞于缺少获授权且已完成 claude auth login 的测试账号，无法执行 E2 真实任务与取消核验。"
+      ]
+    },
+    {
+      "subsystem_id": "oar_codex_local_connector",
+      "name": "本地 Codex 连接器（oar-codex-local）",
+      "status": "blocked_external",
+      "evidence_scope": "E1",
+      "files": [
+        "packages/oar-host/src/index.ts",
+        "tests/step8-live-oar-probe.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/step8-live-oar-probe.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:55Z",
+      "summary": "本机未安装 codex 可执行文件（not_found / qualification_unsupported），连接检查诚实标记未安装并阻断实盘执行（409）。",
+      "gaps": [
+        "阻塞于缺少本机 Codex CLI 安装与已登录的合法测试账号（E2 未验证）。"
+      ]
+    },
+    {
+      "subsystem_id": "cloud_llm_streaming_driver",
+      "name": "云端兼容模型流式驱动（openai_compatible / anthropic_messages）",
+      "status": "blocked_external",
+      "evidence_scope": "E1",
+      "files": [
+        "services/api/src/cloud-llm-driver.ts",
+        "services/api/src/platform-routes.ts",
+        "packages/provider-clients/src/index.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/v08-step2-dual-bot-engine.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "已实现双协议 SSE 流式解析、AbortController 即时中断、SSRF 私网拦截及错误信息 API Key 脱敏，通过本地模拟流测试（E1）。",
+      "gaps": [
+        "缺少已获授权的外部供应商（OpenAI / Anthropic / DeepSeek）测试 API Key 与预算授权，尚未完成云端真实接口 E2 验证；且通用模型 API 不等同于接入同名办公 Agent。"
+      ]
+    },
+    {
+      "subsystem_id": "domestic_office_agent_extensions",
+      "name": "国产办公 Agent 连接器骨架（千问办公 / WorkBuddy / 豆包工作）",
+      "status": "blocked_external",
+      "evidence_scope": "E1",
+      "files": [
+        "packages/runtime-extensions/src/index.ts",
+        "packages/runtime-extensions/tests/runtime-extensions.test.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run packages/runtime-extensions/tests/runtime-extensions.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "实现云端与桌面远控能力分离声明、超时进入 outcome_unknown 幂等对账及 401 令牌刷新骨架；默认强制 pending_qualification 并以 403 拒绝实盘调用。",
+      "gaps": [
+        "缺少各厂商最新官方开放接口规范、合作应用资质、OAuth 客户端密钥与测试账号（处于 E1 模拟验证，严禁对外宣称已支持）。"
+      ]
+    },
+    {
+      "subsystem_id": "task_state_and_single_hop_handoff",
+      "name": "任务状态机、决定绑定与双 Agent 单层可控交接",
+      "status": "partial",
+      "evidence_scope": "E1",
+      "files": [
+        "packages/task-core/src/index.ts",
+        "services/api/src/bot-orchestrator.ts",
+        "services/api/src/platform-store.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run packages/task-core/tests/task-core.test.ts",
+        "pnpm vitest run tests/v09-step2-multi-bot-handoff.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "TaskCoreEngine 支持版本化产物、参数哈希绑定审批与单层子任务熔断；PlatformStore 与 BotOrchestrator 支持单跳复核（delegation_depth = 1）且禁止 Bot 互相无限触发。",
+      "gaps": [
+        "/v1/platform/* 缺少统一请求幂等键冲突拒绝（同一 ID 不同参数拒绝）与 100 次并发重放验证（BC06）；",
+        "Runner 离线停止状态与未知外部副作用对账需在 PlatformStore 补齐（BC06）；",
+        "尚未完成两个真实授权 Agent 实例间的 E2 端到端交付验证（BC08）。"
+      ]
+    },
+    {
+      "subsystem_id": "telemetry_and_outcome_metrics",
+      "name": "指标契约、持久化事件采集、去重与模拟流量隔离",
+      "status": "planned",
+      "evidence_scope": "E0",
+      "files": [
+        "packages/contracts/src/envelopes.ts",
+        "services/worker/src/index.ts",
+        "services/api/src/platform-events.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run packages/contracts/tests/contracts.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "仅具备 EventEnvelope 静态字段校验（禁止携带正文与密钥）及进程内 SSE 广播，尚无面向经营与产品度量的事件契约实现。",
+      "gaps": [
+        "需在 BC02 定义并实现首次设置漏斗、首次价值时间、task_completed 与 outcome_confirmed 分离、真实与模拟流量（is_simulated）严格隔离及持久化 event_id 去重校验。"
+      ]
+    },
+    {
+      "subsystem_id": "resource_domain_and_billing_attribution",
+      "name": "个人/团队资料域隔离与四态费用归属绑定",
+      "status": "partial",
+      "evidence_scope": "E1",
+      "files": [
+        "packages/policy/src/index.ts",
+        "services/api/migrations/001_governance_and_rls.sql",
+        "services/api/src/platform-store.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run packages/policy/tests/policy.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "PolicyEngine 与 001 SQL 迁移具备多资源域、组织外部协作屏障与显式对象级 Grant 模型。",
+      "gaps": [
+        "需在 BC05 将个人/团队资源域切换、撤权清理以及 no_platform_charge / not_applicable / external_unobserved / platform_metered 四态费用归属贯穿至 /v1/platform/* 任务、尝试、检索与下载全链路。"
+      ]
+    },
+    {
+      "subsystem_id": "content_moderation_and_public_sharing_governance",
+      "name": "成果可控分享、脱敏模板复用与公开内容举报治理",
+      "status": "partial",
+      "evidence_scope": "E1",
+      "files": [
+        "packages/content/src/index.ts",
+        "services/api/src/platform-routes.ts",
+        "services/api/src/platform-store.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run packages/content/tests/content.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "@botcamp/content 内存层已验证受限来源禁发公开频道、收藏动态重验权、发帖频率限制与举报下架后同步移出搜索索引。",
+      "gaps": [
+        "需在 BC09 为 /v1/platform/social/* 持久化层补齐成果范围分享、撤回访问、剥离凭证的公开模板复用、举报/屏蔽/管理员移除及公开分发预算限流。"
+      ]
+    },
+    {
+      "subsystem_id": "entitlements_usage_and_payment_sandbox",
+      "name": "可配置套餐权益、真人席位、用量流水与支付沙盒",
+      "status": "planned",
+      "evidence_scope": "E0",
+      "files": [
+        "packages/provider-clients/src/index.ts"
+      ],
+      "verification_commands": [
+        "pnpm vitest run packages/provider-clients/tests/provider-clients.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "目前仅有通用 HMAC WebhookVerifier 验签与防重放基础组件，尚无套餐权益、用量记账或支付沙盒业务模块。",
+      "gaps": [
+        "需在 BC10 建立 Free/Pro/Team/自托管可配置权益表、真人席位计费规则（Bot 不占席位）、幂等用量账本、升降级/退款/超额状态机（保留停止、撤权与导出）及四场景单位成本模型。"
+      ]
+    },
+    {
+      "subsystem_id": "slo_backup_restore_and_dual_deploy_drills",
+      "name": "SLO 指标基线、备份恢复与双部署发布回退演练",
+      "status": "planned",
+      "evidence_scope": "E0",
+      "files": [
+        "Dockerfile",
+        "deploy/docker-compose.saas.yml",
+        "deploy/docker-compose.private.yml"
+      ],
+      "verification_commands": [
+        "pnpm verify:clean-room"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "仅有基础容器编排文件与优雅退出信号处理（SIGINT/SIGTERM），尚未建立 SLI/SLO 度量与灾备演练。",
+      "gaps": [
+        "需在 BC11 建立分阶段性能基线、错误预算策略、新旧版本兼容演练、隔离数据备份恢复演练及 SaaS/private 双路径完整旅程验收。"
+      ]
+    },
+    {
+      "subsystem_id": "optional_camp_and_character_ui",
+      "name": "可选角色身份、营地聚落表现与极简关闭控制",
+      "status": "partial",
+      "evidence_scope": "E1",
+      "files": [
+        "packages-optional/characters/src/index.ts",
+        "packages-optional/presentation/src/index.ts",
+        "packages-optional/rewards/src/index.ts",
+        "services/api/src/camp-village.ts",
+        "apps/web/src/client/components/CampIslandStage.tsx",
+        "apps/web/src/client/components/CampMiniPiP.tsx"
+      ],
+      "verification_commands": [
+        "pnpm vitest run tests/v11-step1-cozy-camp-backend.test.ts tests/v13-step2-brand-and-camp-ui.test.ts"
+      ],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "packages-optional/* 与核心模块已严格解耦；Web 端与 API 实现了营地聚落、捏形象工坊、晨间早报与串门互动（E1）。",
+      "gaps": [
+        "缺少全局一键关闭营地/角色视觉元素的极简开关（BC03 / BC15）；且在核心链路与 BC12 试点前，不得将角色表现当作必要步骤或留存已成立的证明。"
+      ]
+    },
+    {
+      "subsystem_id": "real_user_usability_pilot",
+      "name": "获同意的真实用户可用性观察与重复价值试点（BC12）",
+      "status": "blocked_external",
+      "evidence_scope": "E0",
+      "files": [],
+      "verification_commands": [],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "尚未开展任何外部真实人类参与者试用或观察。",
+      "gaps": [
+        "阻塞于前置工程任务（BC03–BC11）完备及真实参与者招募与观察授权（需 E3 证据）。"
+      ]
+    },
+    {
+      "subsystem_id": "authorized_real_payment_validation",
+      "name": "获授权的真实报价、外部收款与续费成本验证（BC13）",
+      "status": "blocked_external",
+      "evidence_scope": "E0",
+      "files": [],
+      "verification_commands": [],
+      "verified_at": "2026-12-05T20:21:36Z",
+      "summary": "尚未配置真实支付商户或发起任何真实报价与收款。",
+      "gaps": [
+        "阻塞于 BC10/BC12 完成、正式支付商户资质、税费与供应商账单口径以及明确的客户扣款授权（需 E3 + E4 证据）。"
+      ]
+    }
+  ]
+}

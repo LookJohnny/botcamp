@@ -1,0 +1,2995 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  CIRCLE_STEWARD_PRESETS,
+  RollingImpressionBloom,
+  applyDiscoveryRerankAndDiversity,
+  buildFts5MatchQuery,
+  computeBayesianCircleTrust,
+  computeModalityFreshness,
+  computeSemanticEmbedding256,
+  cosineSimilarity256,
+  deriveCircleMonogram,
+  deserializeFloat32Embedding,
+  evaluateCirclePostPairing,
+  evaluateStewardAdmissionAndQuality,
+  fastEnrichPost,
+  formatUtcDayKey,
+  resolveModalitySemanticGroupId,
+  scoreCircleStreamCandidate,
+  scoreDiscoveryCandidate,
+  serializeFloat32Embedding,
+  tokenizeForFts5,
+  type CircleAffinityMatch,
+  type FastEnrichResult,
+  type GroupClusterNeighbor,
+  type KnownCircleSignature,
+  type PairablePostInput,
+  type RankedDiscoveryCandidate,
+  type StewardAuditResult,
+} from "@botcamp/content";
+import {
+  API_ERROR_CODES,
+  BotCampApiError,
+  type CircleBadgeView,
+  type CircleMemberRole,
+  type CircleMineralTone,
+  type CirclePairingPostSnippet,
+  type CirclePairingView,
+  type CircleSubFilterFacet,
+  type CircleSummaryView,
+  type ContentModality,
+  type CreateCircleRequest,
+  type DistributionFeedbackKind,
+  type DistributionMilestoneNotice,
+  type FeedPaginationAction,
+  type ImplicitMatchCriteria,
+  type PostDistributionMeta,
+} from "@botcamp/contracts";
+
+export { CIRCLE_STEWARD_PRESETS };
+
+const VALID_MINERAL_TONES = new Set<CircleMineralTone>([
+  "celadon",
+  "terracotta",
+  "slate",
+  "ochre",
+  "plum",
+  "moss",
+]);
+
+const VALID_MODALITIES = new Set<ContentModality>([
+  "story",
+  "supply",
+  "demand",
+  "event",
+  "alert",
+]);
+
+const VALID_FEEDBACK_KINDS = new Set<DistributionFeedbackKind>([
+  "surface",
+  "useful",
+  "high_value",
+  "not_interested",
+]);
+
+const FEED_SESSION_TTL_MS = 30 * 60 * 1000;
+const IMPRESSION_LOOKBACK_DAYS = 7;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+export interface DistributionActorSnapshot {
+  readonly actor_id: string;
+  readonly handle: string;
+  readonly display_name: string;
+  readonly kind: "human" | "bot";
+}
+
+export interface DistributionPostRowSnapshot {
+  readonly post_id: string;
+  readonly author_actor_id: string;
+  readonly channel_thread_id: string | null;
+  readonly title: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+  readonly has_media_or_artifact: boolean;
+  readonly screening_enabled: boolean;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface DistributionServiceHost {
+  readonly getActorSnapshot: (actorId: string) => DistributionActorSnapshot | null;
+  readonly canViewerAccessChannel: (
+    channelThreadId: string | null,
+    viewerActorId: string | null,
+  ) => boolean;
+  readonly isActorBlocked: (viewerActorId: string, authorActorId: string) => boolean;
+  readonly isPostModeratedRemoved: (postId: string) => boolean;
+  readonly createStewardBotActor: (params: {
+    readonly ownerActorId: string;
+    readonly slug: string;
+    readonly circleTitle: string;
+    readonly displayName: string;
+    readonly manifesto: string;
+    readonly stewardRulesZh: string;
+    readonly explicitActorId?: string;
+    readonly explicitHandle?: string;
+    readonly createdAt?: string;
+  }) => DistributionActorSnapshot;
+  readonly syncStewardBotPrompt: (params: {
+    readonly botActorId: string;
+    readonly circleTitle: string;
+    readonly manifesto: string;
+    readonly stewardRulesZh: string;
+  }) => void;
+  readonly getPostRowSnapshot: (postId: string) => DistributionPostRowSnapshot | null;
+  readonly getScreeningMatchedCount: (postId: string) => number;
+  readonly getPostUniqueRepliersCount: (postId: string) => number;
+  readonly getScreeningThreadIdForSession: (sessionId: string) => string | null;
+  readonly listFollowingActorIds: (viewerActorId: string) => ReadonlySet<string>;
+}
+
+interface DistCircleRow {
+  readonly circle_id: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly monogram: string;
+  readonly mineral_tone: string;
+  readonly manifesto: string;
+  readonly geo_city: string | null;
+  readonly domain_tags_json: string;
+  readonly creator_actor_id: string;
+  readonly steward_bot_actor_id: string | null;
+  readonly steward_rules_zh: string;
+  readonly steward_blacklist_json: string;
+  readonly member_count: number;
+  readonly steward_intercepted_7d: number;
+  readonly steward_paired_7d: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface DistCircleMemberRow {
+  readonly circle_id: string;
+  readonly actor_id: string;
+  readonly role: string;
+  readonly reputation_score: number;
+  readonly last_visited_at: string;
+  readonly joined_at: string;
+}
+
+interface DistPostEnrichmentRow {
+  readonly post_id: string;
+  readonly author_actor_id: string;
+  readonly primary_circle_id: string | null;
+  readonly circle_affinities_json: string;
+  readonly status: string;
+  readonly circle_admission: string;
+  readonly discard_reason: string | null;
+  readonly content_modality: string;
+  readonly modality_label_zh: string;
+  readonly summary: string;
+  readonly keywords_json: string;
+  readonly geo_city: string | null;
+  readonly geo_district: string | null;
+  readonly quality_score: number;
+  readonly slop_score: number;
+  readonly essence_eligible: number;
+  readonly is_circle_pinned: number;
+  readonly is_circle_essence: number;
+  readonly steward_verified_label: string | null;
+  readonly event_time_label: string | null;
+  readonly event_location_label: string | null;
+  readonly implicit_criteria_json: string | null;
+  readonly content_sha256: string;
+  readonly simhash64: string;
+  readonly semantic_group_id: string;
+  readonly expires_at_ms: number | null;
+  readonly event_start_at_ms: number | null;
+  readonly embedding_f32: Uint8Array | Buffer | null;
+  readonly last_active_at_ms: number;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+interface DistPostStatsRow {
+  readonly post_id: string;
+  readonly consumed_count: number;
+  readonly surface_count: number;
+  readonly useful_count: number;
+  readonly high_value_count: number;
+  readonly negative_count: number;
+}
+
+interface DistPairingRow {
+  readonly pairing_id: string;
+  readonly circle_id: string;
+  readonly post_a_id: string;
+  readonly post_b_id: string;
+  readonly actor_a_id: string;
+  readonly actor_b_id: string;
+  readonly pair_score: number;
+  readonly match_score_100: number;
+  readonly reason_zh: string;
+  readonly highlights_json: string;
+  readonly status: string;
+  readonly screening_session_id: string | null;
+  readonly created_at: string;
+}
+
+export interface PreparedPostEnrichment {
+  readonly fastResult: FastEnrichResult;
+  readonly stewardResult: StewardAuditResult;
+  readonly embedding: Float32Array;
+  readonly primaryCircle: DistCircleRow | null;
+}
+
+export interface CircleDetailIdsResult {
+  readonly circle: CircleSummaryView;
+  readonly facets: readonly CircleSubFilterFacet[];
+  readonly pinned_post_ids: readonly string[];
+  readonly stream_post_ids: readonly string[];
+  readonly essence_post_ids: readonly string[];
+  readonly pairings: readonly CirclePairingView[];
+}
+
+export interface DiscoveryRankingResult {
+  readonly orderedPostIds: readonly string[];
+  readonly overflowPostIds: readonly string[];
+  readonly hasMore: boolean;
+  readonly injectedColdStartId: string | null;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw || raw.trim().length === 0) {
+    return fallback;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeMineralTone(raw?: string | null): CircleMineralTone {
+  const lowered = (raw ?? "").trim().toLowerCase() as CircleMineralTone;
+  return VALID_MINERAL_TONES.has(lowered) ? lowered : "celadon";
+}
+
+function normalizeModality(raw?: string | null): ContentModality {
+  const lowered = (raw ?? "").trim().toLowerCase() as ContentModality;
+  return VALID_MODALITIES.has(lowered) ? lowered : "story";
+}
+
+export function isValidContentModality(value: string): value is ContentModality {
+  return VALID_MODALITIES.has(value as ContentModality);
+}
+
+export function isValidFeedbackKind(
+  value: string,
+): value is DistributionFeedbackKind {
+  return VALID_FEEDBACK_KINDS.has(value as DistributionFeedbackKind);
+}
+
+export function isValidCircleMineralTone(
+  value: string,
+): value is CircleMineralTone {
+  return VALID_MINERAL_TONES.has(value as CircleMineralTone);
+}
+
+/**
+ * Derives a clean editorial title (<= 38 chars) from the first sentence/clause of `body`
+ * when a flexible single-box post omits `title`.
+ */
+export function deriveEditorialTitle(
+  body: string,
+  explicitTitle?: string,
+): string {
+  const provided = (explicitTitle ?? "").trim();
+  if (provided.length > 0) {
+    return provided.slice(0, 140);
+  }
+  const lines = body
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^#+\s*/, "")
+        .replace(/^[-*•]\s*/, "")
+        .replace(/#[\u4e00-\u9fffA-Za-z0-9_-]+/g, "")
+        .replace(/\*\*/g, "")
+        .trim(),
+    )
+    .filter((line) => line.length > 0);
+  const firstLine = lines[0] ?? body.trim();
+  const clauseMatch = /^([^。！？!?\n]+)/.exec(firstLine);
+  const clause = (clauseMatch?.[1] ?? firstLine).trim();
+  if (clause.length <= 38) {
+    return clause || firstLine.slice(0, 38);
+  }
+  return `${clause.slice(0, 37)}…`;
+}
+
+function deriveSlugFromTitle(title: string, explicitSlug?: string): string {
+  const candidate = (explicitSlug ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 42);
+  if (candidate.length >= 2) {
+    return candidate;
+  }
+  const asciiFromTitle = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  const suffix = randomUUID().replace(/-/g, "").slice(0, 6);
+  return asciiFromTitle.length >= 2
+    ? `${asciiFromTitle}-${suffix}`
+    : `circle-${suffix}`;
+}
+
+function extractBlacklistFromRules(rulesZh: string): readonly string[] {
+  const list = new Set<string>();
+  if (/中介|托管|公寓|二房东/.test(rulesZh)) {
+    for (const term of [
+      "房源充足",
+      "全城皆有",
+      "管家直营",
+      "零押金拎包",
+      "加微看百套",
+      "多套可选",
+    ]) {
+      list.add(term);
+    }
+  }
+  if (/黄牛|溢价|倒票|代拍|引战/.test(rulesZh)) {
+    for (const term of ["溢价出", "内部票", "前排保真押金", "代拍保出"]) {
+      list.add(term);
+    }
+  }
+  if (/发币|空气币|外包|软广|刷榜|团购/.test(rulesZh)) {
+    for (const term of ["刷榜通稿", "团购软广", "空气币", "拉人返佣"]) {
+      list.add(term);
+    }
+  }
+  return Object.freeze([...list]);
+}
+
+function deriveCircleDomainTags(
+  title: string,
+  manifesto: string,
+  geoCity: string | null,
+  explicitTags?: readonly string[],
+): readonly string[] {
+  const tags = new Set<string>();
+  for (const tag of explicitTags ?? []) {
+    const cleaned = tag.trim().replace(/^#+/, "");
+    if (cleaned.length > 0 && cleaned.length <= 24) {
+      tags.add(cleaned);
+    }
+  }
+  if (geoCity && geoCity.trim().length > 0) {
+    tags.add(geoCity.trim());
+  }
+  const combined = `${title} ${manifesto}`;
+  const hints: readonly [RegExp, readonly string[]][] = [
+    [/找房|租房|转租|直租|合租|买房/, ["租房", "个人转租", "房东直租", "避坑"]],
+    [/徒步|山野|登山|露营|户外/, ["徒步", "山野路线", "周末约伴", "户外"]],
+    [/咖啡|美食|探店|手冲|甜品/, ["独立咖啡", "美食探店", "手冲风味", "自费实测"]],
+    [/具身|创投|硬科技|创业|种子轮|POC|AI/, ["具身智能", "硬科技", "早期创投", "POC"]],
+    [/巡演|应援|演唱会|音乐|演出/, ["巡演应援", "原价转票", "观演Repo"]],
+  ];
+  for (const [pattern, domainList] of hints) {
+    if (pattern.test(combined)) {
+      for (const item of domainList) {
+        tags.add(item);
+      }
+    }
+  }
+  if (tags.size === 0) {
+    const cleanTitle = title.replace(/圈$/, "").trim();
+    if (cleanTitle.length > 0) {
+      tags.add(cleanTitle.slice(0, 12));
+    }
+  }
+  return Object.freeze([...tags].slice(0, 8));
+}
+
+function resolveCircleFacetLabels(
+  circle: DistCircleRow,
+): Readonly<Record<"all" | ContentModality, string>> {
+  const text = `${circle.title} ${circle.manifesto} ${circle.domain_tags_json}`;
+  if (/找房|租房|转租|直租|合租|买房/.test(text)) {
+    return Object.freeze({
+      all: "全部动态",
+      supply: "个人转租",
+      demand: "求租寻室友",
+      story: "居住攻略与避坑",
+      event: "看房与线下局",
+      alert: "黑中介避雷",
+    });
+  }
+  if (/徒步|山野|露营|咖啡|美食|探店|户外/.test(text)) {
+    return Object.freeze({
+      all: "全部动态",
+      story: "路线与探店",
+      event: "周末约伴",
+      supply: "好物与装备",
+      demand: "寻搭子 / 求推荐",
+      alert: "路况与避雷",
+    });
+  }
+  if (/创投|具身|硬科技|创业|基金|种子轮/.test(text)) {
+    return Object.freeze({
+      all: "全部动态",
+      story: "一线拆解与洞察",
+      supply: "项目与 POC",
+      demand: "资金与合作寻源",
+      event: "闭门交流局",
+      alert: "行业风险预警",
+    });
+  }
+  if (/巡演|应援|演唱会|观影|演出/.test(text)) {
+    return Object.freeze({
+      all: "全部动态",
+      story: "观演 Repo 与攻略",
+      event: "线下应援组局",
+      supply: "原价转票 / 周边",
+      demand: "求票与拼房搭子",
+      alert: "防黄牛预警",
+    });
+  }
+  return Object.freeze({
+    all: "全部动态",
+    story: "生活与攻略",
+    supply: "真实供给",
+    demand: "需求寻源",
+    event: "同城组局",
+    alert: "实时预警",
+  });
+}
+
+function buildStewardWhisper(params: {
+  readonly viewerPairingCount: number;
+  readonly activePairingCount: number;
+  readonly stewardIntercepted7d: number;
+  readonly stewardPaired7d: number;
+  readonly essenceCount: number;
+  readonly stewardRulesZh: string;
+}): string {
+  if (params.viewerPairingCount > 0) {
+    return `守圈助理为你撮合 ${params.viewerPairingCount} 条高契合对接`;
+  }
+  if (params.stewardPaired7d > 0 && params.stewardIntercepted7d > 0) {
+    return `本周静默拦截 ${params.stewardIntercepted7d} 条水帖 · 促成 ${params.stewardPaired7d} 对对接`;
+  }
+  if (params.activePairingCount > 0) {
+    return `圈内现有 ${params.activePairingCount} 组高契合供需待接手`;
+  }
+  if (params.stewardIntercepted7d > 0) {
+    return `本周已静默拦截 ${params.stewardIntercepted7d} 条干扰与广告帖`;
+  }
+  if (params.essenceCount > 0) {
+    return `已沉淀 ${params.essenceCount} 篇精选指南 Wiki`;
+  }
+  const compactRule = params.stewardRulesZh.replace(/\s+/g, " ").trim();
+  return compactRule.length > 0
+    ? `守圈助理在线 · ${compactRule.slice(0, 24)}${compactRule.length > 24 ? "…" : ""}`
+    : "守圈助理全天候护航圈内高质量讨论";
+}
+
+function normalizeL2Vector(sum: Float32Array): Float32Array | null {
+  let normSq = 0;
+  for (let i = 0; i < sum.length; i += 1) {
+    const v = sum[i] ?? 0;
+    normSq += v * v;
+  }
+  if (normSq <= 1e-12) {
+    return null;
+  }
+  const inv = 1 / Math.sqrt(normSq);
+  const out = new Float32Array(sum.length);
+  for (let i = 0; i < sum.length; i += 1) {
+    out[i] = (sum[i] ?? 0) * inv;
+  }
+  return out;
+}
+
+/**
+ * Sovereign Information Distribution & Autonomous Circles Engine backed by Node 24 SQLite
+ * (FTS5 + WAL), in-memory 256d Float32 embedding cache, and 7-day rolling Bloom filters.
+ */
+export class DistributionService {
+  private readonly db: DatabaseSync;
+  private readonly runInTransaction: <T>(fn: () => T) => T;
+  private readonly host: DistributionServiceHost;
+  private readonly impressionBloom = new RollingImpressionBloom();
+  private readonly embeddingCache = new Map<string, Float32Array>();
+
+  constructor(options: {
+    readonly db: DatabaseSync;
+    readonly runInTransaction: <T>(fn: () => T) => T;
+    readonly host: DistributionServiceHost;
+  }) {
+    this.db = options.db;
+    this.runInTransaction = options.runInTransaction;
+    this.host = options.host;
+    this.initSchema();
+    this.hydrateImpressionBloomFromDb();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS dist_circles (
+        circle_id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        monogram TEXT NOT NULL,
+        mineral_tone TEXT NOT NULL DEFAULT 'celadon',
+        manifesto TEXT NOT NULL DEFAULT '',
+        geo_city TEXT DEFAULT NULL,
+        domain_tags_json TEXT NOT NULL DEFAULT '[]',
+        creator_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
+        steward_bot_actor_id TEXT DEFAULT NULL REFERENCES platform_actors(actor_id),
+        steward_rules_zh TEXT NOT NULL DEFAULT '',
+        steward_blacklist_json TEXT NOT NULL DEFAULT '[]',
+        member_count INTEGER NOT NULL DEFAULT 1,
+        steward_intercepted_7d INTEGER NOT NULL DEFAULT 0,
+        steward_paired_7d INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dist_circles_city ON dist_circles(geo_city);
+      CREATE INDEX IF NOT EXISTS idx_dist_circles_updated ON dist_circles(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS dist_circle_members (
+        circle_id TEXT NOT NULL REFERENCES dist_circles(circle_id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'member',
+        reputation_score REAL NOT NULL DEFAULT 0.5,
+        last_visited_at TEXT NOT NULL,
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (circle_id, actor_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_dist_circle_members_actor ON dist_circle_members(actor_id);
+
+      CREATE TABLE IF NOT EXISTS dist_post_enrichments (
+        post_id TEXT PRIMARY KEY REFERENCES social_posts(post_id) ON DELETE CASCADE,
+        author_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
+        primary_circle_id TEXT DEFAULT NULL REFERENCES dist_circles(circle_id) ON DELETE SET NULL,
+        circle_affinities_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'fast_ready',
+        circle_admission TEXT NOT NULL DEFAULT 'admitted',
+        discard_reason TEXT DEFAULT NULL,
+        content_modality TEXT NOT NULL DEFAULT 'story',
+        modality_label_zh TEXT NOT NULL DEFAULT '生活与攻略',
+        summary TEXT NOT NULL DEFAULT '',
+        keywords_json TEXT NOT NULL DEFAULT '[]',
+        geo_city TEXT DEFAULT NULL,
+        geo_district TEXT DEFAULT NULL,
+        quality_score REAL NOT NULL DEFAULT 0.5,
+        slop_score REAL NOT NULL DEFAULT 0.0,
+        essence_eligible INTEGER NOT NULL DEFAULT 0,
+        is_circle_pinned INTEGER NOT NULL DEFAULT 0,
+        is_circle_essence INTEGER NOT NULL DEFAULT 0,
+        steward_verified_label TEXT DEFAULT NULL,
+        event_time_label TEXT DEFAULT NULL,
+        event_location_label TEXT DEFAULT NULL,
+        implicit_criteria_json TEXT DEFAULT NULL,
+        content_sha256 TEXT NOT NULL DEFAULT '',
+        simhash64 TEXT NOT NULL DEFAULT '0000000000000000',
+        semantic_group_id TEXT NOT NULL DEFAULT '',
+        expires_at_ms INTEGER DEFAULT NULL,
+        event_start_at_ms INTEGER DEFAULT NULL,
+        embedding_f32 BLOB DEFAULT NULL,
+        last_active_at_ms INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_circle
+        ON dist_post_enrichments(primary_circle_id, circle_admission, last_active_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_modality
+        ON dist_post_enrichments(content_modality, created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_group
+        ON dist_post_enrichments(semantic_group_id);
+      CREATE INDEX IF NOT EXISTS idx_dist_post_enrich_city
+        ON dist_post_enrichments(geo_city);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS dist_posts_fts USING fts5(
+        post_id UNINDEXED,
+        title_tok,
+        body_tok,
+        keywords_tok,
+        circle_tok,
+        geo_tok,
+        tokenize = 'unicode61'
+      );
+
+      CREATE TABLE IF NOT EXISTS dist_post_stats (
+        post_id TEXT PRIMARY KEY REFERENCES social_posts(post_id) ON DELETE CASCADE,
+        consumed_count INTEGER NOT NULL DEFAULT 0,
+        surface_count INTEGER NOT NULL DEFAULT 0,
+        useful_count INTEGER NOT NULL DEFAULT 0,
+        high_value_count INTEGER NOT NULL DEFAULT 0,
+        negative_count INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS dist_circle_pairings (
+        pairing_id TEXT PRIMARY KEY,
+        circle_id TEXT NOT NULL REFERENCES dist_circles(circle_id) ON DELETE CASCADE,
+        post_a_id TEXT NOT NULL REFERENCES social_posts(post_id) ON DELETE CASCADE,
+        post_b_id TEXT NOT NULL REFERENCES social_posts(post_id) ON DELETE CASCADE,
+        actor_a_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
+        actor_b_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
+        pair_score REAL NOT NULL,
+        match_score_100 INTEGER NOT NULL,
+        reason_zh TEXT NOT NULL,
+        highlights_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'suggested',
+        screening_session_id TEXT DEFAULT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (post_a_id, post_b_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_dist_pairings_circle
+        ON dist_circle_pairings(circle_id, status, pair_score DESC);
+
+      CREATE TABLE IF NOT EXISTS dist_impressions (
+        day_key TEXT NOT NULL,
+        viewer_actor_id TEXT NOT NULL,
+        post_id TEXT NOT NULL,
+        semantic_group_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dist_impressions_day ON dist_impressions(day_key);
+      CREATE INDEX IF NOT EXISTS idx_dist_impressions_viewer
+        ON dist_impressions(viewer_actor_id, created_at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS dist_feedback_logs (
+        viewer_actor_id TEXT NOT NULL,
+        post_id TEXT NOT NULL REFERENCES social_posts(post_id) ON DELETE CASCADE,
+        signal_kind TEXT NOT NULL,
+        score INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (viewer_actor_id, post_id, signal_kind)
+      );
+      CREATE INDEX IF NOT EXISTS idx_dist_feedback_post
+        ON dist_feedback_logs(post_id, signal_kind);
+
+      CREATE TABLE IF NOT EXISTS dist_feed_sessions (
+        viewer_actor_id TEXT PRIMARY KEY,
+        overflow_ids_json TEXT NOT NULL DEFAULT '[]',
+        expires_at_ms INTEGER NOT NULL
+      );
+    `);
+  }
+
+  private hydrateImpressionBloomFromDb(): void {
+    const cutoffMs = Date.now() - IMPRESSION_LOOKBACK_DAYS * ONE_DAY_MS;
+    const minDayKey = formatUtcDayKey(cutoffMs);
+    const rows = this.db
+      .prepare(
+        `SELECT day_key, viewer_actor_id, semantic_group_id
+         FROM dist_impressions
+         WHERE day_key >= ?`,
+      )
+      .all(minDayKey) as {
+      readonly day_key: string;
+      readonly viewer_actor_id: string;
+      readonly semantic_group_id: string;
+    }[];
+    for (const row of rows) {
+      this.impressionBloom.record(
+        row.viewer_actor_id,
+        row.semantic_group_id,
+        row.day_key,
+      );
+    }
+    this.impressionBloom.pruneOlderThan(minDayKey);
+  }
+
+  private getKnownCircleSignatures(): readonly KnownCircleSignature[] {
+    const rows = this.db
+      .prepare("SELECT * FROM dist_circles ORDER BY updated_at DESC")
+      .all() as unknown as DistCircleRow[];
+    return rows.map((row) => ({
+      circle_id: row.circle_id,
+      slug: row.slug,
+      title: row.title,
+      geo_city: row.geo_city,
+      domain_tags: safeJsonParse<string[]>(row.domain_tags_json, []),
+      steward_rules_zh: row.steward_rules_zh,
+      steward_blacklist: safeJsonParse<string[]>(row.steward_blacklist_json, []),
+    }));
+  }
+
+  resolveCircleRow(circleIdOrSlug: string): DistCircleRow | null {
+    const trimmed = circleIdOrSlug.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT * FROM dist_circles WHERE circle_id = ? OR LOWER(slug) = LOWER(?) LIMIT 1",
+      )
+      .get(trimmed, trimmed) as DistCircleRow | undefined;
+    return row ?? null;
+  }
+
+  requireCircleRow(circleIdOrSlug: string): DistCircleRow {
+    const row = this.resolveCircleRow(circleIdOrSlug);
+    if (!row) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Circle "${circleIdOrSlug}" not found.`,
+      );
+    }
+    return row;
+  }
+
+  private getCircleMemberRow(
+    circleId: string,
+    actorId: string,
+  ): DistCircleMemberRow | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
+      )
+      .get(circleId, actorId) as DistCircleMemberRow | undefined;
+    return row ?? null;
+  }
+
+  private getEmbeddingForEnrichmentRow(row: DistPostEnrichmentRow): Float32Array {
+    const cached = this.embeddingCache.get(row.post_id);
+    if (cached) {
+      return cached;
+    }
+    if (row.embedding_f32 && row.embedding_f32.byteLength > 0) {
+      const vec = deserializeFloat32Embedding(row.embedding_f32);
+      this.embeddingCache.set(row.post_id, vec);
+      return vec;
+    }
+    const post = this.host.getPostRowSnapshot(row.post_id);
+    const vec = computeSemanticEmbedding256(
+      `${post?.title ?? ""} ${post?.body ?? row.summary}`,
+    );
+    this.embeddingCache.set(row.post_id, vec);
+    return vec;
+  }
+
+  preparePostEnrichment(params: {
+    readonly postId: string;
+    readonly authorActorId: string;
+    readonly title: string;
+    readonly body: string;
+    readonly tags: readonly string[];
+    readonly explicitCircleIdOrSlug?: string | null;
+    readonly hasMediaOrArtifact: boolean;
+    readonly nowMs?: number;
+  }): PreparedPostEnrichment {
+    let explicitCircle: DistCircleRow | null = null;
+    if (
+      params.explicitCircleIdOrSlug &&
+      params.explicitCircleIdOrSlug.trim().length > 0
+    ) {
+      explicitCircle = this.requireCircleRow(params.explicitCircleIdOrSlug);
+    }
+
+    const knownCircles = this.getKnownCircleSignatures();
+    const nowMs = params.nowMs ?? Date.now();
+    const fastResult = fastEnrichPost({
+      post_id: params.postId,
+      author_actor_id: params.authorActorId,
+      title: params.title,
+      body: params.body,
+      tags: params.tags,
+      explicit_circle_id: explicitCircle?.circle_id ?? null,
+      known_circles: knownCircles,
+      has_media_or_artifact: params.hasMediaOrArtifact,
+      now_ms: nowMs,
+    });
+
+    const primaryCircle =
+      explicitCircle ??
+      (fastResult.primary_circle_id
+        ? this.resolveCircleRow(fastResult.primary_circle_id)
+        : null);
+
+    const memberRow = primaryCircle
+      ? this.getCircleMemberRow(primaryCircle.circle_id, params.authorActorId)
+      : null;
+
+    const stewardResult = evaluateStewardAdmissionAndQuality({
+      title: params.title,
+      body: params.body,
+      content_modality: fastResult.content_modality,
+      has_media_or_artifact: params.hasMediaOrArtifact,
+      circle_title: primaryCircle?.title ?? null,
+      steward_rules_zh: primaryCircle?.steward_rules_zh ?? null,
+      steward_blacklist: primaryCircle
+        ? safeJsonParse<string[]>(primaryCircle.steward_blacklist_json, [])
+        : [],
+      author_reputation_score: memberRow?.reputation_score ?? 0.5,
+    });
+
+    const embedText = [
+      params.title,
+      params.body,
+      fastResult.keywords.join(" "),
+      fastResult.geo_city ?? "",
+      fastResult.geo_district ?? "",
+      primaryCircle?.title ?? "",
+    ].join(" ");
+    const embedding = computeSemanticEmbedding256(embedText);
+
+    return {
+      fastResult,
+      stewardResult,
+      embedding,
+      primaryCircle,
+    };
+  }
+
+  commitPostEnrichment(params: {
+    readonly postId: string;
+    readonly authorActorId: string;
+    readonly title: string;
+    readonly body: string;
+    readonly prepared: PreparedPostEnrichment;
+    readonly createdAtMs: number;
+    readonly updatedAtMs?: number;
+    readonly isPinned?: boolean;
+    readonly isEssence?: boolean;
+    readonly overrideStewardVerifiedLabel?: string | null;
+    readonly skipCircleStatsIncrement?: boolean;
+    readonly skipAutoPairing?: boolean;
+    readonly pairingNowMs?: number;
+  }): void {
+    const { fastResult, stewardResult, embedding, primaryCircle } =
+      params.prepared;
+    const nowMs = params.updatedAtMs ?? params.createdAtMs;
+
+    // Collect recent neighbor enrichments for modality-aware semantic group clustering
+    const recentRows = this.db
+      .prepare(
+        `SELECT * FROM dist_post_enrichments
+         WHERE post_id != ? AND circle_admission = 'admitted'
+         ORDER BY created_at_ms DESC
+         LIMIT 80`,
+      )
+      .all(params.postId) as unknown as DistPostEnrichmentRow[];
+
+    const neighbors: GroupClusterNeighbor[] = [];
+    for (const neighborRow of recentRows) {
+      const neighborVec = this.getEmbeddingForEnrichmentRow(neighborRow);
+      const cosine = cosineSimilarity256(embedding, neighborVec);
+      if (cosine >= 0.75) {
+        neighbors.push({
+          post_id: neighborRow.post_id,
+          author_actor_id: neighborRow.author_actor_id,
+          primary_circle_id: neighborRow.primary_circle_id,
+          content_modality: normalizeModality(neighborRow.content_modality),
+          semantic_group_id: neighborRow.semantic_group_id || neighborRow.post_id,
+          created_at_ms: neighborRow.created_at_ms,
+          cosine,
+        });
+      }
+    }
+
+    const semanticGroupId = resolveModalitySemanticGroupId({
+      post_id: params.postId,
+      author_actor_id: params.authorActorId,
+      primary_circle_id: primaryCircle?.circle_id ?? null,
+      content_modality: fastResult.content_modality,
+      created_at_ms: params.createdAtMs,
+      neighbors,
+    });
+
+    const isPinned = params.isPinned ? 1 : 0;
+    const isEssence = params.isEssence ? 1 : 0;
+    const verifiedLabel =
+      params.overrideStewardVerifiedLabel !== undefined
+        ? params.overrideStewardVerifiedLabel
+        : stewardResult.steward_verified_label;
+    const embeddingBlob = serializeFloat32Embedding(embedding);
+
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO dist_post_enrichments (
+             post_id, author_actor_id, primary_circle_id, circle_affinities_json,
+             status, circle_admission, discard_reason, content_modality,
+             modality_label_zh, summary, keywords_json, geo_city, geo_district,
+             quality_score, slop_score, essence_eligible, is_circle_pinned,
+             is_circle_essence, steward_verified_label, event_time_label,
+             event_location_label, implicit_criteria_json, content_sha256,
+             simhash64, semantic_group_id, expires_at_ms, event_start_at_ms,
+             embedding_f32, last_active_at_ms, created_at_ms, updated_at_ms
+           ) VALUES (
+             ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           )
+           ON CONFLICT(post_id) DO UPDATE SET
+             primary_circle_id = excluded.primary_circle_id,
+             circle_affinities_json = excluded.circle_affinities_json,
+             status = excluded.status,
+             circle_admission = excluded.circle_admission,
+             discard_reason = excluded.discard_reason,
+             content_modality = excluded.content_modality,
+             modality_label_zh = excluded.modality_label_zh,
+             summary = excluded.summary,
+             keywords_json = excluded.keywords_json,
+             geo_city = excluded.geo_city,
+             geo_district = excluded.geo_district,
+             quality_score = excluded.quality_score,
+             slop_score = excluded.slop_score,
+             essence_eligible = excluded.essence_eligible,
+             is_circle_pinned = CASE WHEN excluded.is_circle_pinned = 1 THEN 1 ELSE dist_post_enrichments.is_circle_pinned END,
+             is_circle_essence = CASE WHEN excluded.is_circle_essence = 1 THEN 1 ELSE dist_post_enrichments.is_circle_essence END,
+             steward_verified_label = excluded.steward_verified_label,
+             event_time_label = excluded.event_time_label,
+             event_location_label = excluded.event_location_label,
+             implicit_criteria_json = excluded.implicit_criteria_json,
+             content_sha256 = excluded.content_sha256,
+             simhash64 = excluded.simhash64,
+             semantic_group_id = excluded.semantic_group_id,
+             expires_at_ms = excluded.expires_at_ms,
+             event_start_at_ms = excluded.event_start_at_ms,
+             embedding_f32 = excluded.embedding_f32,
+             updated_at_ms = excluded.updated_at_ms`,
+        )
+        .run(
+          params.postId,
+          params.authorActorId,
+          primaryCircle?.circle_id ?? null,
+          JSON.stringify(fastResult.circle_affinities),
+          stewardResult.admission,
+          stewardResult.discard_reason,
+          fastResult.content_modality,
+          fastResult.modality_label_zh,
+          fastResult.summary,
+          JSON.stringify(fastResult.keywords),
+          fastResult.geo_city,
+          fastResult.geo_district,
+          stewardResult.quality_score,
+          stewardResult.slop_score,
+          stewardResult.essence_eligible ? 1 : 0,
+          isPinned,
+          isEssence,
+          verifiedLabel,
+          fastResult.event_time_label,
+          fastResult.event_location_label,
+          fastResult.implicit_criteria
+            ? JSON.stringify(fastResult.implicit_criteria)
+            : null,
+          fastResult.content_sha256,
+          fastResult.simhash64,
+          semanticGroupId,
+          fastResult.expires_at_ms,
+          fastResult.event_start_at_ms,
+          embeddingBlob,
+          nowMs,
+          params.createdAtMs,
+          nowMs,
+        );
+
+      this.db
+        .prepare("DELETE FROM dist_posts_fts WHERE post_id = ?")
+        .run(params.postId);
+      this.db
+        .prepare(
+          `INSERT INTO dist_posts_fts (
+             post_id, title_tok, body_tok, keywords_tok, circle_tok, geo_tok
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.postId,
+          tokenizeForFts5(params.title),
+          tokenizeForFts5(params.body),
+          tokenizeForFts5(fastResult.keywords.join(" ")),
+          tokenizeForFts5(primaryCircle ? `${primaryCircle.title} ${primaryCircle.slug}` : ""),
+          tokenizeForFts5(
+            `${fastResult.geo_city ?? ""} ${fastResult.geo_district ?? ""}`.trim(),
+          ),
+        );
+
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO dist_post_stats (
+             post_id, consumed_count, surface_count, useful_count, high_value_count, negative_count
+           ) VALUES (?, 0, 0, 0, 0, 0)`,
+        )
+        .run(params.postId);
+
+      if (
+        stewardResult.admission === "steward_filtered" &&
+        primaryCircle &&
+        !params.skipCircleStatsIncrement
+      ) {
+        this.db
+          .prepare(
+            `UPDATE dist_circles
+             SET steward_intercepted_7d = steward_intercepted_7d + 1,
+                 updated_at = ?
+             WHERE circle_id = ?`,
+          )
+          .run(new Date(nowMs).toISOString(), primaryCircle.circle_id);
+        this.recomputeAuthorCircleTrust(
+          primaryCircle.circle_id,
+          params.authorActorId,
+        );
+      }
+    });
+
+    this.embeddingCache.set(params.postId, embedding);
+
+    if (
+      stewardResult.admission === "admitted" &&
+      primaryCircle &&
+      !params.skipAutoPairing
+    ) {
+      this.scanAndUpsertCirclePairings(
+        params.postId,
+        primaryCircle.circle_id,
+        params.pairingNowMs ?? Date.now(),
+        params.skipCircleStatsIncrement === true,
+      );
+    }
+  }
+
+  /**
+   * Backfills enrichments and FTS5 rows for any existing `social_posts` rows missing them.
+   * Safe to invoke on upgraded pre-v4.0 SQLite DBs even when `autoSeed=false`.
+   */
+  backfillMissingPostEnrichments(): number {
+    const missingRows = this.db
+      .prepare(
+        `SELECT p.post_id
+         FROM social_posts p
+         LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
+         WHERE e.post_id IS NULL
+         ORDER BY p.created_at ASC`,
+      )
+      .all() as { readonly post_id: string }[];
+
+    let count = 0;
+    for (const item of missingRows) {
+      const snap = this.host.getPostRowSnapshot(item.post_id);
+      if (!snap) continue;
+      const createdAtMs = Date.parse(snap.created_at);
+      const safeCreatedMs = Number.isFinite(createdAtMs)
+        ? createdAtMs
+        : Date.now();
+      const prepared = this.preparePostEnrichment({
+        postId: snap.post_id,
+        authorActorId: snap.author_actor_id,
+        title: snap.title,
+        body: snap.body,
+        tags: snap.tags,
+        hasMediaOrArtifact: snap.has_media_or_artifact,
+        nowMs: safeCreatedMs,
+      });
+      this.commitPostEnrichment({
+        postId: snap.post_id,
+        authorActorId: snap.author_actor_id,
+        title: snap.title,
+        body: snap.body,
+        prepared,
+        createdAtMs: safeCreatedMs,
+        skipCircleStatsIncrement: true,
+        skipAutoPairing: true,
+      });
+      count += 1;
+    }
+    return count;
+  }
+
+  private buildPairablePostInput(
+    row: DistPostEnrichmentRow,
+  ): PairablePostInput | null {
+    if (!row.primary_circle_id) {
+      return null;
+    }
+    const post = this.host.getPostRowSnapshot(row.post_id);
+    if (!post) {
+      return null;
+    }
+    // Never pair private-channel posts publicly inside a Circle
+    if (
+      post.channel_thread_id !== null &&
+      !this.host.canViewerAccessChannel(post.channel_thread_id, null)
+    ) {
+      return null;
+    }
+    return {
+      post_id: row.post_id,
+      circle_id: row.primary_circle_id,
+      author_actor_id: row.author_actor_id,
+      title: post.title,
+      body: post.body,
+      content_modality: normalizeModality(row.content_modality),
+      geo_city: row.geo_city,
+      geo_district: row.geo_district,
+      keywords: safeJsonParse<string[]>(row.keywords_json, []),
+      implicit_criteria: safeJsonParse<ImplicitMatchCriteria | null>(
+        row.implicit_criteria_json,
+        null,
+      ),
+      embedding: this.getEmbeddingForEnrichmentRow(row),
+      created_at_ms: row.created_at_ms,
+      expires_at_ms: row.expires_at_ms,
+    };
+  }
+
+  scanAndUpsertCirclePairings(
+    postId: string,
+    circleId: string,
+    nowMs = Date.now(),
+    skipStatsIncrement = false,
+  ): number {
+    const newRow = this.db
+      .prepare(
+        "SELECT * FROM dist_post_enrichments WHERE post_id = ? AND circle_admission = 'admitted'",
+      )
+      .get(postId) as DistPostEnrichmentRow | undefined;
+    if (!newRow || newRow.primary_circle_id !== circleId) {
+      return 0;
+    }
+    const newInput = this.buildPairablePostInput(newRow);
+    if (!newInput) {
+      return 0;
+    }
+
+    const candidates = this.db
+      .prepare(
+        `SELECT * FROM dist_post_enrichments
+         WHERE primary_circle_id = ?
+           AND post_id != ?
+           AND author_actor_id != ?
+           AND circle_admission = 'admitted'
+           AND content_modality IN ('supply', 'demand', 'event')
+         ORDER BY created_at_ms DESC
+         LIMIT 60`,
+      )
+      .all(circleId, postId, newRow.author_actor_id) as unknown as DistPostEnrichmentRow[];
+
+    const matches: {
+      readonly postA: PairablePostInput;
+      readonly postB: PairablePostInput;
+      readonly evalResult: NonNullable<ReturnType<typeof evaluateCirclePostPairing>>;
+    }[] = [];
+
+    for (const candRow of candidates) {
+      if (this.host.isPostModeratedRemoved(candRow.post_id)) {
+        continue;
+      }
+      const candInput = this.buildPairablePostInput(candRow);
+      if (!candInput) continue;
+
+      const evalResult = evaluateCirclePostPairing(newInput, candInput, nowMs);
+      if (!evalResult) continue;
+
+      // Canonical ordering: supply/event as postA, demand as postB; else lexicographical
+      let postA = newInput;
+      let postB = candInput;
+      if (
+        (candInput.content_modality === "supply" &&
+          newInput.content_modality === "demand") ||
+        (candInput.content_modality === "event" &&
+          newInput.content_modality === "demand") ||
+        (candInput.content_modality === newInput.content_modality &&
+          candInput.post_id < newInput.post_id)
+      ) {
+        postA = candInput;
+        postB = newInput;
+      }
+
+      matches.push({ postA, postB, evalResult });
+    }
+
+    if (matches.length === 0) {
+      return 0;
+    }
+
+    matches.sort((a, b) => b.evalResult.pair_score - a.evalResult.pair_score);
+    const topMatches = matches.slice(0, 3);
+    const nowIso = new Date(nowMs).toISOString();
+    let createdCount = 0;
+
+    this.runInTransaction(() => {
+      for (const m of topMatches) {
+        const existing = this.db
+          .prepare(
+            `SELECT pairing_id FROM dist_circle_pairings
+             WHERE (post_a_id = ? AND post_b_id = ?) OR (post_a_id = ? AND post_b_id = ?)
+             LIMIT 1`,
+          )
+          .get(
+            m.postA.post_id,
+            m.postB.post_id,
+            m.postB.post_id,
+            m.postA.post_id,
+          ) as { readonly pairing_id: string } | undefined;
+
+        if (existing) {
+          this.db
+            .prepare(
+              `UPDATE dist_circle_pairings
+               SET pair_score = ?, match_score_100 = ?, reason_zh = ?, highlights_json = ?
+               WHERE pairing_id = ?`,
+            )
+            .run(
+              m.evalResult.pair_score,
+              m.evalResult.match_score_100,
+              m.evalResult.reason_zh,
+              JSON.stringify(m.evalResult.highlights),
+              existing.pairing_id,
+            );
+        } else {
+          const pairingId = `pair_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+          this.db
+            .prepare(
+              `INSERT INTO dist_circle_pairings (
+                 pairing_id, circle_id, post_a_id, post_b_id, actor_a_id, actor_b_id,
+                 pair_score, match_score_100, reason_zh, highlights_json,
+                 status, screening_session_id, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'suggested', NULL, ?)`,
+            )
+            .run(
+              pairingId,
+              circleId,
+              m.postA.post_id,
+              m.postB.post_id,
+              m.postA.author_actor_id,
+              m.postB.author_actor_id,
+              m.evalResult.pair_score,
+              m.evalResult.match_score_100,
+              m.evalResult.reason_zh,
+              JSON.stringify(m.evalResult.highlights),
+              nowIso,
+            );
+          createdCount += 1;
+        }
+      }
+
+      if (createdCount > 0 && !skipStatsIncrement) {
+        this.db
+          .prepare(
+            `UPDATE dist_circles
+             SET steward_paired_7d = steward_paired_7d + ?,
+                 updated_at = ?
+             WHERE circle_id = ?`,
+          )
+          .run(createdCount, nowIso, circleId);
+      }
+    });
+
+    return createdCount;
+  }
+
+  /**
+   * Idempotently inserts a curated showcase pairing (used by demo showcase seed).
+   */
+  upsertCuratedPairing(params: {
+    readonly pairingId: string;
+    readonly circleId: string;
+    readonly postAId: string;
+    readonly postBId: string;
+    readonly actorAId: string;
+    readonly actorBId: string;
+    readonly pairScore: number;
+    readonly matchScore100: number;
+    readonly reasonZh: string;
+    readonly highlights: readonly string[];
+    readonly createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO dist_circle_pairings (
+           pairing_id, circle_id, post_a_id, post_b_id, actor_a_id, actor_b_id,
+           pair_score, match_score_100, reason_zh, highlights_json,
+           status, screening_session_id, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'suggested', NULL, ?)`,
+      )
+      .run(
+        params.pairingId,
+        params.circleId,
+        params.postAId,
+        params.postBId,
+        params.actorAId,
+        params.actorBId,
+        params.pairScore,
+        params.matchScore100,
+        params.reasonZh,
+        JSON.stringify(params.highlights),
+        params.createdAt,
+      );
+  }
+
+  touchPostActivity(postId: string, nowMs = Date.now()): void {
+    this.db
+      .prepare(
+        "UPDATE dist_post_enrichments SET last_active_at_ms = ?, updated_at_ms = ? WHERE post_id = ?",
+      )
+      .run(nowMs, nowMs, postId);
+  }
+
+  getPostDistributionBundle(postId: string): {
+    readonly circle: CircleBadgeView | null;
+    readonly distribution: PostDistributionMeta | null;
+    readonly circleAdmission: "admitted" | "steward_filtered";
+    readonly primaryCircleId: string | null;
+  } {
+    const enrich = this.db
+      .prepare("SELECT * FROM dist_post_enrichments WHERE post_id = ?")
+      .get(postId) as DistPostEnrichmentRow | undefined;
+
+    if (!enrich) {
+      return {
+        circle: null,
+        distribution: null,
+        circleAdmission: "admitted",
+        primaryCircleId: null,
+      };
+    }
+
+    const stats = this.db
+      .prepare("SELECT * FROM dist_post_stats WHERE post_id = ?")
+      .get(postId) as DistPostStatsRow | undefined;
+
+    let circle: CircleBadgeView | null = null;
+    if (enrich.primary_circle_id) {
+      const cRow = this.resolveCircleRow(enrich.primary_circle_id);
+      if (cRow) {
+        circle = Object.freeze({
+          circle_id: cRow.circle_id,
+          slug: cRow.slug,
+          title: cRow.title,
+          monogram: cRow.monogram,
+          mineral_tone: normalizeMineralTone(cRow.mineral_tone),
+          geo_city: cRow.geo_city,
+        });
+      }
+    }
+
+    const distribution: PostDistributionMeta = Object.freeze({
+      content_modality: normalizeModality(enrich.content_modality),
+      modality_label_zh: enrich.modality_label_zh,
+      summary: enrich.summary,
+      keywords: Object.freeze(safeJsonParse<string[]>(enrich.keywords_json, [])),
+      geo_city: enrich.geo_city,
+      geo_district: enrich.geo_district,
+      quality_score: enrich.quality_score,
+      is_circle_pinned: enrich.is_circle_pinned === 1,
+      is_circle_essence: enrich.is_circle_essence === 1,
+      essence_eligible: enrich.essence_eligible === 1,
+      expires_at:
+        enrich.expires_at_ms !== null
+          ? new Date(enrich.expires_at_ms).toISOString()
+          : null,
+      event_time_label: enrich.event_time_label,
+      event_location_label: enrich.event_location_label,
+      steward_verified_label: enrich.steward_verified_label,
+      implicit_criteria: safeJsonParse<ImplicitMatchCriteria | null>(
+        enrich.implicit_criteria_json,
+        null,
+      ),
+      consumed_count: stats?.consumed_count ?? 0,
+      high_value_count: stats?.high_value_count ?? 0,
+    });
+
+    return {
+      circle,
+      distribution,
+      circleAdmission:
+        enrich.circle_admission === "steward_filtered"
+          ? "steward_filtered"
+          : "admitted",
+      primaryCircleId: enrich.primary_circle_id,
+    };
+  }
+
+  isPostStewardFilteredForViewer(
+    postId: string,
+    authorActorId: string,
+    viewerActorId: string | null,
+  ): boolean {
+    if (viewerActorId && viewerActorId === authorActorId) {
+      return false;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT circle_admission FROM dist_post_enrichments WHERE post_id = ?",
+      )
+      .get(postId) as { readonly circle_admission: string } | undefined;
+    return row?.circle_admission === "steward_filtered";
+  }
+
+  private hydrateCircleSummary(
+    row: DistCircleRow,
+    viewerActorId: string | null,
+  ): CircleSummaryView {
+    const creator = this.host.getActorSnapshot(row.creator_actor_id);
+    const stewardBot = row.steward_bot_actor_id
+      ? this.host.getActorSnapshot(row.steward_bot_actor_id)
+      : null;
+
+    const countsRow = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS post_count,
+           SUM(CASE WHEN is_circle_essence = 1 THEN 1 ELSE 0 END) AS essence_count
+         FROM dist_post_enrichments
+         WHERE primary_circle_id = ? AND circle_admission = 'admitted'`,
+      )
+      .get(row.circle_id) as
+      | { readonly post_count: number; readonly essence_count: number | null }
+      | undefined;
+
+    const pairingCountsRow = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS active_pairing_count,
+           SUM(CASE WHEN ? IS NOT NULL AND (actor_a_id = ? OR actor_b_id = ?) THEN 1 ELSE 0 END) AS viewer_pairing_count
+         FROM dist_circle_pairings
+         WHERE circle_id = ? AND status IN ('suggested', 'screening')`,
+      )
+      .get(
+        viewerActorId,
+        viewerActorId ?? "",
+        viewerActorId ?? "",
+        row.circle_id,
+      ) as
+      | {
+          readonly active_pairing_count: number;
+          readonly viewer_pairing_count: number | null;
+        }
+      | undefined;
+
+    const memberRow = viewerActorId
+      ? this.getCircleMemberRow(row.circle_id, viewerActorId)
+      : null;
+    const memberCountRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
+      )
+      .get(row.circle_id) as { readonly cnt: number } | undefined;
+
+    const postCount = countsRow?.post_count ?? 0;
+    const essenceCount = countsRow?.essence_count ?? 0;
+    const activePairingCount = pairingCountsRow?.active_pairing_count ?? 0;
+    const viewerPairingCount = pairingCountsRow?.viewer_pairing_count ?? 0;
+    const memberCount = Math.max(memberCountRow?.cnt ?? 0, row.member_count, 1);
+
+    const whisper = buildStewardWhisper({
+      viewerPairingCount,
+      activePairingCount,
+      stewardIntercepted7d: row.steward_intercepted_7d,
+      stewardPaired7d: row.steward_paired_7d,
+      essenceCount,
+      stewardRulesZh: row.steward_rules_zh,
+    });
+
+    const myRole: CircleMemberRole | null = memberRow
+      ? (memberRow.role as CircleMemberRole)
+      : null;
+
+    return Object.freeze({
+      circle_id: row.circle_id,
+      slug: row.slug,
+      title: row.title,
+      monogram: row.monogram,
+      mineral_tone: normalizeMineralTone(row.mineral_tone),
+      manifesto: row.manifesto,
+      geo_city: row.geo_city,
+      domain_tags: Object.freeze(safeJsonParse<string[]>(row.domain_tags_json, [])),
+      creator_handle: creator?.handle ?? "unknown",
+      creator_display_name: creator?.display_name ?? "主理人",
+      steward_bot_handle: stewardBot?.handle ?? null,
+      steward_bot_display_name:
+        stewardBot?.display_name ?? `${row.title.slice(0, 6)}守圈助理`,
+      steward_rules_zh: row.steward_rules_zh,
+      member_count: memberCount,
+      post_count: postCount,
+      essence_count: essenceCount,
+      active_pairing_count: activePairingCount,
+      viewer_pairing_count: viewerPairingCount,
+      steward_intercepted_7d: row.steward_intercepted_7d,
+      steward_paired_7d: row.steward_paired_7d,
+      steward_whisper_zh: whisper,
+      joined_by_me: memberRow !== null,
+      my_role: myRole,
+      my_reputation_score: memberRow ? memberRow.reputation_score : null,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+  }
+
+  listCircles(params: {
+    readonly viewerActorId: string;
+    readonly q?: string;
+    readonly geoCity?: string;
+    readonly joinedOnly?: boolean;
+  }): {
+    readonly joined: readonly CircleSummaryView[];
+    readonly discover: readonly CircleSummaryView[];
+    readonly total: number;
+  } {
+    const query = (params.q ?? "").trim().toLowerCase();
+    const cityFilter = (params.geoCity ?? "").trim().toLowerCase();
+
+    const rows = this.db
+      .prepare("SELECT * FROM dist_circles ORDER BY updated_at DESC")
+      .all() as unknown as DistCircleRow[];
+
+    const joined: CircleSummaryView[] = [];
+    const discover: CircleSummaryView[] = [];
+
+    for (const row of rows) {
+      if (cityFilter.length > 0) {
+        const rowCity = (row.geo_city ?? "").toLowerCase();
+        if (rowCity !== cityFilter && !row.title.toLowerCase().includes(cityFilter)) {
+          continue;
+        }
+      }
+      if (query.length > 0) {
+        const hay =
+          `${row.title} ${row.slug} ${row.manifesto} ${row.geo_city ?? ""} ${row.domain_tags_json} ${row.steward_rules_zh}`.toLowerCase();
+        if (!hay.includes(query)) {
+          continue;
+        }
+      }
+      const summary = this.hydrateCircleSummary(row, params.viewerActorId);
+      if (summary.joined_by_me) {
+        joined.push(summary);
+      } else if (!params.joinedOnly) {
+        discover.push(summary);
+      }
+    }
+
+    joined.sort(
+      (a, b) =>
+        b.viewer_pairing_count - a.viewer_pairing_count ||
+        b.active_pairing_count - a.active_pairing_count ||
+        b.post_count - a.post_count ||
+        b.updated_at.localeCompare(a.updated_at),
+    );
+    discover.sort(
+      (a, b) =>
+        b.post_count +
+          b.member_count * 2 +
+          b.essence_count * 3 -
+          (a.post_count + a.member_count * 2 + a.essence_count * 3) ||
+        b.updated_at.localeCompare(a.updated_at),
+    );
+
+    return Object.freeze({
+      joined: Object.freeze(joined),
+      discover: Object.freeze(discover),
+      total: joined.length + discover.length,
+    });
+  }
+
+  createCircle(
+    params: CreateCircleRequest & {
+      readonly creatorActorId: string;
+      readonly explicitCircleId?: string;
+      readonly explicitStewardBotId?: string;
+      readonly explicitStewardHandle?: string;
+      readonly explicitMonogram?: string;
+      readonly explicitBlacklist?: readonly string[];
+      readonly initialIntercepted7d?: number;
+      readonly initialPaired7d?: number;
+      readonly createdAt?: string;
+    },
+  ): CircleSummaryView {
+    const title = params.title.trim();
+    if (title.length < 2 || title.length > 48) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "圈子名称需要 2 到 48 个字符。",
+      );
+    }
+    const manifesto = params.manifesto.trim();
+    if (manifesto.length < 2 || manifesto.length > 300) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "圈子主张（Manifesto）需要 2 到 300 个字符。",
+      );
+    }
+    const stewardRulesZh =
+      params.steward_rules_zh.trim().length >= 2
+        ? params.steward_rules_zh.trim().slice(0, 600)
+        : "守住圈子真实交流氛围，静默过滤纯水帖、硬广与低质搬运内容。";
+
+    const geoCity =
+      params.geo_city && params.geo_city.trim().length > 0
+        ? params.geo_city.trim().slice(0, 32)
+        : null;
+    const mineralTone = normalizeMineralTone(params.mineral_tone);
+    const monogram =
+      params.explicitMonogram?.trim() || deriveCircleMonogram(title);
+    const domainTags = deriveCircleDomainTags(
+      title,
+      manifesto,
+      geoCity,
+      params.domain_tags,
+    );
+    const blacklist =
+      params.explicitBlacklist && params.explicitBlacklist.length > 0
+        ? params.explicitBlacklist
+        : extractBlacklistFromRules(stewardRulesZh);
+
+    const baseSlug = deriveSlugFromTitle(title, params.slug);
+    let slug = baseSlug;
+    let attempt = 0;
+    while (
+      this.db
+        .prepare("SELECT 1 FROM dist_circles WHERE LOWER(slug) = LOWER(?)")
+        .get(slug) !== undefined
+    ) {
+      attempt += 1;
+      slug = `${baseSlug.slice(0, 32)}-${String(attempt)}`;
+    }
+
+    const circleId =
+      params.explicitCircleId ??
+      `cir_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const nowIso = params.createdAt ?? new Date().toISOString();
+    const stewardDisplayName =
+      params.steward_display_name?.trim() ||
+      `${title.replace(/圈$/, "").slice(0, 8)}守圈助理`;
+
+    return this.runInTransaction(() => {
+      const stewardBot = this.host.createStewardBotActor({
+        ownerActorId: params.creatorActorId,
+        slug,
+        circleTitle: title,
+        displayName: stewardDisplayName,
+        manifesto,
+        stewardRulesZh,
+        ...(params.explicitStewardBotId
+          ? { explicitActorId: params.explicitStewardBotId }
+          : {}),
+        ...(params.explicitStewardHandle
+          ? { explicitHandle: params.explicitStewardHandle }
+          : {}),
+        createdAt: nowIso,
+      });
+
+      this.db
+        .prepare(
+          `INSERT INTO dist_circles (
+             circle_id, slug, title, monogram, mineral_tone, manifesto, geo_city,
+             domain_tags_json, creator_actor_id, steward_bot_actor_id,
+             steward_rules_zh, steward_blacklist_json, member_count,
+             steward_intercepted_7d, steward_paired_7d, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+        )
+        .run(
+          circleId,
+          slug,
+          title,
+          monogram,
+          mineralTone,
+          manifesto,
+          geoCity,
+          JSON.stringify(domainTags),
+          params.creatorActorId,
+          stewardBot.actor_id,
+          stewardRulesZh,
+          JSON.stringify(blacklist),
+          params.initialIntercepted7d ?? 0,
+          params.initialPaired7d ?? 0,
+          nowIso,
+          nowIso,
+        );
+
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO dist_circle_members (
+             circle_id, actor_id, role, reputation_score, last_visited_at, joined_at
+           ) VALUES (?, ?, 'founder', 0.85, ?, ?)`,
+        )
+        .run(circleId, params.creatorActorId, nowIso, nowIso);
+
+      const createdRow = this.requireCircleRow(circleId);
+      return this.hydrateCircleSummary(createdRow, params.creatorActorId);
+    });
+  }
+
+  getCircleSummary(
+    circleIdOrSlug: string,
+    viewerActorId: string | null,
+  ): CircleSummaryView {
+    const row = this.requireCircleRow(circleIdOrSlug);
+    return this.hydrateCircleSummary(row, viewerActorId);
+  }
+
+  joinCircle(
+    circleIdOrSlug: string,
+    actorId: string,
+    role: CircleMemberRole = "member",
+  ): { readonly circle: CircleSummaryView; readonly joined: boolean } {
+    const row = this.requireCircleRow(circleIdOrSlug);
+    const nowIso = new Date().toISOString();
+
+    return this.runInTransaction(() => {
+      const existing = this.getCircleMemberRow(row.circle_id, actorId);
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO dist_circle_members (
+               circle_id, actor_id, role, reputation_score, last_visited_at, joined_at
+             ) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            row.circle_id,
+            actorId,
+            role,
+            role === "founder" ? 0.85 : 0.5,
+            nowIso,
+            nowIso,
+          );
+      }
+      const cnt = (
+        this.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
+          )
+          .get(row.circle_id) as { readonly cnt: number }
+      ).cnt;
+      this.db
+        .prepare(
+          "UPDATE dist_circles SET member_count = ?, updated_at = ? WHERE circle_id = ?",
+        )
+        .run(Math.max(1, cnt), nowIso, row.circle_id);
+
+      const updated = this.requireCircleRow(row.circle_id);
+      return Object.freeze({
+        circle: this.hydrateCircleSummary(updated, actorId),
+        joined: true,
+      });
+    });
+  }
+
+  leaveCircle(
+    circleIdOrSlug: string,
+    actorId: string,
+  ): { readonly circle: CircleSummaryView; readonly joined: boolean } {
+    const row = this.requireCircleRow(circleIdOrSlug);
+    const existing = this.getCircleMemberRow(row.circle_id, actorId);
+    if (existing && existing.role === "founder") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "圈子主理人无法退出自己创建的圈子。",
+      );
+    }
+    const nowIso = new Date().toISOString();
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          "DELETE FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
+        )
+        .run(row.circle_id, actorId);
+
+      const cnt = (
+        this.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
+          )
+          .get(row.circle_id) as { readonly cnt: number }
+      ).cnt;
+      this.db
+        .prepare(
+          "UPDATE dist_circles SET member_count = ?, updated_at = ? WHERE circle_id = ?",
+        )
+        .run(Math.max(1, cnt), nowIso, row.circle_id);
+
+      const updated = this.requireCircleRow(row.circle_id);
+      return Object.freeze({
+        circle: this.hydrateCircleSummary(updated, actorId),
+        joined: false,
+      });
+    });
+  }
+
+  private assertCanModerateCircle(circle: DistCircleRow, actorId: string): void {
+    if (circle.creator_actor_id === actorId) {
+      return;
+    }
+    const member = this.getCircleMemberRow(circle.circle_id, actorId);
+    if (member && (member.role === "founder" || member.role === "moderator")) {
+      return;
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+      403,
+      "只有圈子主理人或管理员可以调整守圈规则与精选内容。",
+    );
+  }
+
+  updateCircleSteward(
+    circleIdOrSlug: string,
+    actorId: string,
+    patch: {
+      readonly manifesto?: string;
+      readonly steward_rules_zh?: string;
+      readonly mineral_tone?: CircleMineralTone;
+      readonly steward_blacklist?: readonly string[];
+    },
+  ): CircleSummaryView {
+    const circle = this.requireCircleRow(circleIdOrSlug);
+    this.assertCanModerateCircle(circle, actorId);
+
+    const nextManifesto =
+      patch.manifesto !== undefined
+        ? patch.manifesto.trim().slice(0, 300)
+        : circle.manifesto;
+    if (nextManifesto.length < 2) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "圈子主张不能为空。",
+      );
+    }
+
+    const nextRules =
+      patch.steward_rules_zh !== undefined
+        ? patch.steward_rules_zh.trim().slice(0, 600)
+        : circle.steward_rules_zh;
+    if (nextRules.length < 2) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "守圈规则不能为空。",
+      );
+    }
+
+    const nextTone =
+      patch.mineral_tone !== undefined
+        ? normalizeMineralTone(patch.mineral_tone)
+        : normalizeMineralTone(circle.mineral_tone);
+    const nextBlacklist =
+      patch.steward_blacklist !== undefined
+        ? patch.steward_blacklist
+        : patch.steward_rules_zh !== undefined
+          ? extractBlacklistFromRules(nextRules)
+          : safeJsonParse<string[]>(circle.steward_blacklist_json, []);
+
+    const nowIso = new Date().toISOString();
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE dist_circles
+           SET manifesto = ?,
+               steward_rules_zh = ?,
+               mineral_tone = ?,
+               steward_blacklist_json = ?,
+               updated_at = ?
+           WHERE circle_id = ?`,
+        )
+        .run(
+          nextManifesto,
+          nextRules,
+          nextTone,
+          JSON.stringify(nextBlacklist),
+          nowIso,
+          circle.circle_id,
+        );
+
+      if (circle.steward_bot_actor_id) {
+        this.host.syncStewardBotPrompt({
+          botActorId: circle.steward_bot_actor_id,
+          circleTitle: circle.title,
+          manifesto: nextManifesto,
+          stewardRulesZh: nextRules,
+        });
+      }
+
+      const updated = this.requireCircleRow(circle.circle_id);
+      return this.hydrateCircleSummary(updated, actorId);
+    });
+  }
+
+  toggleCircleEssence(
+    circleIdOrSlug: string,
+    postId: string,
+    actorId: string,
+    patch?: {
+      readonly is_essence?: boolean;
+      readonly is_pinned?: boolean;
+    },
+  ): { readonly circle: CircleSummaryView; readonly postId: string } {
+    const circle = this.requireCircleRow(circleIdOrSlug);
+    this.assertCanModerateCircle(circle, actorId);
+
+    const postSnap = this.host.getPostRowSnapshot(postId);
+    if (!postSnap) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Post "${postId}" not found.`,
+      );
+    }
+    if (!this.host.canViewerAccessChannel(postSnap.channel_thread_id, actorId)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "You cannot curate a post from a private channel you do not belong to.",
+      );
+    }
+
+    let enrich = this.db
+      .prepare("SELECT * FROM dist_post_enrichments WHERE post_id = ?")
+      .get(postId) as DistPostEnrichmentRow | undefined;
+
+    if (!enrich) {
+      this.backfillMissingPostEnrichments();
+      enrich = this.db
+        .prepare("SELECT * FROM dist_post_enrichments WHERE post_id = ?")
+        .get(postId) as DistPostEnrichmentRow | undefined;
+    }
+
+    if (!enrich) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Enrichment for post "${postId}" not found.`,
+      );
+    }
+
+    const explicitEssence = patch?.is_essence;
+    const explicitPinned = patch?.is_pinned;
+    const nextEssence =
+      explicitEssence !== undefined
+        ? explicitEssence
+          ? 1
+          : 0
+        : explicitPinned === undefined
+          ? enrich.is_circle_essence === 1
+            ? 0
+            : 1
+          : enrich.is_circle_essence;
+    const nextPinned =
+      explicitPinned !== undefined
+        ? explicitPinned
+          ? 1
+          : 0
+        : enrich.is_circle_pinned;
+
+    const nowMs = Date.now();
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE dist_post_enrichments
+           SET primary_circle_id = COALESCE(primary_circle_id, ?),
+               circle_admission = 'admitted',
+               is_circle_essence = ?,
+               is_circle_pinned = ?,
+               updated_at_ms = ?
+           WHERE post_id = ?`,
+        )
+        .run(circle.circle_id, nextEssence, nextPinned, nowMs, postId);
+
+      this.recomputeAuthorCircleTrust(circle.circle_id, postSnap.author_actor_id);
+    });
+
+    const updatedCircle = this.requireCircleRow(circle.circle_id);
+    return Object.freeze({
+      circle: this.hydrateCircleSummary(updatedCircle, actorId),
+      postId,
+    });
+  }
+
+  private hydratePairingView(
+    row: DistPairingRow,
+    viewerActorId: string,
+  ): CirclePairingView | null {
+    const postASnap = this.host.getPostRowSnapshot(row.post_a_id);
+    const postBSnap = this.host.getPostRowSnapshot(row.post_b_id);
+    if (!postASnap || !postBSnap) {
+      return null;
+    }
+    if (
+      this.host.isPostModeratedRemoved(postASnap.post_id) ||
+      this.host.isPostModeratedRemoved(postBSnap.post_id) ||
+      this.host.isActorBlocked(viewerActorId, postASnap.author_actor_id) ||
+      this.host.isActorBlocked(viewerActorId, postBSnap.author_actor_id) ||
+      !this.host.canViewerAccessChannel(postASnap.channel_thread_id, viewerActorId) ||
+      !this.host.canViewerAccessChannel(postBSnap.channel_thread_id, viewerActorId)
+    ) {
+      return null;
+    }
+
+    const actorA = this.host.getActorSnapshot(postASnap.author_actor_id);
+    const actorB = this.host.getActorSnapshot(postBSnap.author_actor_id);
+    const enrichA = this.db
+      .prepare(
+        "SELECT content_modality FROM dist_post_enrichments WHERE post_id = ?",
+      )
+      .get(postASnap.post_id) as { readonly content_modality: string } | undefined;
+    const enrichB = this.db
+      .prepare(
+        "SELECT content_modality FROM dist_post_enrichments WHERE post_id = ?",
+      )
+      .get(postBSnap.post_id) as { readonly content_modality: string } | undefined;
+
+    const toSnippet = (
+      snap: DistributionPostRowSnapshot,
+      actor: DistributionActorSnapshot | null,
+      modalityRaw?: string,
+    ): CirclePairingPostSnippet => {
+      const compactBody = snap.body.replace(/\s+/g, " ").trim();
+      return Object.freeze({
+        post_id: snap.post_id,
+        title: snap.title || deriveEditorialTitle(snap.body),
+        body_excerpt:
+          compactBody.length > 96
+            ? `${compactBody.slice(0, 95)}…`
+            : compactBody,
+        author_handle: actor?.handle ?? "unknown",
+        author_display_name: actor?.display_name ?? "圈友",
+        content_modality: normalizeModality(modalityRaw),
+        created_at: snap.created_at,
+      });
+    };
+
+    const involvesMe =
+      row.actor_a_id === viewerActorId || row.actor_b_id === viewerActorId;
+    const counterpartPostId =
+      row.actor_a_id === viewerActorId ? row.post_b_id : row.post_a_id;
+    const threadId = row.screening_session_id
+      ? this.host.getScreeningThreadIdForSession(row.screening_session_id)
+      : null;
+
+    return Object.freeze({
+      pairing_id: row.pairing_id,
+      circle_id: row.circle_id,
+      pair_score: row.pair_score,
+      match_score_100: row.match_score_100,
+      reason_zh: row.reason_zh,
+      highlights: Object.freeze(safeJsonParse<string[]>(row.highlights_json, [])),
+      status: (row.status as CirclePairingView["status"]) ?? "suggested",
+      screening_session_id: row.screening_session_id,
+      thread_id: threadId,
+      post_a: toSnippet(postASnap, actorA, enrichA?.content_modality),
+      post_b: toSnippet(postBSnap, actorB, enrichB?.content_modality),
+      involves_me: involvesMe,
+      counterpart_post_id: counterpartPostId,
+      created_at: row.created_at,
+    });
+  }
+
+  getCircleDetailIds(
+    circleIdOrSlug: string,
+    viewerActorId: string,
+    options?: {
+      readonly modality?: "all" | ContentModality;
+      readonly sort?: "editorial" | "latest";
+    },
+  ): CircleDetailIdsResult {
+    const circle = this.requireCircleRow(circleIdOrSlug);
+    const memberRow = this.getCircleMemberRow(circle.circle_id, viewerActorId);
+    const prevVisitedMs = memberRow
+      ? Date.parse(memberRow.last_visited_at) || 0
+      : 0;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (memberRow) {
+      this.db
+        .prepare(
+          "UPDATE dist_circle_members SET last_visited_at = ? WHERE circle_id = ? AND actor_id = ?",
+        )
+        .run(nowIso, circle.circle_id, viewerActorId);
+    }
+
+    const enrichRows = this.db
+      .prepare(
+        `SELECT * FROM dist_post_enrichments
+         WHERE primary_circle_id = ?
+           AND circle_admission = 'admitted'
+         ORDER BY created_at_ms DESC`,
+      )
+      .all(circle.circle_id) as unknown as DistPostEnrichmentRow[];
+
+    // Filter out blocked / moderated / private-channel posts
+    const visibleEnrichRows: DistPostEnrichmentRow[] = [];
+    for (const row of enrichRows) {
+      const snap = this.host.getPostRowSnapshot(row.post_id);
+      if (!snap) continue;
+      if (this.host.isPostModeratedRemoved(snap.post_id)) continue;
+      if (this.host.isActorBlocked(viewerActorId, snap.author_actor_id)) {
+        continue;
+      }
+      if (!this.host.canViewerAccessChannel(snap.channel_thread_id, viewerActorId)) {
+        continue;
+      }
+      visibleEnrichRows.push(row);
+    }
+
+    // Build live modality facets with circle-contextual labels
+    const labels = resolveCircleFacetLabels(circle);
+    const modalityCounts = new Map<ContentModality, number>();
+    for (const row of visibleEnrichRows) {
+      const mod = normalizeModality(row.content_modality);
+      modalityCounts.set(mod, (modalityCounts.get(mod) ?? 0) + 1);
+    }
+
+    const facetOrder: readonly ContentModality[] = [
+      "supply",
+      "demand",
+      "story",
+      "event",
+      "alert",
+    ];
+    const facets: CircleSubFilterFacet[] = [
+      Object.freeze({
+        key: "all" as const,
+        label_zh: labels.all,
+        count: visibleEnrichRows.length,
+      }),
+    ];
+    for (const mod of facetOrder) {
+      const cnt = modalityCounts.get(mod) ?? 0;
+      if (cnt > 0) {
+        facets.push(
+          Object.freeze({
+            key: mod,
+            label_zh: labels[mod],
+            count: cnt,
+          }),
+        );
+      }
+    }
+
+    // Hydrate pairings in this circle
+    const pairingRows = this.db
+      .prepare(
+        `SELECT * FROM dist_circle_pairings
+         WHERE circle_id = ? AND status != 'dismissed'
+         ORDER BY pair_score DESC, created_at DESC
+         LIMIT 30`,
+      )
+      .all(circle.circle_id) as unknown as DistPairingRow[];
+
+    const pairings: CirclePairingView[] = [];
+    const viewerPairFitByPost = new Map<string, number>();
+    const pairingCountByPost = new Map<string, number>();
+
+    for (const pRow of pairingRows) {
+      const hydrated = this.hydratePairingView(pRow, viewerActorId);
+      if (!hydrated) continue;
+      pairings.push(hydrated);
+      pairingCountByPost.set(
+        pRow.post_a_id,
+        (pairingCountByPost.get(pRow.post_a_id) ?? 0) + 1,
+      );
+      pairingCountByPost.set(
+        pRow.post_b_id,
+        (pairingCountByPost.get(pRow.post_b_id) ?? 0) + 1,
+      );
+      if (pRow.actor_a_id === viewerActorId) {
+        viewerPairFitByPost.set(
+          pRow.post_b_id,
+          Math.max(viewerPairFitByPost.get(pRow.post_b_id) ?? 0, pRow.pair_score),
+        );
+      } else if (pRow.actor_b_id === viewerActorId) {
+        viewerPairFitByPost.set(
+          pRow.post_a_id,
+          Math.max(viewerPairFitByPost.get(pRow.post_a_id) ?? 0, pRow.pair_score),
+        );
+      }
+    }
+
+    // Author trust lookup map within this circle
+    const trustMap = new Map<string, number>();
+    const memberRows = this.db
+      .prepare(
+        "SELECT actor_id, reputation_score FROM dist_circle_members WHERE circle_id = ?",
+      )
+      .all(circle.circle_id) as {
+      readonly actor_id: string;
+      readonly reputation_score: number;
+    }[];
+    for (const m of memberRows) {
+      trustMap.set(m.actor_id, m.reputation_score);
+    }
+
+    const pinnedRows = visibleEnrichRows
+      .filter((r) => r.is_circle_pinned === 1)
+      .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+
+    const essenceRows = visibleEnrichRows
+      .filter((r) => r.is_circle_essence === 1)
+      .sort(
+        (a, b) =>
+          b.is_circle_pinned - a.is_circle_pinned ||
+          b.quality_score - a.quality_score ||
+          b.created_at_ms - a.created_at_ms,
+      );
+
+    const modalityFilter =
+      options?.modality && options.modality !== "all" ? options.modality : null;
+    const filteredStreamRows = modalityFilter
+      ? visibleEnrichRows.filter(
+          (r) => normalizeModality(r.content_modality) === modalityFilter,
+        )
+      : visibleEnrichRows;
+
+    const sortMode = options?.sort ?? "editorial";
+    let orderedStreamRows: DistPostEnrichmentRow[];
+    if (sortMode === "latest") {
+      orderedStreamRows = [...filteredStreamRows].sort(
+        (a, b) => b.created_at_ms - a.created_at_ms,
+      );
+    } else {
+      const scored = filteredStreamRows.map((row) => {
+        const verifiedMatches =
+          this.host.getScreeningMatchedCount(row.post_id) +
+          (pairingCountByPost.get(row.post_id) ?? 0);
+        const uniqueRepliers = this.host.getPostUniqueRepliersCount(row.post_id);
+        const score = scoreCircleStreamCandidate({
+          is_pinned: row.is_circle_pinned === 1,
+          is_essence: row.is_circle_essence === 1,
+          quality_score: row.quality_score,
+          unique_repliers: uniqueRepliers,
+          verified_matches: verifiedMatches,
+          pair_fit_for_viewer: viewerPairFitByPost.get(row.post_id) ?? 0,
+          author_trust_score: trustMap.get(row.author_actor_id) ?? 0.5,
+          last_active_at_ms: row.last_active_at_ms,
+          now_ms: nowMs,
+          has_unread_activity:
+            prevVisitedMs > 0 && row.last_active_at_ms > prevVisitedMs,
+        });
+        return { row, score };
+      });
+      scored.sort(
+        (a, b) =>
+          b.score - a.score || b.row.created_at_ms - a.row.created_at_ms,
+      );
+      orderedStreamRows = scored.map((entry) => entry.row);
+    }
+
+    return Object.freeze({
+      circle: this.hydrateCircleSummary(circle, viewerActorId),
+      facets: Object.freeze(facets),
+      pinned_post_ids: Object.freeze(pinnedRows.map((r) => r.post_id)),
+      stream_post_ids: Object.freeze(orderedStreamRows.map((r) => r.post_id)),
+      essence_post_ids: Object.freeze(essenceRows.map((r) => r.post_id)),
+      pairings: Object.freeze(pairings),
+    });
+  }
+
+  getPairingRowForConnect(
+    circleIdOrSlug: string,
+    pairingId: string,
+  ): { readonly circle: DistCircleRow; readonly pairing: DistPairingRow } {
+    const circle = this.requireCircleRow(circleIdOrSlug);
+    const pairing = this.db
+      .prepare(
+        "SELECT * FROM dist_circle_pairings WHERE pairing_id = ? AND circle_id = ?",
+      )
+      .get(pairingId, circle.circle_id) as DistPairingRow | undefined;
+    if (!pairing) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Pairing "${pairingId}" not found in circle "${circle.slug}".`,
+      );
+    }
+    return { circle, pairing };
+  }
+
+  markPairingConnected(
+    pairingId: string,
+    screeningSessionId: string | null,
+    viewerActorId: string,
+  ): CirclePairingView {
+    this.db
+      .prepare(
+        `UPDATE dist_circle_pairings
+         SET status = 'connected',
+             screening_session_id = COALESCE(?, screening_session_id)
+         WHERE pairing_id = ?`,
+      )
+      .run(screeningSessionId, pairingId);
+
+    const row = this.db
+      .prepare("SELECT * FROM dist_circle_pairings WHERE pairing_id = ?")
+      .get(pairingId) as DistPairingRow | undefined;
+    if (!row) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Pairing "${pairingId}" not found.`,
+      );
+    }
+    const hydrated = this.hydratePairingView(row, viewerActorId);
+    if (!hydrated) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Pairing "${pairingId}" is no longer accessible.`,
+      );
+    }
+    return hydrated;
+  }
+
+  recordPostFeedback(params: {
+    readonly viewerActorId: string;
+    readonly postId: string;
+    readonly kind: DistributionFeedbackKind;
+  }): { readonly ok: true; readonly score: number } {
+    if (!isValidFeedbackKind(params.kind)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid feedback kind "${String(params.kind)}". Expected surface | useful | high_value | not_interested.`,
+      );
+    }
+
+    const postSnap = this.host.getPostRowSnapshot(params.postId);
+    if (!postSnap) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Post "${params.postId}" not found.`,
+      );
+    }
+    if (
+      !this.host.canViewerAccessChannel(
+        postSnap.channel_thread_id,
+        params.viewerActorId,
+      )
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "You do not have access to this private channel post.",
+      );
+    }
+
+    const scoreMap: Readonly<Record<DistributionFeedbackKind, number>> = {
+      surface: 0,
+      useful: 1,
+      high_value: 2,
+      not_interested: -1,
+    };
+    const score = scoreMap[params.kind];
+    const nowMs = Date.now();
+    const isSelfAuthor = params.viewerActorId === postSnap.author_actor_id;
+
+    this.runInTransaction(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT 1 FROM dist_feedback_logs
+           WHERE viewer_actor_id = ? AND post_id = ? AND signal_kind = ?`,
+        )
+        .get(params.viewerActorId, params.postId, params.kind);
+
+      if (existing) {
+        return;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO dist_feedback_logs (
+             viewer_actor_id, post_id, signal_kind, score, created_at_ms
+           ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(params.viewerActorId, params.postId, params.kind, score, nowMs);
+
+      if (isSelfAuthor) {
+        // Protect author reputation & post stats from self-inflation
+        return;
+      }
+
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO dist_post_stats (
+             post_id, consumed_count, surface_count, useful_count, high_value_count, negative_count
+           ) VALUES (?, 0, 0, 0, 0, 0)`,
+        )
+        .run(params.postId);
+
+      const colByKind: Readonly<Record<DistributionFeedbackKind, string>> = {
+        surface: "surface_count",
+        useful: "useful_count",
+        high_value: "high_value_count",
+        not_interested: "negative_count",
+      };
+      const targetCol = colByKind[params.kind];
+      this.db
+        .prepare(
+          `UPDATE dist_post_stats SET ${targetCol} = ${targetCol} + 1 WHERE post_id = ?`,
+        )
+        .run(params.postId);
+
+      const enrich = this.db
+        .prepare(
+          "SELECT primary_circle_id FROM dist_post_enrichments WHERE post_id = ?",
+        )
+        .get(params.postId) as { readonly primary_circle_id: string | null } | undefined;
+      if (enrich?.primary_circle_id) {
+        this.recomputeAuthorCircleTrust(
+          enrich.primary_circle_id,
+          postSnap.author_actor_id,
+        );
+      }
+    });
+
+    return Object.freeze({ ok: true as const, score });
+  }
+
+  private recomputeAuthorCircleTrust(
+    circleId: string,
+    authorActorId: string,
+  ): void {
+    const member = this.getCircleMemberRow(circleId, authorActorId);
+    if (!member) {
+      return;
+    }
+
+    const agg = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(s.useful_count), 0) AS useful_count,
+           COALESCE(SUM(s.high_value_count), 0) AS high_value_count,
+           COALESCE(SUM(CASE WHEN e.is_circle_essence = 1 THEN 1 ELSE 0 END), 0) AS essence_count,
+           COALESCE(SUM(s.negative_count), 0) AS negative_count,
+           COALESCE(SUM(CASE WHEN e.circle_admission = 'steward_filtered' THEN 1 ELSE 0 END), 0) AS steward_filtered_count
+         FROM dist_post_enrichments e
+         LEFT JOIN dist_post_stats s ON s.post_id = e.post_id
+         WHERE e.primary_circle_id = ? AND e.author_actor_id = ?`,
+      )
+      .get(circleId, authorActorId) as
+      | {
+          readonly useful_count: number;
+          readonly high_value_count: number;
+          readonly essence_count: number;
+          readonly negative_count: number;
+          readonly steward_filtered_count: number;
+        }
+      | undefined;
+
+    const nextTrust = computeBayesianCircleTrust({
+      useful_count: agg?.useful_count ?? 0,
+      high_value_count: agg?.high_value_count ?? 0,
+      essence_count: agg?.essence_count ?? 0,
+      negative_count: agg?.negative_count ?? 0,
+      steward_filtered_count: agg?.steward_filtered_count ?? 0,
+    });
+
+    this.db
+      .prepare(
+        "UPDATE dist_circle_members SET reputation_score = ? WHERE circle_id = ? AND actor_id = ?",
+      )
+      .run(nextTrust, circleId, authorActorId);
+  }
+
+  getDismissedPostIds(viewerActorId: string): ReadonlySet<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT post_id FROM dist_feedback_logs
+         WHERE viewer_actor_id = ? AND signal_kind = 'not_interested'`,
+      )
+      .all(viewerActorId) as { readonly post_id: string }[];
+    return new Set(rows.map((r) => r.post_id));
+  }
+
+  /**
+   * Computes a normalized 256d viewer interest vector from positive feedback, bookmarks,
+   * and recent authored posts (plus optional query text).
+   */
+  private buildViewerInterestVector(
+    viewerActorId: string,
+    queryText?: string,
+  ): Float32Array | null {
+    const sum = new Float32Array(256);
+    let totalWeight = 0;
+
+    if (queryText && queryText.trim().length > 0) {
+      const qVec = computeSemanticEmbedding256(queryText);
+      for (let i = 0; i < 256; i += 1) {
+        sum[i] = (sum[i] ?? 0) + (qVec[i] ?? 0) * 3.0;
+      }
+      totalWeight += 3.0;
+    }
+
+    const feedbackRows = this.db
+      .prepare(
+        `SELECT f.post_id, f.score, e.embedding_f32
+         FROM dist_feedback_logs f
+         JOIN dist_post_enrichments e ON e.post_id = f.post_id
+         WHERE f.viewer_actor_id = ? AND f.score > 0
+         ORDER BY f.created_at_ms DESC
+         LIMIT 25`,
+      )
+      .all(viewerActorId) as {
+      readonly post_id: string;
+      readonly score: number;
+      readonly embedding_f32: Uint8Array | Buffer | null;
+    }[];
+
+    for (const row of feedbackRows) {
+      if (!row.embedding_f32 || row.embedding_f32.byteLength === 0) continue;
+      const vec =
+        this.embeddingCache.get(row.post_id) ??
+        deserializeFloat32Embedding(row.embedding_f32);
+      const weight = row.score >= 2 ? 1.5 : 1.0;
+      for (let i = 0; i < 256; i += 1) {
+        sum[i] = (sum[i] ?? 0) + (vec[i] ?? 0) * weight;
+      }
+      totalWeight += weight;
+    }
+
+    if (totalWeight <= 0) {
+      return null;
+    }
+    return normalizeL2Vector(sum);
+  }
+
+  queryFts5PostScores(queryText: string, limit = 120): ReadonlyMap<string, number> {
+    const matchExpr = buildFts5MatchQuery(queryText);
+    const scores = new Map<string, number>();
+    if (!matchExpr) {
+      return scores;
+    }
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT post_id, bm25(dist_posts_fts, 4.0, 1.5, 3.0, 2.5, 2.0) AS rank
+           FROM dist_posts_fts
+           WHERE dist_posts_fts MATCH ?
+           ORDER BY rank ASC
+           LIMIT ?`,
+        )
+        .all(matchExpr, limit) as {
+        readonly post_id: string;
+        readonly rank: number;
+      }[];
+      for (const row of rows) {
+        // SQLite bm25() returns negative numbers (more negative = stronger match)
+        const magnitude = Math.abs(row.rank);
+        const norm = Math.min(1, magnitude / (magnitude + 2.5));
+        scores.set(row.post_id, Math.max(0.25, norm));
+      }
+    } catch {
+      // Never throw on unexpected FTS5 edge input; caller falls back to substring search
+    }
+    return scores;
+  }
+
+  popFeedSessionPage(
+    viewerActorId: string,
+    limit: number,
+  ): {
+    readonly pageIds: readonly string[];
+    readonly hasMore: boolean;
+    readonly foundSession: boolean;
+  } {
+    const nowMs = Date.now();
+    const row = this.db
+      .prepare("SELECT * FROM dist_feed_sessions WHERE viewer_actor_id = ?")
+      .get(viewerActorId) as
+      | {
+          readonly viewer_actor_id: string;
+          readonly overflow_ids_json: string;
+          readonly expires_at_ms: number;
+        }
+      | undefined;
+
+    if (!row || row.expires_at_ms < nowMs) {
+      return { pageIds: [], hasMore: false, foundSession: false };
+    }
+
+    const overflow = safeJsonParse<string[]>(row.overflow_ids_json, []);
+    const pageIds = overflow.slice(0, limit);
+    const remaining = overflow.slice(limit);
+
+    this.db
+      .prepare(
+        `UPDATE dist_feed_sessions
+         SET overflow_ids_json = ?, expires_at_ms = ?
+         WHERE viewer_actor_id = ?`,
+      )
+      .run(
+        JSON.stringify(remaining),
+        nowMs + FEED_SESSION_TTL_MS,
+        viewerActorId,
+      );
+
+    return {
+      pageIds,
+      hasMore: remaining.length > 0,
+      foundSession: true,
+    };
+  }
+
+  saveFeedSessionOverflow(
+    viewerActorId: string,
+    overflowIds: readonly string[],
+  ): void {
+    const nowMs = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO dist_feed_sessions (viewer_actor_id, overflow_ids_json, expires_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(viewer_actor_id) DO UPDATE SET
+           overflow_ids_json = excluded.overflow_ids_json,
+           expires_at_ms = excluded.expires_at_ms`,
+      )
+      .run(
+        viewerActorId,
+        JSON.stringify(overflowIds.slice(0, 200)),
+        nowMs + FEED_SESSION_TTL_MS,
+      );
+  }
+
+  recordFeedImpressions(
+    viewerActorId: string,
+    postIds: readonly string[],
+    nowMs = Date.now(),
+  ): void {
+    if (postIds.length === 0) {
+      return;
+    }
+    const dayKey = formatUtcDayKey(nowMs);
+
+    this.runInTransaction(() => {
+      const insertImpr = this.db.prepare(
+        `INSERT INTO dist_impressions (
+           day_key, viewer_actor_id, post_id, semantic_group_id, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?)`,
+      );
+      const ensureStats = this.db.prepare(
+        `INSERT OR IGNORE INTO dist_post_stats (
+           post_id, consumed_count, surface_count, useful_count, high_value_count, negative_count
+         ) VALUES (?, 0, 0, 0, 0, 0)`,
+      );
+      const incConsumed = this.db.prepare(
+        "UPDATE dist_post_stats SET consumed_count = consumed_count + 1 WHERE post_id = ?",
+      );
+      const getGroup = this.db.prepare(
+        "SELECT semantic_group_id FROM dist_post_enrichments WHERE post_id = ?",
+      );
+
+      for (const postId of postIds) {
+        const row = getGroup.get(postId) as
+          | { readonly semantic_group_id: string }
+          | undefined;
+        const groupId = row?.semantic_group_id || postId;
+        insertImpr.run(dayKey, viewerActorId, postId, groupId, nowMs);
+        ensureStats.run(postId);
+        incConsumed.run(postId);
+        this.impressionBloom.record(viewerActorId, groupId, dayKey);
+      }
+    });
+  }
+
+  rankDiscoveryCandidates(params: {
+    readonly viewerActorId: string;
+    readonly candidatePostIds: readonly string[];
+    readonly limit: number;
+    readonly action?: FeedPaginationAction;
+    readonly queryText?: string;
+    readonly geoCity?: string;
+  }): DiscoveryRankingResult {
+    const nowMs = Date.now();
+    if (params.candidatePostIds.length === 0) {
+      return {
+        orderedPostIds: [],
+        overflowPostIds: [],
+        hasMore: false,
+        injectedColdStartId: null,
+      };
+    }
+
+    const joinedCircles = new Set<string>(
+      (
+        this.db
+          .prepare(
+            "SELECT circle_id FROM dist_circle_members WHERE actor_id = ?",
+          )
+          .all(params.viewerActorId) as { readonly circle_id: string }[]
+      ).map((r) => r.circle_id),
+    );
+    const joinedCities = new Set<string>();
+    if (params.geoCity && params.geoCity.trim().length > 0) {
+      joinedCities.add(params.geoCity.trim());
+    }
+    if (joinedCircles.size > 0) {
+      const circleRows = this.db
+        .prepare("SELECT circle_id, geo_city FROM dist_circles WHERE geo_city IS NOT NULL")
+        .all() as { readonly circle_id: string; readonly geo_city: string }[];
+      for (const c of circleRows) {
+        if (joinedCircles.has(c.circle_id)) {
+          joinedCities.add(c.geo_city);
+        }
+      }
+    }
+
+    const followingIds = this.host.listFollowingActorIds(params.viewerActorId);
+    const viewerVector = this.buildViewerInterestVector(
+      params.viewerActorId,
+      params.queryText,
+    );
+    const ftsScores = params.queryText
+      ? this.queryFts5PostScores(params.queryText)
+      : new Map<string, number>();
+
+    // Collect viewer's complementary active modalities (if viewer posted demand -> boost supply & vice versa)
+    const viewerModalities = new Set<ContentModality>(
+      (
+        this.db
+          .prepare(
+            `SELECT DISTINCT content_modality FROM dist_post_enrichments
+             WHERE author_actor_id = ? AND content_modality IN ('supply', 'demand', 'event')`,
+          )
+          .all(params.viewerActorId) as { readonly content_modality: string }[]
+      ).map((r) => normalizeModality(r.content_modality)),
+    );
+
+    const enrichMap = new Map<string, DistPostEnrichmentRow>();
+    const statsMap = new Map<string, DistPostStatsRow>();
+    for (const row of this.db
+      .prepare("SELECT * FROM dist_post_enrichments")
+      .all() as unknown as DistPostEnrichmentRow[]) {
+      enrichMap.set(row.post_id, row);
+    }
+    for (const row of this.db
+      .prepare("SELECT * FROM dist_post_stats")
+      .all() as unknown as DistPostStatsRow[]) {
+      statsMap.set(row.post_id, row);
+    }
+
+    const rankedCandidates: RankedDiscoveryCandidate[] = [];
+    for (const postId of params.candidatePostIds) {
+      const enrich = enrichMap.get(postId);
+      const snap = this.host.getPostRowSnapshot(postId);
+      if (!snap) continue;
+
+      const modality = normalizeModality(enrich?.content_modality);
+      const createdAtMs =
+        enrich?.created_at_ms ?? (Date.parse(snap.created_at) || nowMs);
+      const stats = statsMap.get(postId);
+      const consumedCount = stats?.consumed_count ?? 0;
+
+      const freshness = computeModalityFreshness({
+        content_modality: modality,
+        created_at_ms: createdAtMs,
+        now_ms: nowMs,
+        expires_at_ms: enrich?.expires_at_ms ?? null,
+        event_start_at_ms: enrich?.event_start_at_ms ?? null,
+      });
+
+      const isJoinedCircle =
+        enrich?.primary_circle_id !== null &&
+        enrich?.primary_circle_id !== undefined &&
+        joinedCircles.has(enrich.primary_circle_id);
+
+      let circleAffinity: number | null = null;
+      if (isJoinedCircle) {
+        circleAffinity = 1.0;
+      } else if (enrich) {
+        const affinities = safeJsonParse<CircleAffinityMatch[]>(
+          enrich.circle_affinities_json,
+          [],
+        );
+        const bestJoined = affinities.find((a) => joinedCircles.has(a.circle_id));
+        if (bestJoined) {
+          circleAffinity = bestJoined.score;
+        }
+      }
+
+      const geoMatch =
+        enrich?.geo_city && joinedCities.has(enrich.geo_city) ? 1.0 : null;
+
+      let semanticCosine: number | null = null;
+      if (viewerVector && enrich) {
+        const postVec = this.getEmbeddingForEnrichmentRow(enrich);
+        semanticCosine = Math.max(0, cosineSimilarity256(viewerVector, postVec));
+      }
+
+      const complementsIntent =
+        (modality === "supply" && viewerModalities.has("demand")) ||
+        (modality === "demand" && viewerModalities.has("supply")) ||
+        (modality === "event" && viewerModalities.has("demand"));
+
+      const baseScore = scoreDiscoveryCandidate({
+        lexical_bm25_norm: ftsScores.get(postId) ?? null,
+        semantic_cosine: semanticCosine,
+        circle_affinity: circleAffinity,
+        geo_match: geoMatch,
+        quality_score: enrich?.quality_score ?? 0.55,
+        freshness,
+        consumed_count: consumedCount,
+        useful_count: stats?.useful_count ?? 0,
+        high_value_count: stats?.high_value_count ?? 0,
+        matched_screening_count: this.host.getScreeningMatchedCount(postId),
+        negative_count: stats?.negative_count ?? 0,
+        complements_viewer_intent: complementsIntent,
+        is_draft: false,
+      });
+
+      const groupId = enrich?.semantic_group_id || postId;
+      rankedCandidates.push({
+        post_id: postId,
+        author_actor_id: snap.author_actor_id,
+        primary_circle_id: enrich?.primary_circle_id ?? null,
+        semantic_group_id: groupId,
+        content_modality: modality,
+        quality_score: enrich?.quality_score ?? 0.55,
+        score: baseScore,
+        is_following_author:
+          snap.author_actor_id === params.viewerActorId ||
+          followingIds.has(snap.author_actor_id),
+        is_joined_circle: isJoinedCircle,
+        is_cold_start_unexposed: consumedCount === 0,
+        is_swing_i2i: semanticCosine !== null && semanticCosine >= 0.45,
+        created_at_ms: createdAtMs,
+      });
+    }
+
+    const applyBloomHiding = params.action === "refresh";
+    const unseenCandidates = rankedCandidates.filter(
+      (c) => !this.impressionBloom.hasSeen(params.viewerActorId, c.semantic_group_id),
+    );
+
+    if (applyBloomHiding && unseenCandidates.length >= 3) {
+      const strictResult = applyDiscoveryRerankAndDiversity(rankedCandidates, {
+        viewer_actor_id: params.viewerActorId,
+        limit: params.limit,
+        seen_group_checker: (groupId) =>
+          this.impressionBloom.hasSeen(params.viewerActorId, groupId),
+        min_score_threshold: 0.05,
+      });
+
+      const pageIds = [...strictResult.page_ids];
+      const overflowIds = [...strictResult.overflow_ids];
+
+      // Graceful backfill on small local/test DBs (< 20 candidates) so repeated refreshes never look sparse
+      if (rankedCandidates.length < 20 && pageIds.length < Math.min(params.limit, rankedCandidates.length)) {
+        const alreadyPicked = new Set<string>([...pageIds, ...overflowIds]);
+        const seenBackfill = rankedCandidates
+          .filter((c) => !alreadyPicked.has(c.post_id))
+          .map((c) => ({ ...c, score: c.score * 0.55 }))
+          .sort(
+            (a, b) =>
+              b.score - a.score || b.created_at_ms - a.created_at_ms,
+          );
+        for (const item of seenBackfill) {
+          if (pageIds.length < params.limit) {
+            pageIds.push(item.post_id);
+          } else {
+            overflowIds.push(item.post_id);
+          }
+        }
+      }
+
+      return {
+        orderedPostIds: pageIds,
+        overflowPostIds: overflowIds,
+        hasMore: overflowIds.length > 0,
+        injectedColdStartId: strictResult.injected_cold_start_id,
+      };
+    }
+
+    // Either non-refresh load OR small DB where unseen < 3 -> demote seen by 0.55x without blanking feed
+    const adjustedCandidates: RankedDiscoveryCandidate[] = applyBloomHiding
+      ? rankedCandidates.map((c) =>
+          this.impressionBloom.hasSeen(params.viewerActorId, c.semantic_group_id)
+            ? { ...c, score: c.score * 0.55 }
+            : c,
+        )
+      : rankedCandidates;
+
+    const reranked = applyDiscoveryRerankAndDiversity(adjustedCandidates, {
+      viewer_actor_id: params.viewerActorId,
+      limit: params.limit,
+      min_score_threshold: 0.05,
+    });
+
+    // Preserve diversity-ranked head, then fill up to `limit` with any diversity-deferred
+    // overflow items when the pool is smaller than `limit` (e.g. single-circle filter or small DB)
+    const pageIds = [...reranked.page_ids];
+    let overflowIds = [...reranked.overflow_ids];
+    const covered = new Set<string>([...pageIds, ...overflowIds]);
+    for (const c of adjustedCandidates) {
+      if (!covered.has(c.post_id)) {
+        overflowIds.push(c.post_id);
+        covered.add(c.post_id);
+      }
+    }
+    if (pageIds.length < params.limit && overflowIds.length > 0) {
+      const needed = params.limit - pageIds.length;
+      pageIds.push(...overflowIds.slice(0, needed));
+      overflowIds = overflowIds.slice(needed);
+    }
+
+    return {
+      orderedPostIds: pageIds,
+      overflowPostIds: overflowIds,
+      hasMore: overflowIds.length > 0,
+      injectedColdStartId: reranked.injected_cold_start_id,
+    };
+  }
+
+  buildMilestoneNotices(
+    viewerActorId: string,
+  ): readonly DistributionMilestoneNotice[] {
+    const notices: DistributionMilestoneNotice[] = [];
+
+    // 1. Active circle pairings involving viewer
+    const pairedRows = this.db
+      .prepare(
+        `SELECT p.pairing_id, p.post_a_id, p.post_b_id, p.actor_a_id, p.match_score_100, p.created_at, c.title AS circle_title
+         FROM dist_circle_pairings p
+         JOIN dist_circles c ON c.circle_id = p.circle_id
+         WHERE (p.actor_a_id = ? OR p.actor_b_id = ?) AND p.status = 'suggested'
+         ORDER BY p.pair_score DESC, p.created_at DESC
+         LIMIT 2`,
+      )
+      .all(viewerActorId, viewerActorId) as {
+      readonly pairing_id: string;
+      readonly post_a_id: string;
+      readonly post_b_id: string;
+      readonly actor_a_id: string;
+      readonly match_score_100: number;
+      readonly created_at: string;
+      readonly circle_title: string;
+    }[];
+
+    for (const row of pairedRows) {
+      const ownPostId =
+        row.actor_a_id === viewerActorId ? row.post_a_id : row.post_b_id;
+      notices.push(
+        Object.freeze({
+          milestone_id: `ms_pair_${row.pairing_id}`,
+          post_id: ownPostId,
+          kind: "circle_paired" as const,
+          message_zh: `「${row.circle_title}」守圈助理为你发现 1 组 ${row.match_score_100} 分高契合对接`,
+          created_at: row.created_at,
+        }),
+      );
+    }
+
+    // 2. Viewer's posts archived into Circle Essence Wiki
+    const essenceRows = this.db
+      .prepare(
+        `SELECT e.post_id, e.updated_at_ms, c.title AS circle_title
+         FROM dist_post_enrichments e
+         JOIN dist_circles c ON c.circle_id = e.primary_circle_id
+         WHERE e.author_actor_id = ? AND e.is_circle_essence = 1
+         ORDER BY e.updated_at_ms DESC
+         LIMIT 2`,
+      )
+      .all(viewerActorId) as {
+      readonly post_id: string;
+      readonly updated_at_ms: number;
+      readonly circle_title: string;
+    }[];
+
+    for (const row of essenceRows) {
+      notices.push(
+        Object.freeze({
+          milestone_id: `ms_essence_${row.post_id}`,
+          post_id: row.post_id,
+          kind: "essence_archived" as const,
+          message_zh: `你的笔记已收入「${row.circle_title}」精选沉淀 Wiki`,
+          created_at: new Date(row.updated_at_ms).toISOString(),
+        }),
+      );
+    }
+
+    return Object.freeze(notices.slice(0, 3));
+  }
+}

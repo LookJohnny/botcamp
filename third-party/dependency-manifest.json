@@ -3,13 +3,13 @@
   "project": "botcamp",
   "projectLicense": "Apache-2.0",
   "lockfile": "pnpm-lock.yaml",
-  "lockfileSha256": "c045dc04adb8509971a8051404e6dc6684b4cc8c31c67e0434f6728228e3e5dc",
+  "lockfileSha256": "4cbc880e9b143b7ba7caa53bfe2fa0697fb4c94b4e52612f5de5e99bdb35bc38",
   "summary": {
-    "totalLockedPackages": 377,
-    "installedPackages": 351,
+    "totalLockedPackages": 392,
+    "installedPackages": 366,
     "platformSkippedOptionalPackages": 26,
-    "productionPackages": 232,
-    "devOnlyPackages": 145
+    "productionPackages": 238,
+    "devOnlyPackages": 154
   },
   "dependencies": [
     {
@@ -384,12 +384,12 @@
       "optional": true,
       "license": "Apache-2.0",
       "integrity": "sha512-fh6bpWLnz6DKVUsgFMl3c5IbkWo9GOZIgQXWr05FhrnAWK99NUMGYW9D4ojEbT57DUo/YwwichfCluqNNag7KA==",
-      "packageJsonPath": "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/@botiverse/bottega/package.json",
+      "packageJsonPath": "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_undici@8.12.4_ws@8.23.1_zod@4.6.7/node_modules/@botiverse/bottega/package.json",
       "licenseFiles": [
-        "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/@botiverse/bottega/LICENSE"
+        "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_undici@8.12.4_ws@8.23.1_zod@4.6.7/node_modules/@botiverse/bottega/LICENSE"
       ],
       "noticeFiles": [
-        "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/@botiverse/bottega/NOTICE"
+        "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_undici@8.12.4_ws@8.23.1_zod@4.6.7/node_modules/@botiverse/bottega/NOTICE"
       ]
     },
     {
@@ -444,6 +444,22 @@
       "noticeFiles": []
     },
     {
+      "name": "@dimforge/rapier3d-compat",
+      "version": "0.12.0",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "Apache-2.0",
+      "integrity": "sha512-uekIGetywIgopfD97oDL5PfeezkFpNhwlzlaEYNOA0N6ghdsOvh/HYjSMek5Q2O1PYvRSDFcqFVJl4r4ZBwOow==",
+      "packageJsonPath": "node_modules/.pnpm/@dimforge+rapier3d-compat@0.12.0/node_modules/@dimforge/rapier3d-compat/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@dimforge+rapier3d-compat@0.12.0/node_modules/@dimforge/rapier3d-compat/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
       "name": "@earendil-works/pi-agent-core",
       "version": "1.7.0",
       "scopes": [
@@ -467,7 +483,7 @@
       "optional": true,
       "license": "MIT",
       "integrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
-      "packageJsonPath": "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/@earendil-works/pi-ai/package.json",
+      "packageJsonPath": "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_undici@8.12.4_ws@8.23.1_zod@4.6.7/node_modules/@earendil-works/pi-ai/package.json",
       "licenseFiles": [],
       "noticeFiles": []
     },
@@ -900,9 +916,9 @@
       "optional": true,
       "license": "MIT",
       "integrity": "sha512-SWsVtH/0vULSQStoZ6xxH2K09Li8fXYTMC64ZeogCdpZ3XSi1eCPOByV1OpuJxuI3OcmHhosDWYyii07tpPsLw==",
-      "packageJsonPath": "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/@modelcontextprotocol/sdk/package.json",
+      "packageJsonPath": "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_undici@8.12.4_ws@8.23.1_zod@4.6.7/node_modules/@modelcontextprotocol/sdk/package.json",
       "licenseFiles": [
-        "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/@modelcontextprotocol/sdk/LICENSE"
+        "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_undici@8.12.4_ws@8.23.1_zod@4.6.7/node_modules/@modelcontextprotocol/sdk/LICENSE"
       ],
       "noticeFiles": []
     },
@@ -1688,6 +1704,22 @@
       "noticeFiles": []
     },
     {
+      "name": "@tweenjs/tween.js",
+      "version": "23.1.3",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-vJmvvwFxYuGnF2axRtPYocag6Clbb5YS7kLL+SO/TeVFzHqDIWrNKYtcsPMibjDx9O+bu+psAy9NKfWklassUA==",
+      "packageJsonPath": "node_modules/.pnpm/@tweenjs+tween.js@23.1.3/node_modules/@tweenjs/tween.js/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@tweenjs+tween.js@23.1.3/node_modules/@tweenjs/tween.js/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
       "name": "@types/chai",
       "version": "5.2.3",
       "scopes": [
@@ -1785,6 +1817,39 @@
       "noticeFiles": []
     },
     {
+      "name": "@types/react",
+      "version": "19.3.3",
+      "scopes": [
+        "dev",
+        "prod"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-K8uWpJc4teiuOPdiP1umjeA9rGMgVPiXuoL66fcS1QlwBT1WMqY8PORmub9FadopIs+RCW6siYEs7Lpq+vDlog==",
+      "packageJsonPath": "node_modules/.pnpm/@types+react-dom@19.3.0_@types+react@19.3.3/node_modules/@types/react/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+react-dom@19.3.0_@types+react@19.3.3/node_modules/@types/react/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "@types/react-dom",
+      "version": "19.3.0",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-ZI7bU42mZXXKHn/qNLEw2IrbiINU7X5+vfgdixBHkCNpYWXjKgfQ/P+uyGb5CjOLB9UcnTeg3rylQtV2hym44Q==",
+      "packageJsonPath": "node_modules/.pnpm/@types+react-dom@19.3.0_@types+react@19.3.3/node_modules/@types/react-dom/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+react-dom@19.3.0_@types+react@19.3.3/node_modules/@types/react-dom/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
       "name": "@types/retry",
       "version": "0.12.0",
       "scopes": [
@@ -1797,6 +1862,54 @@
       "packageJsonPath": "node_modules/.pnpm/@types+retry@0.12.0/node_modules/@types/retry/package.json",
       "licenseFiles": [
         "node_modules/.pnpm/@types+retry@0.12.0/node_modules/@types/retry/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "@types/stats.js",
+      "version": "0.17.4",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-jIBvWWShCvlBqBNIZt0KAshWpvSjhkwkEu4ZUcASoAvhmrgAUI2t1dXrjSL4xXVLB4FznPrIsX3nKXFl/Dt4vA==",
+      "packageJsonPath": "node_modules/.pnpm/@types+stats.js@0.17.4/node_modules/@types/stats.js/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+stats.js@0.17.4/node_modules/@types/stats.js/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "@types/three",
+      "version": "0.187.0",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-v+vKNarUtk4n2QRZ4+CN5ygMM0ARUjXjIQl0R/unMUfmStFeVqGbgqarbrpoGTXRZoulSH16ePrVJVxPJEbMUA==",
+      "packageJsonPath": "node_modules/.pnpm/@types+three@0.187.0/node_modules/@types/three/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+three@0.187.0/node_modules/@types/three/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "@types/webxr",
+      "version": "0.5.24",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-h8fgEd/DpoS9CBrjEQXR+dIDraopAEfu4wYVNY2tEPwk60stPWhvZMf4Foo5FakuQ7HFZoa8WceaWFervK2Ovg==",
+      "packageJsonPath": "node_modules/.pnpm/@types+three@0.187.0/node_modules/@types/webxr/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+three@0.187.0/node_modules/@types/webxr/LICENSE"
       ],
       "noticeFiles": []
     },
@@ -1957,6 +2070,22 @@
       "packageJsonPath": "node_modules/.pnpm/@typescript-eslint+eslint-plugin@8.74.0_@typescript-eslint+parser@8.74.0_eslint@10.16.0_c2c43aefa6a1f49aba1485f6e8f13eff/node_modules/@typescript-eslint/visitor-keys/package.json",
       "licenseFiles": [
         "node_modules/.pnpm/@typescript-eslint+eslint-plugin@8.74.0_@typescript-eslint+parser@8.74.0_eslint@10.16.0_c2c43aefa6a1f49aba1485f6e8f13eff/node_modules/@typescript-eslint/visitor-keys/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "@vitejs/plugin-react",
+      "version": "6.3.1",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-kYc/mQZ8hnpFXNJXdrbm6kUbLya+V+Q5o3V2j06tR+4lVSyY9Pgx0eBw+eYTVseNUiMY2hr/3PM/EHVOYNKuHw==",
+      "packageJsonPath": "node_modules/.pnpm/@vitejs+plugin-react@6.3.1_vite@8.4.1_@types+node@24.19.4_jiti@2.7.0_yaml@2.9.1_/node_modules/@vitejs/plugin-react/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@vitejs+plugin-react@6.3.1_vite@8.4.1_@types+node@24.19.4_jiti@2.7.0_yaml@2.9.1_/node_modules/@vitejs/plugin-react/LICENSE"
       ],
       "noticeFiles": []
     },
@@ -2503,6 +2632,23 @@
       "packageJsonPath": "node_modules/.pnpm/@botiverse+oar@0.143.0_@modelcontextprotocol+sdk@1.32.2_zod@4.6.7__@smithy+signature-v4_907b806023ceded16e4449a374be4db9/node_modules/cross-spawn/package.json",
       "licenseFiles": [
         "node_modules/.pnpm/@botiverse+oar@0.143.0_@modelcontextprotocol+sdk@1.32.2_zod@4.6.7__@smithy+signature-v4_907b806023ceded16e4449a374be4db9/node_modules/cross-spawn/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "csstype",
+      "version": "3.2.4",
+      "scopes": [
+        "dev",
+        "prod"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==",
+      "packageJsonPath": "node_modules/.pnpm/@types+react@19.3.3/node_modules/csstype/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+react@19.3.3/node_modules/csstype/LICENSE"
       ],
       "noticeFiles": []
     },
@@ -3189,6 +3335,22 @@
       "packageJsonPath": "node_modules/.pnpm/fetch-blob@3.2.0/node_modules/fetch-blob/package.json",
       "licenseFiles": [
         "node_modules/.pnpm/fetch-blob@3.2.0/node_modules/fetch-blob/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "fflate",
+      "version": "0.8.4",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-31zLjOeUJqsPvFbeH42HtJbWsD1yuoqmx8qkBr34rC7FbWbN8R8wdFydoXLcT2zM+LjOdXZxUQ6e7lcub5vuoQ==",
+      "packageJsonPath": "node_modules/.pnpm/@types+three@0.187.0/node_modules/fflate/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+three@0.187.0/node_modules/fflate/LICENSE"
       ],
       "noticeFiles": []
     },
@@ -4492,6 +4654,22 @@
       "noticeFiles": []
     },
     {
+      "name": "lucide-react",
+      "version": "1.87.0",
+      "scopes": [
+        "prod"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "ISC",
+      "integrity": "sha512-SknCZh7z3kMrElgPqccejETuS8GQwm69UoISu9XyeyXZIXdVUmrBukvbfAsy81JwrrojoiyZmnYRo/uzABIpFw==",
+      "packageJsonPath": "node_modules/.pnpm/lucide-react@1.87.0_@types+react@19.3.3_react@19.3.1/node_modules/lucide-react/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/lucide-react@1.87.0_@types+react@19.3.3_react@19.3.1/node_modules/lucide-react/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
       "name": "magic-string",
       "version": "1.4.5",
       "scopes": [
@@ -4584,6 +4762,22 @@
       "packageJsonPath": "node_modules/.pnpm/express@5.3.0/node_modules/merge-descriptors/package.json",
       "licenseFiles": [
         "node_modules/.pnpm/express@5.3.0/node_modules/merge-descriptors/license"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "meshoptimizer",
+      "version": "1.1.1",
+      "scopes": [
+        "dev"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-oRFNWJRDA/WTrVj7NWvqa5HqE1t9MYDj2VaWirQCzCCrAd2GHrqR/sQezCxiWATPNlKTcRaPRHPJwIRoPBAp5g==",
+      "packageJsonPath": "node_modules/.pnpm/@types+three@0.187.0/node_modules/meshoptimizer/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/@types+three@0.187.0/node_modules/meshoptimizer/LICENSE.md"
       ],
       "noticeFiles": []
     },
@@ -5248,6 +5442,38 @@
       "noticeFiles": []
     },
     {
+      "name": "react",
+      "version": "19.3.1",
+      "scopes": [
+        "prod"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw==",
+      "packageJsonPath": "node_modules/.pnpm/lucide-react@1.87.0_@types+react@19.3.3_react@19.3.1/node_modules/react/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/lucide-react@1.87.0_@types+react@19.3.3_react@19.3.1/node_modules/react/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "react-dom",
+      "version": "19.3.1",
+      "scopes": [
+        "prod"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-Y0bARz53lhEC1NMCASs0/j+faB/zqt3R8hpvg1e8+61ZVJ4UL0UdC4cBbXfZMcIuhrfgeILTLe+ZeBCavQPtKQ==",
+      "packageJsonPath": "node_modules/.pnpm/react-dom@19.3.1_react@19.3.1/node_modules/react-dom/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/react-dom@19.3.1_react@19.3.1/node_modules/react-dom/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
       "name": "require-from-string",
       "version": "2.0.2",
       "scopes": [
@@ -5356,6 +5582,22 @@
       "packageJsonPath": "node_modules/.pnpm/iconv-lite@0.7.3/node_modules/safer-buffer/package.json",
       "licenseFiles": [
         "node_modules/.pnpm/iconv-lite@0.7.3/node_modules/safer-buffer/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
+      "name": "scheduler",
+      "version": "0.28.0",
+      "scopes": [
+        "prod"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==",
+      "packageJsonPath": "node_modules/.pnpm/react-dom@19.3.1_react@19.3.1/node_modules/scheduler/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/react-dom@19.3.1_react@19.3.1/node_modules/scheduler/LICENSE"
       ],
       "noticeFiles": []
     },
@@ -5680,6 +5922,22 @@
       "noticeFiles": []
     },
     {
+      "name": "three",
+      "version": "0.187.0",
+      "scopes": [
+        "prod"
+      ],
+      "installed": true,
+      "optional": false,
+      "license": "MIT",
+      "integrity": "sha512-Qiu7R+Cmh8CstZsY1uJOSWnVlfo7ZtNLV7mF8Jltk3LB3AtDu9cRZlcnRKkAk8Y4z6KKw35z7Y7Urd7jWY8etA==",
+      "packageJsonPath": "node_modules/.pnpm/three@0.187.0/node_modules/three/package.json",
+      "licenseFiles": [
+        "node_modules/.pnpm/three@0.187.0/node_modules/three/LICENSE"
+      ],
+      "noticeFiles": []
+    },
+    {
       "name": "tinybench",
       "version": "6.2.5",
       "scopes": [
@@ -5833,22 +6091,6 @@
       "optional": true,
       "license": "MIT",
       "integrity": "sha512-zu+jc1pcy4UiNThxikUr36f0Rybk9PEeCg/NE6adeWr/SKsdNO4EzZHYRDlv2YCVAfj3Odq3dESSo/jNyoBXzA==",
-      "packageJsonPath": "node_modules/.pnpm/@earendil-works+pi-coding-agent@1.7.0_@modelcontextprotocol+sdk@1.32.2_zod@4.6.7__@smit_004c4897e16750fe6dcbf6003fcf6268/node_modules/typebox/package.json",
-      "licenseFiles": [
-        "node_modules/.pnpm/@earendil-works+pi-coding-agent@1.7.0_@modelcontextprotocol+sdk@1.32.2_zod@4.6.7__@smit_004c4897e16750fe6dcbf6003fcf6268/node_modules/typebox/license"
-      ],
-      "noticeFiles": []
-    },
-    {
-      "name": "typebox",
-      "version": "1.4.7",
-      "scopes": [
-        "prod"
-      ],
-      "installed": true,
-      "optional": true,
-      "license": "MIT",
-      "integrity": "sha512-KonYdBj3gOgG/rH96TlUs/f+eaEDqiKRW7KU4/LE/tEjEnRCcfpYLofBfHfNMBAiBosmY55e4YeCPuE+NXmJtg==",
       "packageJsonPath": "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/typebox/package.json",
       "licenseFiles": [
         "node_modules/.pnpm/@botiverse+bottega@0.3.11_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.23.1_zod@4.6.7/node_modules/typebox/license"
@@ -5994,9 +6236,9 @@
       "optional": false,
       "license": "MIT",
       "integrity": "sha512-2bl8n3+GkKBKQQR8CZC+t+3NvjWCBNh9S0Dbfu7hr7+Jjeg71jcZk7uKF6mo8GZXjIws+Nl6jhvAfHUO320VuQ==",
-      "packageJsonPath": "node_modules/.pnpm/@vitest+mocker@5.1.2_vite@8.4.1_@types+node@24.19.4_jiti@2.7.0_yaml@2.9.1_/node_modules/vite/package.json",
+      "packageJsonPath": "node_modules/.pnpm/@vitejs+plugin-react@6.3.1_vite@8.4.1_@types+node@24.19.4_jiti@2.7.0_yaml@2.9.1_/node_modules/vite/package.json",
       "licenseFiles": [
-        "node_modules/.pnpm/@vitest+mocker@5.1.2_vite@8.4.1_@types+node@24.19.4_jiti@2.7.0_yaml@2.9.1_/node_modules/vite/LICENSE.md"
+        "node_modules/.pnpm/@vitejs+plugin-react@6.3.1_vite@8.4.1_@types+node@24.19.4_jiti@2.7.0_yaml@2.9.1_/node_modules/vite/LICENSE.md"
       ],
       "noticeFiles": []
     },

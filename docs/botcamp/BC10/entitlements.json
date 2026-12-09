@@ -1,0 +1,459 @@
+{
+  "schema_version": "1.0",
+  "task_id": "BC10",
+  "updated_at": "2026-12-06T00:00:00+08:00",
+  "timezone": "Asia/Shanghai",
+  "currency": "CNY",
+  "evidence_scope": "E0_E1_configurable_entitlement_catalog",
+  "notice_zh": "本文件将已交付能力与待验证价格/配额假设严格分离。Pro（¥39/月或¥390/年）与 Team（¥69/人/月或¥690/人/年）均为待验证报价假设；自托管核心免费为待验证可持续性假设。未在 BC04 通过真实验证的第三方原生办公 Agent 及无限资源承诺严禁进入收费权益。",
+  "client_hardcoding_forbidden": true,
+  "sandbox_guard": {
+    "is_sandbox_default": true,
+    "real_payment_authorized": false,
+    "revenue_recognition_class": "sandbox_test_non_revenue",
+    "excluded_from_e4_revenue_dashboards": true
+  },
+  "billing_modes_supported": [
+    "not_applicable",
+    "no_platform_charge",
+    "external_unobserved",
+    "platform_metered"
+  ],
+  "always_allowed_safety_and_exit_actions": [
+    "stop_task",
+    "revoke_grant",
+    "status_receipt",
+    "read_existing_history",
+    "export_account_data"
+  ],
+  "trial_policy": {
+    "default_trial_days": 14,
+    "default_trial_quota_units": 300,
+    "auto_charge_on_trial_expiry": false,
+    "post_expiry_behavior": "downgrade_to_free_keep_read_export_and_safety_controls",
+    "post_expiry_read_export_retention_days": 90
+  },
+  "public_distribution_policy": {
+    "cost_owner": "publisher_or_team_budget",
+    "charge_unauthorized_readers": false,
+    "budget_attribution_authorizes_auto_overage": false,
+    "auto_upgrade_plan_on_cap": false,
+    "explicit_user_publish_consent_required": true,
+    "auto_publish_private_chat_or_task_artifacts": false,
+    "cap_reached_action": "throttle_or_pause_new_public_distribution_with_notice"
+  },
+  "prohibited_unverified_paid_promises": [
+    {
+      "capability_id": "native_office_agent_workbuddy",
+      "bc04_connector_id": "workbuddy-office",
+      "reason_zh": "BC04 状态为 pending_qualification / unverified，未获官方凭证与 E2 验证前禁止作为收费权益。"
+    },
+    {
+      "capability_id": "native_office_agent_qianwen_office",
+      "bc04_connector_id": "qianwen-office",
+      "reason_zh": "BC04 状态为 pending_qualification / unverified，未获官方凭证与 E2 验证前禁止作为收费权益。"
+    },
+    {
+      "capability_id": "native_office_agent_doubao_work",
+      "bc04_connector_id": "doubao-work",
+      "reason_zh": "BC04 状态为 pending_qualification / unverified，未获官方凭证与 E2 验证前禁止作为收费权益。"
+    },
+    {
+      "capability_id": "native_office_agent_qianwen_desktop_automation",
+      "bc04_connector_id": "qianwen-office-desktop",
+      "reason_zh": "BC04 状态为 pending_qualification / unverified 且高脆弱，禁止作为收费权益。"
+    },
+    {
+      "capability_id": "unlimited_model_calls",
+      "bc04_connector_id": null,
+      "reason_zh": "缺少实测成本基线，严禁承诺无限模型调用；平台订阅与第三方模型费用分开。"
+    },
+    {
+      "capability_id": "unlimited_storage",
+      "bc04_connector_id": null,
+      "reason_zh": "缺少压测与存储成本基线，严禁承诺无限存储。"
+    },
+    {
+      "capability_id": "unlimited_agent_concurrency",
+      "bc04_connector_id": null,
+      "reason_zh": "必须维持受控并发与委派层数上限（max_delegation_depth=1），严禁承诺无限 Agent 并发。"
+    },
+    {
+      "capability_id": "strict_zero_overage_third_party_vendor_spend",
+      "bc04_connector_id": null,
+      "reason_zh": "用户直付外部厂商的 external_unobserved 消费平台不可观测，不得宣称平台可严格零超支封顶第三方账单。"
+    },
+    {
+      "capability_id": "cloud_unattended_third_party_cli",
+      "bc04_connector_id": null,
+      "reason_zh": "本地受控 CLI 依赖本机 Runner 在线运行，尚未交付云端无人值守第三方 CLI 执行。"
+    },
+    {
+      "capability_id": "end_to_end_encryption",
+      "bc04_connector_id": null,
+      "reason_zh": "尚未实现并验证端到端加密（指南 §6.1），禁止写入权益承诺。"
+    }
+  ],
+  "plans": {
+    "free": {
+      "plan_id": "free",
+      "display_name_zh": "Free（免费基础版）",
+      "account_kinds": ["personal"],
+      "pricing": {
+        "currency": "CNY",
+        "monthly_cny": 0,
+        "annual_cny": 0,
+        "monthly_amortized_cny": 0,
+        "billing_unit": "account",
+        "min_seats": 1,
+        "price_status": "baseline_free",
+        "policy_status": "core_baseline",
+        "model_vendor_fees_included": false,
+        "model_vendor_fee_note_zh": "免费基础版 ¥0。第三方模型与本地 CLI 账号费用由用户直接向对应厂商承担（external_unobserved），不计入 BotCamp 收入或采购成本。"
+      },
+      "delivered_capabilities": [
+        {
+          "capability_id": "chat_and_content_reading",
+          "label_zh": "即时聊天、频道/广场阅读、收藏与检索（无需接入 Agent 即可使用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/v09-step3-rich-im-search-uploads.test.ts"
+        },
+        {
+          "capability_id": "manual_multi_agent_collaboration",
+          "label_zh": "手动多 Agent 协作与固定版本产物单层交接",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/v09-step2-multi-bot-handoff.test.ts"
+        },
+        {
+          "capability_id": "local_runner_and_deterministic_wizard",
+          "label_zh": "本地 Runner 连接控制与确定性设置向导（无模型亦可引导）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC04/capabilities.json#builtin-deterministic-wizard"
+        },
+        {
+          "capability_id": "stop_task",
+          "label_zh": "停止/取消任务（永不因配额耗尽或降级锁定）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "revoke_grant",
+          "label_zh": "撤销授权与成员移出（全入口即时生效，永不锁定）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "status_receipt",
+          "label_zh": "任务状态回执与离线实况查看（永不锁定）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "read_existing_history",
+          "label_zh": "基础历史记录与既有成果读取（保留期内永不锁定）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "export_account_data",
+          "label_zh": "账户完整 JSON 数据迁出导出（永不锁定）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        }
+      ],
+      "configurable_quotas": {
+        "quota_status": "pilot_configurable_hypothesis",
+        "enforces_saas_subscription_lockout": true,
+        "cloud_metered_units_per_month": 100,
+        "storage_gb": 1,
+        "public_cdn_distribution_gb_per_month": 5,
+        "max_paired_local_runners": 1,
+        "max_concurrent_cloud_tasks": 1,
+        "max_delegation_depth": 1,
+        "quota_warning_threshold_ratio": 0.8,
+        "quota_pause_threshold_ratio": 1.0,
+        "overage_policy": "pause_new_metered_and_excess_distribution_no_auto_charge",
+        "post_cancellation_read_export_retention_days": 90
+      }
+    },
+    "pro": {
+      "plan_id": "pro",
+      "display_name_zh": "Pro（个人进阶试点方案）",
+      "account_kinds": ["personal"],
+      "pricing": {
+        "currency": "CNY",
+        "monthly_cny": 39,
+        "annual_cny": 390,
+        "monthly_amortized_cny": 32.5,
+        "billing_unit": "account",
+        "min_seats": 1,
+        "price_status": "unvalidated_hypothesis",
+        "policy_status": "pilot_pricing_hypothesis",
+        "model_vendor_fees_included": false,
+        "model_vendor_fee_note_zh": "¥39/月或 ¥390/年（按 12 个月分摊 ¥32.50/月）仅为待验证价格假设；模型厂商调用费与第三方账号费用另计，不含无限模型调用。"
+      },
+      "delivered_capabilities": [
+        {
+          "capability_id": "chat_and_content_reading",
+          "label_zh": "包含 Free 全部基础聊天、内容阅读与收藏检索能力",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/v09-step3-rich-im-search-uploads.test.ts"
+        },
+        {
+          "capability_id": "manual_multi_agent_collaboration",
+          "label_zh": "手动多 Agent 协作与固定版本产物单层交接",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/v09-step2-multi-bot-handoff.test.ts"
+        },
+        {
+          "capability_id": "multi_device_local_runner_pairing",
+          "label_zh": "多台个人设备本地 Runner 配对与独立设备域隔离",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/bc05-bc06-isolation-and-idempotency.test.ts"
+        },
+        {
+          "capability_id": "higher_personal_cloud_and_distribution_quota",
+          "label_zh": "更充足的个人云计量额度、附件存储与公开分发预算上限（可配置）",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/bc10-entitlements-and-payment-sandbox.test.ts"
+        },
+        {
+          "capability_id": "stop_task",
+          "label_zh": "停止/取消任务（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "revoke_grant",
+          "label_zh": "撤销授权（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "status_receipt",
+          "label_zh": "状态回执查询（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "read_existing_history",
+          "label_zh": "既有历史与产物版本读取（保留期内永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "export_account_data",
+          "label_zh": "账户完整 JSON 数据迁出导出（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        }
+      ],
+      "configurable_quotas": {
+        "quota_status": "pilot_configurable_hypothesis",
+        "enforces_saas_subscription_lockout": true,
+        "cloud_metered_units_per_month": 1000,
+        "storage_gb": 20,
+        "public_cdn_distribution_gb_per_month": 50,
+        "max_paired_local_runners": 5,
+        "max_concurrent_cloud_tasks": 3,
+        "max_delegation_depth": 1,
+        "quota_warning_threshold_ratio": 0.8,
+        "quota_pause_threshold_ratio": 1.0,
+        "overage_policy": "pause_new_metered_and_excess_distribution_no_auto_charge",
+        "post_cancellation_read_export_retention_days": 90
+      }
+    },
+    "team": {
+      "plan_id": "team",
+      "display_name_zh": "Team（团队协作与治理试点方案）",
+      "account_kinds": ["team"],
+      "pricing": {
+        "currency": "CNY",
+        "monthly_cny": 69,
+        "annual_cny": 690,
+        "monthly_amortized_cny": 57.5,
+        "billing_unit": "human_seat",
+        "min_seats": 1,
+        "price_status": "unvalidated_hypothesis",
+        "policy_status": "pilot_pricing_hypothesis",
+        "model_vendor_fees_included": false,
+        "model_vendor_fee_note_zh": "¥69/真人席位/月或 ¥690/真人席位/年（分摊 ¥57.50/人/月，无最低席位数试点报价）仅为待验证价格假设；团队范围已购能力不要求成员叠加 Pro；个人私有空间权益与费用单独核算；模型费用另计。"
+      },
+      "seat_counting_policy": {
+        "billable_actor_kinds": ["human"],
+        "billable_roles": ["member", "admin", "owner"],
+        "non_billable_actor_kinds": ["bot", "service"],
+        "non_billable_roles": ["read_only_guest", "limited_comment_guest"],
+        "deduplicate_by_human_within_team": true,
+        "require_billing_admin_confirmation_on_seat_increase": true,
+        "requires_pro_stacking_for_team_features": false,
+        "personal_space_billed_separately": true,
+        "guest_escalation_forbidden": true
+      },
+      "delivered_capabilities": [
+        {
+          "capability_id": "chat_and_content_reading",
+          "label_zh": "包含 Free 全部基础聊天、内容与协作能力",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/v09-step3-rich-im-search-uploads.test.ts"
+        },
+        {
+          "capability_id": "shared_team_resource_domain_and_quota_pool",
+          "label_zh": "团队共享资源域、共享配额池与显式付款账户归属治理（can_charge 授权）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/resource-billing-contract.md"
+        },
+        {
+          "capability_id": "team_seat_governance_and_dedup",
+          "label_zh": "真人席位同团队跨频道去重计量、Bot/服务身份零席位、加席前计费管理员显式确认",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/bc10-entitlements-and-payment-sandbox.test.ts"
+        },
+        {
+          "capability_id": "free_guest_read_and_limited_comment",
+          "label_zh": "只读与受限评论访客免费（严禁绕过正式成员执行权限）",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/bc10-entitlements-and-payment-sandbox.test.ts"
+        },
+        {
+          "capability_id": "team_revocation_and_artifact_isolation",
+          "label_zh": "团队成员离职即时撤权（搜索/下载/派发/SSE 全入口阻断）与版本化批准",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "stop_task",
+          "label_zh": "停止/取消任务（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "revoke_grant",
+          "label_zh": "撤销授权与成员移出（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "status_receipt",
+          "label_zh": "状态回执查询（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "read_existing_history",
+          "label_zh": "既有历史与产物版本读取（保留期内永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "export_account_data",
+          "label_zh": "账户与团队完整 JSON 数据迁出导出（超额/降级/到期均永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        }
+      ],
+      "configurable_quotas": {
+        "quota_status": "pilot_configurable_hypothesis",
+        "enforces_saas_subscription_lockout": true,
+        "cloud_metered_units_per_month": 1500,
+        "storage_gb": 30,
+        "public_cdn_distribution_gb_per_month": 100,
+        "per_seat_pooled": true,
+        "max_paired_local_runners": 5,
+        "max_concurrent_cloud_tasks": 5,
+        "max_delegation_depth": 1,
+        "quota_warning_threshold_ratio": 0.8,
+        "quota_pause_threshold_ratio": 1.0,
+        "overage_policy": "pause_new_metered_and_excess_distribution_no_auto_charge",
+        "post_cancellation_read_export_retention_days": 90
+      }
+    },
+    "self_hosted": {
+      "plan_id": "self_hosted",
+      "display_name_zh": "自托管（Self-Hosted / Private 核心软件免费）",
+      "account_kinds": ["personal", "team"],
+      "pricing": {
+        "currency": "CNY",
+        "monthly_cny": 0,
+        "annual_cny": 0,
+        "monthly_amortized_cny": 0,
+        "billing_unit": "instance",
+        "min_seats": 1,
+        "price_status": "core_free_hypothesis",
+        "policy_status": "unvalidated_sustainability_hypothesis",
+        "optional_commercial_services": [
+          "managed_hosting",
+          "operations_maintenance",
+          "enterprise_implementation_support"
+        ],
+        "optional_commercial_pricing_mode": "scoped_by_actual_delivery",
+        "model_vendor_fees_included": false,
+        "model_vendor_fee_note_zh": "自托管核心软件当前建议政策为 ¥0（可持续性仍待验证，不得据此擅自更改既有许可证或公开价格）；可选托管运维与企业实施支持按实际交付范围另行报价。"
+      },
+      "delivered_capabilities": [
+        {
+          "capability_id": "self_hosted_core_never_disabled",
+          "label_zh": "核心聊天、协作、本地 Runner、搜索与数据导出永不因缺少官方 SaaS 订阅而停用或降级",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/bc10-entitlements-and-payment-sandbox.test.ts"
+        },
+        {
+          "capability_id": "chat_and_content_reading",
+          "label_zh": "完整私有实例聊天、内容与权限隔离检索（默认关闭外部 SaaS 目录同步）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC00/current-state.md"
+        },
+        {
+          "capability_id": "manual_multi_agent_collaboration",
+          "label_zh": "手动多 Agent 协作与本地 Runner 受控执行",
+          "evidence_scope": "E1",
+          "evidence_ref": "tests/v09-step2-multi-bot-handoff.test.ts"
+        },
+        {
+          "capability_id": "stop_task",
+          "label_zh": "停止/取消任务（永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "revoke_grant",
+          "label_zh": "撤销授权与成员移出（永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "status_receipt",
+          "label_zh": "状态回执查询（永久可用）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "read_existing_history",
+          "label_zh": "既有历史与成果读取（实例持有者永久掌控）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        },
+        {
+          "capability_id": "export_account_data",
+          "label_zh": "全量 JSON 数据迁出导出（永久不受 SaaS 配额限制）",
+          "evidence_scope": "E1",
+          "evidence_ref": "docs/botcamp/BC05/isolation-evidence.md"
+        }
+      ],
+      "configurable_quotas": {
+        "quota_status": "operator_managed",
+        "enforces_saas_subscription_lockout": false,
+        "cloud_metered_units_per_month": null,
+        "storage_gb": null,
+        "public_cdn_distribution_gb_per_month": null,
+        "max_paired_local_runners": null,
+        "max_concurrent_cloud_tasks": null,
+        "max_delegation_depth": 1,
+        "quota_warning_threshold_ratio": 0.8,
+        "quota_pause_threshold_ratio": 1.0,
+        "overage_policy": "operator_managed_never_locked_by_saas_plan",
+        "post_cancellation_read_export_retention_days": null
+      }
+    }
+  }
+}

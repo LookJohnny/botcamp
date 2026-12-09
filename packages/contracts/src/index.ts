@@ -1,3 +1,10 @@
+export * from "./envelopes.js";
+export * from "./errors.js";
+export * from "./capabilities.js";
+export * from "./experience.js";
+export * from "./v07-core.js";
+export * from "./distribution.js";
+
 export type PackageLayer = "app" | "service" | "package";
 
 export type RuntimeTarget = "browser" | "node" | "universal";
@@ -22,7 +29,7 @@ export const CONTRACTS_PACKAGE = definePackageBoundary({
   name: "@botcamp/contracts",
   layer: "package",
   runtimeTarget: "universal",
-  contractLifecycle: "scaffold",
+  contractLifecycle: "frozen",
   responsibility:
-    "Shared schemas, /v1 API contracts, event envelopes, and error codes (frozen in G0-04 and G0-07).",
+    "Frozen /v1 API contracts, event envelopes, error codes, capability evidence, permission profiles, and scoped data-plane schemas.",
 });

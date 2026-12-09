@@ -1,0 +1,65 @@
+# BotCamp Air-Gapped Private Deployment Baseline (AT-15, AT-31)
+# Verified for zero mandatory outbound BotCamp SaaS phone-home on an isolated internal network.
+networks:
+  botcamp_airgapped:
+    driver: bridge
+    internal: true
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    networks:
+      - botcamp_airgapped
+    environment:
+      POSTGRES_DB: botcamp_private
+      POSTGRES_USER: botcamp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for private deployment}
+    volumes:
+      - botcamp_private_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U botcamp -d botcamp_private"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: ..
+    command: ["node", "services/api/dist/cli.js"]
+    networks:
+      - botcamp_airgapped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4020"
+      BOTCAMP_DEPLOYMENT_MODE: private
+      BOTCAMP_PUBLIC_DIRECTORY_ENABLED: "false"
+      BOTCAMP_EXTERNAL_SAAS_SYNC: "false"
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
+      DATABASE_URL: postgres://botcamp:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for private deployment}@postgres:5432/botcamp_private
+    volumes:
+      - botcamp_data:/app/.botcamp-data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ..
+    command: ["node", "services/worker/dist/cli.js"]
+    networks:
+      - botcamp_airgapped
+    environment:
+      NODE_ENV: production
+      BOTCAMP_DEPLOYMENT_MODE: private
+      BOTCAMP_EXTERNAL_SAAS_SYNC: "false"
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      DATABASE_URL: postgres://botcamp:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for private deployment}@postgres:5432/botcamp_private
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  botcamp_data:
+  botcamp_private_pg_data:

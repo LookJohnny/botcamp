@@ -1,0 +1,53 @@
+# BotCamp SaaS Production Deployment Baseline
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: botcamp
+      POSTGRES_USER: botcamp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - botcamp_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U botcamp"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: ..
+    command: ["node", "services/api/dist/cli.js"]
+    ports:
+      - "4020:4020"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4020"
+      BOTCAMP_DEPLOYMENT_MODE: saas
+      BOTCAMP_PUBLIC_DIRECTORY_ENABLED: "true"
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
+      DATABASE_URL: postgres://botcamp:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/botcamp
+    volumes:
+      - botcamp_data:/app/.botcamp-data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ..
+    command: ["node", "services/worker/dist/cli.js"]
+    environment:
+      NODE_ENV: production
+      BOTCAMP_DEPLOYMENT_MODE: saas
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      DATABASE_URL: postgres://botcamp:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/botcamp
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  botcamp_data:
+  botcamp_pg_data:

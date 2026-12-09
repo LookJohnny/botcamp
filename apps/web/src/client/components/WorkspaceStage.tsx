@@ -1,0 +1,1062 @@
+import {
+  BookmarkPlus,
+  CheckCircle2,
+  Clock,
+  Code2,
+  FileCode2,
+  Handshake,
+  Lock,
+  Megaphone,
+  MessageCircle,
+  RotateCcw,
+  SearchCheck,
+  ShieldCheck,
+  Square,
+  Wrench,
+} from "lucide-react";
+import { useState } from "react";
+import { platformApi } from "../api.js";
+import type {
+  ActorView,
+  BotMemoryRuleKind,
+  CampOverviewView,
+  ReviseTaskInput,
+  ScreeningFilterTab,
+  ScreeningSessionCountsView,
+  ScreeningSessionView,
+  WorkspaceSubTab,
+  WorkspaceTask,
+} from "../types.js";
+import {
+  applyStatusMeta,
+  changeKindSymbol,
+  formatShortTime,
+} from "../utils.js";
+import { resolveTaskStageBadge } from "../ux-state.js";
+import { Avatar } from "./Avatar.js";
+import { CampMiniPiP } from "./CampMiniPiP.js";
+import { TaskReviewsPanel } from "./TaskReviewsPanel.js";
+import { VillagerSprite } from "./VillagerSprite.js";
+
+export interface WorkspaceStageProps {
+  readonly me?: ActorView | null;
+  readonly subTab?: WorkspaceSubTab;
+  readonly onSelectSubTab?: (subTab: WorkspaceSubTab) => void;
+  readonly screeningFilter?: ScreeningFilterTab;
+  readonly onSelectScreeningFilter?: (filter: ScreeningFilterTab) => void;
+  readonly screeningSessions?: readonly ScreeningSessionView[];
+  readonly screeningCounts?: ScreeningSessionCountsView | null;
+  readonly onTakeoverScreening?: (sessionId: string) => Promise<void>;
+  readonly onDeclineScreening?: (sessionId: string) => Promise<void>;
+  readonly onCoachScreeningBot?: (params: {
+    readonly botHandle: string;
+    readonly ruleKind: BotMemoryRuleKind;
+    readonly ruleText: string;
+    readonly sessionId: string;
+  }) => Promise<void>;
+  readonly onOpenProfile?: (handle: string) => void;
+  readonly tasks: readonly WorkspaceTask[];
+  readonly selectedTaskId: string | null;
+  readonly onInspectTask: (taskId: string, filename?: string) => void;
+  readonly onApproveTask: (taskId: string) => void;
+  readonly onAcceptTask: (taskId: string) => void;
+  readonly onReviseTask: (
+    taskId: string,
+    feedbackOrPayload: ReviseTaskInput,
+  ) => Promise<void>;
+  readonly onRollbackTask: (taskId: string) => void;
+  readonly onStopTask: (taskId: string) => void;
+  readonly onHandoffTask: (
+    taskId: string,
+    reviewerBotHandle?: string,
+  ) => Promise<void> | void;
+  readonly onPublishTaskToFeed: (taskId: string) => void;
+  readonly onOpenPromoteTaskModal?: (task: WorkspaceTask) => void;
+  readonly onOpenScheduleFromTaskModal?: (task: WorkspaceTask) => void;
+  readonly onJumpToThread: (threadId: string) => void;
+  readonly campOverview?: CampOverviewView | null;
+  readonly campPipOpen?: boolean;
+  readonly onToggleCampPip?: () => void;
+  readonly onExpandCamp?: () => void;
+  readonly onCollectAllCampHarvests?: () => Promise<void>;
+  readonly minimalistMode?: boolean;
+  readonly runnerOnline?: boolean;
+  readonly stopRequestedTaskIds?: ReadonlySet<string>;
+}
+
+function stripMarkdownPreview(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/(?:^|\s)#{1,6}\s+/g, " ")
+    .replace(/(?:^|\n)\s*(?:[-*+]|>)\s+/g, " ")
+    .replace(/\s-\s+/g, " · ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function WorkspaceStage({
+  me = null,
+  subTab = "screening",
+  onSelectSubTab,
+  screeningFilter = "all",
+  onSelectScreeningFilter,
+  screeningSessions = [],
+  screeningCounts = null,
+  onTakeoverScreening,
+  onDeclineScreening,
+  onCoachScreeningBot,
+  onOpenProfile,
+  tasks,
+  selectedTaskId,
+  onInspectTask,
+  onApproveTask,
+  onAcceptTask,
+  onReviseTask,
+  onRollbackTask,
+  onStopTask,
+  onHandoffTask,
+  onPublishTaskToFeed,
+  onOpenPromoteTaskModal,
+  onOpenScheduleFromTaskModal,
+  onJumpToThread,
+  campOverview = null,
+  campPipOpen = false,
+  onToggleCampPip,
+  onExpandCamp,
+  onCollectAllCampHarvests,
+  minimalistMode = false,
+  runnerOnline = true,
+  stopRequestedTaskIds,
+}: WorkspaceStageProps) {
+  const [reviseTaskId, setReviseTaskId] = useState<string | null>(null);
+  const [reviseFeedback, setReviseFeedback] = useState("");
+  const [submittingRevise, setSubmittingRevise] = useState(false);
+  const [handoffingTaskId, setHandoffingTaskId] = useState<string | null>(null);
+  const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [coachingBusySessionId, setCoachingBusySessionId] = useState<
+    string | null
+  >(null);
+  const [pitfallOpenSessionId, setPitfallOpenSessionId] = useState<
+    string | null
+  >(null);
+  const [pitfallDrafts, setPitfallDrafts] = useState<Record<string, string>>(
+    {},
+  );
+  const [coachingFeedbackBySession, setCoachingFeedbackBySession] = useState<
+    Record<string, { readonly kind: "ok" | "err"; readonly text: string }>
+  >({});
+
+  const submitCoachingRule = async (params: {
+    readonly botHandle: string;
+    readonly ruleKind: BotMemoryRuleKind;
+    readonly ruleText: string;
+    readonly sessionId: string;
+  }): Promise<void> => {
+    if (coachingBusySessionId) return;
+    setCoachingBusySessionId(params.sessionId);
+    try {
+      if (onCoachScreeningBot) {
+        await onCoachScreeningBot(params);
+      } else {
+        await platformApi.addBotPlaybookRule(params.botHandle, {
+          rule_kind: params.ruleKind,
+          rule_text: params.ruleText,
+          source_session_id: params.sessionId,
+        });
+      }
+      setCoachingFeedbackBySession((prev) => ({
+        ...prev,
+        [params.sessionId]: {
+          kind: "ok",
+          text: "已记入小助理《避坑小本本》（已同步至工作室动态）",
+        },
+      }));
+      if (params.ruleKind === "pitfall_avoid") {
+        setPitfallOpenSessionId(null);
+        setPitfallDrafts((prev) => ({ ...prev, [params.sessionId]: "" }));
+      }
+    } catch (err) {
+      setCoachingFeedbackBySession((prev) => ({
+        ...prev,
+        [params.sessionId]: {
+          kind: "err",
+          text:
+            err instanceof Error
+              ? err.message
+              : "记录到《避坑小本本》失败，请稍后重试",
+        },
+      }));
+    } finally {
+      setCoachingBusySessionId(null);
+    }
+  };
+
+  const selected =
+    tasks.find((t) => t.task_id === selectedTaskId) ?? tasks[0] ?? null;
+
+  const filterPills: readonly {
+    readonly key: ScreeningFilterTab;
+    readonly label: string;
+    readonly count: number;
+  }[] = [
+    { key: "all", label: "全部", count: screeningCounts?.total ?? screeningSessions.length },
+    { key: "matched", label: "✅ 推荐本人接手", count: screeningCounts?.matched_count ?? 0 },
+    {
+      key: "active",
+      label: "⏳ 了解中&待确认",
+      count:
+        (screeningCounts?.collecting_count ?? 0) +
+        (screeningCounts?.borderline_count ?? 0),
+    },
+    {
+      key: "mismatched",
+      label: "❌ 方向不符已婉拒",
+      count:
+        (screeningCounts?.mismatched_count ?? 0) +
+        (screeningCounts?.declined_count ?? 0),
+    },
+    { key: "handed_off", label: "💬 已接手直聊", count: screeningCounts?.handed_off_count ?? 0 },
+  ];
+
+  const visibleSessions = screeningSessions.filter((s) => {
+    if (screeningFilter === "all") return true;
+    if (screeningFilter === "matched") return s.status === "matched";
+    if (screeningFilter === "active")
+      return s.status === "collecting" || s.status === "borderline";
+    if (screeningFilter === "mismatched")
+      return s.status === "mismatched" || s.status === "declined";
+    return s.status === "handed_off";
+  });
+
+  return (
+    <main className="bc-stage">
+      <header className="bc-stage-header bc-workspace-header">
+        <div className="bc-workspace-header-title">
+          <div className="bc-stage-title">
+            {subTab === "screening"
+              ? "对接中心 · AI 智能初筛名单"
+              : "高级协作产物与代码 Diff 审阅"}
+          </div>
+          <div className="bc-stage-subtitle">
+            {subTab === "screening"
+              ? "AI 助理已经帮你听懂来意并过滤方向不符的咨询，只把最对口的人选呈现在这里等你本人一键接手"
+              : "审阅受控隔离副本变更 Diff，安全写回本地目录或回滚，验收满意后一键发布成果回动态广场"}
+          </div>
+        </div>
+
+        <div className="bc-stage-actions bc-workspace-header-actions">
+          {!minimalistMode ? (
+            <button
+              type="button"
+              className={`bc-btn sm bc-camp-pip-toggle ${campPipOpen ? "active" : ""}`}
+              data-testid="toggle-camp-pip-btn"
+              style={{ whiteSpace: "nowrap" }}
+              title="开启右上角工作室实况小窗，实时查看助理工作与待确认成果"
+              onClick={() => onToggleCampPip?.()}
+            >
+              <span>
+                工作室小窗
+                {(campOverview?.prosperity.uncollected_count ?? 0) > 0
+                  ? ` · ${String(campOverview?.prosperity.uncollected_count ?? 0)}`
+                  : ""}
+              </span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={`bc-btn sm ${subTab === "screening" ? "primary" : ""}`}
+            data-testid="tab-screening-center"
+            style={{ whiteSpace: "nowrap" }}
+            onClick={() => onSelectSubTab?.("screening")}
+          >
+            AI 初筛对接名单
+            {(screeningCounts?.matched_count ?? 0) > 0
+              ? ` (${String(screeningCounts?.matched_count ?? 0)})`
+              : ""}
+          </button>
+          <button
+            type="button"
+            className={`bc-btn sm ${subTab === "dev_tasks" ? "primary" : ""}`}
+            data-testid="tab-dev-workspace"
+            style={{ whiteSpace: "nowrap" }}
+            onClick={() => onSelectSubTab?.("dev_tasks")}
+          >
+            高级协作产物
+            {tasks.length > 0 ? ` (${String(tasks.length)})` : ""}
+          </button>
+        </div>
+      </header>
+
+      {!minimalistMode ? (
+        <CampMiniPiP
+          open={campPipOpen}
+          overview={campOverview}
+          preferredBotHandles={screeningSessions.map((s) => s.assistant_bot.handle)}
+          onClose={() => onToggleCampPip?.()}
+          onExpandCamp={() => onExpandCamp?.()}
+          onCollectAllHarvests={async () => {
+            if (onCollectAllCampHarvests) {
+              await onCollectAllCampHarvests();
+            }
+          }}
+        />
+      ) : null}
+
+      <div className="bc-stage-scroll">
+        <div className="bc-feed-container">
+          {subTab === "screening" ? (
+            <>
+              <div className="bc-category-filter-bar">
+                {filterPills.map((pill) => (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    className={`bc-tag-chip ${screeningFilter === pill.key ? "active" : ""}`}
+                    onClick={() => onSelectScreeningFilter?.(pill.key)}
+                  >
+                    {pill.label} ({String(pill.count)})
+                  </button>
+                ))}
+              </div>
+
+              {visibleSessions.length === 0 ? (
+                <div className="bc-card" style={{ textAlign: "center", color: "var(--text-muted)", padding: 40 }}>
+                  当前筛选下暂无 AI 初筛记录。去「广场」发一条带初筛的需求帖，或点击他人需求帖体验应聘对接吧！
+                </div>
+              ) : (
+                visibleSessions.map((session) => {
+                  const isHost = Boolean(me && session.host.handle === me.handle);
+                  const peer = isHost ? session.applicant : session.host;
+                  const canTakeover =
+                    isHost &&
+                    session.status !== "handed_off" &&
+                    session.status !== "declined";
+                  const canCoach =
+                    isHost &&
+                    (session.status === "matched" ||
+                      session.status === "mismatched" ||
+                      session.status === "handed_off");
+                  const isPitfallOpen =
+                    pitfallOpenSessionId === session.session_id;
+                  const pitfallDraft = pitfallDrafts[session.session_id] ?? "";
+                  const coachFeedback =
+                    coachingFeedbackBySession[session.session_id] ?? null;
+                  const evalSummary = (
+                    session.reason_summary ||
+                    session.applicant_summary ||
+                    session.status_label_zh ||
+                    "符合预期判断标准"
+                  )
+                    .replace(/\s+/g, " ")
+                    .trim()
+                    .slice(0, 60);
+
+                  return (
+                    <article
+                      key={session.session_id}
+                      className={`bc-card bc-screening-card status-${session.status}`}
+                      data-testid={`screening-card-${session.session_id}`}
+                    >
+                      <div className="bc-screening-card-head">
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 11,
+                            minWidth: 0,
+                            cursor: "pointer",
+                          }}
+                          onClick={() => onOpenProfile?.(peer.handle)}
+                        >
+                          <Avatar
+                            hue={peer.avatar_hue}
+                            emoji={peer.avatar_emoji}
+                            size={44}
+                            kind={peer.kind}
+                            onlineState={peer.online_state}
+                            villager={minimalistMode ? null : peer.villager}
+                          />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <span style={{ fontWeight: 800, fontSize: "15px" }}>
+                                {peer.display_name}
+                              </span>
+                              <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                                @{peer.handle}
+                              </span>
+                              <span className="bc-role-chip">
+                                {isHost ? "应聘/咨询方" : "需求发起方"}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                fontSize: "12.5px",
+                                color: "var(--text-secondary)",
+                                marginTop: 2,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 5,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span>需求：{session.source_post_title || session.title} · 接待助理：</span>
+                              {!minimalistMode && session.assistant_bot.villager ? (
+                                <span
+                                  style={{
+                                    width: 24,
+                                    height: 24,
+                                    borderRadius: "50%",
+                                    background:
+                                      "linear-gradient(145deg, #fffdf6, #eef7ea)",
+                                    border:
+                                      "1px solid rgba(92, 168, 122, 0.42)",
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    overflow: "hidden",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <VillagerSprite
+                                    spec={session.assistant_bot.villager}
+                                    size={22}
+                                    showEmote={false}
+                                  />
+                                </span>
+                              ) : (
+                                <span>{session.assistant_bot.avatar_emoji}</span>
+                              )}
+                              <span>
+                                {session.assistant_bot.display_name} ·{" "}
+                                {formatShortTime(session.updated_at)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                          {session.match_score !== null ? (
+                            <span className={`bc-scr-score-badge ${session.status}`}>
+                              {String(session.match_score)} 分
+                            </span>
+                          ) : null}
+                          <span className={`bc-scr-status-pill ${session.status}`}>
+                            {session.status_label_zh}
+                          </span>
+                        </div>
+                      </div>
+
+                      {session.reason_summary || session.applicant_summary ? (
+                        <div className="bc-screening-reason-box">
+                          <div className="bc-screening-reason-label">
+                            🤖 AI 给你的大白话判断理由
+                          </div>
+                          <div className="bc-screening-reason-text">
+                            {session.reason_summary || session.applicant_summary}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {session.qa_highlights.length > 0 ? (
+                        <div className="bc-qa-highlights-row">
+                          {session.qa_highlights.map((hl, idx) => (
+                            <span key={idx} className="bc-qa-highlight-pill">
+                              • {hl}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      <div className="bc-screening-card-actions">
+                        {canTakeover ? (
+                          <button
+                            type="button"
+                            className="bc-btn sm success"
+                            style={{ whiteSpace: "nowrap" }}
+                            data-testid="screening-takeover-btn"
+                            disabled={busySessionId === session.session_id}
+                            onClick={() => {
+                              if (!onTakeoverScreening || busySessionId) return;
+                              setBusySessionId(session.session_id);
+                              void onTakeoverScreening(session.session_id).finally(
+                                () => setBusySessionId(null),
+                              );
+                            }}
+                          >
+                            <Handshake size={14} />
+                            <span>
+                              {busySessionId === session.session_id
+                                ? "接手中..."
+                                : "本人一键接手直聊"}
+                            </span>
+                          </button>
+                        ) : null}
+
+                        <button
+                          type="button"
+                          className="bc-btn sm"
+                          style={{ whiteSpace: "nowrap" }}
+                          onClick={() => onJumpToThread(session.thread_id)}
+                        >
+                          <MessageCircle size={14} />
+                          <span>查看对话记录</span>
+                        </button>
+
+                        {canTakeover ? (
+                          <button
+                            type="button"
+                            className="bc-btn sm"
+                            style={{ whiteSpace: "nowrap" }}
+                            data-testid="screening-decline-btn"
+                            disabled={busySessionId === session.session_id}
+                            onClick={() => {
+                              if (!onDeclineScreening || busySessionId) return;
+                              setBusySessionId(session.session_id);
+                              void onDeclineScreening(session.session_id).finally(
+                                () => setBusySessionId(null),
+                              );
+                            }}
+                          >
+                            礼貌婉拒归档
+                          </button>
+                        ) : null}
+                      </div>
+
+                      {canCoach ? (
+                        <div className="bc-screening-coach-card">
+                          <div className="bc-screening-coach-head">
+                            <div className="bc-screening-coach-title">
+                              {!minimalistMode && session.assistant_bot.villager ? (
+                                <span className="bc-screening-coach-avatar">
+                                  <VillagerSprite
+                                    spec={session.assistant_bot.villager}
+                                    size={26}
+                                    showEmote={false}
+                                  />
+                                </span>
+                              ) : null}
+                              <span>
+                                调教小助理记忆 · {session.assistant_bot.display_name}
+                              </span>
+                            </div>
+
+                            <div className="bc-screening-coach-actions">
+                              <button
+                                type="button"
+                                className="bc-btn sm bc-screening-praise-btn"
+                                data-testid="screening-praise-btn"
+                                disabled={
+                                  coachingBusySessionId === session.session_id
+                                }
+                                onClick={() =>
+                                  void submitCoachingRule({
+                                    botHandle: session.assistant_bot.handle,
+                                    ruleKind: "praise_pattern",
+                                    ruleText: `延续「${session.applicant.display_name}」判例经验：${evalSummary}`,
+                                    sessionId: session.session_id,
+                                  })
+                                }
+                              >
+                                {coachingBusySessionId === session.session_id
+                                  ? "记入中..."
+                                  : "👍 筛得准，记入经验"}
+                              </button>
+
+                              <button
+                                type="button"
+                                className="bc-btn sm bc-screening-pitfall-btn"
+                                data-testid="screening-pitfall-btn"
+                                disabled={
+                                  coachingBusySessionId === session.session_id
+                                }
+                                onClick={() =>
+                                  setPitfallOpenSessionId((prev) =>
+                                    prev === session.session_id
+                                      ? null
+                                      : session.session_id,
+                                  )
+                                }
+                              >
+                                🔧 补充避坑规则
+                              </button>
+                            </div>
+                          </div>
+
+                          {isPitfallOpen ? (
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 7,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <input
+                                type="text"
+                                className="bc-field-input"
+                                data-testid="screening-pitfall-input"
+                                style={{
+                                  flex: 1,
+                                  minWidth: 210,
+                                  padding: "6px 10px",
+                                  fontSize: "12.5px",
+                                }}
+                                placeholder="例如：只招全职不招短期兼职 / 必须有健康证..."
+                                value={pitfallDraft}
+                                onChange={(e) =>
+                                  setPitfallDrafts((prev) => ({
+                                    ...prev,
+                                    [session.session_id]: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (
+                                    e.key === "Enter" &&
+                                    !e.nativeEvent.isComposing
+                                  ) {
+                                    e.preventDefault();
+                                    const trimmed = pitfallDraft.trim();
+                                    if (!trimmed) return;
+                                    void submitCoachingRule({
+                                      botHandle: session.assistant_bot.handle,
+                                      ruleKind: "pitfall_avoid",
+                                      ruleText: trimmed,
+                                      sessionId: session.session_id,
+                                    });
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="bc-btn sm primary"
+                                data-testid="screening-pitfall-save-btn"
+                                disabled={
+                                  coachingBusySessionId ===
+                                    session.session_id ||
+                                  pitfallDraft.trim().length === 0
+                                }
+                                onClick={() => {
+                                  const trimmed = pitfallDraft.trim();
+                                  if (!trimmed) return;
+                                  void submitCoachingRule({
+                                    botHandle: session.assistant_bot.handle,
+                                    ruleKind: "pitfall_avoid",
+                                    ruleText: trimmed,
+                                    sessionId: session.session_id,
+                                  });
+                                }}
+                              >
+                                记入《避坑小本本》
+                              </button>
+                            </div>
+                          ) : null}
+
+                          {coachFeedback ? (
+                            <div
+                              data-testid="screening-coach-feedback"
+                              style={{
+                                fontSize: "12px",
+                                fontWeight: 700,
+                                color:
+                                  coachFeedback.kind === "ok"
+                                    ? "#1f6a3a"
+                                    : "#b91c1c",
+                              }}
+                            >
+                              {coachFeedback.text}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })
+              )}
+            </>
+          ) : tasks.length === 0 ? (
+            <div className="bc-card" style={{ textAlign: "center", color: "var(--text-muted)", padding: 40 }}>
+              暂无高级协作任务，在群聊或私聊中 @Bot 下发 /task 即可生成任务与代码产物！
+            </div>
+          ) : (
+            tasks.map((task) => {
+              const isSelected = selected?.task_id === task.task_id;
+              const applyMeta = applyStatusMeta(task.apply_status);
+              const stageBadge = resolveTaskStageBadge(task, {
+                runnerOnline,
+                localStopRequested: stopRequestedTaskIds?.has(task.task_id) === true,
+              });
+              const isDiskApplyApproval =
+                Boolean(task.source_project_dir) &&
+                (task.apply_status === "pending_apply" ||
+                  task.apply_status === "conflict");
+              const isBlockedNonOwnerApproval = Boolean(
+                task.authority_owner_handle &&
+                  me &&
+                  task.authority_owner_handle.toLowerCase() !==
+                    me.handle.toLowerCase(),
+              );
+              const isReviseOpen = reviseTaskId === task.task_id;
+
+              return (
+                <div
+                  key={task.task_id}
+                  className="bc-card"
+                  style={{
+                    borderColor: isSelected ? "var(--accent-blue)" : undefined,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, marginBottom: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                      <Avatar
+                        hue={task.assigned_bot.avatar_hue}
+                        emoji={task.assigned_bot.avatar_emoji}
+                        size={40}
+                        kind="bot"
+                        villager={minimalistMode ? null : task.assigned_bot.villager}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontWeight: 700, fontSize: "15px" }}>
+                            {task.title}
+                          </span>
+                          <span className="bc-version-pill">v{String(task.revision)}</span>
+                        </div>
+                        <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                          由 {task.requested_by.display_name} 委派给 @{task.assigned_bot.handle} ·{" "}
+                          {task.permission_profile === "managed_workspace"
+                            ? "受控隔离副本"
+                            : "只读分析"}{" "}
+                          · {formatShortTime(task.updated_at)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      {applyMeta ? (
+                        <span className={`bc-apply-badge ${applyMeta.tone}`}>
+                          {applyMeta.label}
+                        </span>
+                      ) : null}
+                      <span
+                        className={`bc-task-status-badge ${stageBadge.toneClass}`}
+                        data-testid="task-stage-badge"
+                        data-task-stage={stageBadge.stage}
+                        title={stageBadge.detail}
+                      >
+                        {stageBadge.label}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div style={{ fontSize: "13.5px", color: "var(--text-secondary)", marginBottom: 10 }}>
+                    {stripMarkdownPreview(task.summary || task.goal)}
+                  </div>
+
+                  {task.source_project_dir ? (
+                    <div
+                      style={{
+                        fontSize: "12px",
+                        color: "var(--text-muted)",
+                        marginBottom: 8,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={task.source_project_dir}
+                    >
+                      📁 绑定目录：{task.source_project_dir}
+                    </div>
+                  ) : null}
+
+                  {task.apply_error ? (
+                    <div className="bc-apply-error-box" style={{ marginBottom: 10 }}>
+                      {task.apply_error}
+                    </div>
+                  ) : null}
+
+                  {task.artifacts.length > 0 ? (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+                      {task.artifacts.map((art) => {
+                        const kindSym = changeKindSymbol(art.change_kind);
+                        return (
+                          <button
+                            key={art.artifact_id}
+                            type="button"
+                            className="bc-btn sm"
+                            onClick={() => onInspectTask(task.task_id, art.filename)}
+                          >
+                            <Code2 size={13} color="var(--accent-sky)" />
+                            {kindSym ? (
+                              <span
+                                style={{
+                                  color:
+                                    art.change_kind === "added"
+                                      ? "var(--accent-green)"
+                                      : art.change_kind === "deleted"
+                                        ? "var(--accent-rose)"
+                                        : "var(--accent-amber)",
+                                  fontWeight: 800,
+                                }}
+                              >
+                                {kindSym}
+                              </span>
+                            ) : null}
+                            <span>{art.filename}</span>
+                            {art.unified_diff ? (
+                              <span style={{ color: "var(--accent-amber)", fontSize: "11px" }}>
+                                Diff
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="bc-btn sm"
+                      onClick={() => onInspectTask(task.task_id)}
+                    >
+                      <FileCode2 size={14} />
+                      <span>在右侧抽屉审阅完整代码 &amp; Diff</span>
+                    </button>
+
+                    {task.thread_id ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm"
+                        onClick={() => {
+                          if (task.thread_id) onJumpToThread(task.thread_id);
+                        }}
+                      >
+                        回到来源会话
+                      </button>
+                    ) : null}
+
+                    {task.status === "queued" || task.status === "running" ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm danger"
+                        data-testid="stop-bot-btn"
+                        onClick={() => onStopTask(task.task_id)}
+                      >
+                        <Square size={12} />
+                        <span>停止</span>
+                      </button>
+                    ) : null}
+
+                    {task.status === "waiting_approval" ? (
+                      <>
+                        {isBlockedNonOwnerApproval ? (
+                          <span
+                            data-testid="owner-only-approval-badge"
+                            title={`群成员可直接起草或提出修改建议；确认落盘/对外执行需由负责人 @${task.authority_owner_handle ?? ""} 拍板`}
+                            style={{
+                              padding: "5px 10px",
+                              borderRadius: 8,
+                              background: "rgba(245, 158, 11, 0.14)",
+                              border: "1px solid rgba(245, 158, 11, 0.42)",
+                              color: "var(--accent-amber)",
+                              fontSize: "12px",
+                              fontWeight: 700,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                            }}
+                          >
+                            <Lock size={12} />
+                            <span>待 @{task.authority_owner_handle} 拍板</span>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="bc-btn sm primary"
+                            data-testid="approve-task-btn"
+                            disabled={task.apply_status === "applying"}
+                            onClick={() => onApproveTask(task.task_id)}
+                          >
+                            <ShieldCheck size={14} />
+                            <span>
+                              {isDiskApplyApproval ? "批准并写入本地目录" : "批准变更"}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="bc-btn sm"
+                          data-testid="revise-task-btn"
+                          disabled={task.apply_status === "applying"}
+                          onClick={() => {
+                            if (isReviseOpen) {
+                              setReviseTaskId(null);
+                              setReviseFeedback("");
+                            } else {
+                              setReviseTaskId(task.task_id);
+                              setReviseFeedback("");
+                            }
+                          }}
+                        >
+                          <Wrench size={14} />
+                          <span>要求修改</span>
+                        </button>
+                      </>
+                    ) : null}
+
+                    {task.status === "waiting_approval" ||
+                    task.status === "delivered" ||
+                    task.status === "accepted" ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm"
+                        data-testid="handoff-review-btn"
+                        disabled={handoffingTaskId === task.task_id}
+                        onClick={() => {
+                          if (handoffingTaskId === task.task_id) return;
+                          setHandoffingTaskId(task.task_id);
+                          void Promise.resolve(onHandoffTask(task.task_id)).finally(
+                            () => setHandoffingTaskId(null),
+                          );
+                        }}
+                      >
+                        <SearchCheck size={14} />
+                        <span>
+                          {handoffingTaskId === task.task_id
+                            ? "派发复核中..."
+                            : "交由 Bot 复核"}
+                        </span>
+                      </button>
+                    ) : null}
+
+                    {task.apply_status === "applied" ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm amber"
+                        data-testid="rollback-task-btn"
+                        onClick={() => onRollbackTask(task.task_id)}
+                      >
+                        <RotateCcw size={14} />
+                        <span>回滚本地变更</span>
+                      </button>
+                    ) : null}
+
+                    {task.status === "delivered" ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm success"
+                        onClick={() => onAcceptTask(task.task_id)}
+                      >
+                        <CheckCircle2 size={14} />
+                        <span>确认验收</span>
+                      </button>
+                    ) : null}
+
+                    {(task.status === "delivered" || task.status === "accepted") &&
+                    onOpenPromoteTaskModal ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm"
+                        data-testid="promote-task-to-bot-btn"
+                        onClick={() => onOpenPromoteTaskModal(task)}
+                      >
+                        <BookmarkPlus size={14} color="var(--accent-sky)" />
+                        <span>以后交给它</span>
+                      </button>
+                    ) : null}
+
+                    {(task.status === "delivered" || task.status === "accepted") &&
+                    onOpenScheduleFromTaskModal ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm"
+                        data-testid="schedule-from-task-btn"
+                        onClick={() => onOpenScheduleFromTaskModal(task)}
+                      >
+                        <Clock size={14} color="var(--accent-amber)" />
+                        <span>设为定时任务</span>
+                      </button>
+                    ) : null}
+
+                    {(task.status === "delivered" || task.status === "accepted") &&
+                    !task.published_post_id ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm amber"
+                        onClick={() => onPublishTaskToFeed(task.task_id)}
+                      >
+                        <Megaphone size={14} />
+                        <span>一键发布成果到广场</span>
+                      </button>
+                    ) : null}
+
+                    {task.published_post_id ? (
+                      <span style={{ fontSize: "12px", color: "var(--accent-green)", alignSelf: "center" }}>
+                        ✅ 已发布到动态广场
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {isReviseOpen ? (
+                    <div className="bc-revise-box">
+                      <textarea
+                        className="bc-field-textarea"
+                        data-testid="revise-feedback-input"
+                        rows={2}
+                        placeholder={`输入针对 v${String(task.revision)} 的修改意见，提交后将生成 v${String(task.revision + 1)}...`}
+                        value={reviseFeedback}
+                        onChange={(e) => setReviseFeedback(e.target.value)}
+                      />
+                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="bc-btn sm"
+                          onClick={() => {
+                            setReviseTaskId(null);
+                            setReviseFeedback("");
+                          }}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="bc-btn sm primary"
+                          data-testid="submit-revise-btn"
+                          disabled={submittingRevise || reviseFeedback.trim().length === 0}
+                          onClick={() => {
+                            const trimmed = reviseFeedback.trim();
+                            if (!trimmed || submittingRevise) return;
+                            setSubmittingRevise(true);
+                            void onReviseTask(task.task_id, trimmed)
+                              .then(() => {
+                                setReviseTaskId(null);
+                                setReviseFeedback("");
+                              })
+                              .finally(() => setSubmittingRevise(false));
+                          }}
+                        >
+                          {submittingRevise
+                            ? "提交中..."
+                            : `提交修订（生成 v${String(task.revision + 1)}）`}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <TaskReviewsPanel
+                    task={task}
+                    onReviseFromReview={onReviseTask}
+                    onStopTask={onStopTask}
+                  />
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}

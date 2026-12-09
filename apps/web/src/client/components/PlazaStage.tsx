@@ -1,0 +1,1548 @@
+import {
+  ArrowLeft,
+  ArrowLeftRight,
+  Bookmark,
+  CornerDownRight,
+  FileText,
+  Heart,
+  MessageSquare,
+  MoreHorizontal,
+  RefreshCw,
+  Settings,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ActorView,
+  CircleDetailView,
+  CircleMineralTone,
+  CirclePairingView,
+  CircleSummaryView,
+  ContentModality,
+  CreateCircleRequest,
+  DistributionFeedbackKind,
+  DistributionMilestoneNotice,
+  FeedPaginationAction,
+  PostArtifact,
+  PublicReusableTemplateSummary,
+  SocialCommentView,
+  SocialFeedTab,
+  SocialPostCategory,
+  SocialPostScreeningInput,
+  SocialPostView,
+  ThreadSummary,
+} from "../types.js";
+import { formatShortTime } from "../utils.js";
+import { Avatar } from "./Avatar.js";
+import { CampSharePosterModal } from "./CampSharePosterModal.js";
+import { MarkdownBody } from "./MarkdownBody.js";
+
+function normalizeComparableText(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/[\s#*_`~·・,，.。!！?？:：;；\-—()（）【】[\]「」『』"'“”‘’]+/gu, "")
+    .toLowerCase();
+}
+
+export function shouldRenderDistinctPostTitle(
+  title: string | null | undefined,
+  body: string,
+): boolean {
+  const cleanTitle = (title ?? "").trim();
+  if (!cleanTitle) return false;
+  const normTitle = normalizeComparableText(cleanTitle);
+  const normBody = normalizeComparableText(body);
+  if (!normTitle) return false;
+  if (normBody.startsWith(normTitle) || normTitle.startsWith(normBody)) {
+    return false;
+  }
+  return true;
+}
+
+export interface CreateCircleModalProps {
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly onCreateCircle: (req: CreateCircleRequest) => Promise<void>;
+}
+
+export function CreateCircleModal({
+  open,
+  onClose,
+  onCreateCircle,
+}: CreateCircleModalProps) {
+  const [title, setTitle] = useState("");
+  const [manifesto, setManifesto] = useState("");
+  const [stewardRules, setStewardRules] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setErrorMsg(null);
+  }, [open]);
+
+  if (!open) return null;
+
+  const canSubmit = title.trim().length >= 2 && !submitting;
+
+  const handleSubmit = async (): Promise<void> => {
+    if (!canSubmit) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const cleanTitle = title.trim();
+      const cleanManifesto =
+        manifesto.trim().length >= 2
+          ? manifesto.trim()
+          : `${cleanTitle} · 真实交流与信息分享`;
+      const cleanRules =
+        stewardRules.trim().length >= 2
+          ? stewardRules.trim()
+          : "静默过滤广告、水帖与中介引流内容";
+      await onCreateCircle({
+        title: cleanTitle,
+        manifesto: cleanManifesto,
+        steward_rules_zh: cleanRules,
+        mineral_tone: "slate",
+      });
+      setTitle("");
+      setManifesto("");
+      setStewardRules("");
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "创建圈子失败，请稍后重试",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="bc-modal-backdrop bc-editorial-modal-backdrop"
+      onClick={onClose}
+      role="presentation"
+    >
+      <div
+        className="bc-create-circle-modal bc-minimal-circle-modal"
+        data-testid="create-circle-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="create-circle-heading"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="bc-minimal-modal-head">
+          <h2 id="create-circle-heading" className="bc-minimal-modal-title">
+            新建圈子
+          </h2>
+          <button
+            type="button"
+            className="bc-minimal-icon-btn"
+            onClick={onClose}
+            aria-label="关闭"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="bc-minimal-modal-body">
+          <div className="bc-minimal-field">
+            <label className="bc-minimal-label" htmlFor="circle-name-input">
+              圈子名称
+            </label>
+            <input
+              id="circle-name-input"
+              type="text"
+              className="bc-field-input bc-minimal-input"
+              data-testid="create-circle-title-input"
+              placeholder="如：杭州当地找房圈"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              autoFocus
+            />
+          </div>
+
+          <div className="bc-minimal-field">
+            <label className="bc-minimal-label" htmlFor="circle-desc-input">
+              一句话简介（选填）
+            </label>
+            <input
+              id="circle-desc-input"
+              type="text"
+              className="bc-field-input bc-minimal-input"
+              data-testid="create-circle-manifesto-input"
+              placeholder="简短介绍圈子主题"
+              value={manifesto}
+              onChange={(e) => setManifesto(e.target.value)}
+            />
+          </div>
+
+          <div className="bc-minimal-field">
+            <label className="bc-minimal-label" htmlFor="circle-rules-input">
+              AI 自动过滤规则（选填，如：过滤广告与中介）
+            </label>
+            <input
+              id="circle-rules-input"
+              type="text"
+              className="bc-field-input bc-minimal-input"
+              data-testid="create-circle-rules-input"
+              placeholder="如：过滤广告与中介引流"
+              value={stewardRules}
+              onChange={(e) => setStewardRules(e.target.value)}
+            />
+          </div>
+
+          {errorMsg ? (
+            <div className="bc-editorial-error-note">{errorMsg}</div>
+          ) : null}
+        </div>
+
+        <div className="bc-minimal-modal-foot">
+          <button type="button" className="bc-btn sm ghost" onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="bc-btn sm primary"
+            data-testid="create-circle-submit-btn"
+            disabled={!canSubmit}
+            onClick={() => void handleSubmit()}
+          >
+            {submitting ? "创建中…" : "创建"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface PlazaStageProps {
+  readonly me: ActorView | null;
+  readonly tab: SocialFeedTab;
+  readonly selectedTag: string | null;
+  readonly selectedCategory?: SocialPostCategory | null;
+  readonly onSelectCategory?: (category: SocialPostCategory | null) => void;
+  readonly selectedModality?: ContentModality | "actionable" | null;
+  readonly onSelectModality?: (
+    modality: ContentModality | "actionable" | null,
+  ) => void;
+  readonly posts: readonly SocialPostView[];
+  readonly channels: readonly ThreadSummary[];
+  readonly availableBots?: readonly ActorView[];
+  readonly commentsByPost: Readonly<
+    Record<string, readonly SocialCommentView[]>
+  >;
+  readonly autoOpenScreeningSignal?: {
+    readonly nonce: number;
+    readonly botHandle?: string | null;
+  } | null;
+  readonly onClearTag: () => void;
+  readonly onSelectTag: (tag: string) => void;
+  readonly onPublishPost: (params: {
+    readonly title: string;
+    readonly body: string;
+    readonly post_category?: SocialPostCategory;
+    readonly channel_thread_id: string | null;
+    readonly circle_id?: string | null;
+    readonly allow_agent_assist?: boolean;
+    readonly artifact: PostArtifact | null;
+    readonly screening?: SocialPostScreeningInput | null;
+  }) => Promise<void>;
+  readonly onInquirePost?: (postId: string) => Promise<void>;
+  readonly onJumpToScreeningCenter?: () => void;
+  readonly onReactPost: (postId: string, emoji: string) => void;
+  readonly onBookmarkPost: (postId: string) => void;
+  readonly onCollectPostToSaved: (postId: string) => void;
+  readonly onToggleFollow: (handle: string, isFollowing: boolean) => void;
+  readonly onLoadComments: (postId: string) => Promise<void>;
+  readonly onCreateComment: (
+    postId: string,
+    body: string,
+    parentCommentId?: string,
+  ) => Promise<void>;
+  readonly onOpenForwardModal: (post: SocialPostView) => void;
+  readonly onOpenTemplateModal?: (
+    template: PublicReusableTemplateSummary,
+  ) => void;
+  readonly onOpenProfile: (handle: string) => void;
+  readonly onVisitHostCamp?: (hostHandle: string, postId?: string) => void;
+  readonly onOpenSharePoster?: (post: SocialPostView) => void;
+  readonly minimalistMode?: boolean;
+  readonly savedOnly?: boolean;
+  readonly onToggleSavedOnly?: () => void;
+  readonly canReturnToPreviousThread?: boolean;
+  readonly onReturnToPreviousThread?: () => void;
+  readonly onRefreshFeed?: (
+    action: FeedPaginationAction,
+  ) => Promise<void> | void;
+  readonly feedRefreshing?: boolean;
+  readonly feedHasMore?: boolean;
+  readonly notifications?: readonly DistributionMilestoneNotice[];
+  readonly onDismissNotification?: (milestoneId: string) => void;
+  readonly joinedCircles?: readonly CircleSummaryView[];
+  readonly discoverCircles?: readonly CircleSummaryView[];
+  readonly selectedCircleId?: string | null;
+  readonly circleDetail?: CircleDetailView | null;
+  readonly circleLoading?: boolean;
+  readonly circleModalityFilter?: "all" | ContentModality;
+  readonly onSelectCircleModalityFilter?: (
+    modality: "all" | ContentModality,
+  ) => void;
+  readonly circleSort?: "editorial" | "latest";
+  readonly onSelectCircleSort?: (sort: "editorial" | "latest") => void;
+  readonly onSelectCircle?: (circleId: string | null) => void;
+  readonly onJoinCircle?: (circleId: string) => Promise<void> | void;
+  readonly onLeaveCircle?: (circleId: string) => Promise<void> | void;
+  readonly onUpdateCircleSteward?: (
+    circleId: string,
+    patch: {
+      readonly manifesto?: string;
+      readonly steward_rules_zh?: string;
+      readonly mineral_tone?: CircleMineralTone;
+    },
+  ) => Promise<void>;
+  readonly onToggleCircleEssence?: (
+    circleId: string,
+    postId: string,
+    isEssence: boolean,
+  ) => Promise<void> | void;
+  readonly onConnectCirclePairing?: (
+    circleId: string,
+    pairingId: string,
+  ) => Promise<void>;
+  readonly onRecordPostFeedback?: (
+    postId: string,
+    kind: DistributionFeedbackKind,
+  ) => void;
+  readonly dismissedPostIds?: ReadonlySet<string>;
+  readonly onDismissPost?: (postId: string) => void;
+  readonly onSendPostToStudio?: (post: SocialPostView) => void;
+  readonly onOpenCreateCircleModal?: () => void;
+}
+
+type CircleSpaceTab = "stream" | "essence" | "pairings";
+
+export function PlazaStage({
+  me,
+  tab,
+  selectedTag,
+  posts,
+  availableBots = [],
+  commentsByPost,
+  autoOpenScreeningSignal = null,
+  onClearTag,
+  onSelectTag,
+  onPublishPost,
+  onInquirePost,
+  onJumpToScreeningCenter,
+  onReactPost,
+  onBookmarkPost,
+  onToggleFollow,
+  onLoadComments,
+  onCreateComment,
+  onOpenForwardModal,
+  onOpenTemplateModal,
+  onOpenProfile,
+  onVisitHostCamp,
+  onOpenSharePoster,
+  minimalistMode = false,
+  savedOnly = false,
+  onToggleSavedOnly,
+  canReturnToPreviousThread = false,
+  onReturnToPreviousThread,
+  onRefreshFeed,
+  feedRefreshing = false,
+  feedHasMore = false,
+  joinedCircles = [],
+  discoverCircles = [],
+  selectedCircleId = null,
+  circleDetail = null,
+  circleLoading = false,
+  onSelectCircle,
+  onJoinCircle,
+  onLeaveCircle,
+  onUpdateCircleSteward,
+  onToggleCircleEssence,
+  onConnectCirclePairing,
+  onRecordPostFeedback,
+  dismissedPostIds,
+  onDismissPost,
+}: PlazaStageProps) {
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [body, setBody] = useState("");
+  const [composerCircleId, setComposerCircleId] = useState<string>(
+    selectedCircleId ?? "",
+  );
+  const [screeningEnabled, setScreeningEnabled] = useState(false);
+  const [screeningBotHandle, setScreeningBotHandle] = useState<string>("");
+  const [publishing, setPublishing] = useState(false);
+
+  const [inquiringPostId, setInquiringPostId] = useState<string | null>(null);
+  const [connectingPairingId, setConnectingPairingId] = useState<string | null>(
+    null,
+  );
+  const [expandedPostIds, setExpandedPostIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>(
+    {},
+  );
+  const [replyingComment, setReplyingComment] = useState<
+    Record<string, SocialCommentView | null>
+  >({});
+  const [openMenuPostId, setOpenMenuPostId] = useState<string | null>(null);
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const [posterPost, setPosterPost] = useState<SocialPostView | null>(null);
+  const [localDismissedIds, setLocalDismissedIds] = useState<
+    Record<string, boolean>
+  >({});
+
+  // Circle Space local states
+  const [circleTab, setCircleTab] = useState<CircleSpaceTab>("stream");
+  const [stewardPopoverOpen, setStewardPopoverOpen] = useState(false);
+  const [draftManifesto, setDraftManifesto] = useState("");
+  const [draftStewardRules, setDraftStewardRules] = useState("");
+  const [savingSteward, setSavingSteward] = useState(false);
+
+  const allKnownCircles = useMemo(() => {
+    const byId = new Map<string, CircleSummaryView>();
+    for (const c of joinedCircles) byId.set(c.circle_id, c);
+    for (const c of discoverCircles) {
+      if (!byId.has(c.circle_id)) byId.set(c.circle_id, c);
+    }
+    if (circleDetail && !byId.has(circleDetail.circle.circle_id)) {
+      byId.set(circleDetail.circle.circle_id, circleDetail.circle);
+    }
+    return [...byId.values()];
+  }, [joinedCircles, discoverCircles, circleDetail]);
+
+  const activeCircle: CircleSummaryView | null = useMemo(() => {
+    if (!selectedCircleId) return null;
+    if (circleDetail && circleDetail.circle.circle_id === selectedCircleId) {
+      return circleDetail.circle;
+    }
+    return (
+      allKnownCircles.find((c) => c.circle_id === selectedCircleId) ?? null
+    );
+  }, [selectedCircleId, circleDetail, allKnownCircles]);
+
+  useEffect(() => {
+    setComposerCircleId(selectedCircleId ?? "");
+    setCircleTab("stream");
+    setStewardPopoverOpen(false);
+    setOpenMenuPostId(null);
+  }, [selectedCircleId]);
+
+  useEffect(() => {
+    if (!activeCircle) return;
+    setDraftManifesto(activeCircle.manifesto);
+    setDraftStewardRules(activeCircle.steward_rules_zh);
+  }, [activeCircle]);
+
+  const selectableScreeningBots = useMemo(() => {
+    const owned = availableBots.filter(
+      (b) => b.kind === "bot" && me && b.owner_handle === me.handle,
+    );
+    const others = availableBots.filter(
+      (b) =>
+        b.kind === "bot" &&
+        b.handle !== "guide" &&
+        (!me || b.owner_handle !== me.handle),
+    );
+    return [...owned, ...others];
+  }, [availableBots, me]);
+
+  useEffect(() => {
+    if (!autoOpenScreeningSignal || autoOpenScreeningSignal.nonce === 0) return;
+    setScreeningEnabled(true);
+    const targetHandle =
+      autoOpenScreeningSignal.botHandle ||
+      selectableScreeningBots[0]?.handle ||
+      "screening_helper";
+    setScreeningBotHandle(targetHandle);
+    composerTextareaRef.current?.focus();
+  }, [autoOpenScreeningSignal, selectableScreeningBots]);
+
+  const handlePublish = async (): Promise<void> => {
+    if (body.trim().length === 0 || publishing) return;
+    setPublishing(true);
+    try {
+      const targetCircleId =
+        composerCircleId.trim().length > 0 ? composerCircleId.trim() : null;
+      const defaultBot = selectableScreeningBots.find(
+        (b) => b.handle === screeningBotHandle,
+      );
+      await onPublishPost({
+        title: "",
+        body: body.trim(),
+        ...(screeningEnabled ? { post_category: "hiring" as const } : {}),
+        channel_thread_id: null,
+        circle_id: targetCircleId,
+        allow_agent_assist: screeningEnabled || targetCircleId !== null,
+        artifact: null,
+        ...(screeningEnabled
+          ? {
+              screening: {
+                enabled: true,
+                ...(screeningBotHandle.trim().length > 0
+                  ? { bot_handle: screeningBotHandle.trim() }
+                  : {}),
+                goal: body.trim().slice(0, 400),
+                questions: defaultBot?.bot_ask_questions?.trim() ?? "",
+                reject_rules: defaultBot?.bot_reject_rules?.trim() ?? "",
+              },
+            }
+          : {}),
+      });
+      setBody("");
+      setScreeningEnabled(false);
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const toggleComments = async (postId: string): Promise<void> => {
+    const nextOpen = !expandedPostIds[postId];
+    setExpandedPostIds((prev) => ({ ...prev, [postId]: nextOpen }));
+    if (nextOpen) {
+      await onLoadComments(postId);
+    }
+  };
+
+  const submitComment = async (postId: string): Promise<void> => {
+    const text = (commentDrafts[postId] ?? "").trim();
+    if (text.length === 0) return;
+    const parent = replyingComment[postId];
+    await onCreateComment(postId, text, parent?.comment_id);
+    setCommentDrafts((prev) => ({ ...prev, [postId]: "" }));
+    setReplyingComment((prev) => ({ ...prev, [postId]: null }));
+  };
+
+  const handleDismissCard = (postId: string): void => {
+    setOpenMenuPostId(null);
+    setLocalDismissedIds((prev) => ({ ...prev, [postId]: true }));
+    if (onDismissPost) {
+      onDismissPost(postId);
+    } else {
+      onRecordPostFeedback?.(postId, "not_interested");
+    }
+  };
+
+  const isPostDismissed = (postId: string): boolean =>
+    Boolean(localDismissedIds[postId] || dismissedPostIds?.has(postId));
+
+  const handleSaveStewardRules = async (): Promise<void> => {
+    if (!activeCircle || !onUpdateCircleSteward || savingSteward) return;
+    setSavingSteward(true);
+    try {
+      await onUpdateCircleSteward(activeCircle.circle_id, {
+        manifesto: draftManifesto.trim(),
+        steward_rules_zh: draftStewardRules.trim(),
+      });
+      setStewardPopoverOpen(false);
+    } finally {
+      setSavingSteward(false);
+    }
+  };
+
+  const renderMinimalComposer = () => (
+    <section className="bc-minimal-composer" data-testid="plaza-composer">
+      <textarea
+        ref={composerTextareaRef}
+        className="bc-minimal-composer-textarea"
+        rows={2}
+        data-testid="plaza-body-input"
+        placeholder="分享动态或发布信息…"
+        value={body}
+        onChange={(e) => setBody(e.target.value)}
+      />
+
+      <div className="bc-minimal-composer-bar">
+        <div className="bc-minimal-composer-left">
+          <select
+            className="bc-minimal-circle-select"
+            data-testid="plaza-circle-select"
+            value={composerCircleId}
+            onChange={(e) => setComposerCircleId(e.target.value)}
+            aria-label="选择发布位置"
+          >
+            <option value="">广场</option>
+            {allKnownCircles.map((c) => (
+              <option key={c.circle_id} value={c.circle_id}>
+                # {c.title}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            className={`bc-minimal-assist-toggle ${screeningEnabled ? "active" : ""}`}
+            data-testid="plaza-screening-toggle"
+            aria-pressed={screeningEnabled}
+            onClick={() => {
+              setScreeningEnabled((prev) => {
+                const next = !prev;
+                if (next && !screeningBotHandle) {
+                  setScreeningBotHandle(
+                    selectableScreeningBots[0]?.handle ?? "screening_helper",
+                  );
+                }
+                return next;
+              });
+            }}
+          >
+            <span className="bc-minimal-assist-dot" aria-hidden="true" />
+            <span>AI 代接待</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="bc-btn sm primary bc-minimal-publish-btn"
+          data-testid="plaza-publish-btn"
+          disabled={publishing || body.trim().length === 0}
+          onClick={() => void handlePublish()}
+        >
+          {publishing ? "发布中…" : "发布"}
+        </button>
+      </div>
+    </section>
+  );
+
+  const renderMinimalPostCard = (
+    post: SocialPostView,
+    options: {
+      readonly inCircleSpace: boolean;
+      readonly circleId: string | null;
+      readonly canCurateEssence: boolean;
+    },
+  ) => {
+    const isExpanded = Boolean(expandedPostIds[post.post_id]);
+    const loadedComments = commentsByPost[post.post_id] ?? post.recent_comments;
+    const replyParent = replyingComment[post.post_id] ?? null;
+    const isOwnPost = Boolean(me && post.author.handle === me.handle);
+    const isEssence = Boolean(post.distribution?.is_circle_essence);
+    const isMenuOpen = openMenuPostId === post.post_id;
+
+    const heartReaction = post.reactions.find((r) => r.emoji === "❤️");
+    const likedByMe = Boolean(me && heartReaction?.handles.includes(me.handle));
+    const likeCount =
+      post.total_reactions > 0
+        ? post.total_reactions
+        : (heartReaction?.count ?? 0);
+
+    const canShowCampActions =
+      !minimalistMode && (post.screening?.enabled || post.author.kind === "bot");
+    const showDistinctTitle = shouldRenderDistinctPostTitle(
+      post.title,
+      post.body,
+    );
+
+    return (
+      <article
+        key={post.post_id}
+        id={`editorial-post-${post.post_id}`}
+        className="bc-minimal-post-card"
+        data-testid={`plaza-post-${post.post_id}`}
+      >
+        <header className="bc-minimal-post-header">
+          <div
+            className="bc-minimal-post-author"
+            onClick={() => onOpenProfile(post.author.handle)}
+          >
+            <Avatar
+              hue={post.author.avatar_hue}
+              emoji={post.author.avatar_emoji}
+              label={post.author.display_name}
+              size={32}
+              kind={post.author.kind}
+              onlineState={post.author.online_state}
+              villager={null}
+            />
+            <span className="bc-minimal-author-name">
+              {post.author.display_name}
+            </span>
+            <span className="bc-minimal-meta-dot">·</span>
+            <span className="bc-minimal-post-time">
+              {formatShortTime(post.created_at)}
+            </span>
+          </div>
+
+          <div className="bc-minimal-post-header-right">
+            {!options.inCircleSpace && post.circle ? (
+              <button
+                type="button"
+                className="bc-minimal-circle-chip"
+                data-testid="post-circle-origin-btn"
+                onClick={() => onSelectCircle?.(post.circle?.circle_id ?? null)}
+              >
+                # {post.circle.title}
+              </button>
+            ) : null}
+
+            <div className="bc-minimal-overflow-wrap">
+              <button
+                type="button"
+                className={`bc-minimal-icon-btn ${isMenuOpen ? "active" : ""}`}
+                aria-label="更多操作"
+                aria-expanded={isMenuOpen}
+                onClick={() =>
+                  setOpenMenuPostId(isMenuOpen ? null : post.post_id)
+                }
+              >
+                <MoreHorizontal size={15} strokeWidth={1.75} />
+              </button>
+
+              {isMenuOpen ? (
+                <>
+                  <div
+                    className="bc-minimal-popover-scrim"
+                    onClick={() => setOpenMenuPostId(null)}
+                  />
+                  <div className="bc-minimal-overflow-menu" role="menu">
+                    {me && !isOwnPost ? (
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item"
+                        onClick={() => {
+                          setOpenMenuPostId(null);
+                          onToggleFollow(
+                            post.author.handle,
+                            post.is_following_author,
+                          );
+                        }}
+                      >
+                        {post.is_following_author ? "取消关注作者" : "关注作者"}
+                      </button>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="bc-minimal-menu-item"
+                      data-testid="forward-post-btn"
+                      onClick={() => {
+                        setOpenMenuPostId(null);
+                        onOpenForwardModal(post);
+                      }}
+                    >
+                      转发至会话
+                    </button>
+
+                    {options.canCurateEssence &&
+                    options.circleId &&
+                    onToggleCircleEssence ? (
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item"
+                        data-testid={`toggle-essence-btn-${post.post_id}`}
+                        onClick={() => {
+                          setOpenMenuPostId(null);
+                          if (options.circleId) {
+                            void onToggleCircleEssence(
+                              options.circleId,
+                              post.post_id,
+                              !isEssence,
+                            );
+                          }
+                        }}
+                      >
+                        {isEssence ? "移出精选沉淀" : "收入精选"}
+                      </button>
+                    ) : null}
+
+                    {canShowCampActions && onVisitHostCamp ? (
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item"
+                        data-testid="post-visit-camp-btn"
+                        onClick={() => {
+                          setOpenMenuPostId(null);
+                          onVisitHostCamp(post.author.handle, post.post_id);
+                        }}
+                      >
+                        拜访工作室
+                      </button>
+                    ) : null}
+
+                    {canShowCampActions ? (
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item"
+                        data-testid="post-share-camp-card-btn"
+                        onClick={() => {
+                          setOpenMenuPostId(null);
+                          if (onOpenSharePoster) {
+                            onOpenSharePoster(post);
+                          } else {
+                            setPosterPost(post);
+                          }
+                        }}
+                      >
+                        分享卡片
+                      </button>
+                    ) : null}
+
+                    {!isOwnPost ? (
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item muted"
+                        data-testid="post-not-interested-btn"
+                        onClick={() => handleDismissCard(post.post_id)}
+                      >
+                        不感兴趣
+                      </button>
+                    ) : null}
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </header>
+
+        {showDistinctTitle ? (
+          <h3 className="bc-minimal-post-title">{post.title}</h3>
+        ) : null}
+
+        <div className="bc-minimal-post-body">
+          <MarkdownBody
+            text={post.body}
+            onClickMention={onOpenProfile}
+            onClickTag={onSelectTag}
+          />
+        </div>
+
+        {post.artifact ? (
+          <div className="bc-minimal-artifact-box">
+            <div className="bc-minimal-artifact-head">
+              <FileText size={13} strokeWidth={1.65} />
+              <span>{post.artifact.filename}</span>
+            </div>
+            <pre className="bc-code-pre bc-editorial-code-pre">
+              <code>{post.artifact.content}</code>
+            </pre>
+          </div>
+        ) : null}
+
+        {post.screening?.enabled ? (
+          <div
+            data-testid="post-brand-guardian-strip"
+            className="bc-minimal-guardian-line"
+          >
+            <span className="bc-minimal-guardian-label">
+              <span className="bc-minimal-guardian-dot" aria-hidden="true" />
+              <span>AI 助理在线接待</span>
+            </span>
+
+            {isOwnPost ? (
+              <button
+                type="button"
+                className="bc-minimal-inquire-pill"
+                data-testid="post-view-screening-btn"
+                onClick={() => onJumpToScreeningCenter?.()}
+              >
+                查看初筛
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="bc-minimal-inquire-pill"
+                data-testid="post-inquire-btn"
+                disabled={inquiringPostId === post.post_id}
+                onClick={() => {
+                  if (!onInquirePost || inquiringPostId) return;
+                  setInquiringPostId(post.post_id);
+                  void onInquirePost(post.post_id).finally(() =>
+                    setInquiringPostId(null),
+                  );
+                }}
+              >
+                {inquiringPostId === post.post_id ? "接通中…" : "找助理聊"}
+              </button>
+            )}
+          </div>
+        ) : null}
+
+        <footer className="bc-minimal-post-footer">
+          <div className="bc-minimal-post-actions">
+            <button
+              type="button"
+              className={`bc-minimal-foot-btn ${likedByMe ? "liked" : ""}`}
+              onClick={() => {
+                onReactPost(post.post_id, "❤️");
+                if (!likedByMe) {
+                  onRecordPostFeedback?.(post.post_id, "useful");
+                }
+              }}
+            >
+              <Heart
+                size={14}
+                strokeWidth={1.65}
+                fill={likedByMe ? "currentColor" : "none"}
+              />
+              <span>{likeCount > 0 ? String(likeCount) : "赞"}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`bc-minimal-foot-btn ${isExpanded ? "active" : ""}`}
+              data-testid={`toggle-comments-${post.post_id}`}
+              onClick={() => void toggleComments(post.post_id)}
+            >
+              <MessageSquare size={14} strokeWidth={1.65} />
+              <span>
+                {post.comment_count > 0
+                  ? String(post.comment_count)
+                  : "评论"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`bc-minimal-foot-btn ${post.bookmarked_by_me ? "bookmarked" : ""}`}
+              onClick={() => onBookmarkPost(post.post_id)}
+            >
+              <Bookmark
+                size={14}
+                strokeWidth={1.65}
+                fill={post.bookmarked_by_me ? "currentColor" : "none"}
+              />
+              <span>{post.bookmarked_by_me ? "已收藏" : "收藏"}</span>
+            </button>
+          </div>
+
+          {post.reusable_template && onOpenTemplateModal ? (
+            <button
+              type="button"
+              className="bc-minimal-template-link"
+              data-testid="try-this-template-btn"
+              onClick={() => {
+                if (post.reusable_template) {
+                  onOpenTemplateModal(post.reusable_template);
+                }
+              }}
+            >
+              复用模板
+            </button>
+          ) : null}
+        </footer>
+
+        {isExpanded ? (
+          <div className="bc-minimal-comments">
+            {loadedComments.length > 0 ? (
+              <div className="bc-minimal-comment-list">
+                {loadedComments.map((cmt) => (
+                  <div
+                    key={cmt.comment_id}
+                    className="bc-minimal-comment-item"
+                    style={{ paddingLeft: cmt.parent_comment_id ? 22 : 0 }}
+                  >
+                    <Avatar
+                      hue={cmt.author.avatar_hue}
+                      emoji={cmt.author.avatar_emoji}
+                      label={cmt.author.display_name}
+                      size={24}
+                      kind={cmt.author.kind}
+                      villager={null}
+                      onClick={() => onOpenProfile(cmt.author.handle)}
+                    />
+                    <div className="bc-minimal-comment-content">
+                      <div className="bc-minimal-comment-meta">
+                        <span className="bc-minimal-comment-name">
+                          {cmt.author.display_name}
+                        </span>
+                        <button
+                          type="button"
+                          className="bc-minimal-reply-btn"
+                          onClick={() =>
+                            setReplyingComment((prev) => ({
+                              ...prev,
+                              [post.post_id]: cmt,
+                            }))
+                          }
+                        >
+                          回复
+                        </button>
+                      </div>
+                      {cmt.parent_preview ? (
+                        <div className="bc-minimal-comment-parent">
+                          <CornerDownRight size={11} />
+                          <span>@{cmt.parent_preview.author_handle}</span>
+                        </div>
+                      ) : null}
+                      <div className="bc-minimal-comment-text">
+                        <MarkdownBody
+                          text={cmt.body}
+                          onClickMention={onOpenProfile}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="bc-minimal-comment-form">
+              {replyParent ? (
+                <div className="bc-minimal-replying-note">
+                  <span>回复 {replyParent.author.display_name}</span>
+                  <button
+                    type="button"
+                    className="bc-minimal-reply-btn"
+                    onClick={() =>
+                      setReplyingComment((prev) => ({
+                        ...prev,
+                        [post.post_id]: null,
+                      }))
+                    }
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : null}
+              <div className="bc-minimal-comment-input-wrap">
+                <input
+                  type="text"
+                  className="bc-field-input bc-minimal-input sm"
+                  placeholder="添加评论…"
+                  value={commentDrafts[post.post_id] ?? ""}
+                  onChange={(e) =>
+                    setCommentDrafts((prev) => ({
+                      ...prev,
+                      [post.post_id]: e.target.value,
+                    }))
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void submitComment(post.post_id);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="bc-btn sm primary"
+                  disabled={!(commentDrafts[post.post_id] ?? "").trim()}
+                  onClick={() => void submitComment(post.post_id)}
+                >
+                  发送
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </article>
+    );
+  };
+
+  // ─── Mode B: Minimalist Circle Page (`圈子主页`) ──────────────────────────
+  if (selectedCircleId !== null) {
+    const canManageCircle = Boolean(
+      activeCircle &&
+        (activeCircle.my_role === "founder" ||
+          activeCircle.my_role === "moderator"),
+    );
+
+    const rawStreamPosts = circleDetail?.stream_posts ?? [];
+    const circleStreamPosts = rawStreamPosts.filter(
+      (p) => !isPostDismissed(p.post_id),
+    );
+    const essencePosts = (circleDetail?.essence_posts ?? []).filter(
+      (p) => !isPostDismissed(p.post_id),
+    );
+    const pairings: readonly CirclePairingView[] = circleDetail?.pairings ?? [];
+    const essenceCount = activeCircle?.essence_count ?? essencePosts.length;
+
+    return (
+      <main
+        className="bc-stage bc-editorial-stage"
+        data-testid="circle-space-stage"
+      >
+        <div className="bc-stage-scroll">
+          <div className="bc-minimal-plaza-container">
+            {activeCircle ? (
+              <>
+                <header
+                  className="bc-minimal-circle-header"
+                  data-testid="circle-space-masthead"
+                >
+                  <div className="bc-minimal-circle-navrow">
+                    <button
+                      type="button"
+                      className="bc-minimal-back-btn"
+                      data-testid="circle-back-to-stream-btn"
+                      onClick={() => onSelectCircle?.(null)}
+                    >
+                      <ArrowLeft size={14} strokeWidth={1.75} />
+                      <span>发现</span>
+                    </button>
+
+                    <div className="bc-minimal-circle-actions">
+                      <button
+                        type="button"
+                        className={`bc-minimal-join-pill ${activeCircle.joined_by_me ? "joined" : "primary"}`}
+                        data-testid="circle-join-toggle-btn"
+                        disabled={activeCircle.my_role === "founder"}
+                        onClick={() => {
+                          if (activeCircle.joined_by_me) {
+                            void onLeaveCircle?.(activeCircle.circle_id);
+                          } else {
+                            void onJoinCircle?.(activeCircle.circle_id);
+                          }
+                        }}
+                      >
+                        {activeCircle.joined_by_me ? "已加入" : "加入"}
+                      </button>
+
+                      {canManageCircle ? (
+                        <div className="bc-minimal-overflow-wrap">
+                          <button
+                            type="button"
+                            className={`bc-minimal-icon-btn ${stewardPopoverOpen ? "active" : ""}`}
+                            data-testid="circle-steward-tune-btn"
+                            title="圈子设置"
+                            aria-label="圈子设置"
+                            onClick={() =>
+                              setStewardPopoverOpen((prev) => !prev)
+                            }
+                          >
+                            <Settings size={15} strokeWidth={1.7} />
+                          </button>
+
+                          {stewardPopoverOpen ? (
+                            <>
+                              <div
+                                className="bc-minimal-popover-scrim"
+                                onClick={() => setStewardPopoverOpen(false)}
+                              />
+                              <div
+                                className="bc-minimal-steward-popover"
+                                data-testid="circle-steward-drawer"
+                              >
+                                <div className="bc-minimal-field">
+                                  <label className="bc-minimal-label">
+                                    圈子简介
+                                  </label>
+                                  <input
+                                    type="text"
+                                    className="bc-field-input bc-minimal-input sm"
+                                    value={draftManifesto}
+                                    onChange={(e) =>
+                                      setDraftManifesto(e.target.value)
+                                    }
+                                  />
+                                </div>
+                                <div className="bc-minimal-field">
+                                  <label className="bc-minimal-label">
+                                    AI 自动过滤规则
+                                  </label>
+                                  <input
+                                    type="text"
+                                    className="bc-field-input bc-minimal-input sm"
+                                    value={draftStewardRules}
+                                    onChange={(e) =>
+                                      setDraftStewardRules(e.target.value)
+                                    }
+                                  />
+                                </div>
+                                <div className="bc-minimal-popover-actions">
+                                  <button
+                                    type="button"
+                                    className="bc-btn sm ghost"
+                                    onClick={() => setStewardPopoverOpen(false)}
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="bc-btn sm primary"
+                                    disabled={savingSteward}
+                                    onClick={() =>
+                                      void handleSaveStewardRules()
+                                    }
+                                  >
+                                    {savingSteward ? "保存中…" : "保存"}
+                                  </button>
+                                </div>
+                              </div>
+                            </>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="bc-minimal-circle-titlerow">
+                    <span
+                      className="bc-circle-monogram sm"
+                      aria-hidden="true"
+                    >
+                      {activeCircle.monogram || activeCircle.title.slice(0, 1)}
+                    </span>
+                    <h1 className="bc-minimal-circle-title">
+                      {activeCircle.title}
+                    </h1>
+                    <span className="bc-minimal-circle-members">
+                      {String(activeCircle.member_count)} 成员
+                    </span>
+                  </div>
+
+                  {activeCircle.manifesto ? (
+                    <p className="bc-minimal-circle-desc">
+                      {activeCircle.manifesto}
+                    </p>
+                  ) : null}
+                </header>
+
+                <nav
+                  className="bc-minimal-underline-tabs"
+                  aria-label="圈子栏目"
+                >
+                  <button
+                    type="button"
+                    className={`bc-minimal-tab ${circleTab === "stream" ? "active" : ""}`}
+                    data-testid="circle-tab-stream"
+                    onClick={() => setCircleTab("stream")}
+                  >
+                    动态
+                  </button>
+                  <button
+                    type="button"
+                    className={`bc-minimal-tab ${circleTab === "essence" ? "active" : ""}`}
+                    data-testid="circle-tab-essence"
+                    onClick={() => setCircleTab("essence")}
+                  >
+                    精选沉淀 Wiki
+                    {essenceCount > 0 ? ` · ${String(essenceCount)}` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    className={`bc-minimal-tab ${circleTab === "pairings" ? "active" : ""}`}
+                    data-testid="circle-tab-pairings"
+                    onClick={() => setCircleTab("pairings")}
+                  >
+                    圈内撮合
+                    {pairings.length > 0 ? ` · ${String(pairings.length)}` : ""}
+                  </button>
+                </nav>
+
+                {circleTab === "stream" ? (
+                  <div className="bc-minimal-feed-stack">
+                    {renderMinimalComposer()}
+
+                    <div
+                      className="bc-minimal-post-list"
+                      data-testid="plaza-feed-list"
+                    >
+                      {circleLoading && circleStreamPosts.length === 0 ? (
+                        <div className="bc-minimal-empty">加载中…</div>
+                      ) : circleStreamPosts.length === 0 ? (
+                        <div className="bc-minimal-empty">
+                          暂无动态，发布第一条信息吧。
+                        </div>
+                      ) : (
+                        circleStreamPosts.map((post) =>
+                          renderMinimalPostCard(post, {
+                            inCircleSpace: true,
+                            circleId: activeCircle.circle_id,
+                            canCurateEssence: canManageCircle,
+                          }),
+                        )
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+
+                {circleTab === "essence" ? (
+                  <section
+                    className="bc-minimal-post-list"
+                    data-testid="circle-essence-shelf"
+                  >
+                    {essencePosts.length === 0 ? (
+                      <div className="bc-minimal-empty">暂无精选沉淀内容。</div>
+                    ) : (
+                      essencePosts.map((post) =>
+                        renderMinimalPostCard(post, {
+                          inCircleSpace: true,
+                          circleId: activeCircle.circle_id,
+                          canCurateEssence: canManageCircle,
+                        }),
+                      )
+                    )}
+                  </section>
+                ) : null}
+
+                {circleTab === "pairings" ? (
+                  <section
+                    className="bc-minimal-post-list"
+                    data-testid="circle-pairings-list"
+                  >
+                    {pairings.length === 0 ? (
+                      <div className="bc-minimal-empty">暂无圈内撮合推荐。</div>
+                    ) : (
+                      pairings.map((pairing) => {
+                        const isConnecting =
+                          connectingPairingId === pairing.pairing_id;
+                        return (
+                          <article
+                            key={pairing.pairing_id}
+                            className="bc-minimal-pairing-card"
+                            data-testid={`circle-pairing-${pairing.pairing_id}`}
+                          >
+                            <div className="bc-minimal-pairing-top">
+                              <span className="bc-minimal-pairing-meta">
+                                契合度 {String(pairing.match_score_100)}%
+                                {pairing.involves_me ? " · 与你相关" : ""}
+                              </span>
+                              <button
+                                type="button"
+                                className="bc-minimal-inquire-pill"
+                                data-testid={`connect-pairing-btn-${pairing.pairing_id}`}
+                                disabled={isConnecting}
+                                onClick={() => {
+                                  if (!onConnectCirclePairing || isConnecting) {
+                                    return;
+                                  }
+                                  setConnectingPairingId(pairing.pairing_id);
+                                  void onConnectCirclePairing(
+                                    activeCircle.circle_id,
+                                    pairing.pairing_id,
+                                  ).finally(() => setConnectingPairingId(null));
+                                }}
+                              >
+                                {isConnecting ? "接通中…" : "发起对接"}
+                              </button>
+                            </div>
+
+                            <div className="bc-minimal-pairing-grid">
+                              <div className="bc-minimal-pairing-side">
+                                <div className="bc-minimal-pairing-author">
+                                  {pairing.post_a.author_display_name}
+                                </div>
+                                <div className="bc-minimal-pairing-excerpt">
+                                  {pairing.post_a.title ||
+                                    pairing.post_a.body_excerpt}
+                                </div>
+                              </div>
+                              <ArrowLeftRight
+                                size={14}
+                                strokeWidth={1.6}
+                                className="bc-minimal-pairing-icon"
+                              />
+                              <div className="bc-minimal-pairing-side">
+                                <div className="bc-minimal-pairing-author">
+                                  {pairing.post_b.author_display_name}
+                                </div>
+                                <div className="bc-minimal-pairing-excerpt">
+                                  {pairing.post_b.title ||
+                                    pairing.post_b.body_excerpt}
+                                </div>
+                              </div>
+                            </div>
+
+                            {pairing.reason_zh ? (
+                              <div className="bc-minimal-pairing-reason">
+                                {pairing.reason_zh}
+                              </div>
+                            ) : null}
+                          </article>
+                        );
+                      })
+                    )}
+                  </section>
+                ) : null}
+              </>
+            ) : (
+              <div className="bc-minimal-empty">
+                {circleLoading ? "加载中…" : "未找到该圈子。"}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {!onOpenSharePoster ? (
+          <CampSharePosterModal
+            open={posterPost !== null}
+            post={posterPost}
+            hostActor={posterPost?.author ?? null}
+            guardianVillager={
+              posterPost?.screening?.bot?.villager ??
+              posterPost?.author.villager ??
+              null
+            }
+            guardianName={
+              posterPost?.screening?.bot?.display_name ??
+              (posterPost?.author.kind === "bot"
+                ? posterPost.author.display_name
+                : undefined)
+            }
+            onClose={() => setPosterPost(null)}
+          />
+        ) : null}
+      </main>
+    );
+  }
+
+  // ─── Mode A: Minimalist Discovery Feed (`发现`) ──────────────────────────
+  const filteredPublicPosts = (
+    savedOnly ? posts.filter((p) => p.bookmarked_by_me) : posts
+  ).filter((p) => !isPostDismissed(p.post_id));
+
+  const discoveryTitle =
+    tab === "following"
+      ? "关注"
+      : tab === "bot_showcase" || tab === "channels"
+        ? "精选"
+        : "发现";
+
+  return (
+    <main className="bc-stage bc-editorial-stage">
+      <header className="bc-minimal-discovery-topbar">
+        <div className="bc-minimal-discovery-topbar-inner">
+          <div className="bc-minimal-discovery-heading">
+            <h1 className="bc-minimal-discovery-title">{discoveryTitle}</h1>
+            {selectedTag ? (
+              <button
+                type="button"
+                className="bc-minimal-tag-clear"
+                onClick={onClearTag}
+              >
+                #{selectedTag} ×
+              </button>
+            ) : null}
+          </div>
+
+          <div className="bc-minimal-discovery-actions">
+            {onRefreshFeed ? (
+              <button
+                type="button"
+                className="bc-minimal-icon-btn"
+                data-testid="plaza-refresh-feed-btn"
+                disabled={feedRefreshing}
+                title="刷新"
+                aria-label="刷新"
+                onClick={() => void onRefreshFeed("refresh")}
+              >
+                <RefreshCw
+                  size={15}
+                  strokeWidth={1.7}
+                  className={feedRefreshing ? "bc-spin-icon" : ""}
+                />
+              </button>
+            ) : null}
+
+            {onToggleSavedOnly ? (
+              <button
+                type="button"
+                className={`bc-minimal-icon-btn ${savedOnly ? "active" : ""}`}
+                data-testid="plaza-saved-filter-btn"
+                title={savedOnly ? "显示全部动态" : "仅看已收藏"}
+                aria-label="收藏筛选"
+                aria-pressed={savedOnly}
+                onClick={onToggleSavedOnly}
+              >
+                <Bookmark
+                  size={15}
+                  strokeWidth={1.7}
+                  fill={savedOnly ? "currentColor" : "none"}
+                />
+              </button>
+            ) : null}
+
+            {canReturnToPreviousThread && onReturnToPreviousThread ? (
+              <div className="bc-minimal-overflow-wrap">
+                <button
+                  type="button"
+                  className={`bc-minimal-icon-btn ${headerMoreOpen ? "active" : ""}`}
+                  aria-label="更多视图操作"
+                  aria-expanded={headerMoreOpen}
+                  onClick={() => setHeaderMoreOpen((prev) => !prev)}
+                >
+                  <MoreHorizontal size={15} strokeWidth={1.7} />
+                </button>
+                {headerMoreOpen ? (
+                  <>
+                    <div
+                      className="bc-minimal-popover-scrim"
+                      onClick={() => setHeaderMoreOpen(false)}
+                    />
+                    <div className="bc-minimal-overflow-menu" role="menu">
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item"
+                        data-testid="return-previous-thread-btn"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          onReturnToPreviousThread();
+                        }}
+                      >
+                        返回上次会话
+                      </button>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </header>
+
+      <div className="bc-stage-scroll">
+        <div className="bc-minimal-plaza-container">
+          {renderMinimalComposer()}
+
+          <div className="bc-minimal-post-list" data-testid="plaza-feed-list">
+            {filteredPublicPosts.length === 0 ? (
+              <div className="bc-minimal-empty">
+                {savedOnly ? "暂无已收藏内容。" : "暂无动态。"}
+              </div>
+            ) : (
+              filteredPublicPosts.map((post) =>
+                renderMinimalPostCard(post, {
+                  inCircleSpace: false,
+                  circleId: post.circle?.circle_id ?? null,
+                  canCurateEssence: false,
+                }),
+              )
+            )}
+          </div>
+
+          {!savedOnly && filteredPublicPosts.length > 0 && onRefreshFeed ? (
+            <div className="bc-minimal-feed-more">
+              {feedHasMore ? (
+                <button
+                  type="button"
+                  className="bc-minimal-more-btn"
+                  data-testid="plaza-load-more-btn"
+                  disabled={feedRefreshing}
+                  onClick={() => void onRefreshFeed("load_more")}
+                >
+                  {feedRefreshing ? "加载中…" : "加载更多"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {!onOpenSharePoster ? (
+        <CampSharePosterModal
+          open={posterPost !== null}
+          post={posterPost}
+          hostActor={posterPost?.author ?? null}
+          guardianVillager={
+            posterPost?.screening?.bot?.villager ??
+            posterPost?.author.villager ??
+            null
+          }
+          guardianName={
+            posterPost?.screening?.bot?.display_name ??
+            (posterPost?.author.kind === "bot"
+              ? posterPost.author.display_name
+              : undefined)
+          }
+          onClose={() => setPosterPost(null)}
+        />
+      ) : null}
+    </main>
+  );
+}

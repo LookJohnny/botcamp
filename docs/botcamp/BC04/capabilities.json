@@ -1,0 +1,1624 @@
+{
+  "schema_version": "1.0",
+  "task_id": "BC04",
+  "generated_at": "2026-12-05T21:45:00Z",
+  "allowed_statuses": [
+    "doc_declared",
+    "mock_passed",
+    "real_passed",
+    "unsupported",
+    "unverified"
+  ],
+  "allowed_status_labels_zh": {
+    "doc_declared": "文档声明",
+    "mock_passed": "模拟通过",
+    "real_passed": "真实通过",
+    "unsupported": "不支持",
+    "unverified": "待核实"
+  },
+  "capability_keys": [
+    "launch",
+    "streaming_output",
+    "completion_status",
+    "resume_or_query",
+    "cancel",
+    "file_access",
+    "approval_request",
+    "usage_reporting",
+    "background_execution",
+    "credential_storage",
+    "clean_exit"
+  ],
+  "integration_channels": [
+    "authorized_cli_oar",
+    "official_model_api",
+    "native_office_agent_sdk",
+    "desktop_automation",
+    "builtin_deterministic"
+  ],
+  "truthful_connection_badges": [
+    "verified_ready",
+    "needs_login",
+    "not_installed",
+    "missing_api_key",
+    "runner_offline_unknown",
+    "unverified_product"
+  ],
+  "connectors": [
+    {
+      "connector_id": "oar-antigravity-local",
+      "display_name": "Antigravity CLI (Local Controlled OAR)",
+      "vendor": "Google",
+      "integration_channel": "authorized_cli_oar",
+      "integration_channel_label_zh": "可授权本地 CLI（经受控 OAR 宿主）",
+      "native_office_agent": false,
+      "model_api_not_native_office_note": "本地受控 CLI 执行通道（非办公套件原生集成）。",
+      "qualification_state": "authorized_verified",
+      "requires_local_runner": true,
+      "requires_desktop_online": true,
+      "target_platforms": [
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-x64"
+      ],
+      "adapter_version": "0.2.0",
+      "runtime_version": "0.143.0 (antigravity/1.5.21)",
+      "account_requirement": "用户本机需已安装官方 agy CLI 并完成账号登录；由本机 Runner 驱动，不向平台上传 CLI 密钥。",
+      "probe_record": {
+        "status": "real_passed",
+        "evidence_scope": "E2",
+        "observed_at": "2026-12-05T21:45:00Z",
+        "environment": "macOS Darwin (Node v24.23.0, @botiverse/oar@0.143.0); host Runner dev_local_runner_01 outside sandbox",
+        "host_installed": true,
+        "host_authenticated": true,
+        "detected_version": "0.143.0 (antigravity/1.5.21)",
+        "evidence_ref": "docs/botcamp/BC07/first-delivery-evidence.md#e2-live-runner; docs/botcamp/BC04/integration-evidence.md#e2-oar-antigravity-local",
+        "notes": "非沙盒宿主 Runner (dev_local_runner_01) 实测 depth='account' 返回 state='available', authenticated=true，并在受控隔离工作区（0o555 / read_only_probe）成功完成 2 次真实 @agy_coder /task 端到端交付（thr_dm_alice_agy t_accept=360ms, t_complete=25,667ms；thr_hq_supergroup t_accept=456ms, t_complete~19,000ms），无幻觉伪造文件内容。",
+        "status_label_zh": "真实通过"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "real_passed",
+          "status_label_zh": "真实通过",
+          "evidence_scope": "E2",
+          "verified_version": "0.143.0 (antigravity/1.5.21)",
+          "evidence_ref": "docs/botcamp/BC07/first-delivery-evidence.md#e2-live-runner; tests/bc04-capabilities-and-adapter.test.ts#mock-adapter-lifecycle",
+          "verified_at": "2026-12-05T21:45:00Z",
+          "notes": "宿主 Runner (dev_local_runner_01) 经真实 agy 1.5.21 CLI 为 thr_dm_alice_agy 与 thr_hq_supergroup 新建受控会话并端到端完成（E2 real_passed）；ControlledOarAdapter E1 模拟生命周期同步通过。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / antigravity@1.5.21",
+          "evidence_ref": "packages/oar-host/src/index.ts#L1096-L1105; docs/botcamp/BC04/adapter-contract.md#session-modes",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "不支持接管用户在外部 IDE 或终端创建的既有会话；仅允许续接 BotCamp 自身登记的 native_session_id，缺失目标时返回 404。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "real_passed",
+          "status_label_zh": "真实通过",
+          "evidence_scope": "E2",
+          "verified_version": "0.143.0 (antigravity/1.5.21)",
+          "evidence_ref": "docs/botcamp/BC07/first-delivery-evidence.md#e2-live-runner; docs/botcamp/BC04/integration-evidence.md#e2-oar-antigravity-local",
+          "verified_at": "2026-12-05T21:45:00Z",
+          "notes": "非沙盒宿主 Runner (dev_local_runner_01) 经受控权限守卫（assertSafeOarLaunchConfig）真实拉起 agy 1.5.21 子进程并受理 2 次 /task 任务（t_accept=360ms / 456ms，HTTP 201），通过 E2 真实交付验证。"
+        },
+        "streaming_output": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / antigravity@1.5.21",
+          "evidence_ref": "packages/oar-host/src/index.ts#L699-L726; tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "runLiveOarTurn 帧级 text_delta 与进度节流经受控 scriptedRuntime 验证通过（E1）；宿主实盘完成整段结果回传，帧级增量切片统计待专项 E2 留档。"
+        },
+        "completion_status": {
+          "status": "real_passed",
+          "status_label_zh": "真实通过",
+          "evidence_scope": "E2",
+          "verified_version": "0.143.0 (antigravity/1.5.21)",
+          "evidence_ref": "docs/botcamp/BC07/first-delivery-evidence.md#e2-live-runner; packages/oar-host/src/index.ts#L783-L797",
+          "verified_at": "2026-12-05T21:45:00Z",
+          "notes": "宿主 Runner (dev_local_runner_01) 实测 2 次真实 agy 回合均准确收敛至完成态（Task 1: t_complete=25,667ms; Task 2: ~19,000ms）并回写交付状态（E2 real_passed）；断流转 outcome_unknown 经 E1 验证。"
+        },
+        "resume_or_query": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / antigravity@1.5.21",
+          "evidence_ref": "packages/oar-host/src/index.ts#L1096-L1105; packages/oar-host/src/index.ts#L1221-L1250",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "支持 BotCamp 已追踪会话的状态核对与显式 404 拒绝对不存在会话的静默新建；上游 OAR 0.143.0 声明 antigravity 拒绝 fork。"
+        },
+        "cancel": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / antigravity@1.5.21",
+          "evidence_ref": "packages/oar-host/src/index.ts#L728-L781; docs/botcamp/BC04/integration-evidence.md",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "AbortSignal 中断与 session.abort()/dispose 经 E1 验证；上游 OAR 0.143.0 明确提示 endTurnProcessesOnAbort 在 Antigravity 未经核实，停止不代表撤销已写文件或第三方计费。"
+        },
+        "file_access": {
+          "status": "real_passed",
+          "status_label_zh": "真实通过",
+          "evidence_scope": "E2",
+          "verified_version": "0.143.0 (antigravity/1.5.21)",
+          "evidence_ref": "docs/botcamp/BC07/first-delivery-evidence.md#e2-live-runner; packages/oar-host/src/index.ts#L456-L470",
+          "verified_at": "2026-12-05T21:45:00Z",
+          "notes": "非沙盒宿主 Runner 实测在隔离受控工作区（0o555 / read_only_probe）内运行真实 agy CLI 子进程，如实读取并回报工作区实际内容且未越权改动原工程树（E2 real_passed）。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / antigravity@1.5.21",
+          "evidence_ref": "packages/oar-host/src/index.ts#L938-L948; packages/oar-host/src/permission-guard.ts#L231-L238",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "上游 OAR 0.143.0 明确拒绝 Antigravity 的 nativePermissions 与 userQuestions；BotCamp 硬阻断未获 verified_live 证据的原生交互审批（仅使用平台合作审批卡）。"
+        },
+        "usage_reporting": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "oar@0.143.0 / antigravity@1.5.21",
+          "evidence_ref": "docs/botcamp/BC04/integration-evidence.md#oar-refused-options",
+          "verified_at": null,
+          "notes": "上游 OAR 0.143.0 声明 refusedSessionOptions.modelRequests（无已验证的供应商请求捕获），账单归属必须标为 external_unobserved。"
+        },
+        "background_execution": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / runner@0.1.0",
+          "evidence_ref": "apps/runner/src/cli.ts; tests/v09-step4-runner-control-and-self-test.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "通过本地 Runner 后台轮询与 10s 心跳维持执行；用户电脑休眠或离线时进入 runner_offline_unknown，不支持云端无人值守后台续跑。"
+        },
+        "credential_storage": {
+          "status": "real_passed",
+          "status_label_zh": "真实通过",
+          "evidence_scope": "E2",
+          "verified_version": "0.143.0 (antigravity/1.5.21)",
+          "evidence_ref": "docs/botcamp/BC07/first-delivery-evidence.md#e2-live-runner; docs/botcamp/BC04/integration-evidence.md#e2-oar-antigravity-local; packages/oar-host/src/index.ts#L630-L655",
+          "verified_at": "2026-12-05T21:45:00Z",
+          "notes": "已在真实本机核实 CLI 凭据保留于原厂本地存储（不进入 BotCamp SQLite/日志），runLiveOarTurn 剥离全部 BOTCAMP_* 宿主凭据，且 OAR 0.143.0 拒绝将 MCP 密钥明文写入 Antigravity 会话库。"
+        },
+        "clean_exit": {
+          "status": "real_passed",
+          "status_label_zh": "真实通过",
+          "evidence_scope": "E2",
+          "verified_version": "0.143.0 (antigravity/1.5.21)",
+          "evidence_ref": "docs/botcamp/BC07/first-delivery-evidence.md#e2-live-runner; packages/oar-host/src/index.ts#L672-L682",
+          "verified_at": "2026-12-05T21:45:00Z",
+          "notes": "非沙盒宿主 Runner (dev_local_runner_01) 连续完成 2 次真实 agy 回合后子进程干净退出且 finally 块幂等释放 session.dispose()，无僵尸进程或锁残留（E2 real_passed）。"
+        }
+      },
+      "e2_blockers": [
+        "基础单 Agent 真实启动、隔离文件访问、终态完成与干净退出已完成宿主 Runner E2 实测（BC07）；上游 OAR 0.143.0 仍拒绝 modelRequests/nativePermissions/fork，故用量统计保持 unverified（external_unobserved），流式切片与中途取消 E2 留待后续专项核验。"
+      ]
+    },
+    {
+      "connector_id": "oar-claude-local",
+      "display_name": "Claude Code CLI (Local Controlled OAR)",
+      "vendor": "Anthropic",
+      "integration_channel": "authorized_cli_oar",
+      "integration_channel_label_zh": "可授权本地 CLI（经受控 OAR 宿主）",
+      "native_office_agent": false,
+      "model_api_not_native_office_note": "本地受控 Claude Code CLI 通道（独立于云端 Anthropic Messages API，非办公套件原生集成）。",
+      "qualification_state": "mock_only",
+      "requires_local_runner": true,
+      "requires_desktop_online": true,
+      "target_platforms": [
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-x64"
+      ],
+      "adapter_version": "0.2.0",
+      "runtime_version": "oar@0.143.0 / claude@2.1.318",
+      "account_requirement": "需本机安装 Claude Code CLI 并由用户在终端完成合法 `claude auth login` 订阅登录。",
+      "probe_record": {
+        "status": "real_passed",
+        "evidence_scope": "E2",
+        "observed_at": "2026-12-05T20:21:55Z",
+        "environment": "macOS host Runner (depth='account') detected claude/2.1.318 (authenticated=false); sandbox probe returns installationKind='failed'",
+        "host_installed": true,
+        "host_authenticated": false,
+        "detected_version": "2.1.318",
+        "evidence_ref": "docs/botcamp/BC00/current-state.md#L99; docs/botcamp/BC04/integration-evidence.md#e2-oar-claude-local",
+        "notes": "宿主 Runner 实测探测通过（E2）：识别到 claude/2.1.318 已安装但 authenticated=false（state='needs_login'），实盘调用被门禁以 409 CONNECTOR_NOT_VERIFIED 阻断。",
+        "status_label_zh": "真实通过"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "tests/step8-live-oar-probe.test.ts; tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "受控启动与显式 claudePermissionMode 守卫通过 E1；E2 阻塞于本机未完成 claude auth login。",
+          "blocker": "BLK-02：缺少已登录的合法 Claude Code 测试账号（authenticated=false）。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "packages/oar-host/src/index.ts#L1096-L1105; docs/botcamp/BC04/adapter-contract.md#session-modes",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "禁止静默接管非 BotCamp 管理的外部终端 Claude 会话；缺失已追踪 native_session_id 时返回 404。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "tests/step8-live-oar-probe.test.ts; tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 模拟启动通过；宿主实盘因 authenticated=false 正确返回 needs_login / 409。",
+          "blocker": "BLK-02：需在测试机完成 `claude auth login`。"
+        },
+        "streaming_output": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "OAR 帧级流式回调经 E1 模拟验证；E2 阻塞于账号未登录。",
+          "blocker": "BLK-02：缺少已登录 Claude Code 账号。"
+        },
+        "completion_status": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "终态归约与断流 outcome_unknown 经 E1 验证；E2 阻塞于账号未登录。"
+        },
+        "resume_or_query": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "packages/oar-host/src/index.ts#L1096-L1105",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "支持已追踪会话核对，拒绝静默新建；E2 阻塞于账号未登录。"
+        },
+        "cancel": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "packages/oar-host/src/index.ts#L728-L781",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 信号中止验证通过；上游 OAR 0.143.0 注明 endTurnProcessesOnAbort 在 Claude 未核实。",
+          "blocker": "BLK-02：待已登录账号执行真实中止验证（E2）。"
+        },
+        "file_access": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "packages/oar-host/src/permission-guard.ts#L290-L312",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "强制校验 claudePermissionMode（plan/dontAsk，或仅在 managed_workspace 下允许 acceptEdits）；E2 阻塞于账号未登录。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "packages/oar-host/src/index.ts#L943-L948; packages/oar-host/src/permission-guard.ts#L305-L311",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "上游 OAR 0.143.0 拒绝 Claude nativePermissions，且显式 permissionMode 下禁止 userQuestions='host'；仅支持平台合作审批卡。"
+        },
+        "usage_reporting": {
+          "status": "doc_declared",
+          "status_label_zh": "文档声明",
+          "evidence_scope": "E0",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "docs/botcamp/BC04/integration-evidence.md#e2-oar-claude-local",
+          "verified_at": null,
+          "notes": "文档声明 CLI 会话可输出用量，但在 BotCamp 尚未完成已登录账号实测，计费归属标为 external_unobserved。"
+        },
+        "background_execution": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / runner@0.1.0",
+          "evidence_ref": "apps/runner/src/cli.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "依赖本机 Runner 在线运行；电脑休眠时进入 runner_offline_unknown。"
+        },
+        "credential_storage": {
+          "status": "real_passed",
+          "status_label_zh": "真实通过",
+          "evidence_scope": "E2",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "docs/botcamp/BC00/current-state.md#L99; docs/botcamp/BC04/integration-evidence.md#e2-oar-claude-local",
+          "verified_at": "2026-12-05T20:21:55Z",
+          "notes": "已在宿主实测验证 BotCamp 不收集或持久化 Claude 凭据，未登录时准确上报 needs_login 且绝不在聊天框索要密钥。"
+        },
+        "clean_exit": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / claude@2.1.318",
+          "evidence_ref": "packages/oar-host/src/index.ts#L672-L682",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "session.dispose() 释放经 E1 验证；实盘退出待账号登录后复核（E2）。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-02：本机 claude/2.1.318 处于 authenticated=false（未登录状态），阻塞全部 E2 真实任务、流式与取消验收。"
+      ]
+    },
+    {
+      "connector_id": "oar-codex-local",
+      "display_name": "Codex CLI (Local Controlled OAR)",
+      "vendor": "OpenAI",
+      "integration_channel": "authorized_cli_oar",
+      "integration_channel_label_zh": "可授权本地 CLI（经受控 OAR 宿主）",
+      "native_office_agent": false,
+      "model_api_not_native_office_note": "本地受控 Codex CLI 通道（独立于云端 OpenAI 兼容模型 API，非办公套件原生集成）。",
+      "qualification_state": "mock_only",
+      "requires_local_runner": true,
+      "requires_desktop_online": true,
+      "target_platforms": [
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-x64"
+      ],
+      "adapter_version": "0.2.0",
+      "runtime_version": "oar@0.143.0 / codex@not_installed",
+      "account_requirement": "需本机安装官方 Codex CLI 并完成 `codex login` 合法账号认证。",
+      "probe_record": {
+        "status": "real_passed",
+        "evidence_scope": "E2",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "macOS Darwin (Node v24.23.0, @botiverse/oar@0.143.0)",
+        "host_installed": false,
+        "host_authenticated": false,
+        "detected_version": null,
+        "evidence_ref": "docs/botcamp/BC04/integration-evidence.md#e2-oar-codex-local",
+        "notes": "实测 probeLocalEnvironment(runtimes=['codex']) 准确返回 installationKind='not_found', installed=false, authSkippedBecause='not_installed'，未伪报可用。",
+        "status_label_zh": "真实通过"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "tests/step8-live-oar-probe.test.ts; tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 模拟契约强制要求 nativePermissions='inherit'；E2 阻塞于本机未安装 codex CLI 与未登录。",
+          "blocker": "BLK-02：本机未安装 codex CLI，且缺少已登录测试账号。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "packages/oar-host/src/index.ts#L1096-L1105",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "仅允许续接 BotCamp 已记录的 native_session_id，不支持接管外部独立终端会话。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "tests/step8-live-oar-probe.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "assertSafeOarLaunchConfig 强制 nativePermissions='inherit'，通过 E1；E2 阻塞于未安装 CLI。",
+          "blocker": "BLK-02：需安装 codex CLI 并完成登录。"
+        },
+        "streaming_output": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 模拟流式帧通过；E2 阻塞于 CLI 安装与账号。"
+        },
+        "completion_status": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 终态归约通过；E2 阻塞于 CLI 安装与账号。"
+        },
+        "resume_or_query": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "packages/oar-host/src/index.ts#L930-L936",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 支持已登记会话续接与 fork 契约；E2 阻塞于 CLI 安装与账号。"
+        },
+        "cancel": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 中断信号与两阶段停止契约通过；E2 阻塞于 CLI 安装与账号。"
+        },
+        "file_access": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "tests/step2-managed-workspace.test.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 受控工作区副本读写与只读探测通过；E2 阻塞于 CLI 安装与账号。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "packages/oar-host/src/index.ts#L943-L948",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "未获 verified_live 证据前硬阻断原生审批回环，仅支持平台合作审批卡。"
+        },
+        "usage_reporting": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "oar@0.143.0 / codex@not_installed",
+          "evidence_ref": "docs/botcamp/BC04/integration-evidence.md#oar-refused-options",
+          "verified_at": null,
+          "notes": "上游 OAR 0.143.0 拒绝 Codex modelRequests 捕获；本机未安装 CLI，用量归属标为 external_unobserved。"
+        },
+        "background_execution": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / runner@0.1.0",
+          "evidence_ref": "apps/runner/src/cli.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "通过本机 Runner 后台作业轮询；主机离线时标为 runner_offline_unknown。"
+        },
+        "credential_storage": {
+          "status": "doc_declared",
+          "status_label_zh": "文档声明",
+          "evidence_scope": "E0",
+          "verified_version": "oar@0.143.0 / codex@not_installed",
+          "evidence_ref": "docs/botcamp/BC04/integration-evidence.md#e2-oar-codex-local",
+          "verified_at": null,
+          "notes": "按 OAR 文档由本机 Codex CLI 保管用户凭据；因本机未安装 CLI，尚未实测账号存储路径。"
+        },
+        "clean_exit": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "oar@0.143.0 / codex@mock",
+          "evidence_ref": "packages/oar-host/src/index.ts#L672-L682",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "E1 session.dispose() 清理验证通过；E2 阻塞于 CLI 安装与账号。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-02：本机未安装 codex CLI 二进制文件（installationKind='not_found'），且缺少已登录测试账号。"
+      ]
+    },
+    {
+      "connector_id": "cloud-openai-compatible",
+      "display_name": "OpenAI-Compatible Model API (HTTP SSE)",
+      "vendor": "Multi-Vendor (OpenAI / DeepSeek / Qwen DashScope / Doubao Ark / Ollama)",
+      "integration_channel": "official_model_api",
+      "integration_channel_label_zh": "官方通用模型 HTTP API（非原生办公 Agent）",
+      "native_office_agent": false,
+      "model_api_not_native_office_note": "严格声明：此连接器仅调用通用大模型 Chat Completions HTTP 接口（如 Qwen/Doubao/OpenAI 兼容端点），绝不等同于接入“千问办公”“豆包工作”或“WorkBuddy”原生办公 Agent！",
+      "qualification_state": "mock_only",
+      "requires_local_runner": false,
+      "requires_desktop_online": false,
+      "target_platforms": [
+        "cloud-http",
+        "self-hosted-http"
+      ],
+      "adapter_version": "0.1.0",
+      "runtime_version": "cloud-llm-driver@0.1.0 (openai_compatible SSE)",
+      "account_requirement": "需用户或团队管理员显式配置已获授权的供应商 API Key 与预算上限；默认模板无密钥。",
+      "probe_record": {
+        "status": "mock_passed",
+        "evidence_scope": "E1",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "Local Node 24 in-process HTTP SSE fetch mock (text/event-stream ReadableStream)",
+        "host_installed": null,
+        "host_authenticated": false,
+        "detected_version": "cloud-llm-driver@0.1.0",
+        "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+        "notes": "对本机进程内 HTTP SSE 流式测试桩完成流式解析、产物提取、AbortController 取消、SSRF 拦截与密钥脱敏验证（E1）；因缺少已授权外部 API Key，E2 明确阻塞。",
+        "status_label_zh": "模拟通过"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "本地 HTTP SSE 服务测试通过（E1）；E2 需已授权外部 API Key。",
+          "blocker": "BLK-01：缺少已获授权的外部模型测试 API Key 与调用预算授权。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L167-L246",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "无状态 /chat/completions HTTP 请求，不存在可接管的远端交互会话。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "含 SSRF 地址守卫与 SSE 请求发起，在本地 HTTP SSE 服务通过 E1；E2 阻塞于外部 API Key。",
+          "blocker": "BLK-01：缺少已获授权外部 API Key。"
+        },
+        "streaming_output": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "增量 SSE `data:` 解析、60ms 节流与 JSON 回退在本地测试服务通过 E1。"
+        },
+        "completion_status": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "`[DONE]` 终结帧、非 2xx HTTP 状态码与产物块解析通过 E1。"
+        },
+        "resume_or_query": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L178-L298",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "通用 Chat Completions 为无状态流式接口，不支持按外部任务 ID 查询或恢复中断请求。"
+        },
+        "cancel": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "通过 AbortController 与 reader.cancel() 立即中止本地消费（E1）；不保证远端推理服务器免收已生成 token 费用。"
+        },
+        "file_access": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts; tests/bc04-capabilities-and-adapter.test.ts#guard-enforcement",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "纯云端模型 HTTP API 无本机文件系统读写能力；任何直接文件访问请求必须由服务端以 422 拒绝。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "纯模型补全通道不含工具执行与原生审批回环。"
+        },
+        "usage_reporting": {
+          "status": "doc_declared",
+          "status_label_zh": "文档声明",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L212-L224",
+          "verified_at": null,
+          "notes": "协议文档支持 `stream_options.include_usage`，但当前 `CloudLlmDriver` 尚未解析并返回 token 用量字段；未实测前计费口径保持估算/待核对。"
+        },
+        "background_execution": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L178-L436",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "单次同步 HTTP 长连接，进程重启后无法脱离当前请求在远端后台续跑与查询。"
+        },
+        "credential_storage": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L57-L61; tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "Authorization Bearer 密钥经 scrubSecretKey + redactSensitiveDiagnostics 全量脱敏，不泄露至异常文本与诊断日志（E1）。"
+        },
+        "clean_exit": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L432-L435",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "finally 块确定性清理定时器与 AbortSignal 监听器，无悬挂句柄（E1）。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-01：缺少已获授权的外部供应商（OpenAI / DeepSeek / DashScope 等）测试 API Key 与调用预算授权，E2 未验证。"
+      ]
+    },
+    {
+      "connector_id": "cloud-anthropic-messages",
+      "display_name": "Anthropic Messages Model API (HTTP SSE)",
+      "vendor": "Anthropic",
+      "integration_channel": "official_model_api",
+      "integration_channel_label_zh": "官方通用模型 HTTP API（非原生办公 Agent）",
+      "native_office_agent": false,
+      "model_api_not_native_office_note": "严格声明：此连接器仅调用官方 Anthropic Messages 通用模型 HTTP API，不等同于本地 Claude Code CLI 或任何原生办公 Agent。",
+      "qualification_state": "mock_only",
+      "requires_local_runner": false,
+      "requires_desktop_online": false,
+      "target_platforms": [
+        "cloud-http",
+        "self-hosted-http"
+      ],
+      "adapter_version": "0.1.0",
+      "runtime_version": "cloud-llm-driver@0.1.0 (anthropic_messages 2023-06-01 SSE)",
+      "account_requirement": "需显式配置已获授权的 Anthropic `x-api-key` 与预算上限；默认模板无密钥。",
+      "probe_record": {
+        "status": "mock_passed",
+        "evidence_scope": "E1",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "Local Node 24 in-process HTTP SSE fetch mock (text/event-stream ReadableStream)",
+        "host_installed": null,
+        "host_authenticated": false,
+        "detected_version": "cloud-llm-driver@0.1.0",
+        "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+        "notes": "对本机进程内 HTTP SSE 流式测试桩完成 `content_block_delta` 流式解析、错误帧处理、AbortController 取消与密钥脱敏验证（E1）；E2 阻塞于缺少外部 API Key。",
+        "status_label_zh": "模拟通过"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "本地 HTTP SSE 服务测试通过（E1）；E2 需已授权 Anthropic API Key。",
+          "blocker": "BLK-01：缺少已获授权 Anthropic API Key 与预算授权。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L186-L246",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "无状态 POST /messages 请求，不支持接管既有会话。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "通过本地 HTTP SSE 测试服务验证请求头（x-api-key、anthropic-version）与 SSRF 校验（E1）。",
+          "blocker": "BLK-01：缺少已获授权 Anthropic API Key。"
+        },
+        "streaming_output": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "`content_block_delta` / `text_delta` 增量解析与非流式 JSON 回退通过 E1。"
+        },
+        "completion_status": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "正常流结束与 `type: 'error'` 流内错误检测通过 E1。"
+        },
+        "resume_or_query": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L178-L298",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "无状态 Messages 接口不支持外部任务 ID 查询或中断续接。"
+        },
+        "cancel": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "AbortController 本地断流通过 E1；不保证撤销远端已消耗的输入/输出 token 费用。"
+        },
+        "file_access": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts; tests/bc04-capabilities-and-adapter.test.ts#guard-enforcement",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "纯云端模型 API 无本机文件访问权限；服务端强制以 422 拒绝。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "纯模型流式补全通道无原生审批回环。"
+        },
+        "usage_reporting": {
+          "status": "doc_declared",
+          "status_label_zh": "文档声明",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L108-L158",
+          "verified_at": null,
+          "notes": "Anthropic 文档声明 message_start/message_delta 含 usage 字段，当前驱动尚未提取并返回实测用量。"
+        },
+        "background_execution": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "同步 HTTP 流受限于当前 API 进程生命周期，无远端后台任务调度。"
+        },
+        "credential_storage": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "tests/bc04-capabilities-and-adapter.test.ts#cloud-sse-e1",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "异常路径对 `x-api-key` 实施双层脱敏（E1）。"
+        },
+        "clean_exit": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "cloud-llm-driver@0.1.0",
+          "evidence_ref": "services/api/src/cloud-llm-driver.ts#L432-L435",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "finally 确定性清理超时句柄与中断监听（E1）。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-01：缺少已获授权的 Anthropic 测试 API Key 与调用预算授权，E2 未验证。"
+      ]
+    },
+    {
+      "connector_id": "workbuddy-office",
+      "display_name": "WorkBuddy（原生办公 Agent — 待核实）",
+      "vendor": "Tencent / WorkBuddy",
+      "integration_channel": "native_office_agent_sdk",
+      "integration_channel_label_zh": "原生办公 Agent 官方 SDK / OpenAPI",
+      "native_office_agent": true,
+      "model_api_not_native_office_note": "原生办公产品接入通道：必须核实 WorkBuddy 官方开放接口、产品版本与合作凭证；严禁以通用模型 API 冒充已接入。",
+      "qualification_state": "pending_qualification",
+      "requires_local_runner": false,
+      "requires_desktop_online": false,
+      "target_platforms": [
+        "cloud-vendor-openapi"
+      ],
+      "adapter_version": "0.1.0-skeleton",
+      "runtime_version": "unverified-vendor-api",
+      "account_requirement": "缺官方开放 API 文档、合作应用 client_id/client_secret 与合法测试账号；严禁使用非官方抓包或规避授权方式。",
+      "probe_record": {
+        "status": "unverified",
+        "evidence_scope": "E0",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "Static code & qualification audit only (no vendor credentials)",
+        "host_installed": null,
+        "host_authenticated": false,
+        "detected_version": null,
+        "evidence_ref": "packages/runtime-extensions/src/index.ts#L96-L97; docs/botcamp/BC00/blockers.md#BLK-03",
+        "notes": "仅存在 pending_qualification 状态机骨架；真实产品形态、开放接口与授权资格均未核实，UI 与 API 一律阻断派发。",
+        "status_label_zh": "待核实"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "尚未核实 WorkBuddy 官方创建任务 API 与 OAuth 范围。",
+          "blocker": "BLK-03：缺少官方开放接口文档、合作应用资质与测试账号。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L165",
+          "verified_at": null,
+          "notes": "无官方接管既有 WorkBuddy 会话的能力声明或验证。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "无官方接入凭证与接口实测；@botcamp/runtime-extensions 默认返回 403。",
+          "blocker": "BLK-03：缺少官方 OpenAPI 规范与合作应用凭证。"
+        },
+        "streaming_output": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L167-L169",
+          "verified_at": null,
+          "notes": "未核实厂商是否支持实时流或仅支持粗粒度轮询。"
+        },
+        "completion_status": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "终态枚举与错误码待官方接口核实。"
+        },
+        "resume_or_query": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L408-L462",
+          "verified_at": null,
+          "notes": "幂等查询骨架未经真实厂商端点验证。"
+        },
+        "cancel": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L174-L178",
+          "verified_at": null,
+          "notes": "未核实远端任务取消语义与终态回执。"
+        },
+        "file_access": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L159",
+          "verified_at": null,
+          "notes": "无直接本机文件系统访问能力；云端产物导入亦未经官方 OAuth 范围核实。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L171",
+          "verified_at": null,
+          "notes": "未见官方原生审批回环接口。"
+        },
+        "usage_reporting": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "用量与计费归属字段待官方 API 核实。"
+        },
+        "background_execution": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "远端异步执行与回调机制未核实。"
+        },
+        "credential_storage": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "OAuth 令牌签发、刷新与撤权机制待官方合作资质到位后核实。"
+        },
+        "clean_exit": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "远端资源回收机制未核实。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-03：缺少 WorkBuddy 官方开放接口文档、合作应用资质、OAuth 客户端密钥与测试账号。"
+      ]
+    },
+    {
+      "connector_id": "qianwen-office",
+      "display_name": "千问办公（原生办公 Agent — 待核实）",
+      "vendor": "Alibaba / Qwen Office",
+      "integration_channel": "native_office_agent_sdk",
+      "integration_channel_label_zh": "原生办公 Agent 官方 SDK / OpenAPI",
+      "native_office_agent": true,
+      "model_api_not_native_office_note": "严格区分：调用阿里云百炼/通义千问通用大模型 API（cloud-openai-compatible）绝不等同于接入“千问办公”原生办公 Agent！",
+      "qualification_state": "pending_qualification",
+      "requires_local_runner": false,
+      "requires_desktop_online": false,
+      "target_platforms": [
+        "cloud-vendor-openapi"
+      ],
+      "adapter_version": "0.1.0-skeleton",
+      "runtime_version": "unverified-vendor-api",
+      "account_requirement": "需核实“千问办公”对应的实际产品名称、版本、官方开放接口与企业/个人测试账号。",
+      "probe_record": {
+        "status": "unverified",
+        "evidence_scope": "E0",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "Static code & qualification audit only (no vendor credentials)",
+        "host_installed": null,
+        "host_authenticated": false,
+        "detected_version": null,
+        "evidence_ref": "packages/runtime-extensions/src/index.ts#L96-L97; docs/botcamp/BC00/blockers.md#BLK-03",
+        "notes": "尚无官方开放接口核实记录与合作凭证；UI/API 强制展示 unverified_product 并拒绝派发任务。",
+        "status_label_zh": "待核实"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "待核实官方任务创建 API；不可用通义千问 LLM 补全接口冒充。",
+          "blocker": "BLK-03：缺少千问办公官方 OpenAPI/OAuth 规范与测试账号。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L165",
+          "verified_at": null,
+          "notes": "不支持接管千问办公既有会话。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "未核实官方任务启动接口。",
+          "blocker": "BLK-03：缺少官方资质与测试账号。"
+        },
+        "streaming_output": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L167-L169",
+          "verified_at": null,
+          "notes": "未核实流式事件或轮询快照格式。"
+        },
+        "completion_status": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "终态定义待官方接口核实。"
+        },
+        "resume_or_query": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L408-L462",
+          "verified_at": null,
+          "notes": "幂等任务查询未经厂商真实接口验证。"
+        },
+        "cancel": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L174-L178",
+          "verified_at": null,
+          "notes": "远端取消支持范围未核实。"
+        },
+        "file_access": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L159",
+          "verified_at": null,
+          "notes": "云端办公通道无直接本机磁盘访问权限；文档/云盘读写范围待官方 OAuth 核实。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L171",
+          "verified_at": null,
+          "notes": "无已核实的原生审批回调通道。"
+        },
+        "usage_reporting": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "用量计量接口未核实。"
+        },
+        "background_execution": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "云端异步任务状态同步未核实。"
+        },
+        "credential_storage": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "官方 OAuth2 令牌存储与刷新未核实。"
+        },
+        "clean_exit": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "远端会话清理未核实。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-03：缺少千问办公官方产品接入文档、合作应用资质、OAuth 密钥与测试账号。"
+      ]
+    },
+    {
+      "connector_id": "doubao-work",
+      "display_name": "豆包工作（原生办公 Agent — 待核实）",
+      "vendor": "ByteDance / Doubao",
+      "integration_channel": "native_office_agent_sdk",
+      "integration_channel_label_zh": "原生办公 Agent 官方 SDK / OpenAPI",
+      "native_office_agent": true,
+      "model_api_not_native_office_note": "严格区分：调用火山方舟 Doubao 通用模型 API（cloud-openai-compatible）绝不等同于接入“豆包工作”原生办公 Agent！",
+      "qualification_state": "pending_qualification",
+      "requires_local_runner": false,
+      "requires_desktop_online": false,
+      "target_platforms": [
+        "cloud-vendor-openapi"
+      ],
+      "adapter_version": "0.1.0-skeleton",
+      "runtime_version": "unverified-vendor-api",
+      "account_requirement": "需核实“豆包工作”对应的实际产品、开放平台接口、OAuth 授权与测试账号。",
+      "probe_record": {
+        "status": "unverified",
+        "evidence_scope": "E0",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "Static code & qualification audit only (no vendor credentials)",
+        "host_installed": null,
+        "host_authenticated": false,
+        "detected_version": null,
+        "evidence_ref": "packages/runtime-extensions/src/index.ts#L96-L97; docs/botcamp/BC00/blockers.md#BLK-03",
+        "notes": "尚未核实官方开放接口与合作应用资格，UI/API 一律拒绝派发并禁止以通用模型演示替代。",
+        "status_label_zh": "待核实"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "待核实官方任务创建 API；不可用豆包通用 LLM 接口冒充。",
+          "blocker": "BLK-03：缺少豆包工作官方开放接口与测试账号。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L165",
+          "verified_at": null,
+          "notes": "不支持接管豆包既有会话。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "官方启动接口未核实。",
+          "blocker": "BLK-03：缺少官方资质与测试账号。"
+        },
+        "streaming_output": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L167-L169",
+          "verified_at": null,
+          "notes": "流式/轮询输出格式未核实。"
+        },
+        "completion_status": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "终态定义未核实。"
+        },
+        "resume_or_query": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L408-L462",
+          "verified_at": null,
+          "notes": "幂等对账查询未经真实厂商接口验证。"
+        },
+        "cancel": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L174-L178",
+          "verified_at": null,
+          "notes": "远端取消语义未核实。"
+        },
+        "file_access": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L159",
+          "verified_at": null,
+          "notes": "无直接本机文件系统访问能力。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L171",
+          "verified_at": null,
+          "notes": "无已核实的原生审批回调接口。"
+        },
+        "usage_reporting": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "用量归属与回执接口未核实。"
+        },
+        "background_execution": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "后台执行生命周期未核实。"
+        },
+        "credential_storage": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "官方 OAuth 令牌机制未核实。"
+        },
+        "clean_exit": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "远端清理行为未核实。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-03：缺少豆包工作官方开放接口文档、合作应用资质、OAuth 密钥与测试账号。"
+      ]
+    },
+    {
+      "connector_id": "qianwen-office-desktop",
+      "display_name": "千问办公（桌面远控/自动化 — 待核实且高脆弱）",
+      "vendor": "Alibaba / Qwen Office Desktop",
+      "integration_channel": "desktop_automation",
+      "integration_channel_label_zh": "桌面自动化 / 远控（脆弱，非通用无缝接入）",
+      "native_office_agent": true,
+      "model_api_not_native_office_note": "桌面远控/自动化独立于云端 API，严禁继承云端取消或产物保证，也绝不能作为跨厂商“无缝接入”证明。",
+      "qualification_state": "pending_qualification",
+      "requires_local_runner": false,
+      "requires_desktop_online": true,
+      "target_platforms": [
+        "darwin-desktop-unverified",
+        "win32-desktop-unverified"
+      ],
+      "adapter_version": "0.1.0-skeleton",
+      "runtime_version": "unverified-desktop-remote",
+      "account_requirement": "需官方桌面远控授权与目标桌面在线；当前无官方协议与测试账号，禁止使用非官方 UI 自动化绕过授权。",
+      "probe_record": {
+        "status": "unverified",
+        "evidence_scope": "E0",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "Static code & fragility audit only",
+        "host_installed": null,
+        "host_authenticated": false,
+        "detected_version": null,
+        "evidence_ref": "packages/runtime-extensions/src/index.ts#L173-L185; docs/botcamp/BC04/adapter-contract.md#desktop-automation",
+        "notes": "桌面模式显式隔离于云端模式，未验证前不可派发。",
+        "status_label_zh": "待核实"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L173-L185",
+          "verified_at": null,
+          "notes": "桌面远控任务创建未核实。",
+          "blocker": "BLK-03：缺少官方桌面远控协议与测试环境。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L165",
+          "verified_at": null,
+          "notes": "禁止在未经核实的情况下接管用户正在操作的桌面窗口会话。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L173-L185",
+          "verified_at": null,
+          "notes": "依赖目标桌面在线与官方远控授权，未核实。"
+        },
+        "streaming_output": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L167-L169",
+          "verified_at": null,
+          "notes": "桌面端无可靠流式事件验证。"
+        },
+        "completion_status": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L173-L185",
+          "verified_at": null,
+          "notes": "锁屏或窗口遮挡可能导致终态未知。"
+        },
+        "resume_or_query": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L408-L462",
+          "verified_at": null,
+          "notes": "桌面离线时无法核对远端状态。"
+        },
+        "cancel": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L174-L178",
+          "verified_at": null,
+          "notes": "桌面远控取消契约明确不支持，严禁继承云端取消声明。"
+        },
+        "file_access": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L179-L185",
+          "verified_at": null,
+          "notes": "桌面文件导出依赖目标设备在线且无安全目录隔离验证。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L171",
+          "verified_at": null,
+          "notes": "无可靠原生审批回环。"
+        },
+        "usage_reporting": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "未核实。"
+        },
+        "background_execution": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "packages/runtime-extensions/src/index.ts#L228-L242",
+          "verified_at": null,
+          "notes": "桌面锁屏、休眠或切换窗口即中断，不支持可靠后台运行。"
+        },
+        "credential_storage": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "未核实。"
+        },
+        "clean_exit": {
+          "status": "unverified",
+          "status_label_zh": "待核实",
+          "evidence_scope": "E0",
+          "verified_version": "unverified",
+          "evidence_ref": "docs/botcamp/BC00/blockers.md#BLK-03",
+          "verified_at": null,
+          "notes": "桌面 GUI 异常退出后易残留未保存状态。"
+        }
+      },
+      "e2_blockers": [
+        "BLK-03：缺少官方桌面远控授权与测试环境；桌面自动化存在高脆弱性，未验证前严禁开放。"
+      ],
+      "desktop_automation_risks": {
+        "supported_scope": "none_unverified（当前零支持范围，仅保留契约占位）",
+        "fragility_points": [
+          "客户端版本升级导致的 UI 布局/控件树漂移",
+          "操作系统辅助功能/录屏权限弹窗阻塞执行",
+          "锁屏、屏保、休眠或焦点被用户切换导致中途失败",
+          "无法原子化取消已触发的桌面鼠标/键盘副作用",
+          "严禁继承云端模式的取消与产物导出能力声明"
+        ],
+        "seamless_integration_claim_forbidden": true
+      }
+    },
+    {
+      "connector_id": "builtin-deterministic-wizard",
+      "display_name": "BotCamp 确定性设置向导（无模型依赖）",
+      "vendor": "BotCamp",
+      "integration_channel": "builtin_deterministic",
+      "integration_channel_label_zh": "平台内置确定性模块（无模型依赖）",
+      "native_office_agent": false,
+      "model_api_not_native_office_note": "平台内置确定性引导状态机，不调用任何大模型，也不伪装成已连接的 AI 助手。",
+      "qualification_state": "authorized_verified",
+      "requires_local_runner": false,
+      "requires_desktop_online": false,
+      "target_platforms": [
+        "universal"
+      ],
+      "adapter_version": "0.1.0",
+      "runtime_version": "botcamp-setup-machine@0.1.0",
+      "account_requirement": "无需第三方账号或 API 密钥；计费归属为 not_applicable。",
+      "probe_record": {
+        "status": "mock_passed",
+        "evidence_scope": "E1",
+        "observed_at": "2026-12-05T20:33:29Z",
+        "environment": "In-process deterministic unit & integration suite",
+        "host_installed": true,
+        "host_authenticated": true,
+        "detected_version": "0.1.0",
+        "evidence_ref": "packages/agent-adapter/src/index.ts#L254-L429; tests/step8-live-oar-probe.test.ts#L316-L350",
+        "notes": "确定性设置状态机经 E1 自动化验证，严格拒绝未过探针前伪标就绪。",
+        "status_label_zh": "模拟通过"
+      },
+      "session_modes": {
+        "create_new_session": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L254-L296",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "可随时启动、跳过与恢复设置向导，不依赖外部模型。"
+        },
+        "takeover_existing_session": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L254-L429",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "仅管理 BotCamp 自身设置会话，不接管外部工具会话。"
+        }
+      },
+      "capabilities": {
+        "launch": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "tests/step8-live-oar-probe.test.ts#L316-L350",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "进程内瞬时启动，不依赖网络或模型。"
+        },
+        "streaming_output": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L298-L325",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "确定性模板同步返回，不伪造流式打字机动画。"
+        },
+        "completion_status": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L377-L428",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "仅全部 5 项探针通过并注册 Bot 后才切换为 conversational_agent_ready。"
+        },
+        "resume_or_query": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L407-L428",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "支持快照恢复当前步骤，切换设备自动失效旧设备绑定检查。"
+        },
+        "cancel": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L291-L296",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "支持随时选择 browse_content_first 或 setup_later 跳过退出。"
+        },
+        "file_access": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L254-L429",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "设置向导无本机文件读写权限。"
+        },
+        "approval_request": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L254-L429",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "不执行外部副作用任务。"
+        },
+        "usage_reporting": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L298-L325",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "零模型消耗（billing_mode = not_applicable）。"
+        },
+        "background_execution": {
+          "status": "unsupported",
+          "status_label_zh": "不支持",
+          "evidence_scope": "E0",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L254-L429",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "纯前台同步交互状态机。"
+        },
+        "credential_storage": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L304-L311",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "主动拦截聊天框内粘贴 API Key 或密码的行为，并脱敏诊断导出。"
+        },
+        "clean_exit": {
+          "status": "mock_passed",
+          "status_label_zh": "模拟通过",
+          "evidence_scope": "E1",
+          "verified_version": "botcamp-setup-machine@0.1.0",
+          "evidence_ref": "packages/agent-adapter/src/index.ts#L291-L296",
+          "verified_at": "2026-12-05T20:33:29Z",
+          "notes": "无外部子进程，跳过退出零残留。"
+        }
+      },
+      "e2_blockers": []
+    }
+  ]
+}

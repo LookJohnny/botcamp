@@ -1,0 +1,192 @@
+{
+  "schema_version": "1.0",
+  "task_id": "BC01",
+  "created_date": "2026-12-06",
+  "timezone": "Asia/Shanghai",
+  "companion_brief": "docs/botcamp/BC01/value-brief.md",
+  "experimentation_discipline": {
+    "current_evidence_state": "unverified_hypothesis_e0",
+    "low_traffic_rule": "早期样本不足（如 5–8 名个人与 2–3 个小团队试点）时，如实报告“几人中几人完成、人工搬运步数与放弃原因”，绝不宣布统计显著或 PMF 已成立。",
+    "data_hygiene_rule": "所有指标计算必须排除内部测试账号与 is_simulated=true 的演示/自动化测试事件；失败、超时和主动取消保留在任务分母内。"
+  },
+  "hypotheses": [
+    {
+      "id": "H1",
+      "title": "单聊天入口任务委派、必要决定拍板与双 Agent 版本化交接可减少跨窗口搬运并产生重复确认交付",
+      "category": "core_task_and_collaboration_value",
+      "method_ids": [
+        "M01",
+        "M02",
+        "M03",
+        "M04",
+        "M10"
+      ],
+      "statement": "对于已经同时使用本地/云端 Agent 工具与聊天软件的个人和小团队成员，在单一聊天会话内完成“交代目标 → 处理参数绑定的必要决定 → 接收固定版本成果（ArtifactVersion）→ 单跳交接给第二 Agent 复核或同伴接手”，相比在终端、编辑器与 IM 间手工复制粘贴，能减少人工搬运操作，并促使用户在第 7–13 天再次提交真实任务。",
+      "target_segment": {
+        "who": "每周至少使用 1–2 款编程或办公 Agent 工具（如 Antigravity、Claude Code、Codex 或云端大模型）的开发者、技术负责人与 2–10 人小团队成员",
+        "context": "需要产出可审阅补丁、方案文档或结构化复核意见，且过程中包含至少一次人工拍板或二次复核交接",
+        "current_alternative": "在本地 CLI 终端、代码编辑器与微信/飞书/Slack 窗口之间手工复制提示词、运行输出、差异片段与上下文文件"
+      },
+      "observable_signals": [
+        "首次设置漏斗各阶段转化事件：setup_started -> prerequisite_ready -> auth_verified -> minimal_task_verified -> outcome_confirmed",
+        "任务终态分布事件：task_accepted_by_platform -> task_completed / task_failed / task_stopped / outcome_unknown -> outcome_confirmed（用户显式点击验收或通过预设客观检查，严格区别于 Bot 自评或仅点开预览）",
+        "观察记录中的跨窗口手工复制粘贴次数、完成步骤数与异常恢复耗时",
+        "双 Agent 单层交接事件：handoff_triggered（绑定明确 artifact_version_id）-> review_completed -> 后续采用或基于评审返工生成 v2"
+      ],
+      "primary_metrics": [
+        {
+          "name": "weekly_confirmed_delivery_users",
+          "definition": "每周获得至少 1 次 outcome_confirmed 真实成果的去重人类用户数"
+        },
+        {
+          "name": "agent_repeat_value_d7_d13",
+          "definition": "首次获得 outcome_confirmed 的同批真实用户中，在第 7–13 天自然返回并再次获得至少 1 次 outcome_confirmed 的比例"
+        }
+      ],
+      "denominator": {
+        "onboarding_funnel_denominator": "点击开始连接 Agent 设置的去重真实人类用户数（将“无第三方前置账号”单列为前置条件缺失，不混同于产品接入缺陷，但保留在总漏斗报告中）",
+        "end_to_end_delivery_denominator": "同一提交批次内已被平台正式受理（task_accepted_by_platform）的全部真实任务数（包含最终成功、失败、主动取消、超时与待核对；未走完观察窗口的批次单独列示）",
+        "repeat_value_denominator": "已完成首次 outcome_confirmed 且距首次价值已满 13 个完整自然日的同批去重真实人类用户数",
+        "exclusions": [
+          "内部开发与测试人员账号",
+          "is_simulated = true 的演示、种子与自动化测试流量",
+          "仅有 Agent 输出（task_completed）但无用户确认或客观验收的记录"
+        ]
+      },
+      "observation_window": {
+        "single_task_completion_window": "任务受理后 24 小时内收敛终态（交互耗时实时记录）",
+        "repeat_value_window": "首次确认成果后的第 7 至第 13 个自然日（完整走过 14 天观察期后核算）"
+      },
+      "guardrail_metrics": [
+        "跨域权限泄露、批准参数篡改沿用或错误付款方归属事件数必须为 0",
+        "Runner 离线或外部超时被伪报为“已完成”或“已确认停止”的事件数必须为 0",
+        "同一请求幂等重放产生重复任务或重复记账的比率必须为 0"
+      ],
+      "required_evidence_scope": {
+        "local_instrumentation_and_contract": "E1（BC02、BC06、BC07、BC08）",
+        "real_tool_execution": "E2（BC04、BC07）",
+        "user_behavior_validation": "E3（BC07 小范围试用与 BC12 综合试点）"
+      },
+      "falsification_and_stop_criteria": [
+        "反证条件 1（首次交付受阻）：在具备合法第三方工具账号的获同意试用者中，若超过半数无法在不依赖人工手把手代操作的情况下走完首次设置并取得首个 outcome_confirmed，说明引导或适配摩擦过高 —— 停止扩建多 Agent 与外围功能，退回修复 BC04/BC07 接入与错误提示。",
+        "反证条件 2（双 Agent 交接无增益）：若对比单 Agent 路径，启用双 Agent 单跳复核（BC08）既未减少用户手工搬运材料次数，也未提升成果被用户接受（outcome_confirmed）的比例，反而增加等待时长、失败率或成本 —— 依据指南 §9/§10 停止扩展多 Agent 编排，收缩默认工作流为单 Agent + 聊天内容路径。",
+        "反证条件 3（无真实重复价值）：完整走过 14 天窗口的首批有效交付用户中，若无人或极少数人在无外部催促提醒的情况下于第 7–13 天再次提交真实任务，且访谈表明现有“终端 + 普通 IM”已足够顺手 —— 判定当前切入场景假设不成立，重新聚焦具体高频垂直任务而非堆砌角色或通知激励。"
+      ]
+    },
+    {
+      "id": "H2",
+      "title": "零 Agent 门槛的频道/广场阅读、版本化收藏与受控检索可形成独立的内容回访与复用闭环",
+      "category": "zero_agent_content_loop",
+      "method_ids": [
+        "M01",
+        "M02",
+        "M03",
+        "M10"
+      ],
+      "statement": "不创建 Bot、不安装本地 Runner 的用户，通过明确来源的频道或分享内容进入 BotCamp 后，能够在不遭遇强制 Agent 引导或游戏化阻断的前提下完成阅读、订阅/收藏与检索找回，并在后续主动返回查看已保存内容或将其受控引用到会话与工作中。",
+      "target_segment": {
+        "who": "被同伴分享链接邀请进入，或希望跟进技术方案、合作初筛与精选工作流产出的读者与协作者（含尚无任何第三方 Agent 账号的用户）",
+        "context": "希望快速阅读高信噪比成果、保存备查并在后续工作对话中准确找回引用",
+        "current_alternative": "散落在微信群聊天记录、浏览器书签、飞书文档链接或需要强制注册配置的 AI 社区"
+      },
+      "observable_signals": [
+        "无 Agent 内容漏斗事件：content_viewed -> channel_subscribed / bookmark_saved（区分 live_citation 与 authorized_copy）-> bookmark_reopened / search_hit_opened / cited_in_message_or_task",
+        "从打开页面到可读正文呈现的步骤数（必经拦截弹窗数应为 0）",
+        "私有内容撤权或删帖后，live_citation 收藏立即拒绝返回正文的权限拦截审计记录"
+      ],
+      "primary_metrics": [
+        {
+          "name": "content_reuse_rate_14d",
+          "definition": "完成首次保存/收藏或频道订阅的无 Agent 真实用户中，在 14 天内主动通过收藏夹、会话引用或搜索再次打开该内容（或将其用于真实会话/任务）的比例"
+        },
+        {
+          "name": "content_repeat_value_d7_d13",
+          "definition": "首次产生有效内容消费/保存的真实用户中，在第 7–13 天自然回访产生阅读、检索或引用行为的比例（与 Agent 轨道分开统计）"
+        }
+      ],
+      "denominator": {
+        "content_reuse_denominator": "在观察期内至少完成 1 次真实 bookmark_saved 或 channel_subscribed 且走完 14 天观察窗的去重真实人类用户数",
+        "exclusions": [
+          "内部账号与 is_simulated = true 的社区种子数据操作",
+          "保存后 5 分钟内的即时刷新或误触点击（不计入跨时段“再次找回复用”）",
+          "被推送通知强行拉回但未打开任何具体内容详情的会话曝光"
+        ]
+      },
+      "observation_window": {
+        "reuse_window": "首次收藏或订阅后的 14 个自然日（其中重复价值重点核查第 7–13 天窗口）"
+      },
+      "guardrail_metrics": [
+        "未授权标题、摘要、附件或私有帖子进入公开搜索或未授权收藏读取的次数必须为 0",
+        "无 Agent 内容路径上的强制建 Bot、职业选择或召唤动画拦截步骤数必须为 0",
+        "开放公开内容前的举报、拉黑屏蔽、管理员下架与发帖限流可用率 100%"
+      ],
+      "required_evidence_scope": {
+        "local_path_and_acl_verification": "E1（BC03、BC05、BC09）",
+        "real_reader_observation": "E3（BC03 早期获同意内容观察与 BC12 综合试点）"
+      },
+      "falsification_and_stop_criteria": [
+        "反证条件 1（只存不用）：若真实用户在完成收藏/订阅后的 14 天内几乎无人主动通过收藏或检索找回内容（仅停留在首次浏览点击），说明独立内容沉淀价值不足 —— 停止扩建发现页复杂分类、榜单或推荐机制，仅保留最简会话内分享预览与基础检索。",
+        "反证条件 2（治理或边界失守）：一旦在测试或试点中发现私有会话成果被误公开、撤权后仍可通过搜索命中摘要，或公开分发流量超出发布者预算失控 —— 立即停用对应公开发布入口并保留证据，修复 BC05/BC09 隔离后再评估恢复。"
+      ]
+    },
+    {
+      "id": "H3",
+      "title": "免费真实成果分享可触发有效授权协作，并验证个人 Pro（¥39/月）与团队 Team（¥69/人/月）付费及成本可持续性",
+      "category": "organic_collaboration_and_monetization",
+      "method_ids": [
+        "M09",
+        "M10",
+        "M11"
+      ],
+      "statement": "当免费版用户获得真实可用的版本化成果并自主选择在受控权限下分享给同伴时，接收方会完成实质性协作动作（查看后评论、接手任务或基于脱敏模板复用）；随着多设备托管资源与团队共享额度/治理需求增长，部分重度个人与小团队愿意按 Pro（¥39/月或 ¥390/年）或 Team（¥69/真人/月或 ¥690/真人/年，Bot 不计席位）实际付费，且账户期间净收入能够覆盖其可归属变动成本。",
+      "target_segment": {
+        "who": "已在免费版跑通真实成果交付并存在跨人审阅、交接或多设备云端同步需求的重度个人与 2–10 人小团队预算负责人",
+        "context": "免费额度、单人手动管理或单机历史同步不足以支撑高频团队协作与统一权限/账单治理",
+        "current_alternative": "继续使用免费版手工管理多个本地工具账号，或自建内网共享脚本与网盘同步"
+      },
+      "observable_signals": [
+        "完整协作转化链事件：artifact_shared_explicitly -> share_opened_by_recipient -> effective_collab_action（接收方真实人类完成评论、接手修改、基于公开脱敏模板运行自身任务，严格区别于单纯点击链接或完成注册）",
+        "真实商业验证记录（BC13）：quote_presented（记录报价版本与已兑现权益）-> external_payment_settled / quote_declined（记录明确拒付原因）-> refund_processed / next_cycle_renewed",
+        "单位经济对账流水（BC10 / BC13）：账户净收入（分摊年付、扣除退款与渠道税费口径）减去可归属模型代付/计算/存储/公开分发/支付通道/人工支持变动成本，以及单列的免费账户补贴成本"
+      ],
+      "primary_metrics": [
+        {
+          "name": "effective_invite_collaboration_rate",
+          "definition": "发起显式成果或会话邀请中，至少促使 1 名外部真实人类接收者在 7 天内完成事先定义有效协作动作（评论、接手或模板交付）的比例"
+        },
+        {
+          "name": "pilot_real_paid_conversion_and_account_contribution",
+          "definition": "在 BC12 验证重复价值后获授权接收正式报价的目标个人/小团队中，完成真实外部付款（非零元单、非沙盒、非口头意愿）的数量，以及对应观察期内的账户期间贡献（净收入 - 可归属变动成本）"
+        }
+      ],
+      "denominator": {
+        "collaboration_denominator": "由真实人类用户显式发出的去重成果分享或协作邀请批次（单列点击链接数与注册数，绝不把点击或注册直接算作有效协作）",
+        "paid_pilot_denominator": "在 BC13 中已获得正式报价授权并实际收到明确套餐报价单的去重外部目标个人与小团队总数",
+        "exclusions": [
+          "口头表示“愿意付费”、问卷意向登记、零元体验单、内部员工测试支付与支付沙盒回调（必须与真实外部收入严格分表标记）",
+          "同一人切换小号的自发自收分享",
+          "未扣除退款或将年付现金流一次性计作当月利润的失真口径"
+        ]
+      },
+      "observation_window": {
+        "invite_collaboration_window": "分享或邀请发出后的 7 个自然日",
+        "paid_and_cost_reconciliation_window": "报价发出后 14–30 天观察首购、拒付理由、退款与完整计费周期的资源消耗及人工支持工时"
+      },
+      "guardrail_metrics": [
+        "免费版与超额/降级状态下，停止任务、撤销授权、必要状态回执与数据导出可用率必须保持 100%",
+        "重复支付回调或用量事件重放导致的重复入账/重复扣费次数必须为 0",
+        "未实现或未经验证的连接器/云端能力进入收费承诺的次数必须为 0"
+      ],
+      "required_evidence_scope": {
+        "entitlements_and_sandbox_ledger": "E0 + E1（BC09、BC10）",
+        "real_sharing_and_refusal_reasons": "E3（BC09、BC12、BC13）",
+        "real_revenue_and_unit_contribution": "E4（BC13 真实收款与账单核对、BC14 扩量决策）"
+      },
+      "falsification_and_stop_criteria": [
+        "反证条件 1（分享不产生协作）：若分享链接有点击但有效协作动作（评论/接手/脱敏模板复用）接近于零 —— 不得宣称具备网络效应，停止投入复杂团队席位扩张漏斗，聚焦打磨个人单点工具效率。",
+        "反证条件 2（报价无人真实买单）：若已在免费版持续获得重复价值（通过 H1/H2）的目标用户在收到明确报价（Pro ¥39 / Team ¥69）后普遍拒付，且拒付原因显示付费权益与免费本地 Runner 差异不足 —— 暂停扩量补贴，重新调整收费权益边界或报价假设（不通过锁死停止/撤权/导出等安全底线逼迫付费）。",
+        "反证条件 3（单位贡献持续为负或成本失真）：若正常使用或用满套餐场景下账户期间贡献持续为负、重度公共分发补贴超出试点预算上限、或供应商成本无法对账 —— 立即按指南 §8.3 暂停新增邀请与资源扩张，优先修正配额上限、分发限流或定价模型。"
+      ]
+    }
+  ]
+}

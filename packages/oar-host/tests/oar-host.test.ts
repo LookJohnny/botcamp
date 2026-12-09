@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { orient, defaultRuntimes } from "@botiverse/oar";
 import { initialStatus, reduceStatus, statusOf } from "@botiverse/oar/observe";
 import { scriptedRuntime } from "@botiverse/oar/testing";
+import { BotCampApiError } from "@botcamp/contracts";
 import * as oarHost from "../src/index.js";
 import {
+  ControlledOarAdapter,
   FORBIDDEN_PERMISSION_BYPASS_LITERALS,
   OAR_HOST_PACKAGE,
   OAR_UPSTREAM_BASELINE,
@@ -13,7 +15,7 @@ import {
   runControlledScriptedSmoke,
 } from "../src/index.js";
 
-describe("@botcamp/oar-host OAR baseline smoke tests", () => {
+describe("@botcamp/oar-host OAR baseline & controlled adapter safety (G0-05, AT-17, AT-18)", () => {
   it("declares Node-only boundary and pins @botiverse/oar 0.143.0 Apache-2.0", () => {
     expect(OAR_HOST_PACKAGE.name).toBe("@botcamp/oar-host");
     expect(OAR_HOST_PACKAGE.runtimeTarget).toBe("node");
@@ -52,7 +54,6 @@ describe("@botcamp/oar-host OAR baseline smoke tests", () => {
     expect(summary.finalStatusKind).toBe("idle");
     expect(summary.observedRecordCount).toBeGreaterThan(0);
 
-    // Ensure returned value is pure serializable JSON without raw Node process/stream handles
     expect(() => JSON.stringify(summary)).not.toThrow();
     expect("pid" in summary).toBe(false);
     expect("stdout" in summary).toBe(false);
@@ -85,14 +86,40 @@ describe("@botcamp/oar-host OAR baseline smoke tests", () => {
     expect(exportedKeys).not.toContain("scriptedRuntime");
   });
 
-  it("blocks forbidden permission bypass flags in launchArgs and env", () => {
+  it("blocks forbidden bypass flags, missing Codex inherit, and conflicting Claude host-question modes (G0-05, AT-17)", () => {
     expect(() =>
       assertSafeOarLaunchConfig({
         cwd: process.cwd(),
+        runtimeFamily: "codex",
+        sessionMode: "new",
         nativePermissions: "inherit",
         launchArgs: ["--sandbox", "workspace-write"],
       }),
     ).not.toThrow();
+
+    expect(() =>
+      assertSafeOarLaunchConfig({
+        cwd: process.cwd(),
+        runtimeFamily: "codex",
+        sessionMode: "resume",
+      }),
+    ).toThrow(OarPermissionPolicyError);
+
+    expect(() =>
+      assertSafeOarLaunchConfig({
+        cwd: process.cwd(),
+        runtimeFamily: "claude",
+      }),
+    ).toThrow(OarPermissionPolicyError);
+
+    expect(() =>
+      assertSafeOarLaunchConfig({
+        cwd: process.cwd(),
+        runtimeFamily: "claude",
+        claudePermissionMode: "dontAsk",
+        claudeUserQuestions: "host",
+      }),
+    ).toThrow(OarPermissionPolicyError);
 
     for (const token of FORBIDDEN_PERMISSION_BYPASS_LITERALS) {
       expect(() =>
@@ -109,5 +136,79 @@ describe("@botcamp/oar-host OAR baseline smoke tests", () => {
         }),
       ).toThrow(OarPermissionPolicyError);
     }
+  });
+
+  it("enforces resume non-fallback, stream-break outcome_unknown reconciliation, and hard-disabled native_approval (G0-05, AT-17, AT-18)", async () => {
+    const adapter = new ControlledOarAdapter({
+      runtimeFamily: "codex",
+      launchConfig: {
+        cwd: process.cwd(),
+        nativePermissions: "inherit",
+        osSandboxEnforced: false,
+      },
+    });
+
+    const inspection = await adapter.inspectConnection();
+    expect(inspection.os_sandbox_enforced).toBe(false);
+    expect(inspection.permission_boundary_note).toContain("未强制 OS 目录沙箱隔离");
+
+    await expect(
+      adapter.openExecution({
+        task_id: "t_1",
+        attempt_id: "att_1",
+        execution_generation: 1,
+        session_mode: "resume",
+        resume_native_session_id: "nonexistent_session_999",
+        idempotency_key: "idem_res_1",
+      }),
+    ).rejects.toThrow(/refusing to silently create a new blank session/);
+
+    const handle = await adapter.openExecution({
+      task_id: "t_2",
+      attempt_id: "att_2",
+      execution_generation: 1,
+      session_mode: "new",
+      idempotency_key: "idem_new_1",
+    });
+    adapter.simulateStreamInterruption(handle.execution_id);
+
+    const rec = await adapter.reconcileExecution(handle.execution_id);
+    expect(rec.state).toBe("outcome_unknown");
+
+    await expect(
+      adapter.answerNativeApproval(handle.execution_id, "apr_1", "approve"),
+    ).rejects.toThrow(BotCampApiError);
+  });
+
+  it("enforces ExecutionPermissionProfile launch boundaries (read_only_probe, managed_workspace, interactive_native_approval)", () => {
+    expect(() =>
+      assertSafeOarLaunchConfig({
+        cwd: "/tmp/user-repo",
+        runtimeFamily: "claude",
+        permissionProfile: "managed_workspace",
+        claudePermissionMode: "acceptEdits",
+      }),
+    ).toThrow(/managedWorkspaceRoot/);
+
+    expect(() =>
+      assertSafeOarLaunchConfig({
+        cwd: "/tmp/user-repo",
+        runtimeFamily: "codex",
+        permissionProfile: "interactive_native_approval",
+        nativePermissions: "inherit",
+        nativeApprovalVerifiedLive: false,
+      }),
+    ).toThrow(/verified_live/);
+
+    expect(() =>
+      assertSafeOarLaunchConfig({
+        cwd: "/tmp/isolated-ws/att_1/workspace",
+        runtimeFamily: "claude",
+        permissionProfile: "managed_workspace",
+        managedWorkspaceRoot: "/tmp/isolated-ws/att_1/workspace",
+        sourceProjectDir: "/tmp/user-repo",
+        claudePermissionMode: "acceptEdits",
+      }),
+    ).not.toThrow();
   });
 });

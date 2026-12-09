@@ -33,3 +33,6 @@ npm-debug.log*
 pnpm-debug.log*
 tmp/
 .tmp/
+
+# Local runtime persistent SQLite data
+.botcamp-data/

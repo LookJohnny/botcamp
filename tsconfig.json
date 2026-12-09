@@ -3,7 +3,10 @@
   "compilerOptions": {
     "customConditions": ["@botcamp/source"],
     "allowImportingTsExtensions": true,
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "three": ["./apps/web/node_modules/@types/three/index.d.ts"]
+    }
   },
   "include": ["scripts/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
 }

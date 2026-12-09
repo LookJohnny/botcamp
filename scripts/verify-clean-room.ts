@@ -13,7 +13,8 @@ export type CleanRoomRuleId =
   | "manifest-drift"
   | "legal-notice-missing"
   | "web-runtime-isolation"
-  | "forbidden-permission-bypass";
+  | "forbidden-permission-bypass"
+  | "core-optional-isolation";
 
 export interface CleanRoomViolation {
   readonly rule: CleanRoomRuleId;
@@ -165,6 +166,7 @@ const IGNORED_DIRS = new Set<string>([
   "coverage",
   ".git",
   ".vitest",
+  ".botcamp-data",
 ]);
 
 function toPosixRelative(rootDir: string, absolutePath: string): string {
@@ -674,12 +676,179 @@ function checkForbiddenPermissionHardcoding(
   }
 }
 
+const OPTIONAL_GAMIFICATION_PACKAGES = new Set<string>([
+  "@botcamp/characters",
+  "@botcamp/presentation",
+  "@botcamp/rewards",
+]);
+
+function isOptionalGamificationSpecifier(specifier: string): boolean {
+  if (OPTIONAL_GAMIFICATION_PACKAGES.has(specifier)) {
+    return true;
+  }
+  for (const pkg of OPTIONAL_GAMIFICATION_PACKAGES) {
+    if (specifier.startsWith(`${pkg}/`)) {
+      return true;
+    }
+  }
+  return specifier.includes("packages-optional/");
+}
+
+/**
+ * Enforces PRD v0.7 Core vs. Optional decoupling (`core-optional-isolation`):
+ * Core modules (`apps/*`, `services/*`, `packages/*`) and core SQL migrations must NEVER
+ * depend on or import optional gamification modules (`@botcamp/characters`,
+ * `@botcamp/presentation`, `@botcamp/rewards`, or `packages-optional/*`).
+ */
+function checkCoreOptionalIsolation(
+  rootDir: string,
+  violations: CleanRoomViolation[],
+): void {
+  for (const coreTop of ["apps", "services", "packages"]) {
+    const topAbs = path.join(rootDir, coreTop);
+    if (!fs.existsSync(topAbs)) continue;
+
+    const pkgJsonFiles = collectFilesRecursively(
+      topAbs,
+      new Set([".json"]),
+    ).filter((file) => path.basename(file) === "package.json");
+
+    for (const pkgFile of pkgJsonFiles) {
+      const rel = toPosixRelative(rootDir, pkgFile);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(pkgFile, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        for (const section of [
+          "dependencies",
+          "optionalDependencies",
+          "peerDependencies",
+          "devDependencies",
+        ]) {
+          const deps = parsed[section];
+          if (!deps || typeof deps !== "object") continue;
+          for (const depName of Object.keys(deps as Record<string, unknown>)) {
+            if (OPTIONAL_GAMIFICATION_PACKAGES.has(depName)) {
+              violations.push({
+                rule: "core-optional-isolation",
+                file: rel,
+                message: `Core workspace package "${rel}" must not declare optional gamification dependency "${depName}" in ${section}.`,
+              });
+            }
+          }
+        }
+      } catch (error) {
+        violations.push({
+          rule: "core-optional-isolation",
+          file: rel,
+          message: `Failed to parse ${rel}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+
+    const codeFiles = collectFilesRecursively(topAbs, CODE_EXTENSIONS);
+    const staticImportRegex =
+      /\b(import|export)\s+(type\s+)?[\s\S]*?\bfrom\s*["']([^"']+)["']/g;
+    const sideEffectImportRegex = /\bimport\s*["']([^"']+)["']/g;
+    const dynamicImportOrRequireRegex =
+      /\b(?:import|require)\s*\(\s*["']([^"']+)["']\s*\)/g;
+
+    for (const absFile of codeFiles) {
+      const rel = toPosixRelative(rootDir, absFile);
+      const raw = fs.readFileSync(absFile, "utf8");
+      const withoutComments = raw
+        .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\n]/g, " "))
+        .replace(/\/\/[^\n]*/g, "");
+
+      const lineNumberAt = (index: number): number =>
+        withoutComments.slice(0, index).split("\n").length;
+
+      let match: RegExpExecArray | null;
+      staticImportRegex.lastIndex = 0;
+      while ((match = staticImportRegex.exec(withoutComments)) !== null) {
+        const specifier = match[3] ?? "";
+        if (isOptionalGamificationSpecifier(specifier)) {
+          violations.push({
+            rule: "core-optional-isolation",
+            file: rel,
+            line: lineNumberAt(match.index),
+            message: `Core module "${rel}" cannot import optional gamification module "${specifier}".`,
+          });
+        }
+      }
+
+      sideEffectImportRegex.lastIndex = 0;
+      while ((match = sideEffectImportRegex.exec(withoutComments)) !== null) {
+        const specifier = match[1] ?? "";
+        if (isOptionalGamificationSpecifier(specifier)) {
+          violations.push({
+            rule: "core-optional-isolation",
+            file: rel,
+            line: lineNumberAt(match.index),
+            message: `Core module "${rel}" cannot import optional gamification module "${specifier}".`,
+          });
+        }
+      }
+
+      dynamicImportOrRequireRegex.lastIndex = 0;
+      while (
+        (match = dynamicImportOrRequireRegex.exec(withoutComments)) !== null
+      ) {
+        const specifier = match[1] ?? "";
+        if (isOptionalGamificationSpecifier(specifier)) {
+          violations.push({
+            rule: "core-optional-isolation",
+            file: rel,
+            line: lineNumberAt(match.index),
+            message: `Core module "${rel}" cannot dynamically load optional gamification module "${specifier}".`,
+          });
+        }
+      }
+    }
+  }
+
+  const coreMigrationsDir = path.join(rootDir, "services", "api", "migrations");
+  if (fs.existsSync(coreMigrationsDir)) {
+    const sqlFiles = collectFilesRecursively(
+      coreMigrationsDir,
+      new Set([".sql"]),
+    );
+    const forbiddenSqlTables = [
+      "character_profiles",
+      "character_asset_versions",
+      "character_generation_jobs",
+      "summon_sessions",
+      "presentation_events",
+      "reward_policies",
+      "reward_ledger",
+    ];
+    for (const sqlFile of sqlFiles) {
+      const rel = toPosixRelative(rootDir, sqlFile);
+      const raw = fs.readFileSync(sqlFile, "utf8");
+      for (const tableName of forbiddenSqlTables) {
+        const createRegex = new RegExp(
+          `\\bCREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${tableName}\\b`,
+          "i",
+        );
+        if (createRegex.test(raw)) {
+          violations.push({
+            rule: "core-optional-isolation",
+            file: rel,
+            message: `Core SQL migration "${rel}" must not create optional gamification table "${tableName}".`,
+          });
+        }
+      }
+    }
+  }
+}
+
 export function verifyCleanRoom(rootDir: string): CleanRoomReport {
   const resolvedRoot = path.resolve(rootDir);
   const violations: CleanRoomViolation[] = [];
 
   const workspaceFiles: string[] = [];
-  for (const topDir of ["apps", "services", "packages"]) {
+  for (const topDir of ["apps", "services", "packages", "packages-optional"]) {
     workspaceFiles.push(
       ...collectFilesRecursively(
         path.join(resolvedRoot, topDir),
@@ -700,6 +869,7 @@ export function verifyCleanRoom(rootDir: string): CleanRoomReport {
   );
   checkWebRuntimeIsolation(resolvedRoot, violations);
   checkForbiddenPermissionHardcoding(resolvedRoot, workspaceFiles, violations);
+  checkCoreOptionalIsolation(resolvedRoot, violations);
 
   return {
     ok: violations.length === 0,

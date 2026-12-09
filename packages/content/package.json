@@ -13,7 +13,8 @@
     }
   },
   "dependencies": {
-    "@botcamp/contracts": "workspace:*"
+    "@botcamp/contracts": "workspace:*",
+    "@botcamp/policy": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

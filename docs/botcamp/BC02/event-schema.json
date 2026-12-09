@@ -1,0 +1,665 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botcamp.local/schemas/bc02/event-schema.v1.json",
+  "title": "BotCamp BC02 Telemetry & Usage Event Contract (v1.0)",
+  "description": "Strict JSON Schema Draft 2020-12 contract for BotCamp telemetry envelopes (bc_telemetry_events) and reconciled usage telemetry records (bc_usage_telemetry_events), enforcing synthetic/test traffic isolation, logical deduplication, human/objective outcome separation, and privacy/secret blocking.",
+  "x-contract-metadata": {
+    "task_id": "BC02",
+    "schema_version": "1.0",
+    "created_date": "2026-12-06",
+    "timezone": "Asia/Shanghai",
+    "implementation_module": "services/api/src/bc-telemetry.ts",
+    "companion_contract": "docs/botcamp/BC02/metrics-contract.md"
+  },
+  "x-forbidden-pii-and-secret-policy": {
+    "enforcement_mode": "reject_before_persistence",
+    "error_code": "TELEMETRY_PRIVACY_VIOLATION",
+    "max_property_string_length": 256,
+    "forbidden_property_keys": [
+      "body",
+      "message_body",
+      "raw_body",
+      "content_body",
+      "content",
+      "raw_content",
+      "message_content",
+      "text_content",
+      "file_content",
+      "file_body",
+      "file_data",
+      "system_prompt",
+      "prompt",
+      "user_prompt",
+      "raw_prompt",
+      "prompt_text",
+      "chain_of_thought",
+      "reasoning_trace",
+      "api_key",
+      "apikey",
+      "password",
+      "passwd",
+      "passphrase",
+      "token",
+      "access_token",
+      "refresh_token",
+      "session_token",
+      "id_token",
+      "auth_token",
+      "bearer_token",
+      "grant_token",
+      "secret",
+      "client_secret",
+      "webhook_secret",
+      "private_key",
+      "signing_key",
+      "authorization",
+      "cookie",
+      "set_cookie",
+      "credential",
+      "credentials",
+      "email",
+      "raw_email",
+      "phone",
+      "phone_number",
+      "ip_address"
+    ],
+    "safe_numeric_token_metric_keys": [
+      "token_count",
+      "input_tokens",
+      "output_tokens",
+      "total_tokens",
+      "cached_tokens"
+    ],
+    "forbidden_value_patterns": [
+      {
+        "rule": "SECRET_PREFIX_SK",
+        "pattern": "(?:^|[^A-Za-z0-9_])sk-[A-Za-z0-9_-]*",
+        "description": "Provider API keys prefixed with sk-"
+      },
+      {
+        "rule": "SCOPED_GRANT_TOKEN",
+        "pattern": "bc_pgrant_[A-Za-z0-9_-]*",
+        "description": "BotCamp short-lived scoped data-plane grant tokens"
+      },
+      {
+        "rule": "SESSION_TOKEN",
+        "pattern": "bc_sess_[A-Za-z0-9_-]*",
+        "description": "BotCamp session tokens"
+      },
+      {
+        "rule": "BEARER_CREDENTIAL",
+        "pattern": "\\bBearer\\s+[A-Za-z0-9._~+/=-]{6,}",
+        "description": "HTTP Bearer authorization values"
+      },
+      {
+        "rule": "GITHUB_OR_CLOUD_KEY",
+        "pattern": "\\b(?:ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,})\\b",
+        "description": "Third-party cloud or VCS access tokens"
+      },
+      {
+        "rule": "PEM_PRIVATE_KEY",
+        "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        "description": "PEM encoded private keys"
+      },
+      {
+        "rule": "JWT_TOKEN",
+        "pattern": "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b",
+        "description": "Raw JSON Web Tokens"
+      },
+      {
+        "rule": "RAW_EMAIL_PII",
+        "pattern": "[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}",
+        "description": "Raw email addresses (must be HMAC-SHA256 pseudonymized)"
+      }
+    ]
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/TelemetryEventEnvelope"
+    },
+    {
+      "$ref": "#/$defs/UsageTelemetryEvent"
+    }
+  ],
+  "$defs": {
+    "IsoDateTime": {
+      "type": "string",
+      "format": "date-time",
+      "minLength": 20,
+      "maxLength": 64
+    },
+    "Environment": {
+      "type": "string",
+      "enum": [
+        "test",
+        "sandbox",
+        "local_dev",
+        "self_hosted",
+        "saas_prod"
+      ]
+    },
+    "SpaceDomain": {
+      "type": "string",
+      "enum": [
+        "personal",
+        "team"
+      ]
+    },
+    "Outcome": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "canceled",
+        "pending",
+        "blocked_precondition"
+      ]
+    },
+    "EventSource": {
+      "type": "string",
+      "enum": [
+        "client",
+        "server",
+        "runner"
+      ]
+    },
+    "ActorKind": {
+      "type": "string",
+      "enum": [
+        "human",
+        "bot",
+        "system"
+      ]
+    },
+    "BillingMode": {
+      "type": "string",
+      "enum": [
+        "not_applicable",
+        "no_platform_charge",
+        "external_unobserved",
+        "platform_metered"
+      ]
+    },
+    "CostStatus": {
+      "type": "string",
+      "enum": [
+        "reconciled",
+        "estimated",
+        "unknown",
+        "external_unobserved",
+        "no_platform_charge",
+        "not_applicable"
+      ]
+    },
+    "SubjectPseudonymId": {
+      "type": "string",
+      "description": "HMAC-SHA256 pseudonymized actor hash (never raw email, phone, handle, or session token).",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^psid_[0-9a-f]{64}$",
+      "not": {
+        "anyOf": [
+          { "pattern": "@" },
+          { "pattern": "bc_pgrant_" },
+          { "pattern": "bc_sess_" },
+          { "pattern": "(^|[^A-Za-z0-9_])sk-" }
+        ]
+      }
+    },
+    "SafeNonSecretString": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "not": {
+        "anyOf": [
+          { "pattern": "(^|[^A-Za-z0-9_])sk-[A-Za-z0-9_-]*" },
+          { "pattern": "bc_pgrant_" },
+          { "pattern": "bc_sess_" },
+          { "pattern": "Bearer\\s+[A-Za-z0-9._~+/=-]{6,}" },
+          { "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----" },
+          { "pattern": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}" }
+        ]
+      }
+    },
+    "TelemetryScalar": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 256,
+          "not": {
+            "anyOf": [
+              { "pattern": "(^|[^A-Za-z0-9_])sk-[A-Za-z0-9_-]*" },
+              { "pattern": "bc_pgrant_" },
+              { "pattern": "bc_sess_" },
+              { "pattern": "Bearer\\s+[A-Za-z0-9._~+/=-]{6,}" },
+              { "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----" },
+              { "pattern": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}" }
+            ]
+          }
+        },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "null" }
+      ]
+    },
+    "SafePropertiesMap": {
+      "type": "object",
+      "description": "Flat scalar metadata map strictly prohibiting raw message text, file content, prompts, PII, and credentials.",
+      "propertyNames": {
+        "not": {
+          "enum": [
+            "body",
+            "message_body",
+            "raw_body",
+            "content_body",
+            "content",
+            "raw_content",
+            "message_content",
+            "text_content",
+            "file_content",
+            "file_body",
+            "file_data",
+            "system_prompt",
+            "prompt",
+            "user_prompt",
+            "raw_prompt",
+            "prompt_text",
+            "chain_of_thought",
+            "reasoning_trace",
+            "api_key",
+            "apikey",
+            "password",
+            "passwd",
+            "passphrase",
+            "token",
+            "access_token",
+            "refresh_token",
+            "session_token",
+            "id_token",
+            "auth_token",
+            "bearer_token",
+            "grant_token",
+            "secret",
+            "client_secret",
+            "webhook_secret",
+            "private_key",
+            "signing_key",
+            "authorization",
+            "cookie",
+            "set_cookie",
+            "credential",
+            "credentials",
+            "email",
+            "raw_email",
+            "phone",
+            "phone_number",
+            "ip_address"
+          ]
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/TelemetryScalar"
+      }
+    },
+    "TelemetryEventEnvelope": {
+      "type": "object",
+      "title": "TelemetryEventEnvelope",
+      "description": "Standard BC02 behavioral/lifecycle telemetry event stored in bc_telemetry_events with logical deduplication on (subject_pseudonym_id, event_name, logical_dedup_key).",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "schema_version",
+        "event_name",
+        "occurred_at",
+        "received_at",
+        "environment",
+        "is_synthetic",
+        "subject_pseudonym_id",
+        "space_domain",
+        "space_id",
+        "object_type",
+        "object_id",
+        "outcome",
+        "source",
+        "logical_dedup_key"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Monotonic storage arrival sequence assigned by SQLite."
+        },
+        "event_id": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "schema_version": {
+          "const": "1.0"
+        },
+        "event_name": {
+          "type": "string",
+          "enum": [
+            "onboarding.step",
+            "content.viewed",
+            "content.saved",
+            "content.reused",
+            "task.submitted",
+            "task.accepted",
+            "task_completed",
+            "outcome_confirmed",
+            "handoff.created",
+            "share.created",
+            "share.opened",
+            "invite.collaboration_completed",
+            "usage.recorded"
+          ]
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/IsoDateTime"
+        },
+        "received_at": {
+          "$ref": "#/$defs/IsoDateTime"
+        },
+        "environment": {
+          "$ref": "#/$defs/Environment"
+        },
+        "is_synthetic": {
+          "type": "boolean",
+          "description": "Must be true for seeded demo accounts, automated tests, load generators, or simulated replays."
+        },
+        "is_internal": {
+          "type": "boolean",
+          "default": false,
+          "description": "Marks internal staff/developer accounts excluded from real external KPIs."
+        },
+        "subject_pseudonym_id": {
+          "$ref": "#/$defs/SubjectPseudonymId"
+        },
+        "source_actor_kind": {
+          "$ref": "#/$defs/ActorKind",
+          "default": "human"
+        },
+        "space_domain": {
+          "$ref": "#/$defs/SpaceDomain"
+        },
+        "space_id": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "object_type": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "object_id": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "source": {
+          "$ref": "#/$defs/EventSource"
+        },
+        "logical_dedup_key": {
+          "$ref": "#/$defs/SafeNonSecretString",
+          "description": "Unique logical action key scoped to (subject_pseudonym_id, event_name, logical_dedup_key)."
+        },
+        "correlation_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/SafeNonSecretString" },
+            { "type": "null" }
+          ]
+        },
+        "cohort_vendor": {
+          "oneOf": [
+            { "$ref": "#/$defs/SafeNonSecretString" },
+            { "type": "null" }
+          ]
+        },
+        "cohort_os": {
+          "oneOf": [
+            { "$ref": "#/$defs/SafeNonSecretString" },
+            { "type": "null" }
+          ]
+        },
+        "cohort_device": {
+          "oneOf": [
+            { "$ref": "#/$defs/SafeNonSecretString" },
+            { "type": "null" }
+          ]
+        },
+        "properties": {
+          "$ref": "#/$defs/SafePropertiesMap"
+        },
+        "duplicate_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of deduplicated retry deliveries suppressed after initial storage."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "event_name": { "const": "outcome_confirmed" }
+            },
+            "required": ["event_name"]
+          },
+          "then": {
+            "properties": {
+              "source_actor_kind": {
+                "enum": ["human", "system"]
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "source_actor_kind": { "const": "system" }
+                  },
+                  "required": ["source_actor_kind"]
+                },
+                "then": {
+                  "required": ["properties"],
+                  "properties": {
+                    "properties": {
+                      "required": [
+                        "confirmation_method",
+                        "objective_check_spec_id"
+                      ],
+                      "properties": {
+                        "confirmation_method": { "const": "objective_check" },
+                        "objective_check_spec_id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event_name": { "const": "onboarding.step" }
+            },
+            "required": ["event_name"]
+          },
+          "then": {
+            "properties": {
+              "properties": {
+                "properties": {
+                  "step": {
+                    "type": "string",
+                    "enum": [
+                      "setup_started",
+                      "prerequisite_ready",
+                      "auth_verified",
+                      "connection_verified",
+                      "first_outcome_confirmed"
+                    ]
+                  },
+                  "drop_off_reason": {
+                    "type": "string",
+                    "enum": [
+                      "no_account",
+                      "connect_failed",
+                      "no_value",
+                      "other"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event_name": { "const": "invite.collaboration_completed" }
+            },
+            "required": ["event_name"]
+          },
+          "then": {
+            "properties": {
+              "source_actor_kind": { "const": "human" },
+              "properties": {
+                "properties": {
+                  "collaboration_action": {
+                    "type": "string",
+                    "enum": [
+                      "comment_after_view",
+                      "task_takeover",
+                      "template_delivery",
+                      "artifact_review"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "UsageTelemetryEvent": {
+      "type": "object",
+      "title": "UsageTelemetryEvent",
+      "description": "Reconcilable resource/billing telemetry event stored in bc_usage_telemetry_events with logical deduplication on (subject_pseudonym_id, resource_kind, logical_dedup_key).",
+      "additionalProperties": false,
+      "required": [
+        "usage_event_id",
+        "schema_version",
+        "occurred_at",
+        "received_at",
+        "environment",
+        "is_synthetic",
+        "subject_pseudonym_id",
+        "space_domain",
+        "space_id",
+        "billing_account_id",
+        "billing_mode",
+        "resource_kind",
+        "quantity",
+        "unit",
+        "cost_status",
+        "reconciliation_ref",
+        "logical_dedup_key"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "usage_event_id": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "linked_event_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/SafeNonSecretString" },
+            { "type": "null" }
+          ]
+        },
+        "schema_version": {
+          "const": "1.0"
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/IsoDateTime"
+        },
+        "received_at": {
+          "$ref": "#/$defs/IsoDateTime"
+        },
+        "environment": {
+          "$ref": "#/$defs/Environment"
+        },
+        "is_synthetic": {
+          "type": "boolean"
+        },
+        "is_internal": {
+          "type": "boolean",
+          "default": false
+        },
+        "subject_pseudonym_id": {
+          "$ref": "#/$defs/SubjectPseudonymId"
+        },
+        "space_domain": {
+          "$ref": "#/$defs/SpaceDomain"
+        },
+        "space_id": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "billing_account_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/SafeNonSecretString" },
+            { "type": "null" }
+          ]
+        },
+        "billing_mode": {
+          "$ref": "#/$defs/BillingMode"
+        },
+        "resource_kind": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "quantity": {
+          "oneOf": [
+            { "type": "number" },
+            { "type": "null" }
+          ],
+          "description": "Numeric quantity or null when cost_status is unknown / billing_mode is external_unobserved; never substitute 0 for unknown cost."
+        },
+        "unit": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "cost_status": {
+          "$ref": "#/$defs/CostStatus"
+        },
+        "reconciliation_ref": {
+          "$ref": "#/$defs/SafeNonSecretString",
+          "description": "Immutable invoice, payment webhook, or execution ledger reference used for financial reconciliation."
+        },
+        "logical_dedup_key": {
+          "$ref": "#/$defs/SafeNonSecretString"
+        },
+        "properties": {
+          "$ref": "#/$defs/SafePropertiesMap"
+        },
+        "duplicate_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "if": {
+        "properties": {
+          "billing_mode": { "const": "platform_metered" }
+        },
+        "required": ["billing_mode"]
+      },
+      "then": {
+        "properties": {
+          "billing_account_id": {
+            "$ref": "#/$defs/SafeNonSecretString"
+          }
+        }
+      }
+    }
+  }
+}

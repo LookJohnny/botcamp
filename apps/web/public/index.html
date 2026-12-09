@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BotCamp v0.7 · 人与 Agent 受控协作工作台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar" role="banner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">BC</span>
+          <div class="brand-text">
+            <strong>BotCamp</strong>
+            <span class="brand-tag">v0.7 受控协作</span>
+          </div>
+        </div>
+
+        <form class="search-form" id="search-form" role="search">
+          <label class="sr-only" for="global-search-input">全文检索会话、帖子与 Agent</label>
+          <input
+            id="global-search-input"
+            data-testid="global-search-input"
+            type="search"
+            placeholder="全文检索会话消息、频道帖子、Agent..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-secondary" data-testid="global-search-btn">
+            检索
+          </button>
+        </form>
+
+        <div class="topbar-meta">
+          <span class="pill pill-mode" id="deployment-mode-pill">加载中</span>
+          <span class="pill pill-principal" id="principal-pill">pr_alice</span>
+        </div>
+      </header>
+
+      <section
+        class="search-results-drawer hidden"
+        id="search-results-drawer"
+        data-testid="search-results"
+        aria-live="polite"
+      >
+        <div class="drawer-header">
+          <strong id="search-results-title">检索结果</strong>
+          <button type="button" class="btn btn-ghost" id="search-close-btn">关闭</button>
+        </div>
+        <div id="search-results-body" class="search-results-body"></div>
+      </section>
+
+      <div class="workspace-grid">
+        <aside class="sidebar" aria-label="主导航与列表栏">
+          <nav class="primary-nav" aria-label="主视图切换">
+            <button
+              type="button"
+              class="nav-tab is-active"
+              data-view="chat"
+              data-testid="nav-chat"
+            >
+              <span class="nav-label">聊天</span>
+              <span class="nav-badge hidden" id="nav-chat-pending-badge">0</span>
+            </button>
+            <button
+              type="button"
+              class="nav-tab"
+              data-view="discover"
+              data-testid="nav-discover"
+            >
+              <span class="nav-label">发现</span>
+            </button>
+            <button
+              type="button"
+              class="nav-tab"
+              data-view="me"
+              data-testid="nav-me"
+            >
+              <span class="nav-label">我</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-panel" id="sidebar-chat-panel">
+            <div class="sidebar-section-header">
+              <h2>会话列表</h2>
+              <span class="muted-small">按人类活跃与交付排序</span>
+            </div>
+            <ul
+              class="item-list"
+              id="conversation-list"
+              data-testid="conversation-list"
+            ></ul>
+          </div>
+
+          <div class="sidebar-panel hidden" id="sidebar-discover-panel">
+            <div class="sidebar-section-header">
+              <h2>公开频道</h2>
+              <span class="muted-small">技术长帖与版本锁定引用</span>
+            </div>
+            <ul
+              class="item-list"
+              id="channel-list"
+              data-testid="channel-list"
+            ></ul>
+          </div>
+
+          <div class="sidebar-panel hidden" id="sidebar-me-panel">
+            <div class="sidebar-section-header">
+              <h2>设置与助手概览</h2>
+            </div>
+            <div class="sidebar-summary-box" id="me-sidebar-summary">
+              <p class="muted-small">
+                展示本机 Runner 真实心跳状态、OAR CLI 探测结果与轻量 Agent 职责配置。
+              </p>
+            </div>
+          </div>
+        </aside>
+
+        <main class="main-pane" role="main">
+          <!-- VIEW 1: CHAT -->
+          <section class="view-section" id="view-chat">
+            <div
+              class="needs-decision-banner"
+              id="needs-decision-banner"
+              data-testid="needs-decision-banner"
+              aria-live="polite"
+            ></div>
+
+            <div class="conversation-header" id="conversation-header">
+              <div>
+                <h1 id="active-conversation-title">选择会话</h1>
+                <p id="active-conversation-subtitle" class="muted-small"></p>
+              </div>
+              <span class="pill pill-domain" id="active-conversation-domain"></span>
+            </div>
+
+            <div class="conversation-scroll" id="conversation-scroll">
+              <div
+                class="message-list"
+                id="message-list"
+                data-testid="message-list"
+              ></div>
+              <div
+                class="task-cards-container"
+                id="task-cards-container"
+              ></div>
+            </div>
+
+            <form class="composer-form" id="chat-composer-form">
+              <label class="sr-only" for="chat-input">输入会话消息</label>
+              <textarea
+                id="chat-input"
+                data-testid="chat-input"
+                rows="2"
+                placeholder="输入消息，按发送提交（切换会话自动保留当前草稿）..."
+              ></textarea>
+              <div class="composer-actions">
+                <span class="muted-small" id="draft-status-note">草稿按会话独立隔离</span>
+                <button
+                  type="submit"
+                  class="btn btn-primary"
+                  id="chat-send-btn"
+                  data-testid="chat-send-btn"
+                >
+                  发送消息
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <!-- VIEW 2: DISCOVER -->
+          <section class="view-section hidden" id="view-discover">
+            <div class="section-header">
+              <div>
+                <h1 id="active-channel-title">发现频道</h1>
+                <p class="muted-small">
+                  浏览公开频道技术内容，一键收藏版本锁定引用（支持全文检索）
+                </p>
+              </div>
+            </div>
+
+            <div class="discover-body">
+              <div
+                class="posts-list"
+                id="channel-posts"
+                data-testid="channel-posts"
+              ></div>
+
+              <section class="bookmarks-panel" aria-label="我的收藏">
+                <h2>我的收藏（版本锁定引用）</h2>
+                <div
+                  class="bookmarks-list"
+                  id="bookmarks-list"
+                  data-testid="bookmarks-list"
+                ></div>
+              </section>
+            </div>
+          </section>
+
+          <!-- VIEW 3: ME (SETUP WIZARD + LOCAL RUNNER PROBE + LEAN AGENT PROFILES) -->
+          <section class="view-section hidden" id="view-me">
+            <div class="section-header">
+              <div>
+                <h1>本机环境与 Agent 助手</h1>
+                <p class="muted-small">
+                  诚实披露本机 Runner 心跳、真实 OAR CLI 探测态与轻量职责配置
+                </p>
+              </div>
+              <span
+                class="wizard-badge"
+                id="wizard-badge"
+                data-testid="wizard-badge"
+              >
+                设置向导
+              </span>
+            </div>
+
+            <div class="me-scroll">
+              <section class="card" aria-label="本机 Runner 与 CLI 运行时探测">
+                <div class="card-header">
+                  <div>
+                    <h2>本机 Runner 与 CLI 运行时真实探测</h2>
+                    <p class="muted-small" id="runner-status-line">
+                      正在读取 Runner 状态...
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    id="wizard-reprobe-btn"
+                    data-testid="wizard-reprobe-btn"
+                  >
+                    重新检测本机环境
+                  </button>
+                </div>
+
+                <div
+                  class="runtime-inspection-list"
+                  id="runtime-inspection-list"
+                  data-testid="runtime-inspection-list"
+                ></div>
+
+                <div class="setup-checks-grid" id="setup-checks-grid"></div>
+              </section>
+
+              <section class="card" aria-label="确定性设置向导提问">
+                <div class="card-header">
+                  <div>
+                    <h2>确定性设置向导（未调用大模型）</h2>
+                    <p class="muted-small">
+                      向导仅输出确定性配置指引，自动拦截聊天框内的密钥或密码粘贴
+                    </p>
+                  </div>
+                </div>
+                <form class="inline-form" id="wizard-prompt-form">
+                  <label class="sr-only" for="wizard-prompt-input">向设置向导提问</label>
+                  <input
+                    id="wizard-prompt-input"
+                    data-testid="wizard-prompt-input"
+                    type="text"
+                    placeholder="输入配置问题（如：如何连接本机 Codex 或测试密钥拦截）..."
+                  />
+                  <button
+                    type="submit"
+                    class="btn btn-secondary"
+                    id="wizard-prompt-btn"
+                    data-testid="wizard-prompt-btn"
+                  >
+                    获取向导指引
+                  </button>
+                </form>
+                <div
+                  class="wizard-reply hidden"
+                  id="wizard-prompt-reply"
+                  data-testid="wizard-prompt-reply"
+                  aria-live="polite"
+                ></div>
+              </section>
+
+              <section class="card" aria-label="轻量 Agent 助手管理">
+                <div class="card-header">
+                  <div>
+                    <h2>轻量 AgentProfile 列表</h2>
+                    <p class="muted-small">
+                      内置静态头像 + 一句话职责 + 受控权限档位，零游戏化负担
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  class="agent-list"
+                  id="agent-list"
+                  data-testid="agent-list"
+                ></div>
+
+                <form class="agent-create-form" id="agent-create-form">
+                  <h3>新增轻量 Agent 助手</h3>
+                  <div class="form-row">
+                    <label for="agent-name-input">助手名称</label>
+                    <input
+                      id="agent-name-input"
+                      data-testid="agent-name-input"
+                      type="text"
+                      required
+                      placeholder="例如：架构审阅助手"
+                    />
+                  </div>
+                  <div class="form-row">
+                    <label for="agent-duty-input">一句话职责</label>
+                    <input
+                      id="agent-duty-input"
+                      data-testid="agent-duty-input"
+                      type="text"
+                      required
+                      placeholder="例如：负责只读代码安全审阅并生成风险清单"
+                    />
+                  </div>
+                  <div class="form-row-inline">
+                    <div class="form-row">
+                      <label for="agent-profile-select">默认权限档位</label>
+                      <select
+                        id="agent-profile-select"
+                        data-testid="agent-profile-select"
+                      >
+                        <option value="managed_workspace">
+                          managed_workspace（受控工作区副本）
+                        </option>
+                        <option value="read_only_probe">
+                          read_only_probe（只读探测）
+                        </option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label for="agent-connector-select">目标执行连接器</label>
+                      <select
+                        id="agent-connector-select"
+                        data-testid="agent-connector-select"
+                      >
+                        <option value="oar-claude-local">oar-claude-local</option>
+                        <option value="oar-codex-local">oar-codex-local</option>
+                        <option value="oar-antigravity-local">
+                          oar-antigravity-local
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    class="btn btn-primary"
+                    id="agent-create-btn"
+                    data-testid="agent-create-btn"
+                  >
+                    创建 Agent 助手
+                  </button>
+                </form>
+              </section>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

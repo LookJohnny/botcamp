@@ -13,7 +13,9 @@
     }
   },
   "dependencies": {
-    "@botcamp/contracts": "workspace:*"
+    "@botcamp/agent-adapter": "workspace:*",
+    "@botcamp/contracts": "workspace:*",
+    "@botcamp/provider-clients": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

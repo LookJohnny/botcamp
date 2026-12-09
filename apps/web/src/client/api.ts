@@ -1,0 +1,1347 @@
+import type {
+  AccountExportBundle,
+  ActorGatekeeperPatchInput,
+  ActorView,
+  AiProvidersResponse,
+  ArtifactAnnotationItem,
+  BillingEntitlementsResponse,
+  BotEngineKind,
+  BotMemoryRuleKind,
+  BotPlaybookRuleCreateResponse,
+  BotPlaybookRuleDeleteResponse,
+  BotPlaybookView,
+  BotScenarioTemplateView,
+  BotScheduleCadenceKind,
+  BotSchedulePrecheckMode,
+  BotScheduleStatus,
+  BotScheduleTestRunResponse,
+  BotScheduleView,
+  BotSelfTestResult,
+  CampActivityKind,
+  CampDispatchDemoResult,
+  CampEscalationResolveResponse,
+  CampFeaturedHostView,
+  CampHarvestCollectAllResult,
+  CampHarvestCollectResult,
+  CampMorningBriefingClaimResult,
+  CampMorningBriefingView,
+  CampOverviewView,
+  CampVillagerCustomizationCatalog,
+  CampVisitGreetResult,
+  CampVisitOverviewView,
+  CampZoneId,
+  CircleDetailView,
+  CircleMineralTone,
+  CirclePairingView,
+  CircleSummaryView,
+  CloudLlmProtocol,
+  CloudProviderTestResult,
+  CloudProviderView,
+  CollabExecutionMode,
+  ConnectorCapabilitiesMatrixResponse,
+  ContentModality,
+  CreateCircleRequest,
+  DistributionFeedbackKind,
+  DistributionMilestoneNotice,
+  FeedPaginationAction,
+  MessageAttachment,
+  MessageView,
+  OarRuntimeFamily,
+  OnboardingActionKind,
+  OnboardingStateView,
+  PlatformGlobalSearchResult,
+  PlatformPermissionProfile,
+  PlatformRunnerControlResponse,
+  PlatformRunnerStatus,
+  PlatformSearchScope,
+  PlatformThreadBotMode,
+  PlatformThreadCollabMode,
+  PlatformUploadView,
+  PostArtifact,
+  ProfileListItem,
+  ReactionSummary,
+  RunnerControlAction,
+  RunnerPairExchangeResult,
+  RunnerPairIntentCreated,
+  RunnerPairIntentView,
+  ScreeningSessionCountsView,
+  ScreeningSessionStatus,
+  ScreeningSessionView,
+  SlashCommandSpec,
+  SocialCommentView,
+  SocialFeedTab,
+  SocialPostCategory,
+  SocialPostScreeningInput,
+  SocialPostView,
+  SocialProfileDetail,
+  SwitchableAccount,
+  TaskToBotPromoteMode,
+  TaskToBotPromoteResponse,
+  TemplateInstantiateResponse,
+  TemplatePreviewResponse,
+  ThreadSummary,
+  VillagerAvatarSpec,
+  WorkspaceTask,
+  WorkspaceTaskReview,
+} from "./types.js";
+
+const SESSION_TOKEN_KEY = "botcamp_v08_session_token";
+const SESSION_HANDLE_KEY = "botcamp_v08_actor_handle";
+
+export function getStoredSessionToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSession(token: string, handle: string): void {
+  try {
+    window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    window.sessionStorage.setItem(SESSION_HANDLE_KEY, handle);
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
+export function clearStoredSession(): void {
+  try {
+    window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    window.sessionStorage.removeItem(SESSION_HANDLE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function buildUploadRawUrl(rawUrl: string): string {
+  const token = getStoredSessionToken();
+  if (!token) {
+    return rawUrl;
+  }
+  const sep = rawUrl.includes("?") ? "&" : "?";
+  return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
+}
+
+async function apiRequest<T>(
+  path: string,
+  options?: {
+    readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
+    readonly body?: unknown;
+    readonly skipAuth?: boolean;
+  },
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options?.body !== undefined) {
+    headers["content-type"] = "application/json";
+  }
+  if (!options?.skipAuth) {
+    const token = getStoredSessionToken();
+    if (token) {
+      headers["authorization"] = `Bearer ${token}`;
+    }
+  }
+
+  const response = await fetch(path, {
+    method: options?.method ?? "GET",
+    headers,
+    ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  });
+
+  const text = await response.text();
+  const parsed = text.trim().length > 0 ? (JSON.parse(text) as unknown) : {};
+  if (!response.ok) {
+    const errObj =
+      parsed !== null &&
+      typeof parsed === "object" &&
+      "error" in parsed &&
+      typeof (parsed as { error?: { message?: unknown } }).error?.message ===
+        "string"
+        ? (parsed as { error: { message: string } }).error.message
+        : `请求失败 (${String(response.status)})`;
+    throw new Error(errObj);
+  }
+  return parsed as T;
+}
+
+export const platformApi = {
+  // ─── Auth & Multi-Account ────────────────────────────────────────────────
+  listAccounts(): Promise<{
+    readonly humans: readonly SwitchableAccount[];
+    readonly bots: readonly SwitchableAccount[];
+    readonly items: readonly SwitchableAccount[];
+  }> {
+    return apiRequest("/v1/platform/auth/accounts", { skipAuth: true });
+  },
+
+  login(params: {
+    readonly handle: string;
+    readonly password?: string;
+  }): Promise<{ readonly session_token: string; readonly actor: ActorView }> {
+    return apiRequest("/v1/platform/auth/login", {
+      method: "POST",
+      body: params,
+      skipAuth: true,
+    });
+  },
+
+  register(params: {
+    readonly handle: string;
+    readonly display_name: string;
+    readonly password?: string;
+    readonly bio?: string;
+    readonly role_title?: string;
+    readonly avatar_emoji?: string;
+    readonly avatar_hue?: number;
+  }): Promise<{ readonly session_token: string; readonly actor: ActorView }> {
+    return apiRequest("/v1/platform/auth/register", {
+      method: "POST",
+      body: params,
+      skipAuth: true,
+    });
+  },
+
+  getMe(): Promise<{ readonly actor: ActorView }> {
+    return apiRequest("/v1/platform/auth/me");
+  },
+
+  updateMe(patch: {
+    readonly display_name?: string;
+    readonly bio?: string;
+    readonly role_title?: string;
+    readonly avatar_emoji?: string;
+    readonly avatar_hue?: number;
+    readonly gatekeeper?: ActorGatekeeperPatchInput | null;
+  }): Promise<{ readonly actor: ActorView }> {
+    return apiRequest("/v1/platform/profiles/me", { method: "PATCH", body: patch });
+  },
+
+  // ─── Profiles & Social Graph ─────────────────────────────────────────────
+  listProfiles(params?: {
+    readonly kind?: "all" | "human" | "bot";
+    readonly q?: string;
+  }): Promise<{ readonly items: readonly ProfileListItem[] }> {
+    const query = new URLSearchParams();
+    if (params?.kind) query.set("kind", params.kind);
+    if (params?.q) query.set("q", params.q);
+    const qs = query.toString();
+    return apiRequest(`/v1/platform/profiles${qs ? `?${qs}` : ""}`);
+  },
+
+  getProfile(handle: string): Promise<SocialProfileDetail> {
+    return apiRequest(`/v1/platform/profiles/${encodeURIComponent(handle)}`);
+  },
+
+  follow(handle: string): Promise<{
+    readonly handle: string;
+    readonly is_following: boolean;
+    readonly followers_count: number;
+  }> {
+    return apiRequest(
+      `/v1/platform/profiles/${encodeURIComponent(handle)}/follow`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  unfollow(handle: string): Promise<{
+    readonly handle: string;
+    readonly is_following: boolean;
+    readonly followers_count: number;
+  }> {
+    return apiRequest(
+      `/v1/platform/profiles/${encodeURIComponent(handle)}/unfollow`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  // ─── IM Threads & Messages ───────────────────────────────────────────────
+  listThreads(): Promise<{ readonly items: readonly ThreadSummary[] }> {
+    return apiRequest("/v1/platform/im/threads");
+  },
+
+  openDirectThread(
+    targetHandle: string,
+  ): Promise<{ readonly thread: ThreadSummary; readonly created: boolean }> {
+    return apiRequest("/v1/platform/im/threads", {
+      method: "POST",
+      body: { thread_kind: "direct", target_handle: targetHandle },
+    });
+  },
+
+  createGroupThread(params: {
+    readonly title: string;
+    readonly description?: string;
+    readonly member_handles: readonly string[];
+    readonly workspace_label?: string;
+    readonly source_project_dir?: string | null;
+    readonly avatar_emoji?: string;
+  }): Promise<{
+    readonly thread: ThreadSummary;
+    readonly created: boolean;
+  }> {
+    return apiRequest("/v1/platform/im/threads", {
+      method: "POST",
+      body: { thread_kind: "group", ...params },
+    });
+  },
+
+  createChannelThread(params: {
+    readonly title: string;
+    readonly handle?: string;
+    readonly description?: string;
+    readonly avatar_emoji?: string;
+  }): Promise<{ readonly thread: ThreadSummary; readonly created: boolean }> {
+    return apiRequest("/v1/platform/im/threads", {
+      method: "POST",
+      body: { thread_kind: "channel", is_public: true, ...params },
+    });
+  },
+
+  updateThreadPrefs(
+    threadId: string,
+    patch: {
+      readonly pinned?: boolean;
+      readonly muted?: boolean;
+      readonly bot_mode?: PlatformThreadBotMode;
+      readonly collab_mode?: PlatformThreadCollabMode;
+      readonly reviewer_bot_handle?: string | null;
+      readonly source_project_dir?: string | null;
+    },
+  ): Promise<{ readonly thread: ThreadSummary }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}`,
+      { method: "PATCH", body: patch },
+    );
+  },
+
+  updateThreadBotMode(
+    threadId: string,
+    botMode: PlatformThreadBotMode,
+  ): Promise<{ readonly thread: ThreadSummary }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}`,
+      { method: "PATCH", body: { bot_mode: botMode } },
+    );
+  },
+
+  updateThreadCollabMode(
+    threadId: string,
+    collabMode: PlatformThreadCollabMode,
+    reviewerBotHandle?: string | null,
+  ): Promise<{ readonly thread: ThreadSummary }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}`,
+      {
+        method: "PATCH",
+        body: {
+          collab_mode: collabMode,
+          ...(reviewerBotHandle !== undefined
+            ? { reviewer_bot_handle: reviewerBotHandle }
+            : {}),
+        },
+      },
+    );
+  },
+
+  updateThreadProjectDir(
+    threadId: string,
+    sourceProjectDir: string | null,
+  ): Promise<{ readonly thread: ThreadSummary }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}`,
+      { method: "PATCH", body: { source_project_dir: sourceProjectDir } },
+    );
+  },
+
+  addMembers(
+    threadId: string,
+    handles: readonly string[],
+  ): Promise<{
+    readonly thread: ThreadSummary;
+    readonly added_handles: readonly string[];
+  }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/members`,
+      { method: "POST", body: { handles } },
+    );
+  },
+
+  listMessages(threadId: string): Promise<{
+    readonly thread: ThreadSummary;
+    readonly messages: readonly MessageView[];
+    readonly tasks: readonly WorkspaceTask[];
+  }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/messages`,
+    );
+  },
+
+  sendMessage(
+    threadId: string,
+    params: {
+      readonly body: string;
+      readonly reply_to_message_id?: string;
+      readonly attachments?: readonly MessageAttachment[];
+      readonly client_message_id?: string;
+      readonly collab_execution_mode?: CollabExecutionMode;
+    },
+  ): Promise<{ readonly message: MessageView; readonly deduplicated: boolean }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/messages`,
+      { method: "POST", body: params },
+    );
+  },
+
+  reactMessage(
+    messageId: string,
+    emoji: string,
+  ): Promise<{
+    readonly message_id: string;
+    readonly reactions: readonly ReactionSummary[];
+  }> {
+    return apiRequest(
+      `/v1/platform/im/messages/${encodeURIComponent(messageId)}/react`,
+      { method: "POST", body: { emoji } },
+    );
+  },
+
+  stopMessage(messageId: string): Promise<{
+    readonly stopped?: boolean;
+    readonly stop_requested?: boolean;
+    readonly message?: MessageView | null;
+    readonly task?: WorkspaceTask | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/im/messages/${encodeURIComponent(messageId)}/stop`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  markRead(threadId: string): Promise<{
+    readonly thread_id: string;
+    readonly last_read_seq: number;
+    readonly unread_count: number;
+  }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/read`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  sendTyping(threadId: string, isTyping = true): Promise<unknown> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/typing`,
+      { method: "POST", body: { is_typing: isTyping } },
+    );
+  },
+
+  // ─── Step N3: Uploads, Global Search, Edit/Retract/Pin & Saved Messages ───
+  uploadFile(params: {
+    readonly filename: string;
+    readonly mime_type?: string;
+    readonly content_base64: string;
+    readonly thread_id?: string | null;
+  }): Promise<{ readonly upload: PlatformUploadView }> {
+    return apiRequest("/v1/platform/uploads", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  searchPlatform(params: {
+    readonly q: string;
+    readonly scope?: PlatformSearchScope;
+    readonly thread_id?: string;
+    readonly limit?: number;
+  }): Promise<PlatformGlobalSearchResult> {
+    const query = new URLSearchParams();
+    query.set("q", params.q);
+    if (params.scope) query.set("scope", params.scope);
+    if (params.thread_id) query.set("thread_id", params.thread_id);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    return apiRequest(`/v1/platform/search?${query.toString()}`);
+  },
+
+  editMessage(
+    messageId: string,
+    body: string,
+  ): Promise<{ readonly message: MessageView; readonly thread: ThreadSummary }> {
+    return apiRequest(
+      `/v1/platform/im/messages/${encodeURIComponent(messageId)}`,
+      { method: "PATCH", body: { body } },
+    );
+  },
+
+  retractMessage(messageId: string): Promise<{
+    readonly message: MessageView;
+    readonly thread: ThreadSummary;
+    readonly unpinned: boolean;
+    readonly deleted_upload_ids: readonly string[];
+  }> {
+    return apiRequest(
+      `/v1/platform/im/messages/${encodeURIComponent(messageId)}/retract`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  pinThreadMessage(
+    threadId: string,
+    messageId: string | null,
+  ): Promise<{
+    readonly thread: ThreadSummary;
+    readonly pinned_message: ThreadSummary["pinned_message"];
+  }> {
+    return apiRequest(
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/pin-message`,
+      { method: "POST", body: { message_id: messageId } },
+    );
+  },
+
+  collectToSaved(params: {
+    readonly message_id?: string;
+    readonly post_id?: string;
+    readonly note?: string;
+  }): Promise<{ readonly thread: ThreadSummary; readonly message: MessageView }> {
+    return apiRequest("/v1/platform/im/saved/collect", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  // ─── Social Plaza, Sovereign Discovery Stream & Autonomous Circles ───────
+  getSocialFeed(params?: {
+    readonly tab?: SocialFeedTab;
+    readonly tag?: string;
+    readonly category?: SocialPostCategory;
+    readonly q?: string;
+    readonly circle_id?: string;
+    readonly modality?: ContentModality | "actionable";
+    readonly geo_city?: string;
+    readonly action?: FeedPaginationAction;
+    readonly bookmarked?: boolean;
+    readonly limit?: number;
+  }): Promise<{
+    readonly tab: SocialFeedTab;
+    readonly tag: string | null;
+    readonly category?: SocialPostCategory | null;
+    readonly available_tags: readonly string[];
+    readonly items: readonly SocialPostView[];
+    readonly has_more?: boolean;
+    readonly notifications?: readonly DistributionMilestoneNotice[];
+  }> {
+    const query = new URLSearchParams();
+    if (params?.tab) query.set("tab", params.tab);
+    if (params?.tag) query.set("tag", params.tag);
+    if (params?.category) query.set("category", params.category);
+    if (params?.q) query.set("q", params.q);
+    if (params?.circle_id) query.set("circle_id", params.circle_id);
+    if (params?.modality) query.set("modality", params.modality);
+    if (params?.geo_city) query.set("geo_city", params.geo_city);
+    if (params?.action) query.set("action", params.action);
+    if (params?.bookmarked) query.set("bookmarked", "true");
+    if (params?.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return apiRequest(`/v1/platform/social/feed${qs ? `?${qs}` : ""}`);
+  },
+
+  createPost(params: {
+    readonly title?: string;
+    readonly body: string;
+    readonly post_category?: SocialPostCategory;
+    readonly channel_thread_id?: string | null;
+    readonly circle_id?: string | null;
+    readonly allow_agent_assist?: boolean;
+    readonly tags?: readonly string[];
+    readonly artifact?: PostArtifact | null;
+    readonly screening?: SocialPostScreeningInput | null;
+  }): Promise<{ readonly post: SocialPostView }> {
+    return apiRequest("/v1/platform/social/posts", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  recordPostFeedback(
+    postId: string,
+    params: { readonly kind: DistributionFeedbackKind },
+  ): Promise<{ readonly ok: boolean; readonly score: number }> {
+    return apiRequest(
+      `/v1/platform/social/posts/${encodeURIComponent(postId)}/feedback`,
+      { method: "POST", body: params },
+    );
+  },
+
+  listCircles(params?: {
+    readonly q?: string;
+    readonly geo_city?: string;
+    readonly joined_only?: boolean;
+  }): Promise<{
+    readonly joined: readonly CircleSummaryView[];
+    readonly discover: readonly CircleSummaryView[];
+    readonly total: number;
+  }> {
+    const query = new URLSearchParams();
+    if (params?.q) query.set("q", params.q);
+    if (params?.geo_city) query.set("geo_city", params.geo_city);
+    if (params?.joined_only) query.set("joined_only", "true");
+    const qs = query.toString();
+    return apiRequest(`/v1/platform/circles${qs ? `?${qs}` : ""}`);
+  },
+
+  createCircle(
+    params: CreateCircleRequest,
+  ): Promise<{ readonly circle: CircleSummaryView }> {
+    return apiRequest("/v1/platform/circles", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  getCircleDetail(
+    circleId: string,
+    params?: {
+      readonly modality?: "all" | ContentModality;
+      readonly sort?: "editorial" | "latest";
+    },
+  ): Promise<CircleDetailView> {
+    const query = new URLSearchParams();
+    if (params?.modality && params.modality !== "all") {
+      query.set("modality", params.modality);
+    }
+    if (params?.sort) query.set("sort", params.sort);
+    const qs = query.toString();
+    return apiRequest(
+      `/v1/platform/circles/${encodeURIComponent(circleId)}${qs ? `?${qs}` : ""}`,
+    );
+  },
+
+  joinCircle(
+    circleId: string,
+  ): Promise<{ readonly circle: CircleSummaryView; readonly joined: boolean }> {
+    return apiRequest(
+      `/v1/platform/circles/${encodeURIComponent(circleId)}/join`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  leaveCircle(
+    circleId: string,
+  ): Promise<{ readonly circle: CircleSummaryView; readonly joined: boolean }> {
+    return apiRequest(
+      `/v1/platform/circles/${encodeURIComponent(circleId)}/leave`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  updateCircleSteward(
+    circleId: string,
+    patch: {
+      readonly manifesto?: string;
+      readonly steward_rules_zh?: string;
+      readonly mineral_tone?: CircleMineralTone;
+    },
+  ): Promise<{ readonly circle: CircleSummaryView }> {
+    return apiRequest(
+      `/v1/platform/circles/${encodeURIComponent(circleId)}/steward`,
+      { method: "PATCH", body: patch },
+    );
+  },
+
+  toggleCircleEssence(
+    circleId: string,
+    postId: string,
+    patch?: {
+      readonly is_essence?: boolean;
+      readonly is_pinned?: boolean;
+    },
+  ): Promise<{ readonly post: SocialPostView; readonly circle: CircleSummaryView }> {
+    return apiRequest(
+      `/v1/platform/circles/${encodeURIComponent(circleId)}/essence/${encodeURIComponent(postId)}`,
+      { method: "POST", body: patch ?? {} },
+    );
+  },
+
+  connectCirclePairing(
+    circleId: string,
+    pairingId: string,
+  ): Promise<{
+    readonly pairing: CirclePairingView;
+    readonly session: ScreeningSessionView | null;
+    readonly thread: ThreadSummary;
+  }> {
+    return apiRequest(
+      `/v1/platform/circles/${encodeURIComponent(circleId)}/pairings/${encodeURIComponent(pairingId)}/connect`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  inquirePost(
+    postId: string,
+    params?: { readonly initial_message?: string },
+  ): Promise<{
+    readonly session: ScreeningSessionView | null;
+    readonly thread: ThreadSummary;
+    readonly created: boolean;
+  }> {
+    return apiRequest(
+      `/v1/platform/social/posts/${encodeURIComponent(postId)}/inquire`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  inquireProfile(
+    handle: string,
+    params?: { readonly initial_message?: string },
+  ): Promise<{
+    readonly session: ScreeningSessionView | null;
+    readonly thread: ThreadSummary;
+    readonly created: boolean;
+  }> {
+    return apiRequest(
+      `/v1/platform/profiles/${encodeURIComponent(handle)}/inquire`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  // ─── Step U1 & U2: AI Semantic Screening, Human Takeover & Onboarding ───
+  listScreeningSessions(params?: {
+    readonly role?: "host" | "applicant" | "all";
+    readonly status?: ScreeningSessionStatus | "all";
+  }): Promise<{
+    readonly items: readonly ScreeningSessionView[];
+    readonly counts: ScreeningSessionCountsView;
+    readonly total: number;
+    readonly matched_count: number;
+    readonly borderline_count: number;
+    readonly mismatched_count: number;
+    readonly collecting_count: number;
+    readonly handed_off_count: number;
+    readonly declined_count: number;
+  }> {
+    const query = new URLSearchParams();
+    if (params?.role) query.set("role", params.role);
+    if (params?.status) query.set("status", params.status);
+    const qs = query.toString();
+    return apiRequest(`/v1/platform/screening/sessions${qs ? `?${qs}` : ""}`);
+  },
+
+  getScreeningSession(
+    sessionId: string,
+  ): Promise<{ readonly session: ScreeningSessionView }> {
+    return apiRequest(
+      `/v1/platform/screening/sessions/${encodeURIComponent(sessionId)}`,
+    );
+  },
+
+  takeoverScreeningSession(
+    sessionId: string,
+    params?: { readonly greeting_message?: string },
+  ): Promise<{
+    readonly session: ScreeningSessionView;
+    readonly thread: ThreadSummary;
+  }> {
+    return apiRequest(
+      `/v1/platform/screening/sessions/${encodeURIComponent(sessionId)}/takeover`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  declineScreeningSession(
+    sessionId: string,
+    params?: { readonly polite_note?: string },
+  ): Promise<{
+    readonly session: ScreeningSessionView;
+    readonly thread: ThreadSummary;
+  }> {
+    return apiRequest(
+      `/v1/platform/screening/sessions/${encodeURIComponent(sessionId)}/decline`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  listBotTemplates(): Promise<{
+    readonly items: readonly BotScenarioTemplateView[];
+    readonly templates: readonly BotScenarioTemplateView[];
+  }> {
+    return apiRequest("/v1/platform/bots/templates");
+  },
+
+  getOnboardingState(): Promise<OnboardingStateView> {
+    return apiRequest("/v1/platform/onboarding/state");
+  },
+
+  runOnboardingAction(action: OnboardingActionKind): Promise<{
+    readonly state: OnboardingStateView;
+    readonly thread: ThreadSummary;
+    readonly messages: readonly MessageView[];
+  }> {
+    return apiRequest("/v1/platform/onboarding/action", {
+      method: "POST",
+      body: { action },
+    });
+  },
+
+  reactPost(
+    postId: string,
+    emoji: string,
+  ): Promise<{
+    readonly post_id: string;
+    readonly reactions: readonly ReactionSummary[];
+    readonly total_reactions: number;
+  }> {
+    return apiRequest(
+      `/v1/platform/social/posts/${encodeURIComponent(postId)}/react`,
+      { method: "POST", body: { emoji } },
+    );
+  },
+
+  bookmarkPost(
+    postId: string,
+  ): Promise<{ readonly post_id: string; readonly bookmarked: boolean }> {
+    return apiRequest(
+      `/v1/platform/social/posts/${encodeURIComponent(postId)}/bookmark`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  listComments(
+    postId: string,
+  ): Promise<{
+    readonly post_id: string;
+    readonly items: readonly SocialCommentView[];
+  }> {
+    return apiRequest(
+      `/v1/platform/social/posts/${encodeURIComponent(postId)}/comments`,
+    );
+  },
+
+  createComment(
+    postId: string,
+    params: { readonly body: string; readonly parent_comment_id?: string },
+  ): Promise<{ readonly comment: SocialCommentView }> {
+    return apiRequest(
+      `/v1/platform/social/posts/${encodeURIComponent(postId)}/comments`,
+      { method: "POST", body: params },
+    );
+  },
+
+  forwardPost(
+    postId: string,
+    params: {
+      readonly thread_id?: string;
+      readonly target_handle?: string;
+      readonly comment_body?: string;
+    },
+  ): Promise<{
+    readonly thread_id: string;
+    readonly message: MessageView;
+    readonly post: SocialPostView;
+  }> {
+    return apiRequest(
+      `/v1/platform/social/posts/${encodeURIComponent(postId)}/forward`,
+      { method: "POST", body: params },
+    );
+  },
+
+  // ─── Workspace Tasks & Artifacts ─────────────────────────────────────────
+  listWorkspaceTasks(): Promise<{
+    readonly items: readonly WorkspaceTask[];
+    readonly pending_decision_count: number;
+  }> {
+    return apiRequest("/v1/platform/workspace/tasks");
+  },
+
+  getWorkspaceTask(taskId: string): Promise<{ readonly task: WorkspaceTask }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}`,
+    );
+  },
+
+  approveTask(
+    taskId: string,
+    options?: { readonly require_disk_apply?: boolean },
+  ): Promise<{
+    readonly task: WorkspaceTask;
+    readonly disk_apply_queued?: boolean;
+    readonly apply_job_id?: string | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/approve`,
+      { method: "POST", body: options ?? {} },
+    );
+  },
+
+  rollbackTask(taskId: string): Promise<{
+    readonly task: WorkspaceTask;
+    readonly rollback_job_id?: string | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/rollback`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  reviseTask(
+    taskId: string,
+    feedbackOrParams:
+      | string
+      | {
+          readonly feedback?: string;
+          readonly annotations?: readonly ArtifactAnnotationItem[];
+        },
+  ): Promise<{
+    readonly task: WorkspaceTask;
+    readonly revision_message?: MessageView | null;
+  }> {
+    const body =
+      typeof feedbackOrParams === "string"
+        ? { feedback: feedbackOrParams }
+        : feedbackOrParams;
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/revise`,
+      { method: "POST", body },
+    );
+  },
+
+  stopTask(taskId: string): Promise<{
+    readonly task: WorkspaceTask;
+    readonly stopped_immediately?: boolean;
+    readonly stop_requested?: boolean;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/stop`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  handoffTaskForReview(
+    taskId: string,
+    params?: {
+      readonly reviewer_bot_handle?: string;
+      readonly instructions?: string;
+    },
+  ): Promise<{
+    readonly task: WorkspaceTask;
+    readonly review: WorkspaceTaskReview;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/handoff`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  acceptTask(taskId: string): Promise<{ readonly task: WorkspaceTask }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/accept`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  selectTaskVariant(
+    taskId: string,
+    input: { readonly variant_id: string; readonly accept?: boolean },
+  ): Promise<{ readonly task: WorkspaceTask }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/select-variant`,
+      { method: "POST", body: input },
+    );
+  },
+
+  publishTaskToFeed(
+    taskId: string,
+    params?: {
+      readonly title?: string;
+      readonly body?: string;
+      readonly channel_thread_id?: string | null;
+      readonly tags?: readonly string[];
+      readonly allow_template_reuse?: boolean;
+    },
+  ): Promise<{ readonly post: SocialPostView; readonly task: WorkspaceTask }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/publish-to-feed`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  promoteTaskToBot(
+    taskId: string,
+    params?: {
+      readonly mode?: TaskToBotPromoteMode;
+      readonly display_name?: string;
+      readonly trigger_hint?: string;
+    },
+  ): Promise<TaskToBotPromoteResponse> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/promote-to-bot`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  // ─── AI Providers & Custom Bots ──────────────────────────────────────────
+  getAiProviders(): Promise<AiProvidersResponse> {
+    return apiRequest("/v1/platform/ai/providers");
+  },
+
+  createAiProvider(params: {
+    readonly display_name: string;
+    readonly protocol: CloudLlmProtocol;
+    readonly base_url: string;
+    readonly default_model: string;
+    readonly api_key?: string;
+  }): Promise<{ readonly provider: CloudProviderView }> {
+    return apiRequest("/v1/platform/ai/providers", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  updateAiProvider(
+    providerId: string,
+    patch: {
+      readonly display_name?: string;
+      readonly protocol?: CloudLlmProtocol;
+      readonly base_url?: string;
+      readonly default_model?: string;
+      readonly api_key?: string | null;
+    },
+  ): Promise<{ readonly provider: CloudProviderView }> {
+    return apiRequest(
+      `/v1/platform/ai/providers/${encodeURIComponent(providerId)}`,
+      { method: "PATCH", body: patch },
+    );
+  },
+
+  deleteAiProvider(providerId: string): Promise<{ readonly deleted: boolean }> {
+    return apiRequest(
+      `/v1/platform/ai/providers/${encodeURIComponent(providerId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  // ─── Step N4: Runner Physical Control Center & Provider/Bot Self-Test ───
+  getRunnerStatus(): Promise<PlatformRunnerStatus> {
+    return apiRequest("/v1/platform/runner/status");
+  },
+
+  controlRunner(
+    action: RunnerControlAction,
+    reason?: string,
+  ): Promise<PlatformRunnerControlResponse> {
+    return apiRequest("/v1/platform/runner/control", {
+      method: "POST",
+      body: { action, ...(reason ? { reason } : {}) },
+    });
+  },
+
+  testAiProvider(
+    providerId: string | null,
+    overrides?: {
+      readonly protocol?: CloudLlmProtocol;
+      readonly base_url?: string;
+      readonly default_model?: string;
+      readonly api_key?: string;
+    },
+  ): Promise<CloudProviderTestResult> {
+    const path = providerId
+      ? `/v1/platform/ai/providers/${encodeURIComponent(providerId)}/test`
+      : "/v1/platform/ai/providers/test";
+    return apiRequest(path, {
+      method: "POST",
+      body: overrides ?? {},
+    });
+  },
+
+  testBot(handle: string): Promise<BotSelfTestResult> {
+    return apiRequest(
+      `/v1/platform/bots/${encodeURIComponent(handle)}/test`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  createBot(params: {
+    readonly handle?: string;
+    readonly display_name: string;
+    readonly bio?: string;
+    readonly role_title?: string;
+    readonly avatar_hue?: number;
+    readonly avatar_emoji?: string;
+    readonly template_id?: string | null;
+    readonly ask_questions?: string;
+    readonly reject_rules?: string;
+    readonly system_prompt?: string;
+    readonly bot_engine?: BotEngineKind | "auto";
+    readonly oar_runtime_family?: OarRuntimeFamily | null;
+    readonly cloud_provider_id?: string | null;
+    readonly cloud_model?: string | null;
+    readonly default_permission_profile?: PlatformPermissionProfile;
+    readonly slash_commands?: readonly SlashCommandSpec[];
+    readonly villager_prompt?: string;
+    readonly villager?: Partial<VillagerAvatarSpec>;
+  }): Promise<{ readonly bot: ActorView }> {
+    return apiRequest("/v1/platform/bots", { method: "POST", body: params });
+  },
+
+  // ─── Step C2: Cozy Camp Village Island, Villager Customizer & Harvests ───
+  getCampOverview(threadId?: string | null): Promise<CampOverviewView> {
+    const query = new URLSearchParams();
+    if (threadId && threadId.trim().length > 0) {
+      query.set("thread_id", threadId.trim());
+    }
+    const qs = query.toString();
+    return apiRequest(`/v1/platform/camp/overview${qs ? `?${qs}` : ""}`);
+  },
+
+  generateCampAvatar(params: {
+    readonly prompt: string;
+    readonly display_name?: string;
+    readonly template_id?: string | null;
+    readonly seed_key?: string;
+  }): Promise<{
+    readonly villager: VillagerAvatarSpec;
+    readonly spec: VillagerAvatarSpec;
+    readonly catalog: CampVillagerCustomizationCatalog;
+  }> {
+    return apiRequest("/v1/platform/camp/avatar/generate", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  updateBotVillager(
+    handle: string,
+    params: {
+      readonly prompt?: string;
+      readonly patch?: Partial<VillagerAvatarSpec>;
+    },
+  ): Promise<{ readonly bot: ActorView; readonly villager: VillagerAvatarSpec }> {
+    return apiRequest(
+      `/v1/platform/bots/${encodeURIComponent(handle)}/villager`,
+      { method: "PATCH", body: params },
+    );
+  },
+
+  dispatchCampDemo(params: {
+    readonly bot_handle: string;
+    readonly zone?: CampZoneId;
+    readonly activity_kind?: Exclude<CampActivityKind, "idle" | "celebrating">;
+  }): Promise<CampDispatchDemoResult> {
+    return apiRequest("/v1/platform/camp/dispatch-demo", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  collectCampHarvest(harvestId: string): Promise<CampHarvestCollectResult> {
+    return apiRequest(
+      `/v1/platform/camp/harvests/${encodeURIComponent(harvestId)}/collect`,
+      { method: "POST", body: {} },
+    );
+  },
+
+  collectAllCampHarvests(): Promise<CampHarvestCollectAllResult> {
+    return apiRequest("/v1/platform/camp/harvests/collect-all", {
+      method: "POST",
+      body: {},
+    });
+  },
+
+  // ─── v1.3 Retention Flywheel: Playbook, Escalations, Morning Briefing & Visit Mode ───
+  getBotPlaybook(handle: string): Promise<BotPlaybookView> {
+    return apiRequest(
+      `/v1/platform/bots/${encodeURIComponent(handle)}/playbook`,
+    );
+  },
+
+  addBotPlaybookRule(
+    handle: string,
+    params: {
+      readonly rule_kind: BotMemoryRuleKind;
+      readonly rule_text: string;
+      readonly source_session_id?: string | null;
+    },
+  ): Promise<BotPlaybookRuleCreateResponse> {
+    return apiRequest(
+      `/v1/platform/bots/${encodeURIComponent(handle)}/playbook/rules`,
+      { method: "POST", body: params },
+    );
+  },
+
+  deleteBotPlaybookRule(
+    handle: string,
+    memoryId: string,
+  ): Promise<BotPlaybookRuleDeleteResponse> {
+    return apiRequest(
+      `/v1/platform/bots/${encodeURIComponent(handle)}/playbook/rules/${encodeURIComponent(memoryId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  resolveCampEscalation(
+    escalationId: string,
+    params: {
+      readonly chosen_answer: string;
+      readonly save_to_playbook?: boolean;
+    },
+  ): Promise<CampEscalationResolveResponse> {
+    return apiRequest(
+      `/v1/platform/camp/escalations/${encodeURIComponent(escalationId)}/resolve`,
+      { method: "POST", body: params },
+    );
+  },
+
+  getCampMorningBriefing(): Promise<CampMorningBriefingView> {
+    return apiRequest("/v1/platform/camp/morning-briefing");
+  },
+
+  claimCampMorningBriefing(params?: {
+    readonly collect_all_parcels?: boolean;
+  }): Promise<CampMorningBriefingClaimResult> {
+    return apiRequest("/v1/platform/camp/morning-briefing/claim", {
+      method: "POST",
+      body: params ?? {},
+    });
+  },
+
+  listCampFeaturedHosts(): Promise<{
+    readonly items: readonly CampFeaturedHostView[];
+  }> {
+    return apiRequest("/v1/platform/camp/featured-hosts");
+  },
+
+  getCampVisitOverview(hostHandle: string): Promise<CampVisitOverviewView> {
+    return apiRequest(
+      `/v1/platform/camp/visit/${encodeURIComponent(hostHandle)}`,
+    );
+  },
+
+  greetCampVisitHost(
+    hostHandle: string,
+    params: {
+      readonly message: string;
+      readonly post_id?: string;
+    },
+  ): Promise<CampVisitGreetResult> {
+    return apiRequest(
+      `/v1/platform/camp/visit/${encodeURIComponent(hostHandle)}/greet`,
+      { method: "POST", body: params },
+    );
+  },
+
+  // ─── BC04 / BC10 Governance, Capabilities & Account Data Export ──────────
+  getBillingEntitlements(): Promise<BillingEntitlementsResponse> {
+    return apiRequest("/v1/platform/billing/entitlements");
+  },
+
+  getConnectorCapabilities(): Promise<ConnectorCapabilitiesMatrixResponse> {
+    return apiRequest("/v1/platform/connectors/capabilities");
+  },
+
+  exportAccountData(): Promise<AccountExportBundle> {
+    return apiRequest("/v1/platform/account/export");
+  },
+
+  // ─── v1.4 Three Golden Paths: Pairing, Reusable Templates & Schedules ────
+  createRunnerPairIntent(params?: {
+    readonly device_label?: string;
+    readonly ttl_seconds?: number;
+  }): Promise<RunnerPairIntentCreated> {
+    return apiRequest("/v1/platform/runner/pair-intents", {
+      method: "POST",
+      body: params ?? {},
+    });
+  },
+
+  getRunnerPairIntent(pairId: string): Promise<RunnerPairIntentView> {
+    return apiRequest(
+      `/v1/platform/runner/pair-intents/${encodeURIComponent(pairId)}`,
+    );
+  },
+
+  exchangeRunnerPairCode(params: {
+    readonly short_code?: string;
+    readonly offer_token?: string;
+    readonly device_label?: string;
+  }): Promise<RunnerPairExchangeResult> {
+    return apiRequest("/v1/runner/pair-exchange", {
+      method: "POST",
+      body: params,
+      skipAuth: true,
+    });
+  },
+
+  previewTemplate(templateId: string): Promise<TemplatePreviewResponse> {
+    return apiRequest(
+      `/v1/platform/templates/${encodeURIComponent(templateId)}`,
+    );
+  },
+
+  instantiateTemplate(
+    templateId: string,
+    params?: {
+      readonly slot_values?: Readonly<Record<string, string>>;
+      readonly target_thread_id?: string;
+      readonly bot_handle?: string;
+    },
+  ): Promise<TemplateInstantiateResponse> {
+    return apiRequest(
+      `/v1/platform/templates/${encodeURIComponent(templateId)}/instantiate`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  listSchedules(): Promise<{ readonly items: readonly BotScheduleView[] }> {
+    return apiRequest("/v1/platform/schedules");
+  },
+
+  createSchedule(params: {
+    readonly source_task_id?: string | null;
+    readonly bot_handle?: string;
+    readonly target_thread_id?: string;
+    readonly title: string;
+    readonly instruction: string;
+    readonly cadence_kind?: BotScheduleCadenceKind;
+    readonly run_time_local?: string;
+    readonly timezone?: string;
+    readonly weekday?: number;
+    readonly interval_hours?: number;
+    readonly precheck_mode?: BotSchedulePrecheckMode;
+    readonly quiet_when_empty?: boolean;
+    readonly activate_immediately?: boolean;
+  }): Promise<{ readonly schedule: BotScheduleView }> {
+    return apiRequest("/v1/platform/schedules", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  testRunSchedule(
+    scheduleId: string,
+    params?: { readonly force_run?: boolean },
+  ): Promise<BotScheduleTestRunResponse> {
+    return apiRequest(
+      `/v1/platform/schedules/${encodeURIComponent(scheduleId)}/test-run`,
+      { method: "POST", body: params ?? {} },
+    );
+  },
+
+  updateSchedule(
+    scheduleId: string,
+    patch: {
+      readonly status?: BotScheduleStatus;
+      readonly cadence_kind?: BotScheduleCadenceKind;
+      readonly run_time_local?: string;
+      readonly timezone?: string;
+      readonly weekday?: number | null;
+      readonly interval_hours?: number | null;
+      readonly precheck_mode?: BotSchedulePrecheckMode;
+      readonly quiet_when_empty?: boolean;
+      readonly title?: string;
+      readonly instruction?: string;
+    },
+  ): Promise<{ readonly schedule: BotScheduleView }> {
+    return apiRequest(
+      `/v1/platform/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: "PATCH", body: patch },
+    );
+  },
+};

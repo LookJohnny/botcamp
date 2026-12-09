@@ -5,15 +5,17 @@ export default tseslint.config(
   {
     ignores: [
       "**/dist/**",
+      "**/out/**",
       "**/node_modules/**",
       "**/coverage/**",
+      ".botcamp-data/**",
       "third-party/dependency-manifest.json",
     ],
   },
   eslint.configs.recommended,
   ...tseslint.configs.strict,
   {
-    files: ["**/*.ts"],
+    files: ["**/*.{ts,tsx}"],
     rules: {
       "@typescript-eslint/consistent-type-imports": [
         "error",
@@ -26,7 +28,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["apps/web/**/*.ts"],
+    files: ["apps/web/**/*.{ts,tsx}"],
     rules: {
       "no-restricted-imports": [
         "error",

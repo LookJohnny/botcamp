@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "BotCamp background worker scaffold (outbox delivery, cloud connectors, indexing, portraits, reward settlement).",
+  "description": "BotCamp background worker (outbox delivery, cloud connectors, isolated document indexing, staging TTL cleanup).",
   "exports": {
     ".": {
       "@botcamp/source": "./src/index.ts",
@@ -13,7 +13,10 @@
     }
   },
   "dependencies": {
-    "@botcamp/contracts": "workspace:*"
+    "@botcamp/contracts": "workspace:*",
+    "@botcamp/policy": "workspace:*",
+    "@botcamp/runtime-extensions": "workspace:*",
+    "@botcamp/task-core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
