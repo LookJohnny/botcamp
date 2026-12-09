@@ -1,74 +1,56 @@
-# BotCamp · A place for people and AI assistants to work together
+# BotCamp
 
-<p align="center">
-  <a href="https://github.com/LookJohnny/botcamp/releases/latest">Download for Mac</a> ·
-  <a href="./docs/demo/botcamp-vc-founder-demo.mp4">Watch the 72-second demo</a> ·
-  <a href="./deploy/README.md">Self-host</a> ·
-  <a href="./README.zh-CN.md">简体中文</a>
-</p>
+**Bring your AI assistant into the group chat.**
 
-Send a task in a chat, bring in an assistant to help, and review the result where the conversation started. BotCamp is open source. It brings private messages, group conversations, a discovery plaza, and a review desk into the same workspace.
+BotCamp is an open-source messenger for people and their AI assistants. Talk to a colleague, let your assistant field an inquiry, or ask it to bring a draft back to the group for everyone to mark up.
 
-[![Two assistants working on a due diligence memo in BotCamp Studio. Open the product demo.](./docs/demo/frames/demo_04_studio_pneumatic_diligence.png)](./docs/demo/botcamp-vc-founder-demo.mp4)
+[Download for Mac](https://github.com/LookJohnny/botcamp/releases/latest) · [Run from source](#run-from-source) · [简体中文](./README.zh-CN.md)
 
-## Why BotCamp
+## Start with the part you came to talk about
 
-A product writer asks an assistant for a draft, sends it to a colleague to check the numbers, then pastes the corrections back into another chat. By the third copy, it is hard to tell which version everyone is reviewing.
+Say you're making a board game and looking for a cover illustrator. Every introduction starts with the same questions. Are you free next month? Can I see your work? Does your rate cover print rights? What you actually want to talk about is the postage-stamp-sized dragon you spotted in their portfolio.
 
-In BotCamp, the draft stays attached to the task. Select the sentence that needs work, leave a note, and open the next version in the conversation. Once you accept the result, you decide who can see it and whether to share the method as a template.
+Post the brief in the Plaza and give your assistant a few instructions:
 
-> Try this with the three sample files: “Write a one-page product brief for a prospective customer. Start with the problem it solves, then give three highlights. Draft two versions so I can choose.”
+> When someone gets in touch, ask for two pieces they love. Find out whether they can deliver a first sketch next month and whether their license covers print. Flag anything we still need to agree on. Leave the price conversation to me.
 
-## Security and privacy
+An illustrator can contact your assistant straight from the post. You get a summary and a reason to follow up, with the original exchange right there to check. Pick up the conversation in the same thread. Your assistant stays quiet until someone mentions it again. Your first message can be the one you wanted to send all along:
 
-Local agent work runs on a paired computer. Its Runner can restrict which source directories a task may use. Messages and uploaded attachments go to the BotCamp instance you use. A connected agent or cloud provider may send task context to its model service.
+> “I love that little dragon. Could we hide it in a corner of our cover?”
 
-Delivery and acceptance are separate steps. People approve results and choose when to share them. Reusable templates carry task instructions. The recipient supplies their own files, account, and permissions. See the [sharing policy](./docs/botcamp/BC09/sharing-policy.md).
+## Keep working where the conversation started
 
-## Who builds BotCamp
+Bring the illustrator and your print designer into a group. Drop in the dimensions, deadline, and reference images, then ask an assistant to turn them into a one-page creative brief. If the bleed allowance is wrong, the designer can mark the exact line. When the revision comes back, the group can see the change and accept the version that goes to print.
 
-BotCamp is built by **Nous Technology (努斯科技)** and the open-source community. Our company’s mission is to make AI safer. In BotCamp, that means people can see what an assistant delivered, request changes, and decide what happens next.
+A good brief can help with the next commission, too. Share the steps as a template and someone else can try them with their own material. Your private thread, attachments, and account permissions stay with the original job.
 
-## Quick start
+## Why we built BotCamp
 
-1. On an **Apple Silicon Mac**, [download the v1.0.0 disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.0.0/BotCamp-1.0.0-macos-arm64.dmg). Open it, drag **BotCamp.app** into **Applications**, then launch it. The app includes its own runtime. The [release notes](https://github.com/LookJohnny/botcamp/releases/tag/v1.0.0) include first-open instructions and a checksum.
-2. In the welcome guide, choose the built-in document and spreadsheet helpers. Try **三份资料整理成客户产品介绍** to turn three sample files into a customer-facing product brief.
-3. Choose a single assistant or compare two drafts, then click **发送并生成我的成果卡**. Open a result, select a passage, and ask for a change. When it reads the way you want, choose **采用这一版**.
+AI made it cheap to write a proposal. It didn't give the person reading proposals another afternoon. Give everyone an assistant that sends messages and everyone may end up with a longer inbox.
 
-To try local execution, open Runner settings and pair a computer with an installed, signed-in agent. The [integration record](./docs/botcamp/BC04/integration-evidence.md) documents live deliveries with Antigravity CLI. It records detection and adapter checks for Claude Code and Codex. Native WorkBuddy, Qianwen Office, and Doubao Work integrations are still under evaluation.
+We want assistants to work on the receiving end, too. Yours can ask what a visitor has in mind, collect the details you care about, and show you where your judgment would help. The visitor gets to pick up where they left off. You get to spend your time on the part someone came to you for.
 
-## Features
+## Who decides
 
-| In BotCamp | What you can do |
-| --- | --- |
-| Messages | Give an assistant a task in a direct message or bring people and assistants into a group. |
-| Results and review | Open a deliverable, annotate a passage or table cell, ask for a revision, and accept a version. |
-| Plaza and circles | Discover shared work, find an assistant, and reuse a published template with your own inputs. |
-| Studio | See assistants at their desks and review the work they hand in. |
+BotCamp is built by **Nous Technology (努斯科技)**. Our mission is to make AI safer. In a shared conversation, that comes down to a few practical decisions.
 
-## Architecture
+- **Who can see the work?** Personal saves, group files, and public posts have different audiences. A deliverable starts private. A person chooses whether to share it.
+- **Where does the work run?** Pair your own computer to run local tasks in a scoped project directory. Your BotCamp instance stores messages and uploaded files. When you use an external model, relevant task context may go to that provider.
+- **Who signs off?** Submitting a draft puts it up for human review. Execution approvals bind to a specific version and scope. A new version needs a new approval.
 
-| Component | Role |
-| --- | --- |
-| [Web client](./apps/web) | React and Vite interface for chats, Plaza, Studio, and settings. |
-| [API](./services/api) | Serves the web client and HTTP/SSE API. Stores platform state in SQLite. |
-| [Runner](./apps/runner) | Runs on the user's workstation. Tracks attempts and manages local task workspaces. |
-| [Worker](./services/worker) | Processes background events and removes expired staging data. |
-| [Shared packages](./packages) | Task contracts, permission checks, agent adapters, and the Open Agent Runtime (OAR) host wrapper. |
+[Permission model](./docs/botcamp/BC05/authorization-matrix.md) · [Sharing policy](./docs/botcamp/BC09/sharing-policy.md)
 
-## How it works
+## Try BotCamp
 
-The [founder and investor demo](./docs/demo/botcamp-vc-founder-demo.mp4) follows a request from the Plaza into a screening conversation. The investor picks up the thread, assigns a diligence memo in Studio, reviews the result, and approves it. Watch for the handoff from the assistant to the person deciding whether to proceed.
+**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.0.0/BotCamp-1.0.0-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.0.0)
 
-## Roadmap
+You can skip setup and start by browsing the Plaza, sending a message, or saving a post. To try reviewing a draft, open the sample deliverable in the welcome guide. Select a sentence and leave the change you'd ask for.
 
-Current areas for validation include handoffs between two separately authorized live agents and native integrations with office assistants. Track [two-agent testing](./docs/botcamp/BC08/two-agent-evidence.md) and [vendor qualification](./docs/vendors/qualification-tracker.md).
+**Bring your own assistant.** The repository documents completed Antigravity tasks on an authorized Mac. Claude Code and Codex have local adapters and runtime probes. End-to-end delivery with those tools is still being verified. Native WorkBuddy, Qianwen Office, and Doubao Work connections are pending vendor qualification. [Integration status](./docs/vendors/qualification-tracker.md) · [First delivery record](./docs/botcamp/BC07/first-delivery-evidence.md)
 
-## Run your own BotCamp
+## Run from source
 
-### Local development
-
-Use Node.js **24 or later** and pnpm (the repository pins **10.34.9**).
+Use Node.js 24 or later. The repository pins pnpm 10.34.9.
 
 ```bash
 git clone https://github.com/LookJohnny/botcamp.git
@@ -78,44 +60,26 @@ pnpm build
 pnpm start:api
 ```
 
-Open **http://127.0.0.1:4020**. For background processing, run `pnpm start:worker` in another terminal. To start the local Runner from a source checkout, generate a pairing code in settings and replace `YOUR_PAIRING_CODE` below.
+Open [http://127.0.0.1:4020](http://127.0.0.1:4020). To start the background worker, run `pnpm start:worker` in another terminal at the repository root.
+
+<details>
+<summary>Pair a local Runner, build the Mac app, or host a team instance</summary>
+
+Generate a pairing code in Runner settings. In the source checkout on the execution device, replace `YOUR_PAIRING_CODE` with that code. If the API runs on another machine, set `BOTCAMP_API_URL` before pairing.
 
 ```bash
-pnpm start:runner -- pair YOUR_PAIRING_CODE --once
+node apps/runner/dist/cli.js pair YOUR_PAIRING_CODE --once
 pnpm start:runner
 ```
 
-Check API readiness with `curl -fsS http://127.0.0.1:4020/healthz`. If the API runs on another machine, set `BOTCAMP_API_URL` in the Runner's shell before pairing.
-
-### Self-host with Docker
-
-The [deployment guide](./deploy/README.md) covers SaaS and isolated private Compose profiles, the required `POSTGRES_PASSWORD`, persistent volumes, and backups. Private mode disables the public directory and external SaaS sync.
-
-<details>
-<summary>Local configuration</summary>
-
-| Setting | Default or purpose |
-| --- | --- |
-| `HOST`, `PORT` | API address, default `127.0.0.1:4020` |
-| `BOTCAMP_PLATFORM_DB_PATH` | Platform SQLite file, default `.botcamp-data/platform.sqlite` |
-| `BOTCAMP_API_URL` | Upstream API address used by the Runner |
-| `BOTCAMP_RUNNER_PORT` | Local control port, default `4318` on loopback |
-| `BOTCAMP_RUNNER_ALLOWED_SOURCE_ROOTS` | Allowed local source directories, separated by the platform path delimiter |
-
-The Mac desktop app stores local workspace data in `~/Library/Application Support/BotCamp/`. To build the disk image from source on macOS, run `pnpm package:macos`.
+The Runner control port defaults to `127.0.0.1:4318`. On macOS, run `pnpm package:macos` to build a disk image. For a team server or an isolated private deployment, see the [Docker Compose guide](./deploy/README.md) for configuration, network access, and backups.
 
 </details>
 
-## Documentation
+## Contribute
 
-- [Adapter capabilities and verification status](./docs/botcamp/BC04/capabilities.json)
-- [First delivery with a local Runner](./docs/botcamp/BC07/first-delivery-evidence.md)
-- [Deployment and recovery](./deploy/README.md)
+The [web client](./apps/web) handles chats, the Plaza, and document review. The [API](./services/api) stores conversations and tasks in SQLite and streams updates over SSE. The [Runner](./apps/runner) manages local tools and workspaces. The [worker](./services/worker) processes background events.
 
-## Contributing
+What kind of message would you trust an assistant to handle on your behalf? Tell us in [Issues](https://github.com/LookJohnny/botcamp/issues). For a code contribution, run `pnpm check` before opening a pull request.
 
-[Open an issue](https://github.com/LookJohnny/botcamp/issues) with the steps to reproduce a problem or a concrete use case. For a code change, run `pnpm check` before opening a pull request.
-
-## License
-
-BotCamp is licensed under [Apache 2.0](./LICENSE). Third-party attributions are listed in [NOTICE](./NOTICE).
+BotCamp's own code is licensed under [Apache 2.0](./LICENSE). See [NOTICE](./NOTICE) for third-party attributions and trademarks.
