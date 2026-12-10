@@ -1700,6 +1700,16 @@ export interface ConfigureCloudUpstreamInput {
 
 export type CliIntentKind = "explicit" | "latent";
 
+export type CliEntryTier = "todo" | "preference";
+
+export type CliEventCategory =
+  | "product_dev"
+  | "business_research"
+  | "fundraising_strategy"
+  | "site_ops"
+  | "daily_routine"
+  | "general";
+
 export type CliIntentPriority = "high" | "medium" | "low";
 
 export type CliIntentStatus =
@@ -1740,7 +1750,25 @@ export interface CliDiscoveredIntentView {
   readonly priority: CliIntentPriority;
   readonly status: CliIntentStatus;
   readonly linked_schedule_id: string | null;
+  readonly entry_tier?: CliEntryTier;
+  readonly event_key?: string;
+  readonly event_title?: string;
+  readonly event_category?: CliEventCategory;
   readonly discovered_at: string;
+  readonly updated_at: string;
+}
+
+export interface CliMemoryEventGroupView {
+  readonly event_key: string;
+  readonly event_title: string;
+  readonly event_category: CliEventCategory;
+  readonly category_label_zh: string;
+  readonly summary: string;
+  readonly source_cli_families: readonly string[];
+  readonly why_grouped_note: string;
+  readonly todos: readonly CliDiscoveredIntentView[];
+  readonly scheduled_todo_count: number;
+  readonly completed_todo_count: number;
   readonly updated_at: string;
 }
 
@@ -1774,6 +1802,15 @@ export interface CliMemoryIntentCountsView {
   readonly explicit_count: number;
   readonly latent_count: number;
   readonly scheduled_count: number;
+  readonly event_count?: number;
+  readonly todo_count?: number;
+  readonly preference_count?: number;
+}
+
+export interface CliMemoryTaxonomyCountsView {
+  readonly event_count: number;
+  readonly todo_count: number;
+  readonly preference_count: number;
 }
 
 export interface CliMemoryOverviewResponse {
@@ -1789,7 +1826,10 @@ export interface CliMemoryOverviewResponse {
   readonly connected_clis: readonly CliConnectedRuntimeBotView[];
   readonly pulse_schedule: CliMemoryPulseScheduleView;
   readonly intents: readonly CliDiscoveredIntentView[];
+  readonly events?: readonly CliMemoryEventGroupView[];
+  readonly preferences?: readonly CliDiscoveredIntentView[];
   readonly counts: CliMemoryIntentCountsView;
+  readonly taxonomy_counts?: CliMemoryTaxonomyCountsView;
 }
 
 export interface CliMemoryBootstrapResponse {
@@ -1828,6 +1868,10 @@ export interface CliIntentPatchInput {
   readonly title?: string;
   readonly summary?: string;
   readonly suggested_prompt?: string;
+  readonly entry_tier?: CliEntryTier | null;
+  readonly event_key?: string | null;
+  readonly event_title?: string | null;
+  readonly event_category?: CliEventCategory | null;
   readonly sync_via_cli?: boolean;
 }
 

@@ -7,15 +7,23 @@
  * interaction), and a humanised private relevance strip.
  */
 import {
+  CLI_EVENT_CATEGORY_LABELS_ZH,
+  CLI_EVENT_CATEGORY_ORDER,
   formatCliCadenceSummaryZh,
   formatCliFamilyLabel,
   isValidCliRunTimeLocal,
 } from "./cli-memory-helpers.js";
 import type {
   CliDiscoveredIntentView,
+  CliEntryTier,
+  CliEventCategory,
   CliIntentStatus,
   CliMemoryCadenceKind,
+  CliMemoryEventGroupView,
+  CliMemoryOverviewResponse,
 } from "./types.js";
+
+export { CLI_EVENT_CATEGORY_LABELS_ZH, CLI_EVENT_CATEGORY_ORDER };
 
 // ─── Archetypes ─────────────────────────────────────────────────────────────
 
@@ -649,5 +657,688 @@ export function buildIntentTaskPostModel(
     privateReasonZh: humanizeIntentEvidenceZh(intent.evidence_note),
     primaryActionZh: resolvePrimaryActionLabelZh(intent),
     preview: buildIntentPreviewModel(intent, archetype),
+  };
+}
+
+// ─── v5.1 Event / Todo / Preference Taxonomy & EventTaskPostCard Model ─────
+
+const GENERIC_TECH_WORDS = new Set([
+  "cli",
+  "agent",
+  "agents",
+  "swarm",
+  "codex",
+  "claude",
+  "code",
+  "cursor",
+  "gemini",
+  "antigravity",
+  "github",
+  "gitlab",
+  "vercel",
+  "cloudflare",
+  "ssl",
+  "tls",
+  "dns",
+  "tcp",
+  "udp",
+  "url",
+  "uri",
+  "api",
+  "sdk",
+  "web",
+  "app",
+  "ui",
+  "ux",
+  "css",
+  "html",
+  "json",
+  "yaml",
+  "sql",
+  "sqlite",
+  "postgres",
+  "cron",
+  "macos",
+  "linux",
+  "windows",
+  "node",
+  "nodejs",
+  "pnpm",
+  "npm",
+  "react",
+  "vite",
+  "vitest",
+  "typescript",
+  "markdown",
+  "memory",
+  "botcamp_memory",
+  "pro",
+  "mvp",
+  "saas",
+  "ssh",
+  "oauth",
+  "jwt",
+]);
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function resolveEventCategoryLabelZh(
+  category: CliEventCategory,
+  explicitLabel?: string | null,
+): string {
+  const trimmed = (explicitLabel ?? "").trim();
+  if (trimmed && trimmed !== "其他事项") return trimmed;
+  return CLI_EVENT_CATEGORY_LABELS_ZH[category] ?? "日常事项";
+}
+
+export function inferClientEntryTier(
+  intent: CliDiscoveredIntentView,
+): CliEntryTier {
+  if (intent.entry_tier === "todo" || intent.entry_tier === "preference") {
+    return intent.entry_tier;
+  }
+  if (isIntentScheduled(intent)) {
+    return "todo";
+  }
+  const headline = `${intent.title} ${intent.summary}`;
+  const corpus = intentCorpus(intent);
+
+  // 1) Meta memory-system self-reference
+  if (
+    /(?:跨\s*cli\s*记忆|记忆收敛|防遗忘收敛|自动整理小本本|维护\s*(?:botcamp_)?memory\.md|小本本自动整理|跨工具记忆)/i.test(
+      corpus,
+    )
+  ) {
+    return "preference";
+  }
+
+  // 2) Meta AI/CLI execution friction & collaboration guardrails (e.g. 图 1 Swarm/Codex heartbeat)
+  if (
+    (/(?:长耗时|swarm|codex|claude\s*code|antigravity|多\s*agent)/i.test(
+      corpus,
+    ) &&
+      /(?:进度心跳|卡顿超时|超时护栏|黑盒等待|为什么[\s\S]{0,18}慢|是卡住了吗|心跳汇报|执行反馈|防卡顿)/i.test(
+        corpus,
+      )) ||
+    /(?:进度心跳与卡顿超时|卡顿超时护栏|黑盒等待焦虑)/i.test(headline)
+  ) {
+    return "preference";
+  }
+
+  // 3) Background local-machine / architecture meta-guardrails
+  if (
+    /(?:磁盘空间定期体检|磁盘[\s\S]{0,10}凭据[\s\S]{0,10}体检|凭据安全防泄漏|容量基线与架构演进债务|容量基线[\s\S]{0,12}架构|架构演进债务|发版前实机回归|旧测试分支归档)/i.test(
+      headline,
+    )
+  ) {
+    return "preference";
+  }
+
+  if (
+    intent.kind === "latent" &&
+    !/(?:botcamp|chinadoctorlink|lovelyjoy|nous\s*oversight|晨间简报|早报|北美赴华|赴华医疗)/i.test(
+      headline,
+    ) &&
+    /(?:磁盘空间|存储空间清理|凭据安全|防泄漏提醒|容量基线|本地环境体检|代码风格偏好)/i.test(
+      headline,
+    )
+  ) {
+    return "preference";
+  }
+
+  return "todo";
+}
+
+export function inferClientEventCategory(
+  corpus: string,
+): CliEventCategory {
+  if (
+    /融资|\bbp\b|商业计划|投资人|估值|定价|商业化|收费模式|订阅制/i.test(
+      corpus,
+    )
+  ) {
+    return "fundraising_strategy";
+  }
+  if (/官网|多语言站点|域名|ssl|tls|证书|上线验收|网站/i.test(corpus)) {
+    return "site_ops";
+  }
+  if (
+    /调研|市场|竞品|访谈|需求验证|用户画像|跨境医疗|北美赴华|赴华医疗|种植牙|关节置换|业务/i.test(
+      corpus,
+    )
+  ) {
+    return "business_research";
+  }
+  if (
+    /晨间简报|晨报|早报|日报|周报|每天早上|工作日\s*0[6-9]:\d{2}|例行习惯/i.test(
+      corpus,
+    )
+  ) {
+    return "daily_routine";
+  }
+  if (
+    /开发|研发|功能|重构|组件|前端|后端|发版|新版本|接入|代码|测试|构建|视觉质感|演示视频/i.test(
+      corpus,
+    )
+  ) {
+    return "product_dev";
+  }
+  return "general";
+}
+
+interface ResolvedEventDescriptor {
+  readonly event_key: string;
+  readonly event_title: string;
+  readonly event_category: CliEventCategory;
+}
+
+const KNOWN_EVENT_KEY_DEFAULTS: Readonly<
+  Record<string, { readonly title: string; readonly category: CliEventCategory }>
+> = {
+  evt_botcamp: {
+    title: "BotCamp 产品打磨与发布",
+    category: "product_dev",
+  },
+  evt_chinadoctorlink: {
+    title: "ChinaDoctorLink 北美赴华医疗",
+    category: "business_research",
+  },
+  evt_nous_oversight: {
+    title: "Nous Oversight 融资 BP 定稿",
+    category: "fundraising_strategy",
+  },
+  evt_lovelyjoy: {
+    title: "LovelyJoy 多语言官网上线",
+    category: "site_ops",
+  },
+  evt_morning_brief: {
+    title: "工作日晨间简报",
+    category: "daily_routine",
+  },
+};
+
+function matchKnownProjectCluster(
+  intent: CliDiscoveredIntentView,
+): ResolvedEventDescriptor | null {
+  const headline = `${intent.title} ${intent.summary} ${intent.suggested_prompt}`;
+  const corpus = intentCorpus(intent);
+
+  if (/botcamp/i.test(headline)) {
+    return {
+      event_key: "evt_botcamp",
+      event_title: "BotCamp 产品打磨与发布",
+      event_category: "product_dev",
+    };
+  }
+  if (
+    /chinadoctorlink|北美赴华|赴华医疗|跨境医疗|种植牙|关节置换/i.test(corpus)
+  ) {
+    return {
+      event_key: "evt_chinadoctorlink",
+      event_title: "ChinaDoctorLink 北美赴华医疗",
+      event_category: "business_research",
+    };
+  }
+  if (
+    /nous\s*oversight/i.test(corpus) ||
+    (/ai\s*安全/i.test(corpus) && /融资|\bbp\b|商业计划/i.test(corpus))
+  ) {
+    return {
+      event_key: "evt_nous_oversight",
+      event_title: "Nous Oversight 融资 BP 定稿",
+      event_category: "fundraising_strategy",
+    };
+  }
+  if (/lovelyjoy|多站点[\s\S]{0,18}(?:ssl|tls|证书|域名)/i.test(corpus)) {
+    return {
+      event_key: "evt_lovelyjoy",
+      event_title: "LovelyJoy 多语言官网上线",
+      event_category: "site_ops",
+    };
+  }
+  if (
+    /晨间简报|早报|行业晨报|(?:07:30|每天早上)[\s\S]{0,12}简报/i.test(headline)
+  ) {
+    return {
+      event_key: "evt_morning_brief",
+      event_title: "工作日晨间简报",
+      event_category: "daily_routine",
+    };
+  }
+  return null;
+}
+
+function extractProjectCandidateToken(
+  intent: CliDiscoveredIntentView,
+): string | null {
+  const headline = `${intent.title} ${intent.summary}`;
+  const matches = headline.match(/[A-Za-z][A-Za-z0-9._-]{2,}/g) ?? [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/^[._-]+|[._-]+$/g, "");
+    if (cleaned.length < 3) continue;
+    const base = cleaned.split(".")[0] ?? cleaned;
+    if (
+      GENERIC_TECH_WORDS.has(cleaned.toLowerCase()) ||
+      GENERIC_TECH_WORDS.has(base.toLowerCase())
+    ) {
+      continue;
+    }
+    if (/^v\d+(?:\.\d+)*$/i.test(cleaned)) continue;
+    return cleaned;
+  }
+  return null;
+}
+
+function cleanSingleEventHeadline(rawTitle: string): string {
+  const trimmed = stripImperativeLead(firstClause(rawTitle));
+  return clipZh(trimmed || rawTitle.trim(), 26);
+}
+
+export function formatConciseEventTodoTitle(
+  todoTitle: string,
+  eventTitle: string,
+): string {
+  const raw = todoTitle.trim();
+  if (!raw) return "未命名待办";
+  const projMatch =
+    /^([A-Za-z][A-Za-z0-9._-]*(?:\s+[A-Za-z][A-Za-z0-9._-]*)?)/.exec(
+      eventTitle.trim(),
+    );
+  const projectPrefix = projMatch?.[1]?.trim() ?? "";
+  if (projectPrefix.length >= 3) {
+    const escaped = escapeRegExp(projectPrefix);
+    const leadingPattern = new RegExp(
+      `^(?:[【\\[]\\s*${escaped}\\s*[】\\]]|${escaped}\\s*[:：·\\-—]?)\\s*(.+)$`,
+      "i",
+    );
+    const leadingHit = leadingPattern.exec(raw);
+    if (leadingHit?.[1] && Array.from(leadingHit[1].trim()).length >= 5) {
+      return leadingHit[1].trim();
+    }
+
+    const verbProjectPattern = new RegExp(
+      `^(完成|推进|打磨|拍板|核查|检查|定稿|上线|梳理|补齐|对齐|落地|跟进|验证|优化)\\s*${escaped}\\s*(?:的\\s*)?(.+)$`,
+      "i",
+    );
+    const verbHit = verbProjectPattern.exec(raw);
+    if (
+      verbHit?.[1] &&
+      verbHit[2] &&
+      Array.from(verbHit[2].trim()).length >= 5
+    ) {
+      return `${verbHit[1]}${verbHit[2].trim()}`;
+    }
+  }
+  return raw;
+}
+
+function todoSortRank(todo: CliDiscoveredIntentView): number {
+  if (todo.status === "completed") return 30;
+  if (todo.kind === "explicit") {
+    return isIntentScheduled(todo) ? 11 : 10;
+  }
+  return isIntentScheduled(todo) ? 20 : 21;
+}
+
+function buildSynthesizedEventSummary(
+  eventTitle: string,
+  todos: readonly CliDiscoveredIntentView[],
+): string {
+  if (todos.length === 0) return "";
+  if (todos.length === 1) {
+    const only = todos[0];
+    return only ? only.summary.trim() || only.title.trim() : "";
+  }
+  const shortItems = todos
+    .slice(0, 3)
+    .map((t) => clipZh(formatConciseEventTodoTitle(t.title, eventTitle), 16));
+  const joined = shortItems.map((s) => `「${s}」`).join("、");
+  const suffix =
+    todos.length > 3
+      ? `等 ${String(todos.length)} 项待办`
+      : `共 ${String(todos.length)} 项具体待办`;
+  return `把同一件事下的 ${joined} ${suffix}归拢到一处，方便逐项推进与单独定时间。`;
+}
+
+function buildSynthesizedWhyGroupedNote(
+  todos: readonly CliDiscoveredIntentView[],
+  sourceCliFamilies: readonly string[],
+): string {
+  const cliNames = sourceCliFamilies.map((f) => formatCliFamilyLabel(f));
+  const cliJoin = cliNames.length > 0 ? cliNames.join(" · ") : "本机助手";
+  if (todos.length <= 1) {
+    const first = todos[0];
+    const humanized = first ? humanizeIntentEvidenceZh(first.evidence_note) : "";
+    return (
+      humanized ||
+      `${cliJoin} 从近期对话记录里顺手帮你记下这项待办，随时可定时间或直接交办。`
+    );
+  }
+  const firstWithEvidence = todos
+    .map((t) => humanizeIntentEvidenceZh(t.evidence_note))
+    .find((note) => note.length > 0);
+  const lead = `${cliJoin} 近期多次围绕同一项目推进，已把这 ${String(todos.length)} 项关联待办归拢在一张卡里。`;
+  if (!firstWithEvidence) return lead;
+  return `${lead}${clipZh(firstWithEvidence, 44)}`;
+}
+
+export function classifyAndGroupClientIntents(
+  intents: readonly CliDiscoveredIntentView[],
+): {
+  readonly events: readonly CliMemoryEventGroupView[];
+  readonly preferences: readonly CliDiscoveredIntentView[];
+} {
+  const activePool = intents.filter((item) => item.status !== "dismissed");
+  const preferences: CliDiscoveredIntentView[] = [];
+  const todos: CliDiscoveredIntentView[] = [];
+
+  for (const item of activePool) {
+    const tier = inferClientEntryTier(item);
+    if (tier === "preference") {
+      preferences.push({ ...item, entry_tier: "preference" });
+    } else {
+      todos.push({ ...item, entry_tier: "todo" });
+    }
+  }
+
+  // Count shared proper-noun project tokens for todos without explicit key or known cluster
+  const tokenCounts = new Map<string, { count: number; display: string }>();
+  for (const todo of todos) {
+    if (todo.event_key?.trim() || matchKnownProjectCluster(todo)) continue;
+    const token = extractProjectCandidateToken(todo);
+    if (!token) continue;
+    const norm = token.toLowerCase();
+    const prev = tokenCounts.get(norm);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      tokenCounts.set(norm, { count: 1, display: token });
+    }
+  }
+
+  const buckets = new Map<
+    string,
+    {
+      descriptor: ResolvedEventDescriptor;
+      items: CliDiscoveredIntentView[];
+    }
+  >();
+
+  for (const todo of todos) {
+    let descriptor: ResolvedEventDescriptor;
+    const explicitKey = todo.event_key?.trim();
+    if (explicitKey) {
+      const known = KNOWN_EVENT_KEY_DEFAULTS[explicitKey];
+      const category =
+        todo.event_category ??
+        known?.category ??
+        inferClientEventCategory(intentCorpus(todo));
+      const title =
+        todo.event_title?.trim() ||
+        known?.title ||
+        cleanSingleEventHeadline(todo.title);
+      descriptor = {
+        event_key: explicitKey,
+        event_title: title,
+        event_category: category,
+      };
+    } else {
+      const knownCluster = matchKnownProjectCluster(todo);
+      if (knownCluster) {
+        descriptor = knownCluster;
+      } else {
+        const token = extractProjectCandidateToken(todo);
+        const shared = token ? tokenCounts.get(token.toLowerCase()) : undefined;
+        if (shared && shared.count >= 2) {
+          const slug = shared.display
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "");
+          descriptor = {
+            event_key: `evt_${slug || "project"}`,
+            event_title: `${shared.display} 相关推进`,
+            event_category:
+              todo.event_category ??
+              inferClientEventCategory(intentCorpus(todo)),
+          };
+        } else {
+          descriptor = {
+            event_key: `evt_${todo.intent_id}`,
+            event_title:
+              todo.event_title?.trim() || cleanSingleEventHeadline(todo.title),
+            event_category:
+              todo.event_category ??
+              inferClientEventCategory(intentCorpus(todo)),
+          };
+        }
+      }
+    }
+
+    const enrichedTodo: CliDiscoveredIntentView = {
+      ...todo,
+      entry_tier: "todo",
+      event_key: descriptor.event_key,
+      event_title: descriptor.event_title,
+      event_category: descriptor.event_category,
+    };
+    const existing = buckets.get(descriptor.event_key);
+    if (existing) {
+      existing.items.push(enrichedTodo);
+    } else {
+      buckets.set(descriptor.event_key, {
+        descriptor,
+        items: [enrichedTodo],
+      });
+    }
+  }
+
+  const events: CliMemoryEventGroupView[] = [];
+  for (const { descriptor, items } of buckets.values()) {
+    const sortedTodos = [...items].sort(
+      (a, b) => todoSortRank(a) - todoSortRank(b),
+    );
+    const families: string[] = [];
+    let latestIso = "";
+    for (const item of sortedTodos) {
+      const fam = item.source_cli_family.trim();
+      if (fam && !families.includes(fam)) {
+        families.push(fam);
+      }
+      const ts = item.updated_at || item.discovered_at;
+      if (!latestIso || ts > latestIso) {
+        latestIso = ts;
+      }
+    }
+    const scheduledCount = sortedTodos.filter((t) => isIntentScheduled(t)).length;
+    const completedCount = sortedTodos.filter(
+      (t) => t.status === "completed",
+    ).length;
+
+    events.push({
+      event_key: descriptor.event_key,
+      event_title: descriptor.event_title,
+      event_category: descriptor.event_category,
+      category_label_zh: resolveEventCategoryLabelZh(descriptor.event_category),
+      summary: buildSynthesizedEventSummary(descriptor.event_title, sortedTodos),
+      source_cli_families: families,
+      why_grouped_note: buildSynthesizedWhyGroupedNote(sortedTodos, families),
+      todos: sortedTodos,
+      scheduled_todo_count: scheduledCount,
+      completed_todo_count: completedCount,
+      updated_at: latestIso || new Date().toISOString(),
+    });
+  }
+
+  events.sort((a, b) => {
+    const aAllDone =
+      a.todos.length > 0 && a.completed_todo_count === a.todos.length ? 1 : 0;
+    const bAllDone =
+      b.todos.length > 0 && b.completed_todo_count === b.todos.length ? 1 : 0;
+    if (aAllDone !== bAllDone) return aAllDone - bAllDone;
+    if (b.todos.length !== a.todos.length) return b.todos.length - a.todos.length;
+    return (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0);
+  });
+
+  return { events, preferences };
+}
+
+export function resolveOverviewEventsAndPreferences(
+  overview:
+    | Pick<CliMemoryOverviewResponse, "intents" | "events" | "preferences">
+    | null
+    | undefined,
+): {
+  readonly events: readonly CliMemoryEventGroupView[];
+  readonly preferences: readonly CliDiscoveredIntentView[];
+} {
+  if (!overview) {
+    return { events: [], preferences: [] };
+  }
+  const suppliedEvents = overview.events;
+  if (suppliedEvents) {
+    const normalizedEvents: CliMemoryEventGroupView[] = suppliedEvents
+      .map((event: CliMemoryEventGroupView) => {
+        const visibleTodos = event.todos.filter(
+          (todo) => todo.status !== "dismissed",
+        );
+        const scheduledCount = visibleTodos.filter((t) =>
+          isIntentScheduled(t),
+        ).length;
+        const completedCount = visibleTodos.filter(
+          (t) => t.status === "completed",
+        ).length;
+        return {
+          ...event,
+          category_label_zh: resolveEventCategoryLabelZh(
+            event.event_category,
+            event.category_label_zh,
+          ),
+          why_grouped_note:
+            humanizeIntentEvidenceZh(event.why_grouped_note) ||
+            buildSynthesizedWhyGroupedNote(
+              visibleTodos,
+              event.source_cli_families,
+            ),
+          todos: visibleTodos,
+          scheduled_todo_count: scheduledCount,
+          completed_todo_count: completedCount,
+        };
+      })
+      .filter((event) => event.todos.length > 0);
+    const normalizedPreferences = (overview.preferences ?? []).filter(
+      (pref) => pref.status !== "dismissed",
+    );
+    return {
+      events: normalizedEvents,
+      preferences: normalizedPreferences,
+    };
+  }
+  return classifyAndGroupClientIntents(overview.intents);
+}
+
+export interface EventTaskPostModel {
+  readonly categoryLabelZh: string;
+  readonly participatingAssistantsZh: string;
+  readonly primaryCliFamily: string;
+  readonly monogram: string;
+  readonly todoCountLabelZh: string;
+  readonly relativeTimeZh: string;
+  readonly progressPill: IntentStatusPill;
+  readonly eyebrowZh: string;
+  readonly privateHookZh: string;
+  readonly whyGroupedZh: string;
+  readonly primaryCtaZh: string;
+  readonly allCompleted: boolean;
+}
+
+export function buildEventTaskPostModel(
+  event: CliMemoryEventGroupView,
+  options: {
+    readonly nowMs?: number;
+    readonly scheduledOverrides?: Readonly<Record<string, string>>;
+  } = {},
+): EventTaskPostModel {
+  const categoryLabelZh = resolveEventCategoryLabelZh(
+    event.event_category,
+    event.category_label_zh,
+  );
+  const rawFamilies =
+    event.source_cli_families.length > 0
+      ? event.source_cli_families
+      : Array.from(
+          new Set(
+            event.todos
+              .map((t) => t.source_cli_family.trim())
+              .filter((f) => f.length > 0),
+          ),
+        );
+  const cliLabels = Array.from(
+    new Set(rawFamilies.map((fam) => formatCliFamilyLabel(fam))),
+  );
+  const participatingAssistantsZh =
+    cliLabels.length > 0 ? cliLabels.join(" · ") : "本机 CLI";
+  const primaryCliFamily =
+    (rawFamilies[0] ?? "cli").trim().toLowerCase() || "cli";
+  const monogram = resolveCliMonogram(
+    event.event_title || participatingAssistantsZh,
+  );
+
+  const totalCount = event.todos.length;
+  const completedCount = event.todos.filter(
+    (t) => t.status === "completed",
+  ).length;
+  const activeCount = Math.max(0, totalCount - completedCount);
+  const scheduledCount = event.todos.filter(
+    (t) =>
+      Boolean(options.scheduledOverrides?.[t.intent_id]) ||
+      isIntentScheduled(t),
+  ).length;
+  const allCompleted = totalCount > 0 && completedCount === totalCount;
+
+  const progressPill: IntentStatusPill = allCompleted
+    ? {
+        labelZh: `全部 ${String(totalCount)} 项已办完`,
+        tone: "done",
+      }
+    : scheduledCount > 0
+      ? {
+          labelZh: `手头 ${String(activeCount)} 项待办 · 到点自动盯 ${String(scheduledCount)} 项`,
+          tone: "scheduled",
+        }
+      : {
+          labelZh: `手头 ${String(activeCount)} 项待办 · 到点自动盯 0 项`,
+          tone: "pending",
+        };
+
+  const privateHookZh = allCompleted
+    ? "这件事下的待办都收尾啦，留张卡方便回头核对"
+    : totalCount > 1
+      ? `同一件事下的 ${String(totalCount)} 项待办已归拢，挑一项接着往下推`
+      : scheduledCount > 0
+        ? "已按你定的时间替你盯着，到点自动去办"
+        : "这件事还没收尾，定个时间或直接交给助手接着办";
+
+  const whyGroupedZh =
+    humanizeIntentEvidenceZh(event.why_grouped_note) ||
+    buildSynthesizedWhyGroupedNote(event.todos, rawFamilies);
+
+  const primaryCtaZh =
+    totalCount > 1 ? "推进下一项待办 →" : "定个时间 / 交办 →";
+
+  return {
+    categoryLabelZh,
+    participatingAssistantsZh,
+    primaryCliFamily,
+    monogram,
+    todoCountLabelZh: `共 ${String(totalCount)} 项待办`,
+    relativeTimeZh: formatIntentRelativeTimeZh(event.updated_at, options.nowMs),
+    progressPill,
+    eyebrowZh: `${categoryLabelZh} · 具体待办清单（每项可单独定时间或交办）`,
+    privateHookZh,
+    whyGroupedZh,
+    primaryCtaZh,
+    allCompleted,
   };
 }

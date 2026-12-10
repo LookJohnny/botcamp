@@ -36,21 +36,27 @@ import {
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { buildUploadRawUrl } from "../api.js";
 import {
+  CLI_EVENT_CATEGORY_LABELS_ZH,
+  CLI_EVENT_CATEGORY_ORDER,
   buildCleanDocAttachmentExcerpt,
   buildCliMemoryPulseReceiptSummary,
-  filterCliDiscoveredIntents,
+  filterCliEventGroups,
+  formatCliFamilyLabel,
   isBotcampMemoryAttachment,
+  isCliEventGroupScheduled,
   isCliMemoryPulseCallbackMessage,
   isCliMemoryThreadTitle,
   stripBotcampMemoryIndexBlock,
-  type CliIntentFilterTab,
+  type CliEventFilterTab,
 } from "../cli-memory-helpers.js";
+import { resolveOverviewEventsAndPreferences } from "../intent-generative-ui.js";
 import type {
   ActiveTyper,
   ActorView,
   CampOverviewView,
   CliBatchIntentScheduleInput,
   CliDiscoveredIntentView,
+  CliEntryTier,
   CliIntentScheduleInput,
   CliIntentStatus,
   CliMemoryHubTab,
@@ -83,7 +89,7 @@ import {
 } from "../ux-state.js";
 import { Avatar } from "./Avatar.js";
 import { CampMiniPiP } from "./CampMiniPiP.js";
-import { IntentTaskPostCard } from "./IntentTaskPostCard.js";
+import { EventTaskPostCard } from "./IntentTaskPostCard.js";
 import { MarkdownBody } from "./MarkdownBody.js";
 import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
 import { TaskReviewsPanel } from "./TaskReviewsPanel.js";
@@ -308,6 +314,12 @@ export interface ImStageProps {
         nextStatus: CliIntentStatus,
       ) => Promise<void> | void)
     | undefined;
+  readonly onUpdateCliIntentTier?:
+    | ((
+        intent: CliDiscoveredIntentView,
+        nextTier: CliEntryTier,
+      ) => Promise<void> | void)
+    | undefined;
   readonly onBatchScheduleCliIntents?:
     | ((payload: CliBatchIntentScheduleInput) => Promise<void> | void)
     | undefined;
@@ -476,6 +488,7 @@ export function ImStage({
   onScheduleCliIntent,
   onDelegateCliIntent,
   onUpdateCliIntentStatus,
+  onUpdateCliIntentTier,
   onBatchScheduleCliIntents,
 }: ImStageProps) {
   const [replyTarget, setReplyTarget] = useState<MessageView | null>(null);
@@ -527,8 +540,8 @@ export function ImStage({
   const [collabMenuOpen, setCollabMenuOpen] = useState(false);
   const [hoverMoreMsgId, setHoverMoreMsgId] = useState<string | null>(null);
   const [coachOverlayVisible, setCoachOverlayVisible] = useState(false);
-  const [cliThreadIntentFilter, setCliThreadIntentFilter] =
-    useState<CliIntentFilterTab>("all");
+  const [cliThreadEventFilter, setCliThreadEventFilter] =
+    useState<CliEventFilterTab>("all");
   const [busyCliThreadIntentId, setBusyCliThreadIntentId] = useState<
     string | null
   >(null);
@@ -568,7 +581,7 @@ export function ImStage({
       setCollabMode("single");
       setCollabMenuOpen(false);
       setCoachOverlayVisible(false);
-      setCliThreadIntentFilter("all");
+      setCliThreadEventFilter("all");
       setBusyCliThreadIntentId(null);
       setCliChatLogOpen(false);
       setExpandedDocAttKeys(new Set());
@@ -1430,29 +1443,34 @@ export function ImStage({
         thread.thread_id === cliMemoryOverview.memory_thread_id,
     ) || isCliMemoryThreadTitle(thread.title);
 
-  const cliThreadAllIntents = cliMemoryOverview?.intents ?? [];
-  const cliThreadFilteredIntents = filterCliDiscoveredIntents(
-    cliThreadAllIntents,
-    cliThreadIntentFilter,
+  const {
+    events: cliThreadAllEvents,
+    preferences: cliThreadPreferences,
+  } = resolveOverviewEventsAndPreferences(cliMemoryOverview);
+  const cliThreadPresentCategories = CLI_EVENT_CATEGORY_ORDER.filter((cat) =>
+    cliThreadAllEvents.some((event) => event.event_category === cat),
   );
-  const cliThreadExplicitCount =
-    cliMemoryOverview?.counts.explicit_count ??
-    cliThreadAllIntents.filter(
-      (item) => item.kind === "explicit" && item.status !== "dismissed",
-    ).length;
-  const cliThreadLatentCount =
-    cliMemoryOverview?.counts.latent_count ??
-    cliThreadAllIntents.filter(
-      (item) => item.kind === "latent" && item.status !== "dismissed",
-    ).length;
-  const cliThreadScheduledCount =
-    cliMemoryOverview?.counts.scheduled_count ??
-    cliThreadAllIntents.filter(
-      (item) =>
-        item.status === "scheduled" || Boolean(item.linked_schedule_id),
-    ).length;
-  const cliThreadTotalActiveCount =
-    cliThreadExplicitCount + cliThreadLatentCount;
+  const effectiveCliThreadFilter: CliEventFilterTab =
+    cliThreadEventFilter !== "all" &&
+    cliThreadEventFilter !== "scheduled" &&
+    !cliThreadAllEvents.some(
+      (event) => event.event_category === cliThreadEventFilter,
+    )
+      ? "all"
+      : cliThreadEventFilter;
+  const cliThreadFilteredEvents = filterCliEventGroups(
+    cliThreadAllEvents,
+    effectiveCliThreadFilter,
+  );
+  const cliThreadScheduledEventCount = cliThreadAllEvents.filter((event) =>
+    isCliEventGroupScheduled(event),
+  ).length;
+  const cliThreadAllTodos = cliThreadAllEvents.flatMap((event) => event.todos);
+  const cliThreadScheduledCount = cliThreadAllTodos.filter(
+    (item) =>
+      item.status === "scheduled" || Boolean(item.linked_schedule_id),
+  ).length;
+  const cliThreadTotalActiveCount = cliThreadAllTodos.length;
   const isCliPulseRunning =
     cliMemoryOverview?.active_pulse_status === "queued" ||
     cliMemoryOverview?.active_pulse_status === "running";
@@ -1524,6 +1542,22 @@ export function ImStage({
     setBusyCliThreadIntentId(intent.intent_id);
     try {
       await Promise.resolve(onUpdateCliIntentStatus(intent, nextStatus));
+    } finally {
+      setBusyCliThreadIntentId(null);
+    }
+  };
+
+  const handleThreadChangeIntentTier = async (
+    intent: CliDiscoveredIntentView,
+    nextTier: CliEntryTier,
+  ): Promise<void> => {
+    if (!onUpdateCliIntentTier) {
+      onOpenCliMemoryHub?.("intents");
+      return;
+    }
+    setBusyCliThreadIntentId(intent.intent_id);
+    try {
+      await Promise.resolve(onUpdateCliIntentTier(intent, nextTier));
     } finally {
       setBusyCliThreadIntentId(null);
     }
@@ -1967,7 +2001,7 @@ export function ImStage({
             <span>
               {isCliPulseRunning
                 ? "正在顺手翻看记录整理小本本..."
-                : `我的小本本 · 手头在忙 ${String(cliThreadExplicitCount)} 件 / 帮你留心 ${String(cliThreadLatentCount)} 件 / 到点自动盯 ${String(cliThreadScheduledCount)} 件`}
+                : `我的小本本 · ${String(cliThreadAllEvents.length)} 个事件 / 共 ${String(cliThreadTotalActiveCount)} 项待办 / 到点自动盯 ${String(cliThreadScheduledCount)} 项`}
             </span>
           </div>
           <div className="bc-cli-memory-thread-actions">
@@ -3244,9 +3278,37 @@ export function ImStage({
                 latestPulseCallbackMessage,
                 cliMemoryOverview,
               )
-            : cliThreadTotalActiveCount > 0
-              ? `已顺手帮你整理出 ${String(cliThreadTotalActiveCount)} 张记事贴`
+            : cliThreadAllEvents.length > 0
+              ? `已顺手帮你归拢出 ${String(cliThreadAllEvents.length)} 个事件（共 ${String(cliThreadTotalActiveCount)} 项待办）`
               : null;
+
+          const threadFilterTabs: readonly {
+            readonly key: CliEventFilterTab;
+            readonly testId: string;
+            readonly label: string;
+            readonly count: number;
+          }[] = [
+            {
+              key: "all",
+              testId: "cli-thread-filter-all",
+              label: "全部事件",
+              count: cliThreadAllEvents.length,
+            },
+            ...cliThreadPresentCategories.map((cat) => ({
+              key: cat,
+              testId: `cli-thread-filter-${cat}`,
+              label: CLI_EVENT_CATEGORY_LABELS_ZH[cat],
+              count: cliThreadAllEvents.filter(
+                (event) => event.event_category === cat,
+              ).length,
+            })),
+            {
+              key: "scheduled",
+              testId: "cli-thread-filter-scheduled",
+              label: "到点自动盯",
+              count: cliThreadScheduledEventCount,
+            },
+          ];
 
           return (
             <div
@@ -3293,50 +3355,23 @@ export function ImStage({
                 <div
                   className="bc-cli-feed-segmented"
                   role="tablist"
-                  aria-label="记事贴筛选"
+                  aria-label="事件分类筛选"
                 >
-                  {(
-                    [
-                      {
-                        key: "all",
-                        testId: "cli-thread-filter-all",
-                        label: "全部",
-                        count: cliThreadTotalActiveCount,
-                      },
-                      {
-                        key: "explicit",
-                        testId: "cli-thread-filter-explicit",
-                        label: "手头在忙的事",
-                        count: cliThreadExplicitCount,
-                      },
-                      {
-                        key: "latent",
-                        testId: "cli-thread-filter-latent",
-                        label: "帮你留心到的事",
-                        count: cliThreadLatentCount,
-                      },
-                      {
-                        key: "scheduled",
-                        testId: "cli-thread-filter-scheduled",
-                        label: "到点自动盯",
-                        count: cliThreadScheduledCount,
-                      },
-                    ] as const
-                  ).map((item) => (
+                  {threadFilterTabs.map((item) => (
                     <button
                       key={item.key}
                       type="button"
                       role="tab"
-                      aria-selected={cliThreadIntentFilter === item.key}
+                      aria-selected={effectiveCliThreadFilter === item.key}
                       className={`bc-cli-feed-segment-btn ${
-                        cliThreadIntentFilter === item.key ? "active" : ""
+                        effectiveCliThreadFilter === item.key ? "active" : ""
                       }`}
                       data-testid={item.testId}
-                      onClick={() => setCliThreadIntentFilter(item.key)}
+                      onClick={() => setCliThreadEventFilter(item.key)}
                     >
                       <span>{item.label}</span>
                       <span className="bc-cli-feed-segment-count">
-                        {String(item.count)}
+                        ({String(item.count)})
                       </span>
                     </button>
                   ))}
@@ -3355,19 +3390,20 @@ export function ImStage({
                 ) : null}
               </div>
 
-              {cliThreadFilteredIntents.length > 0 ? (
+              {cliThreadFilteredEvents.length > 0 ? (
                 <div
                   className="bc-cli-intent-stream"
                   data-testid="cli-thread-intent-stream"
                 >
-                  {cliThreadFilteredIntents.map((intent) => (
-                    <IntentTaskPostCard
-                      key={intent.intent_id}
-                      intent={intent}
-                      busy={busyCliThreadIntentId === intent.intent_id}
+                  {cliThreadFilteredEvents.map((event) => (
+                    <EventTaskPostCard
+                      key={event.event_key}
+                      event={event}
+                      busyIntentId={busyCliThreadIntentId}
                       onScheduleIntent={handleThreadScheduleIntent}
                       onDelegateToCli={handleThreadDelegateIntent}
                       onUpdateStatus={handleThreadUpdateIntentStatus}
+                      onChangeEntryTier={handleThreadChangeIntentTier}
                     />
                   ))}
                 </div>
@@ -3384,24 +3420,24 @@ export function ImStage({
                   <div className="bc-cli-feed-empty-title">
                     {isCliPulseRunning
                       ? "正在顺手翻看记录整理小本本，马上就好…"
-                      : cliThreadAllIntents.length > 0
-                        ? "这个分类下还没有记事贴"
-                        : "小本本里还没有记事贴"}
+                      : cliThreadAllEvents.length > 0
+                        ? "这个分类下还没有待办事件"
+                        : "小本本里还没有待办事件"}
                   </div>
                   <div className="bc-cli-feed-empty-desc">
-                    {cliThreadAllIntents.length > 0
-                      ? "可以切回「全部」看看其他记事贴，或者在下面随手说一句让助手记上。"
+                    {cliThreadAllEvents.length > 0
+                      ? "可以切回「全部事件」看看其他事项，或者在下面随手说一句让助手记上。"
                       : "点一下「顺手整理一下」让电脑上的助手帮你翻看最近忙的事，或者直接在下面输入框说一句。"}
                   </div>
                   <div className="bc-cli-feed-empty-actions">
-                    {cliThreadAllIntents.length > 0 &&
-                    cliThreadIntentFilter !== "all" ? (
+                    {cliThreadAllEvents.length > 0 &&
+                    effectiveCliThreadFilter !== "all" ? (
                       <button
                         type="button"
                         className="bc-btn sm"
-                        onClick={() => setCliThreadIntentFilter("all")}
+                        onClick={() => setCliThreadEventFilter("all")}
                       >
-                        <span>看全部记事贴</span>
+                        <span>看全部事件</span>
                       </button>
                     ) : null}
                     {onTriggerCliMemoryPulse ? (
@@ -3422,6 +3458,72 @@ export function ImStage({
                   </div>
                 </div>
               )}
+
+              {cliThreadPreferences.length > 0 ? (
+                <details
+                  className="bc-cli-preferences-drawer"
+                  data-testid="cli-memory-preferences-drawer"
+                >
+                  <summary className="bc-cli-preferences-summary">
+                    ⚙️ 助手顺手记住的协作偏好与后台习惯（{String(cliThreadPreferences.length)} 条 · 不单独列为事件）
+                  </summary>
+                  <div className="bc-cli-preferences-list">
+                    {cliThreadPreferences.map((pref) => {
+                      const isBusy = busyCliThreadIntentId === pref.intent_id;
+                      return (
+                        <div
+                          key={pref.intent_id}
+                          className="bc-cli-preference-row"
+                          data-testid={`cli-preference-row-${pref.intent_id}`}
+                        >
+                          <div className="bc-cli-preference-copy">
+                            <div className="bc-cli-preference-head">
+                              <span className="bc-cli-preference-title">
+                                {pref.title}
+                              </span>
+                              <span className="bc-cli-source-badge">
+                                来自: {formatCliFamilyLabel(pref.source_cli_family)}
+                              </span>
+                            </div>
+                            {pref.summary ? (
+                              <div className="bc-cli-preference-desc">
+                                {pref.summary}
+                              </div>
+                            ) : null}
+                          </div>
+                          <div className="bc-cli-preference-actions">
+                            <button
+                              type="button"
+                              className="bc-btn sm ghost"
+                              data-testid={`cli-preference-promote-btn-${pref.intent_id}`}
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleThreadChangeIntentTier(pref, "todo")
+                              }
+                            >
+                              <span>转为待办事件</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="bc-btn sm ghost"
+                              data-testid={`cli-preference-dismiss-btn-${pref.intent_id}`}
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleThreadUpdateIntentStatus(
+                                  pref,
+                                  "dismissed",
+                                )
+                              }
+                            >
+                              <span>擦掉</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </details>
+              ) : null}
 
               <details
                 className="bc-cli-thread-chat-section"

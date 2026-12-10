@@ -39,6 +39,7 @@ import type {
   CliIntentPatchInput,
   CliIntentScheduleInput,
   CliMemoryBootstrapResponse,
+  CliMemoryEventGroupView,
   CliMemoryOverviewResponse,
   CliMemoryPulseTriggerInput,
   CliMemoryPulseTriggerResponse,
@@ -1735,6 +1736,7 @@ export const platformApi = {
     patch: CliIntentPatchInput,
   ): Promise<{
     readonly intent?: CliDiscoveredIntentView;
+    readonly events?: readonly CliMemoryEventGroupView[];
     readonly overview: CliMemoryOverviewResponse;
   }> {
     return apiRequest(

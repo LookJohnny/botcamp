@@ -18,24 +18,31 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { platformApi } from "../api.js";
 import {
+  CLI_EVENT_CATEGORY_LABELS_ZH,
+  CLI_EVENT_CATEGORY_ORDER,
   CLI_MEMORY_CADENCE_OPTIONS,
   buildCliIntentSchedulePayload,
   countUnscheduledActionableIntents,
   filterCliDiscoveredIntents,
+  filterCliEventGroups,
   formatCliCadenceSummaryZh,
   formatCliFamilyLabel,
+  isCliEventGroupScheduled,
   isValidCliRunTimeLocal,
   resolveLocalTimezone,
   stripBotcampMemoryIndexBlock,
+  type CliEventFilterTab,
   type CliIntentFilterTab,
   type CliTriggerTimingDraft,
 } from "../cli-memory-helpers.js";
+import { resolveOverviewEventsAndPreferences } from "../intent-generative-ui.js";
 import { SCHEDULE_WEEKDAY_OPTIONS, normalizeScheduleWeekday } from "../schedule-helpers.js";
 import {
   parseOarFamilyFromConnectorId,
   type CliBatchIntentScheduleInput,
   type CliConnectedRuntimeBotView,
   type CliDiscoveredIntentView,
+  type CliEntryTier,
   type CliIntentScheduleInput,
   type CliIntentStatus,
   type CliMemoryCadenceKind,
@@ -44,7 +51,7 @@ import {
   type LocalRuntimeInspection,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
-import { IntentTaskPostCard } from "./IntentTaskPostCard.js";
+import { EventTaskPostCard } from "./IntentTaskPostCard.js";
 import { MarkdownBody } from "./MarkdownBody.js";
 
 export {
@@ -151,7 +158,7 @@ export function CliMemoryHubModal({
   onToast,
 }: CliMemoryHubModalProps) {
   const [activeTab, setActiveTab] = useState<CliMemoryHubTab>(initialTab);
-  const [intentFilter, setIntentFilter] = useState<CliIntentFilterTab>("all");
+  const [eventFilter, setEventFilter] = useState<CliEventFilterTab>("all");
   const [pulsingNow, setPulsingNow] = useState(false);
   const [noticeText, setNoticeText] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -250,39 +257,60 @@ export function CliMemoryHubModal({
   }, [overview, localRuntimes]);
 
   const allIntents = overview?.intents ?? [];
-  const filteredIntents = useMemo(
-    () => filterCliDiscoveredIntents(allIntents, intentFilter),
-    [allIntents, intentFilter],
+  const { events: allEvents, preferences: activePreferences } = useMemo(
+    () => resolveOverviewEventsAndPreferences(overview),
+    [overview],
+  );
+
+  useEffect(() => {
+    if (
+      eventFilter !== "all" &&
+      eventFilter !== "scheduled" &&
+      !allEvents.some((e) => e.event_category === eventFilter)
+    ) {
+      setEventFilter("all");
+    }
+  }, [allEvents, eventFilter]);
+
+  const presentCategories = useMemo(
+    () =>
+      CLI_EVENT_CATEGORY_ORDER.filter((cat) =>
+        allEvents.some((e) => e.event_category === cat),
+      ),
+    [allEvents],
+  );
+  const filteredEvents = useMemo(
+    () => filterCliEventGroups(allEvents, eventFilter),
+    [allEvents, eventFilter],
+  );
+  const scheduledEventCount = useMemo(
+    () => allEvents.filter((e) => isCliEventGroupScheduled(e)).length,
+    [allEvents],
+  );
+  const allEventTodos = useMemo(
+    () => allEvents.flatMap((e) => e.todos),
+    [allEvents],
   );
   const archivedDismissedIntents = useMemo(
-    () =>
-      allIntents.filter(
-        (item) =>
-          item.status === "dismissed" &&
-          !filteredIntents.some((f) => f.intent_id === item.intent_id),
-      ),
-    [allIntents, filteredIntents],
+    () => allIntents.filter((item) => item.status === "dismissed"),
+    [allIntents],
   );
   const actionablePendingIntents = useMemo(
     () =>
-      allIntents.filter(
-        (item) => item.status === "new" || item.status === "active",
+      allEventTodos.filter(
+        (item) =>
+          (item.status === "new" || item.status === "active") &&
+          !item.linked_schedule_id,
       ),
-    [allIntents],
+    [allEventTodos],
   );
-  const explicitCount =
-    overview?.counts.explicit_count ??
-    allIntents.filter((i) => i.kind === "explicit" && i.status !== "dismissed")
-      .length;
-  const latentCount =
-    overview?.counts.latent_count ??
-    allIntents.filter((i) => i.kind === "latent" && i.status !== "dismissed")
-      .length;
-  const scheduledCount =
-    overview?.counts.scheduled_count ??
-    allIntents.filter(
-      (i) => i.status === "scheduled" || Boolean(i.linked_schedule_id),
-    ).length;
+  const scheduledCount = useMemo(
+    () =>
+      allEventTodos.filter(
+        (i) => i.status === "scheduled" || Boolean(i.linked_schedule_id),
+      ).length,
+    [allEventTodos],
+  );
 
   const isPulseActive =
     pulsingNow ||
@@ -354,16 +382,16 @@ export function CliMemoryHubModal({
       setErrorText("请选一个有效的时间（HH:mm，比如 09:00 或 18:30）");
       return;
     }
-    const targetPool =
-      intentFilter === "explicit"
-        ? actionablePendingIntents.filter((i) => i.kind === "explicit")
-        : intentFilter === "latent"
-          ? actionablePendingIntents.filter((i) => i.kind === "latent")
-          : actionablePendingIntents;
+    const visibleTodos = filteredEvents.flatMap((e) => e.todos);
+    const targetPool = visibleTodos.filter(
+      (i) =>
+        (i.status === "new" || i.status === "active") &&
+        !i.linked_schedule_id,
+    );
     const targetIds =
       targetPool.length > 0
         ? targetPool.map((i) => i.intent_id)
-        : filteredIntents
+        : visibleTodos
             .filter(
               (i) => i.status !== "completed" && i.status !== "dismissed",
             )
@@ -383,9 +411,7 @@ export function CliMemoryHubModal({
       const payload: CliBatchIntentScheduleInput = {
         ...baseTiming,
         ...(targetIds.length > 0 ? { intent_ids: targetIds } : {}),
-        ...(intentFilter === "explicit" || intentFilter === "latent"
-          ? { kind_filter: intentFilter }
-          : { kind_filter: "all" }),
+        kind_filter: "all",
       };
       const res = await platformApi.batchScheduleCliMemoryIntents(payload);
       onOverviewUpdated(res.overview);
@@ -496,6 +522,36 @@ export function CliMemoryHubModal({
       setNoticeText(label);
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : "更新记事贴状态没成功");
+    } finally {
+      setBusyIntentId(null);
+    }
+  };
+
+  const handlePatchIntentTier = async (
+    intent: CliDiscoveredIntentView,
+    nextTier: CliEntryTier,
+  ): Promise<void> => {
+    setBusyIntentId(intent.intent_id);
+    setErrorText(null);
+    try {
+      const res = await platformApi.updateCliMemoryIntent(intent.intent_id, {
+        entry_tier: nextTier,
+        ...(nextTier === "todo" && intent.status === "dismissed"
+          ? { status: "active" }
+          : {}),
+        sync_via_cli: true,
+      });
+      onOverviewUpdated(res.overview);
+      const label =
+        nextTier === "preference"
+          ? `已将「${intent.title}」移入协作偏好与后台习惯`
+          : `已将「${intent.title}」转为待办事件`;
+      setNoticeText(label);
+      onToast?.(label);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "调整分类没成功";
+      setErrorText(errMsg);
+      throw err;
     } finally {
       setBusyIntentId(null);
     }
@@ -669,9 +725,9 @@ export function CliMemoryHubModal({
             >
               <Sparkles size={14} strokeWidth={1.75} />
               <span>记事贴</span>
-              {allIntents.length > 0 ? (
+              {allEvents.length > 0 ? (
                 <span className="bc-cli-memory-tab-count">
-                  {String(allIntents.filter((i) => i.status !== "dismissed").length)}
+                  {String(allEvents.length)}
                 </span>
               ) : null}
             </button>
@@ -920,7 +976,7 @@ export function CliMemoryHubModal({
                       type="button"
                       className="bc-btn sm primary"
                       data-testid="cli-memory-batch-apply-btn"
-                      disabled={batchSaving || allIntents.length === 0}
+                      disabled={batchSaving || allEventTodos.length === 0}
                       onClick={() => void handleBatchSchedule()}
                     >
                       <Clock size={13} strokeWidth={1.85} />
@@ -929,7 +985,7 @@ export function CliMemoryHubModal({
                   </div>
                 </section>
 
-                {/* Filter Pills */}
+                {/* Refined Event Category Filter Pills */}
                 <div
                   className="bc-cli-filter-row"
                   data-testid="cli-memory-intent-filters"
@@ -937,45 +993,44 @@ export function CliMemoryHubModal({
                   <div className="bc-cli-filter-pills">
                     <button
                       type="button"
-                      className={`bc-cli-filter-pill ${intentFilter === "all" ? "active" : ""}`}
+                      className={`bc-cli-filter-pill ${eventFilter === "all" ? "active" : ""}`}
                       data-testid="cli-memory-filter-all"
-                      onClick={() => setIntentFilter("all")}
+                      onClick={() => setEventFilter("all")}
                     >
-                      <span>全部</span>
-                      <span>({String(explicitCount + latentCount)})</span>
+                      <span>全部事件</span>
+                      <span>({String(allEvents.length)})</span>
                     </button>
+                    {presentCategories.map((cat) => {
+                      const catCount = allEvents.filter(
+                        (e) => e.event_category === cat,
+                      ).length;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          className={`bc-cli-filter-pill ${eventFilter === cat ? "active" : ""}`}
+                          data-testid={`cli-memory-filter-${cat}`}
+                          onClick={() => setEventFilter(cat)}
+                        >
+                          <span>{CLI_EVENT_CATEGORY_LABELS_ZH[cat]}</span>
+                          <span>({String(catCount)})</span>
+                        </button>
+                      );
+                    })}
                     <button
                       type="button"
-                      className={`bc-cli-filter-pill ${intentFilter === "explicit" ? "active" : ""}`}
-                      data-testid="cli-memory-filter-explicit"
-                      onClick={() => setIntentFilter("explicit")}
-                    >
-                      <span>手头在忙的事</span>
-                      <span>({String(explicitCount)})</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`bc-cli-filter-pill ${intentFilter === "latent" ? "active" : ""}`}
-                      data-testid="cli-memory-filter-latent"
-                      onClick={() => setIntentFilter("latent")}
-                    >
-                      <span>帮你留心到的事</span>
-                      <span>({String(latentCount)})</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`bc-cli-filter-pill ${intentFilter === "scheduled" ? "active" : ""}`}
+                      className={`bc-cli-filter-pill ${eventFilter === "scheduled" ? "active" : ""}`}
                       data-testid="cli-memory-filter-scheduled"
-                      onClick={() => setIntentFilter("scheduled")}
+                      onClick={() => setEventFilter("scheduled")}
                     >
                       <span>到点自动盯</span>
-                      <span>({String(scheduledCount)})</span>
+                      <span>({String(scheduledEventCount)})</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Standalone Interactive IntentTaskPostCard Gallery */}
-                {filteredIntents.length === 0 ? (
+                {/* Standalone Interactive EventTaskPostCard Gallery */}
+                {filteredEvents.length === 0 ? (
                   <div
                     className="bc-cli-empty-state"
                     data-testid="cli-memory-empty-intents"
@@ -994,7 +1049,7 @@ export function CliMemoryHubModal({
                     >
                       {isPulseActive
                         ? "正在顺手翻看记录整理小本本..."
-                        : "这个分类下还没有记事贴"}
+                        : "这个分类下还没有待办事件"}
                     </div>
                     <div
                       style={{
@@ -1003,7 +1058,7 @@ export function CliMemoryHubModal({
                         maxWidth: 460,
                       }}
                     >
-                      连上电脑上的助手后，平时聊过、做过的事都会顺手整理成记事贴；点一下就能接着办，也能定个时间让它替你盯着。
+                      连上电脑上的助手后，平时聊过、做过的事都会按事件归拢成清单卡片；每项待办都能单独勾选、定时间或交办。
                     </div>
                     <div style={{ display: "inline-flex", gap: 8, marginTop: 4 }}>
                       <button
@@ -1030,18 +1085,86 @@ export function CliMemoryHubModal({
                     className="bc-cli-intent-list"
                     data-testid="cli-memory-intent-list"
                   >
-                    {filteredIntents.map((intent) => (
-                      <IntentTaskPostCard
-                        key={intent.intent_id}
-                        intent={intent}
-                        busy={busyIntentId === intent.intent_id}
+                    {filteredEvents.map((event) => (
+                      <EventTaskPostCard
+                        key={event.event_key}
+                        event={event}
+                        busyIntentId={busyIntentId}
                         onScheduleIntent={handleScheduleIntentFromCard}
                         onDelegateToCli={handleDelegateIntentFromCard}
                         onUpdateStatus={handlePatchIntentStatus}
+                        onChangeEntryTier={handlePatchIntentTier}
                       />
                     ))}
                   </div>
                 )}
+
+                {/* Non-Event Collaboration Preferences & Background Habits Drawer */}
+                {activePreferences.length > 0 ? (
+                  <details
+                    className="bc-cli-preferences-drawer"
+                    data-testid="cli-memory-preferences-drawer"
+                  >
+                    <summary className="bc-cli-preferences-summary">
+                      ⚙️ 助手顺手记住的协作偏好与后台习惯（{String(activePreferences.length)} 条 · 不单独列为事件）
+                    </summary>
+                    <div className="bc-cli-preferences-list">
+                      {activePreferences.map((pref) => {
+                        const isBusy = busyIntentId === pref.intent_id;
+                        return (
+                          <div
+                            key={pref.intent_id}
+                            className="bc-cli-preference-row"
+                            data-testid={`cli-preference-row-${pref.intent_id}`}
+                          >
+                            <div className="bc-cli-preference-copy">
+                              <div className="bc-cli-preference-head">
+                                <span className="bc-cli-preference-title">
+                                  {pref.title}
+                                </span>
+                                <span className="bc-cli-source-badge">
+                                  来自: {formatCliFamilyLabel(pref.source_cli_family)}
+                                </span>
+                              </div>
+                              {pref.summary ? (
+                                <div className="bc-cli-preference-desc">
+                                  {pref.summary}
+                                </div>
+                              ) : null}
+                            </div>
+                            <div className="bc-cli-preference-actions">
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                data-testid={`cli-preference-promote-btn-${pref.intent_id}`}
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handlePatchIntentTier(pref, "todo")
+                                }
+                              >
+                                <span>转为待办事件</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                data-testid={`cli-preference-dismiss-btn-${pref.intent_id}`}
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handlePatchIntentStatus(
+                                    pref,
+                                    "dismissed",
+                                  )
+                                }
+                              >
+                                <span>擦掉</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </details>
+                ) : null}
 
                 {archivedDismissedIntents.length > 0 ? (
                   <details

@@ -7,13 +7,37 @@ import {
   parseOarFamilyFromConnectorId,
   resolveOarRuntimeCatalogEntry,
   type CliDiscoveredIntentView,
+  type CliEventCategory,
   type CliIntentScheduleInput,
   type CliMemoryCadenceKind,
+  type CliMemoryEventGroupView,
   type CliMemoryOverviewResponse,
   type MessageAttachment,
 } from "./types.js";
 
 export type CliIntentFilterTab = "all" | "explicit" | "latent" | "scheduled";
+
+export type CliEventFilterTab = "all" | "scheduled" | CliEventCategory;
+
+export const CLI_EVENT_CATEGORY_ORDER: readonly CliEventCategory[] = [
+  "product_dev",
+  "business_research",
+  "fundraising_strategy",
+  "site_ops",
+  "daily_routine",
+  "general",
+];
+
+export const CLI_EVENT_CATEGORY_LABELS_ZH: Readonly<
+  Record<CliEventCategory, string>
+> = {
+  product_dev: "产品研发",
+  business_research: "业务与调研",
+  fundraising_strategy: "融资与商业",
+  site_ops: "网站与发布",
+  daily_routine: "日常习惯",
+  general: "日常事项",
+};
 
 export interface CliTriggerTimingDraft {
   readonly cadenceKind: CliMemoryCadenceKind;
@@ -151,9 +175,33 @@ export function countUnscheduledActionableIntents(
 ): number {
   return intents.filter(
     (item) =>
+      item.entry_tier !== "preference" &&
       (item.status === "new" || item.status === "active") &&
       !item.linked_schedule_id,
   ).length;
+}
+
+export function isCliEventGroupScheduled(
+  event: Pick<CliMemoryEventGroupView, "scheduled_todo_count" | "todos">,
+): boolean {
+  if (event.scheduled_todo_count > 0) return true;
+  return event.todos.some(
+    (todo) =>
+      todo.status === "scheduled" || Boolean(todo.linked_schedule_id),
+  );
+}
+
+export function filterCliEventGroups(
+  events: readonly CliMemoryEventGroupView[],
+  filter: CliEventFilterTab,
+): readonly CliMemoryEventGroupView[] {
+  if (filter === "all") {
+    return events;
+  }
+  if (filter === "scheduled") {
+    return events.filter((event) => isCliEventGroupScheduled(event));
+  }
+  return events.filter((event) => event.event_category === filter);
 }
 
 export function filterCliDiscoveredIntents(
