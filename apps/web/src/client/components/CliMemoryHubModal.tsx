@@ -59,8 +59,38 @@ export {
   type CliTriggerTimingDraft,
 };
 
-function formatIsoTimestampZh(iso: string | null | undefined, fallback: string): string {
+function formatIsoTimestampZh(
+  iso: string | null | undefined,
+  fallback: string,
+  timeZone?: string | null,
+): string {
   if (!iso || !iso.trim()) return fallback;
+  if (timeZone && timeZone.trim()) {
+    try {
+      const d = new Date(iso);
+      if (!Number.isNaN(d.getTime())) {
+        const parts = new Intl.DateTimeFormat("en-CA", {
+          timeZone: timeZone.trim(),
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        }).formatToParts(d);
+        const pick = (type: string) =>
+          parts.find((p) => p.type === type)?.value ?? "";
+        const mm = pick("month");
+        const dd = pick("day");
+        const hh = pick("hour");
+        const mi = pick("minute");
+        if (mm && dd && hh && mi) {
+          return `${mm}-${dd} ${hh === "24" ? "00" : hh}:${mi}`;
+        }
+      }
+    } catch {
+      // Fall back to local formatter if timezone string is unsupported
+    }
+  }
   const formatted = formatShortTime(iso);
   return formatted || fallback;
 }
@@ -1445,6 +1475,7 @@ export function CliMemoryHubModal({
                             interval_hours: pulseIntervalHours,
                             cron_expr: pulseCronExpr,
                           }),
+                          overview?.pulse_schedule.timezone ?? resolveLocalTimezone(),
                         )
                       : "已暂停"}
                   </strong>

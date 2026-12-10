@@ -456,6 +456,7 @@ export function buildCliMemoryMaintenancePrompt(
     "- 绝对禁止读取或引用：auth.json、.credentials*、oauth_creds*、.env*、secrets*、任何 token / key / 密码 / Cookie / 证书 / 钥匙串文件。",
     "- 记忆文件与输出中绝不能出现任何 API Key、OAuth Token、密码、私钥、连接串或个人隐私原文；如需提及，写成「[已脱敏]」。",
     "- 只读查看用户 CLI 记忆与历史；除 BOTCAMP_MEMORY.md 外，不要创建、修改或删除任何其他文件，不要执行网络请求或安装命令。",
+    "- 高信噪比快速采样（目标 60~90 秒内完成）：优先查看 AGENTS.md / CLAUDE.md / GEMINI.md / MEMORY.md、近期会话摘要 / 工件标题以及 history.jsonl 末尾最近记录，避免逐行通读数十 MB 的 transcript_full.jsonl 原始长日志。",
     "",
     "## 本机 CLI 记忆指针（仅元数据，按需只读查看）",
     ...pointerLines,

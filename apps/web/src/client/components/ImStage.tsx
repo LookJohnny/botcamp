@@ -2667,18 +2667,20 @@ export function ImStage({
                                 📎 {att.filename || att.title}
                               </div>
                               {att.content ? (
-                                <pre
-                                  className="bc-code-pre"
-                                  style={{
-                                    padding: "6px 8px",
-                                    borderRadius: 6,
-                                    background: "var(--code-bg)",
-                                    maxWidth: "100%",
-                                    overflowX: "auto",
-                                  }}
-                                >
-                                  <code>{att.content.slice(0, 600)}</code>
-                                </pre>
+                                  <pre
+                                    className="bc-code-pre"
+                                    style={{
+                                      padding: "6px 8px",
+                                      borderRadius: 6,
+                                      background: "var(--code-bg)",
+                                      maxWidth: "100%",
+                                      overflowX: "auto",
+                                      whiteSpace: "pre-wrap",
+                                      overflowWrap: "anywhere",
+                                    }}
+                                  >
+                                    <code>{att.content.slice(0, 600)}</code>
+                                  </pre>
                               ) : null}
                             </div>
                           );

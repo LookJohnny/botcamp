@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.5.1}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.6.0}"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
   exit 1
