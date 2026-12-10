@@ -27,8 +27,17 @@ import {
   type RunnerPairExchangeResultView,
   type RunnerPairIntentCreatedView,
 } from "../services/api/src/index.js";
+import {
+  CLI_MEMORY_INTENT_SCHEDULE_TITLE_PREFIX,
+  CLI_MEMORY_PULSE_SCHEDULE_TITLE,
+  CliMemoryService,
+  LEGACY_BOTCAMP_MEMORY_FILENAME,
+  LEGACY_CLI_MEMORY_CALLBACK_THREAD_TITLES,
+  migrateLegacyCliMemoryNaming,
+} from "../services/api/src/cli-memory-service.js";
+import { PlatformEventHub } from "../services/api/src/platform-events.js";
 
-describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Thread & User-Controlled Triggers", () => {
+describe("V49 「我的小本本」 CLI-Native Memory (`MEMORY.md`), Auto-Connect, Callback Thread & User-Controlled Triggers", () => {
   const activeGateways: BotCampApiGateway[] = [];
   const activeStores: PlatformStore[] = [];
   const tempDirs: string[] = [];
@@ -314,6 +323,9 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
     expect(initial.auto_connect_enabled).toBe(true);
     expect(initial.bootstrapped).toBe(false);
     expect(initial.memory_filename).toBe(BOTCAMP_MEMORY_FILENAME);
+    expect(initial.memory_filename).toBe("MEMORY.md");
+    expect(initial.pulse_schedule.title).toBe("我的小本本 · 自动整理");
+    expect(CLI_MEMORY_PULSE_SCHEDULE_TITLE).toBe("我的小本本 · 自动整理");
     expect(initial.connected_clis).toHaveLength(0);
     expect(initial.active_pulse_status).toBe("idle");
 
@@ -379,6 +391,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
     const memThread = threads.find((t) => t.thread_id === boot1.overview.memory_thread_id);
     expect(memThread).toBeDefined();
     expect(memThread?.title).toBe(CLI_MEMORY_CALLBACK_THREAD_TITLE);
+    expect(memThread?.title).toBe("我的小本本");
     expect(memThread?.pinned).toBe(true);
 
     // 2E. Second bootstrap without `force_pulse` is idempotent (no duplicate pulse!)
@@ -474,9 +487,9 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
       // 3B. Runner completes with full `memory_pulse_receipt` (including an accidental secret to verify redaction)
       const nowIso = new Date().toISOString();
       const rawMarkdown = [
-        "# BOTCAMP_MEMORY.md",
+        "# 我的小本本 · MEMORY.md",
         "",
-        "## 工作上下文",
+        "## 最近在忙什么",
         "- 正在推进 Q4 发布与监控告警收口（泄露测试 token: sk-live-secret1234567890123456）",
       ].join("\n");
 
@@ -489,7 +502,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
         },
         body: {
           lease_epoch: claimed?.lease_epoch,
-          assistant_text: "已完成本机 Codex 记忆检索，发现 2 项显性需求与 2 项潜在需求。",
+          assistant_text: "已顺手帮你整理好小本本（MEMORY.md）：手头在忙 2 件、帮你留心 2 件。",
           artifacts: [
             {
               filename: BOTCAMP_MEMORY_FILENAME,
@@ -499,7 +512,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
           ],
           memory_pulse_receipt: {
             memory_markdown: rawMarkdown,
-            memory_file_path: "/Users/lin/.botcamp/BOTCAMP_MEMORY.md",
+            memory_file_path: "/Users/lin/.botcamp/MEMORY.md",
             source_cli_family: "codex",
             inspected_sources: ["~/.codex/AGENTS.md", "~/.codex/memories"],
             pulse_mode: "discover",
@@ -585,7 +598,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
         })
       ).body as CliMemoryOverviewResponse;
       expect(afterComplete.active_pulse_status).toBe("completed");
-      expect(afterComplete.memory_file_path).toBe("/Users/lin/.botcamp/BOTCAMP_MEMORY.md");
+      expect(afterComplete.memory_file_path).toBe("/Users/lin/.botcamp/MEMORY.md");
       expect(afterComplete.memory_markdown).not.toContain("sk-live-secret1234567890123456");
       expect(afterComplete.memory_markdown).toContain(BOTCAMP_MEMORY_INDEX_START);
       expect(afterComplete.counts).toEqual({
@@ -595,7 +608,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
         scheduled_count: 0,
       });
 
-      // Verify callback message in IM thread has BOTCAMP_MEMORY.md `doc` attachment
+      // Verify callback message in IM thread has 「我的小本本」 MEMORY.md `doc` attachment
       const msgsRes = await gateway.dispatch({
         method: "GET",
         path: `/v1/platform/im/threads/${memoryThreadId ?? ""}/messages`,
@@ -612,8 +625,13 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
           ),
       );
       expect(callbackMsg).toBeDefined();
-      expect(callbackMsg?.body).toContain("显性需求");
-      expect(callbackMsg?.body).toContain("潜在需求");
+      expect(callbackMsg?.body.startsWith("📒 已顺手帮你整理好小本本")).toBe(true);
+      expect(callbackMsg?.body).toContain("手头在忙的事 2 件");
+      expect(callbackMsg?.body).toContain("帮你留心到的事 2 件");
+      expect(callbackMsg?.body).not.toMatch(/灵犀|脉冲|显性需求|潜在需求/);
+      expect(
+        callbackMsg?.attachments.find((a) => a.filename === BOTCAMP_MEMORY_FILENAME)?.title,
+      ).toBe("我的小本本 (MEMORY.md)");
 
       // Verify all 3 required SSE event types fired!
       const eventTypes = new Set(receivedEvents.map((e) => e.type));
@@ -652,7 +670,8 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
       const linkedScheduleId = (schedRes.body as CliMemoryIntentScheduleResult).schedule
         .schedule_id;
 
-      // 3D. Fallback completion WITHOUT `memory_pulse_receipt` (parses BOTCAMP_MEMORY.md artifact!)
+      // 3D. Fallback completion WITHOUT `memory_pulse_receipt` from an older runner
+      //     (parses a legacy-named BOTCAMP_MEMORY.md artifact with legacy headings!)
       //     Must preserve completed, dismissed, and scheduled + linked_schedule_id, and add a new intent!
       const pulse2Res = await gateway.dispatch({
         method: "POST",
@@ -703,7 +722,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
               intent_id: "int_lat_perf_budget",
               kind: "latent",
               title: "首屏性能预算回归监测",
-              summary: "新增第 5 条潜在需求",
+              summary: "新增第 5 件帮你留心到的事",
               source_cli_family: "codex",
               status: "new",
             },
@@ -725,7 +744,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
           assistant_text: "通过 BOTCAMP_MEMORY.md 产物回传完成解析。",
           artifacts: [
             {
-              filename: BOTCAMP_MEMORY_FILENAME,
+              filename: LEGACY_BOTCAMP_MEMORY_FILENAME,
               language: "markdown",
               content: fallbackArtifactMd,
             },
@@ -833,7 +852,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
       path: `/v1/platform/im/threads/${threadId}/messages`,
       headers: lin.headers,
       body: {
-        body: "请记住：每周五下午提醒我核对客户续费清单，并写入 BOTCAMP_MEMORY.md",
+        body: "请记住：每周五下午提醒我核对客户续费清单，记进小本本",
       },
     });
     expect(msg1Res.status).toBe(201);
@@ -857,7 +876,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
       },
       body: {
         lease_epoch: feedbackJob?.lease_epoch,
-        assistant_text: "已将客户续费清单提醒写入 BOTCAMP_MEMORY.md。",
+        assistant_text: "已把客户续费清单提醒记进小本本（MEMORY.md）。",
       },
     });
 
@@ -874,7 +893,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
       path: `/v1/platform/im/threads/${threadId}/messages`,
       headers: lin.headers,
       body: {
-        body: "补充一条：把灰度发布 checklist 也纳入潜在需求",
+        body: "补充一条：灰度发布 checklist 也帮我留心一下",
       },
     });
     expect(msg2Res.status).toBe(201);
@@ -890,7 +909,12 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
     ).body as { readonly messages: readonly PlatformMessageView[] };
     expect(
       threadMsgs.messages.some(
-        (m) => m.sender.kind === "bot" && m.body.includes("离线") && m.body.includes("排队"),
+        (m) =>
+          m.sender.kind === "bot" &&
+          m.body.includes("离线") &&
+          m.body.includes("排队") &&
+          m.body.includes("小本本（MEMORY.md）") &&
+          !/唤醒|脉冲|灵犀/.test(m.body),
       ),
     ).toBe(true);
 
@@ -920,7 +944,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
     expect(foldedPayload.user_feedback_text).toContain("灰度发布 checklist");
   });
 
-  it("5) enforces user-decided trigger schedules (pulse schedule validation + due tick, per-intent & batch-intent schedules, BOTCAMP_MEMORY.md enrichment, sync_via_cli, and cross-user isolation)", async () => {
+  it("5) enforces user-decided trigger schedules (pulse schedule validation + due tick, per-intent & batch-intent schedules, MEMORY.md enrichment, sync_via_cli, and cross-user isolation)", async () => {
     const gateway = new BotCampApiGateway({
       platformDbPath: ":memory:",
       allowDevImpersonation: false,
@@ -1007,7 +1031,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
       Date.parse(afterTickOverview.pulse_schedule.next_run_at ?? ""),
     ).toBeGreaterThan(firstNextRunMs + 60_000);
 
-    // Complete due pulse with 3 discovered needs (2 explicit + 1 latent) and rich BOTCAMP_MEMORY.md
+    // Complete due pulse with 3 discovered needs (2 explicit + 1 latent) and rich MEMORY.md
     const nowIso = new Date().toISOString();
     await gateway.dispatch({
       method: "POST",
@@ -1021,8 +1045,8 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
         assistant_text: "定时记忆检索已完成。",
         memory_pulse_receipt: {
           memory_markdown:
-            "# BOTCAMP_MEMORY.md\n\n## 工作上下文\n- 关键项目：BotCamp v2.0 灵犀记忆上线冲刺\n",
-          memory_file_path: "/Users/lin/.botcamp/BOTCAMP_MEMORY.md",
+            "# 我的小本本 · MEMORY.md\n\n## 最近在忙什么\n- 关键项目：BotCamp v2.0 小本本上线冲刺\n",
+          memory_file_path: "/Users/lin/.botcamp/MEMORY.md",
           source_cli_family: "claude",
           inspected_sources: ["~/.claude/CLAUDE.md"],
           pulse_mode: "discover",
@@ -1098,6 +1122,8 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
     expect(singleSched.schedule.status).toBe("active");
     expect(singleSched.schedule.cadence_kind).toBe("weekdays");
     expect(singleSched.schedule.run_time_local).toBe("09:20");
+    expect(singleSched.schedule.title.startsWith(CLI_MEMORY_INTENT_SCHEDULE_TITLE_PREFIX)).toBe(true);
+    expect(CLI_MEMORY_INTENT_SCHEDULE_TITLE_PREFIX).toBe("小本本定时盯：");
     expect(singleSched.schedule.bot.bot_engine).toBe("local_oar");
     expect(
       singleSched.overview.intents.find((i) => i.intent_id === "int_s_morning_brief")
@@ -1120,7 +1146,7 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
     expect(rescheduled.schedule.schedule_id).toBe(singleSched.schedule.schedule_id);
     expect(rescheduled.schedule.cron_expr).toBe("30 9 * * 1-5");
 
-    // 5D. Running the linked local_oar schedule enriches deliverable with BOTCAMP_MEMORY.md context!
+    // 5D. Running the linked local_oar schedule enriches deliverable with 「我的小本本」 MEMORY.md context!
     const testRunRes = await gateway.dispatch({
       method: "POST",
       path: `/v1/platform/schedules/${singleSched.schedule.schedule_id}/test-run`,
@@ -1130,8 +1156,9 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
     expect(testRunRes.status).toBe(200);
     const testRun = testRunRes.body as BotScheduleTestRunResultView;
     expect(testRun.run.outcome).toBe("executed_succeeded");
-    expect(testRun.task?.artifacts[0]?.content).toContain("BOTCAMP_MEMORY.md");
-    expect(testRun.task?.artifacts[0]?.content).toContain("灵犀记忆上线冲刺");
+    expect(testRun.task?.artifacts[0]?.content).toContain("参考了「我的小本本」(MEMORY.md) 里记下的事");
+    expect(testRun.task?.artifacts[0]?.content).toContain("小本本上线冲刺");
+    expect(testRun.task?.artifacts[0]?.content).not.toContain("BOTCAMP_MEMORY.md");
 
     // 5E. Batch-schedule ALL remaining unscheduled intents at user-decided 19:00 daily
     const batchRes = await gateway.dispatch({
@@ -1210,5 +1237,103 @@ describe("V49 CLI-Native Memory (`BOTCAMP_MEMORY.md`), Auto-Connect, Callback Th
       headers: { authorization: `Bearer ${runner.deviceToken}` },
     });
     expect(runnerCredBlocked.status).toBe(403);
+  });
+
+  it("6) live-migrates legacy 「灵犀记忆 · CLI 需求脉冲」 thread titles and BOTCAMP_MEMORY.md paths / headings to 「我的小本本」 MEMORY.md losslessly", async () => {
+    const dir = createTempDir("xiaobenben-migrate");
+    const dbPath = path.join(dir, "platform.sqlite");
+    const gateway = new BotCampApiGateway({ platformDbPath: dbPath, allowDevImpersonation: false });
+    activeGateways.push(gateway);
+    const lin = await registerHuman(gateway, "lin_migrate", "林晓");
+    const runner = await pairRunnerForUser(gateway, lin.headers);
+    await sendHeartbeat(gateway, runner.deviceToken, [
+      makeInspection({ family: "codex", state: "available", authenticated: true }),
+    ]);
+    const bootRes = await gateway.dispatch({
+      method: "POST",
+      path: "/v1/platform/cli-memory/bootstrap",
+      headers: lin.headers,
+      body: {},
+    });
+    expect(bootRes.status).toBe(200);
+    const threadId = (bootRes.body as CliMemoryBootstrapResult).overview.memory_thread_id ?? "";
+    expect(threadId).not.toBe("");
+    activeGateways.splice(activeGateways.indexOf(gateway), 1);
+    gateway.close();
+
+    // Simulate a pre-「我的小本本」 database + legacy notebook file on disk.
+    const legacyTitle = LEGACY_CLI_MEMORY_CALLBACK_THREAD_TITLES[0] ?? "";
+    expect(legacyTitle).toBe("灵犀记忆 · CLI 需求脉冲");
+    const botcampDir = path.join(dir, ".botcamp");
+    const legacyFile = path.join(botcampDir, LEGACY_BOTCAMP_MEMORY_FILENAME);
+    const legacyMarkdown = [
+      "# BOTCAMP_MEMORY.md",
+      "",
+      "> BotCamp 主权记忆文件",
+      "",
+      "## 工作上下文",
+      "- 老用户手写的笔记：一字不能丢",
+      "",
+      BOTCAMP_MEMORY_INDEX_START,
+      "```json",
+      JSON.stringify({ intents: [] }),
+      "```",
+      BOTCAMP_MEMORY_INDEX_END,
+      "",
+    ].join("\n");
+    fs.mkdirSync(botcampDir, { recursive: true });
+    fs.writeFileSync(legacyFile, legacyMarkdown, "utf8");
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.prepare("UPDATE im_threads SET title = ?, description = ? WHERE thread_id = ?").run(
+        legacyTitle,
+        "BotCamp 灵犀记忆回传与互动频道",
+        threadId,
+      );
+      raw
+        .prepare(
+          "UPDATE platform_cli_memory_state SET memory_file_path = ?, memory_markdown = ? WHERE owner_actor_id = ?",
+        )
+        .run(legacyFile, legacyMarkdown, lin.actor.actor_id);
+    } finally {
+      raw.close();
+    }
+
+    // Re-opening the store + service runs the idempotent live migration.
+    const store = new PlatformStore({ dbPath, autoSeed: false });
+    activeStores.push(store);
+    const service = new CliMemoryService({
+      store,
+      events: new PlatformEventHub(),
+      getLiveRunnerStatus: () => ({ runnerOnline: false, inspections: [] }),
+    });
+    const db = store.getDatabaseHandle();
+    const thread = db
+      .prepare("SELECT title, description FROM im_threads WHERE thread_id = ?")
+      .get(threadId) as { readonly title: string; readonly description: string };
+    expect(thread.title).toBe("我的小本本");
+    expect(thread.description).not.toContain("灵犀");
+    expect(thread.description).toContain("MEMORY.md");
+
+    const overview = service.getOverview(lin.actor.actor_id);
+    const migratedFile = path.join(botcampDir, "MEMORY.md");
+    expect(overview.memory_filename).toBe("MEMORY.md");
+    expect(overview.memory_file_path).toBe(migratedFile);
+    expect(overview.memory_markdown.startsWith("# 我的小本本 · MEMORY.md\n")).toBe(true);
+    expect(overview.memory_markdown).toContain("老用户手写的笔记：一字不能丢");
+    expect(overview.memory_markdown).toContain(BOTCAMP_MEMORY_INDEX_START);
+    // On-disk copy is byte-identical and the legacy file stays as a backup.
+    expect(fs.readFileSync(migratedFile, "utf8")).toBe(legacyMarkdown);
+    expect(fs.readFileSync(legacyFile, "utf8")).toBe(legacyMarkdown);
+
+    // Idempotent: running again changes nothing and never clobbers the new file.
+    fs.writeFileSync(migratedFile, "# 我的小本本 · MEMORY.md\n用户新写的内容\n", "utf8");
+    migrateLegacyCliMemoryNaming(db);
+    expect(fs.readFileSync(migratedFile, "utf8")).toBe("# 我的小本本 · MEMORY.md\n用户新写的内容\n");
+    expect(service.getOverview(lin.actor.actor_id).memory_file_path).toBe(migratedFile);
+    const threadCount = db
+      .prepare("SELECT COUNT(*) AS n FROM im_threads WHERE title = ?")
+      .get(legacyTitle) as { readonly n: number };
+    expect(threadCount.n).toBe(0);
   });
 });

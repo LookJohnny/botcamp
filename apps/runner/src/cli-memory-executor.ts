@@ -7,6 +7,7 @@ import {
   BOTCAMP_MEMORY_FILENAME,
   BOTCAMP_MEMORY_INDEX_END,
   BOTCAMP_MEMORY_INDEX_START,
+  LEGACY_BOTCAMP_MEMORY_FILENAME,
   buildCliIntentId,
   extractBotcampMemorySections,
   isOarRuntimeFamily,
@@ -134,10 +135,52 @@ export interface ResolveBotcampMemoryFilePathOptions {
 }
 
 /**
- * Resolves the persistent sovereign memory path:
- * explicit option → `BOTCAMP_MEMORY_FILE_PATH` → `~/.botcamp/BOTCAMP_MEMORY.md`,
- * falling back to `<workspacesBaseDir>/.botcamp-memory/BOTCAMP_MEMORY.md` when the
- * preferred location is unwritable (or occupied by a directory).
+ * Lossless one-time migration for the default 「我的小本本」 location: when `MEMORY.md`
+ * does not exist yet but a legacy `BOTCAMP_MEMORY.md` regular (non-symlink) file sits in
+ * the same folder, its contents are copied over atomically. The copy is published with
+ * `link(2)` so a concurrently created `MEMORY.md` is never clobbered; the legacy file is
+ * left in place as a backup.
+ */
+export function migrateLegacyBotcampMemoryFile(targetPath: string): boolean {
+  if (path.basename(targetPath) !== BOTCAMP_MEMORY_FILENAME) {
+    return false;
+  }
+  try {
+    fs.lstatSync(targetPath);
+    return false; // Something already lives at MEMORY.md: never overwrite it.
+  } catch {
+    // Missing: fall through to migration.
+  }
+  const legacyPath = path.join(path.dirname(targetPath), LEGACY_BOTCAMP_MEMORY_FILENAME);
+  const legacyContent = readRegularTextFileNoFollow(legacyPath, MAX_MEMORY_FILE_BYTES);
+  if (legacyContent === null) {
+    return false;
+  }
+  const tmp = path.join(
+    path.dirname(targetPath),
+    `.${BOTCAMP_MEMORY_FILENAME}.${String(process.pid)}.${randomUUID()}.migrate.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmp, legacyContent, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.linkSync(tmp, targetPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // Ignore tmp cleanup errors
+    }
+  }
+}
+
+/**
+ * Resolves the persistent 「我的小本本」 path:
+ * explicit option → `BOTCAMP_MEMORY_FILE_PATH` → `~/.botcamp/MEMORY.md`,
+ * falling back to `<workspacesBaseDir>/.botcamp-memory/MEMORY.md` when the
+ * preferred location is unwritable (or occupied by a directory). Default locations
+ * auto-migrate a sibling legacy `BOTCAMP_MEMORY.md` (see {@link migrateLegacyBotcampMemoryFile}).
  */
 export function resolveBotcampMemoryFilePath(
   options: ResolveBotcampMemoryFilePathOptions,
@@ -145,12 +188,10 @@ export function resolveBotcampMemoryFilePath(
   const env = options.env ?? process.env;
   const fromEnv = env[BOTCAMP_MEMORY_FILE_PATH_ENV]?.trim() ?? "";
   const explicit = options.explicitPath?.trim() ?? "";
-  const preferred =
-    explicit.length > 0
-      ? path.resolve(explicit)
-      : fromEnv.length > 0
-        ? path.resolve(fromEnv)
-        : path.join(options.homeDir ?? os.homedir(), ".botcamp", BOTCAMP_MEMORY_FILENAME);
+  const isDefaultLocation = explicit.length === 0 && fromEnv.length === 0;
+  const preferred = !isDefaultLocation
+    ? path.resolve(explicit.length > 0 ? explicit : fromEnv)
+    : path.join(options.homeDir ?? os.homedir(), ".botcamp", BOTCAMP_MEMORY_FILENAME);
 
   const preferredOk = (() => {
     if (!isWritableDirectory(path.dirname(preferred))) {
@@ -164,11 +205,16 @@ export function resolveBotcampMemoryFilePath(
     }
   })();
   if (preferredOk) {
+    if (isDefaultLocation) {
+      migrateLegacyBotcampMemoryFile(preferred);
+    }
     return preferred;
   }
   const fallbackDir = path.join(path.resolve(options.workspacesBaseDir), ".botcamp-memory");
   fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
-  return path.join(fallbackDir, BOTCAMP_MEMORY_FILENAME);
+  const fallbackPath = path.join(fallbackDir, BOTCAMP_MEMORY_FILENAME);
+  migrateLegacyBotcampMemoryFile(fallbackPath);
+  return fallbackPath;
 }
 
 /** Reads a regular (non-symlink) UTF-8 file up to `maxBytes`; returns null otherwise. */
@@ -231,13 +277,15 @@ export function writeFileAtomicSync(absPath: string, content: string): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Extracts a full `BOTCAMP_MEMORY.md` document from stdout-only CLI replies
- * (`-p` / print mode): from the last `# BOTCAMP_MEMORY.md` heading (or the index start
- * marker) through `BOTCAMP_MEMORY_INDEX_END`. Returns null when no document is present.
+ * Extracts a full 「我的小本本」 document from stdout-only CLI replies (`-p` / print
+ * mode): from the last `# 我的小本本 · MEMORY.md` / `# MEMORY.md` / legacy
+ * `# BOTCAMP_MEMORY.md` heading (or the index start marker) through
+ * `BOTCAMP_MEMORY_INDEX_END`. Returns null when no document is present.
  */
 export function extractMemoryMarkdownFromAssistantText(text: string): string | null {
   const normalized = text.replace(/\r\n?/g, "\n");
-  const headingRe = /^#[ \t]+BOTCAMP_MEMORY(?:\.md)?\b[^\n]*$/gim;
+  const headingRe =
+    /^#[ \t]+(?:我的小本本|MEMORY\.md\b|BOTCAMP_MEMORY(?:\.md)?\b)[^\n]*$/gim;
   const endIdx = normalized.lastIndexOf(BOTCAMP_MEMORY_INDEX_END);
   if (endIdx >= 0) {
     const before = normalized.slice(0, endIdx);
@@ -272,7 +320,8 @@ export function extractMemoryMarkdownFromAssistantText(text: string): string | n
 
 /**
  * Fallback for CLIs that edited the human sections but dropped / broke the JSON index:
- * converts top-level bullets under 显性需求 / 潜在需求 headings into intents.
+ * converts top-level bullets under 手头在忙的事 / 帮你留心到的事 (and legacy 显性需求 /
+ * 潜在需求) headings into intents.
  */
 export function extractIntentsFromHumanSections(
   markdown: string,
@@ -283,9 +332,9 @@ export function extractIntentsFromHumanSections(
   let currentKind: CliIntentKind | null = null;
   for (const line of markdown.replace(/\r\n?/g, "\n").split("\n")) {
     if (/^#{2,3}\s+/.test(line)) {
-      currentKind = /显性需求|explicit/i.test(line)
+      currentKind = /手头在忙|显性需求|explicit/i.test(line)
         ? "explicit"
-        : /潜在需求|latent/i.test(line)
+        : /帮你留心|潜在需求|latent/i.test(line)
           ? "latent"
           : null;
       continue;
@@ -364,17 +413,18 @@ function buildCallbackSummaryZh(params: {
   ).length;
   const lead =
     params.pulseMode === "feedback"
-      ? `已根据你的反馈，借助本机 ${params.family} 的原生记忆能力修订 ${BOTCAMP_MEMORY_FILENAME}`
-      : `已借助本机 ${params.family} 的原生记忆能力完成需求发现并更新 ${BOTCAMP_MEMORY_FILENAME}`;
+      ? `已按你说的改好小本本（${BOTCAMP_MEMORY_FILENAME}）`
+      : `已顺手帮你整理好小本本（${BOTCAMP_MEMORY_FILENAME}）`;
   const top = params.intents
     .filter((i) => i.status === "new" || i.status === "active")
     .slice(0, 3)
     .map((i) => `「${i.title}」`)
     .join("、");
   return [
-    ...(params.unchanged === true ? ["本机 CLI 本次未发现新的需求变化。"] : []),
-    `${lead}：显性需求 ${String(explicitOpen)} 项待办、潜在需求 ${String(latentOpen)} 项待跟进（本次新增 ${String(params.newCount)} 项），共检视 ${String(params.inspectedCount)} 个本机记忆来源${params.channel === "assistant_stdout" ? "（CLI 以标准输出返回）" : ""}。`,
-    ...(top.length > 0 ? [`重点关注：${top}。`] : []),
+    ...(params.unchanged === true ? ["这次没发现什么新变化。"] : []),
+    `${lead}：手头在忙 ${String(explicitOpen)} 件、帮你留心 ${String(latentOpen)} 件。`,
+    `这次新记下 ${String(params.newCount)} 件，${params.family} 翻看了 ${String(params.inspectedCount)} 处电脑上的助手记录${params.channel === "assistant_stdout" ? "（内容从助手回复里带回）" : ""}。`,
+    ...(top.length > 0 ? [`可以先看看：${top}。`] : []),
   ].join("");
 }
 
@@ -411,7 +461,7 @@ export interface MemoryPulseExecutionContext {
 }
 
 /**
- * Executes a `memory_pulse` job: stages `BOTCAMP_MEMORY.md` into an isolated managed
+ * Executes a `memory_pulse` job: stages 「我的小本本」 `MEMORY.md` into an isolated managed
  * workspace, lets the user's own Agent CLI inspect its native memories/histories and
  * update the file (or print it to stdout), then parses, merges (sticky statuses),
  * redacts, atomically persists the memory, and reports `memory_pulse_receipt`.
@@ -499,7 +549,7 @@ export async function executeMemoryPulseJob(
     });
 
     await ctx.sendProgress(
-      `已在隔离记忆工作区准备 ${BOTCAMP_MEMORY_FILENAME}，发现 ${String(inspectedSources.length)} 个本机 CLI 记忆来源，启动本机 ${family} 原生记忆${payload.pulse_mode === "feedback" ? "反馈修订" : "需求发现"}...`,
+      `小本本（${BOTCAMP_MEMORY_FILENAME}）已备好，找到 ${String(inspectedSources.length)} 处电脑上的助手记录，正在请 ${family} ${payload.pulse_mode === "feedback" ? "按你说的改一改" : "顺手整理一下"}…`,
     );
 
     // 4. Drive the user's own Agent CLI
@@ -563,7 +613,7 @@ export async function executeMemoryPulseJob(
     if (candidate === null) {
       if (baseMarkdown.trim().length === 0) {
         throw new Error(
-          `本机 ${family} 未更新 ${BOTCAMP_MEMORY_FILENAME}，也未在回复中返回可解析的记忆文档。`,
+          `${family} 这次没有改小本本（${BOTCAMP_MEMORY_FILENAME}），回复里也没找到能看懂的小本本内容。`,
         );
       }
       // The CLI found nothing to change: keep (and re-normalize) the existing memory.
@@ -583,7 +633,7 @@ export async function executeMemoryPulseJob(
       i.source_cli_family === "unknown" ? Object.freeze({ ...i, source_cli_family: family }) : i,
     );
     if (candidateIntents.length === 0 && candidateParsed.cleanMarkdown.trim().length === 0) {
-      throw new Error(`本机 ${family} 返回的 ${BOTCAMP_MEMORY_FILENAME} 为空，已保留原记忆。`);
+      throw new Error(`${family} 交回来的小本本（${BOTCAMP_MEMORY_FILENAME}）是空的，原来的内容已原样保留。`);
     }
     const mergedIntents = mergeCliDiscoveredIntents(existingIntents, candidateIntents, {
       dismissedIntentIds: dismissedIds,
@@ -598,7 +648,7 @@ export async function executeMemoryPulseJob(
         : baseParsed.cleanMarkdown;
     const bodyMarkdown = redactSensitiveDiagnostics(
       baseEvolutionLog.length > 0
-        ? `${bodySource}\n\n## 记忆进化日志\n\n${baseEvolutionLog.map((e) => `- ${e}`).join("\n")}\n`
+        ? `${bodySource}\n\n## 整理记录\n\n${baseEvolutionLog.map((e) => `- ${e}`).join("\n")}\n`
         : bodySource,
     );
     const serialized = serializeBotcampMemoryMarkdown({
@@ -615,7 +665,7 @@ export async function executeMemoryPulseJob(
       doubleParsed.intents.length === mergedIntents.length ? doubleRedacted : serialized;
     const finalIntents = parseBotcampMemoryMarkdown(finalMarkdown).intents;
 
-    // 7. Atomically persist the sovereign memory file
+    // 7. Atomically persist 「我的小本本」
     writeFileAtomicSync(memoryFilePath, finalMarkdown);
 
     const existingIds = new Set(existingIntents.map((i) => i.intent_id));
@@ -644,11 +694,11 @@ export async function executeMemoryPulseJob(
       assistant_text: callbackSummary,
       artifacts: [
         {
-          title: BOTCAMP_MEMORY_FILENAME,
+          title: `我的小本本 (${BOTCAMP_MEMORY_FILENAME})`,
           filename: BOTCAMP_MEMORY_FILENAME,
           language: "markdown",
           content: finalMarkdown,
-          summary: "BotCamp 主权记忆文件（已脱敏）",
+          summary: "我的小本本（已去掉密钥等敏感信息）",
         },
       ],
       unified_diff: null,

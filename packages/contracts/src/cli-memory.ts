@@ -1,17 +1,36 @@
 /**
- * BotCamp sovereign living memory (`BOTCAMP_MEMORY.md`) contracts.
+ * 「我的小本本」(`MEMORY.md`) contracts.
  *
- * BotCamp keeps its own human-readable Markdown memory file, maintained by the user's
- * connected local Agent CLI (codex / claude / antigravity / gemini / ...) through its own
- * native memory, history, and file capabilities. The file contains:
- * - human sections (工作上下文 / 显性需求清单 / 潜在需求洞察 / 记忆进化日志), and
+ * BotCamp keeps a human-readable Markdown notebook, maintained by the user's connected
+ * local Agent CLI (codex / claude / antigravity / gemini / ...) through its own native
+ * memory, history, and file capabilities. Each card on it is a 「记事贴」. The file contains:
+ * - human sections (最近在忙什么 / 手头在忙的事 / 帮你留心到的事 / 整理记录), and
  * - a machine-readable JSON index fenced between `BOTCAMP_MEMORY_INDEX_START/END` markers.
+ *
+ * Legacy documents (`BOTCAMP_MEMORY.md` with 工作上下文 / 显性需求 / 潜在需求 / 记忆进化日志
+ * headings) are still parsed losslessly.
  *
  * Everything in this module is pure (no Node.js built-ins) so it is shared by the runner,
  * the API service, and the web client alike.
  */
 
-export const BOTCAMP_MEMORY_FILENAME = "BOTCAMP_MEMORY.md";
+export const BOTCAMP_MEMORY_FILENAME = "MEMORY.md";
+/** Pre-「我的小本本」 filename, auto-migrated to {@link BOTCAMP_MEMORY_FILENAME}. */
+export const LEGACY_BOTCAMP_MEMORY_FILENAME = "BOTCAMP_MEMORY.md";
+/** Display name of the notebook feature and its pinned IM thread. */
+export const BOTCAMP_MEMORY_DISPLAY_NAME_ZH = "我的小本本";
+/** Top-level heading of a freshly serialized notebook. */
+export const BOTCAMP_MEMORY_HEADING = `# ${BOTCAMP_MEMORY_DISPLAY_NAME_ZH} · ${BOTCAMP_MEMORY_FILENAME}`;
+/** Everyday-Chinese labels for the wire intent kinds (wire values stay `explicit` / `latent`). */
+export const CLI_INTENT_KIND_LABEL_ZH: Readonly<Record<"explicit" | "latent", string>> =
+  Object.freeze({
+    explicit: "手头在忙的事",
+    latent: "帮你留心到的事",
+  });
+/** Matches a notebook title line: `# 我的小本本…`, `# MEMORY.md…`, or legacy `# BOTCAMP_MEMORY…`. */
+const MEMORY_TITLE_LINE_RE = /^#\s+(?:我的小本本|MEMORY\.md|BOTCAMP_MEMORY(?:\.md)?)[^\n]*/i;
+/** Matches the generated blockquote under the title (new and legacy wording). */
+const MEMORY_BLURB_LINE_RE = /^>\s*(?:BotCamp\s|平时用电脑上的助手)/;
 export const BOTCAMP_MEMORY_INDEX_START = "<!-- BOTCAMP_MEMORY_INDEX_START -->";
 export const BOTCAMP_MEMORY_INDEX_END = "<!-- BOTCAMP_MEMORY_INDEX_END -->";
 export const BOTCAMP_MEMORY_INDEX_SCHEMA = "botcamp.memory.v1";
@@ -100,7 +119,7 @@ const SECRET_KEY_NAME_PATTERN =
 
 /**
  * Removes API keys, OAuth/Bearer tokens, PEM private keys, cloud access keys and
- * `secret=...` style assignments from free text destined for `BOTCAMP_MEMORY.md`.
+ * `secret=...` style assignments from free text destined for `MEMORY.md`.
  */
 export function redactBotcampMemorySecrets(text: string): string {
   if (text.length === 0) {
@@ -243,7 +262,11 @@ export function normalizeCliDiscoveredIntent(
   }
   const kindRaw = typeof obj["kind"] === "string" ? obj["kind"].trim().toLowerCase() : "";
   const kind: CliIntentKind =
-    kindRaw === "latent" || kindRaw === "潜在" || kindRaw === "潜在需求"
+    kindRaw === "latent" ||
+    kindRaw === "潜在" ||
+    kindRaw === "潜在需求" ||
+    kindRaw === "留心" ||
+    kindRaw === "帮你留心到的事"
       ? "latent"
       : "explicit";
   const discoveredAt = normalizeIsoTimestamp(obj["discovered_at"], now);
@@ -445,7 +468,7 @@ function tryParseJson(text: string): unknown {
 }
 
 /**
- * Parses a `BOTCAMP_MEMORY.md` document into its human Markdown (index block removed) and
+ * Parses a `MEMORY.md` (or legacy `BOTCAMP_MEMORY.md`) document into its human Markdown (index block removed) and
  * the normalized, deduplicated `CliDiscoveredIntent[]` from the fenced JSON index.
  * Falls back to the last fenced ```json block containing an `intents` array when the
  * index markers are missing (e.g. CLI stdout without markers).
@@ -516,16 +539,16 @@ export function parseBotcampMemoryMarkdown(markdown: string): {
 type SectionKey = "context" | "explicit" | "latent" | "evolution" | "other";
 
 function classifyHeading(heading: string): SectionKey {
-  if (/工作上下文|working context/i.test(heading)) {
+  if (/最近在忙什么|工作上下文|working context/i.test(heading)) {
     return "context";
   }
-  if (/显性需求|explicit needs?/i.test(heading)) {
+  if (/手头在忙|显性需求|explicit needs?/i.test(heading)) {
     return "explicit";
   }
-  if (/潜在需求|latent needs?/i.test(heading)) {
+  if (/帮你留心|潜在需求|latent needs?/i.test(heading)) {
     return "latent";
   }
-  if (/记忆进化日志|进化日志|evolution log/i.test(heading)) {
+  if (/整理记录|记忆进化日志|进化日志|evolution log/i.test(heading)) {
     return "evolution";
   }
   return "other";
@@ -550,9 +573,11 @@ export function extractBotcampMemorySections(markdown: string): BotcampMemorySec
     (line) => /^##\s+/.test(line) && classifyHeading(line) !== "other",
   );
   if (!looksStructured) {
-    const withoutTitle = source.replace(/^#\s+BOTCAMP_MEMORY(?:\.md)?[^\n]*\n?/i, "");
+    const withoutTitle = source.replace(new RegExp(`${MEMORY_TITLE_LINE_RE.source}\\n?`, "i"), "");
     return Object.freeze({
-      contextMarkdown: withoutTitle.replace(/^>\s*BotCamp[^\n]*\n?/m, "").trim(),
+      contextMarkdown: withoutTitle
+        .replace(/^>\s*(?:BotCamp|平时用电脑上的助手)[^\n]*\n?/m, "")
+        .trim(),
       evolutionLog: Object.freeze([]),
     });
   }
@@ -570,7 +595,7 @@ export function extractBotcampMemorySections(markdown: string): BotcampMemorySec
       continue;
     }
     if (current === "preamble") {
-      if (!/^#\s+BOTCAMP_MEMORY/i.test(line) && !/^>\s*BotCamp\s/.test(line)) {
+      if (!MEMORY_TITLE_LINE_RE.test(line) && !MEMORY_BLURB_LINE_RE.test(line)) {
         contextLines.push(line);
       }
       continue;
@@ -586,7 +611,7 @@ export function extractBotcampMemorySections(markdown: string): BotcampMemorySec
   }
   const contextMarkdown = contextLines
     .join("\n")
-    .replace(/^\s*_（暂无工作上下文[^\n]*）_\s*$/m, "")
+    .replace(/^\s*_（(?:暂无工作上下文|还没记下最近在忙什么)[^\n]*）_\s*$/m, "")
     .trim();
   return Object.freeze({
     contextMarkdown,
@@ -713,8 +738,8 @@ export interface SerializeBotcampMemoryParams {
 }
 
 /**
- * Renders a clean, structured `BOTCAMP_MEMORY.md`:
- * title + 工作上下文 + 显性需求清单 + 潜在需求洞察 + 记忆进化日志 + fenced JSON index.
+ * Renders a clean, structured 「我的小本本」`MEMORY.md`:
+ * title + 最近在忙什么 + 手头在忙的事 + 帮你留心到的事 + 整理记录 + fenced JSON index.
  * `bodyMarkdown` may be free-form context or a previous full memory document; previous
  * generated sections are regenerated (not duplicated) and the evolution log is carried
  * forward with a new entry prepended. Intents are deduplicated with sticky statuses
@@ -739,11 +764,11 @@ export function serializeBotcampMemoryMarkdown(params: SerializeBotcampMemoryPar
 
   const newLogEntry = [
     updatedAt,
-    `来源 CLI ${sourceCliFamily}`,
-    `显性需求 ${String(explicit.length)} 项（待办 ${String(openCount(explicit))}）`,
-    `潜在需求 ${String(latent.length)} 项（待跟进 ${String(openCount(latent))}）`,
+    `记录助手 ${sourceCliFamily}`,
+    `手头在忙 ${String(explicit.length)} 件（还没做完 ${String(openCount(explicit))}）`,
+    `帮你留心 ${String(latent.length)} 件（还要跟进 ${String(openCount(latent))}）`,
     ...(inspected.length > 0
-      ? [`检视来源：${inspected.slice(0, 8).join("、")}${inspected.length > 8 ? " 等" : ""}`]
+      ? [`翻看了：${inspected.slice(0, 8).join("、")}${inspected.length > 8 ? " 等" : ""}`]
       : []),
   ].join(" · ");
   const evolutionLog = [
@@ -766,27 +791,29 @@ export function serializeBotcampMemoryMarkdown(params: SerializeBotcampMemoryPar
   const indexJson = JSON.stringify(index, null, 2).replace(/</g, "\\u003c");
 
   const out = [
-    `# ${BOTCAMP_MEMORY_FILENAME}`,
+    BOTCAMP_MEMORY_HEADING,
     "",
-    `> BotCamp 主权记忆文件 · 最近更新 ${updatedAt} · 维护 CLI：${sourceCliFamily}。由你本机 Agent CLI 的原生记忆能力维护，可直接手动编辑；绝不记录任何密钥 / Token / 凭据。`,
+    `> 平时用电脑上的助手做过的事，顺手帮你记在小本本上，到点替你盯着。最近整理 ${updatedAt} · 记录助手：${sourceCliFamily}（可直接手动编辑；绝不记录任何密钥 / Token / 凭据）。`,
     "",
-    "## 工作上下文 · Working Context",
+    "## 最近在忙什么",
     "",
     contextMarkdown.length > 0
       ? contextMarkdown
-      : "_（暂无工作上下文，等待本机 Agent CLI 首次检视后补充）_",
+      : "_（还没记下最近在忙什么，等电脑上的助手第一次顺手整理后补上）_",
     "",
-    "## 显性需求清单 · Explicit Needs",
+    "## 手头在忙的事",
     "",
     explicit.length > 0
       ? explicit.map(renderIntentBlock).join("\n")
-      : "_（暂未发现显性需求）_",
+      : "_（手头暂时没有在忙的事）_",
     "",
-    "## 潜在需求洞察 · Latent Needs",
+    "## 帮你留心到的事",
     "",
-    latent.length > 0 ? latent.map(renderIntentBlock).join("\n") : "_（暂未发现潜在需求）_",
+    latent.length > 0
+      ? latent.map(renderIntentBlock).join("\n")
+      : "_（暂时没有需要帮你留心的事）_",
     "",
-    "## 记忆进化日志 · Evolution Log",
+    "## 整理记录",
     "",
     evolutionLog.map((entry) => `- ${entry}`).join("\n"),
     "",

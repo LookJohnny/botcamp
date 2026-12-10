@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   redactSensitiveDiagnostics,
@@ -30,13 +32,29 @@ import {
   type WorkspaceArtifactInput,
 } from "./platform-store.js";
 
-export const BOTCAMP_MEMORY_FILENAME = "BOTCAMP_MEMORY.md" as const;
+/** Canonical 「我的小本本」 filename (`~/.botcamp/MEMORY.md`). */
+export const BOTCAMP_MEMORY_FILENAME = "MEMORY.md" as const;
+/** Pre-「我的小本本」 filename, auto-migrated to {@link BOTCAMP_MEMORY_FILENAME}. */
+export const LEGACY_BOTCAMP_MEMORY_FILENAME = "BOTCAMP_MEMORY.md" as const;
+/** Top heading written into freshly generated / migrated notebooks. */
+export const BOTCAMP_MEMORY_HEADING = "# 我的小本本 · MEMORY.md" as const;
 export const BOTCAMP_MEMORY_INDEX_START =
   "<!-- BOTCAMP_MEMORY_INDEX_START -->" as const;
 export const BOTCAMP_MEMORY_INDEX_END =
   "<!-- BOTCAMP_MEMORY_INDEX_END -->" as const;
-export const CLI_MEMORY_CALLBACK_THREAD_TITLE =
-  "灵犀记忆 · CLI 需求脉冲" as const;
+export const CLI_MEMORY_CALLBACK_THREAD_TITLE = "我的小本本" as const;
+/** Older pinned-thread titles that are migrated in place to {@link CLI_MEMORY_CALLBACK_THREAD_TITLE}. */
+export const LEGACY_CLI_MEMORY_CALLBACK_THREAD_TITLES: readonly string[] = Object.freeze([
+  "灵犀记忆 · CLI 需求脉冲",
+]);
+/** Default title prefix for per-记事贴 schedules created from 「我的小本本」. */
+export const CLI_MEMORY_INTENT_SCHEDULE_TITLE_PREFIX = "小本本定时盯：" as const;
+/** Display title of the notebook's own automatic tidy-up schedule. */
+export const CLI_MEMORY_PULSE_SCHEDULE_TITLE = "我的小本本 · 自动整理" as const;
+/** Matches a notebook title line (`# 我的小本本…`, `# MEMORY.md…`, legacy `# BOTCAMP_MEMORY.md…`). */
+const MEMORY_DOC_TITLE_LINE_RE =
+  /^#[ \t]+(?:我的小本本|MEMORY\.md\b|BOTCAMP_MEMORY(?:\.md)?\b)/m;
+const CLI_MEMORY_CALLBACK_THREAD_DESCRIPTION = `电脑上已连好的助手平时帮你做过的事，会顺手记在这本小本本（${BOTCAMP_MEMORY_FILENAME}）上：手头在忙的事、帮你留心到的事都在这里，到点替你盯着。`;
 
 export type CliIntentKind = "explicit" | "latent";
 export type CliIntentPriority = "high" | "medium" | "low";
@@ -115,6 +133,8 @@ export interface CliConnectedRuntimeBotView {
 
 export interface CliMemoryPulseScheduleView {
   readonly schedule_id: string;
+  /** Everyday display title, e.g. 「我的小本本 · 自动整理」. */
+  readonly title: string;
   readonly enabled: boolean;
   readonly cadence_kind: CliMemoryCadenceKind;
   readonly run_time_local: string;
@@ -131,7 +151,9 @@ export interface CliMemoryOverviewResponse {
   readonly auto_connect_enabled: boolean;
   readonly bootstrapped: boolean;
   readonly memory_thread_id: string | null;
-  readonly memory_filename: typeof BOTCAMP_MEMORY_FILENAME;
+  readonly memory_filename:
+    | typeof BOTCAMP_MEMORY_FILENAME
+    | typeof LEGACY_BOTCAMP_MEMORY_FILENAME;
   readonly memory_file_path: string | null;
   readonly memory_markdown: string;
   readonly last_pulsed_at: string | null;
@@ -349,7 +371,7 @@ const READABLE_BASENAME_RE = /^[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}$/;
 const MACHINE_LOG_BASENAME_RE =
   /^(?:transcript(?:_full)?\.jsonl|rollout-[^/\\]+|history\.jsonl)$/i;
 const PRESERVED_CLI_DOC_BASENAME_RE =
-  /^(?:AGENTS\.md|CLAUDE\.md|GEMINI\.md|QWEN\.md|GROK\.md|CODEBUDDY\.md|BOTCAMP_MEMORY\.md)$/i;
+  /^(?:AGENTS\.md|CLAUDE\.md|GEMINI\.md|QWEN\.md|GROK\.md|CODEBUDDY\.md|MEMORY\.md|BOTCAMP_MEMORY\.md)$/i;
 
 function condenseDeepCliMemoryPath(rawMatch: string): string {
   const unquoted = rawMatch.replace(/^`|`$/g, "");
@@ -390,7 +412,7 @@ function humanizeIntentFieldText(
   if (field === "title") {
     text = text
       .replace(/^[-*•]\s+/, "")
-      .replace(/^\[(?:新发现|已定时|已完成|跟进中|显性|潜在)\]\s*/, "")
+      .replace(/^\[(?:新发现|已定时|已完成|跟进中|显性|潜在|手头在忙|帮你留心|到点盯着)\]\s*/, "")
       .replace(/^\*\*([^*]+)\*\*$/, "$1")
       .replace(/\s*\n\s*/g, " ");
   } else {
@@ -602,21 +624,22 @@ export function formatCliMemoryPulseCallbackBody(params: {
   const latentCount = Math.max(0, Math.trunc(params.latentCount));
   const total = explicitCount + latentCount;
   const sourceCli = params.sourceCliFamily.trim() || "CLI";
+  const tally = `手头在忙的事 ${String(explicitCount)} 件 · 帮你留心到的事 ${String(latentCount)} 件 · 来源：\`${sourceCli}\``;
 
   let firstLine: string;
   if (params.pulseMode === "feedback") {
     firstLine =
       total > 0
-        ? `已根据你的反馈更新本机 ${sourceCli} 记忆，整理出 ${String(total)} 张意图卡片（${String(explicitCount)} 项显性需求 · ${String(latentCount)} 项潜在需求）。`
-        : `已根据你的反馈更新本机 ${sourceCli} 记忆（0 项显性需求 · 0 项潜在需求）。`;
+        ? `📒 已按你说的改好小本本：现在有 ${String(total)} 张记事贴（${tally}）。`
+        : `📒 已按你说的改好小本本（${tally}）。`;
   } else {
     firstLine =
       total > 0
-        ? `已从本机 ${sourceCli} 记忆整理出 ${String(total)} 张意图卡片（${String(explicitCount)} 项显性需求 · ${String(latentCount)} 项潜在需求）。`
-        : `已完成本机 ${sourceCli} 记忆扫描，暂未发现新的待跟进事项（0 项显性需求 · 0 项潜在需求）。`;
+        ? `📒 已顺手帮你整理好小本本：记下 ${String(total)} 张记事贴（${tally}）。`
+        : `📒 已顺手翻了翻电脑上的记录，这次没有新要记的事（${tally}）。`;
   }
 
-  return `${firstLine}\n点选任意卡片即可直接委托推进，或设定由你决定的定时触发时间。`;
+  return `${firstLine}\n点开任意一张记事贴就能直接交给助手去办，也可以自己定个时间，让它到点替你盯着。`;
 }
 
 function deterministicIntentId(kind: CliIntentKind, title: string): string {
@@ -642,7 +665,13 @@ function normalizeIntentInput(
     return null;
   }
   const rawKind = obj["kind"];
-  const kind: CliIntentKind = rawKind === "latent" ? "latent" : "explicit";
+  const kind: CliIntentKind =
+    rawKind === "latent" ||
+    rawKind === "潜在需求" ||
+    rawKind === "帮你留心到的事" ||
+    rawKind === "帮你留心"
+      ? "latent"
+      : "explicit";
 
   const rawSummary =
     typeof obj["summary"] === "string"
@@ -777,9 +806,17 @@ function extractHeuristicIntentsFromMarkdown(
     const trimmed = line.trim();
     if (/^#{1,3}\s+/.test(trimmed)) {
       const lower = trimmed.toLowerCase();
-      if (lower.includes("显性需求") || lower.includes("explicit")) {
+      if (
+        lower.includes("手头在忙") ||
+        lower.includes("显性需求") ||
+        lower.includes("explicit")
+      ) {
         currentKind = "explicit";
-      } else if (lower.includes("潜在需求") || lower.includes("latent")) {
+      } else if (
+        lower.includes("帮你留心") ||
+        lower.includes("潜在需求") ||
+        lower.includes("latent")
+      ) {
         currentKind = "latent";
       } else {
         currentKind = null;
@@ -794,7 +831,7 @@ function extractHeuristicIntentsFromMarkdown(
       continue;
     }
     const rawItem = bulletMatch[1].trim();
-    if (rawItem.length < 3 || /^暂无/.test(rawItem)) {
+    if (rawItem.length < 3 || /^(?:暂无|暂时没有|手头暂时没有)/.test(rawItem)) {
       continue;
     }
     const boldTitleMatch = /^\*\*([^*]+)\*\*\s*(?:[:：\-—]\s*(.*))?$/.exec(
@@ -811,7 +848,7 @@ function extractHeuristicIntentsFromMarkdown(
     const humanized = humanizeCliIntentCopy({
       title: rawTitle,
       summary: rawSummary,
-      evidence_note: "来自你近期的本机记忆清单",
+      evidence_note: "来自你小本本上记下的事",
     });
     const title = humanized.title;
     const summary = humanized.summary;
@@ -936,41 +973,41 @@ export function serializeBotcampMemoryMarkdown(params: {
     const sourcesText =
       params.inspectedSources && params.inspectedSources.length > 0
         ? params.inspectedSources.join("、")
-        : `本机 ${params.sourceCliFamily} CLI 记忆源`;
+        : `电脑上 ${params.sourceCliFamily} 的记录`;
     const formatIntentLine = (item: CliDiscoveredIntent): string => {
       const statusTag =
         item.status === "scheduled"
-          ? "已定时"
+          ? "到点盯着"
           : item.status === "completed"
             ? "已完成"
             : item.status === "active"
               ? "跟进中"
               : "新发现";
       const evidence =
-        item.evidence_note.length > 0 ? `（溯源：${item.evidence_note}）` : "";
+        item.evidence_note.length > 0 ? `（为什么记下：${item.evidence_note}）` : "";
       return `- **[${statusTag}] ${item.title}**：${item.summary}${evidence}`;
     };
 
     const lines: string[] = [
-      `# ${BOTCAMP_MEMORY_FILENAME}`,
+      BOTCAMP_MEMORY_HEADING,
       "",
-      "## 工作上下文",
-      `- 最近维护 CLI：\`${params.sourceCliFamily}\``,
-      `- 更新时间：${params.updatedAt}`,
-      `- 检索来源：${sourcesText}`,
+      "## 最近在忙什么",
+      `- 记录助手：\`${params.sourceCliFamily}\``,
+      `- 最近整理：${params.updatedAt}`,
+      `- 翻看了：${sourcesText}`,
       "",
-      "## 显性需求清单",
+      "## 手头在忙的事",
       ...(explicitIntents.length > 0
         ? explicitIntents.map(formatIntentLine)
-        : ["- 暂无待处理显性需求。"]),
+        : ["- 手头暂时没有在忙的事。"]),
       "",
-      "## 潜在需求洞察",
+      "## 帮你留心到的事",
       ...(latentIntents.length > 0
         ? latentIntents.map(formatIntentLine)
-        : ["- 暂无新识别的潜在需求。"]),
+        : ["- 暂时没有需要帮你留心的事。"]),
       "",
-      "## 记忆进化日志",
-      `- ${params.updatedAt}：由 \`${params.sourceCliFamily}\` 同步维护记忆账本（显性 ${String(explicitIntents.length)} 项 / 潜在 ${String(latentIntents.length)} 项）。`,
+      "## 整理记录",
+      `- ${params.updatedAt}：\`${params.sourceCliFamily}\` 顺手整理了一遍（手头在忙 ${String(explicitIntents.length)} 件 / 帮你留心 ${String(latentIntents.length)} 件）。`,
     ];
     body = lines.join("\n");
   }
@@ -1047,6 +1084,126 @@ export function ensureCliMemoryTables(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_cli_memory_intents_owner_status
       ON platform_cli_memory_intents(owner_actor_id, status, updated_at DESC);
   `);
+  migrateLegacyCliMemoryNaming(db);
+}
+
+/**
+ * Best-effort lossless on-disk copy of a legacy `BOTCAMP_MEMORY.md` to its sibling
+ * `MEMORY.md` (only when the legacy file is a regular non-symlink file and `MEMORY.md`
+ * does not exist yet). Published via `link(2)` so an existing `MEMORY.md` is never
+ * clobbered; the legacy file is kept as a backup. Returns false only when a legacy
+ * file exists locally but could not be carried over (the caller then keeps the old path).
+ */
+function copyLegacyMemoryFileOnDisk(legacyPath: string, nextPath: string): boolean {
+  try {
+    fs.lstatSync(nextPath);
+    return true;
+  } catch {
+    // Missing: try to migrate.
+  }
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(legacyPath);
+  } catch {
+    return true; // Nothing on this machine to carry over (e.g. remote runner host).
+  }
+  let content: string;
+  try {
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 4 * 1024 * 1024) {
+      return false;
+    }
+    content = fs.readFileSync(legacyPath, "utf8");
+  } catch {
+    return false;
+  }
+  const tmp = path.join(
+    path.dirname(nextPath),
+    `.${BOTCAMP_MEMORY_FILENAME}.${String(process.pid)}.${randomUUID()}.migrate.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.linkSync(tmp, nextPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // Ignore tmp cleanup errors
+    }
+  }
+}
+
+/** Replaces a legacy `# BOTCAMP_MEMORY.md…` top line with the 「我的小本本」 heading. */
+export function migrateLegacyMemoryMarkdownHeading(markdown: string): string {
+  return markdown.replace(
+    /^(\s*)#[ \t]+BOTCAMP_MEMORY(?:\.md)?\b[^\n]*/,
+    (_full, lead: string) => `${lead}${BOTCAMP_MEMORY_HEADING}`,
+  );
+}
+
+/**
+ * Idempotent live-SQLite migration to 「我的小本本」 naming: renames legacy pinned
+ * callback threads, rewrites stored `.../BOTCAMP_MEMORY.md` paths to `.../MEMORY.md`
+ * (copying the file on disk when present), and swaps the legacy top heading of stored
+ * notebook Markdown. Never deletes any user content.
+ */
+export function migrateLegacyCliMemoryNaming(db: DatabaseSync): void {
+  try {
+    const titleStmt = db.prepare(
+      `UPDATE im_threads
+       SET title = ?,
+           description = CASE WHEN description LIKE '%灵犀%' OR description LIKE '%BOTCAMP_MEMORY%' THEN ? ELSE description END
+       WHERE title = ?`,
+    );
+    for (const legacyTitle of LEGACY_CLI_MEMORY_CALLBACK_THREAD_TITLES) {
+      titleStmt.run(
+        CLI_MEMORY_CALLBACK_THREAD_TITLE,
+        CLI_MEMORY_CALLBACK_THREAD_DESCRIPTION,
+        legacyTitle,
+      );
+    }
+  } catch {
+    // im_threads may not exist yet in minimal test databases.
+  }
+
+  const legacySuffix = `/${LEGACY_BOTCAMP_MEMORY_FILENAME}`;
+  const rows = db
+    .prepare(
+      `SELECT owner_actor_id, memory_file_path, memory_markdown
+       FROM platform_cli_memory_state
+       WHERE memory_file_path LIKE ? OR memory_file_path = ? OR memory_markdown LIKE ?`,
+    )
+    .all(`%${legacySuffix}`, LEGACY_BOTCAMP_MEMORY_FILENAME, "%# BOTCAMP_MEMORY%") as unknown as readonly {
+    readonly owner_actor_id: string;
+    readonly memory_file_path: string | null;
+    readonly memory_markdown: string;
+  }[];
+  if (rows.length === 0) {
+    return;
+  }
+  const updateStmt = db.prepare(
+    `UPDATE platform_cli_memory_state
+     SET memory_file_path = ?, memory_markdown = ?
+     WHERE owner_actor_id = ?`,
+  );
+  for (const row of rows) {
+    let nextPath = row.memory_file_path;
+    if (
+      nextPath !== null &&
+      (nextPath === LEGACY_BOTCAMP_MEMORY_FILENAME || nextPath.endsWith(legacySuffix))
+    ) {
+      const migratedPath = `${nextPath.slice(0, nextPath.length - LEGACY_BOTCAMP_MEMORY_FILENAME.length)}${BOTCAMP_MEMORY_FILENAME}`;
+      if (!path.isAbsolute(nextPath) || copyLegacyMemoryFileOnDisk(nextPath, migratedPath)) {
+        nextPath = migratedPath;
+      }
+    }
+    const nextMarkdown = migrateLegacyMemoryMarkdownHeading(row.memory_markdown);
+    if (nextPath !== row.memory_file_path || nextMarkdown !== row.memory_markdown) {
+      updateStmt.run(nextPath, nextMarkdown, row.owner_actor_id);
+    }
+  }
 }
 
 function validateRunTimeLocal(raw: string): string {
@@ -1259,9 +1416,9 @@ function buildDefaultPulsePrompt(params: {
   readonly feedbackText?: string;
 }): string {
   if (params.mode === "feedback" && params.feedbackText) {
-    return `请使用本机 ${params.family} CLI 能力根据用户最新反馈更新 ${BOTCAMP_MEMORY_FILENAME} 并同步显性/潜在需求清单：\n${params.feedbackText}`;
+    return `请用 ${params.family} 自己的本事，按用户刚说的话改一改「我的小本本」（${BOTCAMP_MEMORY_FILENAME}），把手头在忙的事和帮你留心到的事一起理顺：\n${params.feedbackText}`;
   }
-  return `请使用本机 ${params.family} CLI 自身记忆检索能力，扫描近期工作上下文与历史会话，发现全部显性需求（explicit）与潜在需求（latent），并维护更新 ${BOTCAMP_MEMORY_FILENAME}。`;
+  return `请用 ${params.family} 自己的记忆和历史记录，翻一翻用户最近在忙什么，把手头在忙的事（explicit）和帮你留心到的事（latent）都顺手记进「我的小本本」（${BOTCAMP_MEMORY_FILENAME}）。`;
 }
 
 export class CliMemoryService {
@@ -1436,9 +1593,9 @@ export class CliMemoryService {
           ownerActorId: params.ownerActorId,
           handle,
           displayName: `${shortName} 本机助手`,
-          roleTitle: `本机 ${shortName} Agent CLI 记忆与执行助手`,
-          bio: `已自动直连本机 ${fullName}，支持检索本机 CLI 记忆、发现显性与潜在需求、维护 ${BOTCAMP_MEMORY_FILENAME} 及定时执行任务。`,
-          systemPrompt: `你是直连本机 ${fullName} 的灵犀记忆与执行助手。请使用本机 CLI 自身能力检索记忆、发现显性与潜在需求，并严谨维护 ${BOTCAMP_MEMORY_FILENAME}，绝不读取或泄露任何密钥与凭据。`,
+          roleTitle: `电脑上的 ${shortName} 助手 · 帮你记小本本、到点办事`,
+          bio: `已自动连上你电脑上的 ${fullName}：平时做过的事会顺手记进「我的小本本」（${BOTCAMP_MEMORY_FILENAME}），手头在忙的事、帮你留心到的事都能到点替你盯着。`,
+          systemPrompt: `你是连在用户电脑上 ${fullName} 的小帮手。请用 CLI 自己的本事翻看记录，把手头在忙的事和帮你留心到的事认真记进「我的小本本」（${BOTCAMP_MEMORY_FILENAME}），绝不读取或泄露任何密钥与凭据。`,
           botEngine: "local_oar",
           oarRuntimeFamily: family,
           defaultPermissionProfile: "managed_workspace",
@@ -1493,6 +1650,23 @@ export class CliMemoryService {
     });
   }
 
+  /** Renames a legacy-titled pinned callback thread to 「我的小本本」 in place. */
+  private migrateLegacyCallbackThreadTitle(threadId: string): void {
+    const row = this.db
+      .prepare("SELECT title FROM im_threads WHERE thread_id = ?")
+      .get(threadId) as { readonly title: string } | undefined;
+    if (row === undefined || !LEGACY_CLI_MEMORY_CALLBACK_THREAD_TITLES.includes(row.title)) {
+      return;
+    }
+    this.db
+      .prepare("UPDATE im_threads SET title = ?, description = ? WHERE thread_id = ?")
+      .run(
+        CLI_MEMORY_CALLBACK_THREAD_TITLE,
+        CLI_MEMORY_CALLBACK_THREAD_DESCRIPTION,
+        threadId,
+      );
+  }
+
   private ensureCallbackThread(
     ownerActorId: string,
     bots: readonly PublicActorView[],
@@ -1510,6 +1684,7 @@ export class CliMemoryService {
         | { readonly thread_id: string }
         | undefined;
       if (exists) {
+        this.migrateLegacyCallbackThreadTitle(exists.thread_id);
         this.ensureBotsInMemoryThread(
           exists.thread_id,
           bots.map((b) => b.actor_id),
@@ -1521,7 +1696,7 @@ export class CliMemoryService {
     const created = this.store.createGroupThread({
       creatorActorId: ownerActorId,
       title: CLI_MEMORY_CALLBACK_THREAD_TITLE,
-      description: `BotCamp 灵犀记忆回传与互动频道：由本机已连接的 Agent CLI 自主检索记忆、发现显性与潜在需求并维护 ${BOTCAMP_MEMORY_FILENAME}。`,
+      description: CLI_MEMORY_CALLBACK_THREAD_DESCRIPTION,
       memberHandles: bots.map((b) => b.handle),
       avatarEmoji: "🧠",
       avatarHue: 245,
@@ -1762,6 +1937,7 @@ export class CliMemoryService {
       connected_clis: connectedClis,
       pulse_schedule: Object.freeze({
         schedule_id: state.pulse_schedule_id,
+        title: CLI_MEMORY_PULSE_SCHEDULE_TITLE,
         enabled: state.pulse_schedule_enabled === 1,
         cadence_kind: state.pulse_cadence_kind,
         run_time_local: state.pulse_run_time_local,
@@ -2041,8 +2217,8 @@ export class CliMemoryService {
         API_ERROR_CODES.POLICY_VIOLATION,
         409,
         params.cliFamily
-          ? `本机 ${params.cliFamily} CLI 当前未就绪或 Runner 离线，无法发起记忆检索脉冲。`
-          : "本机 Runner 当前离线或暂无已登录的 Agent CLI，无法立即发起记忆检索脉冲。",
+          ? `电脑上的 ${params.cliFamily} 现在还没准备好（或者 Runner 没在线），暂时没法顺手整理小本本。`
+          : "电脑上的 Runner 现在不在线，或者还没有登录好的助手，暂时没法顺手整理小本本。",
       );
     }
 
@@ -2367,7 +2543,7 @@ export class CliMemoryService {
           preferredFamily: existingRow.source_cli_family,
         });
         if (target) {
-          const syncFeedback = `用户在 BotCamp 中更新了需求「${nextTitle}」（intent_id=${trimmedId}）的状态为「${nextStatus}」${nextSummary ? `，摘要：${nextSummary}` : ""}。请同步更新磁盘上的 ${BOTCAMP_MEMORY_FILENAME}。`;
+          const syncFeedback = `用户在 BotCamp 里把记事贴「${nextTitle}」（intent_id=${trimmedId}）改成了「${nextStatus}」${nextSummary ? `，说明：${nextSummary}` : ""}。请把电脑上的小本本（${BOTCAMP_MEMORY_FILENAME}）也一起改过来。`;
           const job = this.enqueueMemoryPulseInternal({
             ownerActorId: params.ownerActorId,
             targetBot: target.bot,
@@ -2557,7 +2733,9 @@ export class CliMemoryService {
       cronExpr,
     });
 
-    const title = (params.title?.trim() || params.intentRow.title).slice(
+    const title = (
+      params.title?.trim() || `${CLI_MEMORY_INTENT_SCHEDULE_TITLE_PREFIX}${params.intentRow.title}`
+    ).slice(
       0,
       120,
     );
@@ -2940,7 +3118,7 @@ export class CliMemoryService {
       const inserted = this.store.createBotPlaceholderMessage({
         threadId: params.threadId,
         botActorId: responderBot.actor_id,
-        body: `⏳ 本机 Runner 当前离线或 CLI 暂未就绪，你的反馈已安全排队（待同步反馈 ${String(nextPending.length)} 条）。待本机 Runner 重新上线并唤醒 CLI 时，会自动将该反馈合并进 ${BOTCAMP_MEMORY_FILENAME}。`,
+        body: `⏳ 电脑上的助手暂时离线，你说的话先排队替你记着（还有 ${String(nextPending.length)} 条没记进去）。等它重新上线，会顺手把这些都记进小本本（${BOTCAMP_MEMORY_FILENAME}）。`,
         replyToMessageId: params.message.message_id,
         messageKind: "text",
         streamingState: "final",
@@ -3065,7 +3243,7 @@ export class CliMemoryService {
         const inserted = this.store.createBotPlaceholderMessage({
           threadId,
           botActorId: botActor.actor_id,
-          body: `⚠️ 本机 ${params.job.oar_runtime_family} CLI 记忆检索脉冲未能完成：${safeError}`,
+          body: `⚠️ 这次 ${params.job.oar_runtime_family} 没能整理好小本本：${safeError}`,
           messageKind: "text",
           streamingState: "final",
         });
@@ -3131,9 +3309,10 @@ export class CliMemoryService {
 
     const memoryArtifact = params.artifacts.find((art) => {
       const lower = art.filename.trim().toLowerCase();
-      return (
-        lower === BOTCAMP_MEMORY_FILENAME.toLowerCase() ||
-        lower.endsWith(`/${BOTCAMP_MEMORY_FILENAME.toLowerCase()}`)
+      return [BOTCAMP_MEMORY_FILENAME, LEGACY_BOTCAMP_MEMORY_FILENAME].some(
+        (name) =>
+          lower === name.toLowerCase() ||
+          lower.endsWith(`/${name.toLowerCase()}`),
       );
     });
 
@@ -3208,7 +3387,7 @@ export class CliMemoryService {
         : artifactMarkdown.length > 0
           ? artifactMarkdown
           : safeAssistantText.includes(BOTCAMP_MEMORY_INDEX_START) ||
-              safeAssistantText.includes(`# ${BOTCAMP_MEMORY_FILENAME}`)
+              MEMORY_DOC_TITLE_LINE_RE.test(safeAssistantText)
             ? safeAssistantText
             : params.existingMarkdown;
 
@@ -3431,7 +3610,7 @@ export class CliMemoryService {
         );
     });
 
-    // Post rich callback message with BOTCAMP_MEMORY.md doc attachment into the callback thread
+    // Post rich callback message with 「我的小本本」 MEMORY.md doc attachment into the callback thread
     const updatedState = this.ensureStateRow(ownerActorId);
     const ownedBots = this.listOwnedLocalOarBots(ownerActorId);
     const botActor =
@@ -3460,7 +3639,7 @@ export class CliMemoryService {
 
       const docAttachment: PlatformMessageAttachment = Object.freeze({
         kind: "doc",
-        title: BOTCAMP_MEMORY_FILENAME,
+        title: `我的小本本 (${BOTCAMP_MEMORY_FILENAME})`,
         filename: BOTCAMP_MEMORY_FILENAME,
         language: "markdown",
         content: updatedState.memory_markdown,

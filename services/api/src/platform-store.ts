@@ -26742,12 +26742,12 @@ export class PlatformStore {
       }
 
       // 2.5. CLI Memory Pulse completion (`memory_pulse`):
-      //      Persist terminal completion cleanly; CliMemoryService updates BOTCAMP_MEMORY.md,
+      //      Persist terminal completion cleanly; CliMemoryService updates MEMORY.md,
       //      discovered intents, and posts the rich callback message to the memory thread.
       if (job.job_kind === "memory_pulse") {
         const cleanText =
           redactSensitiveDiagnostics(params.assistantText).trim() ||
-          "已完成本机 CLI 记忆检索与需求同步。";
+          "已顺手帮你整理好小本本（MEMORY.md）。";
         commitComplete();
         const memberActorIds = this.getJobEventTargetActorIds(job);
         return Object.freeze({

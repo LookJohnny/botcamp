@@ -10112,7 +10112,7 @@ export class BotOrchestrator {
       const appendixSections: string[] = [];
       if (cliMemoryExcerpt.length > 0) {
         appendixSections.push(
-          "## 已参考的 BOTCAMP_MEMORY.md 记忆上下文",
+          "## 参考了「我的小本本」(MEMORY.md) 里记下的事",
           cliMemoryExcerpt,
           "",
         );
