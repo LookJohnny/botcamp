@@ -10,10 +10,18 @@ import {
   API_ERROR_CODES,
   BotCampApiError,
   OAR_RUNTIME_CATALOG,
+  classifyAndGroupCliIntents,
   connectorIdForOarFamily,
+  isCliEntryTier,
+  isCliEventCategory,
   isOarRuntimeFamily,
+  normalizeCliEventKey,
+  normalizeCliIntentTaxonomyFields,
   parseOarFamilyFromConnectorId,
   resolveOarRuntimeCatalogEntry,
+  type CliEntryTier,
+  type CliEventCategory,
+  type CliMemoryEventGroup,
   type OarRuntimeFamily,
 } from "@botcamp/contracts";
 import type { PlatformEventHub } from "./platform-events.js";
@@ -83,6 +91,8 @@ export type CliMemoryActivePulseStatus =
   | "completed"
   | "failed";
 
+export type { CliEntryTier, CliEventCategory, CliMemoryEventGroup };
+
 export interface CliDiscoveredIntent {
   readonly intent_id: string;
   readonly kind: CliIntentKind;
@@ -98,6 +108,10 @@ export interface CliDiscoveredIntent {
   readonly linked_schedule_id: string | null;
   readonly discovered_at: string;
   readonly updated_at: string;
+  readonly entry_tier?: CliEntryTier;
+  readonly event_key?: string;
+  readonly event_title?: string;
+  readonly event_category?: CliEventCategory;
 }
 
 export interface CliMemoryPulseJobPayload {
@@ -161,12 +175,23 @@ export interface CliMemoryOverviewResponse {
   readonly active_pulse_status: CliMemoryActivePulseStatus;
   readonly connected_clis: readonly CliConnectedRuntimeBotView[];
   readonly pulse_schedule: CliMemoryPulseScheduleView;
+  /** Flat intents (backwards compatible), enriched with resolved taxonomy fields. */
   readonly intents: readonly CliDiscoveredIntent[];
+  /** One card per real project / matter, each with its individually schedulable todos. */
+  readonly events: readonly CliMemoryEventGroup[];
+  /** Remembered tool / collaboration habits and background guardrails (never events). */
+  readonly preferences: readonly CliDiscoveredIntent[];
   readonly counts: {
     readonly total: number;
     readonly explicit_count: number;
     readonly latent_count: number;
     readonly scheduled_count: number;
+  };
+  /** Event-taxonomy counters (kept separate so legacy `counts` stays shape-stable). */
+  readonly taxonomy_counts: {
+    readonly event_count: number;
+    readonly todo_count: number;
+    readonly preference_count: number;
   };
 }
 
@@ -249,6 +274,10 @@ interface CliMemoryIntentRow {
   readonly linked_schedule_id: string | null;
   readonly discovered_at: string;
   readonly updated_at: string;
+  readonly entry_tier?: string | null;
+  readonly event_key?: string | null;
+  readonly event_title?: string | null;
+  readonly event_category?: string | null;
 }
 
 const VALID_TIME_HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -776,6 +805,7 @@ function normalizeIntentInput(
     linked_schedule_id: linkedScheduleId,
     discovered_at: discoveredAt,
     updated_at: updatedAt,
+    ...normalizeCliIntentTaxonomyFields(obj),
   });
 }
 
@@ -1084,7 +1114,31 @@ export function ensureCliMemoryTables(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_cli_memory_intents_owner_status
       ON platform_cli_memory_intents(owner_actor_id, status, updated_at DESC);
   `);
+  ensureCliMemoryTaxonomyColumns(db);
   migrateLegacyCliMemoryNaming(db);
+}
+
+/** Nullable 3-tier taxonomy columns, added in place on pre-taxonomy databases. */
+const CLI_MEMORY_TAXONOMY_COLUMNS: readonly string[] = Object.freeze([
+  "entry_tier",
+  "event_key",
+  "event_title",
+  "event_category",
+]);
+
+function ensureCliMemoryTaxonomyColumns(db: DatabaseSync): void {
+  const existing = new Set(
+    (
+      db.prepare("PRAGMA table_info(platform_cli_memory_intents)").all() as unknown as readonly {
+        readonly name: string;
+      }[]
+    ).map((col) => col.name),
+  );
+  for (const column of CLI_MEMORY_TAXONOMY_COLUMNS) {
+    if (!existing.has(column)) {
+      db.exec(`ALTER TABLE platform_cli_memory_intents ADD COLUMN ${column} TEXT DEFAULT NULL`);
+    }
+  }
 }
 
 /**
@@ -1380,6 +1434,14 @@ function mapIntentRow(row: CliMemoryIntentRow): CliDiscoveredIntent {
     linked_schedule_id: row.linked_schedule_id,
     discovered_at: row.discovered_at,
     updated_at: row.updated_at,
+    ...(isCliEntryTier(row.entry_tier) ? { entry_tier: row.entry_tier } : {}),
+    ...(typeof row.event_key === "string" && row.event_key.length > 0
+      ? { event_key: row.event_key }
+      : {}),
+    ...(typeof row.event_title === "string" && row.event_title.length > 0
+      ? { event_title: row.event_title }
+      : {}),
+    ...(isCliEventCategory(row.event_category) ? { event_category: row.event_category } : {}),
   });
 }
 
@@ -1921,6 +1983,11 @@ export class CliMemoryService {
     const scheduledCount = activeIntents.filter(
       (i) => i.status === "scheduled",
     ).length;
+    const taxonomy = classifyAndGroupCliIntents(intents);
+    const todoCount = taxonomy.events.reduce(
+      (sum, event) => sum + event.todos.length,
+      0,
+    );
 
     const effectivePulseStatus = this.reconcileActivePulseStatus(state);
 
@@ -1950,12 +2017,19 @@ export class CliMemoryService {
           state.pulse_schedule_enabled === 1 ? state.pulse_next_run_at : null,
         last_run_at: state.pulse_last_run_at,
       }),
-      intents,
+      intents: taxonomy.enrichedIntents,
+      events: taxonomy.events,
+      preferences: taxonomy.preferences,
       counts: Object.freeze({
         total: explicitCount + latentCount,
         explicit_count: explicitCount,
         latent_count: latentCount,
         scheduled_count: scheduledCount,
+      }),
+      taxonomy_counts: Object.freeze({
+        event_count: taxonomy.events.length,
+        todo_count: todoCount,
+        preference_count: taxonomy.preferences.length,
       }),
     });
   }
@@ -2444,6 +2518,11 @@ export class CliMemoryService {
     readonly summary?: string;
     readonly suggestedPrompt?: string;
     readonly syncViaCli?: boolean;
+    /** `null` clears a manual override so the tier is inferred again. */
+    readonly entryTier?: CliEntryTier | null;
+    readonly eventKey?: string | null;
+    readonly eventTitle?: string | null;
+    readonly eventCategory?: CliEventCategory | null;
   }): {
     readonly intent: CliDiscoveredIntent;
     readonly overview: CliMemoryOverviewResponse;
@@ -2496,11 +2575,63 @@ export class CliMemoryService {
         ? sanitizeText(params.suggestedPrompt, 2000)
         : existingRow.suggested_prompt;
 
+    if (
+      params.entryTier !== undefined &&
+      params.entryTier !== null &&
+      !isCliEntryTier(params.entryTier)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid entry_tier "${String(params.entryTier)}": expected todo or preference.`,
+      );
+    }
+    if (
+      params.eventCategory !== undefined &&
+      params.eventCategory !== null &&
+      !isCliEventCategory(params.eventCategory)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid event_category "${String(params.eventCategory)}".`,
+      );
+    }
+    let nextEventKey: string | null = existingRow.event_key ?? null;
+    if (params.eventKey !== undefined) {
+      if (params.eventKey === null || params.eventKey.trim().length === 0) {
+        nextEventKey = null;
+      } else {
+        nextEventKey = normalizeCliEventKey(params.eventKey);
+        if (nextEventKey === null) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid event_key "${params.eventKey}".`,
+          );
+        }
+      }
+    }
+    const nextEntryTier: string | null =
+      params.entryTier !== undefined ? params.entryTier : (existingRow.entry_tier ?? null);
+    const nextEventTitle: string | null =
+      params.eventTitle !== undefined
+        ? params.eventTitle === null
+          ? null
+          : sanitizeText(params.eventTitle, 80) || null
+        : (existingRow.event_title ?? null);
+    const nextEventCategory: string | null =
+      params.eventCategory !== undefined
+        ? params.eventCategory
+        : (existingRow.event_category ?? null);
+
     const nowIso = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE platform_cli_memory_intents
-         SET status = ?, title = ?, summary = ?, suggested_prompt = ?, updated_at = ?
+         SET status = ?, title = ?, summary = ?, suggested_prompt = ?,
+             entry_tier = ?, event_key = ?, event_title = ?, event_category = ?,
+             updated_at = ?
          WHERE owner_actor_id = ? AND intent_id = ?`,
       )
       .run(
@@ -2508,6 +2639,10 @@ export class CliMemoryService {
         nextTitle,
         nextSummary,
         nextSuggestedPrompt,
+        nextEntryTier,
+        nextEventKey,
+        nextEventTitle,
+        nextEventCategory,
         nowIso,
         params.ownerActorId,
         trimmedId,
@@ -2543,7 +2678,13 @@ export class CliMemoryService {
           preferredFamily: existingRow.source_cli_family,
         });
         if (target) {
-          const syncFeedback = `用户在 BotCamp 里把记事贴「${nextTitle}」（intent_id=${trimmedId}）改成了「${nextStatus}」${nextSummary ? `，说明：${nextSummary}` : ""}。请把电脑上的小本本（${BOTCAMP_MEMORY_FILENAME}）也一起改过来。`;
+          const tierNote =
+            params.entryTier === "preference"
+              ? "，并把它从事件里移出、记为协作偏好（entry_tier: \"preference\"）"
+              : params.entryTier === "todo"
+                ? "，并把它转为真实待办（entry_tier: \"todo\"）"
+                : "";
+          const syncFeedback = `用户在 BotCamp 里把记事贴「${nextTitle}」（intent_id=${trimmedId}）改成了「${nextStatus}」${tierNote}${nextSummary ? `，说明：${nextSummary}` : ""}。请把电脑上的小本本（${BOTCAMP_MEMORY_FILENAME}）也一起改过来。`;
           const job = this.enqueueMemoryPulseInternal({
             ownerActorId: params.ownerActorId,
             targetBot: target.bot,
@@ -3493,8 +3634,9 @@ export class CliMemoryService {
            owner_actor_id, intent_id, kind, title, summary, evidence_note,
            source_cli_family, suggested_prompt, recommended_cadence,
            recommended_run_time_local, priority, status, linked_schedule_id,
-           discovered_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           discovered_at, updated_at,
+           entry_tier, event_key, event_title, event_category
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(owner_actor_id, intent_id) DO UPDATE SET
            kind = excluded.kind,
            title = excluded.title,
@@ -3507,7 +3649,11 @@ export class CliMemoryService {
            priority = excluded.priority,
            status = excluded.status,
            linked_schedule_id = excluded.linked_schedule_id,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           entry_tier = COALESCE(platform_cli_memory_intents.entry_tier, excluded.entry_tier),
+           event_key = COALESCE(excluded.event_key, platform_cli_memory_intents.event_key),
+           event_title = COALESCE(excluded.event_title, platform_cli_memory_intents.event_title),
+           event_category = COALESCE(excluded.event_category, platform_cli_memory_intents.event_category)`,
       );
 
       for (const incoming of extracted.incomingIntents) {
@@ -3575,6 +3721,10 @@ export class CliMemoryService {
           linkedScheduleId,
           existing?.discovered_at ?? incoming.discovered_at,
           nowIso,
+          incoming.entry_tier ?? null,
+          incoming.event_key ?? null,
+          incoming.event_title ?? null,
+          incoming.event_category ?? null,
         );
         upsertedIntentsCount += 1;
       }

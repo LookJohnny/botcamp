@@ -73,6 +73,49 @@ export const CLI_INTENT_STATUSES: readonly CliIntentStatus[] = Object.freeze([
 export const CLI_INTENT_RECOMMENDED_CADENCES: readonly CliIntentRecommendedCadence[] =
   Object.freeze(["daily", "weekdays", "weekly", "interval"]);
 
+/**
+ * 3-tier notebook taxonomy:
+ * - an **event** (`CliMemoryEventGroup`) is one real project / matter in the user's life,
+ * - a **todo** (`entry_tier: "todo"`) is one individually schedulable item under an event,
+ * - a **preference** (`entry_tier: "preference"`) is a tool / collaboration habit or background
+ *   guardrail that is remembered but never shown as a standalone event.
+ */
+export type CliEntryTier = "todo" | "preference";
+export type CliEventCategory =
+  | "product_dev"
+  | "business_research"
+  | "fundraising_strategy"
+  | "site_ops"
+  | "daily_routine"
+  | "general";
+
+export const CLI_ENTRY_TIERS: readonly CliEntryTier[] = Object.freeze(["todo", "preference"]);
+export const CLI_EVENT_CATEGORIES: readonly CliEventCategory[] = Object.freeze([
+  "product_dev",
+  "business_research",
+  "fundraising_strategy",
+  "site_ops",
+  "daily_routine",
+  "general",
+]);
+export const CLI_EVENT_CATEGORY_LABEL_ZH: Readonly<Record<CliEventCategory, string>> =
+  Object.freeze({
+    product_dev: "产品研发",
+    business_research: "业务与调研",
+    fundraising_strategy: "融资与商业",
+    site_ops: "网站与发布",
+    daily_routine: "日常习惯",
+    general: "其他事项",
+  });
+
+export function isCliEntryTier(value: unknown): value is CliEntryTier {
+  return value === "todo" || value === "preference";
+}
+
+export function isCliEventCategory(value: unknown): value is CliEventCategory {
+  return typeof value === "string" && (CLI_EVENT_CATEGORIES as readonly string[]).includes(value);
+}
+
 export interface CliDiscoveredIntent {
   readonly intent_id: string;
   readonly kind: CliIntentKind;
@@ -87,6 +130,28 @@ export interface CliDiscoveredIntent {
   readonly status: CliIntentStatus;
   readonly linked_schedule_id: string | null;
   readonly discovered_at: string;
+  readonly updated_at: string;
+  /** `todo` (shown under an event) or `preference` (remembered habit, never a standalone event). */
+  readonly entry_tier?: CliEntryTier;
+  /** Stable key shared by every todo of the same project / matter (e.g. `evt_botcamp`). */
+  readonly event_key?: string;
+  /** Human headline of the event this todo belongs to (e.g. 「BotCamp 产品打磨与发布」). */
+  readonly event_title?: string;
+  readonly event_category?: CliEventCategory;
+}
+
+/** One real project / matter, grouping its individually schedulable todos. */
+export interface CliMemoryEventGroup {
+  readonly event_key: string;
+  readonly event_title: string;
+  readonly event_category: CliEventCategory;
+  readonly category_label_zh: string;
+  readonly summary: string;
+  readonly source_cli_families: readonly string[];
+  readonly why_grouped_note: string;
+  readonly todos: readonly CliDiscoveredIntent[];
+  readonly scheduled_todo_count: number;
+  readonly completed_todo_count: number;
   readonly updated_at: string;
 }
 
@@ -301,7 +366,51 @@ export function normalizeCliDiscoveredIntent(
     linked_schedule_id: linkedScheduleId,
     discovered_at: discoveredAt,
     updated_at: normalizeIsoTimestamp(obj["updated_at"], discoveredAt),
+    ...normalizeCliIntentTaxonomyFields(obj),
   });
+}
+
+/** Normalizes a free-form event key into `evt_<slug>` (or `null` when unusable). */
+export function normalizeCliEventKey(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const slug = value
+    .trim()
+    .toLowerCase()
+    .replace(/^evt[_-]/, "")
+    .replace(/[^\p{L}\p{N}]+/gu, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+  return slug.length > 0 ? `evt_${slug}` : null;
+}
+
+/**
+ * Extracts the optional taxonomy fields (`entry_tier`, `event_key`, `event_title`,
+ * `event_category`) from an untrusted object. Only valid fields are returned, so intents
+ * without taxonomy data stay byte-for-byte identical to the pre-taxonomy shape.
+ */
+export function normalizeCliIntentTaxonomyFields(obj: Readonly<Record<string, unknown>>): {
+  readonly entry_tier?: CliEntryTier;
+  readonly event_key?: string;
+  readonly event_title?: string;
+  readonly event_category?: CliEventCategory;
+} {
+  const tierRaw =
+    typeof obj["entry_tier"] === "string" ? obj["entry_tier"].trim().toLowerCase() : "";
+  const categoryRaw =
+    typeof obj["event_category"] === "string" ? obj["event_category"].trim().toLowerCase() : "";
+  const eventKey = normalizeCliEventKey(obj["event_key"]);
+  const eventTitle = redactBotcampMemorySecrets(asTrimmedString(obj["event_title"], 80)).replace(
+    /\s+/g,
+    " ",
+  );
+  return {
+    ...(isCliEntryTier(tierRaw) ? { entry_tier: tierRaw } : {}),
+    ...(eventKey !== null ? { event_key: eventKey } : {}),
+    ...(eventTitle.length > 0 ? { event_title: eventTitle } : {}),
+    ...(isCliEventCategory(categoryRaw) ? { event_category: categoryRaw } : {}),
+  };
 }
 
 /** Statuses decided by the user (or by scheduling) that a CLI pass must never reset. */
@@ -348,7 +457,24 @@ function mergeIntentPair(
     linked_schedule_id: next.linked_schedule_id ?? previous.linked_schedule_id,
     discovered_at: earliestDiscovered,
     updated_at: latestUpdated,
+    ...pickDefinedTaxonomy(next, previous),
   });
+}
+
+function pickDefinedTaxonomy(
+  next: CliDiscoveredIntent,
+  previous: CliDiscoveredIntent,
+): Partial<Pick<CliDiscoveredIntent, "entry_tier" | "event_key" | "event_title" | "event_category">> {
+  const entryTier = next.entry_tier ?? previous.entry_tier;
+  const eventKey = next.event_key ?? previous.event_key;
+  const eventTitle = next.event_title ?? previous.event_title;
+  const eventCategory = next.event_category ?? previous.event_category;
+  return {
+    ...(entryTier !== undefined ? { entry_tier: entryTier } : {}),
+    ...(eventKey !== undefined ? { event_key: eventKey } : {}),
+    ...(eventTitle !== undefined ? { event_title: eventTitle } : {}),
+    ...(eventCategory !== undefined ? { event_category: eventCategory } : {}),
+  };
 }
 
 export interface MergeCliIntentsOptions {
@@ -825,4 +951,510 @@ export function serializeBotcampMemoryMarkdown(params: SerializeBotcampMemoryPar
     "",
   ];
   return out.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// 3-tier taxonomy: event → todo, plus non-event preferences
+// ---------------------------------------------------------------------------
+
+/** Meta memory-system self-reference (the notebook maintaining itself). */
+const META_MEMORY_PREFERENCE_RES: readonly RegExp[] = Object.freeze([
+  /跨\s*CLI\s*(?:的)?记忆.*(?:防遗忘|收敛)/i,
+  /(?:防遗忘|收敛).*跨\s*CLI\s*(?:的)?记忆/i,
+  /自动整理.*小本本|小本本.*自动整理/,
+  /维护\s*(?:BOTCAMP_)?MEMORY\.md/i,
+]);
+
+/** Meta AI / CLI execution friction and interaction habits. */
+const META_TOOL_FRICTION_PREFERENCE_RES: readonly RegExp[] = Object.freeze([
+  /(?:长耗时|Swarm|Codex|Claude|Gemini|Antigravity|Agent|CLI).*(?:进度心跳|卡顿超时|超时护栏|黑盒等待|卡住|卡死)/i,
+  /(?:进度心跳|卡顿超时|黑盒等待).*(?:长耗时|Swarm|Codex|Agent|CLI|任务)/i,
+  /是卡住了吗|为什么.{0,24}(?:这么|那么|好)?慢/,
+  /(?:代码风格|回复风格|回答风格|汇报方式|输出格式).*(?:偏好|习惯)/,
+]);
+
+/** Background local-machine / architecture guardrails (only for unscheduled latent items). */
+const META_GUARDRAIL_PREFERENCE_RES: readonly RegExp[] = Object.freeze([
+  /磁盘空间.*(?:体检|清理|巡检)/,
+  /凭据安全|防泄漏提醒|密钥轮换提醒/,
+  /容量基线|架构演进债务/,
+  /发版前.*实机回归.*体检|发版前实机回归/,
+]);
+
+function matchesAny(text: string, patterns: readonly RegExp[]): boolean {
+  return patterns.some((re) => re.test(text));
+}
+
+/**
+ * Decides whether an intent is a real todo (shown under an event) or a remembered
+ * preference / background guardrail (never a standalone event).
+ *
+ * - An explicit `entry_tier` always wins (users and CLIs can promote / demote).
+ * - Without one, anything the user scheduled stays a visible `todo`.
+ * - Otherwise meta memory self-reference, AI / CLI friction habits, and latent
+ *   local-machine / architecture guardrails are demoted to `preference`.
+ */
+export function inferCliEntryTier(intent: CliDiscoveredIntent): CliEntryTier {
+  if (intent.entry_tier !== undefined) {
+    return intent.entry_tier;
+  }
+  if (intent.status === "scheduled" || Boolean(intent.linked_schedule_id)) {
+    return "todo";
+  }
+  const title = intent.title;
+  const haystack = intent.kind === "latent" ? `${title}\n${intent.summary}` : title;
+  if (matchesAny(title, META_MEMORY_PREFERENCE_RES)) {
+    return "preference";
+  }
+  if (matchesAny(haystack, META_TOOL_FRICTION_PREFERENCE_RES)) {
+    return "preference";
+  }
+  if (intent.kind === "latent" && matchesAny(title, META_GUARDRAIL_PREFERENCE_RES)) {
+    return "preference";
+  }
+  return "todo";
+}
+
+interface KnownCliEventRule {
+  readonly event_key: string;
+  readonly event_title: string;
+  readonly event_category: CliEventCategory;
+  /** Short project name used in the grouping note. */
+  readonly project_label: string;
+  readonly title_re: RegExp;
+  readonly summary_re: RegExp;
+}
+
+/** Projects observed on this machine, matched before the generic proper-noun fallback. */
+const KNOWN_CLI_EVENT_RULES: readonly KnownCliEventRule[] = Object.freeze([
+  {
+    event_key: "evt_botcamp",
+    event_title: "BotCamp 产品打磨与发布",
+    event_category: "product_dev",
+    project_label: "BotCamp",
+    title_re: /botcamp/i,
+    summary_re: /\bbotcamp\b/i,
+  },
+  {
+    event_key: "evt_chinadoctorlink",
+    event_title: "ChinaDoctorLink 北美赴华医疗",
+    event_category: "business_research",
+    project_label: "ChinaDoctorLink",
+    title_re: /chinadoctorlink|北美赴华|赴华.*医疗|跨境医疗|种植牙|关节置换/i,
+    summary_re: /北美赴华|赴华.*医疗|跨境医疗|种植牙|关节置换/i,
+  },
+  {
+    event_key: "evt_nous_oversight",
+    event_title: "Nous Oversight 融资 BP 定稿",
+    event_category: "fundraising_strategy",
+    project_label: "Nous Oversight",
+    title_re: /nous\s*oversight|AI\s*安全.*(?:融资|BP)|(?:融资|BP).*AI\s*安全/i,
+    summary_re: /nous\s*oversight/i,
+  },
+  {
+    event_key: "evt_lovelyjoy",
+    event_title: "LovelyJoy 多语言官网上线",
+    event_category: "site_ops",
+    project_label: "LovelyJoy",
+    title_re: /lovely\s*joy/i,
+    summary_re: /lovely\s*joy/i,
+  },
+  {
+    event_key: "evt_morning_brief",
+    event_title: "工作日晨间简报",
+    event_category: "daily_routine",
+    project_label: "晨间简报",
+    title_re: /晨间简报|早报|07:30/,
+    summary_re: /晨间简报|早报/,
+  },
+]);
+
+const KNOWN_CLI_EVENT_RULES_BY_KEY: ReadonlyMap<string, KnownCliEventRule> = new Map(
+  KNOWN_CLI_EVENT_RULES.map((rule) => [rule.event_key, rule]),
+);
+
+/** Summary-level matching order: multi-site drift notes that mention LovelyJoy land there. */
+const SUMMARY_MATCH_ORDER: readonly string[] = Object.freeze([
+  "evt_lovelyjoy",
+  "evt_nous_oversight",
+  "evt_chinadoctorlink",
+  "evt_morning_brief",
+  "evt_botcamp",
+]);
+
+/** Generic technology / vendor words that never name a user project. */
+const GENERIC_PROJECT_STOPWORDS: ReadonlySet<string> = new Set(
+  [
+    "cli", "agent", "agents", "github", "vercel", "https", "http", "ssl", "macos", "sqlite",
+    "cron", "api", "app", "apps", "dmg", "pdf", "json", "yaml", "markdown", "readme",
+    "memory.md", "botcamp_memory.md", "agents.md", "claude.md", "gemini.md", "codex",
+    "claude", "gemini", "antigravity", "cursor", "swarm", "openai", "anthropic", "slack",
+    "gmail", "whatsapp", "icloud", "google", "apple", "windows", "linux", "ios", "android",
+    "pnpm", "npm", "node", "react", "typescript", "javascript", "python", "postgresql",
+    "redis", "cdn", "sse", "dns", "www", "url", "sdk", "oauth", "token", "docker", "ui",
+    "ux", "release", "pitch", "deck", "demo", "todo", "bug", "pr", "mvp", "saas", "hub",
+  ].map((word) => word.toLowerCase()),
+);
+
+const PROJECT_TOKEN_RE = /[A-Za-z][A-Za-z0-9._-]{2,}/g;
+const DOMAIN_TLD_RE = /\.(?:com|cn|io|ai|net|org|app|dev|co|me|xyz)$/i;
+
+interface ProjectToken {
+  readonly key: string;
+  readonly display: string;
+}
+
+function extractProjectTokens(title: string): readonly ProjectToken[] {
+  const tokens: ProjectToken[] = [];
+  const seen = new Set<string>();
+  for (const match of title.matchAll(PROJECT_TOKEN_RE)) {
+    const display = match[0].replace(/[._-]+$/, "").replace(DOMAIN_TLD_RE, "");
+    const key = display.toLowerCase();
+    if (display.length < 3 || GENERIC_PROJECT_STOPWORDS.has(key) || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    tokens.push({ key, display });
+  }
+  return tokens;
+}
+
+const CATEGORY_INFERENCE_RULES: readonly {
+  readonly category: CliEventCategory;
+  readonly re: RegExp;
+}[] = Object.freeze([
+  { category: "fundraising_strategy", re: /融资|\bBP\b|pitch\s*deck|估值|商业计划|投资协议|定价策略|商业化/i },
+  { category: "daily_routine", re: /晨间|早报|简报|日报|周报|每日例行|每天例行|作息|习惯|打卡/ },
+  { category: "site_ops", re: /官网|网站|站点|域名|\bSSL\b|HTTPS|证书|部署|DNS|Vercel|上线验收/i },
+  { category: "business_research", re: /市场|调研|竞品|客户|渠道|访谈|研究|验证.*(?:需求|模式)|医疗/ },
+  { category: "product_dev", re: /产品|功能|发版|版本|发布|界面|\bUI\b|打磨|开发|修复|接入|重构|测试|代码|性能|视频/i },
+]);
+
+function inferCliEventCategory(text: string): CliEventCategory {
+  for (const rule of CATEGORY_INFERENCE_RULES) {
+    if (rule.re.test(text)) {
+      return rule.category;
+    }
+  }
+  return "general";
+}
+
+const TODO_STATUS_RANK: Readonly<Record<CliIntentStatus, number>> = Object.freeze({
+  active: 0,
+  scheduled: 1,
+  new: 2,
+  completed: 3,
+  dismissed: 4,
+});
+
+function isOpenStatus(status: CliIntentStatus): boolean {
+  return status !== "completed" && status !== "dismissed";
+}
+
+function compareTodos(a: CliDiscoveredIntent, b: CliDiscoveredIntent): number {
+  const openA = isOpenStatus(a.status) ? 0 : 1;
+  const openB = isOpenStatus(b.status) ? 0 : 1;
+  if (openA !== openB) {
+    return openA - openB;
+  }
+  const kindA = a.kind === "explicit" ? 0 : 1;
+  const kindB = b.kind === "explicit" ? 0 : 1;
+  if (kindA !== kindB) {
+    return kindA - kindB;
+  }
+  return (
+    TODO_STATUS_RANK[a.status] - TODO_STATUS_RANK[b.status] ||
+    PRIORITY_SORT_ORDER[a.priority] - PRIORITY_SORT_ORDER[b.priority] ||
+    (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0) ||
+    a.intent_id.localeCompare(b.intent_id)
+  );
+}
+
+/** Removes UUIDs / long hex ids from human-facing grouping copy. */
+function scrubIdsForDisplay(text: string): string {
+  return text
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\b(?:intent|int|evt)_[A-Za-z0-9_]{6,}\b/g, "")
+    .replace(/\b[0-9a-f]{8,}\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/「\s*」/g, "")
+    .trim();
+}
+
+function shortTodoTitle(title: string): string {
+  const clean = scrubIdsForDisplay(title);
+  return clean.length > 32 ? `${clean.slice(0, 31)}…` : clean;
+}
+
+type GroupOrigin =
+  | { readonly kind: "explicit_key" }
+  | { readonly kind: "known"; readonly rule: KnownCliEventRule }
+  | { readonly kind: "generic"; readonly display: string }
+  | { readonly kind: "solo" };
+
+interface PendingEventGroup {
+  readonly event_key: string;
+  readonly origin: GroupOrigin;
+  readonly members: CliDiscoveredIntent[];
+}
+
+function matchKnownRule(intent: CliDiscoveredIntent): KnownCliEventRule | null {
+  for (const rule of KNOWN_CLI_EVENT_RULES) {
+    if (rule.title_re.test(intent.title)) {
+      return rule;
+    }
+  }
+  for (const key of SUMMARY_MATCH_ORDER) {
+    const rule = KNOWN_CLI_EVENT_RULES_BY_KEY.get(key);
+    if (rule !== undefined && rule.summary_re.test(intent.summary)) {
+      return rule;
+    }
+  }
+  return null;
+}
+
+function soloEventKey(intent: CliDiscoveredIntent): string {
+  return `evt_${stableDigestHex(`solo:${normalizeTitleKey(intent.title)}`).slice(0, 12)}`;
+}
+
+function buildEventGroup(pending: PendingEventGroup): CliMemoryEventGroup {
+  const todos = [...pending.members].sort(compareTodos);
+  const first = todos[0];
+  const origin = pending.origin;
+  const knownRule =
+    origin.kind === "known" ? origin.rule : KNOWN_CLI_EVENT_RULES_BY_KEY.get(pending.event_key);
+  const explicitTitle = todos.find((todo) => todo.event_title !== undefined)?.event_title;
+  const explicitCategory = todos.find((todo) => todo.event_category !== undefined)?.event_category;
+  const corpus = todos.map((todo) => `${todo.title}\n${todo.summary}`).join("\n");
+
+  const eventTitle =
+    explicitTitle ??
+    knownRule?.event_title ??
+    (origin.kind === "generic" ? `${origin.display} 相关推进` : (first?.title ?? "其他事项"));
+  const eventCategory: CliEventCategory =
+    explicitCategory ?? knownRule?.event_category ?? inferCliEventCategory(corpus);
+
+  const scheduledCount = todos.filter((todo) => todo.status === "scheduled").length;
+  const completedCount = todos.filter((todo) => todo.status === "completed").length;
+  const openCount = todos.filter((todo) => isOpenStatus(todo.status)).length;
+  const families = [...new Set(todos.map((todo) => todo.source_cli_family))]
+    .filter((family) => family.length > 0)
+    .sort();
+  const updatedAt = todos.reduce((latest, todo) => {
+    const ts = Date.parse(todo.updated_at);
+    return Number.isFinite(ts) && ts > Date.parse(latest) ? todo.updated_at : latest;
+  }, first?.updated_at ?? new Date(0).toISOString());
+
+  const nextTodo = todos.find((todo) => isOpenStatus(todo.status) && todo.status !== "scheduled") ??
+    todos.find((todo) => isOpenStatus(todo.status));
+  const progress = [
+    `手头 ${String(openCount - scheduledCount)} 项`,
+    ...(scheduledCount > 0 ? [`到点自动盯 ${String(scheduledCount)} 项`] : []),
+    ...(completedCount > 0 ? [`已办完 ${String(completedCount)} 项`] : []),
+  ].join(" · ");
+  const summary = scrubIdsForDisplay(
+    openCount === 0
+      ? `${eventTitle}：共 ${String(todos.length)} 项待办，已经全部办完。`
+      : `${eventTitle}：共 ${String(todos.length)} 项待办（${progress}）${
+          nextTodo !== undefined ? `，眼下先推进「${shortTodoTitle(nextTodo.title)}」` : ""
+        }。`,
+  );
+
+  const familyText = families.length > 0 ? families.join(" · ") : "电脑上的助手";
+  let whyGrouped: string;
+  if (todos.length <= 1) {
+    whyGrouped = `这件事目前只有 1 项待办，来自 ${familyText} 的记录；以后同一件事的新待办会自动收进来。`;
+  } else if (origin.kind === "explicit_key") {
+    whyGrouped = `助手把这 ${String(todos.length)} 项待办标成了同一件事，所以收在一起；每项仍可单独定时间或交办。`;
+  } else {
+    const label =
+      knownRule?.project_label ?? (origin.kind === "generic" ? origin.display : eventTitle);
+    whyGrouped = `这 ${String(todos.length)} 项待办都围绕「${label}」，来自 ${familyText} 的记录，所以收进同一件事里；每项仍可单独定时间或交办。`;
+  }
+
+  return Object.freeze({
+    event_key: pending.event_key,
+    event_title: eventTitle,
+    event_category: eventCategory,
+    category_label_zh: CLI_EVENT_CATEGORY_LABEL_ZH[eventCategory],
+    summary,
+    source_cli_families: Object.freeze(families),
+    why_grouped_note: scrubIdsForDisplay(whyGrouped),
+    todos: Object.freeze(
+      todos.map((todo) =>
+        Object.freeze({
+          ...todo,
+          entry_tier: "todo" as const,
+          event_key: pending.event_key,
+          event_title: eventTitle,
+          event_category: eventCategory,
+        }),
+      ),
+    ),
+    scheduled_todo_count: scheduledCount,
+    completed_todo_count: completedCount,
+    updated_at: updatedAt,
+  });
+}
+
+function compareEvents(a: CliMemoryEventGroup, b: CliMemoryEventGroup): number {
+  const openA = a.todos.filter((todo) => isOpenStatus(todo.status));
+  const openB = b.todos.filter((todo) => isOpenStatus(todo.status));
+  const hasOpenA = openA.length > 0 ? 0 : 1;
+  const hasOpenB = openB.length > 0 ? 0 : 1;
+  if (hasOpenA !== hasOpenB) {
+    return hasOpenA - hasOpenB;
+  }
+  const topPriority = (list: readonly CliDiscoveredIntent[]): number =>
+    list.reduce((best, todo) => Math.min(best, PRIORITY_SORT_ORDER[todo.priority]), 3);
+  return (
+    topPriority(openA) - topPriority(openB) ||
+    b.todos.length - a.todos.length ||
+    (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0) ||
+    a.event_key.localeCompare(b.event_key)
+  );
+}
+
+/**
+ * Pure, deterministic 3-tier classification of notebook intents:
+ *
+ * 1. **Step A** — every intent gets an `entry_tier` ({@link inferCliEntryTier}); meta
+ *    memory / AI-tool friction / background guardrails become `preferences`.
+ * 2. **Step B** — remaining non-dismissed todos are clustered into one
+ *    {@link CliMemoryEventGroup} per project / matter: explicit `event_key` first, then the
+ *    known projects (BotCamp / ChinaDoctorLink / Nous Oversight / LovelyJoy / 晨间简报), then a
+ *    generic shared proper-noun fallback (`<Project> 相关推进`), else a single-todo event.
+ *
+ * `enrichedIntents` keeps the input order and carries the resolved taxonomy fields on
+ * every intent (dismissed ones included) for backwards-compatible flat consumers.
+ */
+export function classifyAndGroupCliIntents(intents: readonly CliDiscoveredIntent[]): {
+  readonly events: readonly CliMemoryEventGroup[];
+  readonly preferences: readonly CliDiscoveredIntent[];
+  readonly enrichedIntents: readonly CliDiscoveredIntent[];
+} {
+  const tiers = new Map<string, CliEntryTier>();
+  for (const intent of intents) {
+    tiers.set(intent.intent_id, inferCliEntryTier(intent));
+  }
+
+  const groups = new Map<string, PendingEventGroup>();
+  const groupKeyByIntent = new Map<string, string>();
+  const addToGroup = (key: string, origin: GroupOrigin, intent: CliDiscoveredIntent): void => {
+    const existing = groups.get(key);
+    if (existing !== undefined) {
+      existing.members.push(intent);
+    } else {
+      groups.set(key, { event_key: key, origin, members: [intent] });
+    }
+    groupKeyByIntent.set(intent.intent_id, key);
+  };
+
+  // Every non-preference intent (dismissed ones too, for enrichment) gets a group key;
+  // only non-dismissed todos are surfaced in `events`.
+  const todoCandidates = intents.filter((intent) => tiers.get(intent.intent_id) === "todo");
+  const unassigned: CliDiscoveredIntent[] = [];
+  for (const intent of todoCandidates) {
+    const explicitKey = intent.event_key !== undefined ? normalizeCliEventKey(intent.event_key) : null;
+    if (explicitKey !== null) {
+      const known = KNOWN_CLI_EVENT_RULES_BY_KEY.get(explicitKey);
+      addToGroup(
+        explicitKey,
+        known !== undefined ? { kind: "known", rule: known } : { kind: "explicit_key" },
+        intent,
+      );
+      continue;
+    }
+    const rule = matchKnownRule(intent);
+    if (rule !== null) {
+      addToGroup(rule.event_key, { kind: "known", rule }, intent);
+      continue;
+    }
+    unassigned.push(intent);
+  }
+
+  // Generic fallback: the most widely shared project token among still-unassigned todos.
+  const tokensByIntent = new Map<string, readonly ProjectToken[]>();
+  const tokenFrequency = new Map<string, number>();
+  for (const intent of unassigned) {
+    const tokens = extractProjectTokens(intent.title);
+    tokensByIntent.set(intent.intent_id, tokens);
+    if (intent.status === "dismissed") {
+      continue;
+    }
+    for (const token of tokens) {
+      tokenFrequency.set(token.key, (tokenFrequency.get(token.key) ?? 0) + 1);
+    }
+  }
+  const displayByToken = new Map<string, string>();
+  for (const intent of unassigned) {
+    for (const token of tokensByIntent.get(intent.intent_id) ?? []) {
+      if (!displayByToken.has(token.key)) {
+        displayByToken.set(token.key, token.display);
+      }
+    }
+  }
+  for (const intent of unassigned) {
+    let best: ProjectToken | null = null;
+    let bestCount = 1;
+    for (const token of tokensByIntent.get(intent.intent_id) ?? []) {
+      const count = tokenFrequency.get(token.key) ?? 0;
+      if (count > bestCount) {
+        best = token;
+        bestCount = count;
+      }
+    }
+    if (best !== null) {
+      const display = displayByToken.get(best.key) ?? best.display;
+      addToGroup(
+        normalizeCliEventKey(best.key) ?? soloEventKey(intent),
+        { kind: "generic", display },
+        intent,
+      );
+    } else {
+      addToGroup(soloEventKey(intent), { kind: "solo" }, intent);
+    }
+  }
+
+  // Build visible events from non-dismissed members; keep resolved metadata for every member.
+  const resolvedMeta = new Map<
+    string,
+    { readonly event_key: string; readonly event_title: string; readonly event_category: CliEventCategory }
+  >();
+  const events: CliMemoryEventGroup[] = [];
+  for (const pending of groups.values()) {
+    const visible = pending.members.filter((member) => member.status !== "dismissed");
+    const built = buildEventGroup(
+      visible.length > 0 ? { ...pending, members: visible } : pending,
+    );
+    resolvedMeta.set(pending.event_key, {
+      event_key: built.event_key,
+      event_title: built.event_title,
+      event_category: built.event_category,
+    });
+    if (visible.length > 0) {
+      events.push(built);
+    }
+  }
+  events.sort(compareEvents);
+
+  const enrichedIntents = intents.map((intent) => {
+    const tier = tiers.get(intent.intent_id) ?? "todo";
+    const key = groupKeyByIntent.get(intent.intent_id);
+    const meta = key !== undefined ? resolvedMeta.get(key) : undefined;
+    if (tier === "todo" && meta !== undefined) {
+      return Object.freeze({ ...intent, entry_tier: tier, ...meta });
+    }
+    return Object.freeze({ ...intent, entry_tier: tier });
+  });
+
+  const preferences = enrichedIntents
+    .filter((intent) => intent.entry_tier === "preference" && intent.status !== "dismissed")
+    .sort(compareTodos);
+
+  return Object.freeze({
+    events: Object.freeze(events),
+    preferences: Object.freeze(preferences),
+    enrichedIntents: Object.freeze(enrichedIntents),
+  });
 }

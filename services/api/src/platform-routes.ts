@@ -10,8 +10,12 @@ import {
   API_ERROR_CODES,
   BotCampApiError,
   OAR_RUNTIME_CATALOG,
+  isCliEntryTier,
+  isCliEventCategory,
   isOarRuntimeFamily,
   resolveOarRuntimeCatalogEntry,
+  type CliEntryTier,
+  type CliEventCategory,
   type SyncDeltaBundle,
 } from "@botcamp/contracts";
 import {
@@ -6442,6 +6446,36 @@ export async function handlePlatformRoute(
         payload,
         "sync_via_cli",
       );
+      const readNullableString = (
+        field: string,
+      ): string | null | undefined =>
+        asStrictOptionalNullableString(payload[field], field);
+      const rawEntryTier = readNullableString("entry_tier");
+      let entryTier: CliEntryTier | null | undefined;
+      if (rawEntryTier !== undefined) {
+        if (rawEntryTier !== null && !isCliEntryTier(rawEntryTier)) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid entry_tier "${rawEntryTier}": expected todo or preference.`,
+          );
+        }
+        entryTier = rawEntryTier;
+      }
+      const rawEventCategory = readNullableString("event_category");
+      let eventCategory: CliEventCategory | null | undefined;
+      if (rawEventCategory !== undefined) {
+        if (rawEventCategory !== null && !isCliEventCategory(rawEventCategory)) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid event_category "${rawEventCategory}": expected product_dev, business_research, fundraising_strategy, site_ops, daily_routine, or general.`,
+          );
+        }
+        eventCategory = rawEventCategory;
+      }
+      const eventKey = readNullableString("event_key");
+      const eventTitle = readNullableString("event_title");
 
       const res = cliMemory.updateIntent({
         ownerActorId: me.actor_id,
@@ -6451,6 +6485,10 @@ export async function handlePlatformRoute(
         ...(summary !== undefined ? { summary } : {}),
         ...(suggestedPrompt !== undefined ? { suggestedPrompt } : {}),
         ...(syncViaCli !== undefined ? { syncViaCli } : {}),
+        ...(entryTier !== undefined ? { entryTier } : {}),
+        ...(eventKey !== undefined ? { eventKey } : {}),
+        ...(eventTitle !== undefined ? { eventTitle } : {}),
+        ...(eventCategory !== undefined ? { eventCategory } : {}),
       });
       return { status: 200, body: res };
     }
