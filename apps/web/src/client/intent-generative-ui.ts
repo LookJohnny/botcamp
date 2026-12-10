@@ -1304,11 +1304,11 @@ export function buildEventTaskPostModel(
       }
     : scheduledCount > 0
       ? {
-          labelZh: `手头 ${String(activeCount)} 项待办 · 到点自动盯 ${String(scheduledCount)} 项`,
+          labelZh: `共 ${String(activeCount)} 项待办 · 到点自动盯 ${String(scheduledCount)} 项`,
           tone: "scheduled",
         }
       : {
-          labelZh: `手头 ${String(activeCount)} 项待办 · 到点自动盯 0 项`,
+          labelZh: `共 ${String(activeCount)} 项待办 · 到点自动盯 0 项`,
           tone: "pending",
         };
 

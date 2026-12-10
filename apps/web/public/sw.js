@@ -2,8 +2,8 @@
 
 const CACHE_BUILD_REVISION = /* __BOTCAMP_SW_BUILD_REV__ */ "";
 const CACHE_NAME = CACHE_BUILD_REVISION
-  ? `botcamp-app-shell-v1.6.2-${CACHE_BUILD_REVISION}`
-  : "botcamp-app-shell-v1.6.2";
+  ? `botcamp-app-shell-v1.6.3-${CACHE_BUILD_REVISION}`
+  : "botcamp-app-shell-v1.6.3";
 const CACHE_PREFIX = "botcamp-app-shell-";
 const CORE_SHELL_URLS = ["/", "/index.html", "/manifest.webmanifest"];
 const BUILT_ASSET_URLS = /* __BOTCAMP_PRECACHE_ASSETS__ */ [];

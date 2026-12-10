@@ -401,7 +401,7 @@ describe("v5.1 Event-Grouped Card UI (`EventTaskPostCard`), Per-Todo Checklists 
     expect(html).toContain("Antigravity");
     expect(html).toContain("共 4 项待办");
     expect(html).toContain("BotCamp 产品打磨与发布");
-    expect(html).toContain("手头 4 项待办 · 到点自动盯 1 项");
+    expect(html).toContain("共 4 项待办 · 到点自动盯 1 项");
 
     // Layer 3 — Real interactive per-todo checklist on category-tinted dot-grid canvas
     expect(html).toContain("tp-event-canvas--product_dev");
