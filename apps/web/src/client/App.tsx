@@ -27,6 +27,8 @@ import { CampSharePosterModal } from "./components/CampSharePosterModal.js";
 import {
   CliMemoryHubModal,
   countUnscheduledActionableIntents,
+  formatCliCadenceSummaryZh,
+  formatCliFamilyLabel,
 } from "./components/CliMemoryHubModal.js";
 import { CloudSyncModal } from "./components/CloudSyncModal.js";
 import { ContextSidebar } from "./components/ContextSidebar.js";
@@ -66,6 +68,10 @@ import type {
   CircleDetailView,
   CircleMineralTone,
   CircleSummaryView,
+  CliBatchIntentScheduleInput,
+  CliDiscoveredIntentView,
+  CliIntentScheduleInput,
+  CliIntentStatus,
   CliMemoryHubTab,
   CliMemoryOverviewResponse,
   CloudSyncStatusView,
@@ -5437,6 +5443,7 @@ export function App() {
     async (params?: {
       readonly threadId?: string | null;
       readonly suggestedPrompt?: string;
+      readonly autoSend?: boolean;
     }): Promise<void> => {
       let targetThreadId =
         params?.threadId ??
@@ -5472,8 +5479,16 @@ export function App() {
       await refreshMessages(targetThreadId);
       const cleanPrompt = params?.suggestedPrompt?.trim() ?? "";
       if (cleanPrompt.length > 0) {
-        handleChangeDraft(targetThreadId, cleanPrompt);
-        showToast("已打开「灵犀记忆 · CLI 需求脉冲」会话并带入指令，可直接发送与 CLI 互动");
+        if (params?.autoSend) {
+          await handleSendMessageOptimistic({
+            threadId: targetThreadId,
+            body: cleanPrompt,
+          });
+          showToast("已将指令发给本机 CLI，正在同步处理");
+        } else {
+          handleChangeDraft(targetThreadId, cleanPrompt);
+          showToast("已打开「灵犀记忆 · CLI 需求脉冲」会话并带入指令，可直接发送与 CLI 互动");
+        }
       }
     },
     [
@@ -5483,6 +5498,147 @@ export function App() {
       handleSelectThread,
       refreshMessages,
       handleChangeDraft,
+      handleSendMessageOptimistic,
+      showToast,
+    ],
+  );
+
+  const handleScheduleCliIntent = useCallback(
+    async (
+      intent: CliDiscoveredIntentView,
+      scheduleInput: CliIntentScheduleInput,
+    ): Promise<void> => {
+      try {
+        const res = await platformApi.scheduleCliMemoryIntent(
+          intent.intent_id,
+          scheduleInput,
+        );
+        setCliMemoryOverview(res.overview);
+        await Promise.all([refreshWorkspace(), refreshThreads()]);
+        const summary = formatCliCadenceSummaryZh(scheduleInput);
+        showToast(`已将「${intent.title}」设为定时任务（${summary}）`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "保存定时触发设置失败");
+        throw err;
+      }
+    },
+    [refreshWorkspace, refreshThreads, showToast],
+  );
+
+  const handleUpdateCliIntentStatus = useCallback(
+    async (
+      intent: CliDiscoveredIntentView,
+      nextStatus: CliIntentStatus,
+    ): Promise<void> => {
+      try {
+        const res = await platformApi.updateCliMemoryIntent(intent.intent_id, {
+          status: nextStatus,
+          sync_via_cli: true,
+        });
+        setCliMemoryOverview(res.overview);
+        const label =
+          nextStatus === "completed"
+            ? `已将「${intent.title}」标记为已完成`
+            : nextStatus === "dismissed"
+              ? `已忽略「${intent.title}」`
+              : `已更新「${intent.title}」状态`;
+        showToast(label);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "更新意图卡片状态失败");
+        throw err;
+      }
+    },
+    [showToast],
+  );
+
+  const handleBatchScheduleCliIntents = useCallback(
+    async (payload: CliBatchIntentScheduleInput): Promise<void> => {
+      try {
+        const res = await platformApi.batchScheduleCliMemoryIntents(payload);
+        setCliMemoryOverview(res.overview);
+        await Promise.all([refreshWorkspace(), refreshThreads()]);
+        const summary = formatCliCadenceSummaryZh(payload);
+        const count = res.schedules?.length ?? payload.intent_ids?.length ?? 0;
+        showToast(
+          `已按你设定的时间（${summary}）开启 ${String(count)} 项定时触发任务`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "批量设置定时触发失败");
+        throw err;
+      }
+    },
+    [refreshWorkspace, refreshThreads, showToast],
+  );
+
+  const handleDelegateCliIntent = useCallback(
+    async (
+      intent: CliDiscoveredIntentView,
+      customMessage: string,
+    ): Promise<void> => {
+      const promptText =
+        customMessage.trim() ||
+        intent.suggested_prompt.trim() ||
+        intent.summary.trim() ||
+        intent.title;
+      const clis = cliMemoryOverview?.connected_clis ?? [];
+      const matchedCli =
+        clis.find(
+          (c) =>
+            c.ready &&
+            !c.bot_actor_id.startsWith("detected_") &&
+            c.oar_runtime_family === intent.source_cli_family,
+        ) ??
+        clis.find(
+          (c) =>
+            !c.bot_actor_id.startsWith("detected_") &&
+            c.oar_runtime_family === intent.source_cli_family,
+        ) ??
+        clis.find(
+          (c) => c.ready && !c.bot_actor_id.startsWith("detected_"),
+        ) ??
+        clis.find((c) => !c.bot_actor_id.startsWith("detected_")) ??
+        null;
+
+      if (intent.status === "new") {
+        void platformApi
+          .updateCliMemoryIntent(intent.intent_id, { status: "active" })
+          .then((res) => setCliMemoryOverview(res.overview))
+          .catch(() => undefined);
+      }
+
+      if (matchedCli && matchedCli.bot_handle) {
+        const directRes = await platformApi.openDirectThread(
+          matchedCli.bot_handle,
+        );
+        await refreshThreads();
+        setSection("im");
+        openThreadInChat(directRes.thread.thread_id);
+        setMobileImView("chat");
+        await refreshMessages(directRes.thread.thread_id);
+        await handleSendMessageOptimistic({
+          threadId: directRes.thread.thread_id,
+          body: promptText,
+        });
+        showToast(
+          `已委托 ${formatCliFamilyLabel(String(matchedCli.oar_runtime_family))} 推进「${intent.title}」`,
+        );
+        return;
+      }
+
+      await handleOpenCliMemoryThread({
+        threadId: cliMemoryOverview?.memory_thread_id ?? null,
+        suggestedPrompt: promptText,
+        autoSend: true,
+      });
+    },
+    [
+      cliMemoryOverview?.connected_clis,
+      cliMemoryOverview?.memory_thread_id,
+      refreshThreads,
+      openThreadInChat,
+      refreshMessages,
+      handleSendMessageOptimistic,
+      handleOpenCliMemoryThread,
       showToast,
     ],
   );
@@ -6104,6 +6260,10 @@ export function App() {
           cliMemoryOverview={cliMemoryOverview}
           onOpenCliMemoryHub={handleOpenCliMemoryHub}
           onTriggerCliMemoryPulse={handleTriggerCliMemoryPulseQuick}
+          onScheduleCliIntent={handleScheduleCliIntent}
+          onDelegateCliIntent={handleDelegateCliIntent}
+          onUpdateCliIntentStatus={handleUpdateCliIntentStatus}
+          onBatchScheduleCliIntents={handleBatchScheduleCliIntents}
         />
       ) : section === "plaza" ? (
         <PlazaStage
@@ -6753,6 +6913,7 @@ export function App() {
           await Promise.all([refreshWorkspace(), refreshThreads()]);
         }}
         onOpenMemoryThread={handleOpenCliMemoryThread}
+        onDelegateIntent={handleDelegateCliIntent}
         onOpenSetupWizard={() => {
           setCliMemoryModalOpen(false);
           openSetupWizardFresh();

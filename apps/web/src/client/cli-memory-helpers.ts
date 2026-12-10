@@ -9,6 +9,8 @@ import {
   type CliDiscoveredIntentView,
   type CliIntentScheduleInput,
   type CliMemoryCadenceKind,
+  type CliMemoryOverviewResponse,
+  type MessageAttachment,
 } from "./types.js";
 
 export type CliIntentFilterTab = "all" | "explicit" | "latent" | "scheduled";
@@ -188,4 +190,180 @@ export function buildCliIntentSchedulePayload(
     ...(draft.cadenceKind === "cron" ? { cron_expr: cleanCron } : {}),
     enabled: true,
   };
+}
+
+export interface CliPulseMessageSenderLike {
+  readonly handle: string;
+  readonly display_name?: string | undefined;
+  readonly kind: "human" | "bot";
+}
+
+export interface CliPulseMessageLike {
+  readonly body: string;
+  readonly attachments: readonly Pick<
+    MessageAttachment,
+    "filename" | "title" | "content"
+  >[];
+  readonly sender: CliPulseMessageSenderLike;
+  readonly is_retracted?: boolean | undefined;
+}
+
+export function isBotcampMemoryAttachment(
+  att: Pick<MessageAttachment, "filename" | "title">,
+): boolean {
+  const candidates = [att.filename ?? "", att.title ?? ""];
+  return candidates.some((raw) => {
+    const lower = raw.trim().toLowerCase();
+    return (
+      lower === "botcamp_memory.md" || lower.endsWith("/botcamp_memory.md")
+    );
+  });
+}
+
+export function isCliMemoryPulseCallbackMessage(
+  msg: CliPulseMessageLike,
+  isCliMemoryThread: boolean,
+): boolean {
+  if (msg.is_retracted === true) return false;
+  if (msg.attachments.some((att) => isBotcampMemoryAttachment(att))) {
+    return true;
+  }
+  if (!isCliMemoryThread || msg.sender.kind !== "bot") {
+    return false;
+  }
+  const trimmed = msg.body.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.startsWith("⏳") ||
+    trimmed.startsWith("⚠️")
+  ) {
+    return false;
+  }
+  if (trimmed.startsWith("🧠")) {
+    return true;
+  }
+  if (
+    trimmed.includes("已完成本机 CLI 记忆检索") ||
+    trimmed.includes("完成 CLI 记忆维护") ||
+    (trimmed.includes("记忆") && trimmed.includes("意图卡片"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function buildCliMemoryPulseReceiptSummary(
+  msg: CliPulseMessageLike,
+  overview?: Pick<CliMemoryOverviewResponse, "counts" | "intents"> | null,
+): string {
+  const body = msg.body ?? "";
+  let sourceLabel = "CLI";
+  const sourceTagMatch = /来源[：:]\s*`?([a-zA-Z0-9_-]+)`?/.exec(body);
+  const inlineSourceMatch = /本机\s+([A-Za-z0-9_.-]+(?:\s+Code|\s+CLI)?)\s+记忆/.exec(
+    body,
+  );
+  if (sourceTagMatch?.[1]) {
+    sourceLabel = formatCliFamilyLabel(sourceTagMatch[1]);
+  } else if (
+    inlineSourceMatch?.[1] &&
+    inlineSourceMatch[1].trim().toUpperCase() !== "CLI"
+  ) {
+    sourceLabel = formatCliFamilyLabel(inlineSourceMatch[1]);
+  } else if (msg.sender.handle) {
+    const cleanedHandle = msg.sender.handle.replace(/_cli$/i, "");
+    const candidate = formatCliFamilyLabel(cleanedHandle);
+    if (
+      candidate !== "本机 CLI" &&
+      candidate.toLowerCase() !== cleanedHandle.toLowerCase()
+    ) {
+      sourceLabel = candidate;
+    }
+  }
+  const sourceDisplay =
+    sourceLabel === "本机 CLI" || !sourceLabel.trim() ? "CLI" : sourceLabel;
+
+  let totalCards: number | null = null;
+  const directCardsMatch = /整理出\s*(\d+)\s*张意图卡片/.exec(body);
+  if (directCardsMatch?.[1]) {
+    totalCards = Number.parseInt(directCardsMatch[1], 10);
+  } else {
+    const expMatch = /显性(?:需求|任务)[^0-9\n]*(\d+)\s*项/.exec(body);
+    const latMatch = /潜在(?:需求|机会)[^0-9\n]*(\d+)\s*项/.exec(body);
+    if (expMatch?.[1] || latMatch?.[1]) {
+      const exp = expMatch?.[1] ? Number.parseInt(expMatch[1], 10) : 0;
+      const lat = latMatch?.[1] ? Number.parseInt(latMatch[1], 10) : 0;
+      totalCards = exp + lat;
+    }
+  }
+  if (totalCards === null) {
+    const memoryAtt = msg.attachments.find((att) =>
+      isBotcampMemoryAttachment(att),
+    );
+    if (memoryAtt?.content) {
+      const idMatches = memoryAtt.content.match(/"intent_id"\s*:/g);
+      if (idMatches && idMatches.length > 0) {
+        totalCards = idMatches.length;
+      }
+    }
+  }
+  if (totalCards === null && overview) {
+    totalCards =
+      overview.counts.total ??
+      overview.intents.filter((item) => item.status !== "dismissed").length;
+  }
+
+  const isFeedbackMode =
+    body.includes("根据你的反馈") || body.includes("记忆维护");
+  const resolvedCount =
+    typeof totalCards === "number" && Number.isFinite(totalCards)
+      ? Math.max(0, totalCards)
+      : 0;
+
+  if (isFeedbackMode) {
+    return resolvedCount > 0
+      ? `已根据你的反馈更新本机 ${sourceDisplay} 记忆，整理出 ${String(resolvedCount)} 张意图卡片`
+      : `已根据你的反馈同步本机 ${sourceDisplay} 记忆账本`;
+  }
+  return resolvedCount > 0
+    ? `已从本机 ${sourceDisplay} 记忆为你整理出 ${String(resolvedCount)} 张意图卡片`
+    : `已同步本机 ${sourceDisplay} 记忆账本`;
+}
+
+export function buildCleanDocAttachmentExcerpt(
+  rawContent: string,
+  maxChars = 108,
+): string {
+  const withoutIndex = stripBotcampMemoryIndexBlock(rawContent)
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/```[\s\S]*?```/g, " ");
+  const cleanLines = withoutIndex
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s*#{1,6}\s+/, "")
+        .replace(/^\s*>\s*/, "")
+        .replace(/^\s*(?:[-*+]|\d+\.)\s+/, "")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/\*([^*\n]+)\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/[#*`_~]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^[-=]{3,}$/.test(line) &&
+        !/^\|[-:\s|]+\|$/.test(line) &&
+        line.toLowerCase() !== "botcamp_memory.md",
+    );
+  const merged = cleanLines.slice(0, 3).join(" · ");
+  if (!merged) {
+    return "点击展开阅读完整文档内容";
+  }
+  return merged.length > maxChars
+    ? `${merged.slice(0, maxChars - 1).trimEnd()}…`
+    : merged;
 }

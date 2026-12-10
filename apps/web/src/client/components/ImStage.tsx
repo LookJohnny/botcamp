@@ -35,10 +35,23 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { buildUploadRawUrl } from "../api.js";
+import {
+  buildCleanDocAttachmentExcerpt,
+  buildCliMemoryPulseReceiptSummary,
+  filterCliDiscoveredIntents,
+  isBotcampMemoryAttachment,
+  isCliMemoryPulseCallbackMessage,
+  stripBotcampMemoryIndexBlock,
+  type CliIntentFilterTab,
+} from "../cli-memory-helpers.js";
 import type {
   ActiveTyper,
   ActorView,
   CampOverviewView,
+  CliBatchIntentScheduleInput,
+  CliDiscoveredIntentView,
+  CliIntentScheduleInput,
+  CliIntentStatus,
   CliMemoryHubTab,
   CliMemoryOverviewResponse,
   CollabExecutionMode,
@@ -69,6 +82,7 @@ import {
 } from "../ux-state.js";
 import { Avatar } from "./Avatar.js";
 import { CampMiniPiP } from "./CampMiniPiP.js";
+import { IntentTaskPostCard } from "./IntentTaskPostCard.js";
 import { MarkdownBody } from "./MarkdownBody.js";
 import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
 import { TaskReviewsPanel } from "./TaskReviewsPanel.js";
@@ -275,6 +289,27 @@ export interface ImStageProps {
   readonly cliMemoryOverview?: CliMemoryOverviewResponse | null | undefined;
   readonly onOpenCliMemoryHub?: ((tab?: CliMemoryHubTab) => void) | undefined;
   readonly onTriggerCliMemoryPulse?: (() => Promise<void> | void) | undefined;
+  readonly onScheduleCliIntent?:
+    | ((
+        intent: CliDiscoveredIntentView,
+        scheduleInput: CliIntentScheduleInput,
+      ) => Promise<void> | void)
+    | undefined;
+  readonly onDelegateCliIntent?:
+    | ((
+        intent: CliDiscoveredIntentView,
+        customMessage: string,
+      ) => Promise<void> | void)
+    | undefined;
+  readonly onUpdateCliIntentStatus?:
+    | ((
+        intent: CliDiscoveredIntentView,
+        nextStatus: CliIntentStatus,
+      ) => Promise<void> | void)
+    | undefined;
+  readonly onBatchScheduleCliIntents?:
+    | ((payload: CliBatchIntentScheduleInput) => Promise<void> | void)
+    | undefined;
 }
 
 /** v1.6 Step 3 interactive spotlight guide state (driven by App.tsx). */
@@ -437,6 +472,10 @@ export function ImStage({
   cliMemoryOverview = null,
   onOpenCliMemoryHub,
   onTriggerCliMemoryPulse,
+  onScheduleCliIntent,
+  onDelegateCliIntent,
+  onUpdateCliIntentStatus,
+  onBatchScheduleCliIntents,
 }: ImStageProps) {
   const [replyTarget, setReplyTarget] = useState<MessageView | null>(null);
   const [sending, setSending] = useState(false);
@@ -487,6 +526,15 @@ export function ImStage({
   const [collabMenuOpen, setCollabMenuOpen] = useState(false);
   const [hoverMoreMsgId, setHoverMoreMsgId] = useState<string | null>(null);
   const [coachOverlayVisible, setCoachOverlayVisible] = useState(false);
+  const [cliThreadIntentFilter, setCliThreadIntentFilter] =
+    useState<CliIntentFilterTab>("all");
+  const [busyCliThreadIntentId, setBusyCliThreadIntentId] = useState<
+    string | null
+  >(null);
+  const [cliChatLogOpen, setCliChatLogOpen] = useState(false);
+  const [expandedDocAttKeys, setExpandedDocAttKeys] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
 
   const chatHeaderRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -495,6 +543,14 @@ export function ImStage({
   const lastTypingSentAt = useRef(0);
   const prevMsgCountRef = useRef(0);
   const prevThreadIdRef = useRef<string | null>(null);
+
+  const isCliMemoryThreadForEffect = Boolean(
+    thread &&
+      ((cliMemoryOverview?.memory_thread_id &&
+        thread.thread_id === cliMemoryOverview.memory_thread_id) ||
+        thread.title.includes("灵犀记忆") ||
+        thread.title.includes("CLI 需求脉冲")),
+  );
 
   // Reset transient UI state when switching threads
   useEffect(() => {
@@ -512,6 +568,10 @@ export function ImStage({
       setCollabMode("single");
       setCollabMenuOpen(false);
       setCoachOverlayVisible(false);
+      setCliThreadIntentFilter("all");
+      setBusyCliThreadIntentId(null);
+      setCliChatLogOpen(false);
+      setExpandedDocAttKeys(new Set());
       prevMsgCountRef.current = 0;
     }
   }, [thread?.thread_id]);
@@ -552,18 +612,39 @@ export function ImStage({
     return () => window.clearTimeout(timer);
   }, [highlightedMessageId, messages]);
 
-  // Auto-scroll to bottom when opening a thread or when new messages arrive while near bottom
+  // Auto-scroll to bottom when opening a chat thread or when new messages arrive
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
     const isFirstLoad = prevMsgCountRef.current === 0 && messages.length > 0;
+    if (
+      isFirstLoad &&
+      isCliMemoryThreadForEffect &&
+      (cliMemoryOverview?.intents.length ?? 0) > 0 &&
+      !highlightedMessageId
+    ) {
+      el.scrollTop = 0;
+      prevMsgCountRef.current = messages.length;
+      return;
+    }
+    if (!isFirstLoad && messages.length > prevMsgCountRef.current) {
+      if (isCliMemoryThreadForEffect) {
+        setCliChatLogOpen(true);
+      }
+    }
     const isNearBottom =
       el.scrollHeight - el.scrollTop - el.clientHeight < 180;
     if (isFirstLoad || isNearBottom || messages.length > prevMsgCountRef.current) {
       el.scrollTop = el.scrollHeight;
     }
     prevMsgCountRef.current = messages.length;
-  }, [messages, thread?.thread_id]);
+  }, [
+    messages,
+    thread?.thread_id,
+    isCliMemoryThreadForEffect,
+    cliMemoryOverview?.intents.length,
+    highlightedMessageId,
+  ]);
 
   // Compute @mention autocomplete suggestions
   const mentionTrigger = useMemo(() => {
@@ -1331,6 +1412,125 @@ export function ImStage({
     devHeaderOpen || Boolean(thread.source_project_dir) || isAutoReviewMode;
   const hasAnyDevHeaderControl = canBindProjectDir || hasMultipleGroupBots;
 
+  const toggleExpandedDocAttachment = (docKey: string): void => {
+    setExpandedDocAttKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(docKey)) {
+        next.delete(docKey);
+      } else {
+        next.add(docKey);
+      }
+      return next;
+    });
+  };
+
+  const isCliMemoryThread =
+    Boolean(
+      cliMemoryOverview?.memory_thread_id &&
+        thread.thread_id === cliMemoryOverview.memory_thread_id,
+    ) ||
+    thread.title.includes("灵犀记忆") ||
+    thread.title.includes("CLI 需求脉冲");
+
+  const cliThreadAllIntents = cliMemoryOverview?.intents ?? [];
+  const cliThreadFilteredIntents = filterCliDiscoveredIntents(
+    cliThreadAllIntents,
+    cliThreadIntentFilter,
+  );
+  const cliThreadExplicitCount =
+    cliMemoryOverview?.counts.explicit_count ??
+    cliThreadAllIntents.filter(
+      (item) => item.kind === "explicit" && item.status !== "dismissed",
+    ).length;
+  const cliThreadLatentCount =
+    cliMemoryOverview?.counts.latent_count ??
+    cliThreadAllIntents.filter(
+      (item) => item.kind === "latent" && item.status !== "dismissed",
+    ).length;
+  const cliThreadScheduledCount =
+    cliMemoryOverview?.counts.scheduled_count ??
+    cliThreadAllIntents.filter(
+      (item) =>
+        item.status === "scheduled" || Boolean(item.linked_schedule_id),
+    ).length;
+  const cliThreadTotalActiveCount =
+    cliThreadExplicitCount + cliThreadLatentCount;
+  const isCliPulseRunning =
+    cliMemoryOverview?.active_pulse_status === "queued" ||
+    cliMemoryOverview?.active_pulse_status === "running";
+
+  const pulseCallbackMessages = messages.filter((m) =>
+    isCliMemoryPulseCallbackMessage(m, isCliMemoryThread),
+  );
+  const latestPulseCallbackMessage =
+    pulseCallbackMessages[pulseCallbackMessages.length - 1] ?? null;
+  const hasConversationalCliMessages = messages.some(
+    (m) =>
+      m.message_kind !== "system" &&
+      !isCliMemoryPulseCallbackMessage(m, isCliMemoryThread),
+  );
+  const effectiveCliChatOpen =
+    cliChatLogOpen ||
+    hasConversationalCliMessages ||
+    localOutboundMessages.length > 0 ||
+    Boolean(highlightedMessageId);
+
+  const handleThreadScheduleIntent = async (
+    intent: CliDiscoveredIntentView,
+    scheduleInput: CliIntentScheduleInput,
+  ): Promise<void> => {
+    if (!onScheduleCliIntent) {
+      onOpenCliMemoryHub?.("intents");
+      return;
+    }
+    setBusyCliThreadIntentId(intent.intent_id);
+    try {
+      await Promise.resolve(onScheduleCliIntent(intent, scheduleInput));
+    } finally {
+      setBusyCliThreadIntentId(null);
+    }
+  };
+
+  const handleThreadDelegateIntent = async (
+    intent: CliDiscoveredIntentView,
+    customMessage: string,
+  ): Promise<void> => {
+    const promptText =
+      customMessage.trim() ||
+      intent.suggested_prompt.trim() ||
+      intent.summary.trim() ||
+      intent.title;
+    setBusyCliThreadIntentId(intent.intent_id);
+    try {
+      if (onDelegateCliIntent) {
+        await Promise.resolve(onDelegateCliIntent(intent, promptText));
+      } else {
+        await onSendMessage({
+          threadId: thread.thread_id,
+          body: promptText,
+        });
+      }
+    } finally {
+      setBusyCliThreadIntentId(null);
+    }
+  };
+
+  const handleThreadUpdateIntentStatus = async (
+    intent: CliDiscoveredIntentView,
+    nextStatus: CliIntentStatus,
+  ): Promise<void> => {
+    if (!onUpdateCliIntentStatus) {
+      onOpenCliMemoryHub?.("intents");
+      return;
+    }
+    setBusyCliThreadIntentId(intent.intent_id);
+    try {
+      await Promise.resolve(onUpdateCliIntentStatus(intent, nextStatus));
+    } finally {
+      setBusyCliThreadIntentId(null);
+    }
+  };
+
   const selectedCollabMeta =
     COLLAB_MODE_OPTIONS.find((opt) => opt.mode === collabMode) ??
     COLLAB_MODE_OPTIONS[0];
@@ -1749,11 +1949,7 @@ export function ImStage({
         </div>
       </header>
 
-      {onOpenCliMemoryHub &&
-      ((cliMemoryOverview?.memory_thread_id &&
-        thread.thread_id === cliMemoryOverview.memory_thread_id) ||
-        thread.title.includes("灵犀记忆") ||
-        thread.title.includes("CLI 需求脉冲")) ? (
+      {onOpenCliMemoryHub && isCliMemoryThread ? (
         <div
           className="bc-cli-memory-thread-bar"
           data-testid="cli-memory-thread-bar"
@@ -1761,8 +1957,7 @@ export function ImStage({
           <div className="bc-cli-memory-thread-summary">
             <span
               className={`bc-status-dot ${
-                cliMemoryOverview?.active_pulse_status === "queued" ||
-                cliMemoryOverview?.active_pulse_status === "running"
+                isCliPulseRunning
                   ? "warn"
                   : runnerOnline
                     ? "ready"
@@ -1772,10 +1967,9 @@ export function ImStage({
             />
             <BrainCircuit size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>
-              {cliMemoryOverview?.active_pulse_status === "queued" ||
-              cliMemoryOverview?.active_pulse_status === "running"
-                ? "正在唤醒本机 CLI 检索记忆并更新 BOTCAMP_MEMORY.md..."
-                : `在此直接发消息即可让 CLI 维护记忆或推进需求 · 显性 ${String(cliMemoryOverview?.counts.explicit_count ?? 0)} / 潜在 ${String(cliMemoryOverview?.counts.latent_count ?? 0)} / 已定时 ${String(cliMemoryOverview?.counts.scheduled_count ?? 0)}`}
+              {isCliPulseRunning
+                ? "正在唤醒本机 CLI 检索记忆并整理意图卡片..."
+                : `本机 CLI 记忆脉冲 · 共 ${String(cliThreadTotalActiveCount)} 张意图卡片（已开启定时 ${String(cliThreadScheduledCount)} 项）`}
             </span>
           </div>
           <div className="bc-cli-memory-thread-actions">
@@ -1810,10 +2004,7 @@ export function ImStage({
                 type="button"
                 className="bc-btn sm ghost"
                 data-testid="cli-thread-pulse-now-btn"
-                disabled={
-                  cliMemoryOverview?.active_pulse_status === "queued" ||
-                  cliMemoryOverview?.active_pulse_status === "running"
-                }
+                disabled={isCliPulseRunning}
                 onClick={() => void Promise.resolve(onTriggerCliMemoryPulse())}
               >
                 <RefreshCw size={13} strokeWidth={1.8} />
@@ -2137,680 +2328,1130 @@ export function ImStage({
         </div>
       ) : null}
 
-      {/* Message Stream */}
+      {/* Message Stream (or Airy Interactive Intent Card Feed inside CLI Memory Callback Thread) */}
       <div
-        className="bc-chat-canvas"
+        className={`bc-chat-canvas ${isCliMemoryThread ? "bc-cli-memory-feed-canvas" : ""}`}
         ref={listRef}
         data-testid="im-message-list"
       >
-        {messages.length === 0 ? (
-          <div className="bc-system-pill">
-            直接拖入参考资料，或用一句话告诉助手你想整理什么吧！
-          </div>
-        ) : (
-          messages.map((msg) => {
-            if (msg.message_kind === "system") {
-              return (
-                <div key={msg.message_id} className="bc-system-pill" data-msg-id={msg.message_id}>
-                  {msg.body}
+        {(() => {
+          const renderMessageRows = () => (
+            <>
+              {messages.length === 0 ? (
+                <div className="bc-system-pill">
+                  {isCliMemoryThread
+                    ? "在下方直接发消息与本机 CLI 对话，补充近期事项或更新记忆账本。"
+                    : "直接拖入参考资料，或用一句话告诉助手你想整理什么吧！"}
                 </div>
-              );
-            }
+              ) : (
+                messages.map((msg) => {
+                  if (msg.message_kind === "system") {
+                    return (
+                      <div
+                        key={msg.message_id}
+                        className="bc-system-pill"
+                        data-msg-id={msg.message_id}
+                      >
+                        {msg.body}
+                      </div>
+                    );
+                  }
 
-            const isMine = msg.sender.handle === me?.handle;
-            const isRetracted = msg.is_retracted === true;
-            const isPinnedThis =
-              thread.pinned_message?.message_id === msg.message_id;
-            const isHighlighted = highlightedMessageId === msg.message_id;
-            const isEditingThis = editingMessageId === msg.message_id;
-            const isHoverMoreOpen = hoverMoreMsgId === msg.message_id;
+                  const isMine = msg.sender.handle === me?.handle;
+                  const isRetracted = msg.is_retracted === true;
+                  const isPinnedThis =
+                    thread.pinned_message?.message_id === msg.message_id;
+                  const isHighlighted = highlightedMessageId === msg.message_id;
+                  const isEditingThis = editingMessageId === msg.message_id;
+                  const isHoverMoreOpen = hoverMoreMsgId === msg.message_id;
 
-            const hasHeroDeliverable = Boolean(
-              msg.task_card &&
-                msg.task_card.artifacts.length > 0 &&
-                msg.streaming_state !== "streaming",
-            );
-            const collapseBodyAboveCard =
-              hasHeroDeliverable && shouldCollapseTaskMessageBody(msg.body);
-            const isBodyExpanded = expandedBodyMsgIds.has(msg.message_id);
-
-            return (
-              <div
-                key={msg.message_id}
-                className={`bc-msg-row ${isMine ? "mine" : "other"} ${isHighlighted ? "highlighted" : ""}`}
-                data-msg-id={msg.message_id}
-                data-testid={`msg-${msg.message_id}`}
-              >
-                {!isMine ? (
-                  <Avatar
-                    hue={msg.sender.avatar_hue}
-                    emoji={msg.sender.avatar_emoji}
-                    label={msg.sender.display_name}
-                    size={28}
-                    kind={msg.sender.kind}
-                    onlineState={msg.sender.online_state}
-                    villager={minimalistMode ? null : msg.sender.villager}
-                    onClick={() => onOpenProfile(msg.sender.handle)}
-                    title={`查看 ${msg.sender.display_name} 主页`}
-                  />
-                ) : null}
-
-                <div className="bc-bubble-wrap">
-                  {/* Hover quick action bar */}
-                  {!isRetracted ? (
-                    <div className={`bc-hover-bar ${isHoverMoreOpen ? "expanded" : ""}`}>
-                      {(isHoverMoreOpen ? QUICK_EMOJIS : QUICK_EMOJIS.slice(0, 1)).map(
-                        (emoji) => (
+                  // Suppress dense wall-of-text & raw BOTCAMP_MEMORY.md <pre> dump on memory-pulse callbacks!
+                  if (
+                    !isRetracted &&
+                    isCliMemoryPulseCallbackMessage(msg, isCliMemoryThread)
+                  ) {
+                    const receiptSummary = buildCliMemoryPulseReceiptSummary(
+                      msg,
+                      cliMemoryOverview,
+                    );
+                    const fallbackLedgerKey = `${msg.message_id}::botcamp_memory`;
+                    const isFallbackLedgerExpanded =
+                      expandedDocAttKeys.has(fallbackLedgerKey);
+                    const memoryAttachment = msg.attachments.find((att) =>
+                      isBotcampMemoryAttachment(att),
+                    );
+                    return (
+                      <div
+                        key={msg.message_id}
+                        className={`bc-msg-row other bc-msg-row-pulse-receipt ${isHighlighted ? "highlighted" : ""}`}
+                        data-msg-id={msg.message_id}
+                        data-testid={`msg-${msg.message_id}`}
+                      >
+                        <div
+                          className="bc-cli-pulse-receipt"
+                          data-testid="cli-memory-pulse-receipt"
+                        >
+                          <div className="bc-cli-pulse-receipt-main">
+                            <span
+                              className="bc-cli-pulse-receipt-dot"
+                              aria-hidden="true"
+                            />
+                            <span className="bc-cli-pulse-receipt-text">
+                              {receiptSummary}
+                            </span>
+                            <span className="bc-cli-pulse-receipt-time">
+                              {formatShortTime(msg.created_at)}
+                            </span>
+                          </div>
                           <button
-                            key={emoji}
                             type="button"
-                            className="bc-hover-btn"
-                            title={`添加 ${emoji}`}
-                            aria-label={`添加 ${emoji}`}
-                            onClick={() => onReactMessage(msg.message_id, emoji)}
+                            className="bc-cli-pulse-receipt-btn"
+                            data-testid={`cli-pulse-open-ledger-btn-${msg.message_id}`}
+                            onClick={() => {
+                              if (onOpenCliMemoryHub) {
+                                onOpenCliMemoryHub("memory");
+                              } else {
+                                toggleExpandedDocAttachment(fallbackLedgerKey);
+                              }
+                            }}
                           >
-                            {emoji}
+                            <FileText size={13} strokeWidth={1.8} />
+                            <span>阅读记忆账本 (BOTCAMP_MEMORY.md)</span>
                           </button>
-                        ),
-                      )}
-                      <button
-                        type="button"
-                        className="bc-hover-btn"
-                        aria-label="引用回复"
-                        title="引用回复"
-                        onClick={() => {
-                          setReplyTarget(msg);
-                          textareaRef.current?.focus();
-                        }}
-                      >
-                        <CornerUpLeft size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="bc-hover-btn"
-                        data-testid="save-message-btn"
-                        title="收入「我的收藏」"
-                        onClick={() => void onCollectMessageToSaved(msg.message_id)}
-                      >
-                        <Star size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className={`bc-hover-btn ${isHoverMoreOpen ? "active" : ""}`}
-                        data-testid="msg-hover-more-btn"
-                        aria-expanded={isHoverMoreOpen}
-                        aria-label="更多操作"
-                        title="更多操作"
-                        onClick={() =>
-                          setHoverMoreMsgId(isHoverMoreOpen ? null : msg.message_id)
-                        }
-                      >
-                        <MoreHorizontal size={13} />
-                      </button>
-                      {isHoverMoreOpen && canPinInThread ? (
-                        <button
-                          type="button"
-                          className="bc-hover-btn"
-                          data-testid="pin-message-btn"
-                          title={isPinnedThis ? "取消置顶" : "置顶此消息"}
-                          onClick={() =>
-                            void onPinMessage(
-                              thread.thread_id,
-                              isPinnedThis ? null : msg.message_id,
-                            )
-                          }
-                        >
-                          <Pin size={13} />
-                        </button>
-                      ) : null}
-                      {isHoverMoreOpen && isMine && msg.streaming_state !== "streaming" ? (
-                        <button
-                          type="button"
-                          className="bc-hover-btn"
-                          data-testid="edit-message-btn"
-                          title="编辑消息"
-                          onClick={() => {
-                            setHoverMoreMsgId(null);
-                            setEditingMessageId(msg.message_id);
-                            setEditingDraft(msg.body);
-                          }}
-                        >
-                          <Pencil size={13} />
-                        </button>
-                      ) : null}
-                      {isHoverMoreOpen &&
-                      (isMine || isGroupOrChannelAdmin) &&
-                      msg.streaming_state !== "streaming" ? (
-                        <button
-                          type="button"
-                          className="bc-hover-btn"
-                          data-testid="retract-message-btn"
-                          title="撤回消息（物理抹除内容）"
-                          onClick={() => void onRetractMessage(msg.message_id)}
-                        >
-                          <Undo2 size={13} />
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
+                        </div>
+                        {!onOpenCliMemoryHub &&
+                        isFallbackLedgerExpanded &&
+                        memoryAttachment?.content ? (
+                          <div className="bc-doc-preview-expanded">
+                            <MarkdownBody
+                              text={stripBotcampMemoryIndexBlock(
+                                memoryAttachment.content,
+                              )}
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  }
 
-                  <div className={`bc-bubble ${isRetracted ? "retracted" : ""}`}>
-                    {!isMine ? (
-                      <div className="bc-bubble-sender">
-                        <span
-                          className="bc-sender-name"
-                          style={{ color: "var(--text-primary)", fontWeight: 650 }}
+                  const hasHeroDeliverable = Boolean(
+                    msg.task_card &&
+                      msg.task_card.artifacts.length > 0 &&
+                      msg.streaming_state !== "streaming",
+                  );
+                  const collapseBodyAboveCard =
+                    hasHeroDeliverable &&
+                    shouldCollapseTaskMessageBody(msg.body);
+                  const isBodyExpanded = expandedBodyMsgIds.has(msg.message_id);
+
+                  return (
+                    <div
+                      key={msg.message_id}
+                      className={`bc-msg-row ${isMine ? "mine" : "other"} ${isHighlighted ? "highlighted" : ""}`}
+                      data-msg-id={msg.message_id}
+                      data-testid={`msg-${msg.message_id}`}
+                    >
+                      {!isMine ? (
+                        <Avatar
+                          hue={msg.sender.avatar_hue}
+                          emoji={msg.sender.avatar_emoji}
+                          label={msg.sender.display_name}
+                          size={28}
+                          kind={msg.sender.kind}
+                          onlineState={msg.sender.online_state}
+                          villager={minimalistMode ? null : msg.sender.villager}
                           onClick={() => onOpenProfile(msg.sender.handle)}
-                        >
-                          {msg.sender.display_name}
-                        </span>
-                        {msg.sender.kind === "bot" ? (
-                          <span className="bc-sender-role">
-                            {msg.sender.role_title || "智能助手"}
-                          </span>
-                        ) : (
-                          <span className="bc-sender-handle">@{msg.sender.handle}</span>
-                        )}
-                        <span className="bc-sender-time">
-                          {formatShortTime(msg.created_at)}
-                        </span>
-                      </div>
-                    ) : null}
+                          title={`查看 ${msg.sender.display_name} 主页`}
+                        />
+                      ) : null}
 
-                    {!isRetracted && msg.reply_to ? (
-                      <div
-                        className="bc-reply-quote"
-                        onClick={() => scrollToMessage(msg.reply_to?.message_id ?? "")}
-                      >
-                        <div className="bc-reply-quote-author">
-                          {msg.reply_to.sender_display_name} (@{msg.reply_to.sender_handle})
-                        </div>
-                        <div className="bc-reply-quote-body">
-                          {stripMarkdownToPlainText(msg.reply_to.body_preview)}
-                        </div>
-                      </div>
-                    ) : null}
-
-                    {!isRetracted && msg.forwarded_message ? (
-                      <div className="bc-forwarded-card">
-                        <div className="bc-forwarded-label">
-                          <Forward size={12} />
-                          <span>
-                            收藏自「{msg.forwarded_message.thread_title}」 ·{" "}
-                            {msg.forwarded_message.sender_display_name} (@
-                            {msg.forwarded_message.sender_handle})
-                          </span>
-                        </div>
-                        <div className="bc-forwarded-body">
-                          {msg.forwarded_message.body_preview}
-                        </div>
-                      </div>
-                    ) : null}
-
-                    {!isRetracted && msg.forwarded_post ? (
-                      <div
-                        className="bc-forwarded-card"
-                        style={{ cursor: "pointer" }}
-                        onClick={() =>
-                          onJumpToPlazaPost(msg.forwarded_post?.post_id ?? "")
-                        }
-                      >
-                        <div className="bc-forwarded-label">
-                          <Forward size={12} />
-                          <span>
-                            转发自广场 · {msg.forwarded_post.author_display_name} (@
-                            {msg.forwarded_post.author_handle})
-                          </span>
-                        </div>
-                        {msg.forwarded_post.title ? (
-                          <div className="bc-forwarded-title">
-                            {msg.forwarded_post.title}
-                          </div>
-                        ) : null}
-                        <div className="bc-forwarded-body">
-                          {msg.forwarded_post.body_preview}
-                        </div>
-                        {msg.forwarded_post.artifact ? (
+                      <div className="bc-bubble-wrap">
+                        {/* Hover quick action bar */}
+                        {!isRetracted ? (
                           <div
-                            style={{
-                              marginTop: 6,
-                              fontSize: "11.5px",
-                              color: "var(--accent-sky)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 5,
-                            }}
+                            className={`bc-hover-bar ${isHoverMoreOpen ? "expanded" : ""}`}
                           >
-                            <FileText size={13} />
-                            <span>附带文档：{msg.forwarded_post.artifact.filename}</span>
-                          </div>
-                        ) : null}
-                        {(() => {
-                          const fwdTemplate =
-                            msg.forwarded_post.reusable_template ??
-                            reusableTemplatesByPostId?.[
-                              msg.forwarded_post.post_id
-                            ] ??
-                            null;
-                          if (!fwdTemplate || !onOpenTemplateModal) return null;
-                          return (
-                            <div style={{ marginTop: 8 }}>
+                            {(isHoverMoreOpen
+                              ? QUICK_EMOJIS
+                              : QUICK_EMOJIS.slice(0, 1)
+                            ).map((emoji) => (
                               <button
+                                key={emoji}
                                 type="button"
-                                className="bc-btn sm success"
-                                data-testid="try-this-template-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onOpenTemplateModal(fwdTemplate);
-                                }}
+                                className="bc-hover-btn"
+                                title={`添加 ${emoji}`}
+                                aria-label={`添加 ${emoji}`}
+                                onClick={() =>
+                                  onReactMessage(msg.message_id, emoji)
+                                }
                               >
-                                <span>✨ 照这个做</span>
+                                {emoji}
                               </button>
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    ) : !isRetracted &&
-                      (msg.forwarded_post_deleted === true ||
-                        Boolean(msg.forwarded_post_id) ||
-                        (msg.message_kind === "forward" &&
-                          !msg.forwarded_message)) ? (
-                      <div
-                        className="bc-forwarded-card bc-forwarded-card-deleted"
-                        data-testid="deleted-forwarded-post-card"
-                      >
-                        <div className="bc-forwarded-label">
-                          <Forward size={12} />
-                          <span>转发动态</span>
-                        </div>
-                        <div className="bc-forwarded-deleted-body">
-                          该动态已被作者删除
-                        </div>
-                      </div>
-                    ) : null}
-
-                    {isRetracted ? (
-                      <div className="bc-retracted-body">一条消息已撤回</div>
-                    ) : isEditingThis ? (
-                      <div className="bc-inline-edit-box">
-                        <textarea
-                          className="bc-field-textarea"
-                          data-testid="edit-message-input"
-                          rows={2}
-                          value={editingDraft}
-                          onChange={(e) => setEditingDraft(e.target.value)}
-                        />
-                        <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                          <button
-                            type="button"
-                            className="bc-btn sm"
-                            onClick={() => {
-                              setEditingMessageId(null);
-                              setEditingDraft("");
-                            }}
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            className="bc-btn sm primary"
-                            data-testid="save-edit-message-btn"
-                            disabled={savingEdit || editingDraft.trim().length === 0}
-                            onClick={() => {
-                              const trimmedEdit = editingDraft.trim();
-                              if (!trimmedEdit || savingEdit) return;
-                              setSavingEdit(true);
-                              void onEditMessage(msg.message_id, trimmedEdit)
-                                .then(() => {
-                                  setEditingMessageId(null);
-                                  setEditingDraft("");
-                                })
-                                .finally(() => setSavingEdit(false));
-                            }}
-                          >
-                            {savingEdit ? "保存中..." : "保存修改"}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (!isRetracted &&
-                      !msg.forwarded_post &&
-                      (msg.forwarded_post_deleted === true ||
-                        Boolean(msg.forwarded_post_id) ||
-                        (msg.message_kind === "forward" &&
-                          !msg.forwarded_message)) &&
-                      (msg.body.startsWith("转发动态：") ||
-                        msg.body.trim().startsWith("转发动态：") ||
-                        msg.body.trim().startsWith("转发动态:"))) ? null : collapseBodyAboveCard && !isBodyExpanded ? (
-                      <div className="bc-bubble-summary-collapse">
-                        <p className="bc-bubble-summary-text">
-                          {firstCleanParagraph(msg.body)}
-                        </p>
-                        <button
-                          type="button"
-                          className="bc-summary-toggle-btn"
-                          data-testid="toggle-full-msg-body-btn"
-                          onClick={() => toggleExpandedMessageBody(msg.message_id)}
-                        >
-                          查看完整说明 ▾
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <MarkdownBody
-                          text={msg.body}
-                          onClickMention={onOpenProfile}
-                          streaming={msg.streaming_state === "streaming"}
-                        />
-                        {collapseBodyAboveCard && isBodyExpanded ? (
-                          <button
-                            type="button"
-                            className="bc-summary-toggle-btn"
-                            onClick={() =>
-                              toggleExpandedMessageBody(msg.message_id)
-                            }
-                          >
-                            收起完整说明 ▴
-                          </button>
-                        ) : null}
-                      </>
-                    )}
-
-                    {msg.streaming_state === "streaming" ? (
-                      <div className="bc-streaming-stop-bar">
-                        <button
-                          type="button"
-                          className="bc-btn sm danger"
-                          data-testid="stop-bot-btn"
-                          onClick={() => {
-                            if (msg.task_card) {
-                              onStopTask(msg.task_card.task_id);
-                            } else {
-                              onStopMessage(msg.message_id);
-                            }
-                          }}
-                        >
-                          <Square size={12} />
-                          <span>停止</span>
-                        </button>
-                      </div>
-                    ) : null}
-
-                    {!isRetracted && msg.attachments.length > 0 && !msg.task_card ? (
-                      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
-                        {msg.attachments.map((att, idx) => {
-                          if (att.kind === "bot_card" && att.bot_handle) {
-                            const cardHandle = att.bot_handle;
-                            return (
-                              <div
-                                key={`bot-card-${cardHandle}-${String(idx)}`}
-                                className="bc-bot-adopt-card"
-                                data-testid={`bot-card-${cardHandle}`}
-                              >
-                                <div className="bc-bot-adopt-card-head">
-                                  <span className="bc-bot-adopt-emoji">
-                                    {att.bot_avatar_emoji || "🤖"}
-                                  </span>
-                                  <div style={{ minWidth: 0, flex: 1 }}>
-                                    <div className="bc-bot-adopt-name">
-                                      {att.bot_display_name || att.title}
-                                      <span className="bc-bot-adopt-handle">
-                                        @{cardHandle}
-                                      </span>
-                                    </div>
-                                    <div className="bc-bot-adopt-role">
-                                      {att.bot_role_title || "专属 AI 智能助理"}
-                                    </div>
-                                  </div>
-                                  <span className="bc-scr-status-pill matched">
-                                    ✨ 已上岗
-                                  </span>
-                                </div>
-                                {att.bot_ask_questions ? (
-                                  <div className="bc-bot-adopt-rule">
-                                    <strong>重点提问：</strong>
-                                    {att.bot_ask_questions}
-                                  </div>
-                                ) : null}
-                                {att.bot_reject_rules ? (
-                                  <div className="bc-bot-adopt-rule">
-                                    <strong>婉拒规则：</strong>
-                                    {att.bot_reject_rules}
-                                  </div>
-                                ) : null}
-                                <div className="bc-bot-adopt-actions">
-                                  <button
-                                    type="button"
-                                    className="bc-btn sm primary"
-                                    onClick={() => onStartDirectChat?.(cardHandle)}
-                                  >
-                                    <MessageCircle size={13} />
-                                    <span>去和它试聊</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="bc-btn sm"
-                                    onClick={() =>
-                                      onGoPublishScreeningPost?.(cardHandle)
-                                    }
-                                  >
-                                    <Sparkles size={13} />
-                                    <span>用它发需求帖</span>
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          }
-                          const authedUrl = att.url ? buildUploadRawUrl(att.url) : null;
-                          if (att.kind === "image" && authedUrl) {
-                            return (
-                              <div key={att.upload_id ?? idx} className="bc-image-attachment">
-                                <a href={authedUrl} target="_blank" rel="noreferrer">
-                                  <img
-                                    className="bc-msg-image"
-                                    src={authedUrl}
-                                    alt={att.filename || att.title}
-                                  />
-                                </a>
-                                <div className="bc-attachment-caption">
-                                  <span>🖼️ {att.filename || att.title}</span>
-                                  {att.byte_length ? (
-                                    <span>{formatByteSize(att.byte_length)}</span>
-                                  ) : null}
-                                </div>
-                              </div>
-                            );
-                          }
-                          if (att.upload_id && authedUrl) {
-                            return (
-                              <div
-                                key={att.upload_id}
-                                className="bc-file-attachment-card"
-                              >
-                                <FileText size={16} color="var(--accent-sky)" style={{ flexShrink: 0 }} />
-                                <div style={{ minWidth: 0, flex: 1 }}>
-                                  <div className="bc-file-att-name">
-                                    {att.filename || att.title}
-                                  </div>
-                                  <div className="bc-file-att-meta">
-                                    {att.mime_type || "file"}
-                                    {att.byte_length ? ` · ${formatByteSize(att.byte_length)}` : ""}
-                                  </div>
-                                </div>
-                                <a
-                                  href={authedUrl}
-                                  download={att.filename || att.title}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="bc-btn sm"
-                                >
-                                  <Download size={12} />
-                                  <span>下载</span>
-                                </a>
-                              </div>
-                            );
-                          }
-                          return (
-                            <div
-                              key={idx}
-                              style={{
-                                padding: "8px 10px",
-                                borderRadius: 10,
-                                background: "var(--bg-elevated)",
-                                border: "1px solid var(--border-subtle)",
-                                fontSize: "12px",
-                                minWidth: 0,
-                                maxWidth: "100%",
-                                overflow: "hidden",
+                            ))}
+                            <button
+                              type="button"
+                              className="bc-hover-btn"
+                              aria-label="引用回复"
+                              title="引用回复"
+                              onClick={() => {
+                                setReplyTarget(msg);
+                                textareaRef.current?.focus();
                               }}
                             >
-                              <div style={{ fontWeight: 700, color: "var(--accent-sky)", marginBottom: 4 }}>
-                                📎 {att.filename || att.title}
-                              </div>
-                              {att.content ? (
-                                  <pre
-                                    className="bc-code-pre"
-                                    style={{
-                                      padding: "6px 8px",
-                                      borderRadius: 6,
-                                      background: "var(--code-bg)",
-                                      maxWidth: "100%",
-                                      overflowX: "auto",
-                                      whiteSpace: "pre-wrap",
-                                      overflowWrap: "anywhere",
-                                    }}
-                                  >
-                                    <code>{att.content.slice(0, 600)}</code>
-                                  </pre>
-                              ) : null}
+                              <CornerUpLeft size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="bc-hover-btn"
+                              data-testid="save-message-btn"
+                              title="收入「我的收藏」"
+                              onClick={() =>
+                                void onCollectMessageToSaved(msg.message_id)
+                              }
+                            >
+                              <Star size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className={`bc-hover-btn ${isHoverMoreOpen ? "active" : ""}`}
+                              data-testid="msg-hover-more-btn"
+                              aria-expanded={isHoverMoreOpen}
+                              aria-label="更多操作"
+                              title="更多操作"
+                              onClick={() =>
+                                setHoverMoreMsgId(
+                                  isHoverMoreOpen ? null : msg.message_id,
+                                )
+                              }
+                            >
+                              <MoreHorizontal size={13} />
+                            </button>
+                            {isHoverMoreOpen && canPinInThread ? (
+                              <button
+                                type="button"
+                                className="bc-hover-btn"
+                                data-testid="pin-message-btn"
+                                title={
+                                  isPinnedThis ? "取消置顶" : "置顶此消息"
+                                }
+                                onClick={() =>
+                                  void onPinMessage(
+                                    thread.thread_id,
+                                    isPinnedThis ? null : msg.message_id,
+                                  )
+                                }
+                              >
+                                <Pin size={13} />
+                              </button>
+                            ) : null}
+                            {isHoverMoreOpen &&
+                            isMine &&
+                            msg.streaming_state !== "streaming" ? (
+                              <button
+                                type="button"
+                                className="bc-hover-btn"
+                                data-testid="edit-message-btn"
+                                title="编辑消息"
+                                onClick={() => {
+                                  setHoverMoreMsgId(null);
+                                  setEditingMessageId(msg.message_id);
+                                  setEditingDraft(msg.body);
+                                }}
+                              >
+                                <Pencil size={13} />
+                              </button>
+                            ) : null}
+                            {isHoverMoreOpen &&
+                            (isMine || isGroupOrChannelAdmin) &&
+                            msg.streaming_state !== "streaming" ? (
+                              <button
+                                type="button"
+                                className="bc-hover-btn"
+                                data-testid="retract-message-btn"
+                                title="撤回消息（物理抹除内容）"
+                                onClick={() =>
+                                  void onRetractMessage(msg.message_id)
+                                }
+                              >
+                                <Undo2 size={13} />
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : null}
+
+                        <div
+                          className={`bc-bubble ${isRetracted ? "retracted" : ""}`}
+                        >
+                          {!isMine ? (
+                            <div className="bc-bubble-sender">
+                              <span
+                                className="bc-sender-name"
+                                style={{
+                                  color: "var(--text-primary)",
+                                  fontWeight: 650,
+                                }}
+                                onClick={() =>
+                                  onOpenProfile(msg.sender.handle)
+                                }
+                              >
+                                {msg.sender.display_name}
+                              </span>
+                              {msg.sender.kind === "bot" ? (
+                                <span className="bc-sender-role">
+                                  {msg.sender.role_title || "智能助手"}
+                                </span>
+                              ) : (
+                                <span className="bc-sender-handle">
+                                  @{msg.sender.handle}
+                                </span>
+                              )}
+                              <span className="bc-sender-time">
+                                {formatShortTime(msg.created_at)}
+                              </span>
                             </div>
-                          );
-                        })}
-                      </div>
-                    ) : null}
+                          ) : null}
 
-                    {!isRetracted && msg.task_card && shouldRenderInlineTaskCard(msg.task_card)
-                      ? renderInlineTaskCard(
-                          msg.task_card,
-                          msg.streaming_state === "streaming",
-                        )
-                      : null}
+                          {!isRetracted && msg.reply_to ? (
+                            <div
+                              className="bc-reply-quote"
+                              onClick={() =>
+                                scrollToMessage(
+                                  msg.reply_to?.message_id ?? "",
+                                )
+                              }
+                            >
+                              <div className="bc-reply-quote-author">
+                                {msg.reply_to.sender_display_name} (@
+                                {msg.reply_to.sender_handle})
+                              </div>
+                              <div className="bc-reply-quote-body">
+                                {stripMarkdownToPlainText(
+                                  msg.reply_to.body_preview,
+                                )}
+                              </div>
+                            </div>
+                          ) : null}
 
-                    {!isRetracted && msg.reactions.length > 0 ? (
-                      <div className="bc-reactions-row">
-                        {msg.reactions.map((r) => (
-                          <button
-                            key={r.emoji}
-                            type="button"
-                            className={`bc-reaction-pill ${
-                              me && r.handles.includes(me.handle) ? "active" : ""
-                            }`}
-                            onClick={() => onReactMessage(msg.message_id, r.emoji)}
-                            title={r.handles.map((h) => `@${h}`).join(", ")}
+                          {!isRetracted && msg.forwarded_message ? (
+                            <div className="bc-forwarded-card">
+                              <div className="bc-forwarded-label">
+                                <Forward size={12} />
+                                <span>
+                                  收藏自「{msg.forwarded_message.thread_title}」
+                                  · {msg.forwarded_message.sender_display_name}{" "}
+                                  (@
+                                  {msg.forwarded_message.sender_handle})
+                                </span>
+                              </div>
+                              <div className="bc-forwarded-body">
+                                {msg.forwarded_message.body_preview}
+                              </div>
+                            </div>
+                          ) : null}
+
+                          {!isRetracted && msg.forwarded_post ? (
+                            <div
+                              className="bc-forwarded-card"
+                              style={{ cursor: "pointer" }}
+                              onClick={() =>
+                                onJumpToPlazaPost(
+                                  msg.forwarded_post?.post_id ?? "",
+                                )
+                              }
+                            >
+                              <div className="bc-forwarded-label">
+                                <Forward size={12} />
+                                <span>
+                                  转发自广场 ·{" "}
+                                  {msg.forwarded_post.author_display_name} (@
+                                  {msg.forwarded_post.author_handle})
+                                </span>
+                              </div>
+                              {msg.forwarded_post.title ? (
+                                <div className="bc-forwarded-title">
+                                  {msg.forwarded_post.title}
+                                </div>
+                              ) : null}
+                              <div className="bc-forwarded-body">
+                                {msg.forwarded_post.body_preview}
+                              </div>
+                              {msg.forwarded_post.artifact ? (
+                                <div
+                                  style={{
+                                    marginTop: 6,
+                                    fontSize: "11.5px",
+                                    color: "var(--accent-sky)",
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 5,
+                                  }}
+                                >
+                                  <FileText size={13} />
+                                  <span>
+                                    附带文档：
+                                    {msg.forwarded_post.artifact.filename}
+                                  </span>
+                                </div>
+                              ) : null}
+                              {(() => {
+                                const fwdTemplate =
+                                  msg.forwarded_post.reusable_template ??
+                                  reusableTemplatesByPostId?.[
+                                    msg.forwarded_post.post_id
+                                  ] ??
+                                  null;
+                                if (!fwdTemplate || !onOpenTemplateModal)
+                                  return null;
+                                return (
+                                  <div style={{ marginTop: 8 }}>
+                                    <button
+                                      type="button"
+                                      className="bc-btn sm success"
+                                      data-testid="try-this-template-btn"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenTemplateModal(fwdTemplate);
+                                      }}
+                                    >
+                                      <span>✨ 照这个做</span>
+                                    </button>
+                                  </div>
+                                );
+                              })()}
+                            </div>
+                          ) : !isRetracted &&
+                            (msg.forwarded_post_deleted === true ||
+                              Boolean(msg.forwarded_post_id) ||
+                              (msg.message_kind === "forward" &&
+                                !msg.forwarded_message)) ? (
+                            <div
+                              className="bc-forwarded-card bc-forwarded-card-deleted"
+                              data-testid="deleted-forwarded-post-card"
+                            >
+                              <div className="bc-forwarded-label">
+                                <Forward size={12} />
+                                <span>转发动态</span>
+                              </div>
+                              <div className="bc-forwarded-deleted-body">
+                                该动态已被作者删除
+                              </div>
+                            </div>
+                          ) : null}
+
+                          {isRetracted ? (
+                            <div className="bc-retracted-body">
+                              一条消息已撤回
+                            </div>
+                          ) : isEditingThis ? (
+                            <div className="bc-inline-edit-box">
+                              <textarea
+                                className="bc-field-textarea"
+                                data-testid="edit-message-input"
+                                rows={2}
+                                value={editingDraft}
+                                onChange={(e) =>
+                                  setEditingDraft(e.target.value)
+                                }
+                              />
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "flex-end",
+                                  gap: 6,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  className="bc-btn sm"
+                                  onClick={() => {
+                                    setEditingMessageId(null);
+                                    setEditingDraft("");
+                                  }}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  className="bc-btn sm primary"
+                                  data-testid="save-edit-message-btn"
+                                  disabled={
+                                    savingEdit ||
+                                    editingDraft.trim().length === 0
+                                  }
+                                  onClick={() => {
+                                    const trimmedEdit = editingDraft.trim();
+                                    if (!trimmedEdit || savingEdit) return;
+                                    setSavingEdit(true);
+                                    void onEditMessage(
+                                      msg.message_id,
+                                      trimmedEdit,
+                                    )
+                                      .then(() => {
+                                        setEditingMessageId(null);
+                                        setEditingDraft("");
+                                      })
+                                      .finally(() => setSavingEdit(false));
+                                  }}
+                                >
+                                  {savingEdit ? "保存中..." : "保存修改"}
+                                </button>
+                              </div>
+                            </div>
+                          ) : !isRetracted &&
+                            !msg.forwarded_post &&
+                            (msg.forwarded_post_deleted === true ||
+                              Boolean(msg.forwarded_post_id) ||
+                              (msg.message_kind === "forward" &&
+                                !msg.forwarded_message)) &&
+                            (msg.body.startsWith("转发动态：") ||
+                              msg.body.trim().startsWith("转发动态：") ||
+                              msg.body.trim().startsWith("转发动态:")) ? null : collapseBodyAboveCard &&
+                            !isBodyExpanded ? (
+                            <div className="bc-bubble-summary-collapse">
+                              <p className="bc-bubble-summary-text">
+                                {firstCleanParagraph(msg.body)}
+                              </p>
+                              <button
+                                type="button"
+                                className="bc-summary-toggle-btn"
+                                data-testid="toggle-full-msg-body-btn"
+                                onClick={() =>
+                                  toggleExpandedMessageBody(msg.message_id)
+                                }
+                              >
+                                查看完整说明 ▾
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <MarkdownBody
+                                text={msg.body}
+                                onClickMention={onOpenProfile}
+                                streaming={msg.streaming_state === "streaming"}
+                              />
+                              {collapseBodyAboveCard && isBodyExpanded ? (
+                                <button
+                                  type="button"
+                                  className="bc-summary-toggle-btn"
+                                  onClick={() =>
+                                    toggleExpandedMessageBody(msg.message_id)
+                                  }
+                                >
+                                  收起完整说明 ▴
+                                </button>
+                              ) : null}
+                            </>
+                          )}
+
+                          {msg.streaming_state === "streaming" ? (
+                            <div className="bc-streaming-stop-bar">
+                              <button
+                                type="button"
+                                className="bc-btn sm danger"
+                                data-testid="stop-bot-btn"
+                                onClick={() => {
+                                  if (msg.task_card) {
+                                    onStopTask(msg.task_card.task_id);
+                                  } else {
+                                    onStopMessage(msg.message_id);
+                                  }
+                                }}
+                              >
+                                <Square size={12} />
+                                <span>停止</span>
+                              </button>
+                            </div>
+                          ) : null}
+
+                          {!isRetracted &&
+                          msg.attachments.length > 0 &&
+                          !msg.task_card ? (
+                            <div
+                              style={{
+                                marginTop: 8,
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 6,
+                              }}
+                            >
+                              {msg.attachments.map((att, idx) => {
+                                if (att.kind === "bot_card" && att.bot_handle) {
+                                  const cardHandle = att.bot_handle;
+                                  return (
+                                    <div
+                                      key={`bot-card-${cardHandle}-${String(idx)}`}
+                                      className="bc-bot-adopt-card"
+                                      data-testid={`bot-card-${cardHandle}`}
+                                    >
+                                      <div className="bc-bot-adopt-card-head">
+                                        <span className="bc-bot-adopt-emoji">
+                                          {att.bot_avatar_emoji || "🤖"}
+                                        </span>
+                                        <div style={{ minWidth: 0, flex: 1 }}>
+                                          <div className="bc-bot-adopt-name">
+                                            {att.bot_display_name || att.title}
+                                            <span className="bc-bot-adopt-handle">
+                                              @{cardHandle}
+                                            </span>
+                                          </div>
+                                          <div className="bc-bot-adopt-role">
+                                            {att.bot_role_title ||
+                                              "专属 AI 智能助理"}
+                                          </div>
+                                        </div>
+                                        <span className="bc-scr-status-pill matched">
+                                          ✨ 已上岗
+                                        </span>
+                                      </div>
+                                      {att.bot_ask_questions ? (
+                                        <div className="bc-bot-adopt-rule">
+                                          <strong>重点提问：</strong>
+                                          {att.bot_ask_questions}
+                                        </div>
+                                      ) : null}
+                                      {att.bot_reject_rules ? (
+                                        <div className="bc-bot-adopt-rule">
+                                          <strong>婉拒规则：</strong>
+                                          {att.bot_reject_rules}
+                                        </div>
+                                      ) : null}
+                                      <div className="bc-bot-adopt-actions">
+                                        <button
+                                          type="button"
+                                          className="bc-btn sm primary"
+                                          onClick={() =>
+                                            onStartDirectChat?.(cardHandle)
+                                          }
+                                        >
+                                          <MessageCircle size={13} />
+                                          <span>去和它试聊</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="bc-btn sm"
+                                          onClick={() =>
+                                            onGoPublishScreeningPost?.(
+                                              cardHandle,
+                                            )
+                                          }
+                                        >
+                                          <Sparkles size={13} />
+                                          <span>用它发需求帖</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                }
+                                const authedUrl = att.url
+                                  ? buildUploadRawUrl(att.url)
+                                  : null;
+                                if (att.kind === "image" && authedUrl) {
+                                  return (
+                                    <div
+                                      key={att.upload_id ?? idx}
+                                      className="bc-image-attachment"
+                                    >
+                                      <a
+                                        href={authedUrl}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                      >
+                                        <img
+                                          className="bc-msg-image"
+                                          src={authedUrl}
+                                          alt={att.filename || att.title}
+                                        />
+                                      </a>
+                                      <div className="bc-attachment-caption">
+                                        <span>
+                                          🖼️ {att.filename || att.title}
+                                        </span>
+                                        {att.byte_length ? (
+                                          <span>
+                                            {formatByteSize(att.byte_length)}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                  );
+                                }
+                                if (att.upload_id && authedUrl) {
+                                  return (
+                                    <div
+                                      key={att.upload_id}
+                                      className="bc-file-attachment-card"
+                                    >
+                                      <FileText
+                                        size={16}
+                                        color="var(--accent-sky)"
+                                        style={{ flexShrink: 0 }}
+                                      />
+                                      <div style={{ minWidth: 0, flex: 1 }}>
+                                        <div className="bc-file-att-name">
+                                          {att.filename || att.title}
+                                        </div>
+                                        <div className="bc-file-att-meta">
+                                          {att.mime_type || "file"}
+                                          {att.byte_length
+                                            ? ` · ${formatByteSize(att.byte_length)}`
+                                            : ""}
+                                        </div>
+                                      </div>
+                                      <a
+                                        href={authedUrl}
+                                        download={att.filename || att.title}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="bc-btn sm"
+                                      >
+                                        <Download size={12} />
+                                        <span>下载</span>
+                                      </a>
+                                    </div>
+                                  );
+                                }
+
+                                // Clean 2-line clickable document preview card (zero raw #/** markdown <pre> dump)
+                                const docKey = `${msg.message_id}::att-${String(idx)}`;
+                                const isDocExpanded =
+                                  expandedDocAttKeys.has(docKey);
+                                const docTitle =
+                                  att.title || att.filename || "附带文档";
+                                const hasContent = Boolean(
+                                  att.content && att.content.trim().length > 0,
+                                );
+                                const plainExcerpt = hasContent
+                                  ? buildCleanDocAttachmentExcerpt(
+                                      att.content ?? "",
+                                    )
+                                  : att.mime_type || "文档附件";
+
+                                return (
+                                  <div
+                                    key={docKey}
+                                    className={`bc-doc-preview-card ${isDocExpanded ? "expanded" : ""}`}
+                                    data-testid="doc-attachment-preview-card"
+                                  >
+                                    <button
+                                      type="button"
+                                      className="bc-doc-preview-trigger"
+                                      aria-expanded={isDocExpanded}
+                                      disabled={!hasContent}
+                                      onClick={() => {
+                                        if (hasContent) {
+                                          toggleExpandedDocAttachment(docKey);
+                                        }
+                                      }}
+                                    >
+                                      <FileText
+                                        size={15}
+                                        strokeWidth={1.8}
+                                        className="bc-doc-preview-icon"
+                                      />
+                                      <div className="bc-doc-preview-copy">
+                                        <div className="bc-doc-preview-head">
+                                          <span className="bc-doc-preview-title">
+                                            {docTitle}
+                                          </span>
+                                          {hasContent ? (
+                                            <span className="bc-doc-preview-toggle-label">
+                                              {isDocExpanded
+                                                ? "收起 ▴"
+                                                : "展开阅读 ▾"}
+                                            </span>
+                                          ) : null}
+                                        </div>
+                                        <div className="bc-doc-preview-excerpt">
+                                          {plainExcerpt}
+                                        </div>
+                                      </div>
+                                    </button>
+                                    {hasContent && isDocExpanded ? (
+                                      <div className="bc-doc-preview-expanded">
+                                        <MarkdownBody
+                                          text={stripBotcampMemoryIndexBlock(
+                                            att.content ?? "",
+                                          )}
+                                        />
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+
+                          {!isRetracted &&
+                          msg.task_card &&
+                          shouldRenderInlineTaskCard(msg.task_card)
+                            ? renderInlineTaskCard(
+                                msg.task_card,
+                                msg.streaming_state === "streaming",
+                              )
+                            : null}
+
+                          {!isRetracted && msg.reactions.length > 0 ? (
+                            <div className="bc-reactions-row">
+                              {msg.reactions.map((r) => (
+                                <button
+                                  key={r.emoji}
+                                  type="button"
+                                  className={`bc-reaction-pill ${
+                                    me && r.handles.includes(me.handle)
+                                      ? "active"
+                                      : ""
+                                  }`}
+                                  onClick={() =>
+                                    onReactMessage(msg.message_id, r.emoji)
+                                  }
+                                  title={r.handles
+                                    .map((h) => `@${h}`)
+                                    .join(", ")}
+                                >
+                                  <span>{r.emoji}</span>
+                                  <span>{String(r.count)}</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          <div
+                            className={`bc-bubble-footer ${isMine ? "" : "bc-bubble-footer-quiet"}`}
                           >
-                            <span>{r.emoji}</span>
-                            <span>{String(r.count)}</span>
-                          </button>
-                        ))}
+                            {!isRetracted && msg.edited_at ? (
+                              <span className="bc-edited-tag">(已编辑)</span>
+                            ) : null}
+                            {isMine ? (
+                              <span>{formatShortTime(msg.created_at)}</span>
+                            ) : null}
+                            {isMine
+                              ? (() => {
+                                  const delivery = resolveMessageDeliveryStatus({
+                                    readByCount: msg.read_by_count,
+                                  });
+                                  return (
+                                    <span
+                                      className="bc-delivery-pill"
+                                      data-testid="msg-delivery-status"
+                                      data-delivery-stage={delivery.stage}
+                                      title={`${delivery.label} · ${delivery.detail}`}
+                                      aria-label={delivery.label}
+                                    >
+                                      {msg.read_by_count > 0 ? (
+                                        <CheckCheck
+                                          size={13}
+                                          aria-hidden="true"
+                                        />
+                                      ) : (
+                                        <Check size={13} aria-hidden="true" />
+                                      )}
+                                    </span>
+                                  );
+                                })()
+                              : null}
+                          </div>
+                        </div>
                       </div>
-                    ) : null}
+                    </div>
+                  );
+                })
+              )}
 
-                    <div className={`bc-bubble-footer ${isMine ? "" : "bc-bubble-footer-quiet"}`}>
-                      {!isRetracted && msg.edited_at ? (
-                        <span className="bc-edited-tag">(已编辑)</span>
-                      ) : null}
-                      {isMine ? <span>{formatShortTime(msg.created_at)}</span> : null}
-                      {isMine ? (() => {
-                        const delivery = resolveMessageDeliveryStatus({
-                          readByCount: msg.read_by_count,
-                        });
-                        return (
+              {localOutboundMessages.map((localMsg) => {
+                const delivery = resolveMessageDeliveryStatus({
+                  localState: localMsg.state,
+                  errorMessage: localMsg.error_message,
+                });
+                return (
+                  <div
+                    key={localMsg.local_id}
+                    className="bc-msg-row mine bc-msg-optimistic"
+                    data-testid={`local-msg-${localMsg.local_id}`}
+                  >
+                    <div className="bc-bubble-wrap">
+                      <div
+                        className={`bc-bubble ${localMsg.state === "failed" ? "failed" : "sending"}`}
+                      >
+                        <MarkdownBody
+                          text={localMsg.body || "(附件消息)"}
+                          onClickMention={onOpenProfile}
+                        />
+                        <div className="bc-bubble-footer">
+                          <span>{formatShortTime(localMsg.created_at)}</span>
                           <span
-                            className="bc-delivery-pill"
+                            className={`bc-delivery-pill ${delivery.stage}`}
                             data-testid="msg-delivery-status"
                             data-delivery-stage={delivery.stage}
                             title={`${delivery.label} · ${delivery.detail}`}
                             aria-label={delivery.label}
                           >
-                            {msg.read_by_count > 0 ? (
-                              <CheckCheck size={13} aria-hidden="true" />
+                            {localMsg.state === "failed" ? (
+                              <span>{delivery.label}</span>
                             ) : (
-                              <Check size={13} aria-hidden="true" />
+                              <Clock size={12} aria-hidden="true" />
                             )}
                           </span>
-                        );
-                      })() : null}
+                          {localMsg.state === "failed" ? (
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                gap: 6,
+                                marginLeft: 4,
+                              }}
+                            >
+                              {onRetryLocalMessage ? (
+                                <button
+                                  type="button"
+                                  className="bc-btn sm primary"
+                                  data-testid="retry-failed-msg-btn"
+                                  onClick={() =>
+                                    void onRetryLocalMessage(localMsg)
+                                  }
+                                >
+                                  重试发送
+                                </button>
+                              ) : null}
+                              {onDismissLocalMessage ? (
+                                <button
+                                  type="button"
+                                  className="bc-btn sm"
+                                  onClick={() => {
+                                    onChangeDraft(
+                                      thread.thread_id,
+                                      localMsg.body,
+                                    );
+                                    onDismissLocalMessage(localMsg.local_id);
+                                  }}
+                                >
+                                  回到输入框
+                                </button>
+                              ) : null}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
                     </div>
                   </div>
-                </div>
-              </div>
-            );
-          })
-        )}
+                );
+              })}
+            </>
+          );
 
-        {localOutboundMessages.map((localMsg) => {
-          const delivery = resolveMessageDeliveryStatus({
-            localState: localMsg.state,
-            errorMessage: localMsg.error_message,
-          });
+          if (!isCliMemoryThread) {
+            return renderMessageRows();
+          }
+
+          const topPulseSummary = latestPulseCallbackMessage
+            ? buildCliMemoryPulseReceiptSummary(
+                latestPulseCallbackMessage,
+                cliMemoryOverview,
+              )
+            : cliThreadTotalActiveCount > 0
+              ? `已从本机 CLI 记忆为你整理出 ${String(cliThreadTotalActiveCount)} 张意图卡片`
+              : null;
+
           return (
             <div
-              key={localMsg.local_id}
-              className="bc-msg-row mine bc-msg-optimistic"
-              data-testid={`local-msg-${localMsg.local_id}`}
+              className="bc-cli-feed-shell"
+              data-testid="cli-memory-intent-feed"
             >
-              <div className="bc-bubble-wrap">
-                <div className={`bc-bubble ${localMsg.state === "failed" ? "failed" : "sending"}`}>
-                  <MarkdownBody
-                    text={localMsg.body || "(附件消息)"}
-                    onClickMention={onOpenProfile}
-                  />
-                  <div className="bc-bubble-footer">
-                    <span>{formatShortTime(localMsg.created_at)}</span>
+              {topPulseSummary && !effectiveCliChatOpen ? (
+                <div
+                  className="bc-cli-pulse-receipt"
+                  data-testid="cli-memory-top-pulse-receipt"
+                >
+                  <div className="bc-cli-pulse-receipt-main">
                     <span
-                      className={`bc-delivery-pill ${delivery.stage}`}
-                      data-testid="msg-delivery-status"
-                      data-delivery-stage={delivery.stage}
-                      title={`${delivery.label} · ${delivery.detail}`}
-                      aria-label={delivery.label}
-                    >
-                      {localMsg.state === "failed" ? (
-                        <span>{delivery.label}</span>
-                      ) : (
-                        <Clock size={12} aria-hidden="true" />
-                      )}
+                      className="bc-cli-pulse-receipt-dot"
+                      aria-hidden="true"
+                    />
+                    <span className="bc-cli-pulse-receipt-text">
+                      {topPulseSummary}
                     </span>
-                    {localMsg.state === "failed" ? (
-                      <span style={{ display: "inline-flex", gap: 6, marginLeft: 4 }}>
-                        {onRetryLocalMessage ? (
-                          <button
-                            type="button"
-                            className="bc-btn sm primary"
-                            data-testid="retry-failed-msg-btn"
-                            onClick={() => void onRetryLocalMessage(localMsg)}
-                          >
-                            重试发送
-                          </button>
-                        ) : null}
-                        {onDismissLocalMessage ? (
-                          <button
-                            type="button"
-                            className="bc-btn sm"
-                            onClick={() => {
-                              onChangeDraft(thread.thread_id, localMsg.body);
-                              onDismissLocalMessage(localMsg.local_id);
-                            }}
-                          >
-                            回到输入框
-                          </button>
-                        ) : null}
+                    {latestPulseCallbackMessage ? (
+                      <span className="bc-cli-pulse-receipt-time">
+                        {formatShortTime(latestPulseCallbackMessage.created_at)}
                       </span>
                     ) : null}
                   </div>
+                  {onOpenCliMemoryHub ? (
+                    <button
+                      type="button"
+                      className="bc-cli-pulse-receipt-btn"
+                      data-testid="cli-feed-open-memory-ledger-btn"
+                      onClick={() => onOpenCliMemoryHub("memory")}
+                    >
+                      <FileText size={13} strokeWidth={1.8} />
+                      <span>阅读记忆账本 (BOTCAMP_MEMORY.md)</span>
+                    </button>
+                  ) : null}
                 </div>
+              ) : null}
+
+              <div
+                className="bc-cli-feed-toolbar"
+                data-testid="cli-thread-filter-bar"
+              >
+                <div
+                  className="bc-cli-feed-segmented"
+                  role="tablist"
+                  aria-label="意图卡片筛选"
+                >
+                  {(
+                    [
+                      {
+                        key: "all",
+                        testId: "cli-thread-filter-all",
+                        label: "全部",
+                        count: cliThreadTotalActiveCount,
+                      },
+                      {
+                        key: "explicit",
+                        testId: "cli-thread-filter-explicit",
+                        label: "显性任务",
+                        count: cliThreadExplicitCount,
+                      },
+                      {
+                        key: "latent",
+                        testId: "cli-thread-filter-latent",
+                        label: "潜在机会",
+                        count: cliThreadLatentCount,
+                      },
+                      {
+                        key: "scheduled",
+                        testId: "cli-thread-filter-scheduled",
+                        label: "已开启定时",
+                        count: cliThreadScheduledCount,
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={cliThreadIntentFilter === item.key}
+                      className={`bc-cli-feed-segment-btn ${
+                        cliThreadIntentFilter === item.key ? "active" : ""
+                      }`}
+                      data-testid={item.testId}
+                      onClick={() => setCliThreadIntentFilter(item.key)}
+                    >
+                      <span>{item.label}</span>
+                      <span className="bc-cli-feed-segment-count">
+                        {String(item.count)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                {onBatchScheduleCliIntents || onOpenCliMemoryHub ? (
+                  <button
+                    type="button"
+                    className="bc-cli-feed-manage-link"
+                    data-testid="cli-feed-batch-manage-btn"
+                    onClick={() => onOpenCliMemoryHub?.("intents")}
+                  >
+                    <Clock size={13} strokeWidth={1.8} />
+                    <span>统一设定定时</span>
+                  </button>
+                ) : null}
               </div>
+
+              {cliThreadFilteredIntents.length > 0 ? (
+                <div
+                  className="bc-cli-intent-stream"
+                  data-testid="cli-thread-intent-stream"
+                >
+                  {cliThreadFilteredIntents.map((intent) => (
+                    <IntentTaskPostCard
+                      key={intent.intent_id}
+                      intent={intent}
+                      busy={busyCliThreadIntentId === intent.intent_id}
+                      onScheduleIntent={handleThreadScheduleIntent}
+                      onDelegateToCli={handleThreadDelegateIntent}
+                      onUpdateStatus={handleThreadUpdateIntentStatus}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div
+                  className="bc-cli-feed-empty-card"
+                  data-testid="cli-thread-empty-intents"
+                >
+                  <BrainCircuit
+                    size={22}
+                    strokeWidth={1.6}
+                    color="var(--text-muted)"
+                  />
+                  <div className="bc-cli-feed-empty-title">
+                    {isCliPulseRunning
+                      ? "正在从本机 CLI 记忆整理意图卡片，完成后将逐张呈现…"
+                      : cliThreadAllIntents.length > 0
+                        ? "当前分类下暂无意图卡片"
+                        : "暂未生成意图卡片"}
+                  </div>
+                  <div className="bc-cli-feed-empty-desc">
+                    {cliThreadAllIntents.length > 0
+                      ? "可切换至「全部」查看其余意图卡片，或在下方直接发消息补充需求。"
+                      : "点击「立即检索」唤醒本机 CLI 梳理近期工作脉络，或直接在下方输入框发消息告诉 CLI 你正在推进的事。"}
+                  </div>
+                  <div className="bc-cli-feed-empty-actions">
+                    {cliThreadAllIntents.length > 0 &&
+                    cliThreadIntentFilter !== "all" ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm"
+                        onClick={() => setCliThreadIntentFilter("all")}
+                      >
+                        <span>查看全部卡片</span>
+                      </button>
+                    ) : null}
+                    {onTriggerCliMemoryPulse ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm primary"
+                        disabled={isCliPulseRunning}
+                        onClick={() =>
+                          void Promise.resolve(onTriggerCliMemoryPulse())
+                        }
+                      >
+                        <RefreshCw size={13} />
+                        <span>
+                          {isCliPulseRunning ? "正在检索…" : "立即检索"}
+                        </span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              )}
+
+              <details
+                className="bc-cli-thread-chat-section"
+                data-testid="cli-thread-chat-section"
+                open={effectiveCliChatOpen}
+                onToggle={(ev) => {
+                  setCliChatLogOpen(ev.currentTarget.open);
+                }}
+              >
+                <summary className="bc-cli-thread-chat-summary">
+                  <span className="bc-cli-thread-chat-summary-left">
+                    <MessageCircle size={14} strokeWidth={1.8} />
+                    <span>互动对话</span>
+                    <span className="bc-cli-thread-chat-count">
+                      {String(messages.length + localOutboundMessages.length)}
+                    </span>
+                  </span>
+                  <span className="bc-cli-thread-chat-hint">
+                    在下方输入框发消息可随时让 CLI 补充或调整记忆
+                  </span>
+                </summary>
+                <div className="bc-cli-thread-chat-body">
+                  {renderMessageRows()}
+                </div>
+              </details>
             </div>
           );
-        })}
+        })()}
       </div>
 
       {/* Clean Task-First Composer */}
@@ -3086,15 +3727,17 @@ export function ImStage({
                 placeholder={
                   isSavedMessagesThread
                     ? "记录一条常用资料、项目介绍或备忘（仅自己可见，发帖与派活时可一键引用）…"
-                    : isGuideDirectThread
-                      ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
-                      : screeningSession
-                        ? screeningSession.status === "handed_off"
-                          ? "已转入真人直聊，直接发消息沟通细节..."
-                          : isScreeningApplicant
-                            ? "直接回复助理的问题，介绍你的经验或需求..."
-                            : "发消息插话，或点击上方「🤝 本人一键接手直聊」..."
-                        : "拖入资料，或直接说想做什么（如：整理成客户能看懂的产品介绍）..."
+                    : isCliMemoryThread
+                      ? "直接发消息让本机 CLI 补充需求、纠偏记忆，或点上方卡片委托执行…"
+                      : isGuideDirectThread
+                        ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
+                        : screeningSession
+                          ? screeningSession.status === "handed_off"
+                            ? "已转入真人直聊，直接发消息沟通细节..."
+                            : isScreeningApplicant
+                              ? "直接回复助理的问题，介绍你的经验或需求..."
+                              : "发消息插话，或点击上方「🤝 本人一键接手直聊」..."
+                          : "拖入资料，或直接说想做什么（如：整理成客户能看懂的产品介绍）..."
                 }
                 value={draft}
                 onChange={(e) => {
