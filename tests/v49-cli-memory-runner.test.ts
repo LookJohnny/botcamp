@@ -4,9 +4,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   BOTCAMP_MEMORY_FILENAME,
+  BOTCAMP_MEMORY_HEADING,
   BOTCAMP_MEMORY_INDEX_END,
   BOTCAMP_MEMORY_INDEX_START,
+  LEGACY_BOTCAMP_MEMORY_FILENAME,
   buildCliIntentId,
+  extractBotcampMemorySections,
   mergeCliDiscoveredIntents,
   normalizeCliDiscoveredIntent,
   parseBotcampMemoryMarkdown,
@@ -229,7 +232,13 @@ function completePost(harness: Harness): Record<string, unknown> | undefined {
   return harness.posts.find((p) => p.url.endsWith("/complete"))?.body;
 }
 
-describe("v49 BOTCAMP_MEMORY.md contracts", () => {
+describe("v49 「我的小本本」 MEMORY.md contracts", () => {
+  it("uses MEMORY.md as the canonical filename with an everyday-Chinese heading", () => {
+    expect(BOTCAMP_MEMORY_FILENAME).toBe("MEMORY.md");
+    expect(LEGACY_BOTCAMP_MEMORY_FILENAME).toBe("BOTCAMP_MEMORY.md");
+    expect(BOTCAMP_MEMORY_HEADING).toBe("# 我的小本本 · MEMORY.md");
+  });
+
   it("round-trips serialize → parse with structured sections and fenced JSON index", () => {
     const intents = [
       intent({ title: "完成 v2 发布说明", priority: "high" }),
@@ -242,9 +251,15 @@ describe("v49 BOTCAMP_MEMORY.md contracts", () => {
       sourceCliFamily: "codex",
       inspectedSources: ["~/.codex/AGENTS.md", "~/.claude/CLAUDE.md"],
     });
-    expect(md.startsWith(`# ${BOTCAMP_MEMORY_FILENAME}`)).toBe(true);
-    for (const heading of ["工作上下文", "显性需求清单", "潜在需求洞察", "记忆进化日志"]) {
+    expect(md.startsWith("# 我的小本本 · MEMORY.md\n")).toBe(true);
+    expect(md).toContain(
+      `> 平时用电脑上的助手做过的事，顺手帮你记在小本本上，到点替你盯着。最近整理 ${T1} · 记录助手：codex（可直接手动编辑；绝不记录任何密钥 / Token / 凭据）。`,
+    );
+    for (const heading of ["最近在忙什么", "手头在忙的事", "帮你留心到的事", "整理记录"]) {
       expect(md).toContain(`## ${heading}`);
+    }
+    for (const stale of ["灵犀", "脉冲", "显性需求", "潜在需求", "BOTCAMP_MEMORY.md", "工作上下文", "记忆进化日志"]) {
+      expect(md).not.toContain(stale);
     }
     expect(countOccurrences(md, BOTCAMP_MEMORY_INDEX_START)).toBe(1);
     expect(countOccurrences(md, BOTCAMP_MEMORY_INDEX_END)).toBe(1);
@@ -262,13 +277,73 @@ describe("v49 BOTCAMP_MEMORY.md contracts", () => {
       updatedAt: "2026-12-06T09:00:00.000Z",
       sourceCliFamily: "claude",
     });
-    expect(countOccurrences(md2, "## 显性需求清单")).toBe(1);
-    expect(countOccurrences(md2, "## 工作上下文")).toBe(1);
+    expect(countOccurrences(md2, "## 手头在忙的事")).toBe(1);
+    expect(countOccurrences(md2, "## 最近在忙什么")).toBe(1);
+    expect(countOccurrences(md2, "# 我的小本本 · MEMORY.md")).toBe(1);
     expect(countOccurrences(md2, "电商 SaaS")).toBe(1);
     expect(countOccurrences(md2, BOTCAMP_MEMORY_INDEX_START)).toBe(1);
     expect(md2).toContain(`- 2026-12-06T09:00:00.000Z`);
     expect(md2).toContain(`- ${T1}`);
     expect(parseBotcampMemoryMarkdown(md2).intents).toEqual(intents);
+  });
+
+  it("losslessly upgrades a legacy BOTCAMP_MEMORY.md document (old headings) to 「我的小本本」", () => {
+    const legacyIntents = [
+      intent({ title: "完成 v2 发布说明", priority: "high", status: "scheduled", linked_schedule_id: "sch_9" }),
+      intent({ title: "每周核对依赖安全公告", kind: "latent", recommended_cadence: "weekly" }),
+    ];
+    const legacyDoc = [
+      "# BOTCAMP_MEMORY.md",
+      "",
+      "> BotCamp 主权记忆文件 · 最近更新 2026-11-30T09:00:00.000Z · 维护 CLI：codex。",
+      "",
+      "## 工作上下文 · Working Context",
+      "",
+      "老用户手写的上下文：主要维护跨境电商后台。",
+      "",
+      "## 显性需求清单 · Explicit Needs",
+      "",
+      "- [ ] **完成 v2 发布说明** — 旧格式",
+      "",
+      "## 潜在需求洞察 · Latent Needs",
+      "",
+      "- [ ] **每周核对依赖安全公告** — 旧格式",
+      "",
+      "## 记忆进化日志 · Evolution Log",
+      "",
+      "- 2026-11-30T09:00:00.000Z · 来源 CLI codex · 显性需求 1 项",
+      "",
+      BOTCAMP_MEMORY_INDEX_START,
+      "```json",
+      JSON.stringify({ schema: "botcamp.memory.v1", intents: legacyIntents }, null, 2),
+      "```",
+      BOTCAMP_MEMORY_INDEX_END,
+      "",
+    ].join("\n");
+
+    const sections = extractBotcampMemorySections(legacyDoc);
+    expect(sections.contextMarkdown).toBe("老用户手写的上下文：主要维护跨境电商后台。");
+    expect(sections.evolutionLog).toEqual(["2026-11-30T09:00:00.000Z · 来源 CLI codex · 显性需求 1 项"]);
+
+    const upgraded = serializeBotcampMemoryMarkdown({
+      bodyMarkdown: legacyDoc,
+      intents: parseBotcampMemoryMarkdown(legacyDoc).intents,
+      updatedAt: T1,
+      sourceCliFamily: "codex",
+    });
+    expect(upgraded.startsWith(BOTCAMP_MEMORY_HEADING)).toBe(true);
+    expect(upgraded).not.toContain("# BOTCAMP_MEMORY.md");
+    expect(upgraded).not.toContain("## 显性需求清单");
+    expect(upgraded).not.toContain("## 工作上下文");
+    expect(countOccurrences(upgraded, "老用户手写的上下文")).toBe(1);
+    expect(upgraded).toContain("- 2026-11-30T09:00:00.000Z · 来源 CLI codex");
+    expect(upgraded).toContain(`- ${T1} · 记录助手 codex · 手头在忙 1 件`);
+    expect(parseBotcampMemoryMarkdown(upgraded).intents).toEqual(legacyIntents);
+
+    // New-style documents round-trip their sections too.
+    const again = extractBotcampMemorySections(upgraded);
+    expect(again.contextMarkdown).toBe("老用户手写的上下文：主要维护跨境电商后台。");
+    expect(again.evolutionLog).toHaveLength(2);
   });
 
   it("deduplicates intents and preserves scheduled / completed / dismissed statuses", () => {
@@ -462,20 +537,22 @@ describe("v49 OAR host CLI memory probe", () => {
     const prompt = buildCliMemoryMaintenancePrompt({
       runtimeFamily: "codex",
       pulseMode: "feedback",
-      memoryFilePath: "/tmp/ws/BOTCAMP_MEMORY.md",
-      existingMemoryMarkdown: "# BOTCAMP_MEMORY.md\n旧内容",
+      memoryFilePath: "/tmp/ws/MEMORY.md",
+      existingMemoryMarkdown: "# 我的小本本 · MEMORY.md\n旧内容",
       discoveredPointers: [{ family: "codex", label: "Codex", paths: ["/home/a/.codex/AGENTS.md"] }],
       userFeedbackText: "发布日期推迟到下周五",
       dismissedIntentIds: ["intent_dismissed_1"],
       completedIntentIds: ["intent_done_1"],
     });
     for (const needle of [
-      "/tmp/ws/BOTCAMP_MEMORY.md",
+      "/tmp/ws/MEMORY.md",
       "/home/a/.codex/AGENTS.md",
-      'kind: "explicit"',
-      'kind: "latent"',
-      "显性需求",
-      "潜在需求",
+      "# 顺手整理「我的小本本」(MEMORY.md)",
+      '手头在忙的事（kind: "explicit"）',
+      '帮你留心到的事（kind: "latent"）',
+      "# 我的小本本 · MEMORY.md",
+      "## 最近在忙什么",
+      "## 整理记录",
       BOTCAMP_MEMORY_INDEX_START,
       BOTCAMP_MEMORY_INDEX_END,
       "发布日期推迟到下周五",
@@ -483,19 +560,22 @@ describe("v49 OAR host CLI memory probe", () => {
       "intent_done_1",
       "auth.json",
       "旧内容",
-      "原生能力",
+      "自己的本事",
     ]) {
       expect(prompt).toContain(needle);
+    }
+    for (const stale of ["灵犀", "记忆脉冲", "脉冲", "显性需求", "潜在需求", "BOTCAMP_MEMORY.md"]) {
+      expect(prompt).not.toContain(stale);
     }
     const discover = buildCliMemoryMaintenancePrompt({
       runtimeFamily: "gemini",
       pulseMode: "discover",
-      memoryFilePath: "/x/BOTCAMP_MEMORY.md",
+      memoryFilePath: "/x/MEMORY.md",
       existingMemoryMarkdown: "",
       discoveredPointers: [],
     });
     expect(discover).toContain("discover");
-    expect(discover).not.toContain("用户刚刚在 BotCamp 中发来的反馈");
+    expect(discover).not.toContain("用户刚在 BotCamp 里跟你说的话");
   });
 });
 
@@ -532,6 +612,46 @@ describe("v49 runner memory_pulse helpers", () => {
     ).toBe(path.join(base, ".botcamp-memory", BOTCAMP_MEMORY_FILENAME));
   });
 
+  it("auto-migrates a legacy ~/.botcamp/BOTCAMP_MEMORY.md into MEMORY.md losslessly and safely", () => {
+    const base = createTempDir("migrate");
+    const legacyDoc = "# BOTCAMP_MEMORY.md\n\n## 工作上下文\n\n老用户的笔记，一字不能丢。\n";
+
+    // 1. Legacy regular file + no MEMORY.md → copied over, legacy kept as backup.
+    const home = createTempDir("migrate-home");
+    const legacyPath = path.join(home, ".botcamp", LEGACY_BOTCAMP_MEMORY_FILENAME);
+    writeFile(legacyPath, legacyDoc);
+    const resolved = resolveBotcampMemoryFilePath({ env: {}, homeDir: home, workspacesBaseDir: base });
+    expect(resolved).toBe(path.join(home, ".botcamp", "MEMORY.md"));
+    expect(fs.readFileSync(resolved, "utf8")).toBe(legacyDoc);
+    expect(fs.lstatSync(resolved).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(legacyPath, "utf8")).toBe(legacyDoc);
+    expect(fs.readdirSync(path.dirname(resolved)).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+
+    // 2. Idempotent: an existing MEMORY.md is never overwritten by the legacy file.
+    fs.writeFileSync(resolved, "# 我的小本本 · MEMORY.md\n新内容\n");
+    resolveBotcampMemoryFilePath({ env: {}, homeDir: home, workspacesBaseDir: base });
+    expect(fs.readFileSync(resolved, "utf8")).toBe("# 我的小本本 · MEMORY.md\n新内容\n");
+
+    // 3. A symlinked legacy file is never followed / copied.
+    const symHome = createTempDir("migrate-sym");
+    const secret = path.join(symHome, "secret.txt");
+    writeFile(secret, "TOP SECRET");
+    fs.mkdirSync(path.join(symHome, ".botcamp"), { recursive: true });
+    fs.symlinkSync(secret, path.join(symHome, ".botcamp", LEGACY_BOTCAMP_MEMORY_FILENAME));
+    const symResolved = resolveBotcampMemoryFilePath({ env: {}, homeDir: symHome, workspacesBaseDir: base });
+    expect(symResolved).toBe(path.join(symHome, ".botcamp", "MEMORY.md"));
+    expect(fs.existsSync(symResolved)).toBe(false);
+
+    // 4. Explicit overrides are honoured verbatim (no migration side effects).
+    const overrideDir = createTempDir("migrate-override");
+    writeFile(path.join(overrideDir, LEGACY_BOTCAMP_MEMORY_FILENAME), legacyDoc);
+    const overridePath = path.join(overrideDir, "MEMORY.md");
+    expect(
+      resolveBotcampMemoryFilePath({ env: { BOTCAMP_MEMORY_FILE_PATH: overridePath }, workspacesBaseDir: base }),
+    ).toBe(overridePath);
+    expect(fs.existsSync(overridePath)).toBe(false);
+  });
+
   it("extracts a full memory document from stdout-only CLI replies", () => {
     const doc = cliAuthoredMemory([{ title: "Stdout intent" }], "上下文");
     const reply = `好的，以下是更新后的记忆：\n\n\`\`\`markdown\n${doc}\`\`\`\n\n已完成整理。`;
@@ -540,11 +660,22 @@ describe("v49 runner memory_pulse helpers", () => {
     expect(extracted?.trimEnd().endsWith(BOTCAMP_MEMORY_INDEX_END)).toBe(true);
     expect(parseBotcampMemoryMarkdown(extracted ?? "").intents[0]?.title).toBe("Stdout intent");
     expect(extractMemoryMarkdownFromAssistantText("没有任何记忆文档")).toBeNull();
+
+    // New 「我的小本本」 heading and the legacy heading are both recognised.
+    for (const heading of [BOTCAMP_MEMORY_HEADING, "# BOTCAMP_MEMORY.md"]) {
+      const body = cliAuthoredMemory([{ title: "Heading intent" }], "上下文").replace(
+        `# ${BOTCAMP_MEMORY_FILENAME}`,
+        heading,
+      );
+      const got = extractMemoryMarkdownFromAssistantText(`前言\n\n${body}\n收尾`);
+      expect(got?.startsWith(heading)).toBe(true);
+      expect(parseBotcampMemoryMarkdown(got ?? "").intents[0]?.title).toBe("Heading intent");
+    }
   });
 });
 
 describe("v49 LocalBotJobWorker memory_pulse execution", () => {
-  it("discover mode: file-editing CLI updates BOTCAMP_MEMORY.md, persisted via BOTCAMP_MEMORY_FILE_PATH with receipt", async () => {
+  it("discover mode: file-editing CLI updates MEMORY.md, persisted via BOTCAMP_MEMORY_FILE_PATH with receipt", async () => {
     const home = buildFakeHome();
     const memoryPath = path.join(createTempDir("mem"), "nested", BOTCAMP_MEMORY_FILENAME);
     const previousEnv = process.env["BOTCAMP_MEMORY_FILE_PATH"];
@@ -587,14 +718,14 @@ describe("v49 LocalBotJobWorker memory_pulse execution", () => {
               ),
               "utf8",
             );
-            return "已更新 BOTCAMP_MEMORY.md，发现 2 项需求。";
+            return "已更新 MEMORY.md，记下 2 件事。";
           },
         }),
       });
 
       const outcome = await harness.worker.pollOnce();
       expect(outcome.status).toBe("completed");
-      expect(seededContent).toContain(`# ${BOTCAMP_MEMORY_FILENAME}`);
+      expect(seededContent.startsWith(BOTCAMP_MEMORY_HEADING)).toBe(true);
       expect(seenPrompt).toContain(path.join(seenCwd, BOTCAMP_MEMORY_FILENAME));
       expect(seenPrompt).toContain(path.join(home, ".codex", "AGENTS.md"));
       expect(seenPrompt).toContain(path.join(home, ".claude", "CLAUDE.md"));
@@ -609,7 +740,13 @@ describe("v49 LocalBotJobWorker memory_pulse execution", () => {
       expect(persisted).not.toContain(FAKE_OPENAI_KEY);
       expect(persisted).not.toContain(FAKE_GITHUB_TOKEN);
       expect(persisted).toContain("电商 SaaS");
-      expect(countOccurrences(persisted, "## 显性需求清单")).toBe(1);
+      expect(countOccurrences(persisted, "## 手头在忙的事")).toBe(1);
+      expect(countOccurrences(persisted, "## 帮你留心到的事")).toBe(1);
+      // CLI wrote legacy headings; the persisted notebook is normalized to the new ones.
+      expect(persisted.startsWith(BOTCAMP_MEMORY_HEADING)).toBe(true);
+      expect(persisted).not.toContain("## 显性需求清单");
+      expect(persisted).not.toContain("## 记忆进化日志");
+      expect(persisted).toContain("2026-12-04T00:00:00.000Z · CLI 手动整理");
       const persistedIntents = parseBotcampMemoryMarkdown(persisted).intents;
       expect(persistedIntents.map((i) => i.kind).sort()).toEqual(["explicit", "latent"]);
       expect(persistedIntents.every((i) => i.source_cli_family === "codex")).toBe(true);
@@ -617,10 +754,13 @@ describe("v49 LocalBotJobWorker memory_pulse execution", () => {
       const complete = completePost(harness);
       expect(complete).toBeDefined();
       expect(complete?.["lease_epoch"]).toBe(3);
-      expect(String(complete?.["assistant_text"])).toContain("已借助本机 codex 的原生记忆能力");
+      expect(String(complete?.["assistant_text"])).toContain(
+        "已顺手帮你整理好小本本（MEMORY.md）：手头在忙 1 件、帮你留心 1 件。",
+      );
+      expect(String(complete?.["assistant_text"])).not.toMatch(/脉冲|灵犀|显性需求|潜在需求/);
       const artifacts = complete?.["artifacts"] as readonly Record<string, unknown>[];
       expect(artifacts).toHaveLength(1);
-      expect(artifacts[0]?.["title"]).toBe(BOTCAMP_MEMORY_FILENAME);
+      expect(artifacts[0]?.["title"]).toBe("我的小本本 (MEMORY.md)");
       expect(artifacts[0]?.["filename"]).toBe(BOTCAMP_MEMORY_FILENAME);
       expect(artifacts[0]?.["language"]).toBe("markdown");
       expect(artifacts[0]?.["content"]).toBe(persisted);
@@ -692,13 +832,13 @@ describe("v49 LocalBotJobWorker memory_pulse execution", () => {
     expect(k8s?.intent_id).toBe(dismissed.intent_id);
     expect(intents.find((i) => i.kind === "latent")?.priority).toBe("high");
     expect(persisted).toContain("本周准备发布");
-    expect(countOccurrences(persisted, "## 工作上下文")).toBe(1);
+    expect(countOccurrences(persisted, "## 最近在忙什么")).toBe(1);
     expect(persisted).toContain(`- ${T0}`);
 
     const complete = completePost(harness);
     const receipt = complete?.["memory_pulse_receipt"] as CliMemoryPulseReceipt;
     expect(receipt.source_cli_family).toBe("claude");
-    expect(receipt.callback_summary_zh).toContain("标准输出");
+    expect(receipt.callback_summary_zh).toContain("从助手回复里带回");
     expect(receipt.intents).toHaveLength(2);
   });
 
@@ -774,8 +914,8 @@ describe("v49 LocalBotJobWorker memory_pulse execution", () => {
     const complete = completePost(harness);
     const receipt = complete?.["memory_pulse_receipt"] as CliMemoryPulseReceipt;
     expect(receipt.pulse_mode).toBe("feedback");
-    expect(receipt.callback_summary_zh.startsWith("已根据你的反馈")).toBe(true);
-    expect(receipt.callback_summary_zh).toContain("本次新增 1 项");
+    expect(receipt.callback_summary_zh.startsWith("已按你说的改好小本本（MEMORY.md）")).toBe(true);
+    expect(receipt.callback_summary_zh).toContain("这次新记下 1 件");
   });
 
   it("never follows a CLI-planted symlink to credentials and fails honestly without a document", async () => {

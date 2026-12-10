@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  BOTCAMP_MEMORY_DISPLAY_NAME_ZH,
   BOTCAMP_MEMORY_FILENAME,
+  BOTCAMP_MEMORY_HEADING,
   BOTCAMP_MEMORY_INDEX_END,
   BOTCAMP_MEMORY_INDEX_START,
   BOTCAMP_MEMORY_INDEX_SCHEMA,
@@ -416,10 +418,10 @@ export interface BuildCliMemoryMaintenancePromptParams {
 const MAX_PROMPT_EXISTING_MEMORY_CHARS = 48_000;
 
 /**
- * Crafts the Chinese + structured maintenance prompt instructing the user's own Agent
- * CLI to use its NATIVE memory / search / file tools to inspect recent local CLI work,
- * extract ALL explicit & latent needs, and update `BOTCAMP_MEMORY.md` in place (or print
- * the full updated document), never including any secret.
+ * Crafts the warm, everyday-Chinese maintenance prompt asking the user's own Agent CLI to
+ * use its NATIVE memory / search / file tools to look over recent local CLI work, pick out
+ * 手头在忙的事 (`explicit`) and 帮你留心到的事 (`latent`), and update 「我的小本本」
+ * (`MEMORY.md`) in place (or print the full updated document), never including any secret.
  */
 export function buildCliMemoryMaintenancePrompt(
   params: BuildCliMemoryMaintenancePromptParams,
@@ -434,70 +436,70 @@ export function buildCliMemoryMaintenancePrompt(
           `- [${pointer.family}] ${pointer.label}`,
           ...pointer.paths.map((p) => `  - ${p}`),
         ])
-      : ["- （未在本机发现已知 CLI 记忆目录；请使用你自身的记忆 / 历史召回能力）"];
+      : ["- （这台电脑上没找到常见的助手记录目录，直接用你自己的记忆 / 历史回想就好）"];
   const dismissed = params.dismissedIntentIds ?? [];
   const completed = params.completedIntentIds ?? [];
   const feedback = params.userFeedbackText?.trim() ?? "";
   const isFeedback = params.pulseMode === "feedback";
 
   const sections: string[] = [
-    `# BotCamp 记忆脉冲任务（${isFeedback ? "feedback · 用户反馈修订" : "discover · 需求发现"}）`,
+    `# 顺手整理「${BOTCAMP_MEMORY_DISPLAY_NAME_ZH}」(${BOTCAMP_MEMORY_FILENAME})（${isFeedback ? "feedback · 按用户的话改一改" : "discover · 看看最近在忙什么"}）`,
     "",
-    `你是用户本机已连接的 Agent CLI（${params.runtimeFamily}）。BotCamp 不会替你读取任何本地文件——请直接使用你自己的原生能力（内置记忆 / 历史会话召回 / 文件读取 / 搜索工具）完成以下任务。`,
+    `你是用户电脑上已经连好的助手（${params.runtimeFamily}）。BotCamp 不会替你读任何本地文件——请直接用你自己的本事（自带记忆 / 翻看历史会话 / 读文件 / 搜索）把下面这件事做完。`,
     "",
-    "## 目标",
-    `1. 检视用户最近在本机 Agent CLI 中的工作：你自己的记忆、全局指令文件、最近任务与会话历史（下方给出了已确认存在的安全路径指针，可按需只读查看）。`,
-    "2. 识别用户的【全部】需求，分两类：",
-    "   - 显性需求（kind: \"explicit\"）：用户直接提出的请求、尚未完成的任务、明确的交付物、仍在进行的 TODO。",
-    "   - 潜在需求（kind: \"latent\"）：反复出现的摩擦点、可以自动化的周期性检查、缺失的工程 / 业务护栏、即将到来的发布 / 协作里程碑。",
-    `3. 直接维护记忆文件：${params.memoryFilePath}（当前工作目录下的 ${BOTCAMP_MEMORY_FILENAME}）。`,
+    "## 要做的事",
+    "1. 翻一翻用户最近在电脑上让你做过的事：你自己的记忆、全局指令文件、最近的任务和会话记录（下面列出了确认存在、可以放心只读查看的位置）。",
+    "2. 把用户的事情【全部】记下来，分成两类：",
+    '   - 手头在忙的事（kind: "explicit"）：用户直接说过要做的、还没做完的、明确要交的东西、还挂着的 TODO。',
+    '   - 帮你留心到的事（kind: "latent"）：老是卡住的地方、可以定期替他盯着的检查、还缺的工程 / 业务保护、快到的上线 / 协作节点。',
+    `3. 直接更新小本本文件：${params.memoryFilePath}（也就是「${BOTCAMP_MEMORY_DISPLAY_NAME_ZH}」${BOTCAMP_MEMORY_FILENAME}）。`,
     "",
-    "## 安全红线（必须严格遵守）",
-    "- 绝对禁止读取或引用：auth.json、.credentials*、oauth_creds*、.env*、secrets*、任何 token / key / 密码 / Cookie / 证书 / 钥匙串文件。",
-    "- 记忆文件与输出中绝不能出现任何 API Key、OAuth Token、密码、私钥、连接串或个人隐私原文；如需提及，写成「[已脱敏]」。",
-    "- 只读查看用户 CLI 记忆与历史；除 BOTCAMP_MEMORY.md 外，不要创建、修改或删除任何其他文件，不要执行网络请求或安装命令。",
-    "- 高信噪比快速采样（目标 60~90 秒内完成）：优先查看 AGENTS.md / CLAUDE.md / GEMINI.md / MEMORY.md、近期会话摘要 / 工件标题以及 history.jsonl 末尾最近记录，避免逐行通读数十 MB 的 transcript_full.jsonl 原始长日志。",
+    "## 安全底线（一定要守住）",
+    "- 绝对不要读取或引用：auth.json、.credentials*、oauth_creds*、.env*、secrets*、任何 token / key / 密码 / Cookie / 证书 / 钥匙串文件。",
+    "- 小本本和你的回复里绝不能出现任何 API Key、OAuth Token、密码、私钥、连接串或个人隐私原文；实在要提，就写成「[已脱敏]」。",
+    `- 用户的助手记录只读不改；除了 ${BOTCAMP_MEMORY_FILENAME} 小本本本身，不要创建、修改或删除别的文件，也不要联网或安装任何东西。`,
+    "- 快速挑重点看（争取 60~90 秒内搞定）：优先看 AGENTS.md / CLAUDE.md / GEMINI.md、各助手自己的记忆文件、最近会话的摘要 / 产物标题，以及 history.jsonl 末尾几条，别逐行通读几十 MB 的 transcript_full.jsonl 原始长日志。",
     "",
-    "## 文案可读性铁律（Human-First Copy Rules，严格遵守）",
-    "- 写给用户直接扫读的任务卡片文案，像杂志短标题与同事口语交流一样清爽自然，拒绝名词堆砌、公文腔与机器日志腔。",
-    "- `title`：12~22 个汉字以内的自然人话动宾短句（例如「把 LovelyJoy 多语言官网对齐上线」「核查跨境医疗根域 HTTPS 证书」），严禁堆砌超过 24 字的长难句术语，也不要夹带内部代号、日期前缀或冗长括号。",
-    "- `summary`：1~2 句白话（不超过 55 字），直接说明当前进展到哪一步、接下来要解决哪一个具体问题，不写空泛套话。",
-    "- `evidence_note`：1 句具体依据，用第二人称「你…」说明为什么和用户当前做的事有关（例如「你上次已完成 103 处联系方式替换，但线上与 GitHub 分支还没合并」）；严禁出现任何会话 UUID / 哈希 ID（如 `233fa177`、`d0b32e2c` 或完整 UUID）或冗长绝对路径（如 `/Users/...`、`~/.gemini/antigravity/brain/...`），不要用第三人称「用户指出」这类冷冰冰的旁观者口吻。",
-    "- `BOTCAMP_MEMORY.md` 正文清单与下方 JSON 索引中的 `title / summary / evidence_note` 保持同一套自然人话标准。",
+    "## 怎么写才好读（一定照做）",
+    "- 记事贴是给用户扫一眼就懂的，像同事随口交代一样自然，别堆名词，别打官腔，也别像机器日志。",
+    "- `title`：12~22 个字的一句大白话（例如「把 LovelyJoy 多语言官网对齐上线」「核查跨境医疗根域 HTTPS 证书」），别超过 24 字，别夹内部代号、日期前缀或长括号。",
+    "- `summary`：1~2 句白话（不超过 55 字），说清楚做到哪一步了、下一步卡在哪个具体问题，别写空话。",
+    "- `evidence_note`：1 句具体依据，用「你…」直接对用户说为什么记下这件事（例如「你上次已完成 103 处联系方式替换，但线上与 GitHub 分支还没合并」）；严禁出现会话 UUID / 哈希 ID（如 `233fa177`、`d0b32e2c` 或完整 UUID）或长长的绝对路径（如 `/Users/...`、`~/.gemini/antigravity/brain/...`），也别用「用户指出」这种旁观者口吻。",
+    `- ${BOTCAMP_MEMORY_FILENAME} 正文里的记事贴和下面 JSON 索引里的 \`title / summary / evidence_note\` 用同一套大白话标准。`,
     "",
-    "## 本机 CLI 记忆指针（仅元数据，按需只读查看）",
+    "## 电脑上助手记录的位置（只是位置信息，需要时只读查看）",
     ...pointerLines,
     "",
   ];
 
   if (isFeedback) {
     sections.push(
-      "## 用户刚刚在 BotCamp 中发来的反馈 / 纠正（最高优先级）",
-      feedback.length > 0 ? feedback : "（用户未附带文字，请复核现有需求的准确性）",
+      "## 用户刚在 BotCamp 里跟你说的话（最优先）",
+      feedback.length > 0 ? feedback : "（用户没附文字，请再核对一遍现有记事贴准不准）",
       "",
-      "请依据该反馈修订记忆：修正错误理解、调整优先级 / 节奏、补充新需求，并把反馈要点沉淀进「工作上下文」。",
+      "请按这段话改小本本：理解错的改过来、优先级 / 节奏调一调、补上新冒出来的事，并把要点写进「最近在忙什么」。",
       "",
     );
   }
 
   if (dismissed.length > 0 || completed.length > 0) {
     sections.push(
-      "## 用户已处理的需求（保持其状态，不要重新标记为 new）",
-      ...(dismissed.length > 0 ? [`- 已忽略（status: "dismissed"）：${dismissed.join("、")}`] : []),
-      ...(completed.length > 0 ? [`- 已完成（status: "completed"）：${completed.join("、")}`] : []),
+      "## 用户已经处理过的记事贴（保持原状态，别再标回 new）",
+      ...(dismissed.length > 0 ? [`- 不用管了（status: "dismissed"）：${dismissed.join("、")}`] : []),
+      ...(completed.length > 0 ? [`- 已经做完（status: "completed"）：${completed.join("、")}`] : []),
       "",
     );
   }
 
   sections.push(
-    `## 当前 ${BOTCAMP_MEMORY_FILENAME} 内容`,
+    `## 小本本现在的内容（${BOTCAMP_MEMORY_FILENAME}）`,
     "````markdown",
-    existing.trim().length > 0 ? existing : "（空：这是首次建立记忆）",
+    existing.trim().length > 0 ? existing : "（还是空的：这是第一次记）",
     "````",
     "",
-    "## 输出契约",
-    `- 结构：\`# ${BOTCAMP_MEMORY_FILENAME}\` 标题，随后依次为「## 工作上下文」「## 显性需求清单」「## 潜在需求洞察」「## 记忆进化日志」，最后是机器索引块。`,
-    `- 机器索引块必须原样使用以下标记包裹一个 \`\`\`json 代码块：${BOTCAMP_MEMORY_INDEX_START} … ${BOTCAMP_MEMORY_INDEX_END}`,
+    "## 写回格式",
+    `- 结构：\`${BOTCAMP_MEMORY_HEADING}\` 标题，接着依次是「## 最近在忙什么」「## 手头在忙的事」「## 帮你留心到的事」「## 整理记录」，最后是机器索引块。`,
+    `- 机器索引块必须原样用下面两个标记包住一个 \`\`\`json 代码块：${BOTCAMP_MEMORY_INDEX_START} … ${BOTCAMP_MEMORY_INDEX_END}`,
     "- 索引 JSON 结构：",
     "```json",
     JSON.stringify(
@@ -507,13 +509,13 @@ export function buildCliMemoryMaintenancePrompt(
         source_cli_family: params.runtimeFamily,
         intents: [
           {
-            intent_id: "保留已有 id；新需求可留空由 BotCamp 生成",
-            kind: "explicit | latent",
-            title: "12~22字自然人话动宾短句（如：把 LovelyJoy 多语言官网对齐上线）",
-            summary: "1~2句白话（不超过55字），说明当前做到哪一步、下一步要解决什么具体问题",
-            evidence_note: "1句第二人称「你…」具体依据（严禁出现会话 UUID / 哈希 ID 或冗长绝对路径）",
+            intent_id: "已有的 id 原样保留；新记事贴可以留空，BotCamp 会生成",
+            kind: "explicit（手头在忙的事） | latent（帮你留心到的事）",
+            title: "12~22字的一句大白话（如：把 LovelyJoy 多语言官网对齐上线）",
+            summary: "1~2句白话（不超过55字），说清楚做到哪一步、下一步要解决什么具体问题",
+            evidence_note: "1句用「你…」说的具体依据（严禁出现会话 UUID / 哈希 ID 或长长的绝对路径）",
             source_cli_family: params.runtimeFamily,
-            suggested_prompt: "BotCamp 可直接交给 Agent 执行的简洁中文委托指令",
+            suggested_prompt: "可以直接交给助手去做的一句简洁中文交代",
             recommended_cadence: "daily | weekdays | weekly | interval",
             recommended_run_time_local: "09:00",
             priority: "high | medium | low",
@@ -528,10 +530,10 @@ export function buildCliMemoryMaintenancePrompt(
       2,
     ),
     "```",
-    "- 保留已有 intent_id、linked_schedule_id 以及 scheduled / completed / dismissed 状态；合并重复需求，不要重复列出。",
-    `- 首选：直接用你的文件编辑能力把完整的新内容写入 ${params.memoryFilePath}。`,
-    `- 若你当前无法写文件（例如仅 stdout 模式），请在回复中完整输出更新后的 ${BOTCAMP_MEMORY_FILENAME}（从 \`# ${BOTCAMP_MEMORY_FILENAME}\` 开始，到 ${BOTCAMP_MEMORY_INDEX_END} 结束）。`,
-    "- 最后用 1~2 句中文简要说明本次发现 / 修订了哪些需求。",
+    '- kind 字段只写英文 "explicit" 或 "latent"；已有的 intent_id、linked_schedule_id 以及 scheduled / completed / dismissed 状态都要保留；重复的事合并成一条，别重复记。',
+    `- 最好直接用你的改文件能力，把完整的新内容写进 ${params.memoryFilePath}。`,
+    `- 如果你现在没法写文件（比如只能输出到 stdout），就在回复里把更新后的 ${BOTCAMP_MEMORY_FILENAME} 完整贴出来（从 \`${BOTCAMP_MEMORY_HEADING}\` 开始，到 ${BOTCAMP_MEMORY_INDEX_END} 结束）。`,
+    "- 最后用 1~2 句中文说说这次新记下 / 改了哪些事。",
   );
 
   return sections.join("\n");

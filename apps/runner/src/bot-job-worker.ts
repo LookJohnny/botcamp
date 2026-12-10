@@ -109,8 +109,9 @@ export interface LocalBotJobWorkerOptions {
     directive: RunnerControlDirective,
   ) => Promise<void> | void;
   /**
-   * Persistent `BOTCAMP_MEMORY.md` path override for `memory_pulse` jobs (defaults to
-   * `BOTCAMP_MEMORY_FILE_PATH` or `~/.botcamp/BOTCAMP_MEMORY.md`).
+   * Persistent 「我的小本本」 `MEMORY.md` path override for `memory_pulse` jobs (defaults to
+   * `BOTCAMP_MEMORY_FILE_PATH` or `~/.botcamp/MEMORY.md`, auto-migrating a legacy
+   * `~/.botcamp/BOTCAMP_MEMORY.md`).
    */
   readonly memoryFilePath?: string;
   /** Home directory used for Agent CLI memory pointer discovery (defaults to `os.homedir()`). */
@@ -1340,8 +1341,8 @@ export class LocalBotJobWorker {
   }
 
   /**
-   * `memory_pulse` (`BOTCAMP_MEMORY.md`): lets the user's own Agent CLI inspect its native
-   * memories / histories and maintain BotCamp's sovereign living memory file.
+   * `memory_pulse` (「我的小本本」 `MEMORY.md`): lets the user's own Agent CLI look over its
+   * native memories / histories and keep the notebook up to date.
    */
   private async runMemoryPulseJob(
     job: ClaimedRunnerBotJob,
@@ -1437,7 +1438,7 @@ export class LocalBotJobWorker {
               `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/stopped`,
               {
                 partial_text: partialText,
-                summary: "已手动停止本地记忆脉冲。",
+                summary: "已停下这次小本本整理。",
                 ...leasePayload,
               },
               this.buildJobLeaseHeaders(job, false),

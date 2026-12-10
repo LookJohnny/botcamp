@@ -107,7 +107,7 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
     const prompt = buildCliMemoryMaintenancePrompt({
       runtimeFamily: "antigravity",
       pulseMode: "discover",
-      memoryFilePath: "/tmp/ws/BOTCAMP_MEMORY.md",
+      memoryFilePath: "/tmp/ws/MEMORY.md",
       existingMemoryMarkdown: "",
       discoveredPointers: [
         {
@@ -119,24 +119,30 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
     });
 
     for (const needle of [
-      "文案可读性铁律",
-      "Human-First Copy Rules",
+      "怎么写才好读",
+      "# 顺手整理「我的小本本」(MEMORY.md)",
+      '手头在忙的事（kind: "explicit"）',
+      '帮你留心到的事（kind: "latent"）',
+      "/tmp/ws/MEMORY.md",
       "12~22",
       "24 字",
       "55 字",
       "把 LovelyJoy 多语言官网对齐上线",
       "核查跨境医疗根域 HTTPS 证书",
-      "第二人称「你…」",
+      "用「你…」",
       "103 处联系方式替换",
-      "严禁出现任何会话 UUID / 哈希 ID",
+      "严禁出现会话 UUID / 哈希 ID",
       "233fa177",
       "d0b32e2c",
-      "冗长绝对路径",
+      "长长的绝对路径",
       BOTCAMP_MEMORY_INDEX_START,
       BOTCAMP_MEMORY_INDEX_END,
       "auth.json",
     ]) {
       expect(prompt).toContain(needle);
+    }
+    for (const stale of ["灵犀", "记忆脉冲", "需求脉冲", "唤醒", "显性需求", "潜在需求", "BOTCAMP_MEMORY.md"]) {
+      expect(prompt).not.toContain(stale);
     }
   });
 
@@ -251,10 +257,13 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
     });
     const discoverLines = discoverBody.split("\n").filter((l) => l.trim().length > 0);
     expect(discoverLines).toHaveLength(2);
-    expect(discoverBody).toContain("5 张意图卡片");
-    expect(discoverBody).toContain("3 项显性需求");
-    expect(discoverBody).toContain("2 项潜在需求");
-    expect(discoverBody).toContain("点选任意卡片");
+    expect(discoverBody.startsWith("📒 已顺手帮你整理好小本本")).toBe(true);
+    expect(discoverBody).toContain("5 张记事贴");
+    expect(discoverBody).toContain("手头在忙的事 3 件");
+    expect(discoverBody).toContain("帮你留心到的事 2 件");
+    expect(discoverBody).toContain("来源：`antigravity`");
+    expect(discoverBody).toContain("点开任意一张记事贴");
+    expect(discoverBody).toContain("到点替你盯着");
     expect(discoverBody).not.toContain("\n- ");
 
     const feedbackBody = formatCliMemoryPulseCallbackBody({
@@ -264,9 +273,9 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
       latentCount: 1,
     });
     expect(feedbackBody.split("\n")).toHaveLength(2);
-    expect(feedbackBody).toContain("根据你的反馈");
-    expect(feedbackBody).toContain("1 项显性需求");
-    expect(feedbackBody).toContain("1 项潜在需求");
+    expect(feedbackBody.startsWith("📒 已按你说的改好小本本")).toBe(true);
+    expect(feedbackBody).toContain("手头在忙的事 1 件");
+    expect(feedbackBody).toContain("帮你留心到的事 1 件");
 
     const emptyBody = formatCliMemoryPulseCallbackBody({
       pulseMode: "discover",
@@ -275,11 +284,16 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
       latentCount: 0,
     });
     expect(emptyBody.split("\n")).toHaveLength(2);
-    expect(emptyBody).toContain("0 项显性需求");
-    expect(emptyBody).toContain("0 项潜在需求");
+    expect(emptyBody).toContain("这次没有新要记的事");
+    expect(emptyBody).toContain("手头在忙的事 0 件");
+    expect(emptyBody).toContain("帮你留心到的事 0 件");
+
+    for (const body of [discoverBody, feedbackBody, emptyBody]) {
+      expect(body).not.toMatch(/灵犀|脉冲|唤醒|显性需求|潜在需求|意图卡片/);
+    }
   });
 
-  it("5) sanitizes both pre-existing SQLite rows on getOverview() and newly ingested pulses, and posts a concise 2-line callback message with BOTCAMP_MEMORY.md attachment", async () => {
+  it("5) sanitizes both pre-existing SQLite rows on getOverview() and newly ingested pulses, and posts a concise 2-line callback message with 「我的小本本」 MEMORY.md attachment", async () => {
     const gateway = new BotCampApiGateway({
       platformDbPath: ":memory:",
       allowDevImpersonation: false,
@@ -377,15 +391,15 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
       },
       body: {
         lease_epoch: claimed?.lease_epoch,
-        assistant_text: "冗长日志第一行\n- 冗长条目1\n- 冗长条目2\n- /Users/lin/.botcamp/BOTCAMP_MEMORY.md",
+        assistant_text: "冗长日志第一行\n- 冗长条目1\n- 冗长条目2\n- /Users/lin/.botcamp/MEMORY.md",
         memory_pulse_receipt: {
-          memory_markdown: "# BOTCAMP_MEMORY.md\n\n## 工作上下文\n- 正在推进多语言官网上线与证书核查。\n",
-          memory_file_path: "/Users/lin/.botcamp/BOTCAMP_MEMORY.md",
+          memory_markdown: "# 我的小本本 · MEMORY.md\n\n## 最近在忙什么\n- 正在推进多语言官网上线与证书核查。\n",
+          memory_file_path: "/Users/lin/.botcamp/MEMORY.md",
           source_cli_family: "antigravity",
           inspected_sources: ["~/.gemini/GEMINI.md"],
           pulse_mode: "discover",
           callback_summary_zh:
-            "这是一段超长回执：\n- 第一条\n- 第二条\n- 第三条\n- 路径 /Users/lin/.botcamp/BOTCAMP_MEMORY.md",
+            "这是一段超长回执：\n- 第一条\n- 第二条\n- 第三条\n- 路径 /Users/lin/.botcamp/MEMORY.md",
           updated_at: nowIso,
           intents: [
             {
@@ -456,7 +470,7 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
     expect(branchIntent?.evidence_note).not.toContain("/Users/");
 
     // Verify callback message is concise (2 lines), has no bullet lists or file path prose,
-    // keeps required explicit/latent terms, and still attaches BOTCAMP_MEMORY.md!
+    // keeps the everyday 手头在忙 / 帮你留心 counts, and still attaches MEMORY.md!
     const msgsRes = await gateway.dispatch({
       method: "GET",
       path: `/v1/platform/im/threads/${threadId}/messages`,
@@ -477,11 +491,12 @@ describe("V50 Human-First CLI Memory Copywriting, UUID De-noising & Concise Call
       .split("\n")
       .filter((line) => line.trim().length > 0);
     expect(lines).toHaveLength(2);
-    expect(callbackMsg?.body).toContain("3 张意图卡片");
-    expect(callbackMsg?.body).toContain("2 项显性需求");
-    expect(callbackMsg?.body).toContain("1 项潜在需求");
-    expect(callbackMsg?.body).toContain("点选任意卡片");
-    expect(callbackMsg?.body).not.toContain("/Users/lin/.botcamp/BOTCAMP_MEMORY.md");
+    expect(callbackMsg?.body).toContain("3 张记事贴");
+    expect(callbackMsg?.body).toContain("手头在忙的事 2 件");
+    expect(callbackMsg?.body).toContain("帮你留心到的事 1 件");
+    expect(callbackMsg?.body).toContain("点开任意一张记事贴");
+    expect(callbackMsg?.body).not.toContain("/Users/lin/.botcamp/MEMORY.md");
+    expect(callbackMsg?.body).not.toMatch(/灵犀|脉冲|显性需求|潜在需求/);
     expect(callbackMsg?.body).not.toContain("\n- ");
   });
 });

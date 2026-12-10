@@ -6158,7 +6158,7 @@ export async function handlePlatformRoute(
     return { status: 200, body: deleted };
   }
 
-  // ─── CLI-Native Memory (`BOTCAMP_MEMORY.md`) & Trigger Control Hub ──────
+  // ─── 「我的小本本」 CLI-Native Memory (`MEMORY.md`) & Trigger Control Hub ──
 
   if (pathname.startsWith("/v1/platform/cli-memory/")) {
     const cliMemory = ctx.cliMemoryService;
