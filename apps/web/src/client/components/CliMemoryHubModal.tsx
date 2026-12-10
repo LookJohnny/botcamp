@@ -2,7 +2,6 @@ import {
   BrainCircuit,
   CalendarClock,
   Check,
-  CheckCircle2,
   Clock,
   Copy,
   Eye,
@@ -37,12 +36,15 @@ import {
   type CliBatchIntentScheduleInput,
   type CliConnectedRuntimeBotView,
   type CliDiscoveredIntentView,
+  type CliIntentScheduleInput,
+  type CliIntentStatus,
   type CliMemoryCadenceKind,
   type CliMemoryHubTab,
   type CliMemoryOverviewResponse,
   type LocalRuntimeInspection,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
+import { IntentTaskPostCard } from "./IntentTaskPostCard.js";
 import { MarkdownBody } from "./MarkdownBody.js";
 
 export {
@@ -109,6 +111,12 @@ export interface CliMemoryHubModalProps {
     readonly suggestedPrompt?: string;
     readonly autoSend?: boolean;
   }) => Promise<void> | void;
+  readonly onDelegateIntent?:
+    | ((
+        intent: CliDiscoveredIntentView,
+        customMessage: string,
+      ) => Promise<void> | void)
+    | undefined;
   readonly onOpenSetupWizard?: (() => void) | undefined;
   readonly onToast?: ((msg: string) => void) | undefined;
 }
@@ -138,6 +146,7 @@ export function CliMemoryHubModal({
   onOverviewUpdated,
   onSchedulesChanged,
   onOpenMemoryThread,
+  onDelegateIntent,
   onOpenSetupWizard,
   onToast,
 }: CliMemoryHubModalProps) {
@@ -155,11 +164,7 @@ export function CliMemoryHubModal({
   const [batchCronExpr, setBatchCronExpr] = useState("0 9 * * 1-5");
   const [batchSaving, setBatchSaving] = useState(false);
 
-  // Per-intent inline schedule expander
-  const [expandedIntentId, setExpandedIntentId] = useState<string | null>(null);
-  const [intentDraftById, setIntentDraftById] = useState<
-    Readonly<Record<string, CliTriggerTimingDraft>>
-  >({});
+  // Per-intent busy indicator & archived-dismissed quick-schedule state
   const [busyIntentId, setBusyIntentId] = useState<string | null>(null);
 
   // Memory Pulse Schedule tab state
@@ -249,6 +254,15 @@ export function CliMemoryHubModal({
     () => filterCliDiscoveredIntents(allIntents, intentFilter),
     [allIntents, intentFilter],
   );
+  const archivedDismissedIntents = useMemo(
+    () =>
+      allIntents.filter(
+        (item) =>
+          item.status === "dismissed" &&
+          !filteredIntents.some((f) => f.intent_id === item.intent_id),
+      ),
+    [allIntents, filteredIntents],
+  );
   const actionablePendingIntents = useMemo(
     () =>
       allIntents.filter(
@@ -302,36 +316,6 @@ export function CliMemoryHubModal({
   if (!open) {
     return null;
   }
-
-  const getOrInitIntentDraft = (
-    intent: CliDiscoveredIntentView,
-  ): CliTriggerTimingDraft => {
-    const existing = intentDraftById[intent.intent_id];
-    if (existing) return existing;
-    return {
-      cadenceKind: intent.recommended_cadence || "daily",
-      runTimeLocal: isValidCliRunTimeLocal(intent.recommended_run_time_local)
-        ? intent.recommended_run_time_local
-        : "09:00",
-      weekday: 1,
-      intervalHours: 4,
-      cronExpr: "0 9 * * 1-5",
-    };
-  };
-
-  const updateIntentDraft = (
-    intent: CliDiscoveredIntentView,
-    patch: Partial<CliTriggerTimingDraft>,
-  ): void => {
-    const base = getOrInitIntentDraft(intent);
-    setIntentDraftById((prev) => ({
-      ...prev,
-      [intent.intent_id]: {
-        ...base,
-        ...patch,
-      },
-    }));
-  };
 
   const handleWakeCliPulseNow = async (): Promise<void> => {
     if (pulsingNow) return;
@@ -418,37 +402,74 @@ export function CliMemoryHubModal({
     }
   };
 
-  const handleSaveSingleIntentSchedule = async (
+  const handleScheduleIntentFromCard = async (
     intent: CliDiscoveredIntentView,
+    scheduleInput: CliIntentScheduleInput,
   ): Promise<void> => {
-    const draft = getOrInitIntentDraft(intent);
     if (
-      (draft.cadenceKind === "daily" ||
-        draft.cadenceKind === "weekdays" ||
-        draft.cadenceKind === "weekly") &&
-      !isValidCliRunTimeLocal(draft.runTimeLocal)
+      (scheduleInput.cadence_kind === "daily" ||
+        scheduleInput.cadence_kind === "weekdays" ||
+        scheduleInput.cadence_kind === "weekly") &&
+      !isValidCliRunTimeLocal(scheduleInput.run_time_local)
     ) {
-      setErrorText("请选择有效的触发时间（HH:mm）");
-      return;
+      const errMsg = "请选择有效的触发时间（HH:mm）";
+      setErrorText(errMsg);
+      throw new Error(errMsg);
     }
     setBusyIntentId(intent.intent_id);
     setErrorText(null);
     setNoticeText(null);
     try {
-      const payload = buildCliIntentSchedulePayload(draft);
       const res = await platformApi.scheduleCliMemoryIntent(
         intent.intent_id,
-        payload,
+        scheduleInput,
       );
       onOverviewUpdated(res.overview);
       await onSchedulesChanged?.();
-      setExpandedIntentId(null);
-      const summary = formatCliCadenceSummaryZh(payload);
+      const summary = formatCliCadenceSummaryZh(scheduleInput);
       const msg = `已将「${intent.title}」设为定时任务（${summary}）`;
       setNoticeText(msg);
       onToast?.(msg);
     } catch (err) {
-      setErrorText(err instanceof Error ? err.message : "保存定时触发设置失败");
+      const errMsg =
+        err instanceof Error ? err.message : "保存定时触发设置失败";
+      setErrorText(errMsg);
+      throw err;
+    } finally {
+      setBusyIntentId(null);
+    }
+  };
+
+  const handleDelegateIntentFromCard = async (
+    intent: CliDiscoveredIntentView,
+    customMessage: string,
+  ): Promise<void> => {
+    const promptText =
+      customMessage.trim() ||
+      intent.suggested_prompt.trim() ||
+      intent.summary.trim() ||
+      intent.title;
+    setBusyIntentId(intent.intent_id);
+    setErrorText(null);
+    setNoticeText(null);
+    try {
+      if (onDelegateIntent) {
+        await Promise.resolve(onDelegateIntent(intent, promptText));
+      } else {
+        await Promise.resolve(
+          onOpenMemoryThread({
+            threadId: overview?.memory_thread_id ?? null,
+            suggestedPrompt: promptText,
+            autoSend: true,
+          }),
+        );
+      }
+      onClose();
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : "委托本机 CLI 执行失败";
+      setErrorText(errMsg);
+      throw err;
     } finally {
       setBusyIntentId(null);
     }
@@ -456,7 +477,7 @@ export function CliMemoryHubModal({
 
   const handlePatchIntentStatus = async (
     intent: CliDiscoveredIntentView,
-    nextStatus: "completed" | "dismissed" | "active",
+    nextStatus: CliIntentStatus,
   ): Promise<void> => {
     setBusyIntentId(intent.intent_id);
     setErrorText(null);
@@ -468,9 +489,9 @@ export function CliMemoryHubModal({
       onOverviewUpdated(res.overview);
       const label =
         nextStatus === "completed"
-          ? "已标记为完成并同步至记忆账本"
+          ? "已标记为已完成并同步至记忆账本"
           : nextStatus === "dismissed"
-            ? "已忽略该需求并记录偏好"
+            ? "已忽略该卡片并记录偏好"
             : "已恢复为待跟进需求";
       setNoticeText(label);
     } catch (err) {
@@ -597,13 +618,13 @@ export function CliMemoryHubModal({
           <div className="bc-cli-memory-title-wrap">
             <div className="bc-cli-memory-eyebrow">
               <BrainCircuit size={14} strokeWidth={1.8} aria-hidden="true" />
-              <span>CLI 原生记忆检索 · 传回互动 · 用户自主触发</span>
+              <span>本机 CLI 记忆卡片 · 时间由你决定</span>
             </div>
             <h2 id="bc-cli-memory-modal-title" className="bc-cli-memory-title">
               灵犀记忆与触发中枢 · BOTCAMP_MEMORY.md
             </h2>
             <p className="bc-cli-memory-subtitle">
-              本界面仅作传回消息、自然语言互动与定时触发控制；记忆账本由你连接的本机 Agent CLI 原生检索并维护。
+              由已连接的本机 CLI 自动梳理近期工作进展，每张意图卡片都可直接委托执行，或按你选定的时间定时触发。
             </p>
           </div>
 
@@ -688,419 +709,409 @@ export function CliMemoryHubModal({
         </div>
 
         <div className="bc-cli-memory-body">
-          {errorText ? (
-            <div className="bc-cli-inline-notice error" role="alert">
-              {errorText}
-            </div>
-          ) : null}
-          {noticeText ? (
-            <div className="bc-cli-inline-notice" role="status">
-              {noticeText}
-            </div>
-          ) : null}
+          <div className="bc-cli-gallery-column">
+            {errorText ? (
+              <div className="bc-cli-inline-notice error" role="alert">
+                {errorText}
+              </div>
+            ) : null}
+            {noticeText ? (
+              <div className="bc-cli-inline-notice" role="status">
+                {noticeText}
+              </div>
+            ) : null}
 
-          {activeTab === "intents" ? (
-            <>
-              {/* Top Connected-CLI Status Strip */}
-              <section
-                className="bc-cli-connected-strip"
-                data-testid="cli-memory-connected-strip"
-              >
-                <div className="bc-cli-connected-left">
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      fontSize: "12px",
-                      fontWeight: 600,
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    <Terminal size={14} strokeWidth={1.75} />
-                    <span>已接入本机 CLI：</span>
-                  </span>
+            {activeTab === "intents" ? (
+              <>
+                {/* Top Connected-CLI Status Strip */}
+                <section
+                  className="bc-cli-connected-strip"
+                  data-testid="cli-memory-connected-strip"
+                >
+                  <div className="bc-cli-connected-left">
+                    <span className="bc-cli-connected-label">
+                      <Terminal size={14} strokeWidth={1.75} />
+                      <span>已接入 CLI</span>
+                    </span>
 
-                  {connectedClis.length > 0 ? (
-                    connectedClis.map((cli) => (
-                      <span
-                        key={cli.bot_actor_id || cli.connector_id}
-                        className={`bc-cli-chip ${cli.ready && runnerOnline ? "" : "offline"}`}
-                        data-testid={`cli-connected-chip-${String(cli.oar_runtime_family)}`}
-                      >
+                    {connectedClis.length > 0 ? (
+                      connectedClis.map((cli) => (
                         <span
-                          className={`bc-status-dot ${
-                            cli.ready && runnerOnline ? "ready" : "missing"
-                          }`}
+                          key={cli.bot_actor_id || cli.connector_id}
+                          className={`bc-cli-chip ${cli.ready && runnerOnline ? "" : "offline"}`}
+                          data-testid={`cli-connected-chip-${String(cli.oar_runtime_family)}`}
+                        >
+                          <span
+                            className={`bc-status-dot ${
+                              cli.ready && runnerOnline ? "ready" : "missing"
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {formatCliFamilyLabel(
+                              String(cli.oar_runtime_family || cli.connector_id),
+                            )}
+                          </span>
+                        </span>
+                      ))
+                    ) : (
+                      <span className="bc-cli-chip offline">
+                        <span
+                          className="bc-status-dot missing"
                           aria-hidden="true"
                         />
                         <span>
-                          {formatCliFamilyLabel(
-                            String(cli.oar_runtime_family || cli.connector_id),
-                          )}
+                          尚未连接本机 CLI（支持 Codex / Antigravity / Claude Code 等）
                         </span>
                       </span>
-                    ))
-                  ) : (
-                    <span className="bc-cli-chip offline">
-                      <span className="bc-status-dot missing" aria-hidden="true" />
-                      <span>暂未检测到已登录 CLI（如 Codex / Antigravity / Claude Code）</span>
-                    </span>
-                  )}
+                    )}
 
-                  {isPulseActive ? (
-                    <span
-                      className="bc-cli-pulse-status running"
-                      data-testid="cli-memory-pulse-active-indicator"
-                    >
-                      <Loader2 size={13} className="bc-cli-spin" />
-                      <span>正在唤醒本机 CLI 检索记忆...</span>
-                    </span>
-                  ) : null}
-                </div>
-
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  {!runnerOnline && onOpenSetupWizard ? (
-                    <button
-                      type="button"
-                      className="bc-btn sm ghost"
-                      data-testid="cli-memory-connect-device-btn"
-                      onClick={onOpenSetupWizard}
-                    >
-                      <span>连接本机设备</span>
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="bc-btn sm primary"
-                    data-testid="cli-memory-pulse-now-btn"
-                    disabled={isPulseActive}
-                    onClick={() => void handleWakeCliPulseNow()}
-                  >
-                    <RefreshCw
-                      size={13}
-                      strokeWidth={1.85}
-                      className={isPulseActive ? "bc-cli-spin" : ""}
-                    />
-                    <span>
-                      {isPulseActive ? "正在唤醒本机 CLI 检索记忆..." : "立即唤醒 CLI 检索"}
-                    </span>
-                  </button>
-                </div>
-              </section>
-
-              {/* Batch Schedule Bar — User decides exact trigger time */}
-              <section
-                className="bc-cli-batch-bar"
-                data-testid="cli-memory-batch-schedule-bar"
-              >
-                <div className="bc-cli-batch-label-group">
-                  <div className="bc-cli-batch-title">
-                    <CalendarClock size={15} strokeWidth={1.8} />
-                    <span>将待跟进需求设为定时任务</span>
+                    {isPulseActive ? (
+                      <span
+                        className="bc-cli-pulse-status running"
+                        data-testid="cli-memory-pulse-active-indicator"
+                      >
+                        <Loader2 size={13} className="bc-cli-spin" />
+                        <span>正在唤醒本机 CLI 检索记忆...</span>
+                      </span>
+                    ) : null}
                   </div>
-                  <div className="bc-cli-batch-caption">
-                    触发时间由你决定（当前待跟进 {String(actionablePendingIntents.length)} 项，已开启定时{" "}
-                    {String(scheduledCount)} 项）
-                  </div>
-                </div>
 
-                <div className="bc-cli-trigger-controls">
-                  <select
-                    className="bc-cli-select"
-                    data-testid="cli-memory-batch-cadence-select"
-                    aria-label="批量定时周期"
-                    value={batchCadence}
-                    onChange={(ev) =>
-                      setBatchCadence(ev.target.value as CliMemoryCadenceKind)
-                    }
-                  >
-                    {CLI_MEMORY_CADENCE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.labelZh}
-                      </option>
-                    ))}
-                  </select>
-
-                  {batchCadence === "weekly" ? (
-                    <select
-                      className="bc-cli-select"
-                      data-testid="cli-memory-batch-weekday-select"
-                      aria-label="每周触发星期"
-                      value={batchWeekday}
-                      onChange={(ev) =>
-                        setBatchWeekday(Number.parseInt(ev.target.value, 10))
-                      }
-                    >
-                      {SCHEDULE_WEEKDAY_OPTIONS.map((d) => (
-                        <option key={d.value} value={d.value}>
-                          {d.optionZh}
-                        </option>
-                      ))}
-                    </select>
-                  ) : null}
-
-                  {batchCadence === "interval" ? (
-                    <label
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 5,
-                        fontSize: "12px",
-                      }}
-                    >
-                      <span>每</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={168}
-                        className="bc-cli-input"
-                        data-testid="cli-memory-batch-interval-input"
-                        style={{ width: 64 }}
-                        value={batchIntervalHours}
-                        onChange={(ev) =>
-                          setBatchIntervalHours(
-                            Math.max(1, Number.parseInt(ev.target.value || "4", 10)),
-                          )
-                        }
-                      />
-                      <span>小时</span>
-                    </label>
-                  ) : null}
-
-                  {batchCadence === "cron" ? (
-                    <input
-                      type="text"
-                      className="bc-cli-input"
-                      data-testid="cli-memory-batch-cron-input"
-                      style={{ width: 136 }}
-                      placeholder="0 9 * * 1-5"
-                      value={batchCronExpr}
-                      onChange={(ev) => setBatchCronExpr(ev.target.value)}
-                    />
-                  ) : null}
-
-                  {batchCadence === "daily" ||
-                  batchCadence === "weekdays" ||
-                  batchCadence === "weekly" ? (
-                    <input
-                      type="time"
-                      className="bc-cli-input bc-cli-time-input"
-                      data-testid="cli-memory-batch-time-input"
-                      aria-label="批量定时触发时间"
-                      value={batchRunTime}
-                      onChange={(ev) => setBatchRunTime(ev.target.value)}
-                    />
-                  ) : null}
-
-                  <button
-                    type="button"
-                    className="bc-btn sm primary"
-                    data-testid="cli-memory-batch-apply-btn"
-                    disabled={batchSaving || allIntents.length === 0}
-                    onClick={() => void handleBatchSchedule()}
-                  >
-                    <Clock size={13} strokeWidth={1.85} />
-                    <span>{batchSaving ? "设定中..." : "按此时间批量开启"}</span>
-                  </button>
-                </div>
-              </section>
-
-              {/* Filter Pills */}
-              <div className="bc-cli-filter-row" data-testid="cli-memory-intent-filters">
-                <div className="bc-cli-filter-pills">
-                  <button
-                    type="button"
-                    className={`bc-cli-filter-pill ${intentFilter === "all" ? "active" : ""}`}
-                    data-testid="cli-memory-filter-all"
-                    onClick={() => setIntentFilter("all")}
-                  >
-                    <span>全部需求</span>
-                    <span>({String(explicitCount + latentCount)})</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`bc-cli-filter-pill ${intentFilter === "explicit" ? "active" : ""}`}
-                    data-testid="cli-memory-filter-explicit"
-                    onClick={() => setIntentFilter("explicit")}
-                  >
-                    <span>显性需求</span>
-                    <span>({String(explicitCount)})</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`bc-cli-filter-pill ${intentFilter === "latent" ? "active" : ""}`}
-                    data-testid="cli-memory-filter-latent"
-                    onClick={() => setIntentFilter("latent")}
-                  >
-                    <span>潜在需求</span>
-                    <span>({String(latentCount)})</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`bc-cli-filter-pill ${intentFilter === "scheduled" ? "active" : ""}`}
-                    data-testid="cli-memory-filter-scheduled"
-                    onClick={() => setIntentFilter("scheduled")}
-                  >
-                    <span>已开启定时</span>
-                    <span>({String(scheduledCount)})</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Discovered Explicit & Latent Needs List */}
-              {filteredIntents.length === 0 ? (
-                <div className="bc-cli-empty-state" data-testid="cli-memory-empty-intents">
-                  <BrainCircuit size={22} strokeWidth={1.6} color="var(--text-muted)" />
-                  <div style={{ fontSize: "13.5px", fontWeight: 620, color: "var(--text-primary)" }}>
-                    {isPulseActive
-                      ? "正在唤醒本机 CLI 检索近期工作记忆与显性/潜在需求..."
-                      : "暂未检索到对应需求条目"}
-                  </div>
-                  <div style={{ fontSize: "12px", color: "var(--text-muted)", maxWidth: 460 }}>
-                    连接本机 Agent CLI 后，系统会自动调用 CLI 自身记忆检索能力发现显性需求与潜在需求，并由你自主决定定时触发时间。
-                  </div>
-                  <div style={{ display: "inline-flex", gap: 8, marginTop: 4 }}>
+                  <div className="bc-cli-connected-right">
+                    {!runnerOnline && onOpenSetupWizard ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm ghost"
+                        data-testid="cli-memory-connect-device-btn"
+                        onClick={onOpenSetupWizard}
+                      >
+                        <span>连接本机设备</span>
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="bc-btn sm primary"
+                      data-testid="cli-memory-pulse-now-btn"
                       disabled={isPulseActive}
                       onClick={() => void handleWakeCliPulseNow()}
                     >
-                      <RefreshCw size={13} />
-                      <span>立即唤醒 CLI 检索</span>
+                      <RefreshCw
+                        size={13}
+                        strokeWidth={1.85}
+                        className={isPulseActive ? "bc-cli-spin" : ""}
+                      />
+                      <span>
+                        {isPulseActive
+                          ? "正在唤醒本机 CLI 检索记忆..."
+                          : "立即唤醒 CLI 检索"}
+                      </span>
+                    </button>
+                  </div>
+                </section>
+
+                {/* Clean 1-Row Batch Schedule Bar — User decides exact trigger time */}
+                <section
+                  className="bc-cli-batch-bar"
+                  data-testid="cli-memory-batch-schedule-bar"
+                >
+                  <div className="bc-cli-batch-label-group">
+                    <div className="bc-cli-batch-title">
+                      <CalendarClock size={15} strokeWidth={1.8} />
+                      <span>将待跟进需求设为定时任务</span>
+                    </div>
+                    <div className="bc-cli-batch-caption">
+                      时间由你决定 · 待跟进 {String(actionablePendingIntents.length)} 张 · 已开启定时{" "}
+                      {String(scheduledCount)} 张
+                    </div>
+                  </div>
+
+                  <div className="bc-cli-trigger-controls">
+                    <select
+                      className="bc-cli-select"
+                      data-testid="cli-memory-batch-cadence-select"
+                      aria-label="批量定时周期"
+                      value={batchCadence}
+                      onChange={(ev) =>
+                        setBatchCadence(ev.target.value as CliMemoryCadenceKind)
+                      }
+                    >
+                      {CLI_MEMORY_CADENCE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.labelZh}
+                        </option>
+                      ))}
+                    </select>
+
+                    {batchCadence === "weekly" ? (
+                      <select
+                        className="bc-cli-select"
+                        data-testid="cli-memory-batch-weekday-select"
+                        aria-label="每周触发星期"
+                        value={batchWeekday}
+                        onChange={(ev) =>
+                          setBatchWeekday(Number.parseInt(ev.target.value, 10))
+                        }
+                      >
+                        {SCHEDULE_WEEKDAY_OPTIONS.map((d) => (
+                          <option key={d.value} value={d.value}>
+                            {d.optionZh}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
+
+                    {batchCadence === "interval" ? (
+                      <label
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          fontSize: "12px",
+                        }}
+                      >
+                        <span>每</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={168}
+                          className="bc-cli-input"
+                          data-testid="cli-memory-batch-interval-input"
+                          style={{ width: 64 }}
+                          value={batchIntervalHours}
+                          onChange={(ev) =>
+                            setBatchIntervalHours(
+                              Math.max(
+                                1,
+                                Number.parseInt(ev.target.value || "4", 10),
+                              ),
+                            )
+                          }
+                        />
+                        <span>小时</span>
+                      </label>
+                    ) : null}
+
+                    {batchCadence === "cron" ? (
+                      <input
+                        type="text"
+                        className="bc-cli-input"
+                        data-testid="cli-memory-batch-cron-input"
+                        style={{ width: 136 }}
+                        placeholder="0 9 * * 1-5"
+                        value={batchCronExpr}
+                        onChange={(ev) => setBatchCronExpr(ev.target.value)}
+                      />
+                    ) : null}
+
+                    {batchCadence === "daily" ||
+                    batchCadence === "weekdays" ||
+                    batchCadence === "weekly" ? (
+                      <input
+                        type="time"
+                        className="bc-cli-input bc-cli-time-input"
+                        data-testid="cli-memory-batch-time-input"
+                        aria-label="批量定时触发时间"
+                        value={batchRunTime}
+                        onChange={(ev) => setBatchRunTime(ev.target.value)}
+                      />
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="bc-btn sm primary"
+                      data-testid="cli-memory-batch-apply-btn"
+                      disabled={batchSaving || allIntents.length === 0}
+                      onClick={() => void handleBatchSchedule()}
+                    >
+                      <Clock size={13} strokeWidth={1.85} />
+                      <span>{batchSaving ? "设定中..." : "按此时间批量开启"}</span>
+                    </button>
+                  </div>
+                </section>
+
+                {/* Filter Pills */}
+                <div
+                  className="bc-cli-filter-row"
+                  data-testid="cli-memory-intent-filters"
+                >
+                  <div className="bc-cli-filter-pills">
+                    <button
+                      type="button"
+                      className={`bc-cli-filter-pill ${intentFilter === "all" ? "active" : ""}`}
+                      data-testid="cli-memory-filter-all"
+                      onClick={() => setIntentFilter("all")}
+                    >
+                      <span>全部需求</span>
+                      <span>({String(explicitCount + latentCount)})</span>
                     </button>
                     <button
                       type="button"
-                      className="bc-btn sm"
-                      onClick={() => setActiveTab("memory")}
+                      className={`bc-cli-filter-pill ${intentFilter === "explicit" ? "active" : ""}`}
+                      data-testid="cli-memory-filter-explicit"
+                      onClick={() => setIntentFilter("explicit")}
                     >
-                      <FileText size={13} />
-                      <span>发消息补充需求</span>
+                      <span>显性需求</span>
+                      <span>({String(explicitCount)})</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`bc-cli-filter-pill ${intentFilter === "latent" ? "active" : ""}`}
+                      data-testid="cli-memory-filter-latent"
+                      onClick={() => setIntentFilter("latent")}
+                    >
+                      <span>潜在需求</span>
+                      <span>({String(latentCount)})</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`bc-cli-filter-pill ${intentFilter === "scheduled" ? "active" : ""}`}
+                      data-testid="cli-memory-filter-scheduled"
+                      onClick={() => setIntentFilter("scheduled")}
+                    >
+                      <span>已开启定时</span>
+                      <span>({String(scheduledCount)})</span>
                     </button>
                   </div>
                 </div>
-              ) : (
-                <div className="bc-cli-intent-list" data-testid="cli-memory-intent-list">
-                  {filteredIntents.map((intent) => {
-                    const isExpanded = expandedIntentId === intent.intent_id;
-                    const draft = getOrInitIntentDraft(intent);
-                    const isBusy = busyIntentId === intent.intent_id;
-                    const isScheduled =
-                      intent.status === "scheduled" ||
-                      Boolean(intent.linked_schedule_id);
-                    const isMuted =
-                      intent.status === "completed" ||
-                      intent.status === "dismissed";
 
-                    return (
-                      <article
-                        key={intent.intent_id}
-                        className={`bc-cli-intent-card ${isScheduled ? "scheduled" : ""} ${isMuted ? "muted" : ""}`}
-                        data-testid={`cli-intent-card-${intent.intent_id}`}
-                        data-intent-kind={intent.kind}
-                        data-intent-status={intent.status}
+                {/* Standalone Interactive IntentTaskPostCard Gallery */}
+                {filteredIntents.length === 0 ? (
+                  <div
+                    className="bc-cli-empty-state"
+                    data-testid="cli-memory-empty-intents"
+                  >
+                    <BrainCircuit
+                      size={22}
+                      strokeWidth={1.6}
+                      color="var(--text-muted)"
+                    />
+                    <div
+                      style={{
+                        fontSize: "14px",
+                        fontWeight: 630,
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {isPulseActive
+                        ? "正在唤醒本机 CLI 检索近期工作记忆..."
+                        : "当前筛选下暂无意图卡片"}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "12.5px",
+                        color: "var(--text-muted)",
+                        maxWidth: 460,
+                      }}
+                    >
+                      连接本机 CLI 后，会自动从你的会话脉络里提炼显性待办与潜在省心机会，并交由你决定触发时间。
+                    </div>
+                    <div style={{ display: "inline-flex", gap: 8, marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="bc-btn sm primary"
+                        disabled={isPulseActive}
+                        onClick={() => void handleWakeCliPulseNow()}
                       >
-                        <div className="bc-cli-intent-top">
-                          <div className="bc-cli-intent-badges">
-                            <span
-                              className={`bc-cli-kind-badge ${intent.kind}`}
-                              data-testid={`cli-intent-kind-${intent.intent_id}`}
-                            >
-                              {intent.kind === "explicit" ? "显性需求" : "潜在需求"}
-                            </span>
-                            <span className="bc-cli-source-badge">
-                              溯源: {formatCliFamilyLabel(intent.source_cli_family)}
-                            </span>
-                            {isScheduled ? (
-                              <span className="bc-cli-status-badge scheduled">
-                                <Clock size={11} />
-                                <span>已开启定时</span>
+                        <RefreshCw size={13} />
+                        <span>立即唤醒 CLI 检索</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="bc-btn sm"
+                        onClick={() => setActiveTab("memory")}
+                      >
+                        <FileText size={13} />
+                        <span>发消息补充需求</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className="bc-cli-intent-list"
+                    data-testid="cli-memory-intent-list"
+                  >
+                    {filteredIntents.map((intent) => (
+                      <IntentTaskPostCard
+                        key={intent.intent_id}
+                        intent={intent}
+                        busy={busyIntentId === intent.intent_id}
+                        onScheduleIntent={handleScheduleIntentFromCard}
+                        onDelegateToCli={handleDelegateIntentFromCard}
+                        onUpdateStatus={handlePatchIntentStatus}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {archivedDismissedIntents.length > 0 ? (
+                  <details
+                    className="bc-cli-dismissed-drawer"
+                    data-testid="cli-memory-dismissed-drawer"
+                  >
+                    <summary className="bc-cli-dismissed-summary">
+                      已忽略的卡片（{String(archivedDismissedIntents.length)}） · 点击可恢复或调整
+                    </summary>
+                    <div className="bc-cli-dismissed-list">
+                      {archivedDismissedIntents.map((intent) => {
+                        const isBusy = busyIntentId === intent.intent_id;
+                        return (
+                          <div
+                            key={intent.intent_id}
+                            className="bc-cli-dismissed-row"
+                            data-testid={`cli-dismissed-row-${intent.intent_id}`}
+                          >
+                            <div className="bc-cli-dismissed-info">
+                              <span className="bc-cli-dismissed-title">
+                                {intent.title}
                               </span>
-                            ) : null}
-                            {intent.status === "completed" ? (
-                              <span className="bc-cli-status-badge">已完成</span>
-                            ) : null}
-                            {intent.status === "dismissed" ? (
-                              <span className="bc-cli-status-badge">已忽略</span>
-                            ) : null}
-                          </div>
-
-                          <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                            建议节奏：
-                            {formatCliCadenceSummaryZh({
-                              cadence_kind: intent.recommended_cadence || "daily",
-                              run_time_local:
-                                intent.recommended_run_time_local || "09:00",
-                            })}
-                          </span>
-                        </div>
-
-                        <div className="bc-cli-intent-title">{intent.title}</div>
-                        <div className="bc-cli-intent-summary">{intent.summary}</div>
-
-                        {intent.evidence_note ? (
-                          <div className="bc-cli-intent-evidence">
-                            记忆依据：{intent.evidence_note}
-                          </div>
-                        ) : null}
-
-                        <div className="bc-cli-intent-actions">
-                          <div className="bc-cli-intent-actions-left">
-                            <button
-                              type="button"
-                              className={`bc-btn sm ${isExpanded || isScheduled ? "primary" : ""}`}
-                              data-testid={`cli-intent-schedule-btn-${intent.intent_id}`}
-                              disabled={isBusy}
-                              onClick={() =>
-                                setExpandedIntentId((prev) =>
-                                  prev === intent.intent_id
-                                    ? null
-                                    : intent.intent_id,
-                                )
-                              }
-                            >
-                              <Clock size={13} strokeWidth={1.8} />
-                              <span>
-                                {isScheduled ? "修改定时触发" : "定时触发"}
+                              <span className="bc-cli-source-badge">
+                                溯源: {formatCliFamilyLabel(intent.source_cli_family)}
                               </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              className="bc-btn sm"
-                              data-testid={`cli-intent-chat-btn-${intent.intent_id}`}
-                              disabled={isBusy}
-                              onClick={() => {
-                                void Promise.resolve(
-                                  onOpenMemoryThread({
-                                    threadId: overview?.memory_thread_id ?? null,
-                                    suggestedPrompt: intent.suggested_prompt,
-                                  }),
-                                );
-                                onClose();
-                              }}
-                            >
-                              <MessageSquareText size={13} strokeWidth={1.8} />
-                              <span>进入会话互动</span>
-                            </button>
-                          </div>
-
-                          <div className="bc-cli-intent-actions-right">
-                            {intent.status !== "completed" ? (
+                            </div>
+                            <div className="bc-cli-dismissed-actions">
                               <button
                                 type="button"
                                 className="bc-btn sm ghost"
-                                data-testid={`cli-intent-complete-btn-${intent.intent_id}`}
+                                data-testid={`cli-intent-schedule-btn-${intent.intent_id}`}
                                 disabled={isBusy}
                                 onClick={() =>
-                                  void handlePatchIntentStatus(intent, "completed")
+                                  void handleScheduleIntentFromCard(
+                                    intent,
+                                    buildCliIntentSchedulePayload({
+                                      cadenceKind:
+                                        intent.recommended_cadence || "daily",
+                                      runTimeLocal: isValidCliRunTimeLocal(
+                                        intent.recommended_run_time_local,
+                                      )
+                                        ? intent.recommended_run_time_local
+                                        : "09:00",
+                                      weekday: 1,
+                                      intervalHours: 4,
+                                      cronExpr: "0 9 * * 1-5",
+                                    }),
+                                  )
                                 }
                               >
-                                <CheckCircle2 size={13} strokeWidth={1.75} />
-                                <span>已完成</span>
+                                <Clock size={12} />
+                                <span>恢复并定时</span>
                               </button>
-                            ) : (
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  void Promise.resolve(
+                                    onOpenMemoryThread({
+                                      threadId:
+                                        overview?.memory_thread_id ?? null,
+                                      suggestedPrompt: intent.suggested_prompt,
+                                    }),
+                                  );
+                                  onClose();
+                                }}
+                              >
+                                <span>进入会话互动</span>
+                              </button>
                               <button
                                 type="button"
                                 className="bc-btn sm ghost"
@@ -1111,170 +1122,28 @@ export function CliMemoryHubModal({
                               >
                                 <span>恢复待办</span>
                               </button>
-                            )}
-
-                            {intent.status !== "dismissed" ? (
                               <button
                                 type="button"
                                 className="bc-btn sm ghost"
-                                data-testid={`cli-intent-dismiss-btn-${intent.intent_id}`}
                                 disabled={isBusy}
                                 onClick={() =>
-                                  void handlePatchIntentStatus(intent, "dismissed")
+                                  void handlePatchIntentStatus(
+                                    intent,
+                                    "completed",
+                                  )
                                 }
                               >
-                                <span>忽略</span>
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        {isExpanded ? (
-                          <div
-                            className="bc-cli-inline-schedule-box"
-                            data-testid={`cli-intent-schedule-panel-${intent.intent_id}`}
-                          >
-                            <div className="bc-cli-trigger-controls">
-                              <select
-                                className="bc-cli-select"
-                                data-testid={`cli-intent-cadence-select-${intent.intent_id}`}
-                                aria-label="定时频率"
-                                value={draft.cadenceKind}
-                                onChange={(ev) =>
-                                  updateIntentDraft(intent, {
-                                    cadenceKind: ev.target
-                                      .value as CliMemoryCadenceKind,
-                                  })
-                                }
-                              >
-                                {CLI_MEMORY_CADENCE_OPTIONS.map((opt) => (
-                                  <option key={opt.value} value={opt.value}>
-                                    {opt.labelZh}
-                                  </option>
-                                ))}
-                              </select>
-
-                              {draft.cadenceKind === "weekly" ? (
-                                <select
-                                  className="bc-cli-select"
-                                  data-testid={`cli-intent-weekday-select-${intent.intent_id}`}
-                                  aria-label="触发星期"
-                                  value={draft.weekday}
-                                  onChange={(ev) =>
-                                    updateIntentDraft(intent, {
-                                      weekday: Number.parseInt(
-                                        ev.target.value,
-                                        10,
-                                      ),
-                                    })
-                                  }
-                                >
-                                  {SCHEDULE_WEEKDAY_OPTIONS.map((d) => (
-                                    <option key={d.value} value={d.value}>
-                                      {d.optionZh}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : null}
-
-                              {draft.cadenceKind === "interval" ? (
-                                <label
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 5,
-                                    fontSize: "12px",
-                                  }}
-                                >
-                                  <span>每</span>
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    max={168}
-                                    className="bc-cli-input"
-                                    data-testid={`cli-intent-interval-input-${intent.intent_id}`}
-                                    style={{ width: 62 }}
-                                    value={draft.intervalHours}
-                                    onChange={(ev) =>
-                                      updateIntentDraft(intent, {
-                                        intervalHours: Math.max(
-                                          1,
-                                          Number.parseInt(
-                                            ev.target.value || "4",
-                                            10,
-                                          ),
-                                        ),
-                                      })
-                                    }
-                                  />
-                                  <span>小时</span>
-                                </label>
-                              ) : null}
-
-                              {draft.cadenceKind === "cron" ? (
-                                <input
-                                  type="text"
-                                  className="bc-cli-input"
-                                  data-testid={`cli-intent-cron-input-${intent.intent_id}`}
-                                  style={{ width: 132 }}
-                                  placeholder="0 9 * * 1-5"
-                                  value={draft.cronExpr}
-                                  onChange={(ev) =>
-                                    updateIntentDraft(intent, {
-                                      cronExpr: ev.target.value,
-                                    })
-                                  }
-                                />
-                              ) : null}
-
-                              {draft.cadenceKind === "daily" ||
-                              draft.cadenceKind === "weekdays" ||
-                              draft.cadenceKind === "weekly" ? (
-                                <input
-                                  type="time"
-                                  className="bc-cli-input bc-cli-time-input"
-                                  data-testid={`cli-intent-time-input-${intent.intent_id}`}
-                                  aria-label="选择触发时间"
-                                  value={draft.runTimeLocal}
-                                  onChange={(ev) =>
-                                    updateIntentDraft(intent, {
-                                      runTimeLocal: ev.target.value,
-                                    })
-                                  }
-                                />
-                              ) : null}
-                            </div>
-
-                            <div style={{ display: "inline-flex", gap: 6 }}>
-                              <button
-                                type="button"
-                                className="bc-btn sm ghost"
-                                onClick={() => setExpandedIntentId(null)}
-                              >
-                                <span>取消</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="bc-btn sm primary"
-                                data-testid={`cli-intent-schedule-save-btn-${intent.intent_id}`}
-                                disabled={isBusy}
-                                onClick={() =>
-                                  void handleSaveSingleIntentSchedule(intent)
-                                }
-                              >
-                                <Check size={13} />
-                                <span>{isBusy ? "保存中..." : "确认触发时间"}</span>
+                                <span>已完成</span>
                               </button>
                             </div>
                           </div>
-                        ) : null}
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          ) : null}
+                        );
+                      })}
+                    </div>
+                  </details>
+                ) : null}
+              </>
+            ) : null}
 
           {activeTab === "schedule" ? (
             <section
@@ -1607,6 +1476,7 @@ export function CliMemoryHubModal({
               </form>
             </>
           ) : null}
+          </div>
         </div>
       </div>
     </div>
