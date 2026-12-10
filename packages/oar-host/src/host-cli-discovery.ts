@@ -400,6 +400,65 @@ function resolveEffectiveHome(
   return getEffectiveEnvValue("HOME", envOverlay) ?? os.homedir();
 }
 
+function isCustomHomeOverlay(
+  home: string,
+  envOverlay?: Readonly<Record<string, string | null>>,
+): boolean {
+  const overlayHome =
+    envOverlay && Object.prototype.hasOwnProperty.call(envOverlay, "HOME")
+      ? envOverlay["HOME"]
+      : undefined;
+  if (typeof overlayHome !== "string" || overlayHome.trim().length === 0) {
+    return false;
+  }
+  const hostHome = process.env["HOME"] ?? os.homedir();
+  return path.resolve(home) !== path.resolve(hostHome);
+}
+
+function resolveEffectiveXdgConfigHome(
+  home: string,
+  envOverlay?: Readonly<Record<string, string | null>>,
+): string {
+  if (
+    envOverlay &&
+    Object.prototype.hasOwnProperty.call(envOverlay, "XDG_CONFIG_HOME")
+  ) {
+    const v = envOverlay["XDG_CONFIG_HOME"];
+    return typeof v === "string" && v.trim().length > 0
+      ? v.trim()
+      : path.join(home, ".config");
+  }
+  if (isCustomHomeOverlay(home, envOverlay)) {
+    return path.join(home, ".config");
+  }
+  return (
+    getEffectiveEnvValue("XDG_CONFIG_HOME", envOverlay) ??
+    path.join(home, ".config")
+  );
+}
+
+function resolveEffectiveXdgDataHome(
+  home: string,
+  envOverlay?: Readonly<Record<string, string | null>>,
+): string {
+  if (
+    envOverlay &&
+    Object.prototype.hasOwnProperty.call(envOverlay, "XDG_DATA_HOME")
+  ) {
+    const v = envOverlay["XDG_DATA_HOME"];
+    return typeof v === "string" && v.trim().length > 0
+      ? v.trim()
+      : path.join(home, ".local", "share");
+  }
+  if (isCustomHomeOverlay(home, envOverlay)) {
+    return path.join(home, ".local", "share");
+  }
+  return (
+    getEffectiveEnvValue("XDG_DATA_HOME", envOverlay) ??
+    path.join(home, ".local", "share")
+  );
+}
+
 function buildEffectiveChildEnv(
   envOverlay?: Readonly<Record<string, string | null>>,
 ): NodeJS.ProcessEnv {
@@ -686,12 +745,8 @@ export function evaluateSupplementalRuntimeAuth(
   envOverlay?: Readonly<Record<string, string | null>>,
 ): { readonly authenticated: boolean; readonly source: string | null } {
   const home = resolveEffectiveHome(envOverlay);
-  const xdgConfig =
-    getEffectiveEnvValue("XDG_CONFIG_HOME", envOverlay) ??
-    path.join(home, ".config");
-  const xdgData =
-    getEffectiveEnvValue("XDG_DATA_HOME", envOverlay) ??
-    path.join(home, ".local", "share");
+  const xdgConfig = resolveEffectiveXdgConfigHome(home, envOverlay);
+  const xdgData = resolveEffectiveXdgDataHome(home, envOverlay);
 
   if (runtimeFamily === "opencode") {
     const authJson = readJsonKeysSafe(path.join(xdgData, "opencode", "auth.json"));
@@ -907,9 +962,7 @@ const CUSTOM_MAINSTREAM_CLI_SPECS: readonly CustomCliAdapterSpec[] = [
       if (hitKey) {
         return { kind: "logged_in", source: `env:${hitKey}` };
       }
-      const xdgConfig =
-        getEffectiveEnvValue("XDG_CONFIG_HOME", envOverlay) ??
-        path.join(home, ".config");
+      const xdgConfig = resolveEffectiveXdgConfigHome(home, envOverlay);
       for (const rel of [
         path.join(home, ".cursor", "auth.json"),
         path.join(home, ".cursor", "cli-config.json"),
@@ -999,9 +1052,7 @@ const CUSTOM_MAINSTREAM_CLI_SPECS: readonly CustomCliAdapterSpec[] = [
       if (hitKey) {
         return { kind: "logged_in", source: `env:${hitKey}` };
       }
-      const xdgConfig =
-        getEffectiveEnvValue("XDG_CONFIG_HOME", envOverlay) ??
-        path.join(home, ".config");
+      const xdgConfig = resolveEffectiveXdgConfigHome(home, envOverlay);
       for (const cfg of [
         path.join(home, ".copilot", "config.json"),
         path.join(xdgConfig, "github-copilot", "hosts.json"),
@@ -1029,9 +1080,7 @@ const CUSTOM_MAINSTREAM_CLI_SPECS: readonly CustomCliAdapterSpec[] = [
     versionArgs: ["--version"],
     parseVersion: extractFirstVersionToken,
     checkAuth: async ({ home, envOverlay }) => {
-      const xdgConfig =
-        getEffectiveEnvValue("XDG_CONFIG_HOME", envOverlay) ??
-        path.join(home, ".config");
+      const xdgConfig = resolveEffectiveXdgConfigHome(home, envOverlay);
       if (
         hasNonEmptyFile(path.join(xdgConfig, "goose", "config.yaml"), 10) ||
         hasNonEmptyFile(path.join(xdgConfig, "goose", "secrets.yaml"), 10)
