@@ -144,6 +144,40 @@ export function updateThreadDraftMap(
   return next;
 }
 
+export function buildAccountThreadScopeKey(
+  actorHandle: string | null | undefined,
+  threadId: string,
+  serverBaseUrl?: string | null,
+): string {
+  const cleanActor = (actorHandle ?? "").trim().toLowerCase() || "__anon__";
+  const cleanServer = (serverBaseUrl ?? "").trim();
+  return cleanServer
+    ? `${cleanServer}::${cleanActor}::${threadId}`
+    : `${cleanActor}::${threadId}`;
+}
+
+export function extractScopedDraftsForActor(
+  allDrafts: Readonly<Record<string, string>>,
+  actorHandle: string | null | undefined,
+  serverBaseUrl?: string | null,
+): Record<string, string> {
+  const cleanActor = (actorHandle ?? "").trim().toLowerCase();
+  if (!cleanActor) return {};
+  const cleanServer = (serverBaseUrl ?? "").trim();
+  const prefix = cleanServer
+    ? `${cleanServer}::${cleanActor}::`
+    : `${cleanActor}::`;
+  const scoped: Record<string, string> = {};
+  for (const [key, value] of Object.entries(allDrafts)) {
+    if (value.length === 0 || !key.startsWith(prefix)) continue;
+    const threadId = key.slice(prefix.length);
+    if (threadId.length > 0 && !threadId.includes("::")) {
+      scoped[threadId] = value;
+    }
+  }
+  return scoped;
+}
+
 // ─── BC03: Navigation Position Persistence (`bc_nav_position_v1`) ────────────
 
 export interface StoredNavPosition {
@@ -252,6 +286,8 @@ export type LocalOutboundState = "sending" | "failed";
 export interface LocalOutboundMessage {
   readonly local_id: string;
   readonly thread_id: string;
+  readonly sender_handle?: string | undefined;
+  readonly server_key?: string | undefined;
   readonly body: string;
   readonly reply_to_message_id?: string | undefined;
   readonly attachments?: readonly MessageAttachment[] | undefined;
@@ -874,4 +910,181 @@ export function resolveSectionAfterMinimalistToggle(
     return "im";
   }
   return currentSection;
+}
+
+// ─── Modal Focus Lifecycle (Initial Focus, Tab Trap & Restore) ───────────────
+
+const DIALOG_FOCUSABLE_SELECTOR = [
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "button:not([disabled])",
+  "[href]",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+const DIALOG_PRIMARY_INPUT_SELECTOR = [
+  'input:not([disabled]):not([type="hidden"]):not([type="checkbox"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+].join(", ");
+
+const INERT_LOCK_ATTR = "data-bc-inert-locks";
+const ORIG_INERT_ATTR = "data-bc-orig-inert";
+
+function acquireModalBackgroundInert(dialogEl: HTMLElement): () => void {
+  const lockedSiblings: HTMLElement[] = [];
+  let cur: HTMLElement | null = dialogEl;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const parentEl: HTMLElement | null = cur.parentElement;
+    if (!parentEl) break;
+    for (const child of Array.from(parentEl.children)) {
+      if (
+        child === cur ||
+        !(child instanceof HTMLElement) ||
+        child.tagName === "SCRIPT" ||
+        child.tagName === "STYLE" ||
+        child.tagName === "LINK" ||
+        child.classList.contains("bc-toast") ||
+        child.getAttribute("role") === "status"
+      ) {
+        continue;
+      }
+      const prevLocks = Number.parseInt(
+        child.getAttribute(INERT_LOCK_ATTR) ?? "0",
+        10,
+      );
+      const count = Number.isFinite(prevLocks) && prevLocks > 0 ? prevLocks : 0;
+      if (count === 0) {
+        const hadInert = Boolean(child.inert) || child.hasAttribute("inert");
+        child.setAttribute(ORIG_INERT_ATTR, hadInert ? "1" : "0");
+        child.inert = true;
+      }
+      child.setAttribute(INERT_LOCK_ATTR, String(count + 1));
+      lockedSiblings.push(child);
+    }
+    cur = parentEl;
+  }
+
+  return () => {
+    for (const sibling of lockedSiblings) {
+      const currentLocks = Number.parseInt(
+        sibling.getAttribute(INERT_LOCK_ATTR) ?? "0",
+        10,
+      );
+      const nextCount =
+        Number.isFinite(currentLocks) && currentLocks > 1 ? currentLocks - 1 : 0;
+      if (nextCount > 0) {
+        sibling.setAttribute(INERT_LOCK_ATTR, String(nextCount));
+      } else {
+        sibling.removeAttribute(INERT_LOCK_ATTR);
+        const origInert = sibling.getAttribute(ORIG_INERT_ATTR) === "1";
+        sibling.removeAttribute(ORIG_INERT_ATTR);
+        sibling.inert = origInert;
+        if (!origInert) {
+          sibling.removeAttribute("inert");
+        }
+      }
+    }
+  };
+}
+
+export function attachModalFocusTrap(
+  dialogEl: HTMLElement | null,
+): (() => void) | undefined {
+  if (!dialogEl || typeof document === "undefined" || typeof window === "undefined") {
+    return undefined;
+  }
+  const previouslyFocused =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const releaseBackgroundInert = acquireModalBackgroundInert(dialogEl);
+
+  const getFocusables = (): HTMLElement[] => {
+    const nodes = Array.from(
+      dialogEl.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE_SELECTOR),
+    );
+    return nodes.filter((el) => {
+      if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") {
+        return false;
+      }
+      return true;
+    });
+  };
+
+  const focusTimer = window.setTimeout(() => {
+    if (!dialogEl.isConnected) return;
+    if (
+      document.activeElement instanceof HTMLElement &&
+      dialogEl.contains(document.activeElement) &&
+      document.activeElement !== dialogEl
+    ) {
+      return;
+    }
+    const primaryControl = dialogEl.querySelector<HTMLElement>(
+      DIALOG_PRIMARY_INPUT_SELECTOR,
+    );
+    if (primaryControl) {
+      primaryControl.focus();
+      return;
+    }
+    const focusables = getFocusables();
+    if (focusables[0]) {
+      focusables[0].focus();
+    } else {
+      dialogEl.focus();
+    }
+  }, 0);
+
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== "Tab" || !dialogEl.isConnected) return;
+    const focusables = getFocusables();
+    if (focusables.length === 0) {
+      ev.preventDefault();
+      dialogEl.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!first || !last) return;
+    const active = document.activeElement;
+    if (ev.shiftKey) {
+      if (!dialogEl.contains(active) || active === first || active === dialogEl) {
+        ev.preventDefault();
+        last.focus();
+      }
+    } else if (!dialogEl.contains(active) || active === last) {
+      ev.preventDefault();
+      first.focus();
+    }
+  };
+
+  const onFocusIn = (ev: FocusEvent): void => {
+    if (!dialogEl.isConnected) return;
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (dialogEl.contains(target)) return;
+    if (target.closest('.bc-toast, [role="status"], [role="dialog"]')) return;
+    const focusables = getFocusables();
+    if (focusables[0]) {
+      focusables[0].focus();
+    } else {
+      dialogEl.focus();
+    }
+  };
+
+  window.addEventListener("keydown", onKeyDown);
+  document.addEventListener("focusin", onFocusIn);
+  return () => {
+    window.clearTimeout(focusTimer);
+    window.removeEventListener("keydown", onKeyDown);
+    document.removeEventListener("focusin", onFocusIn);
+    releaseBackgroundInert();
+    if (previouslyFocused && previouslyFocused.isConnected) {
+      try {
+        previouslyFocused.focus();
+      } catch {
+        // Ignore focus restoration errors on detached hosts
+      }
+    }
+  };
 }

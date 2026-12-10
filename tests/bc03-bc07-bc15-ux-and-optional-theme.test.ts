@@ -320,6 +320,7 @@ describe("BC03 + BC07 Frontend + BC15: Shortest Content/Chat Path, Deterministic
       body: {
         handle: "reader_zero",
         display_name: "纯内容读者",
+        password: "TestPassword123!",
       },
     });
     expect(regRes.status).toBe(201);

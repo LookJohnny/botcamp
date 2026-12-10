@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.4.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.5.0}"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
   exit 1
@@ -16,6 +16,13 @@ STAGE_ROOT="$OUT_DIR/portable-staging"
 BUNDLE_DIR="$STAGE_ROOT/$BUNDLE_BASENAME"
 TARBALL_FILENAME="${BUNDLE_BASENAME}.tar.gz"
 TARBALL_PATH="$OUT_DIR/$TARBALL_FILENAME"
+
+cleanup_portable_staging() {
+  if [[ -n "${STAGE_ROOT:-}" && -d "${STAGE_ROOT:-}" ]]; then
+    rm -rf "$STAGE_ROOT"
+  fi
+}
+trap cleanup_portable_staging EXIT
 
 if [[ "${BOTCAMP_SKIP_BUILD:-0}" != "1" ]]; then
   echo "==> [1/4] Building all BotCamp workspaces..."
@@ -32,8 +39,8 @@ REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" n
 import fs from "node:fs";
 import path from "node:path";
 
-const repoRoot = path.resolve(process.env.REPO_ROOT_ENV);
-const bundleDir = path.resolve(process.env.BUNDLE_DIR_ENV);
+const repoRoot = fs.realpathSync(path.resolve(process.env.REPO_ROOT_ENV));
+const bundleDir = fs.realpathSync(path.resolve(process.env.BUNDLE_DIR_ENV));
 const version = process.env.VERSION_ENV || "1.0.0";
 
 const WORKSPACE_PACKAGES = [
@@ -136,8 +143,12 @@ copySanitizedPackageJson(
   path.join(bundleDir, "apps", "web", "package.json"),
 );
 const webDistClient = path.join(repoRoot, "apps", "web", "dist", "client");
-if (fs.existsSync(webDistClient)) {
-  copyDirectoryRequired(webDistClient, path.join(bundleDir, "apps", "web", "dist", "client"));
+copyDirectoryRequired(webDistClient, path.join(bundleDir, "apps", "web", "dist", "client"));
+for (const requiredPwaFile of ["index.html", "sw.js", "manifest.webmanifest"]) {
+  const stagedPwaPath = path.join(bundleDir, "apps", "web", "dist", "client", requiredPwaFile);
+  if (!fs.existsSync(stagedPwaPath) || !fs.statSync(stagedPwaPath).isFile() || fs.statSync(stagedPwaPath).size === 0) {
+    throw new Error(`Missing required built PWA asset in staged bundle: apps/web/dist/client/${requiredPwaFile}`);
+  }
 }
 const webPublic = path.join(repoRoot, "apps", "web", "public");
 if (fs.existsSync(webPublic)) {
@@ -171,9 +182,14 @@ for (const pkg of WORKSPACE_PACKAGES) {
 }
 
 // Stage cross-platform production .pnpm virtual store closure for @botiverse/oar
-const pnpmSrcRoot = path.join(repoRoot, "node_modules", ".pnpm");
+const pnpmSrcRoot = fs.realpathSync(path.join(repoRoot, "node_modules", ".pnpm"));
 const oarSymlink = path.join(repoRoot, "packages", "oar-host", "node_modules", "@botiverse", "oar");
 const virtualDirs = collectReachablePnpmVirtualDirs(pnpmSrcRoot, oarSymlink);
+if (virtualDirs.size === 0) {
+  throw new Error(
+    `Failed to collect production .pnpm virtual store dependencies from "${pnpmSrcRoot}" (entry: "${oarSymlink}").`,
+  );
+}
 const pnpmDestRoot = path.join(bundleDir, "node_modules", ".pnpm");
 fs.mkdirSync(pnpmDestRoot, { recursive: true });
 for (const virtualDir of virtualDirs) {
@@ -182,15 +198,45 @@ for (const virtualDir of virtualDirs) {
     verbatimSymlinks: true,
   });
 }
-if (fs.existsSync(oarSymlink)) {
-  const oarReal = fs.realpathSync(oarSymlink);
-  const relFromPnpm = path.relative(pnpmSrcRoot, oarReal);
-  const destOarReal = path.join(pnpmDestRoot, relFromPnpm);
-  const destBotiverseScope = path.join(bundleDir, "packages", "oar-host", "node_modules", "@botiverse");
-  fs.mkdirSync(destBotiverseScope, { recursive: true });
-  const relOarLink = path.relative(destBotiverseScope, destOarReal);
-  fs.symlinkSync(relOarLink, path.join(destBotiverseScope, "oar"), "dir");
+if (!fs.existsSync(oarSymlink)) {
+  throw new Error(`Missing required @botiverse/oar dependency symlink at "${oarSymlink}".`);
 }
+const oarReal = fs.realpathSync(oarSymlink);
+const relFromPnpm = path.relative(pnpmSrcRoot, oarReal);
+if (relFromPnpm.startsWith("..") || path.isAbsolute(relFromPnpm)) {
+  throw new Error(`Resolved @botiverse/oar path "${oarReal}" is outside "${pnpmSrcRoot}".`);
+}
+const destOarReal = path.join(pnpmDestRoot, relFromPnpm);
+const destBotiverseScope = path.join(bundleDir, "packages", "oar-host", "node_modules", "@botiverse");
+fs.mkdirSync(destBotiverseScope, { recursive: true });
+const relOarLink = path.relative(destBotiverseScope, destOarReal);
+fs.symlinkSync(relOarLink, path.join(destBotiverseScope, "oar"), "dir");
+
+// Verify every staged symlink inside the bundle resolves strictly within bundleDir
+function assertAllSymlinksContainedInBundle(dirPath) {
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isSymbolicLink()) {
+      let resolvedTarget;
+      try {
+        resolvedTarget = fs.realpathSync(full);
+      } catch (err) {
+        throw new Error(
+          `Broken symlink in staged portable bundle: "${path.relative(bundleDir, full)}" (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
+      if (resolvedTarget !== bundleDir && !resolvedTarget.startsWith(`${bundleDir}${path.sep}`)) {
+        throw new Error(
+          `Symlink in staged portable bundle escapes bundle root: "${path.relative(bundleDir, full)}" -> "${resolvedTarget}"`,
+        );
+      }
+    } else if (entry.isDirectory()) {
+      assertAllSymlinksContainedInBundle(full);
+    }
+  }
+}
+assertAllSymlinksContainedInBundle(path.join(bundleDir, "node_modules"));
+assertAllSymlinksContainedInBundle(path.join(bundleDir, "packages"));
 
 console.log(
   JSON.stringify({
@@ -373,19 +419,154 @@ chmod 755 "$BUNDLE_DIR/bin/botcamp"
 echo "==> [3/4] Running standalone portable bundle smoke test..."
 "$BUNDLE_DIR/bin/botcamp" version
 "$BUNDLE_DIR/bin/botcamp" --help >/dev/null
-node --input-type=module -e "
-  const mod = await import('${BUNDLE_DIR}/services/api/dist/index.js');
-  if (typeof mod.BotCampApiGateway !== 'function' || typeof mod.CloudSyncService !== 'function') {
-    throw new Error('Portable bundle missing BotCampApiGateway or CloudSyncService export');
-  }
-  const gw = new mod.BotCampApiGateway({ autoSeedPlatform: false });
-  const health = await gw.dispatch({ method: 'GET', path: '/healthz' });
-  gw.close();
+BUNDLE_DIR_ENV="$BUNDLE_DIR" node --input-type=module - <<'NODE_SMOKE'
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const bundleDir = process.env.BUNDLE_DIR_ENV;
+if (!bundleDir) {
+  throw new Error("Missing BUNDLE_DIR_ENV for portable bundle smoke test");
+}
+const apiEntryUrl = pathToFileURL(
+  path.join(bundleDir, "services", "api", "dist", "index.js"),
+).href;
+const mod = await import(apiEntryUrl);
+if (typeof mod.BotCampApiGateway !== "function" || typeof mod.CloudSyncService !== "function") {
+  throw new Error("Portable bundle missing BotCampApiGateway or CloudSyncService export");
+}
+const smokeTmp = fs.mkdtempSync(path.join(os.tmpdir(), "bc-portable-smoke-"));
+const dbPath = path.join(smokeTmp, "platform.sqlite");
+const backupRoot = path.join(smokeTmp, "backups");
+const prevBackupDir = process.env.BOTCAMP_BACKUP_DIR;
+const prevAdminHandles = process.env.BOTCAMP_ADMIN_HANDLES;
+process.env.BOTCAMP_BACKUP_DIR = backupRoot;
+process.env.BOTCAMP_ADMIN_HANDLES = "smoke_admin";
+const gw = new mod.BotCampApiGateway({
+  autoSeedPlatform: false,
+  platformDbPath: dbPath,
+});
+try {
+  const health = await gw.dispatch({ method: "GET", path: "/healthz" });
   if (health.status !== 200 || !health.body.db_ok) {
-    throw new Error('Portable bundle /healthz check failed');
+    throw new Error("Portable bundle /healthz check failed");
   }
-  console.log('Portable bundle smoke test OK:', JSON.stringify({ status: health.status, db_ok: health.body.db_ok }));
-"
+  const sw = await gw.dispatch({ method: "GET", path: "/sw.js" });
+  if (sw.status !== 200 || typeof sw.body !== "string" || sw.body.trim().length === 0) {
+    throw new Error(`Portable bundle /sw.js check failed (status=${String(sw.status)})`);
+  }
+  const manifest = await gw.dispatch({ method: "GET", path: "/manifest.webmanifest" });
+  if (manifest.status !== 200 || typeof manifest.body !== "string" || manifest.body.trim().length === 0) {
+    throw new Error(`Portable bundle /manifest.webmanifest check failed (status=${String(manifest.status)})`);
+  }
+  if (typeof gw.platformStore.backupBundleToDirAsync !== "function") {
+    throw new Error("Portable bundle missing async backupBundleToDirAsync Worker method");
+  }
+  const reg = await gw.dispatch({
+    method: "POST",
+    path: "/v1/platform/auth/register",
+    headers: { "content-type": "application/json" },
+    body: {
+      handle: "smoke_admin",
+      display_name: "Smoke Admin",
+      password: "smoke-password-123",
+    },
+  });
+  if (reg.status !== 200 && reg.status !== 201) {
+    throw new Error(`Portable bundle register failed (status=${String(reg.status)})`);
+  }
+  let asyncCalls = 0;
+  let syncCalls = 0;
+  const origAsync = gw.platformStore.backupBundleToDirAsync.bind(gw.platformStore);
+  const origSync = gw.platformStore.backupBundleToDir.bind(gw.platformStore);
+  gw.platformStore.backupBundleToDirAsync = async (dir) => {
+    asyncCalls += 1;
+    return origAsync(dir);
+  };
+  gw.platformStore.backupBundleToDir = (dir) => {
+    syncCalls += 1;
+    return origSync(dir);
+  };
+  const backupRes = await gw.dispatch({
+    method: "POST",
+    path: "/v1/platform/admin/backup",
+    headers: {
+      authorization: `Bearer ${reg.body.session_token}`,
+      "content-type": "application/json",
+    },
+    isLoopbackRequest: true,
+    body: {},
+  });
+  if (backupRes.status !== 201 || asyncCalls !== 1 || syncCalls !== 0) {
+    throw new Error(
+      `Portable bundle /v1/platform/admin/backup failed (status=${String(backupRes.status)}, asyncCalls=${String(asyncCalls)}, syncCalls=${String(syncCalls)})`,
+    );
+  }
+  const verified = mod.PlatformStore.verifyBackupBundleDir(backupRes.body.backup_dir);
+  if (!verified.ok) {
+    throw new Error("Portable bundle backup verification failed");
+  }
+  console.log(
+    "Portable bundle smoke test OK:",
+    JSON.stringify({
+      status: health.status,
+      db_ok: health.body.db_ok,
+      sw_status: sw.status,
+      manifest_status: manifest.status,
+      backup_status: backupRes.status,
+      backup_worker_calls: asyncCalls,
+    }),
+  );
+} finally {
+  gw.close();
+  if (prevBackupDir === undefined) {
+    delete process.env.BOTCAMP_BACKUP_DIR;
+  } else {
+    process.env.BOTCAMP_BACKUP_DIR = prevBackupDir;
+  }
+  if (prevAdminHandles === undefined) {
+    delete process.env.BOTCAMP_ADMIN_HANDLES;
+  } else {
+    process.env.BOTCAMP_ADMIN_HANDLES = prevAdminHandles;
+  }
+  fs.rmSync(smokeTmp, { recursive: true, force: true });
+}
+NODE_SMOKE
+BUNDLE_DIR_ENV="$BUNDLE_DIR" node --input-type=commonjs -e '
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+(async () => {
+  const apiEntryUrl = pathToFileURL(
+    path.join(process.env.BUNDLE_DIR_ENV, "services", "api", "dist", "index.js"),
+  ).href;
+  const mod = await import(apiEntryUrl);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bc-portable-cjs-smoke-"));
+  const gw = new mod.BotCampApiGateway({
+    autoSeedPlatform: false,
+    platformDbPath: path.join(tmp, "platform.sqlite"),
+  });
+  try {
+    const outDir = path.join(tmp, "backup-cjs");
+    const manifest = await gw.platformStore.backupBundleToDirAsync(outDir);
+    if (!manifest || !manifest.complete) {
+      throw new Error("CJS-host backup Worker returned incomplete manifest");
+    }
+    const verified = mod.PlatformStore.verifyBackupBundleDir(outDir);
+    if (!verified.ok) {
+      throw new Error("CJS-host backup bundle verification failed");
+    }
+  } finally {
+    gw.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'
 
 echo "==> [4/4] Archiving $TARBALL_FILENAME and updating SHA256SUMS.txt..."
 tar -czf "$TARBALL_PATH" -C "$STAGE_ROOT" "$BUNDLE_BASENAME"

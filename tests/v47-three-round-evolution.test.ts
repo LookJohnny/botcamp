@@ -683,7 +683,7 @@ describe("v1.2 -> v1.4 Three-Round 20-Subagent Evolution & Scale Acceptance", ()
       expectRawText: true,
     });
     expect(swRes.status).toBe(200);
-    expect(swRes.rawText).toContain("botcamp-app-shell-v1.4.0");
+    expect(swRes.rawText).toContain("botcamp-app-shell-v1.5.0");
 
     const metricsRes = await reqHttp(nodeA.server, "GET", "/metrics", {
       expectRawText: true,

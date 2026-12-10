@@ -1,8 +1,16 @@
-/* global self, caches, fetch, URL, Response */
+/* global self, caches, fetch, URL, Response, AbortController, setTimeout, clearTimeout */
 
-const CACHE_NAME = "botcamp-app-shell-v1.4.0";
+const CACHE_BUILD_REVISION = /* __BOTCAMP_SW_BUILD_REV__ */ "";
+const CACHE_NAME = CACHE_BUILD_REVISION
+  ? `botcamp-app-shell-v1.5.0-${CACHE_BUILD_REVISION}`
+  : "botcamp-app-shell-v1.5.0";
 const CACHE_PREFIX = "botcamp-app-shell-";
-const PRECACHE_URLS = ["/", "/index.html", "/manifest.webmanifest"];
+const CORE_SHELL_URLS = ["/", "/index.html", "/manifest.webmanifest"];
+const BUILT_ASSET_URLS = /* __BOTCAMP_PRECACHE_ASSETS__ */ [];
+const PRECACHE_URLS = Array.from(
+  new Set([...CORE_SHELL_URLS, ...BUILT_ASSET_URLS]),
+);
+const NAVIGATION_TIMEOUT_MS = 4500;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -18,11 +26,19 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
       const keys = await caches.keys();
-      await Promise.all(
-        keys
-          .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
-          .map((key) => caches.delete(key)),
+      const staleShellCaches = keys.filter(
+        (key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME,
       );
+      const openClients =
+        self.clients && typeof self.clients.matchAll === "function"
+          ? await self.clients.matchAll({ type: "window" })
+          : [];
+      // Retain at most the single most-recent prior shell cache while older window tabs remain open
+      const cachesToDelete =
+        openClients.length > 0 && staleShellCaches.length > 0
+          ? staleShellCaches.slice(0, -1)
+          : staleShellCaches;
+      await Promise.all(cachesToDelete.map((key) => caches.delete(key)));
       await self.clients.claim();
     })(),
   );
@@ -50,6 +66,43 @@ function hasBypassRequestHeaders(headers) {
     }
   }
   return false;
+}
+
+async function fetchNavigationWithTimeout(request, timeoutMs) {
+  const controller =
+    typeof AbortController === "function" ? new AbortController() : null;
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      if (controller) {
+        controller.abort();
+      }
+      reject(new Error("sw-navigation-timeout"));
+    }, timeoutMs);
+  });
+
+  try {
+    const fetchPromise = controller
+      ? fetch(request, { signal: controller.signal })
+      : fetch(request);
+    return await Promise.race([fetchPromise, timeoutPromise]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
+async function matchCachedAppShell(request) {
+  const cache = await caches.open(CACHE_NAME);
+  return (
+    (await cache.match("/index.html")) ||
+    (await cache.match("/")) ||
+    (await cache.match(request)) ||
+    (typeof caches.match === "function"
+      ? (await caches.match("/index.html")) || (await caches.match("/"))
+      : undefined)
+  );
 }
 
 self.addEventListener("fetch", (event) => {
@@ -88,7 +141,10 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       (async () => {
         try {
-          const networkResponse = await fetch(request);
+          const networkResponse = await fetchNavigationWithTimeout(
+            request,
+            NAVIGATION_TIMEOUT_MS,
+          );
           if (networkResponse && networkResponse.status === 200) {
             const cache = await caches.open(CACHE_NAME);
             const copyIndex = networkResponse.clone();
@@ -97,22 +153,32 @@ self.addEventListener("fetch", (event) => {
               cache.put("/index.html", copyIndex),
               cache.put("/", copyRoot),
             ]);
+            return networkResponse;
           }
-          return networkResponse;
+          if (!networkResponse || networkResponse.status >= 500) {
+            const cached = await matchCachedAppShell(request);
+            if (cached) {
+              return cached;
+            }
+            if (networkResponse) {
+              return networkResponse;
+            }
+          }
+          if (networkResponse) {
+            return networkResponse;
+          }
         } catch {
-          const cache = await caches.open(CACHE_NAME);
-          const cached =
-            (await cache.match("/index.html")) ||
-            (await cache.match("/")) ||
-            (await cache.match(request));
-          if (cached) {
-            return cached;
-          }
-          return new Response("Offline", {
-            status: 503,
-            headers: { "content-type": "text/plain; charset=utf-8" },
-          });
+          // Network failure or 4500 ms timeout -> fall back to cached app shell below
         }
+
+        const cached = await matchCachedAppShell(request);
+        if (cached) {
+          return cached;
+        }
+        return new Response("Offline", {
+          status: 503,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
       })(),
     );
     return;
@@ -122,7 +188,11 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       (async () => {
         const cache = await caches.open(CACHE_NAME);
-        const cached = await cache.match(request);
+        const cached =
+          (await cache.match(request)) ||
+          (typeof caches.match === "function"
+            ? await caches.match(request)
+            : undefined);
         if (cached) {
           return cached;
         }

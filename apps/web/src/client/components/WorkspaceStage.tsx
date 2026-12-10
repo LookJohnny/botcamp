@@ -94,8 +94,34 @@ export interface WorkspaceStageProps {
   readonly onNotifyToast?: ((msg: string) => void) | undefined;
 }
 
+const PURE_NEGATIVE_NUMBER_RE = /^-[0-9]+(?:\.[0-9]+)?$/;
+
+function isSpreadsheetFormulaDanger(raw: string): boolean {
+  if (raw.length === 0) return false;
+  if (raw.startsWith("\t") || raw.startsWith("\r")) {
+    return true;
+  }
+  const strippedLeading = raw.replace(/^[\t\r\n\v\f ]+/, "");
+  if (strippedLeading.length === 0) return false;
+  const first = strippedLeading[0];
+  if (
+    first === "=" ||
+    first === "+" ||
+    first === "@" ||
+    first === "\t" ||
+    first === "\r"
+  ) {
+    return true;
+  }
+  if (first === "-") {
+    return !PURE_NEGATIVE_NUMBER_RE.test(raw);
+  }
+  return false;
+}
+
 export function escapeScreeningCsvCell(raw: string): string {
-  const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const guarded = isSpreadsheetFormulaDanger(raw) ? `'${raw}` : raw;
+  const normalized = guarded.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   if (/[",\n]/.test(normalized)) {
     return `"${normalized.replace(/"/g, '""')}"`;
   }
@@ -212,16 +238,16 @@ export function WorkspaceStage({
   const [coachingFeedbackBySession, setCoachingFeedbackBySession] = useState<
     Record<string, { readonly kind: "ok" | "err"; readonly text: string }>
   >({});
-  const [rolePerspective, setRolePerspective] = useState<"host" | "applicant">(
-    "host",
-  );
+  const [rolePerspective, setRolePerspective] = useState<
+    "host" | "applicant" | null
+  >(null);
   const [screeningSort, setScreeningSort] = useState<"latest" | "score_desc">(
     "latest",
   );
 
   // Reset screening perspective & open drawers whenever the signed-in account switches
   useEffect(() => {
-    setRolePerspective("host");
+    setRolePerspective(null);
     setScreeningSort("latest");
     setDeclineConfirmSessionId(null);
     setPitfallOpenSessionId(null);
@@ -282,12 +308,22 @@ export function WorkspaceStage({
   const applicantSessions = screeningSessions.filter((s) =>
     Boolean(me && s.applicant.handle === me.handle && s.host.handle !== me.handle),
   );
+
+  useEffect(() => {
+    if (rolePerspective !== null) return;
+    if (hostSessions.length === 0 && applicantSessions.length === 0) return;
+    setRolePerspective(
+      hostSessions.length === 0 && applicantSessions.length > 0
+        ? "applicant"
+        : "host",
+    );
+  }, [rolePerspective, hostSessions.length, applicantSessions.length]);
+
   const effectivePerspective: "host" | "applicant" =
-    rolePerspective === "host" &&
-    hostSessions.length === 0 &&
-    applicantSessions.length > 0
+    rolePerspective ??
+    (hostSessions.length === 0 && applicantSessions.length > 0
       ? "applicant"
-      : rolePerspective;
+      : "host");
   const scopedSessions =
     effectivePerspective === "host" ? hostSessions : applicantSessions;
 
@@ -1387,10 +1423,24 @@ export function WorkspaceStage({
                       <button
                         type="button"
                         className="bc-btn sm amber"
-                        onClick={() => onPublishTaskToFeed(task.task_id)}
+                        data-testid="workspace-publish-feed-btn"
+                        disabled={task.status !== "accepted"}
+                        title={
+                          task.status !== "accepted"
+                            ? "请先点击「确认采用」验收后再发布"
+                            : "将已验收成果一键发布到动态广场"
+                        }
+                        onClick={() => {
+                          if (task.status !== "accepted") return;
+                          onPublishTaskToFeed(task.task_id);
+                        }}
                       >
                         <Megaphone size={14} />
-                        <span>一键发布成果到广场</span>
+                        <span>
+                          {task.status === "accepted"
+                            ? "一键发布成果到广场"
+                            : "请先点击「确认采用」验收后再发布"}
+                        </span>
                       </button>
                     ) : null}
 

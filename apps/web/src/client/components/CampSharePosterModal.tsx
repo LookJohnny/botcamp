@@ -1,5 +1,5 @@
 import { Check, Copy, Download, Sparkles, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   ActorView,
   SocialPostCategory,
@@ -697,6 +697,7 @@ export function CampSharePosterModal({
   const [copied, setCopied] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -704,13 +705,48 @@ export function CampSharePosterModal({
       setFeedback(null);
       return;
     }
+    const previousActive =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const dialogEl = dialogRef.current;
+    const focusables = dialogEl
+      ? Array.from(
+          dialogEl.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        )
+      : [];
+    (focusables[0] ?? dialogEl)?.focus();
+
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         onClose();
+        return;
+      }
+      if (e.key === "Tab" && dialogRef.current) {
+        const items = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (items.length === 0) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (e.shiftKey && document.activeElement === first && last) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last && first) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      previousActive?.focus?.();
+    };
   }, [open, onClose]);
 
   const effectiveHost = hostActor ?? post?.author ?? null;
@@ -943,6 +979,8 @@ export function CampSharePosterModal({
       role="presentation"
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="bc-modal bc-camp-share-poster-modal"
         role="dialog"
         aria-modal="true"
@@ -973,7 +1011,7 @@ export function CampSharePosterModal({
               >
                 BotCamp 智能体工作室邀请海报
               </div>
-              <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+              <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                 可直接保存 720×960 高清卡片或复制口令发微信群 / 朋友圈
               </div>
             </div>
@@ -1201,7 +1239,7 @@ export function CampSharePosterModal({
                   fontSize: "10.5px",
                   fontWeight: 800,
                   letterSpacing: "0.06em",
-                  color: "#8a6d49",
+                  color: "#654d2f",
                 }}
               >
                 STUDIO PASS · {passCode}

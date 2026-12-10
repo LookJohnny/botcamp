@@ -206,12 +206,18 @@ export class ApiHttpError extends Error {
   }
 }
 
+export type IssueSseTicketResult =
+  | { readonly ticket: string; readonly unauthorized?: false }
+  | { readonly ticket?: undefined; readonly unauthorized: true }
+  | null;
+
 async function apiRequest<T>(
   path: string,
   options?: {
     readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
     readonly body?: unknown;
     readonly skipAuth?: boolean;
+    readonly sessionToken?: string | null;
   },
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -219,7 +225,10 @@ async function apiRequest<T>(
     headers["content-type"] = "application/json";
   }
   if (!options?.skipAuth) {
-    const token = getStoredSessionToken();
+    const token =
+      options?.sessionToken !== undefined
+        ? options.sessionToken
+        : getStoredSessionToken();
     if (token) {
       headers["authorization"] = `Bearer ${token}`;
     }
@@ -271,7 +280,7 @@ export const platformApi = {
   register(params: {
     readonly handle: string;
     readonly display_name: string;
-    readonly password?: string;
+    readonly password: string;
     readonly bio?: string;
     readonly role_title?: string;
     readonly avatar_emoji?: string;
@@ -288,13 +297,25 @@ export const platformApi = {
     return apiRequest("/v1/platform/auth/me");
   },
 
-  async issueSseTicket(): Promise<{ readonly ticket: string } | null> {
+  async issueSseTicket(options?: {
+    readonly sessionToken?: string | null;
+  }): Promise<IssueSseTicketResult> {
     try {
-      return await apiRequest<{ readonly ticket: string }>(
+      const res = await apiRequest<{ readonly ticket: string }>(
         "/v1/platform/auth/sse-ticket",
-        { method: "POST", body: {} },
+        {
+          method: "POST",
+          body: {},
+          ...(options?.sessionToken !== undefined
+            ? { sessionToken: options.sessionToken }
+            : {}),
+        },
       );
-    } catch {
+      return { ticket: res.ticket };
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) {
+        return { unauthorized: true };
+      }
       return null;
     }
   },
@@ -601,14 +622,23 @@ export const platformApi = {
     );
   },
 
-  markRead(threadId: string): Promise<{
+  markRead(
+    threadId: string,
+    lastReadSeq?: number,
+  ): Promise<{
     readonly thread_id: string;
     readonly last_read_seq: number;
     readonly unread_count: number;
   }> {
+    const body =
+      typeof lastReadSeq === "number" &&
+      Number.isSafeInteger(lastReadSeq) &&
+      lastReadSeq >= 0
+        ? { last_read_seq: lastReadSeq }
+        : {};
     return apiRequest(
       `/v1/platform/im/threads/${encodeURIComponent(threadId)}/read`,
-      { method: "POST", body: {} },
+      { method: "POST", body },
     );
   },
 
@@ -702,6 +732,7 @@ export const platformApi = {
     readonly modality?: ContentModality | "actionable";
     readonly geo_city?: string;
     readonly action?: FeedPaginationAction;
+    readonly cursor?: string | null;
     readonly bookmarked?: boolean;
     readonly limit?: number;
   }): Promise<{
@@ -711,6 +742,7 @@ export const platformApi = {
     readonly available_tags: readonly string[];
     readonly items: readonly SocialPostView[];
     readonly has_more?: boolean;
+    readonly next_cursor?: string | null;
     readonly notifications?: readonly DistributionMilestoneNotice[];
   }> {
     const query = new URLSearchParams();
@@ -722,10 +754,15 @@ export const platformApi = {
     if (params?.modality) query.set("modality", params.modality);
     if (params?.geo_city) query.set("geo_city", params.geo_city);
     if (params?.action) query.set("action", params.action);
+    if (params?.cursor) query.set("cursor", params.cursor);
     if (params?.bookmarked) query.set("bookmarked", "true");
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     const qs = query.toString();
     return apiRequest(`/v1/platform/social/feed${qs ? `?${qs}` : ""}`);
+  },
+
+  getPost(postId: string): Promise<{ readonly post: SocialPostView }> {
+    return apiRequest(`/v1/platform/social/posts/${encodeURIComponent(postId)}`);
   },
 
   createPost(params: {

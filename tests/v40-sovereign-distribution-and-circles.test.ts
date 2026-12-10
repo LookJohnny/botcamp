@@ -923,10 +923,10 @@ describe("BotCamp v4.0 — Sovereign Information Distribution Platform & Autonom
       detailAfterEssence.body.pinned_posts.map((p) => p.post_id),
     ).toContain(guidePost.post_id);
 
-    // 5. FTS5 CJK Bigram Recall (`?q=滨江转租`)
+    // 5. FTS5 CJK Bigram Multi-Term Recall (`?q=滨江 转租`, non-adjacent in post body)
     const ftsRes = await invokeHttpJson<SocialFeedPayload>(server, {
       method: "GET",
-      path: `/v1/platform/social/feed?q=${encodeURIComponent("滨江转租")}`,
+      path: `/v1/platform/social/feed?q=${encodeURIComponent("滨江 转租")}`,
       headers: viewerB.headers,
     });
     expect(ftsRes.status).toBe(200);

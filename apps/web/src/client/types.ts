@@ -516,6 +516,7 @@ export interface WorkspaceTaskRevisionSnapshot {
   readonly summary: string;
   readonly artifacts: readonly WorkspaceArtifact[];
   readonly variant_candidates?: readonly DeliverableVariantCandidate[];
+  readonly selected_variant_id?: string | null;
   readonly updated_at: string;
 }
 
@@ -572,6 +573,7 @@ export interface MessageView {
   readonly forwarded_post: ForwardedPostPreview | null;
   readonly forwarded_post_id?: string | null;
   readonly forwarded_post_deleted?: boolean;
+  readonly forwarded_post_removed?: boolean;
   readonly forwarded_message?: ForwardedMessagePreview | null;
   readonly mentions: readonly string[];
   readonly commands: readonly ParsedSlashCommand[];
@@ -751,6 +753,31 @@ export interface PlatformRealtimeEvent<T = Record<string, unknown>> {
   readonly actor_handle: string | null;
   readonly payload: T;
 }
+
+export interface SocialPostPublicEditPatch {
+  readonly title?: string;
+  readonly body?: string;
+  readonly tags?: readonly string[];
+  readonly edited_at?: string | null;
+  readonly updated_at?: string;
+  readonly distribution?: PostDistributionMeta | null;
+}
+
+export type SocialPostUpdatedEventPayload =
+  | {
+      readonly post_id: string;
+      readonly update_kind: "removed" | "deleted";
+    }
+  | {
+      readonly post_id?: string;
+      readonly update_kind?: "edited";
+      readonly post?: SocialPostView;
+      readonly title?: string;
+      readonly body?: string;
+      readonly tags?: readonly string[];
+      readonly edited_at?: string | null;
+      readonly distribution?: PostDistributionMeta | null;
+    };
 
 export type DrawerState =
   | { readonly kind: "closed" }
@@ -1497,6 +1524,8 @@ export interface PostDistributionMeta {
   readonly consumed_count: number;
   readonly high_value_count: number;
   readonly circle_admission?: "admitted" | "steward_filtered";
+  readonly steward_status?: "admitted" | "steward_filtered";
+  readonly steward_reason_zh?: string | null;
 }
 
 export interface CircleSummaryView {

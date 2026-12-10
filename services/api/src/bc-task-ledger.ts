@@ -337,6 +337,68 @@ export interface BcIdempotentResult<T = unknown> {
   readonly headers: Readonly<Record<string, string>>;
 }
 
+const BILLING_MICRO_UNIT_SCALE = 1_000_000;
+const BILLING_MICRO_UNIT_SCALE_BIG = 1_000_000n;
+const MAX_SINGLE_BILLING_UNITS = 1_000_000_000;
+const MAX_CUMULATIVE_BILLING_UNITS = 1_000_000_000_000;
+const MAX_CUMULATIVE_BILLING_MICRO = 1_000_000_000_000_000_000n;
+
+function toBillingMicroUnits(
+  value: number,
+  fieldName: string,
+  maxUnits: number = MAX_SINGLE_BILLING_UNITS,
+): bigint {
+  if (!Number.isFinite(value) || value < 0 || value > maxUnits) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": must be a finite number between 0 and ${String(maxUnits)}.`,
+    );
+  }
+  if (value <= MAX_SINGLE_BILLING_UNITS) {
+    return BigInt(Math.round(value * BILLING_MICRO_UNIT_SCALE));
+  }
+  // Exact decimal conversion for values in (1e9, 1e12] without float multiplication overflow
+  const fixed = value.toFixed(6);
+  const [wholePart = "0", fracPart = "000000"] = fixed.split(".");
+  return BigInt(wholePart) * BILLING_MICRO_UNIT_SCALE_BIG + BigInt(fracPart.padEnd(6, "0").slice(0, 6));
+}
+
+function fromBillingMicroUnits(micro: bigint): number {
+  const clamped = micro < 0n ? 0n : micro;
+  const whole = clamped / BILLING_MICRO_UNIT_SCALE_BIG;
+  const frac = clamped % BILLING_MICRO_UNIT_SCALE_BIG;
+  if (frac === 0n) {
+    return Number(whole);
+  }
+  return Number(`${whole.toString()}.${frac.toString().padStart(6, "0")}`);
+}
+
+function parseStoredMicroUnits(
+  microText: string | null | undefined,
+  fallbackFloat: number | null | undefined,
+): bigint | null {
+  if (typeof microText === "string" && /^\d+$/.test(microText.trim())) {
+    return BigInt(microText.trim());
+  }
+  if (
+    typeof fallbackFloat === "number" &&
+    Number.isFinite(fallbackFloat) &&
+    fallbackFloat >= 0
+  ) {
+    if (fallbackFloat > MAX_CUMULATIVE_BILLING_UNITS) {
+      return MAX_CUMULATIVE_BILLING_MICRO;
+    }
+    if (fallbackFloat <= MAX_SINGLE_BILLING_UNITS) {
+      return BigInt(Math.round(fallbackFloat * BILLING_MICRO_UNIT_SCALE));
+    }
+    const fixed = fallbackFloat.toFixed(6);
+    const [wholePart = "0", fracPart = "000000"] = fixed.split(".");
+    return BigInt(wholePart) * BILLING_MICRO_UNIT_SCALE_BIG + BigInt(fracPart.padEnd(6, "0").slice(0, 6));
+  }
+  return null;
+}
+
 interface BillingAccountRow {
   readonly billing_account_id: string;
   readonly account_kind: BcResourceDomain;
@@ -346,6 +408,8 @@ interface BillingAccountRow {
   readonly status: BcBillingAccountStatus;
   readonly quota_limit_units: number | null;
   readonly used_units: number;
+  readonly quota_limit_micro_text?: string | null;
+  readonly used_micro_text?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -695,6 +759,8 @@ export class BcTaskLedger {
         status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'quota_exhausted')),
         quota_limit_units REAL DEFAULT NULL,
         used_units REAL NOT NULL DEFAULT 0,
+        quota_limit_micro_text TEXT DEFAULT NULL,
+        used_micro_text TEXT DEFAULT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -891,6 +957,68 @@ export class BcTaskLedger {
       );
       CREATE INDEX IF NOT EXISTS idx_bc_idempotency_expires ON bc_idempotency_keys(expires_at);
     `);
+
+    const billingCols = new Set(
+      (
+        this.db
+          .prepare("PRAGMA table_info(bc_billing_accounts)")
+          .all() as { readonly name: string }[]
+      ).map((c) => c.name),
+    );
+    if (!billingCols.has("quota_limit_micro_text")) {
+      this.db.exec(
+        "ALTER TABLE bc_billing_accounts ADD COLUMN quota_limit_micro_text TEXT DEFAULT NULL;",
+      );
+    }
+    if (!billingCols.has("used_micro_text")) {
+      this.db.exec(
+        "ALTER TABLE bc_billing_accounts ADD COLUMN used_micro_text TEXT DEFAULT NULL;",
+      );
+    }
+    const legacyAccounts = this.db
+      .prepare(
+        `SELECT billing_account_id, status, quota_limit_units, used_units, quota_limit_micro_text, used_micro_text
+         FROM bc_billing_accounts
+         WHERE used_micro_text IS NULL
+            OR (quota_limit_units IS NOT NULL AND quota_limit_micro_text IS NULL)`,
+      )
+      .all() as unknown as BillingAccountRow[];
+    if (legacyAccounts.length > 0) {
+      const updStmt = this.db.prepare(
+        `UPDATE bc_billing_accounts
+         SET quota_limit_units = ?,
+             used_units = ?,
+             quota_limit_micro_text = ?,
+             used_micro_text = ?,
+             status = ?
+         WHERE billing_account_id = ?`,
+      );
+      for (const acct of legacyAccounts) {
+        const usedMicro =
+          parseStoredMicroUnits(acct.used_micro_text, acct.used_units) ?? 0n;
+        const limitMicro =
+          acct.quota_limit_units !== null || acct.quota_limit_micro_text != null
+            ? parseStoredMicroUnits(
+                acct.quota_limit_micro_text,
+                acct.quota_limit_units,
+              )
+            : null;
+        const nextStatus: BcBillingAccountStatus =
+          acct.status === "active" &&
+          limitMicro !== null &&
+          usedMicro >= limitMicro
+            ? "quota_exhausted"
+            : acct.status;
+        updStmt.run(
+          limitMicro !== null ? fromBillingMicroUnits(limitMicro) : null,
+          fromBillingMicroUnits(usedMicro),
+          limitMicro !== null ? limitMicro.toString() : null,
+          usedMicro.toString(),
+          nextStatus,
+          acct.billing_account_id,
+        );
+      }
+    }
   }
 
   // ─── Durable Concurrency-Safe Idempotency Engine (`bc_idempotency_keys`) ───
@@ -1102,6 +1230,31 @@ export class BcTaskLedger {
     }
   }
 
+  /**
+   * Batch-deletes expired rows from `bc_idempotency_keys` (`r07_c` #3).
+   */
+  pruneExpiredIdempotencyKeys(params?: {
+    readonly nowMs?: number;
+    readonly batchLimit?: number;
+  }): number {
+    const nowIso = new Date(params?.nowMs ?? Date.now()).toISOString();
+    const limit = Math.max(
+      1,
+      Math.min(5_000, Math.trunc(params?.batchLimit ?? 500)),
+    );
+    const res = this.db
+      .prepare(
+        `DELETE FROM bc_idempotency_keys
+         WHERE rowid IN (
+           SELECT rowid FROM bc_idempotency_keys
+           WHERE expires_at <= ?
+           LIMIT ?
+         )`,
+      )
+      .run(nowIso, limit);
+    return Number(res.changes ?? 0);
+  }
+
   // ─── Personal Device Ownership Registry (`bc_personal_devices`) ───────────
 
   registerPersonalDevice(params: {
@@ -1166,6 +1319,12 @@ export class BcTaskLedger {
   // ─── Billing Accounts & Explicit Payer Authorization (`BC05`) ─────────────
 
   private mapBillingAccountRow(row: BillingAccountRow): BcBillingAccountView {
+    const usedMicro =
+      parseStoredMicroUnits(row.used_micro_text, row.used_units) ?? 0n;
+    const limitMicro =
+      row.quota_limit_micro_text != null || row.quota_limit_units !== null
+        ? parseStoredMicroUnits(row.quota_limit_micro_text, row.quota_limit_units)
+        : null;
     return Object.freeze({
       billing_account_id: row.billing_account_id,
       account_kind: row.account_kind,
@@ -1173,8 +1332,9 @@ export class BcTaskLedger {
       owner_actor_id: row.owner_actor_id,
       display_name: row.display_name,
       status: row.status,
-      quota_limit_units: row.quota_limit_units,
-      used_units: row.used_units,
+      quota_limit_units:
+        limitMicro !== null ? fromBillingMicroUnits(limitMicro) : null,
+      used_units: fromBillingMicroUnits(usedMicro),
       created_at: row.created_at,
       updated_at: row.updated_at,
     });
@@ -1240,18 +1400,25 @@ export class BcTaskLedger {
       `bill_${params.accountKind}_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const nowIso = new Date().toISOString();
     const status: BcBillingAccountStatus = params.status ?? "active";
-    const quotaLimit =
+    const quotaLimitMicro =
       params.quotaLimitUnits !== undefined && params.quotaLimitUnits !== null
-        ? Math.max(0, params.quotaLimitUnits)
+        ? toBillingMicroUnits(
+            params.quotaLimitUnits,
+            "quota_limit_units",
+            MAX_CUMULATIVE_BILLING_UNITS,
+          )
         : null;
+    const quotaLimit =
+      quotaLimitMicro !== null ? fromBillingMicroUnits(quotaLimitMicro) : null;
 
     return this.runInTransaction(() => {
       this.db
         .prepare(
           `INSERT INTO bc_billing_accounts (
              billing_account_id, account_kind, domain_space_id, owner_actor_id,
-             display_name, status, quota_limit_units, used_units, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+             display_name, status, quota_limit_units, used_units,
+             quota_limit_micro_text, used_micro_text, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, '0', ?, ?)`,
         )
         .run(
           billingAccountId,
@@ -1261,6 +1428,7 @@ export class BcTaskLedger {
           displayName,
           status,
           quotaLimit,
+          quotaLimitMicro !== null ? quotaLimitMicro.toString() : null,
           nowIso,
           nowIso,
         );
@@ -1457,23 +1625,58 @@ export class BcTaskLedger {
         "Only the billing account owner can update quota or account status.",
       );
     }
-    const nextStatus = params.status ?? acct.status;
-    const nextLimit =
+    const nextLimitMicro =
       params.quotaLimitUnits !== undefined
-        ? params.quotaLimitUnits
-        : acct.quota_limit_units;
-    const nextUsed =
+        ? params.quotaLimitUnits === null
+          ? null
+          : toBillingMicroUnits(
+              params.quotaLimitUnits,
+              "quota_limit_units",
+              MAX_CUMULATIVE_BILLING_UNITS,
+            )
+        : parseStoredMicroUnits(
+            acct.quota_limit_micro_text,
+            acct.quota_limit_units,
+          );
+    const nextUsedMicro =
       params.usedUnits !== undefined
-        ? Math.max(0, params.usedUnits)
-        : acct.used_units;
+        ? toBillingMicroUnits(
+            params.usedUnits,
+            "used_units",
+            MAX_CUMULATIVE_BILLING_UNITS,
+          )
+        : (parseStoredMicroUnits(acct.used_micro_text, acct.used_units) ?? 0n);
+    const nextStatus =
+      params.status ??
+      (acct.status === "active" &&
+      nextLimitMicro !== null &&
+      nextUsedMicro >= nextLimitMicro
+        ? "quota_exhausted"
+        : acct.status);
+    const nextLimit =
+      nextLimitMicro !== null ? fromBillingMicroUnits(nextLimitMicro) : null;
+    const nextUsed = fromBillingMicroUnits(nextUsedMicro);
     const nowIso = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE bc_billing_accounts
-         SET status = ?, quota_limit_units = ?, used_units = ?, updated_at = ?
+         SET status = ?,
+             quota_limit_units = ?,
+             used_units = ?,
+             quota_limit_micro_text = ?,
+             used_micro_text = ?,
+             updated_at = ?
          WHERE billing_account_id = ?`,
       )
-      .run(nextStatus, nextLimit, nextUsed, nowIso, params.billingAccountId);
+      .run(
+        nextStatus,
+        nextLimit,
+        nextUsed,
+        nextLimitMicro !== null ? nextLimitMicro.toString() : null,
+        nextUsedMicro.toString(),
+        nowIso,
+        params.billingAccountId,
+      );
     const updated = this.db
       .prepare("SELECT * FROM bc_billing_accounts WHERE billing_account_id = ?")
       .get(params.billingAccountId) as unknown as BillingAccountRow;
@@ -1657,11 +1860,20 @@ export class BcTaskLedger {
       );
     }
 
+    const acctUsedMicro =
+      parseStoredMicroUnits(acct.used_micro_text, acct.used_units) ?? 0n;
+    const acctLimitMicro =
+      acct.quota_limit_micro_text != null || acct.quota_limit_units !== null
+        ? parseStoredMicroUnits(
+            acct.quota_limit_micro_text,
+            acct.quota_limit_units,
+          )
+        : null;
+
     if (
       params.checkQuota !== false &&
       (acct.status === "quota_exhausted" ||
-        (acct.quota_limit_units !== null &&
-          acct.used_units >= acct.quota_limit_units))
+        (acctLimitMicro !== null && acctUsedMicro >= acctLimitMicro))
     ) {
       throw new BcLedgerError(
         BC_LEDGER_ERROR_CODES.QUOTA_EXHAUSTED,
@@ -1671,8 +1883,11 @@ export class BcTaskLedger {
           details: {
             billing_account_id: billingAccountId,
             status: acct.status,
-            used_units: acct.used_units,
-            quota_limit_units: acct.quota_limit_units,
+            used_units: fromBillingMicroUnits(acctUsedMicro),
+            quota_limit_units:
+              acctLimitMicro !== null
+                ? fromBillingMicroUnits(acctLimitMicro)
+                : null,
             always_allowed_operations: [
               "stop_cancel",
               "revoke_grant",
@@ -4008,13 +4223,12 @@ export class BcTaskLedger {
         'Usage record requires non-empty "metric_name" and "unit".',
       );
     }
-    if (!Number.isFinite(params.quantity) || params.quantity < 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Usage record "quantity" must be a non-negative finite number.',
-      );
-    }
+    const quantityMicro = toBillingMicroUnits(
+      params.quantity,
+      "quantity",
+      MAX_SINGLE_BILLING_UNITS,
+    );
+    const normalizedQuantity = fromBillingMicroUnits(quantityMicro);
 
     const domainSpaceId =
       params.domainSpaceId?.trim() ||
@@ -4068,6 +4282,66 @@ export class BcTaskLedger {
         });
 
         const usage = this.runInTransaction(() => {
+          if (
+            billing.billing_mode === "platform_metered" &&
+            billing.billing_account_id !== null
+          ) {
+            const acctRow = this.db
+              .prepare(
+                "SELECT * FROM bc_billing_accounts WHERE billing_account_id = ?",
+              )
+              .get(billing.billing_account_id) as BillingAccountRow | undefined;
+            if (!acctRow) {
+              throw new BotCampApiError(
+                API_ERROR_CODES.NOT_FOUND,
+                404,
+                `Billing account "${billing.billing_account_id}" not found.`,
+              );
+            }
+            const currentUsedMicro =
+              parseStoredMicroUnits(acctRow.used_micro_text, acctRow.used_units) ??
+              0n;
+            const nextUsedMicro = currentUsedMicro + quantityMicro;
+            if (nextUsedMicro > MAX_CUMULATIVE_BILLING_MICRO) {
+              throw new BotCampApiError(
+                API_ERROR_CODES.VALIDATION_FAILED,
+                400,
+                `Billing account "${billing.billing_account_id}" cumulative usage would exceed maximum safe limit (${String(MAX_CUMULATIVE_BILLING_UNITS)} units).`,
+              );
+            }
+            const quotaLimitMicro =
+              acctRow.quota_limit_micro_text != null ||
+              acctRow.quota_limit_units !== null
+                ? parseStoredMicroUnits(
+                    acctRow.quota_limit_micro_text,
+                    acctRow.quota_limit_units,
+                  )
+                : null;
+            const nextStatus: BcBillingAccountStatus =
+              acctRow.status !== "suspended" &&
+              quotaLimitMicro !== null &&
+              nextUsedMicro >= quotaLimitMicro
+                ? "quota_exhausted"
+                : acctRow.status;
+
+            this.db
+              .prepare(
+                `UPDATE bc_billing_accounts
+                 SET used_units = ?,
+                     used_micro_text = ?,
+                     status = ?,
+                     updated_at = ?
+                 WHERE billing_account_id = ?`,
+              )
+              .run(
+                fromBillingMicroUnits(nextUsedMicro),
+                nextUsedMicro.toString(),
+                nextStatus,
+                nowIso,
+                billing.billing_account_id,
+              );
+          }
+
           this.db
             .prepare(
               `INSERT INTO bc_idempotent_usage_records (
@@ -4090,7 +4364,7 @@ export class BcTaskLedger {
               billing.billing_account_id,
               billing.vendor_cost_visibility,
               metricName,
-              params.quantity,
+              normalizedQuantity,
               unit,
               billing.estimated_platform_fee_cny,
               billing.estimated_total_cost_cny,
@@ -4098,30 +4372,6 @@ export class BcTaskLedger {
               fingerprint,
               nowIso,
             );
-
-          if (
-            billing.billing_mode === "platform_metered" &&
-            billing.billing_account_id !== null
-          ) {
-            this.db
-              .prepare(
-                `UPDATE bc_billing_accounts
-                 SET used_units = used_units + ?,
-                     status = CASE
-                       WHEN quota_limit_units IS NOT NULL AND (used_units + ?) >= quota_limit_units
-                       THEN 'quota_exhausted'
-                       ELSE status
-                     END,
-                     updated_at = ?
-                 WHERE billing_account_id = ?`,
-              )
-              .run(
-                params.quantity,
-                params.quantity,
-                nowIso,
-                billing.billing_account_id,
-              );
-          }
 
           const row = this.db
             .prepare(
@@ -4182,6 +4432,106 @@ export class BcTaskLedger {
         )
         .get(taskId) as { readonly cnt: number }
     ).cnt;
+  }
+
+  syncLedgerTaskFromWorkspaceTask(params: {
+    readonly workspaceTaskId: string;
+    readonly workspaceStatus:
+      | "queued"
+      | "running"
+      | "waiting_approval"
+      | "stop_requested"
+      | "delivered"
+      | "accepted"
+      | "failed"
+      | "stopped"
+      | "verification_required";
+    readonly revision?: number;
+    readonly summary?: string;
+    readonly updatedAt?: string;
+  }): void {
+    const ledgerRow = this.db
+      .prepare(
+        `SELECT task_id, active_attempt_id, revision
+         FROM bc_ledger_tasks
+         WHERE task_id = ? OR workspace_task_id = ?
+         LIMIT 1`,
+      )
+      .get(params.workspaceTaskId, params.workspaceTaskId) as
+      | {
+          readonly task_id: string;
+          readonly active_attempt_id: string | null;
+          readonly revision: number;
+        }
+      | undefined;
+    if (!ledgerRow) {
+      return;
+    }
+
+    const mappedState: BcLedgerTaskState =
+      params.workspaceStatus === "waiting_approval"
+        ? "awaiting_decision"
+        : params.workspaceStatus === "accepted"
+          ? "delivered"
+          : params.workspaceStatus === "stopped"
+            ? "stop_confirmed"
+            : params.workspaceStatus;
+    const stopConfirmed = mappedState === "stop_confirmed" ? 1 : 0;
+    const nowIso = params.updatedAt ?? new Date().toISOString();
+    const nextRevision =
+      typeof params.revision === "number" && params.revision >= 1
+        ? params.revision
+        : ledgerRow.revision;
+    const statusNotice = (params.summary ?? "").slice(0, 600);
+    const isTerminal =
+      mappedState === "delivered" ||
+      mappedState === "failed" ||
+      mappedState === "stop_confirmed";
+
+    this.db
+      .prepare(
+        `UPDATE bc_ledger_tasks
+         SET state = ?,
+             revision = ?,
+             stop_confirmed = ?,
+             status_notice = CASE WHEN ? != '' THEN ? ELSE status_notice END,
+             last_confirmed_at = CASE WHEN ? = 1 THEN ? ELSE last_confirmed_at END,
+             updated_at = ?
+         WHERE task_id = ?`,
+      )
+      .run(
+        mappedState,
+        nextRevision,
+        stopConfirmed,
+        statusNotice,
+        statusNotice,
+        isTerminal ? 1 : 0,
+        nowIso,
+        nowIso,
+        ledgerRow.task_id,
+      );
+
+    if (ledgerRow.active_attempt_id) {
+      this.db
+        .prepare(
+          `UPDATE bc_task_attempts
+           SET state = ?,
+               revision = ?,
+               stop_confirmed = ?,
+               ended_at = CASE WHEN ? = 1 THEN COALESCE(ended_at, ?) ELSE ended_at END,
+               updated_at = ?
+           WHERE attempt_id = ?`,
+        )
+        .run(
+          mappedState,
+          nextRevision,
+          stopConfirmed,
+          isTerminal ? 1 : 0,
+          nowIso,
+          nowIso,
+          ledgerRow.active_attempt_id,
+        );
+    }
   }
 
   countUsageRecordsForActor(actorId: string): number {

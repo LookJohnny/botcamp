@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.4.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.5.0}"
 MODE="cli"
 TARBALL_PATH=""
 CHECKSUM_FILE=""
@@ -10,6 +10,16 @@ BIN_DIR="${BOTCAMP_BIN_DIR:-$HOME/.local/bin}"
 CLOUD_DIR="${BOTCAMP_CLOUD_DIR:-$HOME/botcamp-cloud}"
 CLOUD_DOMAIN="${BOTCAMP_DOMAIN:-:80}"
 CADDY_EMAIL_VAL="${CADDY_EMAIL:-}"
+CLOUD_DOMAIN_EXPLICIT="0"
+CADDY_EMAIL_EXPLICIT="0"
+HTTP_PORT_EXPLICIT="0"
+HTTPS_PORT_EXPLICIT="0"
+CORS_ORIGINS_EXPLICIT="0"
+if [[ "${BOTCAMP_DOMAIN+x}" == "x" ]]; then CLOUD_DOMAIN_EXPLICIT="1"; fi
+if [[ "${CADDY_EMAIL+x}" == "x" ]]; then CADDY_EMAIL_EXPLICIT="1"; fi
+if [[ "${BOTCAMP_HTTP_PORT+x}" == "x" ]]; then HTTP_PORT_EXPLICIT="1"; fi
+if [[ "${BOTCAMP_HTTPS_PORT+x}" == "x" ]]; then HTTPS_PORT_EXPLICIT="1"; fi
+if [[ "${BOTCAMP_CORS_ORIGINS+x}" == "x" ]]; then CORS_ORIGINS_EXPLICIT="1"; fi
 RELEASE_REPO="${BOTCAMP_RELEASE_REPO:-LookJohnny/botcamp}"
 TARBALL_URL="${BOTCAMP_TARBALL_URL:-}"
 DRY_RUN="0"
@@ -43,7 +53,7 @@ General Options:
 
 Examples:
   # Install portable CLI from local build output
-  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.4.0-portable.tar.gz
+  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.5.0-portable.tar.gz
 
   # Deploy 1-command public Cloud Server on a VPS
   bash scripts/install-cloud-or-cli.sh --mode cloud --domain cloud.yourdomain.com --email ops@yourdomain.com
@@ -77,8 +87,8 @@ while [[ $# -gt 0 ]]; do
     --checksums) require_opt_value "$1" "${2-}"; CHECKSUM_FILE="$2"; shift 2 ;;
     --install-dir) require_opt_value "$1" "${2-}"; INSTALL_DIR="$2"; shift 2 ;;
     --bin-dir) require_opt_value "$1" "${2-}"; BIN_DIR="$2"; shift 2 ;;
-    --domain) require_opt_value "$1" "${2-}"; CLOUD_DOMAIN="$2"; shift 2 ;;
-    --email) require_opt_value "$1" "${2-}"; CADDY_EMAIL_VAL="$2"; shift 2 ;;
+    --domain) require_opt_value "$1" "${2-}"; CLOUD_DOMAIN="$2"; CLOUD_DOMAIN_EXPLICIT="1"; shift 2 ;;
+    --email) require_opt_value "$1" "${2-}"; CADDY_EMAIL_VAL="$2"; CADDY_EMAIL_EXPLICIT="1"; shift 2 ;;
     --dir) require_opt_value "$1" "${2-}"; CLOUD_DIR="$2"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift ;;
     -h|--help) print_usage; exit 0 ;;
@@ -102,6 +112,7 @@ compute_sha256_hex() {
 
 TMP_DOWNLOAD_DIR=""
 TMP_STAGING_DIR=""
+TMP_ENV_FILE=""
 cleanup_tmp() {
   if [[ -n "${TMP_DOWNLOAD_DIR:-}" && -d "${TMP_DOWNLOAD_DIR:-}" ]]; then
     rm -rf "$TMP_DOWNLOAD_DIR"
@@ -109,8 +120,108 @@ cleanup_tmp() {
   if [[ -n "${TMP_STAGING_DIR:-}" && -d "${TMP_STAGING_DIR:-}" ]]; then
     rm -rf "$TMP_STAGING_DIR"
   fi
+  if [[ -n "${TMP_ENV_FILE:-}" && -f "${TMP_ENV_FILE:-}" ]]; then
+    rm -f "$TMP_ENV_FILE"
+  fi
 }
 trap cleanup_tmp EXIT
+
+atomic_symlink() {
+  local target="$1"
+  local dest="$2"
+  local dest_dir dest_base tmp_link
+  dest_dir="$(dirname "$dest")"
+  dest_base="$(basename "$dest")"
+  tmp_link="${dest_dir}/.${dest_base}.tmp.$$.${RANDOM}"
+  rm -f "$tmp_link"
+  if command -v node >/dev/null 2>&1; then
+    if node -e '
+      const fs = require("node:fs");
+      const [target, tmpLink, dest] = process.argv.slice(1);
+      fs.symlinkSync(target, tmpLink);
+      fs.renameSync(tmpLink, dest);
+    ' "$target" "$tmp_link" "$dest"; then
+      return 0
+    fi
+    rm -f "$tmp_link"
+    return 1
+  elif command -v python3 >/dev/null 2>&1; then
+    if python3 -c '
+import os, sys
+target, tmp_link, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+os.symlink(target, tmp_link)
+os.rename(tmp_link, dest)
+' "$target" "$tmp_link" "$dest"; then
+      return 0
+    fi
+    rm -f "$tmp_link"
+    return 1
+  else
+    ln -s "$target" "$tmp_link"
+    if mv -Tf "$tmp_link" "$dest" 2>/dev/null || mv -f "$tmp_link" "$dest"; then
+      return 0
+    fi
+    rm -f "$tmp_link"
+    return 1
+  fi
+}
+
+entry_is_protected_user_data() {
+  local entry_path="$1"
+  local name
+  name="$(basename "$entry_path")"
+  if [[ "$name" == ".botcamp-data" ]]; then
+    return 0
+  fi
+  case "$name" in
+    *.sqlite|*.sqlite-wal|*.sqlite-shm|*.sqlite.blobs|*.sqlite3|*.db)
+      return 0
+      ;;
+  esac
+  if [[ -d "$entry_path" && ! -L "$entry_path" ]]; then
+    case "$name" in
+      apps|bin|deploy|node_modules|packages|services)
+        return 1
+        ;;
+    esac
+    if find "$entry_path" -maxdepth 4 \( -name '*.sqlite' -o -name '*.sqlite-wal' -o -name '*.sqlite-shm' -o -name '*.sqlite3' -o -name '*.db' -o -name 'backup-manifest.json' \) -print -quit 2>/dev/null | grep -q .; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+verify_preserved_entry() {
+  local src_path="$1"
+  local dst_path="$2"
+  if [[ ! -e "$dst_path" && ! -L "$dst_path" ]]; then
+    return 1
+  fi
+  if [[ -f "$src_path" && ! -L "$src_path" ]]; then
+    local src_bytes dst_bytes
+    src_bytes="$(wc -c < "$src_path" | tr -d '[:space:]')"
+    dst_bytes="$(wc -c < "$dst_path" | tr -d '[:space:]')"
+    [[ "$src_bytes" == "$dst_bytes" ]]
+    return $?
+  fi
+  if [[ -d "$src_path" && ! -L "$src_path" ]]; then
+    local rel_file
+    while IFS= read -r -d '' rel_file; do
+      local src_f="${src_path}/${rel_file#./}"
+      local dst_f="${dst_path}/${rel_file#./}"
+      if [[ ! -f "$dst_f" ]]; then
+        return 1
+      fi
+      local s_sz d_sz
+      s_sz="$(wc -c < "$src_f" | tr -d '[:space:]')"
+      d_sz="$(wc -c < "$dst_f" | tr -d '[:space:]')"
+      if [[ "$s_sz" != "$d_sz" ]]; then
+        return 1
+      fi
+    done < <(cd "$src_path" && find . -type f -print0)
+  fi
+  return 0
+}
 
 install_cli() {
   assert_no_crlf "VERSION" "$VERSION"
@@ -176,13 +287,31 @@ install_cli() {
   fi
 
   local install_parent install_base
-  install_parent="$(dirname "$INSTALL_DIR")"
   install_base="$(basename "$INSTALL_DIR")"
-  mkdir -p "$install_parent" "$BIN_DIR"
+  if [[ "$install_base" == "." || "$install_base" == ".." ]]; then
+    mkdir -p "$INSTALL_DIR"
+    INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+    if [[ "$INSTALL_DIR" == "/" ]]; then
+      echo "Error: Refusing invalid --install-dir '/'." >&2
+      exit 1
+    fi
+    install_parent="$(dirname "$INSTALL_DIR")"
+    install_base="$(basename "$INSTALL_DIR")"
+  else
+    install_parent="$(dirname "$INSTALL_DIR")"
+    mkdir -p "$install_parent"
+    install_parent="$(cd "$install_parent" && pwd)"
+    INSTALL_DIR="${install_parent}/${install_base}"
+  fi
+  mkdir -p "$BIN_DIR"
+  BIN_DIR="$(cd "$BIN_DIR" && pwd)"
 
-  # Stage into a sibling temporary directory on the same filesystem so we NEVER
-  # wipe an existing installation before verifying the archive & binary!
-  TMP_STAGING_DIR="$(mktemp -d "${install_parent}/.${install_base}.staging.XXXXXX")"
+  # Stage into an isolated versioned release directory on the same filesystem so we NEVER
+  # wipe an existing installation before verifying the archive & binary, and entrypoints
+  # switch via a single atomic POSIX rename(2) with zero ENOENT window.
+  local releases_dir="${install_parent}/.${install_base}.releases"
+  mkdir -p "$releases_dir"
+  TMP_STAGING_DIR="$(mktemp -d "${releases_dir}/rel-${VERSION}.XXXXXX")"
   echo "==> Extracting and verifying BotCamp portable runtime..."
   tar -xzf "$archive_file" --strip-components=1 -C "$TMP_STAGING_DIR"
 
@@ -196,25 +325,127 @@ install_cli() {
     exit 1
   fi
 
+  # Detect and preserve any user data (e.g., .botcamp-data or *.sqlite*) inside existing $INSTALL_DIR
+  local prev_install_real=""
+  local -a preserved_entries=()
+  if [[ -d "$INSTALL_DIR" ]]; then
+    prev_install_real="$(cd -P "$INSTALL_DIR" && pwd)"
+    local child name
+    while IFS= read -r -d '' child; do
+      name="$(basename "$child")"
+      if entry_is_protected_user_data "$child"; then
+        if [[ -e "$TMP_STAGING_DIR/$name" || -L "$TMP_STAGING_DIR/$name" ]]; then
+          rm -rf "$TMP_STAGING_DIR/$name"
+        fi
+        cp -Rp "$child" "$TMP_STAGING_DIR/$name"
+        if ! verify_preserved_entry "$child" "$TMP_STAGING_DIR/$name"; then
+          echo "Error: Failed to verify preserved user data '$name' before upgrade; keeping existing installation untouched." >&2
+          exit 1
+        fi
+        preserved_entries+=("$name")
+      fi
+    done < <(find "$prev_install_real" -mindepth 1 -maxdepth 1 -print0)
+    if [[ ${#preserved_entries[@]} -gt 0 ]]; then
+      echo "==> Preserved user data inside ${INSTALL_DIR}: ${preserved_entries[*]}"
+    fi
+  fi
+
   echo "==> Installing verified BotCamp portable runtime into ${INSTALL_DIR}..."
+  local new_release_dir="$TMP_STAGING_DIR"
+  local stable_bin_target="${INSTALL_DIR}/bin/botcamp"
+  local prev_bin_state="none"
+  local prev_bin_target=""
+  local prev_bin_backup=""
+  local bin_updated="0"
+
+  if [[ -L "$BIN_DIR/botcamp" ]]; then
+    prev_bin_target="$(readlink "$BIN_DIR/botcamp" || true)"
+    if [[ "$prev_bin_target" != "$stable_bin_target" ]]; then
+      prev_bin_state="symlink"
+    fi
+  elif [[ -e "$BIN_DIR/botcamp" ]]; then
+    prev_bin_state="file"
+    prev_bin_backup="${BIN_DIR}/.botcamp.backup.$$"
+    rm -rf "$prev_bin_backup"
+    cp -Rp "$BIN_DIR/botcamp" "$prev_bin_backup"
+  fi
+
+  restore_bin_entrypoint() {
+    if [[ "$bin_updated" != "1" ]]; then
+      if [[ -n "$prev_bin_backup" && ( -e "$prev_bin_backup" || -L "$prev_bin_backup" ) ]]; then
+        rm -rf "$prev_bin_backup" || true
+      fi
+      return 0
+    fi
+    if [[ "$prev_bin_state" == "symlink" && -n "$prev_bin_target" ]]; then
+      atomic_symlink "$prev_bin_target" "$BIN_DIR/botcamp" || true
+    elif [[ "$prev_bin_state" == "file" && -n "$prev_bin_backup" && ( -e "$prev_bin_backup" || -L "$prev_bin_backup" ) ]]; then
+      mv -f "$prev_bin_backup" "$BIN_DIR/botcamp" || true
+    else
+      rm -f "$BIN_DIR/botcamp" || true
+    fi
+  }
+
+  # Keep $BIN_DIR/botcamp stably pointed at $INSTALL_DIR/bin/botcamp so $INSTALL_DIR
+  # is the single atomic switch point and rollback never leaves a dangling CLI symlink.
+  if [[ "$prev_bin_target" != "$stable_bin_target" ]]; then
+    if ! atomic_symlink "$stable_bin_target" "$BIN_DIR/botcamp"; then
+      restore_bin_entrypoint
+      echo "Error: Failed to atomically update CLI entrypoint '${BIN_DIR}/botcamp'." >&2
+      exit 1
+    fi
+    bin_updated="1"
+  fi
+
   local backup_dir=""
-  if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+  if [[ -L "$INSTALL_DIR" || ! -e "$INSTALL_DIR" ]]; then
+    if ! atomic_symlink "$new_release_dir" "$INSTALL_DIR"; then
+      restore_bin_entrypoint
+      echo "Error: Failed to atomically switch '${INSTALL_DIR}' symlink." >&2
+      exit 1
+    fi
+  else
+    # Migrating from a legacy regular directory to a versioned release symlink
     backup_dir="${install_parent}/.${install_base}.backup.$$"
     rm -rf "$backup_dir"
-    mv "$INSTALL_DIR" "$backup_dir"
-  fi
-  if ! mv "$TMP_STAGING_DIR" "$INSTALL_DIR"; then
-    if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
-      mv "$backup_dir" "$INSTALL_DIR" || true
+    if ! mv "$INSTALL_DIR" "$backup_dir"; then
+      restore_bin_entrypoint
+      echo "Error: Failed to stage existing runtime directory '${INSTALL_DIR}' for migration." >&2
+      exit 1
     fi
-    echo "Error: Failed to atomically swap verified runtime into '${INSTALL_DIR}'." >&2
-    exit 1
+    if ! atomic_symlink "$new_release_dir" "$INSTALL_DIR"; then
+      mv "$backup_dir" "$INSTALL_DIR" || true
+      restore_bin_entrypoint
+      echo "Error: Failed to atomically link verified runtime at '${INSTALL_DIR}'." >&2
+      exit 1
+    fi
   fi
   TMP_STAGING_DIR=""
-  if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
-    rm -rf "$backup_dir"
+  if [[ -n "$prev_bin_backup" && ( -e "$prev_bin_backup" || -L "$prev_bin_backup" ) ]]; then
+    rm -rf "$prev_bin_backup" || true
   fi
-  ln -sf "$INSTALL_DIR/bin/botcamp" "$BIN_DIR/botcamp"
+
+  # Re-verify preserved user data through the active $INSTALL_DIR before reclaiming any old version
+  local preserved_ok="1"
+  local pname
+  for pname in "${preserved_entries[@]+"${preserved_entries[@]}"}"; do
+    if [[ ! -e "$INSTALL_DIR/$pname" && ! -L "$INSTALL_DIR/$pname" ]]; then
+      preserved_ok="0"
+      echo "Warning: Preserved user data '$pname' not found via '$INSTALL_DIR/$pname'; retaining previous backup directory." >&2
+    fi
+  done
+
+  if [[ "$preserved_ok" == "1" ]]; then
+    if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
+      rm -rf "$backup_dir"
+    fi
+    local old_rel
+    while IFS= read -r -d '' old_rel; do
+      if [[ "$old_rel" != "$new_release_dir" ]]; then
+        rm -rf "$old_rel" || true
+      fi
+    done < <(find "$releases_dir" -mindepth 1 -maxdepth 1 -print0)
+  fi
 
   echo "==> BotCamp CLI installed successfully!"
   echo "    Binary : $BIN_DIR/botcamp"
@@ -269,13 +500,64 @@ install_cloud() {
   local resolved_cloud_dir
   resolved_cloud_dir="$(cd "$CLOUD_DIR" && pwd)"
 
-  cat > "$resolved_cloud_dir/.env" <<EOF
+  local env_file="$resolved_cloud_dir/.env"
+  TMP_ENV_FILE="$(mktemp "${resolved_cloud_dir}/.env.tmp.XXXXXX")"
+  if [[ -f "$env_file" ]]; then
+    # Preserve existing custom keys and un-overridden settings; only replace keys explicitly passed via CLI/env
+    V_DOMAIN="$CLOUD_DOMAIN" E_DOMAIN="$CLOUD_DOMAIN_EXPLICIT" \
+    V_EMAIL="$CADDY_EMAIL_VAL" E_EMAIL="$CADDY_EMAIL_EXPLICIT" \
+    V_HTTP="$http_port" E_HTTP="$HTTP_PORT_EXPLICIT" \
+    V_HTTPS="$https_port" E_HTTPS="$HTTPS_PORT_EXPLICIT" \
+    V_CORS="$cors_origins" E_CORS="$CORS_ORIGINS_EXPLICIT" \
+    awk '
+      BEGIN {
+        vals["BOTCAMP_DOMAIN"] = ENVIRON["V_DOMAIN"]; expl["BOTCAMP_DOMAIN"] = ENVIRON["E_DOMAIN"];
+        vals["CADDY_EMAIL"] = ENVIRON["V_EMAIL"]; expl["CADDY_EMAIL"] = ENVIRON["E_EMAIL"];
+        vals["BOTCAMP_HTTP_PORT"] = ENVIRON["V_HTTP"]; expl["BOTCAMP_HTTP_PORT"] = ENVIRON["E_HTTP"];
+        vals["BOTCAMP_HTTPS_PORT"] = ENVIRON["V_HTTPS"]; expl["BOTCAMP_HTTPS_PORT"] = ENVIRON["E_HTTPS"];
+        vals["BOTCAMP_CORS_ORIGINS"] = ENVIRON["V_CORS"]; expl["BOTCAMP_CORS_ORIGINS"] = ENVIRON["E_CORS"];
+        order[1] = "BOTCAMP_DOMAIN";
+        order[2] = "CADDY_EMAIL";
+        order[3] = "BOTCAMP_HTTP_PORT";
+        order[4] = "BOTCAMP_HTTPS_PORT";
+        order[5] = "BOTCAMP_CORS_ORIGINS";
+      }
+      {
+        eq = index($0, "=");
+        if (eq > 1 && substr($0, 1, 1) != "#") {
+          key = substr($0, 1, eq - 1);
+          if (key in vals) {
+            seen[key] = 1;
+            if (expl[key] == "1") {
+              print key "=" vals[key];
+            } else {
+              print $0;
+            }
+            next;
+          }
+        }
+        print $0;
+      }
+      END {
+        for (i = 1; i <= 5; i++) {
+          k = order[i];
+          if (!(k in seen)) {
+            print k "=" vals[k];
+          }
+        }
+      }
+    ' "$env_file" > "$TMP_ENV_FILE"
+  else
+    cat > "$TMP_ENV_FILE" <<EOF
 BOTCAMP_DOMAIN=${CLOUD_DOMAIN}
 CADDY_EMAIL=${CADDY_EMAIL_VAL}
 BOTCAMP_HTTP_PORT=${http_port}
 BOTCAMP_HTTPS_PORT=${https_port}
 BOTCAMP_CORS_ORIGINS=${cors_origins}
 EOF
+  fi
+  mv -f "$TMP_ENV_FILE" "$env_file"
+  TMP_ENV_FILE=""
 
   echo "==> Staging Cloud Server configuration in ${resolved_cloud_dir}..."
   if [[ "$resolved_cloud_dir" != "$repo_root/deploy" ]]; then

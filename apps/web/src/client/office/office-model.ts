@@ -260,6 +260,57 @@ export function isShippedTask(task: WorkspaceTask): boolean {
   return task.status === "accepted";
 }
 
+function hasViewerOwnershipOrAuthority(
+  task: WorkspaceTask,
+  viewerHandle: string,
+): boolean {
+  if (sameHandle(task.requested_by.handle, viewerHandle)) {
+    return true;
+  }
+  if (
+    task.authority_owner_handle &&
+    sameHandle(task.authority_owner_handle, viewerHandle)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isViewerReviewTask(
+  task: WorkspaceTask,
+  viewerHandle?: string | null,
+): boolean {
+  if (!isReviewTask(task)) {
+    return false;
+  }
+  const cleanViewer = viewerHandle?.trim() ?? "";
+  if (cleanViewer.length === 0) {
+    return true;
+  }
+  if (task.status === "waiting_approval") {
+    const decisionOwner =
+      task.authority_owner_handle && task.authority_owner_handle.trim().length > 0
+        ? task.authority_owner_handle
+        : task.requested_by.handle;
+    return sameHandle(decisionOwner, cleanViewer);
+  }
+  return hasViewerOwnershipOrAuthority(task, cleanViewer);
+}
+
+export function isViewerShippedTask(
+  task: WorkspaceTask,
+  viewerHandle?: string | null,
+): boolean {
+  if (!isShippedTask(task)) {
+    return false;
+  }
+  const cleanViewer = viewerHandle?.trim() ?? "";
+  if (cleanViewer.length === 0) {
+    return true;
+  }
+  return hasViewerOwnershipOrAuthority(task, cleanViewer);
+}
+
 export interface OfficeDesk {
   readonly handle: string;
   readonly displayName: string;
@@ -319,15 +370,16 @@ export function deriveOfficeState(
   villagers: readonly CampVillagerOverviewItem[],
   tasks: readonly WorkspaceTask[],
   nowMs: number = Date.now(),
+  viewerHandle: string | null = null,
 ): OfficeState {
   const sorted = [...tasks].sort(byUpdatedDesc);
-  const reviewQueue = sorted.filter(isReviewTask);
-  const archive = sorted.filter(isShippedTask);
+  const reviewQueue = sorted.filter((t) => isViewerReviewTask(t, viewerHandle));
+  const archive = sorted.filter((t) => isViewerShippedTask(t, viewerHandle));
 
   const desks: OfficeDesk[] = orderDeskVillagers(villagers).map((v, slot) => {
     const mine = sorted.filter((t) => sameHandle(t.assigned_bot.handle, v.handle));
     const currentTask = mine.find(isWorkingTask) ?? null;
-    const reviewCount = mine.filter(isReviewTask).length;
+    const reviewCount = mine.filter((t) => isViewerReviewTask(t, viewerHandle)).length;
     const latestDeliverable = mine.find((t) => t.artifacts.length > 0) ?? null;
     // Live work wins the desk colour; the review backlog is still counted.
     const status: DeskStatus =

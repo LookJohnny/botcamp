@@ -1,4 +1,6 @@
 import {
+  API_ERROR_CODES,
+  BotCampApiError,
   definePackageBoundary,
   validateEventEnvelope,
   type EventEnvelope,
@@ -47,6 +49,26 @@ export interface OutboxDrainResult {
   readonly skippedDuplicates: number;
   readonly failedCount?: number;
   readonly isolatedErrors?: readonly OutboxIsolatedError[];
+}
+
+export class OutboxCapacityExceededError extends BotCampApiError {
+  readonly capacity: number;
+  readonly pendingUndeliveredCount: number;
+
+  constructor(
+    capacity: number,
+    pendingUndeliveredCount: number,
+    eventId: string,
+  ) {
+    super(
+      API_ERROR_CODES.RATE_LIMITED,
+      429,
+      `Outbox capacity exceeded (${String(pendingUndeliveredCount)}/${String(capacity)} undelivered events pending); refusing to drop undelivered events while enqueueing "${eventId}".`,
+    );
+    this.name = "OutboxCapacityExceededError";
+    this.capacity = capacity;
+    this.pendingUndeliveredCount = pendingUndeliveredCount;
+  }
 }
 
 interface OutboxQueueItem {
@@ -131,14 +153,14 @@ export class OutboxInboxWorker {
     return true;
   }
 
-  private enforceOutboxCapacity(): void {
-    if (this.outboxQueue.length <= this.maxRetainedOutboxEntries) {
+  private evictCompletedOutboxItems(targetMaxLength: number): void {
+    if (this.outboxQueue.length <= targetMaxLength) {
       return;
     }
-    // First remove entries already processed or dead-lettered by all known consumer groups
+    // Evict ONLY entries already processed, duplicate-confirmed, or dead-lettered by all known consumer groups
     let idx = 0;
     while (
-      this.outboxQueue.length > this.maxRetainedOutboxEntries &&
+      this.outboxQueue.length > targetMaxLength &&
       idx < this.outboxQueue.length
     ) {
       const candidate = this.outboxQueue[idx];
@@ -147,13 +169,6 @@ export class OutboxInboxWorker {
       } else {
         idx += 1;
       }
-    }
-    // Hard safety cap: drop oldest entries if queue is still above cap
-    if (this.outboxQueue.length > this.maxRetainedOutboxEntries) {
-      this.outboxQueue.splice(
-        0,
-        this.outboxQueue.length - this.maxRetainedOutboxEntries,
-      );
     }
   }
 
@@ -164,6 +179,16 @@ export class OutboxInboxWorker {
         `Invalid Outbox EventEnvelope: ${check.errors.join("; ")}`,
       );
     }
+    if (this.outboxQueue.length >= this.maxRetainedOutboxEntries) {
+      this.evictCompletedOutboxItems(this.maxRetainedOutboxEntries - 1);
+    }
+    if (this.outboxQueue.length >= this.maxRetainedOutboxEntries) {
+      throw new OutboxCapacityExceededError(
+        this.maxRetainedOutboxEntries,
+        this.outboxQueue.length,
+        envelope.event_id,
+      );
+    }
     this.outboxQueue.push({
       envelope,
       processedBy: new Set<string>(),
@@ -171,7 +196,6 @@ export class OutboxInboxWorker {
       failedAttemptsByGroup: new Map<string, number>(),
       deadLetteredBy: new Set<string>(),
     });
-    this.enforceOutboxCapacity();
   }
 
   getPendingOutboxCount(): number {
@@ -280,7 +304,7 @@ export class OutboxInboxWorker {
         this.outboxQueue.splice(i, 1);
       }
     }
-    this.enforceOutboxCapacity();
+    this.evictCompletedOutboxItems(this.maxRetainedOutboxEntries);
 
     if (isolatedErrors.length === 0) {
       return Object.freeze({ processedCount, skippedDuplicates });
@@ -324,17 +348,26 @@ export interface StagingLifecycleGcWorkerOptions {
   readonly maxCleanupRetries?: number;
 }
 
+interface StoredStagingLifecycleRecord {
+  readonly generation: number;
+  entry: StagingLifecycleEntry;
+  failureCount: number;
+}
+
 /**
  * TTL & Revocation Lifecycle Garbage Collector for temporary staging directories
  * and short-lived scoped grant records (`TASK-V07-STEP6`, PRD v0.7 Ch 9.7 & 15, `AT-20`, `AT-36`).
  * Isolates per-entry cleanup errors so GC failures NEVER roll back completed task states,
- * evicts entries with invalid/NaN `expires_at`, and bounds retries on failing cleanup callbacks.
+ * evicts entries with invalid/NaN `expires_at`, bounds retries on failing cleanup callbacks,
+ * and tags every registration with a monotonic generation token so async sweeps never delete
+ * a newly re-registered `attempt_id`.
  */
 export class StagingLifecycleGcWorker {
-  private readonly entries = new Map<string, StagingLifecycleEntry>();
-  private readonly failureCounts = new Map<string, number>();
+  private readonly entries = new Map<string, StoredStagingLifecycleRecord>();
+  private readonly inFlightGenerations = new Map<string, number>();
   private readonly abandonedEntries: StagingGcAbandonedEntry[] = [];
   private readonly maxCleanupRetries: number;
+  private nextRegistrationGeneration = 1;
 
   constructor(options?: StagingLifecycleGcWorkerOptions) {
     this.maxCleanupRetries = Math.max(
@@ -344,8 +377,12 @@ export class StagingLifecycleGcWorker {
   }
 
   registerStagingEntry(entry: StagingLifecycleEntry): void {
-    this.entries.set(entry.attempt_id, entry);
-    this.failureCounts.delete(entry.attempt_id);
+    const generation = this.nextRegistrationGeneration++;
+    this.entries.set(entry.attempt_id, {
+      generation,
+      entry,
+      failureCount: 0,
+    });
   }
 
   markTerminalOrRevoked(attemptId: string): void {
@@ -353,10 +390,10 @@ export class StagingLifecycleGcWorker {
     if (!existing) {
       return;
     }
-    this.entries.set(attemptId, {
-      ...existing,
+    existing.entry = {
+      ...existing.entry,
       terminal_or_revoked: true,
-    });
+    };
   }
 
   getRegisteredCount(): number {
@@ -373,7 +410,13 @@ export class StagingLifecycleGcWorker {
     const sweptAttemptIds: string[] = [];
     const isolatedErrors: StagingGcIsolatedError[] = [];
 
-    for (const [attemptId, entry] of [...this.entries.entries()]) {
+    for (const attemptId of [...this.entries.keys()]) {
+      const record = this.entries.get(attemptId);
+      if (!record) {
+        continue;
+      }
+      const targetGeneration = record.generation;
+      const entry = record.entry;
       const parsedExpiresMs = Date.parse(entry.expires_at);
       // Treat invalid/NaN timestamps as immediately expired so malformed entries never leak forever
       const expired =
@@ -381,39 +424,51 @@ export class StagingLifecycleGcWorker {
       if (!entry.terminal_or_revoked && !expired) {
         continue;
       }
+      if (this.inFlightGenerations.get(attemptId) === targetGeneration) {
+        continue;
+      }
+
+      this.inFlightGenerations.set(attemptId, targetGeneration);
       try {
         await entry.cleanupCallback();
-        this.entries.delete(attemptId);
-        this.failureCounts.delete(attemptId);
+        const current = this.entries.get(attemptId);
+        if (current && current.generation === targetGeneration) {
+          this.entries.delete(attemptId);
+        }
         sweptAttemptIds.push(attemptId);
       } catch (error) {
         const message =
           error instanceof Error ? error.message : String(error);
-        const failures = (this.failureCounts.get(attemptId) ?? 0) + 1;
-        this.failureCounts.set(attemptId, failures);
         isolatedErrors.push(
           Object.freeze({
             attempt_id: attemptId,
             message,
           }),
         );
-        if (failures >= this.maxCleanupRetries) {
-          this.entries.delete(attemptId);
-          this.failureCounts.delete(attemptId);
-          this.abandonedEntries.push(
-            Object.freeze({
-              attempt_id: attemptId,
-              failure_count: failures,
-              last_error: message,
-              abandoned_at: new Date().toISOString(),
-            }),
-          );
-          if (this.abandonedEntries.length > DEFAULT_MAX_DEAD_LETTER_ENTRIES) {
-            this.abandonedEntries.splice(
-              0,
-              this.abandonedEntries.length - DEFAULT_MAX_DEAD_LETTER_ENTRIES,
+        const current = this.entries.get(attemptId);
+        if (current && current.generation === targetGeneration) {
+          current.failureCount += 1;
+          if (current.failureCount >= this.maxCleanupRetries) {
+            this.entries.delete(attemptId);
+            this.abandonedEntries.push(
+              Object.freeze({
+                attempt_id: attemptId,
+                failure_count: current.failureCount,
+                last_error: message,
+                abandoned_at: new Date().toISOString(),
+              }),
             );
+            if (this.abandonedEntries.length > DEFAULT_MAX_DEAD_LETTER_ENTRIES) {
+              this.abandonedEntries.splice(
+                0,
+                this.abandonedEntries.length - DEFAULT_MAX_DEAD_LETTER_ENTRIES,
+              );
+            }
           }
+        }
+      } finally {
+        if (this.inFlightGenerations.get(attemptId) === targetGeneration) {
+          this.inFlightGenerations.delete(attemptId);
         }
       }
     }

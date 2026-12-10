@@ -1462,6 +1462,7 @@ describe("Wave 4 Mounted BC Routes + BC11 SRE, Compatibility, Backup/Restore & D
           body: {
             handle: `pilot_${mode}_reader`,
             display_name: `Pilot Reader (${mode})`,
+            password: "TestPassword123!",
           },
         });
         expect(regRes.status).toBe(201);

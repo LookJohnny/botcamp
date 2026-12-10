@@ -11,13 +11,27 @@ import {
 } from "./cloud-llm-driver.js";
 import type { PlatformEventHub } from "./platform-events.js";
 import {
+  buildSimpleUnifiedDiff,
+  extractMatchedQuotedSegment,
+  findAllGfmMarkdownTables,
+  findTargetMarkdownTableRange,
+  hasUnescapedTrailingPipe,
+  isGfmTableRowCandidate,
+  isGfmTableSeparatorLine,
+  parseGfmTableSeparatorCells,
+  splitGfmPipeRowRaw,
+  tryAppendColumnToMarkdownTable,
+} from "./bc-golden-paths.js";
+import {
   CampActivityTracker,
   applyAnchoredAnnotationsToArtifacts,
   buildBuiltinDeliverableForPrompt,
+  extractMentions,
   formatAnnotationsForPrompt,
   inferCampWorkForMessage,
   parseReviewVerdictAndSummary,
   type ArtifactAnnotationItem,
+  type BotScheduleTestRunResultView,
   type CampHarvestView,
   type CollabExecutionMode,
   type DeliverableVariantCandidate,
@@ -28,6 +42,7 @@ import {
   type PlatformSocialCommentView,
   type PlatformStore,
   type PlatformThreadSummary,
+  type PreparedBotScheduleRun,
   type PublicActorView,
   type RunnerInputFileEntry,
   type ScreeningSessionView,
@@ -526,7 +541,10 @@ function cleanDeliverableHeadingTitle(
 ): string {
   const sanitizeSource = (src: string): string => {
     let cleaned = stripUrlsForStructuredParsing(src)
-      .replace(/@[a-zA-Z0-9_]+\s*/gu, "")
+      .replace(
+        /(^|[\s，,、；;（(])@[a-zA-Z0-9_]+(?=$|[\s，,。！？!?;；)）:])\s*/gu,
+        "$1",
+      )
       .replace(/^\/[a-z]+\s*/iu, "")
       .replace(
         /^(?:请|麻烦|你好[，,\s]*|您好[，,\s]*|嗨[，,\s]*)?(?:帮我们|帮我|为我们|给我们|给我|替我们|替我|辛苦)?\s*(?:把|将|针对|围绕|关于|参考|结合)?\s*/u,
@@ -2136,6 +2154,372 @@ function renderSideBySideComparisonTableLines(params: {
   });
 }
 
+interface EvaluatedArithmeticItem {
+  readonly expressionDisplay: string;
+  readonly normalizedExpression: string;
+  readonly formattedResult: string;
+}
+
+type ArithmeticToken =
+  | { readonly kind: "num"; readonly raw: string }
+  | { readonly kind: "op"; readonly op: "+" | "-" | "*" | "/" | "%" | "^" }
+  | { readonly kind: "lparen" }
+  | { readonly kind: "rparen" };
+
+function tokenizeArithmeticExpression(
+  expr: string,
+): readonly ArithmeticToken[] | null {
+  const tokens: ArithmeticToken[] = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i] ?? "";
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ kind: "lparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ kind: "rparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === "*" && expr[i + 1] === "*") {
+      tokens.push({ kind: "op", op: "^" });
+      i += 2;
+      continue;
+    }
+    if (
+      ch === "+" ||
+      ch === "-" ||
+      ch === "*" ||
+      ch === "/" ||
+      ch === "%" ||
+      ch === "^"
+    ) {
+      tokens.push({ kind: "op", op: ch });
+      i += 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let end = i;
+      while (end < expr.length && /[0-9,.]/.test(expr[end] ?? "")) {
+        end += 1;
+      }
+      const rawNum = expr.slice(i, end).replace(/,/g, "");
+      if (!/^\d+(?:\.\d+)?$/.test(rawNum)) {
+        return null;
+      }
+      tokens.push({ kind: "num", raw: rawNum });
+      i = end;
+      continue;
+    }
+    return null;
+  }
+  return tokens.length > 0 ? tokens : null;
+}
+
+function evaluateArithmeticTokensBigInt(
+  tokens: readonly ArithmeticToken[],
+): bigint | null {
+  let pos = 0;
+  const peek = (): ArithmeticToken | undefined => tokens[pos];
+  const consume = (): ArithmeticToken | undefined => {
+    const t = tokens[pos];
+    pos += 1;
+    return t;
+  };
+
+  const parseExpr = (): bigint | null => {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (true) {
+      const t = peek();
+      if (t?.kind === "op" && (t.op === "+" || t.op === "-")) {
+        consume();
+        const right = parseTerm();
+        if (right === null) return null;
+        left = t.op === "+" ? left + right : left - right;
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseTerm = (): bigint | null => {
+    let left = parsePower();
+    if (left === null) return null;
+    while (true) {
+      const t = peek();
+      if (t?.kind === "op" && (t.op === "*" || t.op === "/" || t.op === "%")) {
+        consume();
+        const right = parsePower();
+        if (right === null) return null;
+        if (t.op === "*") {
+          left = left * right;
+        } else if (t.op === "/") {
+          if (right === 0n || left % right !== 0n) {
+            return null;
+          }
+          left = left / right;
+        } else {
+          if (right === 0n) return null;
+          left = left % right;
+        }
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parsePower = (): bigint | null => {
+    const base = parseUnary();
+    if (base === null) return null;
+    const t = peek();
+    if (t?.kind === "op" && t.op === "^") {
+      consume();
+      const exp = parsePower();
+      if (exp === null || exp < 0n || exp > 64n) return null;
+      return base ** exp;
+    }
+    return base;
+  };
+
+  const parseUnary = (): bigint | null => {
+    const t = peek();
+    if (t?.kind === "op" && (t.op === "+" || t.op === "-")) {
+      consume();
+      const val = parseUnary();
+      if (val === null) return null;
+      return t.op === "-" ? -val : val;
+    }
+    return parsePrimary();
+  };
+
+  const parsePrimary = (): bigint | null => {
+    const t = consume();
+    if (!t) return null;
+    if (t.kind === "num") {
+      if (t.raw.includes(".")) return null;
+      try {
+        return BigInt(t.raw);
+      } catch {
+        return null;
+      }
+    }
+    if (t.kind === "lparen") {
+      const inner = parseExpr();
+      if (inner === null) return null;
+      const close = consume();
+      if (close?.kind !== "rparen") return null;
+      return inner;
+    }
+    return null;
+  };
+
+  const result = parseExpr();
+  if (result === null || pos !== tokens.length) {
+    return null;
+  }
+  return result;
+}
+
+function evaluateArithmeticTokensFloat(
+  tokens: readonly ArithmeticToken[],
+): number | null {
+  let pos = 0;
+  const peek = (): ArithmeticToken | undefined => tokens[pos];
+  const consume = (): ArithmeticToken | undefined => {
+    const t = tokens[pos];
+    pos += 1;
+    return t;
+  };
+
+  const parseExpr = (): number | null => {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (true) {
+      const t = peek();
+      if (t?.kind === "op" && (t.op === "+" || t.op === "-")) {
+        consume();
+        const right = parseTerm();
+        if (right === null) return null;
+        left = t.op === "+" ? left + right : left - right;
+      } else {
+        break;
+      }
+    }
+    return Number.isFinite(left) ? left : null;
+  };
+
+  const parseTerm = (): number | null => {
+    let left = parsePower();
+    if (left === null) return null;
+    while (true) {
+      const t = peek();
+      if (t?.kind === "op" && (t.op === "*" || t.op === "/" || t.op === "%")) {
+        consume();
+        const right = parsePower();
+        if (right === null) return null;
+        if (t.op === "*") {
+          left = left * right;
+        } else if (t.op === "/") {
+          if (right === 0) return null;
+          left = left / right;
+        } else {
+          if (right === 0) return null;
+          left = left % right;
+        }
+      } else {
+        break;
+      }
+    }
+    return Number.isFinite(left) ? left : null;
+  };
+
+  const parsePower = (): number | null => {
+    const base = parseUnary();
+    if (base === null) return null;
+    const t = peek();
+    if (t?.kind === "op" && t.op === "^") {
+      consume();
+      const exp = parsePower();
+      if (exp === null) return null;
+      const out = base ** exp;
+      return Number.isFinite(out) ? out : null;
+    }
+    return base;
+  };
+
+  const parseUnary = (): number | null => {
+    const t = peek();
+    if (t?.kind === "op" && (t.op === "+" || t.op === "-")) {
+      consume();
+      const val = parseUnary();
+      if (val === null) return null;
+      return t.op === "-" ? -val : val;
+    }
+    return parsePrimary();
+  };
+
+  const parsePrimary = (): number | null => {
+    const t = consume();
+    if (!t) return null;
+    if (t.kind === "num") {
+      const num = Number.parseFloat(t.raw);
+      return Number.isFinite(num) ? num : null;
+    }
+    if (t.kind === "lparen") {
+      const inner = parseExpr();
+      if (inner === null) return null;
+      const close = consume();
+      if (close?.kind !== "rparen") return null;
+      return inner;
+    }
+    return null;
+  };
+
+  const result = parseExpr();
+  if (result === null || pos !== tokens.length || !Number.isFinite(result)) {
+    return null;
+  }
+  return result;
+}
+
+function evaluateDeterministicArithmeticPrompt(
+  prompt: string,
+): readonly EvaluatedArithmeticItem[] {
+  const cleaned = stripUrlsForStructuredParsing(prompt)
+    .replace(/\b20\d{2}-\d{1,2}-\d{1,2}\b/g, " ")
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, " ");
+
+  // Normalize Chinese word operators between numbers iteratively for chained expressions
+  let normalizedText = cleaned
+    .replace(/[×✕✖＊]/g, " * ")
+    .replace(/[÷／]/g, " / ")
+    .replace(/[−－]/g, " - ")
+    .replace(/[＋]/g, " + ")
+    .replace(/（/g, "(")
+    .replace(/）/g, ")");
+
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = normalizedText
+      .replace(/(\d[\d,.]*)\s*(?:乘以|乘上|乘)\s*(\d[\d,.]*)/g, "$1 * $2")
+      .replace(/(\d[\d,.]*)\s*(?:除以)\s*(\d[\d,.]*)/g, "$1 / $2")
+      .replace(/(\d[\d,.]*)\s*(?:加上|加)\s*(\d[\d,.]*)/g, "$1 + $2")
+      .replace(/(\d[\d,.]*)\s*(?:减去|减)\s*(\d[\d,.]*)/g, "$1 - $2");
+    if (next === normalizedText) {
+      break;
+    }
+    normalizedText = next;
+  }
+
+  const hasExplicitCalcIntent =
+    /(?:计算|算一下|算出|求值|等于|结果|多少|乘|除|calculate|compute|evaluate|multiply|divide|sum|product|[×✕✖÷*=])/i.test(
+      prompt,
+    );
+
+  const exprRegex =
+    /(?:\(\s*)*\d[\d,]*(?:\.\d+)?(?:\s*\))*(?:\s*(?:\*\*|[+\-*/%^])\s*(?:\(\s*)*-?\d[\d,]*(?:\.\d+)?(?:\s*\))*)+/g;
+
+  const out: EvaluatedArithmeticItem[] = [];
+  const seen = new Set<string>();
+
+  for (const match of normalizedText.matchAll(exprRegex)) {
+    const rawCandidate = (match[0] ?? "").trim();
+    if (rawCandidate.length === 0) {
+      continue;
+    }
+    // Skip dash-only ranges like `3-5` or phone fragments unless explicit calculation intent is present
+    if (!hasExplicitCalcIntent && !/[*+/%^]/.test(rawCandidate)) {
+      continue;
+    }
+    const tokens = tokenizeArithmeticExpression(rawCandidate);
+    if (!tokens) {
+      continue;
+    }
+    const hasBinaryOp = tokens.some((t) => t.kind === "op");
+    if (!hasBinaryOp) {
+      continue;
+    }
+    let formattedResult: string | null = null;
+    const bigVal = evaluateArithmeticTokensBigInt(tokens);
+    if (bigVal !== null) {
+      formattedResult = bigVal.toString();
+    } else {
+      const floatVal = evaluateArithmeticTokensFloat(tokens);
+      if (floatVal !== null) {
+        formattedResult = Number.isInteger(floatVal)
+          ? String(floatVal)
+          : String(Number(floatVal.toPrecision(12)));
+      }
+    }
+    if (formattedResult === null) {
+      continue;
+    }
+    const compactNorm = rawCandidate.replace(/\s+/g, " ");
+    if (seen.has(compactNorm)) {
+      continue;
+    }
+    seen.add(compactNorm);
+    const displayExpr = compactNorm.replace(/\*/g, "×").replace(/\//g, "÷");
+    out.push(
+      Object.freeze({
+        expressionDisplay: displayExpr,
+        normalizedExpression: compactNorm,
+        formattedResult,
+      }),
+    );
+  }
+
+  return Object.freeze(out);
+}
+
 function buildDomainResponsiveBuiltinDeliverable(params: {
   readonly title: string;
   readonly goal: string;
@@ -2153,6 +2537,41 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
       language: "markdown",
       content: exactLiteral,
       summary: `按指令精确输出指定字符串：${exactLiteral}`,
+    };
+  }
+
+  const arithmeticResults = evaluateDeterministicArithmeticPrompt(params.goal);
+  if (arithmeticResults.length > 0) {
+    const primary = arithmeticResults[0];
+    const headline =
+      arithmeticResults.length === 1 && primary
+        ? `${primary.expressionDisplay} = ${primary.formattedResult}`
+        : arithmeticResults
+            .map((item) => `${item.expressionDisplay} = ${item.formattedResult}`)
+            .join("；");
+    const rows = arithmeticResults.map(
+      (item, idx) =>
+        `| ${String(idx + 1)} | \`${item.expressionDisplay}\` | **${item.formattedResult}** |`,
+    );
+    const content = [
+      `# ${params.title || "精确计算结果"}`,
+      "",
+      `- **任务指令**：${params.goal}`,
+      `- **最终结果**：**${primary?.formattedResult ?? ""}**`,
+      "",
+      "## 计算明细",
+      "| 序号 | 表达式 | 精确结果 |",
+      "| --- | --- | --- |",
+      ...rows,
+      "",
+      `> 由 ${params.botDisplayName} 执行精确数值计算并完成校验。`,
+      "",
+    ].join("\n");
+    return {
+      filename: "calculation-result.md",
+      language: "markdown",
+      content,
+      summary: `已完成精确计算：${headline}`,
     };
   }
 
@@ -2459,14 +2878,19 @@ function parseCleanMarkdownEditIntent(instruction: string): ParsedMarkdownEditIn
 
   // 1. "把 X 改为 Y" / "将 X 调整为 Y" / "针对「X」改为 Y" (evaluated BEFORE quotedMatch so `把「A」改为「B」` keeps `fromPhrase: "A"`!)
   const fromToMatch =
-    /^(?:请|麻烦|帮我)?\s*(?:把|将|针对)\s*([^，,。；;\n]{1,48}?)\s*(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成)[：:\s]*(.+)$/u.exec(
+    /^(?:请|麻烦|帮我)?\s*(?:把|将|针对)\s*([^，,。；;\n]{1,48}?)\s*(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成)[：:\s]*([\s\S]+)$/u.exec(
       trimmed,
     );
   if (fromToMatch?.[1] && fromToMatch[2]) {
     const rawFrom = unwrapMatchingOuterQuotes(fromToMatch[1]);
-    const rawTo = unwrapMatchingOuterQuotes(
-      fromToMatch[2].trim().replace(/[。；;\s]+$/u, ""),
-    );
+    const rawToCandidate = fromToMatch[2].trim();
+    const matchedQuotedTo = extractMatchedQuotedSegment(rawToCandidate);
+    const rawTo =
+      matchedQuotedTo !== null
+        ? matchedQuotedTo.trim()
+        : unwrapMatchingOuterQuotes(
+            rawToCandidate.replace(/[。；;\s]+$/u, ""),
+          );
     const isMetaTargetReference =
       /^(?:这里|此处|本段|这一段|本行|这一行|该行|本句|这句话|该项|本条|这一条|本单元格|该单元格)(?:的.+)?$/u.test(
         rawFrom,
@@ -2487,17 +2911,24 @@ function parseCleanMarkdownEditIntent(instruction: string): ParsedMarkdownEditIn
   }
 
   // 2. Quoted explicit replacement: 改为「...」 / 替换为 "..." / 更新为“...”
-  const quotedMatch =
-    /(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成|变成|replace\s+with|change\s+to)\s*[：:]?\s*[「『“"']([^」』”"']+)[」』”"']/iu.exec(
+  // Strictly matches closing quote to opening quote so inner quotes (`{"enabled": true}`, `console.log("OK")`) NEVER truncate!
+  const quotedKwMatch =
+    /(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成|变成|replace\s+with|change\s+to)\s*[：:]?\s*/iu.exec(
       trimmed,
     );
-  if (quotedMatch?.[1]) {
-    const rep = quotedMatch[1].trim();
-    return {
-      kind: "replace_exact",
-      replacementText: rep,
-      summaryNote: rep,
-    };
+  if (quotedKwMatch) {
+    const afterKw = trimmed.slice(
+      quotedKwMatch.index + quotedKwMatch[0].length,
+    );
+    const matchedQuoted = extractMatchedQuotedSegment(afterKw);
+    if (matchedQuoted !== null && matchedQuoted.trim().length > 0) {
+      const rep = matchedQuoted.trim();
+      return {
+        kind: "replace_exact",
+        replacementText: rep,
+        summaryNote: rep,
+      };
+    }
   }
 
   // 3. Direct or prefixed unquoted rewrite: "改为：Y" / "此处改为 Y" / "方案 A 调整为 Y"
@@ -2576,14 +3007,55 @@ function matchesTableColumnHeaderCue(
   return false;
 }
 
+function hasBalancedMarkdownCodeFences(markdown: string): boolean {
+  const lines = markdown.split("\n");
+  let openChar: "`" | "~" | null = null;
+  let openLen = 0;
+  for (const line of lines) {
+    const match = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match?.[1]) {
+      continue;
+    }
+    const fence = match[1];
+    const ch = fence[0] as "`" | "~";
+    const rest = (match[2] ?? "").trim();
+    if (openChar === null) {
+      // Backtick info strings cannot contain backticks (inline triple-backtick code span on one line)
+      if (ch === "`" && rest.includes("`")) {
+        continue;
+      }
+      openChar = ch;
+      openLen = fence.length;
+    } else if (ch === openChar && fence.length >= openLen && rest.length === 0) {
+      openChar = null;
+      openLen = 0;
+    }
+  }
+  return openChar === null;
+}
+
+function unescapeTableCellPipes(text: string): string {
+  return text.replace(/\\\|/g, "|").trim();
+}
+
+function parseMarkdownTableSeparatorCells(line: string): string[] | null {
+  return parseGfmTableSeparatorCells(line);
+}
+
 function isMarkdownTableSeparatorLine(line: string): boolean {
+  return isGfmTableSeparatorLine(line);
+}
+
+function isOuterPipedMarkdownTableRowLine(line: string): boolean {
   const t = line.trim();
-  return /^\|[\s\-:|]+\|$/.test(t) && t.includes("-");
+  if (!t.startsWith("|") || !hasUnescapedTrailingPipe(t) || t.length < 2) {
+    return false;
+  }
+  return !isMarkdownTableSeparatorLine(t);
 }
 
 function isMarkdownTableContentRowLine(line: string): boolean {
-  const t = line.trim();
-  return /^\|.*\|$/.test(t) && !isMarkdownTableSeparatorLine(t);
+  return isGfmTableRowCandidate(line);
 }
 
 function parseMarkdownTableRowCells(rowLine: string): string[] | null {
@@ -2591,15 +3063,54 @@ function parseMarkdownTableRowCells(rowLine: string): string[] | null {
   if (!isMarkdownTableContentRowLine(t)) {
     return null;
   }
-  const inner = t.slice(1, -1);
-  return inner.split(/(?<!\\)\|/g).map((c) => c.trim());
+  const cells = splitGfmPipeRowRaw(t);
+  return cells.length > 0 ? cells : null;
+}
+
+function formatMarkdownTableRowLine(
+  cells: readonly string[],
+  useOuterPipes: boolean,
+): string {
+  return useOuterPipes ? `| ${cells.join(" | ")} |` : cells.join(" | ");
 }
 
 function sanitizeMarkdownTableCellText(rawCell: string): string {
-  return rawCell
-    .replace(/\r?\n+/g, " ")
-    .replace(/(?<!\\)\|/g, "／")
-    .trim();
+  const singleLine = rawCell.replace(/\r?\n+/g, " ").trim();
+  // Escape unescaped pipes outside inline code spans so table column structure stays intact
+  let out = "";
+  let activeCodeTicks = 0;
+  let i = 0;
+  while (i < singleLine.length) {
+    const ch = singleLine[i] ?? "";
+    if (ch === "`") {
+      let runEnd = i;
+      while (runEnd < singleLine.length && singleLine[runEnd] === "`") {
+        runEnd += 1;
+      }
+      const tickCount = runEnd - i;
+      out += singleLine.slice(i, runEnd);
+      if (activeCodeTicks === 0) {
+        activeCodeTicks = tickCount;
+      } else if (tickCount === activeCodeTicks) {
+        activeCodeTicks = 0;
+      }
+      i = runEnd;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < singleLine.length) {
+      out += ch + (singleLine[i + 1] ?? "");
+      i += 2;
+      continue;
+    }
+    if (ch === "|" && activeCodeTicks === 0) {
+      out += "\\|";
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.trim();
 }
 
 function isTableHeaderRowAt(lines: readonly string[], idx: number): boolean {
@@ -2611,20 +3122,48 @@ function isTableHeaderRowAt(lines: readonly string[], idx: number): boolean {
   );
 }
 
-function findEnclosingTableHeaderCells(
+interface MarkdownTableBounds {
+  readonly headerIdx: number;
+  readonly separatorIdx: number;
+  readonly endIdx: number;
+  readonly colCount: number;
+  readonly headerCells: readonly string[];
+  readonly usesOuterPipes: boolean;
+}
+
+function findEnclosingTableBounds(
   lines: readonly string[],
   rowIdx: number,
-): readonly string[] | null {
-  for (let i = rowIdx; i >= 0; i -= 1) {
-    const line = lines[i] ?? "";
-    if (!/^\|.*\|$/.test(line.trim())) {
-      break;
-    }
-    if (isTableHeaderRowAt(lines, i)) {
-      return parseMarkdownTableRowCells(line);
-    }
+): MarkdownTableBounds | null {
+  if (rowIdx < 0 || rowIdx >= lines.length) {
+    return null;
   }
-  return null;
+  const tables = findAllGfmMarkdownTables(lines);
+  const match = tables.find(
+    (tbl) => rowIdx >= tbl.headerIdx && rowIdx <= tbl.endIdx,
+  );
+  if (!match) {
+    return null;
+  }
+  const headerLine = lines[match.headerIdx] ?? "";
+  const headerCells = parseMarkdownTableRowCells(headerLine);
+  const sepCells = parseMarkdownTableSeparatorCells(
+    lines[match.separatorIdx] ?? "",
+  );
+  if (!headerCells || !sepCells) {
+    return null;
+  }
+  const trimmedHeader = headerLine.trim();
+  const usesOuterPipes =
+    trimmedHeader.startsWith("|") && hasUnescapedTrailingPipe(trimmedHeader);
+  return {
+    headerIdx: match.headerIdx,
+    separatorIdx: match.separatorIdx,
+    endIdx: match.endIdx,
+    colCount: sepCells.length,
+    headerCells,
+    usesOuterPipes,
+  };
 }
 
 function ensureCleanSentenceEnding(text: string, omitPeriod = false): string {
@@ -2645,6 +3184,8 @@ function locateMarkdownTargetLines(
   const cleanExcerpt = ann.excerpt.trim();
   const hasMeaningfulExcerpt =
     cleanExcerpt.length > 0 && cleanExcerpt !== ann.artifact_filename;
+  const excerptTargetsSeparator =
+    hasMeaningfulExcerpt && isMarkdownTableSeparatorLine(cleanExcerpt);
   const normExcerpt = hasMeaningfulExcerpt
     ? normalizeForTableExcerptMatch(cleanExcerpt)
     : "";
@@ -2657,7 +3198,7 @@ function locateMarkdownTargetLines(
     const t = line.trim();
     return (
       t.length > 0 &&
-      !isMarkdownTableSeparatorLine(t) &&
+      (excerptTargetsSeparator || !isMarkdownTableSeparatorLine(t)) &&
       !t.startsWith("> **v")
     );
   };
@@ -2669,43 +3210,77 @@ function locateMarkdownTargetLines(
     if (line.includes(cleanExcerpt)) {
       return true;
     }
+    if (
+      unescapeTableCellPipes(line).includes(
+        unescapeTableCellPipes(cleanExcerpt),
+      )
+    ) {
+      return true;
+    }
     return (
       normExcerpt.length >= 3 &&
       normalizeForTableExcerptMatch(line).includes(normExcerpt)
     );
   };
 
-  // 1. Explicit line_start / line_range anchor (verify excerpt nearby before falling back to full-document search)
-  if (ann.line_start !== undefined && ann.line_start >= 1 && lines.length > 0) {
-    const clampedStart = Math.max(0, Math.min(lines.length - 1, ann.line_start - 1));
-    const clampedEnd = Math.max(
-      clampedStart,
-      Math.min(lines.length - 1, (ann.line_end ?? ann.line_start) - 1),
-    );
-    if (!hasMeaningfulExcerpt) {
-      return { startIdx: clampedStart, endIdx: clampedEnd };
+  // 1. Explicit line_start / line_range anchor (strictly validate bounds & honor explicit line range FIRST!)
+  if (ann.line_start !== undefined && lines.length > 0) {
+    if (
+      ann.line_start < 1 ||
+      ann.line_start > lines.length ||
+      (ann.line_end !== undefined &&
+        (ann.line_end < ann.line_start || ann.line_end > lines.length))
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `批注行号范围 (${String(ann.line_start)}-${String(ann.line_end ?? ann.line_start)}) 超出文档有效行数 (${String(lines.length)})。`,
+      );
     }
-    const sliceLines = lines.slice(clampedStart, clampedEnd + 1);
+    const startIdx = ann.line_start - 1;
+    const endIdx = (ann.line_end ?? ann.line_start) - 1;
+    if (!hasMeaningfulExcerpt) {
+      return { startIdx, endIdx };
+    }
+    const sliceLines = lines.slice(startIdx, endIdx + 1);
     const sliceText = sliceLines.join("\n");
     const sliceMatchesType =
       !prefersTableRow ||
-      sliceLines.some((l) => isMarkdownTableContentRowLine(l));
+      excerptTargetsSeparator ||
+      sliceLines.some(
+        (_, offset) => findEnclosingTableBounds(lines, startIdx + offset) !== null,
+      );
     if (
       sliceMatchesType &&
       (sliceText.includes(cleanExcerpt) ||
+        unescapeTableCellPipes(sliceText).includes(
+          unescapeTableCellPipes(cleanExcerpt),
+        ) ||
         (normExcerpt.length >= 2 &&
           normalizeForTableExcerptMatch(sliceText).includes(normExcerpt)))
     ) {
-      return { startIdx: clampedStart, endIdx: clampedEnd };
+      return { startIdx, endIdx };
     }
-    // Search nearby (+/- 8 lines) if an earlier annotation shifted line numbers
-    for (let delta = 1; delta <= 8; delta += 1) {
-      for (const candidate of [clampedStart - delta, clampedStart + delta]) {
+    // If multi-line excerpt was paired with explicit line_start/line_end and does not match there, report conflict!
+    if (cleanExcerpt.includes("\n")) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `批注指定行范围 (${String(ann.line_start)}-${String(ann.line_end ?? ann.line_start)}) 与选区原文不匹配。`,
+      );
+    }
+    // Search nearby (+/- 4 lines) for single-line excerpt tolerance when line_start was approximate
+    for (let delta = 1; delta <= 4; delta += 1) {
+      for (const candidate of [startIdx - delta, startIdx + delta]) {
         if (candidate < 0 || candidate >= lines.length) {
           continue;
         }
         const candLine = lines[candidate] ?? "";
-        if (prefersTableRow && !isMarkdownTableContentRowLine(candLine)) {
+        if (
+          prefersTableRow &&
+          !excerptTargetsSeparator &&
+          findEnclosingTableBounds(lines, candidate) === null
+        ) {
           continue;
         }
         if (lineMatchesExcerpt(candLine)) {
@@ -2713,17 +3288,78 @@ function locateMarkdownTargetLines(
         }
       }
     }
+    return { startIdx, endIdx };
   }
 
   if (!hasMeaningfulExcerpt) {
     return null;
   }
 
+  // 1b. Multi-line excerpt without explicit line_start: locate exact block & reject ambiguous multi-matches!
+  if (cleanExcerpt.includes("\n")) {
+    const fullDoc = lines.join("\n");
+    const matchOffsets: number[] = [];
+    let searchFrom = 0;
+    while (searchFrom <= fullDoc.length) {
+      const idx = fullDoc.indexOf(cleanExcerpt, searchFrom);
+      if (idx === -1) {
+        break;
+      }
+      matchOffsets.push(idx);
+      searchFrom = idx + Math.max(1, cleanExcerpt.length);
+    }
+    if (matchOffsets.length > 1) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `批注选区在文档中出现 ${String(matchOffsets.length)} 次，存在定位歧义，请指定明确的行号范围（line_start/line_end）。`,
+      );
+    }
+    if (matchOffsets.length === 1 && matchOffsets[0] !== undefined) {
+      const beforeMatch = fullDoc.slice(0, matchOffsets[0]);
+      const startIdx = beforeMatch.length === 0 ? 0 : beforeMatch.split("\n").length - 1;
+      const spanLines = cleanExcerpt.split("\n").length;
+      const endIdx = Math.min(lines.length - 1, startIdx + spanLines - 1);
+      return { startIdx, endIdx };
+    }
+    return null;
+  }
+
+  // 1c. Exact separator line match (when caller explicitly selected a table alignment separator!)
+  if (excerptTargetsSeparator) {
+    const sepMatches: number[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const l = lines[i] ?? "";
+      if (
+        isMarkdownTableSeparatorLine(l) &&
+        (l.trim() === cleanExcerpt ||
+          l.trim().replace(/\s+/g, "") === cleanExcerpt.replace(/\s+/g, ""))
+      ) {
+        sepMatches.push(i);
+      }
+    }
+    if (sepMatches.length > 1) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        "文档中存在多张匹配该分隔线的表格，请指定行号范围后再修改表格对齐。",
+      );
+    }
+    if (sepMatches.length === 1 && sepMatches[0] !== undefined) {
+      return { startIdx: sepMatches[0], endIdx: sepMatches[0] };
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.POLICY_VIOLATION,
+      409,
+      "未能在文档中定位到对应的表格分隔线，已拒绝将表格语法追加至文末。",
+    );
+  }
+
   // 2. Exact full-line match (highest specificity — avoids touching unrelated substring occurrences!)
   const exactFullLineIdx = lines.findIndex(
-    (l) =>
+    (l, idx) =>
       isEligibleLine(l) &&
-      (!prefersTableRow || isMarkdownTableContentRowLine(l)) &&
+      (!prefersTableRow || findEnclosingTableBounds(lines, idx) !== null) &&
       (l.trim() === cleanExcerpt ||
         (normExcerpt.length >= 3 &&
           normalizeForTableExcerptMatch(l) === normExcerpt)),
@@ -2733,9 +3369,11 @@ function locateMarkdownTargetLines(
   }
 
   // 3. Table-cell & table-row boundary-aware matching (preferring data rows over table header row!)
+  const unescapedExcerpt = unescapeTableCellPipes(cleanExcerpt);
   const findBestTableRowMatch = (requireExactCell: boolean): number => {
     let headerFallbackIdx = -1;
     for (let i = 0; i < lines.length; i += 1) {
+      if (findEnclosingTableBounds(lines, i) === null) continue;
       const l = lines[i] ?? "";
       const cells = parseMarkdownTableRowCells(l);
       if (!cells) continue;
@@ -2743,10 +3381,12 @@ function locateMarkdownTargetLines(
         ? cells.some(
             (c) =>
               c === cleanExcerpt ||
+              unescapeTableCellPipes(c) === unescapedExcerpt ||
               (normExcerpt.length >= 1 &&
                 normalizeForTableExcerptMatch(c) === normExcerpt),
           )
         : l.includes(cleanExcerpt) ||
+          unescapeTableCellPipes(l).includes(unescapedExcerpt) ||
           (normExcerpt.length >= 2 &&
             normalizeForTableExcerptMatch(l).includes(normExcerpt));
       if (isMatch) {
@@ -2779,14 +3419,15 @@ function locateMarkdownTargetLines(
   }
 
   // 4. Structured table row / checklist / bullet / numbered item containing exact or normalized excerpt
-  const structuredIdx = lines.findIndex((l) => {
+  const structuredIdx = lines.findIndex((l, idx) => {
     const t = l.trim();
     return (
       isEligibleLine(l) &&
-      (isMarkdownTableContentRowLine(t) ||
+      (findEnclosingTableBounds(lines, idx) !== null ||
         /^[-*]\s+/.test(t) ||
         /^\d+[.、)]\s+/.test(t)) &&
-      l.includes(cleanExcerpt)
+      (l.includes(cleanExcerpt) ||
+        unescapeTableCellPipes(l).includes(unescapedExcerpt))
     );
   });
   if (structuredIdx >= 0) {
@@ -2813,16 +3454,6 @@ function locateMarkdownTargetLines(
     }
   }
 
-  // If caller provided an explicit line range even though excerpt changed earlier, honor the explicit line anchor
-  if (ann.line_start !== undefined && ann.line_start >= 1 && lines.length > 0) {
-    const clampedStart = Math.max(0, Math.min(lines.length - 1, ann.line_start - 1));
-    const clampedEnd = Math.max(
-      clampedStart,
-      Math.min(lines.length - 1, (ann.line_end ?? ann.line_start) - 1),
-    );
-    return { startIdx: clampedStart, endIdx: clampedEnd };
-  }
-
   return null;
 }
 
@@ -2835,58 +3466,15 @@ function buildCleanUnifiedDiff(
   beforeText: string,
   afterText: string,
 ): string | null {
-  if (beforeText === afterText) {
-    return null;
+  return buildSimpleUnifiedDiff(filename, beforeText, afterText);
+}
+
+function stripOuterSingleBackticks(text: string): string {
+  const t = text.trim();
+  if (t.length >= 2 && t.startsWith("`") && t.endsWith("`") && !t.slice(1, -1).includes("`")) {
+    return t.slice(1, -1);
   }
-  const beforeLines = beforeText.split("\n");
-  const afterLines = afterText.split("\n");
-  let prefix = 0;
-  while (
-    prefix < beforeLines.length &&
-    prefix < afterLines.length &&
-    beforeLines[prefix] === afterLines[prefix]
-  ) {
-    prefix += 1;
-  }
-  let beforeEnd = beforeLines.length - 1;
-  let afterEnd = afterLines.length - 1;
-  while (
-    beforeEnd >= prefix &&
-    afterEnd >= prefix &&
-    beforeLines[beforeEnd] === afterLines[afterEnd]
-  ) {
-    beforeEnd -= 1;
-    afterEnd -= 1;
-  }
-  const ctxStart = Math.max(0, prefix - 2);
-  const hunkLines: string[] = [];
-  for (let i = ctxStart; i < prefix; i += 1) {
-    hunkLines.push(` ${beforeLines[i] ?? ""}`);
-  }
-  for (let i = prefix; i <= beforeEnd; i += 1) {
-    hunkLines.push(`-${beforeLines[i] ?? ""}`);
-  }
-  for (let i = prefix; i <= afterEnd; i += 1) {
-    hunkLines.push(`+${afterLines[i] ?? ""}`);
-  }
-  const suffixEnd = Math.min(beforeLines.length - 1, beforeEnd + 2);
-  for (let i = beforeEnd + 1; i <= suffixEnd; i += 1) {
-    hunkLines.push(` ${beforeLines[i] ?? ""}`);
-  }
-  const oldCount = Math.max(
-    0,
-    Math.min(beforeLines.length - 1, beforeEnd + 2) - ctxStart + 1,
-  );
-  const newCount =
-    oldCount -
-    Math.max(0, beforeEnd - prefix + 1) +
-    Math.max(0, afterEnd - prefix + 1);
-  return [
-    `--- a/${filename}`,
-    `+++ b/${filename}`,
-    `@@ -${String(ctxStart + 1)},${String(oldCount)} +${String(ctxStart + 1)},${String(newCount)} @@`,
-    ...hunkLines,
-  ].join("\n");
+  return t;
 }
 
 function rewriteMarkdownTableRowInPlace(
@@ -2894,54 +3482,78 @@ function rewriteMarkdownTableRowInPlace(
   excerpt: string,
   intent: ParsedMarkdownEditIntent,
   headerCells: readonly string[] | null = null,
+  options?: {
+    readonly isHeaderRow?: boolean;
+    readonly expectedTableColCount?: number;
+    readonly useOuterPipes?: boolean;
+  },
 ): string {
   const cells = parseMarkdownTableRowCells(rowLine);
   if (!cells || cells.length < 2) {
     return rowLine;
   }
-  const expectedColCount = cells.length;
+  const expectedColCount = options?.expectedTableColCount ?? cells.length;
+  while (cells.length < expectedColCount) {
+    cells.push("");
+  }
+  const trimmedRow = rowLine.trim();
+  const useOuterPipes =
+    options?.useOuterPipes ??
+    (trimmedRow.startsWith("|") && hasUnescapedTrailingPipe(trimmedRow));
+  const isHeaderRow = options?.isHeaderRow === true;
 
-  // If replacementText itself is a Markdown table row, enforce identical column/pipe count!
+  // If replacementText itself is an outer-piped Markdown table row, enforce strict column count parity!
   if (
     (intent.kind === "replace_exact" || intent.kind === "rewrite") &&
-    isMarkdownTableContentRowLine(intent.replacementText)
+    isOuterPipedMarkdownTableRowLine(intent.replacementText)
   ) {
     const repCells = parseMarkdownTableRowCells(intent.replacementText);
-    if (repCells && repCells.length > 0) {
-      const normalizedCells: string[] = [];
-      for (let i = 0; i < expectedColCount; i += 1) {
-        if (i === expectedColCount - 1 && repCells.length > expectedColCount) {
-          normalizedCells.push(
-            sanitizeMarkdownTableCellText(repCells.slice(i).join(" ／ ")),
-          );
-        } else {
-          normalizedCells.push(
-            sanitizeMarkdownTableCellText(repCells[i] ?? cells[i] ?? ""),
-          );
-        }
-      }
-      return `| ${normalizedCells.join(" | ")} |`;
+    if (!repCells || repCells.length !== expectedColCount) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `表格列数校验失败：目标表格为 ${String(expectedColCount)} 列，替换行包含 ${String(repCells?.length ?? 0)} 列。`,
+      );
     }
+    const normalizedCells = repCells.map((c) => sanitizeMarkdownTableCellText(c));
+    return formatMarkdownTableRowLine(normalizedCells, useOuterPipes);
   }
 
   if (intent.kind === "replace_from_to") {
     const safeRep = sanitizeMarkdownTableCellText(intent.replacementText);
+    const unescFrom = unescapeTableCellPipes(intent.fromPhrase);
     const exactCellIdx = cells.findIndex(
       (c) =>
         c === intent.fromPhrase ||
+        unescapeTableCellPipes(c) === unescFrom ||
         normalizeForTableExcerptMatch(c) ===
           normalizeForTableExcerptMatch(intent.fromPhrase),
     );
     const hitCellIdx =
       exactCellIdx >= 0
         ? exactCellIdx
-        : cells.findIndex((c) => c.includes(intent.fromPhrase));
+        : cells.findIndex(
+            (c) =>
+              c.includes(intent.fromPhrase) ||
+              unescapeTableCellPipes(c).includes(unescFrom),
+          );
     if (hitCellIdx >= 0) {
       const prevCell = cells[hitCellIdx] ?? "";
-      cells[hitCellIdx] = prevCell.includes(intent.fromPhrase)
-        ? replaceFirstLiteral(prevCell, intent.fromPhrase, safeRep)
-        : safeRep;
-      return `| ${cells.join(" | ")} |`;
+      if (
+        prevCell === intent.fromPhrase ||
+        unescapeTableCellPipes(prevCell) === unescFrom
+      ) {
+        cells[hitCellIdx] = safeRep;
+      } else if (prevCell.includes(intent.fromPhrase)) {
+        cells[hitCellIdx] = replaceFirstLiteral(
+          prevCell,
+          intent.fromPhrase,
+          safeRep,
+        );
+      } else {
+        cells[hitCellIdx] = safeRep;
+      }
+      return formatMarkdownTableRowLine(cells, useOuterPipes);
     }
     // Check if `fromPhrase` refers to a table column header name (e.g. "把转化率改为 6.1%", "把方案A改为 ...", or "把自然搜索的转化率改为 6.1%")
     if (headerCells && headerCells.length === expectedColCount) {
@@ -2954,47 +3566,80 @@ function rewriteMarkdownTableRowInPlace(
         );
         if (headerColIdx >= 0) {
           cells[headerColIdx] = safeRep;
-          return `| ${cells.join(" | ")} |`;
+          return formatMarkdownTableRowLine(cells, useOuterPipes);
         }
       }
     }
+    throw new BotCampApiError(
+      API_ERROR_CODES.POLICY_VIOLATION,
+      409,
+      `未能在目标表格行中匹配到待替换内容「${intent.fromPhrase}」，已拒绝默认修改其他列。`,
+    );
   }
 
   const rawTrimmedExcerpt = excerpt.trim();
-  const singlePipeWrappedCells = rawTrimmedExcerpt.includes("|")
-    ? parseMarkdownTableRowCells(rawTrimmedExcerpt)
-    : null;
+  const parsedExcerptCells =
+    isOuterPipedMarkdownTableRowLine(rawTrimmedExcerpt) ||
+    rawTrimmedExcerpt === trimmedRow
+      ? parseMarkdownTableRowCells(rawTrimmedExcerpt)
+      : null;
+  const isFullRowExcerpt =
+    parsedExcerptCells !== null && parsedExcerptCells.length >= 2;
   const cleanExcerpt =
-    singlePipeWrappedCells && singlePipeWrappedCells.length === 1
-      ? (singlePipeWrappedCells[0] ?? "")
-      : rawTrimmedExcerpt;
+    parsedExcerptCells && parsedExcerptCells.length === 1
+      ? (parsedExcerptCells[0] ?? "")
+      : isFullRowExcerpt
+        ? ""
+        : rawTrimmedExcerpt;
+  const unescExcerpt = unescapeTableCellPipes(cleanExcerpt);
   const normExcerpt = normalizeForTableExcerptMatch(cleanExcerpt);
-  const exactMatchedCellIdx =
-    cleanExcerpt.length > 0 && !cleanExcerpt.includes("|")
-      ? cells.findIndex(
-          (c) =>
-            c === cleanExcerpt ||
-            (normExcerpt.length >= 1 &&
-              normalizeForTableExcerptMatch(c) === normExcerpt),
-        )
-      : -1;
-  const matchedCellIdx =
-    exactMatchedCellIdx >= 0
-      ? exactMatchedCellIdx
-      : cleanExcerpt.length > 0 && !cleanExcerpt.includes("|")
-        ? cells.findIndex(
-            (c) =>
-              c.includes(cleanExcerpt) ||
-              (normExcerpt.length >= 2 &&
-                normalizeForTableExcerptMatch(c).includes(normExcerpt)),
-          )
-        : -1;
 
-  if (
-    intent.kind === "replace_exact" ||
-    intent.kind === "rewrite" ||
-    intent.kind === "replace_from_to"
-  ) {
+  let exactMatchedCellIdx = -1;
+  if (cleanExcerpt.length > 0) {
+    exactMatchedCellIdx = cells.findIndex((c) => c === cleanExcerpt);
+    if (exactMatchedCellIdx < 0) {
+      exactMatchedCellIdx = cells.findIndex(
+        (c) => unescapeTableCellPipes(c) === unescExcerpt,
+      );
+    }
+    if (exactMatchedCellIdx < 0) {
+      const unwrappedMatches = cells
+        .map((c, idx) => ({
+          idx,
+          unwrapped: unescapeTableCellPipes(stripOuterSingleBackticks(c)),
+        }))
+        .filter(
+          (x) =>
+            x.unwrapped ===
+            unescapeTableCellPipes(stripOuterSingleBackticks(cleanExcerpt)),
+        );
+      if (unwrappedMatches.length === 1 && unwrappedMatches[0]) {
+        exactMatchedCellIdx = unwrappedMatches[0].idx;
+      }
+    }
+    if (exactMatchedCellIdx < 0 && normExcerpt.length >= 1) {
+      exactMatchedCellIdx = cells.findIndex(
+        (c) => normalizeForTableExcerptMatch(c) === normExcerpt,
+      );
+    }
+  }
+
+  let matchedCellIdx = exactMatchedCellIdx;
+  if (matchedCellIdx < 0 && cleanExcerpt.length > 0) {
+    matchedCellIdx = cells.findIndex((c) => c.includes(cleanExcerpt));
+    if (matchedCellIdx < 0) {
+      matchedCellIdx = cells.findIndex((c) =>
+        unescapeTableCellPipes(c).includes(unescExcerpt),
+      );
+    }
+    if (matchedCellIdx < 0 && normExcerpt.length >= 2) {
+      matchedCellIdx = cells.findIndex((c) =>
+        normalizeForTableExcerptMatch(c).includes(normExcerpt),
+      );
+    }
+  }
+
+  if (intent.kind === "replace_exact" || intent.kind === "rewrite") {
     const newVal = sanitizeMarkdownTableCellText(intent.replacementText);
     const hintedHeaderIdx =
       intent.kind === "rewrite" &&
@@ -3008,26 +3653,59 @@ function rewriteMarkdownTableRowInPlace(
     const canEditMatchedCell =
       matchedCellIdx > 0 ||
       (matchedCellIdx === 0 &&
-        (intent.kind === "replace_exact" || exactMatchedCellIdx === 0));
+        (intent.kind === "replace_exact" ||
+          exactMatchedCellIdx === 0 ||
+          isHeaderRow));
     if (hintedHeaderIdx >= 0 && matchedCellIdx <= 0) {
       cells[hintedHeaderIdx] = newVal;
     } else if (canEditMatchedCell) {
       const cellVal = cells[matchedCellIdx] ?? "";
-      cells[matchedCellIdx] =
-        cleanExcerpt.length > 0 &&
-        cellVal.includes(cleanExcerpt) &&
-        cellVal !== cleanExcerpt &&
-        (intent.kind === "replace_exact" ||
-          /^\*\*[^*]+\*\*$/.test(cellVal.trim()))
-          ? replaceFirstLiteral(cellVal, cleanExcerpt, newVal)
-          : newVal;
-    } else {
-      // Rewrite primary target/standard cell rather than splicing onto row end
+      const isWholeCellMatch =
+        exactMatchedCellIdx === matchedCellIdx ||
+        cellVal === cleanExcerpt ||
+        unescapeTableCellPipes(cellVal) === unescExcerpt;
+      if (isWholeCellMatch) {
+        cells[matchedCellIdx] = newVal;
+      } else if (cleanExcerpt.length > 0 && cellVal.includes(cleanExcerpt)) {
+        cells[matchedCellIdx] = replaceFirstLiteral(
+          cellVal,
+          cleanExcerpt,
+          newVal,
+        );
+      } else if (
+        unescExcerpt.length > 0 &&
+        unescapeTableCellPipes(cellVal).includes(unescExcerpt)
+      ) {
+        cells[matchedCellIdx] = sanitizeMarkdownTableCellText(
+          replaceFirstLiteral(
+            unescapeTableCellPipes(cellVal),
+            unescExcerpt,
+            newVal,
+          ),
+        );
+      } else {
+        cells[matchedCellIdx] = newVal;
+      }
+    } else if (cleanExcerpt.length > 0) {
+      // Explicit cell excerpt failed to match any column in this row -> return conflict, NEVER silently overwrite col 3!
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `未能在目标表格行中定位到选中单元格「${cleanExcerpt.slice(0, 40)}」，已拒绝默认修改其他列。`,
+      );
+    } else if (!isHeaderRow) {
+      // Unexcerpted row-level rewrite (e.g. explicit `line_start` without excerpt) targets the value column on a data row
       const primaryColIdx =
         cells.length >= 3 ? Math.min(2, cells.length - 1) : 1;
       cells[primaryColIdx] = newVal;
+    } else {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        "修改表头行时请指定具体的表头列名或提供与整表列数一致的完整表头行。",
+      );
     }
-    return `| ${cells.join(" | ")} |`;
+    return formatMarkdownTableRowLine(cells, useOuterPipes);
   }
 
   // `supplement`: choose risk-guard cell if risk/penalty-related, else matched content cell or target standard cell
@@ -3037,7 +3715,7 @@ function rewriteMarkdownTableRowInPlace(
   );
   const targetIdx = isRiskOrContractNote
     ? cells.length - 1
-    : matchedCellIdx > 0
+    : matchedCellIdx >= 0
       ? matchedCellIdx
       : cells.length >= 3
         ? Math.min(2, cells.length - 1)
@@ -3049,21 +3727,129 @@ function rewriteMarkdownTableRowInPlace(
       : prevCell.includes(prose)
         ? prevCell
         : `${prevCell}（${prose}）`;
-  return `| ${cells.join(" | ")} |`;
+  return formatMarkdownTableRowLine(cells, useOuterPipes);
 }
 
-function applyCleanMarkdownAnnotationInPlace(
-  content: string,
-  ann: ArtifactAnnotationItem,
-  nextRevision: number,
-): {
-  readonly updatedContent: string;
+function validateMultiLineTableRangeReplacement(params: {
+  readonly lines: readonly string[];
+  readonly startIdx: number;
+  readonly endIdx: number;
+  readonly nextSliceLines: readonly string[];
+}): void {
+  const { lines, startIdx, endIdx, nextSliceLines } = params;
+  // Find every Markdown table that overlaps [startIdx, endIdx]
+  const seenHeaderIdxs = new Set<number>();
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const bounds = findEnclosingTableBounds(lines, i);
+    if (!bounds || seenHeaderIdxs.has(bounds.headerIdx)) {
+      continue;
+    }
+    seenHeaderIdxs.add(bounds.headerIdx);
+    const replacesWholeTable =
+      startIdx <= bounds.headerIdx && endIdx >= bounds.endIdx;
+    if (replacesWholeTable) {
+      // Whole-table replacement: if replacement contains a table, ensure internal column count consistency
+      const repSepIdx = nextSliceLines.findIndex((l) =>
+        isMarkdownTableSeparatorLine(l),
+      );
+      if (repSepIdx >= 1) {
+        const repSepCells = parseMarkdownTableSeparatorCells(
+          nextSliceLines[repSepIdx] ?? "",
+        );
+        const repHeaderCells = parseMarkdownTableRowCells(
+          nextSliceLines[repSepIdx - 1] ?? "",
+        );
+        if (
+          !repSepCells ||
+          !repHeaderCells ||
+          repHeaderCells.length !== repSepCells.length
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            409,
+            "替换后的 Markdown 表格表头与分隔线列数不一致。",
+          );
+        }
+        for (let r = repSepIdx + 1; r < nextSliceLines.length; r += 1) {
+          const rowLine = nextSliceLines[r] ?? "";
+          if (!isMarkdownTableContentRowLine(rowLine)) {
+            break;
+          }
+          const rc = parseMarkdownTableRowCells(rowLine);
+          if (!rc || rc.length !== repSepCells.length) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.POLICY_VIOLATION,
+              409,
+              "替换后的 Markdown 表格数据行与分隔线列数不一致。",
+            );
+          }
+        }
+      }
+      continue;
+    }
+
+    // Partial replacement overlapping a table (e.g. header + separator while keeping original data rows!)
+    const updatedDocLines = [
+      ...lines.slice(0, startIdx),
+      ...nextSliceLines,
+      ...lines.slice(endIdx + 1),
+    ];
+    const lineDelta = nextSliceLines.length - (endIdx - startIdx + 1);
+    const newHeaderIdx =
+      startIdx <= bounds.headerIdx ? startIdx : bounds.headerIdx;
+    const newEndIdx = bounds.endIdx + lineDelta;
+    const updatedTableLines = updatedDocLines.slice(newHeaderIdx, newEndIdx + 1);
+    if (updatedTableLines.length < 2) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        "局部修改破坏了表格表头或分隔线结构。",
+      );
+    }
+    const headerCells = parseMarkdownTableRowCells(updatedTableLines[0] ?? "");
+    const sepCells = parseMarkdownTableSeparatorCells(
+      updatedTableLines[1] ?? "",
+    );
+    if (
+      !headerCells ||
+      !sepCells ||
+      headerCells.length !== bounds.colCount ||
+      sepCells.length !== bounds.colCount
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `表格列数校验失败：局部修订不能将 ${String(bounds.colCount)} 列表格的表头或分隔线改为不同列数或非法对齐语法。`,
+      );
+    }
+    for (let r = 2; r < updatedTableLines.length; r += 1) {
+      const dataCells = parseMarkdownTableRowCells(updatedTableLines[r] ?? "");
+      if (!dataCells || dataCells.length !== bounds.colCount) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.POLICY_VIOLATION,
+          409,
+          `表格列数校验失败：表格数据行列数必须与表头 (${String(bounds.colCount)} 列) 保持一致。`,
+        );
+      }
+    }
+  }
+}
+
+function applyResolvedMarkdownAnnotationToLines(params: {
+  readonly lines: readonly string[];
+  readonly ann: ArtifactAnnotationItem;
+  readonly located: { readonly startIdx: number; readonly endIdx: number } | null;
+  readonly nextRevision: number;
+}): {
+  readonly updatedLines: string[];
   readonly summaryEntry: string;
   readonly patchedInPlace: boolean;
 } {
+  const { ann, located, nextRevision } = params;
+  const lines = [...params.lines];
   const rawInst = ann.instruction.trim();
   if (rawInst.length === 0) {
-    return { updatedContent: content, summaryEntry: "", patchedInPlace: false };
+    return { updatedLines: lines, summaryEntry: "", patchedInPlace: false };
   }
   const intent = parseCleanMarkdownEditIntent(rawInst);
   const shortTargetLabel = truncateTitleAtCleanBoundary(
@@ -3076,33 +3862,15 @@ function applyCleanMarkdownAnnotationInPlace(
   );
   const summaryEntry = `针对「${shortTargetLabel || "重点条款"}」：${intent.summaryNote}`;
 
-  // Fast exact multi-line quote replacement when excerpt spans multiple lines
-  if (
-    ann.excerpt.includes("\n") &&
-    content.includes(ann.excerpt) &&
-    (intent.kind === "replace_exact" || intent.kind === "rewrite")
-  ) {
-    return {
-      updatedContent: replaceFirstLiteral(
-        content,
-        ann.excerpt,
-        intent.replacementText,
-      ),
-      summaryEntry,
-      patchedInPlace: true,
-    };
-  }
-
-  const lines = content.split("\n");
-  const located = locateMarkdownTargetLines(lines, ann);
   if (!located) {
     // Clean body supplement ONLY when target excerpt is no longer present anywhere in the document
     const bodyText =
       intent.kind === "supplement"
         ? intent.cleanProse
         : intent.replacementText;
+    const appended = `${lines.join("\n").trimEnd()}\n\n- **v${String(nextRevision)} 补充修订（${shortTargetLabel || "重点条款"}）**：${ensureCleanSentenceEnding(bodyText)}`;
     return {
-      updatedContent: `${content.trimEnd()}\n\n- **v${String(nextRevision)} 补充修订（${shortTargetLabel || "重点条款"}）**：${ensureCleanSentenceEnding(bodyText)}`,
+      updatedLines: appended.split("\n"),
       summaryEntry,
       patchedInPlace: false,
     };
@@ -3110,12 +3878,12 @@ function applyCleanMarkdownAnnotationInPlace(
 
   const { startIdx, endIdx } = located;
 
-  // Multi-line range (`line_range` spanning > 1 lines)
+  // Multi-line range (`line_range` or multi-line quote spanning > 1 lines)
   if (endIdx > startIdx) {
     const sliceText = lines.slice(startIdx, endIdx + 1).join("\n");
     let nextSlice: string;
     if (
-      intent.kind === "replace_exact" &&
+      (intent.kind === "replace_exact" || intent.kind === "rewrite") &&
       ann.excerpt &&
       sliceText.includes(ann.excerpt)
     ) {
@@ -3138,17 +3906,26 @@ function applyCleanMarkdownAnnotationInPlace(
       intent.kind === "rewrite" ||
       intent.kind === "replace_from_to"
     ) {
-      nextSlice = ensureCleanSentenceEnding(intent.replacementText);
+      nextSlice = intent.replacementText.includes("\n")
+        ? intent.replacementText
+        : ensureCleanSentenceEnding(intent.replacementText);
     } else {
       nextSlice = `${sliceText.trimEnd()}\n- ${ensureCleanSentenceEnding(intent.cleanProse)}`;
     }
+    const nextSliceLines = nextSlice.split("\n");
+    validateMultiLineTableRangeReplacement({
+      lines,
+      startIdx,
+      endIdx,
+      nextSliceLines,
+    });
     const updatedLines = [
       ...lines.slice(0, startIdx),
-      ...nextSlice.split("\n"),
+      ...nextSliceLines,
       ...lines.slice(endIdx + 1),
     ];
     return {
-      updatedContent: updatedLines.join("\n"),
+      updatedLines,
       summaryEntry,
       patchedInPlace: true,
     };
@@ -3157,17 +3934,58 @@ function applyCleanMarkdownAnnotationInPlace(
   const fullLine = lines[startIdx] ?? "";
   const trimmedLine = fullLine.trim();
 
-  // Case A: Markdown table row -> cleanly rewrite cell/row in-place while preserving exact pipe count!
-  if (isMarkdownTableContentRowLine(trimmedLine)) {
-    const headerCells = findEnclosingTableHeaderCells(lines, startIdx);
-    lines[startIdx] = rewriteMarkdownTableRowInPlace(
-      fullLine,
-      ann.excerpt,
-      intent,
-      headerCells,
+  // Case A0: Markdown table separator line -> strictly validate alignment syntax & exact table column count!
+  if (isMarkdownTableSeparatorLine(trimmedLine)) {
+    const tableBounds = findEnclosingTableBounds(lines, startIdx);
+    const expectedCols =
+      tableBounds?.colCount ??
+      parseMarkdownTableSeparatorCells(trimmedLine)?.length ??
+      0;
+    if (intent.kind !== "replace_exact" && intent.kind !== "rewrite") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        "表格分隔线仅支持替换为合法的列对齐语法（如 `| :--- | :---: | ---: |`）。",
+      );
+    }
+    const nextSepCells = parseMarkdownTableSeparatorCells(intent.replacementText);
+    if (!nextSepCells || nextSepCells.length !== expectedCols) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `表格分隔线校验失败：当前表格共 ${String(expectedCols)} 列，替换内容不是合法的 ${String(expectedCols)} 列对齐分隔线。`,
+      );
+    }
+    lines[startIdx] = formatMarkdownTableRowLine(
+      nextSepCells,
+      tableBounds?.usesOuterPipes ?? true,
     );
     return {
-      updatedContent: lines.join("\n"),
+      updatedLines: lines,
+      summaryEntry,
+      patchedInPlace: true,
+    };
+  }
+
+  // Case A: Markdown table row -> cleanly rewrite cell/row in-place while preserving exact pipe count!
+  const enclosingTableBounds = findEnclosingTableBounds(lines, startIdx);
+  if (enclosingTableBounds !== null && isMarkdownTableContentRowLine(trimmedLine)) {
+    const headerCells = enclosingTableBounds.headerCells;
+    const effectiveTableExcerpt =
+      ann.excerpt.trim() === ann.artifact_filename ? "" : ann.excerpt;
+    lines[startIdx] = rewriteMarkdownTableRowInPlace(
+      fullLine,
+      effectiveTableExcerpt,
+      intent,
+      headerCells,
+      {
+        isHeaderRow: enclosingTableBounds.headerIdx === startIdx,
+        expectedTableColCount: enclosingTableBounds.colCount,
+        useOuterPipes: enclosingTableBounds.usesOuterPipes,
+      },
+    );
+    return {
+      updatedLines: lines,
       summaryEntry,
       patchedInPlace: true,
     };
@@ -3192,7 +4010,7 @@ function applyCleanMarkdownAnnotationInPlace(
       );
     }
     return {
-      updatedContent: lines.join("\n"),
+      updatedLines: lines,
       summaryEntry,
       patchedInPlace: true,
     };
@@ -3247,7 +4065,7 @@ function applyCleanMarkdownAnnotationInPlace(
         `${markerPrefix}${boldLabelPrefix}${ensureCleanSentenceEnding(combinedBody, isChecklist)}`;
     }
     return {
-      updatedContent: lines.join("\n"),
+      updatedLines: lines,
       summaryEntry,
       patchedInPlace: true,
     };
@@ -3279,7 +4097,10 @@ function applyCleanMarkdownAnnotationInPlace(
     intent.kind === "replace_from_to"
   ) {
     const leadingIndent = /^\s*/.exec(fullLine)?.[0] ?? "";
-    lines[startIdx] = `${leadingIndent}${ensureCleanSentenceEnding(intent.replacementText)}`;
+    const formatted = intent.replacementText.includes("\n")
+      ? intent.replacementText
+      : `${leadingIndent}${ensureCleanSentenceEnding(intent.replacementText)}`;
+    lines.splice(startIdx, 1, ...formatted.split("\n"));
   } else {
     const cleanParagraph = fullLine.replace(/[。；;\s]+$/u, "");
     lines[startIdx] = cleanParagraph.includes(intent.cleanProse)
@@ -3288,9 +4109,229 @@ function applyCleanMarkdownAnnotationInPlace(
   }
 
   return {
-    updatedContent: lines.join("\n"),
+    updatedLines: lines,
     summaryEntry,
     patchedInPlace: true,
+  };
+}
+
+function isAddColumnAnnotation(ann: ArtifactAnnotationItem): boolean {
+  return (
+    ann.anchor_kind === "table_cells" &&
+    /(?:补上|加上|新增|添加|补充).*(?:列|同比|环比|占比|字段|变化)/u.test(
+      ann.instruction,
+    )
+  );
+}
+
+function applyBatchCleanMarkdownAnnotations(
+  content: string,
+  annotations: readonly ArtifactAnnotationItem[],
+  nextRevision: number,
+): {
+  readonly updatedContent: string;
+  readonly summaryEntries: readonly string[];
+} {
+  const originalLines = content.split("\n");
+  const originalFencesBalanced = hasBalancedMarkdownCodeFences(content);
+
+  const originalTables = findAllGfmMarkdownTables(originalLines);
+  const addColAnns: {
+    readonly ann: ArtifactAnnotationItem;
+    readonly origIdx: number;
+    readonly origHeaderIdx: number;
+  }[] = [];
+  const lineAnns: {
+    readonly ann: ArtifactAnnotationItem;
+    readonly origIdx: number;
+    readonly located: { readonly startIdx: number; readonly endIdx: number } | null;
+  }[] = [];
+
+  for (let i = 0; i < annotations.length; i += 1) {
+    const ann = annotations[i];
+    if (!ann || ann.instruction.trim().length === 0) {
+      continue;
+    }
+    if (isAddColumnAnnotation(ann)) {
+      if (
+        ann.line_start !== undefined &&
+        (ann.line_start < 1 ||
+          ann.line_start > originalLines.length ||
+          (ann.line_end !== undefined &&
+            (ann.line_end < ann.line_start ||
+              ann.line_end > originalLines.length)))
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.POLICY_VIOLATION,
+          409,
+          `批注行号范围 (${String(ann.line_start)}-${String(ann.line_end ?? ann.line_start)}) 超出文档有效行数 (${String(originalLines.length)})。`,
+        );
+      }
+      const targetTable = findTargetMarkdownTableRange(originalLines, ann);
+      if (!targetTable) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.POLICY_VIOLATION,
+          409,
+          originalTables.length === 0
+            ? "文档中未找到有效的 Markdown 表格，无法新增列。"
+            : "批注锚点未能定位到唯一有效的 Markdown 表格，已拒绝默认改写第一张表；请指定明确行号范围（line_start）。",
+        );
+      }
+      addColAnns.push({
+        ann,
+        origIdx: i,
+        origHeaderIdx: targetTable.headerIdx,
+      });
+    } else {
+      const located = locateMarkdownTargetLines(originalLines, ann);
+      lineAnns.push({ ann, origIdx: i, located });
+    }
+  }
+
+  // Detect overlapping line ranges in the same batch (allow distinct cell excerpts on the same table row)
+  const locatedEntries = lineAnns.filter(
+    (entry): entry is typeof entry & {
+      readonly located: { readonly startIdx: number; readonly endIdx: number };
+    } => entry.located !== null,
+  );
+  for (let i = 0; i < locatedEntries.length; i += 1) {
+    const a = locatedEntries[i];
+    if (!a) {
+      continue;
+    }
+    for (let j = i + 1; j < locatedEntries.length; j += 1) {
+      const b = locatedEntries[j];
+      if (!b) {
+        continue;
+      }
+      const overlaps =
+        a.located.startIdx <= b.located.endIdx &&
+        b.located.startIdx <= a.located.endIdx;
+      if (!overlaps) {
+        continue;
+      }
+      const bothSameSingleTableRow =
+        a.located.startIdx === a.located.endIdx &&
+        b.located.startIdx === b.located.endIdx &&
+        a.located.startIdx === b.located.startIdx &&
+        findEnclosingTableBounds(originalLines, a.located.startIdx) !== null &&
+        a.ann.excerpt.trim().length > 0 &&
+        b.ann.excerpt.trim().length > 0 &&
+        a.ann.excerpt.trim() !== b.ann.excerpt.trim();
+      if (!bothSameSingleTableRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.POLICY_VIOLATION,
+          409,
+          `同一批批注存在重叠行号范围（第 ${String(a.located.startIdx + 1)}-${String(a.located.endIdx + 1)} 行与第 ${String(b.located.startIdx + 1)}-${String(b.located.endIdx + 1)} 行），请拆分后提交。`,
+        );
+      }
+    }
+  }
+
+  // Apply located annotations bottom-up (descending startIdx) so earlier line insertions NEVER shift later anchors!
+  const sortedLocated = [...locatedEntries].sort((a, b) => {
+    if (b.located.startIdx !== a.located.startIdx) {
+      return b.located.startIdx - a.located.startIdx;
+    }
+    if (b.located.endIdx !== a.located.endIdx) {
+      return b.located.endIdx - a.located.endIdx;
+    }
+    return a.origIdx - b.origIdx;
+  });
+  const unlocatedEntries = lineAnns.filter((entry) => entry.located === null);
+
+  let workingLines = [...originalLines];
+  const summaryByOrigIdx = new Map<number, string>();
+  const lineShiftRecords: {
+    readonly origEndIdx: number;
+    readonly delta: number;
+  }[] = [];
+
+  for (const entry of sortedLocated) {
+    const beforeLen = workingLines.length;
+    const res = applyResolvedMarkdownAnnotationToLines({
+      lines: workingLines,
+      ann: entry.ann,
+      located: entry.located,
+      nextRevision,
+    });
+    workingLines = res.updatedLines;
+    const delta = workingLines.length - beforeLen;
+    if (delta !== 0) {
+      lineShiftRecords.push({ origEndIdx: entry.located.endIdx, delta });
+    }
+    if (res.summaryEntry.length > 0) {
+      summaryByOrigIdx.set(entry.origIdx, res.summaryEntry);
+    }
+  }
+
+  for (const entry of unlocatedEntries) {
+    const res = applyResolvedMarkdownAnnotationToLines({
+      lines: workingLines,
+      ann: entry.ann,
+      located: null,
+      nextRevision,
+    });
+    workingLines = res.updatedLines;
+    if (res.summaryEntry.length > 0) {
+      summaryByOrigIdx.set(entry.origIdx, res.summaryEntry);
+    }
+  }
+
+  let nextContent = workingLines.join("\n");
+  for (const colEntry of addColAnns) {
+    let adjustedHeaderIdx = colEntry.origHeaderIdx;
+    for (const shift of lineShiftRecords) {
+      if (shift.origEndIdx < colEntry.origHeaderIdx) {
+        adjustedHeaderIdx += shift.delta;
+      }
+    }
+    const adjustedAnn: ArtifactAnnotationItem = {
+      ...(colEntry.ann.annotation_id !== undefined
+        ? { annotation_id: colEntry.ann.annotation_id }
+        : {}),
+      artifact_filename: colEntry.ann.artifact_filename,
+      anchor_kind: colEntry.ann.anchor_kind,
+      ...(colEntry.ann.selector !== undefined
+        ? { selector: colEntry.ann.selector }
+        : {}),
+      line_start: adjustedHeaderIdx + 1,
+      line_end: adjustedHeaderIdx + 1,
+      excerpt: colEntry.ann.excerpt,
+      instruction: colEntry.ann.instruction,
+    };
+    const appendResult = tryAppendColumnToMarkdownTable(
+      nextContent,
+      adjustedAnn,
+    );
+    if (!appendResult.applied) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        "批注未能定位到目标 Markdown 表格，无法新增列。",
+      );
+    }
+    nextContent = appendResult.updated;
+    summaryByOrigIdx.set(
+      colEntry.origIdx,
+      `针对表格：${colEntry.ann.instruction.trim().slice(0, 40)}`,
+    );
+  }
+
+  if (originalFencesBalanced && !hasBalancedMarkdownCodeFences(nextContent)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.POLICY_VIOLATION,
+      409,
+      "批注替换内容导致 Markdown 代码围栏（``` / ~~~）未闭合，已拒绝提交。",
+    );
+  }
+
+  const orderedSummaries = Array.from(summaryByOrigIdx.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, summary]) => summary);
+  return {
+    updatedContent: nextContent,
+    summaryEntries: orderedSummaries,
   };
 }
 
@@ -3317,14 +4358,16 @@ function applyUnannotatedFeedbackToMarkdownInPlace(
         const normRowCue = normalizeForTableExcerptMatch(rowCue);
         const rowHitIdx = lines.findIndex(
           (l, idx) =>
+            findEnclosingTableBounds(lines, idx) !== null &&
             isMarkdownTableContentRowLine(l) &&
             !isTableHeaderRowAt(lines, idx) &&
             (l.includes(rowCue) ||
               normalizeForTableExcerptMatch(l).includes(normRowCue)),
         );
         if (rowHitIdx >= 0) {
-          const headerCells = findEnclosingTableHeaderCells(lines, rowHitIdx);
-          if (headerCells) {
+          const tableBounds = findEnclosingTableBounds(lines, rowHitIdx);
+          const headerCells = tableBounds?.headerCells ?? null;
+          if (headerCells && tableBounds) {
             const colHitIdx = headerCells.findIndex((hc) =>
               matchesTableColumnHeaderCue(hc, colCue),
             );
@@ -3337,7 +4380,10 @@ function applyUnannotatedFeedbackToMarkdownInPlace(
               rowCells[colHitIdx] = sanitizeMarkdownTableCellText(
                 intent.replacementText,
               );
-              lines[rowHitIdx] = `| ${rowCells.join(" | ")} |`;
+              lines[rowHitIdx] = formatMarkdownTableRowLine(
+                rowCells,
+                tableBounds.usesOuterPipes,
+              );
               return lines.join("\n");
             }
           }
@@ -3348,6 +4394,7 @@ function applyUnannotatedFeedbackToMarkdownInPlace(
     // Prefer matching a table data row (not table header!) or exact line first
     const dataTableIdx = lines.findIndex(
       (l, idx) =>
+        findEnclosingTableBounds(lines, idx) !== null &&
         isMarkdownTableContentRowLine(l) &&
         !isTableHeaderRowAt(lines, idx) &&
         l.includes(intent.fromPhrase),
@@ -3374,13 +4421,18 @@ function applyUnannotatedFeedbackToMarkdownInPlace(
 
     if (targetIdx >= 0) {
       const targetLine = lines[targetIdx] ?? "";
-      if (isMarkdownTableContentRowLine(targetLine)) {
-        const headerCells = findEnclosingTableHeaderCells(lines, targetIdx);
+      const targetBounds = findEnclosingTableBounds(lines, targetIdx);
+      if (targetBounds && isMarkdownTableContentRowLine(targetLine)) {
         lines[targetIdx] = rewriteMarkdownTableRowInPlace(
           targetLine,
           intent.fromPhrase,
           intent,
-          headerCells,
+          targetBounds.headerCells,
+          {
+            isHeaderRow: targetBounds.headerIdx === targetIdx,
+            expectedTableColCount: targetBounds.colCount,
+            useOuterPipes: targetBounds.usesOuterPipes,
+          },
         );
       } else {
         lines[targetIdx] = replaceFirstLiteral(
@@ -3474,9 +4526,8 @@ function applyCleanArtifactsRevision(params: {
     );
   }
 
-  // Partition annotations: delegate ONLY HTML/DOM and add-column table_cells (`.md`/`.csv`/`.tsv`)
-  // to `applyAnchoredAnnotationsToArtifacts`; handle ALL Markdown quote / line_range / table_row
-  // edits cleanly in-place with zero ugly `; 改为：<raw>` splices!
+  // Partition annotations: delegate ONLY HTML/DOM and CSV/TSV to `applyAnchoredAnnotationsToArtifacts`;
+  // handle ALL Markdown quote / line_range / table_row / add-column edits cleanly inside our batch-offset-tracked pipeline!
   const delegatedAnns: ArtifactAnnotationItem[] = [];
   const cleanMarkdownAnns: ArtifactAnnotationItem[] = [];
 
@@ -3494,16 +4545,10 @@ function applyCleanArtifactsRevision(params: {
       (targetArt.filename.endsWith(".csv") ||
         targetArt.filename.endsWith(".tsv") ||
         targetArt.language === "csv");
-    const wantsAddColumn =
-      ann.anchor_kind === "table_cells" &&
-      /(?:补上|加上|新增|添加|补充).*(?:列|同比|环比|占比|字段|变化)/u.test(
-        ann.instruction,
-      );
     if (
       isHtml ||
       isCsvOrTsv ||
-      ann.anchor_kind === "dom_element" ||
-      wantsAddColumn
+      ann.anchor_kind === "dom_element"
     ) {
       delegatedAnns.push(ann);
     } else {
@@ -3558,22 +4603,15 @@ function applyCleanArtifactsRevision(params: {
       if (matchingAnns.length === 0) {
         return Object.freeze(art);
       }
-      let nextContent = art.content;
-      const summaryEntries: string[] = [];
-      for (const ann of matchingAnns) {
-        const patched = applyCleanMarkdownAnnotationInPlace(
-          nextContent,
-          ann,
-          params.nextRevision,
-        );
-        nextContent = patched.updatedContent;
-        if (patched.summaryEntry.length > 0) {
-          summaryEntries.push(patched.summaryEntry);
-        }
-      }
+      const batchResult = applyBatchCleanMarkdownAnnotations(
+        art.content,
+        matchingAnns,
+        params.nextRevision,
+      );
+      const nextContent = batchResult.updatedContent;
       const summaryLabel =
-        summaryEntries.length > 0
-          ? `（${summaryEntries.join("；").slice(0, 96)}）`
+        batchResult.summaryEntries.length > 0
+          ? `（${batchResult.summaryEntries.join("；").slice(0, 96)}）`
           : "";
       return Object.freeze({
         ...art,
@@ -3590,9 +4628,31 @@ function applyCleanArtifactsRevision(params: {
   );
 }
 
+export function validateMarkdownAnnotationsPreFlight(params: {
+  readonly artifacts: readonly WorkspaceArtifactView[];
+  readonly annotations: readonly ArtifactAnnotationItem[];
+  readonly feedback: string;
+  readonly nextRevision: number;
+}): void {
+  if (params.annotations.length === 0 || params.artifacts.length === 0) {
+    return;
+  }
+  applyCleanArtifactsRevision({
+    prevArtifacts: params.artifacts.map((a) => ({
+      filename: a.filename,
+      language: a.language,
+      content: a.content,
+      summary: a.summary,
+    })),
+    annotations: params.annotations,
+    feedback: params.feedback,
+    nextRevision: params.nextRevision,
+  });
+}
+
 interface ActiveCloudStreamEntry {
   readonly taskId: string;
-  readonly messageId: string;
+  readonly messageId: string | null;
   readonly threadId: string;
   readonly bot: PublicActorView;
   readonly controller: AbortController;
@@ -3647,6 +4707,7 @@ export class BotOrchestrator {
     string,
     PendingDualMentionHandoff
   >();
+  private readonly scheduleRunLocks = new Map<string, Promise<void>>();
 
   constructor(options: BotOrchestratorOptions) {
     this.store = options.store;
@@ -3722,14 +4783,19 @@ export class BotOrchestrator {
 
   private registerActiveCloudStream(entry: ActiveCloudStreamEntry): void {
     this.activeStreamsByTask.set(entry.taskId, entry);
-    this.activeStreamsByMessage.set(entry.messageId, entry);
+    if (entry.messageId !== null) {
+      this.activeStreamsByMessage.set(entry.messageId, entry);
+    }
   }
 
   private unregisterActiveCloudStream(entry: ActiveCloudStreamEntry): void {
     if (this.activeStreamsByTask.get(entry.taskId) === entry) {
       this.activeStreamsByTask.delete(entry.taskId);
     }
-    if (this.activeStreamsByMessage.get(entry.messageId) === entry) {
+    if (
+      entry.messageId !== null &&
+      this.activeStreamsByMessage.get(entry.messageId) === entry
+    ) {
       this.activeStreamsByMessage.delete(entry.messageId);
     }
   }
@@ -3744,7 +4810,9 @@ export class BotOrchestrator {
     if (entry.finalized) {
       return {
         task: this.store.getWorkspaceTask(entry.taskId),
-        message: this.store.getMessageById(entry.messageId),
+        message: entry.messageId
+          ? this.store.getMessageById(entry.messageId)
+          : null,
       };
     }
     entry.finalized = true;
@@ -4152,26 +5220,47 @@ export class BotOrchestrator {
       const revisedVariants: readonly DeliverableVariantCandidate[] | undefined =
         task.variant_candidates && task.variant_candidates.length > 0
           ? task.variant_candidates.map((cand) => {
-              const revOut = applyCleanArtifactsRevision({
-                prevArtifacts: [
-                  {
-                    filename: cand.filename,
-                    language: cand.language,
-                    content: cand.content,
-                    summary: cand.summary,
-                  },
-                ],
-                annotations: effectiveAnnotations,
-                feedback,
-                nextRevision: task.revision,
-              })[0];
-              return revOut
-                ? {
+              if (
+                task.selected_variant_id &&
+                cand.variant_id === task.selected_variant_id
+              ) {
+                const matchedRev =
+                  revisedArtifacts.find((a) => a.filename === cand.filename) ??
+                  revisedArtifacts[0];
+                if (matchedRev) {
+                  return {
                     ...cand,
-                    content: revOut.content,
-                    summary: revOut.summary,
-                  }
-                : cand;
+                    filename: matchedRev.filename,
+                    language: matchedRev.language,
+                    content: matchedRev.content,
+                    summary: matchedRev.summary,
+                  };
+                }
+              }
+              try {
+                const revOut = applyCleanArtifactsRevision({
+                  prevArtifacts: [
+                    {
+                      filename: cand.filename,
+                      language: cand.language,
+                      content: cand.content,
+                      summary: cand.summary,
+                    },
+                  ],
+                  annotations: effectiveAnnotations,
+                  feedback,
+                  nextRevision: task.revision,
+                })[0];
+                return revOut
+                  ? {
+                      ...cand,
+                      content: revOut.content,
+                      summary: revOut.summary,
+                    }
+                  : cand;
+              } catch {
+                return cand;
+              }
             })
           : undefined;
 
@@ -4222,18 +5311,39 @@ export class BotOrchestrator {
         this.events.publish({
           type: "im.message.created",
           actorHandle: bot.handle,
+          senderActorId: bot.actor_id,
           targetActorIds: created.memberActorIds,
           payload: Object.freeze({
             thread_id: thread.thread_id,
             message: created.message,
           }),
+          ...(created.message.reply_to
+            ? {
+                transformForSubscriber: (viewerActorId: string) => {
+                  const hydrated = this.store.getMessageByIdForViewer(
+                    created.message.message_id,
+                    viewerActorId,
+                  );
+                  return hydrated
+                    ? Object.freeze({
+                        thread_id: thread.thread_id,
+                        message: hydrated,
+                      })
+                    : null;
+                },
+              }
+            : {}),
         });
       }
       this.events.publish({
         type: "workspace.task.updated",
         actorHandle: bot.handle,
+        senderActorId: bot.actor_id,
         targetActorIds: thread
-          ? this.store.getThreadMemberActorIds(thread.thread_id)
+          ? this.store.filterNonBlockedTargetActorIds(
+              bot.actor_id,
+              this.store.getThreadMemberActorIds(thread.thread_id),
+            )
           : null,
         payload: Object.freeze({ action: "delivered", task: delivery.task }),
       });
@@ -4308,6 +5418,8 @@ export class BotOrchestrator {
     readonly threadId: string;
     readonly message: PlatformMessageView;
     readonly collabExecutionMode?: CollabExecutionMode;
+    readonly existingTaskId?: string;
+    readonly explicitBotActorId?: string;
   }): void {
     this.onHumanThreadMessage(params);
   }
@@ -4316,8 +5428,10 @@ export class BotOrchestrator {
     readonly threadId: string;
     readonly message: PlatformMessageView;
     readonly collabExecutionMode?: CollabExecutionMode;
+    readonly existingTaskId?: string;
+    readonly explicitBotActorId?: string;
   }): void {
-    const { threadId, message } = params;
+    const { threadId, message, existingTaskId, explicitBotActorId } = params;
     const collabExecutionMode: CollabExecutionMode =
       params.collabExecutionMode === "split_roles" ||
       params.collabExecutionMode === "compare_two"
@@ -4347,12 +5461,27 @@ export class BotOrchestrator {
         message,
         collabExecutionMode,
       );
-      if (resolved.targetBots.length === 0) {
+      let targetBots = resolved.targetBots;
+      if (explicitBotActorId) {
+        const explicitBot = this.store.getActorById(explicitBotActorId);
+        if (
+          explicitBot &&
+          explicitBot.kind === "bot" &&
+          !this.store.isBlockedEitherDirection(
+            message.sender.actor_id,
+            explicitBot.actor_id,
+          ) &&
+          targetBots[0]?.actor_id !== explicitBot.actor_id
+        ) {
+          targetBots = Object.freeze([explicitBot]);
+        }
+      }
+      if (targetBots.length === 0) {
         return;
       }
 
-      if (isInstantHelpOrStatus && collabExecutionMode === "single") {
-        const responder = resolved.targetBots[0];
+      if (isInstantHelpOrStatus && collabExecutionMode === "single" && !existingTaskId) {
+        const responder = targetBots[0];
         if (responder) {
           this.postInstantHelpOrStatusReply({
             thread,
@@ -4365,12 +5494,13 @@ export class BotOrchestrator {
       }
 
       await Promise.all(
-        resolved.targetBots.map((bot, idx) =>
+        targetBots.map((bot, idx) =>
           this.executeBotForThread({
             bot,
             thread,
             triggerMessage: message,
             collabExecutionMode,
+            ...(idx === 0 && existingTaskId ? { existingTaskId } : {}),
             ...(idx === 0 && resolved.companionBot
               ? { companionBot: resolved.companionBot }
               : {}),
@@ -4395,8 +5525,13 @@ export class BotOrchestrator {
 
     this.track(async () => {
       const allBots = this.store.listBotActors();
-      const targetBots = allBots.filter((bot) =>
-        comment.mentions.includes(bot.handle),
+      const targetBots = allBots.filter(
+        (bot) =>
+          comment.mentions.includes(bot.handle) &&
+          !this.store.isBlockedEitherDirection(
+            comment.author.actor_id,
+            bot.actor_id,
+          ),
       );
       if (targetBots.length === 0) {
         return;
@@ -4520,7 +5655,17 @@ export class BotOrchestrator {
   }): PublicActorView | null {
     const candidates = params.groupBots.filter(
       (bot) =>
-        bot.kind === "bot" && bot.actor_id !== params.excludePrimaryBotActorId,
+        bot.kind === "bot" &&
+        bot.actor_id !== params.excludePrimaryBotActorId &&
+        (!params.requesterActorId ||
+          !this.store.isBlockedEitherDirection(
+            params.requesterActorId,
+            bot.actor_id,
+          )) &&
+        !this.store.isBlockedEitherDirection(
+          params.excludePrimaryBotActorId,
+          bot.actor_id,
+        ),
     );
     if (candidates.length === 0) {
       return null;
@@ -4534,6 +5679,7 @@ export class BotOrchestrator {
       if (preferred) {
         if (
           params.honorPreferredEvenIfNotReady === true ||
+          preferred.bot_engine === "builtin" ||
           this.isBotReady(preferred, params.requesterActorId)
         ) {
           return preferred;
@@ -4542,6 +5688,122 @@ export class BotOrchestrator {
     }
 
     return this.pickBestReadyBot(candidates, params.requesterActorId);
+  }
+
+  private isSecondaryBotRunnable(
+    bot: PublicActorView,
+    requesterActorId: string,
+  ): boolean {
+    const engine = bot.bot_engine ?? "builtin";
+    if (engine === "builtin") {
+      return true;
+    }
+    return this.isBotReady(bot, requesterActorId);
+  }
+
+  private selectEligibleSecondaryBot(params: {
+    readonly primaryBot: PublicActorView;
+    readonly requesterActorId: string;
+    readonly explicitCandidate?: PublicActorView | null;
+    readonly thread?: PlatformThreadSummary | null;
+  }): {
+    readonly bot: PublicActorView | null;
+    readonly wasExplicit: boolean;
+    readonly unavailableReason: string | null;
+  } {
+    const { primaryBot, requesterActorId, explicitCandidate, thread } = params;
+    const isEligible = (cand: PublicActorView | null | undefined): cand is PublicActorView => {
+      if (!cand || cand.kind !== "bot") {
+        return false;
+      }
+      if (cand.actor_id === primaryBot.actor_id) {
+        return false;
+      }
+      if (this.store.isBlockedEitherDirection(requesterActorId, cand.actor_id)) {
+        return false;
+      }
+      if (
+        this.store.isBlockedEitherDirection(primaryBot.actor_id, cand.actor_id)
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    if (explicitCandidate && isEligible(explicitCandidate)) {
+      const runnable = this.isSecondaryBotRunnable(
+        explicitCandidate,
+        requesterActorId,
+      );
+      const unavailableReason = runnable
+        ? null
+        : explicitCandidate.bot_engine === "cloud_api"
+          ? `指定的云端副手 @${explicitCandidate.handle} 尚未配置有效 API Key`
+          : `指定的本机副手 @${explicitCandidate.handle} 的 Runner 当前离线或未就绪`;
+      return {
+        bot: explicitCandidate,
+        wasExplicit: true,
+        unavailableReason,
+      };
+    }
+
+    // Build unified fallback pool: group members first, then built-in system assistants, then all bots
+    // ALL candidates MUST pass existence, dedup, and bilateral block checks!
+    const fallbackPool: PublicActorView[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (cand: PublicActorView | null | undefined) => {
+      if (isEligible(cand) && !seen.has(cand.actor_id)) {
+        seen.add(cand.actor_id);
+        fallbackPool.push(cand);
+      }
+    };
+
+    if (thread && thread.thread_kind === "group") {
+      for (const m of thread.members) {
+        if (m.kind === "bot") {
+          addCandidate(m);
+        }
+      }
+    }
+    const preferredDefaultHandle =
+      primaryBot.handle === "doc_helper" ? "data_helper" : "doc_helper";
+    addCandidate(this.store.resolveActorByHandle(preferredDefaultHandle));
+    addCandidate(this.store.resolveActorByHandle("doc_helper"));
+    addCandidate(this.store.resolveActorByHandle("data_helper"));
+    for (const b of this.store.listBotActors()) {
+      if (b.handle === "guide") {
+        continue;
+      }
+      addCandidate(b);
+    }
+
+    // Prefer a runnable candidate in fallback selection
+    const runnableFallback = fallbackPool.find((c) =>
+      this.isSecondaryBotRunnable(c, requesterActorId),
+    );
+    if (runnableFallback) {
+      return {
+        bot: runnableFallback,
+        wasExplicit: false,
+        unavailableReason: null,
+      };
+    }
+    const firstFallback = fallbackPool[0] ?? null;
+    if (!firstFallback) {
+      return {
+        bot: null,
+        wasExplicit: false,
+        unavailableReason: "当前无可用且未被拉黑的协作副手",
+      };
+    }
+    return {
+      bot: firstFallback,
+      wasExplicit: false,
+      unavailableReason:
+        firstFallback.bot_engine === "cloud_api"
+          ? `副手 @${firstFallback.handle} 尚未配置有效 API Key`
+          : `副手 @${firstFallback.handle} 的 Runner 当前离线`,
+    };
   }
 
   private resolveTargetBotsForThread(
@@ -4562,7 +5824,14 @@ export class BotOrchestrator {
     }
 
     if (thread.thread_kind === "direct") {
-      if (thread.peer_actor && thread.peer_actor.kind === "bot") {
+      if (
+        thread.peer_actor &&
+        thread.peer_actor.kind === "bot" &&
+        !this.store.isBlockedEitherDirection(
+          message.sender.actor_id,
+          thread.peer_actor.actor_id,
+        )
+      ) {
         return Object.freeze({
           targetBots: Object.freeze([thread.peer_actor]),
           pendingDualMentionReviewer: null,
@@ -4578,15 +5847,29 @@ export class BotOrchestrator {
       // Dedicated routing & human-first silence rules for AI screening threads (`TASK-V10-STEP1`)
       if (thread.is_screening_thread && thread.screening_session) {
         const session = thread.screening_session;
-        const groupBots = thread.members.filter((m) => m.kind === "bot");
+        const groupBots = thread.members.filter(
+          (m) =>
+            m.kind === "bot" &&
+            !this.store.isBlockedEitherDirection(
+              message.sender.actor_id,
+              m.actor_id,
+            ),
+        );
         const assistantBot =
           groupBots.find((b) => b.actor_id === session.assistant_bot.actor_id) ??
-          session.assistant_bot;
+          (!this.store.isBlockedEitherDirection(
+            message.sender.actor_id,
+            session.assistant_bot.actor_id,
+          )
+            ? session.assistant_bot
+            : null);
 
-        // 1. Explicit @bot mention always wakes the mentioned Bot (even after human takeover)
+        // 1. Explicit @bot mention always wakes the mentioned Bot (even after human takeover),
+        //    strictly skipping Markdown link destinations and raw URLs (`r05_b` #6)
+        const visibleMentions = extractMentions(message.body);
         const explicitlyMentionedBots: PublicActorView[] = [];
         const seenBotIds = new Set<string>();
-        for (const mentionHandle of message.mentions) {
+        for (const mentionHandle of visibleMentions) {
           const matchedBot = groupBots.find(
             (bot) => bot.handle.toLowerCase() === mentionHandle.toLowerCase(),
           );
@@ -4602,8 +5885,15 @@ export class BotOrchestrator {
           });
         }
 
-        // 2. Human-first silence invariant: once handed off or declined, assistant stays 100% quiet!
-        if (session.status === "handed_off" || session.status === "declined") {
+        // 2. Human-first silence & lifecycle-stop invariant: once handed off, declined,
+        //    post deleted, gatekeeper disabled, or thread switched to mention_only, stay 100% quiet!
+        if (
+          session.status === "handed_off" ||
+          session.status === "declined" ||
+          session.auto_screening_active === false ||
+          (session.source_kind === "post" && session.source_post_id === null) ||
+          thread.bot_mode === "mention_only"
+        ) {
           return Object.freeze({
             targetBots: Object.freeze([]),
             pendingDualMentionReviewer: null,
@@ -4619,7 +5909,24 @@ export class BotOrchestrator {
         }
 
         // 4. Applicant speaking during active screening -> automatically wake the session's assistant_bot
-        if (message.sender.actor_id === session.applicant.actor_id) {
+        //    UNLESS max follow-up convergence (>= 4 bot follow-ups & non-collecting / completed) has been reached (`r05_a` #14)
+        if (
+          assistantBot &&
+          message.sender.actor_id === session.applicant.actor_id
+        ) {
+          const botFollowupCount = Math.max(
+            session.followup_count ?? 0,
+            this.store.countScreeningBotFollowups(
+              thread.thread_id,
+              assistantBot.actor_id,
+            ),
+          );
+          if (botFollowupCount >= 4) {
+            return Object.freeze({
+              targetBots: Object.freeze([]),
+              pendingDualMentionReviewer: null,
+            });
+          }
           return Object.freeze({
             targetBots: Object.freeze([assistantBot]),
             pendingDualMentionReviewer: null,
@@ -4632,7 +5939,14 @@ export class BotOrchestrator {
         });
       }
 
-      const groupBots = thread.members.filter((m) => m.kind === "bot");
+      const groupBots = thread.members.filter(
+        (m) =>
+          m.kind === "bot" &&
+          !this.store.isBlockedEitherDirection(
+            message.sender.actor_id,
+            m.actor_id,
+          ),
+      );
       if (groupBots.length === 0) {
         return Object.freeze({
           targetBots: Object.freeze([]),
@@ -4786,6 +6100,14 @@ export class BotOrchestrator {
     readonly command: "/help" | "/status";
   }): void {
     const { thread, bot, triggerMessage, command } = params;
+    if (
+      this.store.isBlockedEitherDirection(
+        triggerMessage.sender.actor_id,
+        bot.actor_id,
+      )
+    ) {
+      return;
+    }
     const runner = this.getLiveRunnerStatus(triggerMessage.sender.actor_id);
     const providers = this.store.listCloudProviders(
       triggerMessage.sender.actor_id,
@@ -4851,19 +6173,43 @@ export class BotOrchestrator {
       messageKind: "text",
     });
 
+    const filteredTargetIds =
+      this.store.filterNonBlockedTargetActorIds(
+        bot.actor_id,
+        created.memberActorIds,
+      ) ?? Object.freeze([]);
+
     this.events.publish({
       type: "im.message.created",
       actorHandle: bot.handle,
-      targetActorIds: created.memberActorIds,
+      senderActorId: bot.actor_id,
+      targetActorIds: filteredTargetIds,
       payload: Object.freeze({
         thread_id: thread.thread_id,
         message: created.message,
       }),
+      ...(created.message.reply_to
+        ? {
+            transformForSubscriber: (viewerActorId: string) => {
+              const hydrated = this.store.getMessageByIdForViewer(
+                created.message.message_id,
+                viewerActorId,
+              );
+              return hydrated
+                ? Object.freeze({
+                    thread_id: thread.thread_id,
+                    message: hydrated,
+                  })
+                : null;
+            },
+          }
+        : {}),
     });
     this.events.publish({
       type: "im.thread.updated",
       actorHandle: bot.handle,
-      targetActorIds: created.memberActorIds,
+      senderActorId: bot.actor_id,
+      targetActorIds: filteredTargetIds,
       payload: Object.freeze({
         thread_id: thread.thread_id,
         last_message_seq: created.message.seq,
@@ -5398,6 +6744,7 @@ export class BotOrchestrator {
     readonly thread: PlatformThreadSummary;
     readonly triggerMessage: PlatformMessageView;
     readonly collabExecutionMode?: CollabExecutionMode;
+    readonly existingTaskId?: string;
     readonly companionBot?: PublicActorView | null;
     readonly pendingDualMentionReviewer?: PublicActorView | null;
   }): Promise<void> {
@@ -5405,11 +6752,24 @@ export class BotOrchestrator {
       bot,
       thread,
       triggerMessage,
+      existingTaskId,
       companionBot,
       pendingDualMentionReviewer,
     } = params;
     const collabExecutionMode: CollabExecutionMode =
       params.collabExecutionMode ?? "single";
+    const precreatedTask = existingTaskId
+      ? this.store.getWorkspaceTaskOrNull(existingTaskId)
+      : null;
+
+    if (
+      this.store.isBlockedEitherDirection(
+        triggerMessage.sender.actor_id,
+        bot.actor_id,
+      )
+    ) {
+      return;
+    }
 
     // Dedicated interactive onboarding & plain-language Bot creation for `@guide` (`TASK-V10-STEP2`)
     if (bot.handle === "guide") {
@@ -5532,6 +6892,8 @@ export class BotOrchestrator {
       }
     }
 
+    const effectiveExistingTask = linkedRevision?.task ?? precreatedTask ?? undefined;
+
     if (
       engine === "local_oar" &&
       collabExecutionMode === "single"
@@ -5541,6 +6903,12 @@ export class BotOrchestrator {
         bot.bot_template_id !== null &&
         !this.isBotReady(bot, triggerMessage.sender.actor_id)
       ) {
+        if (precreatedTask) {
+          this.store.failWorkspaceTask(
+            precreatedTask.task_id,
+            `本机 Runner 当前离线，@${bot.handle} 暂无法执行。`,
+          );
+        }
         this.postFriendlyAdoptedBotReply({ bot, thread, triggerMessage });
         return;
       }
@@ -5550,7 +6918,7 @@ export class BotOrchestrator {
         requester: triggerMessage.sender,
         triggerMessage,
         prompt: effectiveOarPrompt,
-        ...(linkedRevision ? { existingTask: linkedRevision.task } : {}),
+        ...(effectiveExistingTask ? { existingTask: effectiveExistingTask } : {}),
         ...(priorPatchManifest !== undefined ? { priorPatchManifest } : {}),
         ...(context.inputFiles.length > 0 ? { inputFiles: context.inputFiles } : {}),
         ...(pendingDualMentionReviewer
@@ -5573,7 +6941,7 @@ export class BotOrchestrator {
         triggerMessage,
         prompt: effectiveOarPrompt,
         collabExecutionMode,
-        ...(linkedRevision ? { existingTask: linkedRevision.task } : {}),
+        ...(effectiveExistingTask ? { existingTask: effectiveExistingTask } : {}),
         ...(priorPatchManifest !== undefined ? { priorPatchManifest } : {}),
         ...(context.inputFiles.length > 0 ? { inputFiles: context.inputFiles } : {}),
         ...(pendingDualMentionReviewer
@@ -5590,6 +6958,12 @@ export class BotOrchestrator {
           triggerMessage.sender.actor_id,
         );
         if (!provider || !provider.api_key || provider.api_key.trim().length === 0) {
+          if (precreatedTask) {
+            this.store.failWorkspaceTask(
+              precreatedTask.task_id,
+              `云端助手 @${bot.handle} 尚未配置有效 API Key。`,
+            );
+          }
           this.postFriendlyAdoptedBotReply({ bot, thread, triggerMessage });
           return;
         }
@@ -5601,7 +6975,7 @@ export class BotOrchestrator {
         triggerMessage,
         systemPrompt: effectiveSystemPrompt,
         chatMessages: effectiveChatMessages,
-        ...(linkedRevision ? { existingTask: linkedRevision.task } : {}),
+        ...(effectiveExistingTask ? { existingTask: effectiveExistingTask } : {}),
         ...(pendingDualMentionReviewer
           ? { pendingDualMentionReviewer }
           : {}),
@@ -5693,52 +7067,96 @@ export class BotOrchestrator {
 
     if (collabExecutionMode === "compare_two") {
       const cleanGoal =
-        (explicitTaskCmd?.arg.trim() || triggerMessage.body)
-          .replace(/^@[a-zA-Z0-9_]+\s*/gu, "")
+        (
+          precreatedTask?.goal ||
+          explicitTaskCmd?.arg.trim() ||
+          triggerMessage.body
+        )
+          .replace(/^@[a-zA-Z0-9_]+(?=$|\s)\s*/gu, "")
           .trim() || "双方案对比整理";
       const taskTitle =
-        cleanDeliverableHeadingTitle("", cleanGoal, 28) || "双方案对比整理";
-      const secondaryBot =
-        companionBot ??
-        this.store.resolveActorByHandle(
-          bot.handle === "doc_helper" ? "data_helper" : "doc_helper",
-        ) ??
-        bot;
-      const variants = this.buildCompareTwoVariantCandidates({
+        precreatedTask?.title ||
+        cleanDeliverableHeadingTitle("", cleanGoal, 28) ||
+        "双方案对比整理";
+      const secondarySelection = this.selectEligibleSecondaryBot({
+        primaryBot: bot,
+        requesterActorId: triggerMessage.sender.actor_id,
+        explicitCandidate: companionBot ?? null,
+        thread,
+      });
+      const secondaryDegraded =
+        secondarySelection.bot === null ||
+        secondarySelection.unavailableReason !== null;
+      const effectiveSecondaryAuthor: PublicActorView =
+        secondaryDegraded || !secondarySelection.bot
+          ? {
+              ...bot,
+              display_name: `${bot.display_name}（内置模板降级）`,
+            }
+          : secondarySelection.bot;
+      const rawVariants = this.buildCompareTwoVariantCandidates({
         title: taskTitle,
         goal: cleanGoal,
         primaryBot: bot,
-        secondaryBot,
+        secondaryBot: effectiveSecondaryAuthor,
       });
+      const variants: readonly [
+        DeliverableVariantCandidate,
+        DeliverableVariantCandidate,
+      ] = secondaryDegraded
+        ? Object.freeze([
+            rawVariants[0],
+            Object.freeze({
+              ...rawVariants[1],
+              summary: `内置模板降级生成（${secondarySelection.unavailableReason ?? "无可用第二助手"}）：${rawVariants[1].summary}`,
+            }),
+          ])
+        : rawVariants;
       const [varA] = variants;
-      const checkedItems = [
-        "双方案独立生成完成",
-        "要点完整性与格式核对",
-      ] as const;
-      const pendingConfirmations = [
-        "请对比方案 A 与方案 B 并点选「采用这一版」",
-      ] as const;
+      const checkedItems = secondaryDegraded
+        ? ([
+            "方案 A 已生成",
+            `方案 B 由内置模板降级生成（${secondarySelection.unavailableReason ?? "无可用第二助手"}）`,
+            "要点完整性与格式核对",
+          ] as const)
+        : (["双方案独立生成完成", "要点完整性与格式核对"] as const);
+      const pendingConfirmations = secondaryDegraded
+        ? ([
+            `副手未就绪（${secondarySelection.unavailableReason ?? "已跳过"}），方案 B 为内置模板降级结果；请审阅后点选「采用这一版」`,
+          ] as const)
+        : (["请对比方案 A 与方案 B 并点选「采用这一版」"] as const);
 
-      const wsTask = this.store.createWorkspaceTask({
-        threadId: thread.thread_id,
-        messageId: triggerMessage.message_id,
-        title: taskTitle,
-        goal: cleanGoal,
-        requestedByActorId: triggerMessage.sender.actor_id,
-        assignedBotActorId: bot.actor_id,
-        permissionProfile: "read_only_probe",
-        sourceProjectDir: thread.source_project_dir ?? null,
-        status: "running",
-        collabExecutionMode: "compare_two",
-        selectedVariantId: "var_a",
-        checkedItems,
-        pendingConfirmations,
-        variantCandidates: variants,
-      });
+      const wsTask = precreatedTask
+        ? this.store.updateWorkspaceTask(precreatedTask.task_id, {
+            status: "running",
+            collabExecutionMode: "compare_two",
+            selectedVariantId: "var_a",
+            checkedItems,
+            pendingConfirmations,
+            variantCandidates: variants,
+          })
+        : this.store.createWorkspaceTask({
+            threadId: thread.thread_id,
+            messageId: triggerMessage.message_id,
+            title: taskTitle,
+            goal: cleanGoal,
+            requestedByActorId: triggerMessage.sender.actor_id,
+            assignedBotActorId: bot.actor_id,
+            permissionProfile: "read_only_probe",
+            sourceProjectDir: thread.source_project_dir ?? null,
+            status: "running",
+            collabExecutionMode: "compare_two",
+            selectedVariantId: "var_a",
+            checkedItems,
+            pendingConfirmations,
+            variantCandidates: variants,
+          });
 
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: wsTask.task_id,
-        summary: `已生成方案 A 与方案 B 两版候选交付物，等待对比并点选「采用这一版」。`,
+        summary: secondaryDegraded
+          ? `已生成方案 A 与内置模板降级版方案 B（${secondarySelection.unavailableReason ?? "无可用第二助手"}），请对比并点选「采用这一版」。`
+          : `已生成方案 A 与方案 B 两版候选交付物，等待对比并点选「采用这一版」。`,
         collabExecutionMode: "compare_two",
         selectedVariantId: "var_a",
         checkedItems,
@@ -5760,7 +7178,9 @@ export class BotOrchestrator {
         botActorId: bot.actor_id,
         body:
           exactLiteralCompare ??
-          "已为你备好两套侧重点不同的方案（精炼直达版 vs 结构详尽版），要点与格式已核对完毕，请在下方卡片对比并点选「采用这一版」：",
+          (secondaryDegraded
+            ? `已为你备好方案 A 与内置模板降级版方案 B（${secondarySelection.unavailableReason ?? "无可用第二助手"}），请在下方卡片对比并点选「采用这一版」：`
+            : "已为你备好两套侧重点不同的方案（精炼直达版 vs 结构详尽版），要点与格式已核对完毕，请在下方卡片对比并点选「采用这一版」："),
         replyToMessageId: triggerMessage.message_id,
         taskId: delivery.task.task_id,
         attachments: delivery.attachments,
@@ -5800,33 +7220,72 @@ export class BotOrchestrator {
     if (
       collabExecutionMode === "split_roles" ||
       explicitTaskCmd ||
-      isEverydayDeliverableAssistant
+      isEverydayDeliverableAssistant ||
+      precreatedTask !== null
     ) {
       const cleanGoal =
-        (explicitTaskCmd?.arg.trim() || triggerMessage.body)
-          .replace(/^@[a-zA-Z0-9_]+\s*/gu, "")
+        (
+          precreatedTask?.goal ||
+          explicitTaskCmd?.arg.trim() ||
+          triggerMessage.body
+        )
+          .replace(/^@[a-zA-Z0-9_]+(?=$|\s)\s*/gu, "")
           .trim() || "结构化交付物起草";
       const taskTitle =
-        cleanDeliverableHeadingTitle("", cleanGoal, 28) || "结构化交付物起草";
+        precreatedTask?.title ||
+        cleanDeliverableHeadingTitle("", cleanGoal, 28) ||
+        "结构化交付物起草";
       const isSplitRoles = collabExecutionMode === "split_roles";
-      const checkedItems = isSplitRoles
-        ? (["分工起草与交叉审校完成", "上下文与版本无冲突核对"] as const)
+      const reviewerSelection = isSplitRoles
+        ? this.selectEligibleSecondaryBot({
+            primaryBot: bot,
+            requesterActorId: triggerMessage.sender.actor_id,
+            explicitCandidate: companionBot ?? pendingDualMentionReviewer ?? null,
+            thread,
+          })
+        : null;
+      const reviewer = reviewerSelection?.bot ?? null;
+      const reviewerIsUnavailable =
+        reviewerSelection !== null &&
+        reviewerSelection.unavailableReason !== null;
+      const initialCheckedItems = isSplitRoles
+        ? reviewer && !reviewerIsUnavailable && (reviewer.bot_engine ?? "builtin") === "builtin"
+          ? (["分工起草与交叉审校完成", "上下文与版本无冲突核对"] as const)
+          : reviewerIsUnavailable
+            ? ([
+                "主责初稿完成（交叉审校未完成：指定副手未就绪）",
+                "内容结构完整性",
+              ] as const)
+            : (["内容结构完整性", "上下文与版本无冲突核对"] as const)
         : (["内容结构完整性", "核心要点与格式核对"] as const);
+      const initialPendingConfirmations =
+        isSplitRoles && reviewerIsUnavailable
+          ? ([
+              `${reviewerSelection?.unavailableReason ?? "副手未就绪"}，已降级保留主责初稿，请人工核对或重新发起复核`,
+            ] as const)
+          : ([] as const);
 
-      const wsTask = this.store.createWorkspaceTask({
-        threadId: thread.thread_id,
-        messageId: triggerMessage.message_id,
-        title: taskTitle,
-        goal: cleanGoal,
-        requestedByActorId: triggerMessage.sender.actor_id,
-        assignedBotActorId: bot.actor_id,
-        permissionProfile: "read_only_probe",
-        sourceProjectDir: thread.source_project_dir ?? null,
-        status: "running",
-        collabExecutionMode: isSplitRoles ? "split_roles" : "single",
-        checkedItems,
-        pendingConfirmations: [],
-      });
+      const wsTask = precreatedTask
+        ? this.store.updateWorkspaceTask(precreatedTask.task_id, {
+            status: "running",
+            collabExecutionMode: isSplitRoles ? "split_roles" : "single",
+            checkedItems: initialCheckedItems,
+            pendingConfirmations: initialPendingConfirmations,
+          })
+        : this.store.createWorkspaceTask({
+            threadId: thread.thread_id,
+            messageId: triggerMessage.message_id,
+            title: taskTitle,
+            goal: cleanGoal,
+            requestedByActorId: triggerMessage.sender.actor_id,
+            assignedBotActorId: bot.actor_id,
+            permissionProfile: "read_only_probe",
+            sourceProjectDir: thread.source_project_dir ?? null,
+            status: "running",
+            collabExecutionMode: isSplitRoles ? "split_roles" : "single",
+            checkedItems: initialCheckedItems,
+            pendingConfirmations: initialPendingConfirmations,
+          });
       const exactLiteralSingle = extractExactLiteralOutputRequest(cleanGoal);
       const deliverable = buildDomainResponsiveBuiltinDeliverable({
         title: taskTitle,
@@ -5836,11 +7295,13 @@ export class BotOrchestrator {
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: wsTask.task_id,
         summary: isSplitRoles
-          ? `已完成《${deliverable.filename}》分工起草与内置结构核对。`
+          ? reviewerIsUnavailable
+            ? `已完成《${deliverable.filename}》主责初稿，但交叉审校未执行（${reviewerSelection?.unavailableReason ?? "副手未就绪"}）。`
+            : `已完成《${deliverable.filename}》分工起草与内置结构核对。`
           : `已完成《${deliverable.filename}》初稿，支持划词或点选局部修改。`,
         collabExecutionMode: isSplitRoles ? "split_roles" : "single",
-        checkedItems,
-        pendingConfirmations: [],
+        checkedItems: initialCheckedItems,
+        pendingConfirmations: initialPendingConfirmations,
         artifacts: [
           {
             filename: deliverable.filename,
@@ -5852,18 +7313,10 @@ export class BotOrchestrator {
       });
 
       let finalTask = delivery.task;
-      const reviewer =
-        isSplitRoles
-          ? (companionBot ??
-            pendingDualMentionReviewer ??
-            this.store.resolveActorByHandle(
-              bot.handle === "doc_helper" ? "data_helper" : "doc_helper",
-            ))
-          : null;
       if (reviewer && reviewer.actor_id !== bot.actor_id) {
+        const reviewerEngine = reviewer.bot_engine ?? "builtin";
         const reviewerHasRealEngine =
-          (reviewer.bot_engine === "cloud_api" ||
-            reviewer.bot_engine === "local_oar") &&
+          (reviewerEngine === "cloud_api" || reviewerEngine === "local_oar") &&
           this.isBotReady(reviewer, triggerMessage.sender.actor_id);
         if (reviewerHasRealEngine) {
           const dispatched = this.dispatchSingleHopTaskReview({
@@ -5873,13 +7326,38 @@ export class BotOrchestrator {
             instructions: cleanGoal,
           });
           finalTask = dispatched.task;
+        } else if (reviewerEngine === "cloud_api" || reviewerEngine === "local_oar") {
+          // Honest failure record for an unavailable cloud/runner secondary bot — NEVER fake `completed/approved`!
+          const failSummary =
+            reviewerEngine === "cloud_api"
+              ? `指定的云端复核助手 @${reviewer.handle} 尚未配置有效 API Key，无法执行交叉审校，已降级保留主责初稿。`
+              : `指定的本机复核助手 @${reviewer.handle} 的 Runner 当前离线，无法执行交叉审校，已降级保留主责初稿。`;
+          const revCreated = this.store.createWorkspaceTaskReview({
+            taskId: wsTask.task_id,
+            revision: delivery.task.revision,
+            reviewerBotActorId: reviewer.actor_id,
+            triggeredBy: "auto_handoff",
+            status: "failed",
+            summary: failSummary,
+            instructions: cleanGoal,
+          });
+          const revFailed = this.store.updateWorkspaceTaskReview({
+            reviewId: revCreated.review.review_id,
+            status: "failed",
+            verdict: null,
+            summary: failSummary,
+            logEntry: { level: "warn", message: `⚠️ ${failSummary}` },
+          });
+          finalTask = revFailed.task;
         } else {
+          // Built-in reviewer executes its real deterministic structural check
           const hasMarkdownTable = /^\s*\|.*\|\s*$/m.test(deliverable.content);
           const structuralDetail = hasMarkdownTable
             ? "章节结构、表格列对齐与需求要素覆盖已核对"
             : "正文结构层级与需求要素覆盖已核对";
           const revCreated = this.store.createWorkspaceTaskReview({
             taskId: wsTask.task_id,
+            revision: delivery.task.revision,
             reviewerBotActorId: reviewer.actor_id,
             triggeredBy: "auto_handoff",
             status: "running",
@@ -5972,19 +7450,43 @@ export class BotOrchestrator {
       streamingState: "final",
       messageKind: "text",
     });
+    const filteredTargetIds =
+      this.store.filterNonBlockedTargetActorIds(
+        bot.actor_id,
+        created.memberActorIds,
+      ) ?? Object.freeze([]);
+
     this.events.publish({
       type: "im.message.created",
       actorHandle: bot.handle,
-      targetActorIds: created.memberActorIds,
+      senderActorId: bot.actor_id,
+      targetActorIds: filteredTargetIds,
       payload: Object.freeze({
         thread_id: thread.thread_id,
         message: created.message,
       }),
+      ...(created.message.reply_to
+        ? {
+            transformForSubscriber: (viewerActorId: string) => {
+              const hydrated = this.store.getMessageByIdForViewer(
+                created.message.message_id,
+                viewerActorId,
+              );
+              return hydrated
+                ? Object.freeze({
+                    thread_id: thread.thread_id,
+                    message: hydrated,
+                  })
+                : null;
+            },
+          }
+        : {}),
     });
     this.events.publish({
       type: "im.thread.updated",
       actorHandle: bot.handle,
-      targetActorIds: created.memberActorIds,
+      senderActorId: bot.actor_id,
+      targetActorIds: filteredTargetIds,
       payload: Object.freeze({
         thread_id: thread.thread_id,
         last_message_seq: created.message.seq,
@@ -6183,7 +7685,8 @@ export class BotOrchestrator {
     readonly bot: PublicActorView;
     readonly triggerMessage: PlatformMessageView;
   }): boolean {
-    const explicitlyMentioned = params.triggerMessage.mentions.some(
+    const visibleMentions = extractMentions(params.triggerMessage.body);
+    const explicitlyMentioned = visibleMentions.some(
       (m) => m.toLowerCase() === params.bot.handle.toLowerCase(),
     );
     if (explicitlyMentioned) {
@@ -6194,7 +7697,11 @@ export class BotOrchestrator {
     );
     if (
       liveSession &&
-      (liveSession.status === "handed_off" || liveSession.status === "declined")
+      (liveSession.status === "handed_off" ||
+        liveSession.status === "declined" ||
+        liveSession.auto_screening_active === false ||
+        (liveSession.source_kind === "post" &&
+          liveSession.source_post_id === null))
     ) {
       return true;
     }
@@ -6912,6 +8419,14 @@ export class BotOrchestrator {
     readonly triggerComment: PlatformSocialCommentView;
   }): Promise<void> {
     const { bot, postId, triggerComment } = params;
+    if (
+      this.store.isBlockedEitherDirection(
+        triggerComment.author.actor_id,
+        bot.actor_id,
+      )
+    ) {
+      return;
+    }
     const engine = bot.bot_engine ?? "builtin";
     const ctx = this.buildCommentContext({ bot, postId, triggerComment });
     const commentWork = inferCampWorkForMessage({
@@ -6982,8 +8497,11 @@ export class BotOrchestrator {
         this.events.publish({
           type: "social.comment.created",
           actorHandle: bot.handle,
-          targetActorIds:
+          senderActorId: bot.actor_id,
+          targetActorIds: this.store.filterNonBlockedTargetActorIds(
+            bot.actor_id,
             this.store.getSocialPostEventTargetActorIdsByPostId(postId),
+          ),
           payload: Object.freeze({ post_id: postId, comment: guideComment }),
         });
         return;
@@ -7023,11 +8541,14 @@ export class BotOrchestrator {
           body: result.fullText.trim() || "已阅，欢迎继续交流！",
         });
 
-        const commentTargetIds =
-          this.store.getSocialPostEventTargetActorIdsByPostId(postId);
+        const commentTargetIds = this.store.filterNonBlockedTargetActorIds(
+          bot.actor_id,
+          this.store.getSocialPostEventTargetActorIdsByPostId(postId),
+        );
         this.events.publish({
           type: "social.comment.created",
           actorHandle: bot.handle,
+          senderActorId: bot.actor_id,
           targetActorIds: commentTargetIds,
           payload: Object.freeze({ post_id: postId, comment: replyComment }),
         });
@@ -7062,8 +8583,11 @@ export class BotOrchestrator {
         this.events.publish({
           type: "social.comment.created",
           actorHandle: bot.handle,
-          targetActorIds:
+          senderActorId: bot.actor_id,
+          targetActorIds: this.store.filterNonBlockedTargetActorIds(
+            bot.actor_id,
             this.store.getSocialPostEventTargetActorIdsByPostId(postId),
+          ),
           payload: Object.freeze({ post_id: postId, comment: errComment }),
         });
         this.events.publish({
@@ -7160,7 +8684,10 @@ export class BotOrchestrator {
 
     let placeholderMessage: PlatformMessageView | null = null;
     let memberActorIds: readonly string[] | null = thread
-      ? this.store.getThreadMemberActorIds(thread.thread_id)
+      ? this.store.filterNonBlockedTargetActorIds(
+          bot.actor_id,
+          this.store.getThreadMemberActorIds(thread.thread_id),
+        )
       : null;
 
     if (thread) {
@@ -7341,6 +8868,18 @@ export class BotOrchestrator {
     const provider = this.resolveCloudProviderForBot(bot, requester.actor_id);
 
     if (!provider || !provider.api_key) {
+      if (existingTask) {
+        const failedTask = this.store.failWorkspaceTask(
+          existingTask.task_id,
+          `云端助手 @${bot.handle} 尚未配置有效 API Key。`,
+        );
+        this.events.publish({
+          type: "workspace.task.updated",
+          actorHandle: bot.handle,
+          targetActorIds: this.store.getTaskEventTargetActorIds(failedTask),
+          payload: Object.freeze({ action: "failed", task: failedTask }),
+        });
+      }
       const guideBody = [
         `🔑 **尚未配置云端模型 API Key**`,
         `我（\`@${bot.handle}\`）使用云端模型通道驱动。你可以：`,
@@ -7823,6 +9362,22 @@ export class BotOrchestrator {
           `复核 Bot 不能与主责执行 Bot (@${task.assigned_bot.handle}) 相同，请选择其他 Bot。`,
         );
       }
+      if (
+        this.store.isBlockedEitherDirection(
+          params.requester.actor_id,
+          resolved.actor_id,
+        ) ||
+        this.store.isBlockedEitherDirection(
+          task.assigned_bot.actor_id,
+          resolved.actor_id,
+        )
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          `无法将复核交接给已拉黑的 Bot "@${resolved.handle}"。`,
+        );
+      }
       reviewerBot = resolved;
     } else {
       const groupCandidates =
@@ -8226,5 +9781,375 @@ export class BotOrchestrator {
         this.activeReviewStreamsByTask.delete(params.taskId);
       }
     }
+  }
+
+  // ─── Scheduled Tasks & `[⏰ 先试跑一次]` Real Orchestrator Execution (`r05_c` #1) ───
+
+  private async withScheduleLock<T>(
+    scheduleId: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.scheduleRunLocks.get(scheduleId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    this.scheduleRunLocks.set(scheduleId, chained);
+    await prev;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.scheduleRunLocks.get(scheduleId) === chained) {
+        this.scheduleRunLocks.delete(scheduleId);
+      }
+    }
+  }
+
+  private publishScheduleRunEvents(
+    res: BotScheduleTestRunResultView,
+    reason: "schedule_test_run" | "schedule_auto_run",
+  ): void {
+    if (res.bot_message && res.member_actor_ids) {
+      this.events.publish({
+        type: "im.message.created",
+        actorHandle: res.bot_message.sender.handle,
+        targetActorIds: res.member_actor_ids,
+        payload: Object.freeze({
+          thread_id: res.schedule.target_thread_id,
+          message: res.bot_message,
+        }),
+      });
+      this.events.publish({
+        type: "im.thread.updated",
+        actorHandle: res.bot_message.sender.handle,
+        targetActorIds: res.member_actor_ids,
+        payload: Object.freeze({
+          thread_id: res.schedule.target_thread_id,
+          last_message_seq: res.bot_message.seq,
+          last_message_at: res.bot_message.created_at,
+          reason,
+        }),
+      });
+    }
+    if (res.task) {
+      this.events.publish({
+        type: "workspace.task.updated",
+        actorHandle: res.schedule.bot_handle,
+        targetActorIds: res.member_actor_ids,
+        payload: Object.freeze({
+          action: res.task.status === "failed" ? "failed" : "delivered",
+          task: res.task,
+        }),
+      });
+    }
+  }
+
+  async runScheduleTestRun(params: {
+    readonly scheduleId: string;
+    readonly ownerActorId: string;
+    readonly forceRun?: boolean;
+  }): Promise<BotScheduleTestRunResultView> {
+    return this.withScheduleLock(params.scheduleId.trim(), async () => {
+      const prepared = this.store.prepareBotScheduleTestRun(params);
+      if (prepared.kind === "skipped") {
+        return prepared.result;
+      }
+      const res = await this.executePreparedScheduleRun(prepared);
+      this.publishScheduleRunEvents(res, "schedule_test_run");
+      return res;
+    });
+  }
+
+  async runDueSchedules(
+    nowMs = Date.now(),
+  ): Promise<readonly BotScheduleTestRunResultView[]> {
+    const claimed = this.store.claimDueBotSchedules(nowMs);
+    if (claimed.length === 0) {
+      return Object.freeze([]);
+    }
+    const results: BotScheduleTestRunResultView[] = [];
+    for (const entry of claimed) {
+      if (entry.kind === "skipped") {
+        results.push(entry.result);
+        continue;
+      }
+      const res = await this.withScheduleLock(entry.schedule.schedule_id, () =>
+        this.executePreparedScheduleRun(entry),
+      );
+      this.publishScheduleRunEvents(res, "schedule_auto_run");
+      results.push(res);
+    }
+    return Object.freeze(results);
+  }
+
+  private async executePreparedScheduleRun(
+    prepared: PreparedBotScheduleRun,
+  ): Promise<BotScheduleTestRunResultView> {
+    const { schedule, bot, triggerKind } = prepared;
+    const engine = bot.bot_engine ?? "builtin";
+    const isTestRun = triggerKind === "test_run";
+    const actionLabel = isTestRun ? "试跑" : "定时自动执行";
+
+    // 1. Cloud API Bot: invoke real CloudLlmDriver and record honest failure if unconfigured or erroring
+    if (engine === "cloud_api") {
+      const provider = this.resolveCloudProviderForBot(
+        bot,
+        schedule.owner_actor_id,
+      );
+      if (!provider || !provider.api_key || provider.api_key.trim().length === 0) {
+        return this.store.finalizeBotScheduleRunFailure({
+          prepared,
+          errorMessage: `云端助手 @${bot.handle} 尚未配置有效 API Key，无法执行定时任务「${schedule.title}」。`,
+          tokensUsed: 0,
+        });
+      }
+      const model = bot.cloud_model || provider.default_model;
+      const systemPrompt = this.buildSystemPromptForBot(bot);
+      const recentMsgs = this.store.getRecentThreadMessagesForContext(
+        schedule.target_thread_id,
+        12,
+      );
+      const chatMessages: CloudLlmChatMessage[] = [];
+      for (const msg of recentMsgs) {
+        if (
+          msg.message_kind === "system" ||
+          msg.streaming_state === "streaming" ||
+          msg.is_retracted
+        ) {
+          continue;
+        }
+        chatMessages.push({
+          role: msg.sender.actor_id === bot.actor_id ? "assistant" : "user",
+          content: `${msg.sender.display_name} (@${msg.sender.handle}): ${msg.body}`,
+        });
+      }
+      chatMessages.push({
+        role: "user",
+        content: `【${actionLabel}任务：${schedule.title}】\n${schedule.instruction}`,
+      });
+      const inputChars =
+        systemPrompt.length +
+        chatMessages.reduce((acc, m) => acc + m.content.length, 0);
+      const streamEntry: ActiveCloudStreamEntry = {
+        taskId: prepared.task.task_id,
+        messageId: null,
+        threadId: schedule.target_thread_id,
+        bot,
+        controller: new AbortController(),
+        latestFullText: "",
+        finalized: false,
+      };
+      this.registerActiveCloudStream(streamEntry);
+      try {
+        const result = await this.cloudLlmDriver.streamCompletion({
+          protocol: provider.protocol,
+          baseUrl: provider.base_url,
+          apiKey: provider.api_key,
+          model,
+          systemPrompt,
+          messages: chatMessages,
+          signal: streamEntry.controller.signal,
+          onDelta: ({ fullText }) => {
+            streamEntry.latestFullText = fullText;
+          },
+        });
+        if (streamEntry.controller.signal.aborted || streamEntry.finalized) {
+          return this.store.finalizeBotScheduleRunFailure({
+            prepared,
+            errorMessage: "已手动停止定时云端任务执行。",
+            tokensUsed: 0,
+            preserveStoppedTask: true,
+          });
+        }
+        const finalText = result.fullText.trim();
+        if (finalText.length === 0 && result.artifacts.length === 0) {
+          return this.store.finalizeBotScheduleRunFailure({
+            prepared,
+            errorMessage: `云端模型（${provider.display_name} / ${model}）返回了空结果。`,
+            tokensUsed: Math.max(1, Math.ceil(inputChars / 3)),
+          });
+        }
+        const artifacts =
+          result.artifacts.length > 0
+            ? result.artifacts
+            : [
+                {
+                  filename: "schedule-output.md",
+                  language: "markdown",
+                  content: `# ${schedule.title}\n\n${finalText}\n`,
+                  summary: `${provider.display_name} (${model}) 定时执行交付结果`,
+                },
+              ];
+        const outputChars =
+          finalText.length +
+          artifacts.reduce((acc, a) => acc + a.content.length, 0);
+        const estimatedTokens = Math.max(
+          1,
+          Math.ceil((inputChars + outputChars) / 3),
+        );
+        return this.store.finalizeBotScheduleRunSuccess({
+          prepared,
+          taskSummary: `定时任务「${schedule.title}」已由 ${provider.display_name} (${model}) 执行完成。`,
+          artifacts,
+          botMessageBody:
+            finalText ||
+            `⏰ 定时任务「${schedule.title}」${actionLabel}完成！最新结果已送达。`,
+          tokensUsed: estimatedTokens,
+          runSummaryZh: `${actionLabel}执行成功（${provider.display_name} / ${model}）：已产出《${artifacts[0]?.filename ?? "schedule-output.md"}》。`,
+        });
+      } catch (error) {
+        if (
+          error instanceof CloudLlmAbortedError ||
+          streamEntry.controller.signal.aborted ||
+          streamEntry.finalized
+        ) {
+          this.finalizeStoppedCloudStream(streamEntry, {
+            summary: "已手动停止定时云端任务执行。",
+          });
+          return this.store.finalizeBotScheduleRunFailure({
+            prepared,
+            errorMessage: "已手动停止定时云端任务执行。",
+            tokensUsed: 0,
+            preserveStoppedTask: true,
+          });
+        }
+        const errMsg = redactSensitiveDiagnostics(
+          error instanceof Error ? error.message : String(error),
+        );
+        return this.store.finalizeBotScheduleRunFailure({
+          prepared,
+          errorMessage: `云端模型（${provider.display_name} / ${model}）执行失败：${errMsg}`,
+          tokensUsed: 0,
+        });
+      } finally {
+        this.unregisterActiveCloudStream(streamEntry);
+      }
+    }
+
+    // 2. Local OAR Bot: verify runner connectivity; fail honestly when offline
+    if (
+      engine === "local_oar" &&
+      !this.isBotReady(bot, schedule.owner_actor_id)
+    ) {
+      return this.store.finalizeBotScheduleRunFailure({
+        prepared,
+        errorMessage: `本机 OAR 助手 @${bot.handle} 的 Runner 当前离线或未就绪，无法执行定时任务「${schedule.title}」。`,
+        tokensUsed: 0,
+      });
+    }
+
+    // 3. Builtin (and online OAR deterministic) orchestrator execution:
+    //    real exact-literal / arithmetic computation + thread-context-aware domain deliverable
+    const recentMsgs = this.store.getRecentThreadMessagesForContext(
+      schedule.target_thread_id,
+      10,
+    );
+    const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
+    const exactLiteral = extractExactLiteralOutputRequest(schedule.instruction);
+    const arithmeticResults =
+      exactLiteral === null
+        ? evaluateDeterministicArithmeticPrompt(schedule.instruction)
+        : [];
+    const deliverable = buildDomainResponsiveBuiltinDeliverable({
+      title: schedule.title,
+      goal: schedule.instruction,
+      botDisplayName: bot.display_name,
+    });
+
+    let enrichedContent = deliverable.content;
+    if (exactLiteral === null && arithmeticResults.length === 0) {
+      const recentHighlights = recentMsgs
+        .filter(
+          (m) =>
+            m.message_kind === "text" &&
+            !m.is_retracted &&
+            m.body.trim().length > 0,
+        )
+        .slice(-5)
+        .map(
+          (m) =>
+            `- **${m.sender.display_name}**：${m.body.replace(/\s+/g, " ").trim().slice(0, 140)}`,
+        );
+      const memoryLines = botMemories
+        .slice(0, 5)
+        .map((mem) => `- [${mem.rule_kind}] ${mem.rule_text}`);
+      const appendixSections: string[] = [];
+      if (recentHighlights.length > 0) {
+        appendixSections.push(
+          "## 会话最新动态摘录",
+          ...recentHighlights,
+          "",
+        );
+      }
+      if (memoryLines.length > 0) {
+        appendixSections.push(
+          "## 已遵循的《避坑小本本》规则",
+          ...memoryLines,
+          "",
+        );
+      }
+      if (appendixSections.length > 0) {
+        enrichedContent = `${enrichedContent.trimEnd()}\n\n${appendixSections.join("\n")}`;
+      }
+    }
+
+    const contextChars =
+      recentMsgs.reduce((acc, m) => acc + m.body.length, 0) +
+      botMemories.reduce((acc, mem) => acc + mem.rule_text.length, 0);
+    const dynamicTokens = Math.max(
+      1,
+      Math.ceil(
+        (schedule.title.length +
+          schedule.instruction.length +
+          contextChars +
+          enrichedContent.length) /
+          3,
+      ),
+    );
+
+    const calcHeadline =
+      arithmeticResults.length > 0
+        ? arithmeticResults
+            .map((r) => `${r.expressionDisplay} = ${r.formattedResult}`)
+            .join("；")
+        : null;
+    const botMessageBody =
+      exactLiteral !== null
+        ? exactLiteral
+        : calcHeadline !== null
+          ? `⏰ 定时任务「${schedule.title}」${actionLabel}完成！精确计算结果：${calcHeadline}`
+          : isTestRun
+            ? `⏰ 定时任务「${schedule.title}」试跑完成！已为你生成本期结果卡片（《${deliverable.filename}》），确认满意后即可正式开启定时运行。`
+            : `⏰ 定时任务「${schedule.title}」已自动执行完成，最新交付卡片（《${deliverable.filename}》）已送达。`;
+    const taskSummary =
+      calcHeadline !== null
+        ? `定时任务「${schedule.title}」已完成精确计算：${calcHeadline}`
+        : `定时任务「${schedule.title}」${actionLabel}成功并产出《${deliverable.filename}》。`;
+    const runSummaryZh =
+      calcHeadline !== null
+        ? `${actionLabel}执行成功：已完成精确计算（${calcHeadline}）并产出《${deliverable.filename}》。`
+        : isTestRun
+          ? schedule.precheck_mode === "skip_if_unchanged"
+            ? `试跑执行成功：已在目标会话产出《${deliverable.filename}》，下次若无新消息将自动触发零 Token 预检跳过。`
+            : `试跑执行成功：已在目标会话产出《${deliverable.filename}》（当前配置为每次按时执行）。`
+          : `定时自动执行成功：已在目标会话产出《${deliverable.filename}》。`;
+
+    return this.store.finalizeBotScheduleRunSuccess({
+      prepared,
+      taskSummary,
+      artifacts: [
+        {
+          filename: deliverable.filename,
+          language: deliverable.language,
+          content: enrichedContent,
+          summary: deliverable.summary,
+        },
+      ],
+      botMessageBody,
+      tokensUsed: dynamicTokens,
+      runSummaryZh,
+    });
   }
 }

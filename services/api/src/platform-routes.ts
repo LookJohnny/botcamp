@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import {
@@ -10,9 +11,13 @@ import {
   BotCampApiError,
   type SyncDeltaBundle,
 } from "@botcamp/contracts";
-import type { BotOrchestrator } from "./bot-orchestrator.js";
+import {
+  validateMarkdownAnnotationsPreFlight,
+  type BotOrchestrator,
+} from "./bot-orchestrator.js";
 import type { CloudLlmDriver } from "./cloud-llm-driver.js";
 import {
+  SseSubscriberLimitError,
   formatSseFrame,
   type PlatformEventHub,
   type PlatformRealtimeEvent,
@@ -45,6 +50,7 @@ import {
   isValidResourceDomain,
   parseArtifactAnnotations,
   resolveTruthfulConnectionState,
+  validateAndNormalizeSlashCommands,
   type ActorGatekeeperPatchInput,
   type BcApprovalActionKind,
   type BcArtifactFileEntry,
@@ -95,7 +101,7 @@ import {
   type PlatformStore,
   type PlatformThreadBotMode,
   type PlatformThreadCollabMode,
-  type PlatformThreadSummary,
+  type PlatformMessageView,
   type PublicActorView,
   type RunnerBotJobView,
   type ScreeningSessionStatus,
@@ -180,6 +186,13 @@ export interface PlatformRouteContext {
     readonly inspections: readonly ConnectionInspection[];
   };
   readonly getRunnerStatus: (ownerActorId?: string) => PlatformRunnerStatusView;
+  readonly getRunnerDeviceHeartbeatStatus?: (
+    deviceId: string | null,
+    ownerActorId?: string,
+  ) => {
+    readonly runnerOnline: boolean;
+    readonly lastHeartbeatAt: string | null;
+  };
   readonly controlRunner: (params: {
     readonly action: RunnerControlDirective;
     readonly reason?: string;
@@ -198,6 +211,7 @@ export interface PlatformRouteRequest {
   readonly body: unknown;
   readonly rawBody?: string;
   readonly isLoopbackRequest?: boolean;
+  readonly remoteAddress?: string | null;
 }
 
 export interface PlatformRouteResponse {
@@ -226,6 +240,75 @@ function asOptionalBoolean(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
 
+function asStrictOptionalBoolean(
+  value: unknown,
+  fieldName: string,
+): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "boolean") {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": must be a boolean.`,
+    );
+  }
+  return value;
+}
+
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function parseStrictNonNegativeSafeIntegerCursor(
+  raw: string,
+  sourceName: string,
+): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid ${sourceName}: must be a non-negative safe integer.`,
+    );
+  }
+  const parsedBig = BigInt(trimmed);
+  if (parsedBig > MAX_SAFE_INTEGER_BIGINT) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid ${sourceName}: exceeds safe integer range.`,
+    );
+  }
+  return Number(parsedBig);
+}
+
+/**
+ * Shared SSE reconnect cursor parser.
+ * Precedence: `Last-Event-ID` header > `?since_seq=` > `?since=`.
+ * Any explicitly supplied invalid/negative/overflow cursor throws `400 VALIDATION_FAILED`.
+ */
+function parseSseSinceSeqParam(
+  headers: Readonly<Record<string, string | undefined>>,
+  searchParams: URLSearchParams,
+): number | undefined {
+  const rawLastEventId = headers["last-event-id"];
+  if (rawLastEventId !== undefined && rawLastEventId.trim().length > 0) {
+    return parseStrictNonNegativeSafeIntegerCursor(
+      rawLastEventId,
+      "Last-Event-ID",
+    );
+  }
+  if (searchParams.has("since_seq")) {
+    const rawSinceSeq = searchParams.get("since_seq") ?? "";
+    return parseStrictNonNegativeSafeIntegerCursor(rawSinceSeq, "since_seq");
+  }
+  if (searchParams.has("since")) {
+    const rawSince = searchParams.get("since") ?? "";
+    return parseStrictNonNegativeSafeIntegerCursor(rawSince, "since");
+  }
+  return undefined;
+}
+
 function asOptionalVillagerPatch(
   value: unknown,
 ): Partial<VillagerAvatarSpec> | undefined {
@@ -245,6 +328,125 @@ function asStringArray(value: unknown): readonly string[] | undefined {
       .map((item) => item.trim())
       .filter((item) => item.length > 0),
   );
+}
+
+function asStrictOptionalString(
+  value: unknown,
+  fieldName: string,
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": must be a string.`,
+    );
+  }
+  return value;
+}
+
+function asStrictOptionalNullableString(
+  value: unknown,
+  fieldName: string,
+): string | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": must be a string or null.`,
+    );
+  }
+  return value;
+}
+
+function asStrictOptionalIdRef(
+  value: unknown,
+  fieldName: string,
+): string | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": must be a non-empty string or null.`,
+    );
+  }
+  return value.trim();
+}
+
+function asStrictStringArray(
+  value: unknown,
+  fieldName: string,
+): readonly string[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": must be an array of strings.`,
+    );
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "${fieldName}": every item must be a string.`,
+      );
+    }
+    const trimmed = item.trim();
+    if (trimmed.length > 0) {
+      out.push(trimmed);
+    }
+  }
+  return Object.freeze(out);
+}
+
+function parseOptionalStewardBlacklistPayload(
+  payload: Readonly<Record<string, unknown>>,
+): readonly string[] | undefined {
+  const hasBlacklist =
+    Object.prototype.hasOwnProperty.call(payload, "steward_blacklist") &&
+    payload["steward_blacklist"] !== undefined;
+  const hasBlockedKeywords =
+    Object.prototype.hasOwnProperty.call(payload, "steward_blocked_keywords") &&
+    payload["steward_blocked_keywords"] !== undefined;
+  const bl = hasBlacklist
+    ? asStrictStringArray(payload["steward_blacklist"], "steward_blacklist")
+    : undefined;
+  const bk = hasBlockedKeywords
+    ? asStrictStringArray(
+        payload["steward_blocked_keywords"],
+        "steward_blocked_keywords",
+      )
+    : undefined;
+  if (bl !== undefined && bk !== undefined) {
+    if (JSON.stringify(bl) !== JSON.stringify(bk)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Conflicting "steward_blacklist" and "steward_blocked_keywords" fields.',
+      );
+    }
+    return bl;
+  }
+  return bl ?? bk;
 }
 
 function decodeSegment(raw: string | undefined): string {
@@ -267,11 +469,17 @@ function matchesIfNoneMatchHeader(
   if (raw.length === 0) {
     return false;
   }
-  const normalizedTarget = etag.trim().replace(/^W\//i, "");
-  const candidates = raw
-    .split(",")
-    .map((part) => part.trim().replace(/^W\//i, ""));
-  return candidates.includes("*") || candidates.includes(normalizedTarget);
+  if (raw === "*") {
+    return true;
+  }
+  const normalizedTarget = etag.trim().replace(/^W\//, "");
+  const matches = raw.match(/(?:W\/)?"(?:[^"\\]|\\.)*"/g) ?? [];
+  for (const token of matches) {
+    if (token.replace(/^W\//, "") === normalizedTarget) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function buildConditionalJsonResponse(
@@ -336,22 +544,43 @@ export function extractSessionCookieToken(
   return null;
 }
 
+function isTrustedProxyEnabled(): boolean {
+  const raw = (process.env["BOTCAMP_TRUST_PROXY"] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+function isCookieSecureForced(): boolean {
+  const raw = (process.env["BOTCAMP_COOKIE_SECURE"] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+function shouldUseSecureCookie(
+  reqHeaders?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (isCookieSecureForced()) {
+    return true;
+  }
+  if (!isTrustedProxyEnabled()) {
+    return false;
+  }
+  return (
+    reqHeaders?.["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() ===
+    "https"
+  );
+}
+
 export function buildSessionCookieHeader(
   token: string,
   reqHeaders?: Readonly<Record<string, string | undefined>>,
 ): string {
-  const isHttps =
-    reqHeaders?.["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() ===
-    "https";
+  const isHttps = shouldUseSecureCookie(reqHeaders);
   return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${String(SESSION_COOKIE_MAX_AGE_SECONDS)}${isHttps ? "; Secure" : ""}`;
 }
 
 export function buildClearSessionCookieHeader(
   reqHeaders?: Readonly<Record<string, string | undefined>>,
 ): string {
-  const isHttps =
-    reqHeaders?.["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() ===
-    "https";
+  const isHttps = shouldUseSecureCookie(reqHeaders);
   return `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${isHttps ? "; Secure" : ""}`;
 }
 
@@ -360,7 +589,7 @@ export function buildClearSessionCookieHeader(
  * - Safe methods (`GET`, `HEAD`) are always permitted to fall back to `botcamp_session`.
  * - Mutating methods (`POST`, `PUT`, `PATCH`, `DELETE`) permit cookie fallback ONLY when
  *   `Sec-Fetch-Site` is `same-origin` or `none` (when present) AND `Origin` (when present)
- *   matches the target `Host` (`x-forwarded-host` / `host`).
+ *   matches the target `Host` (and `x-forwarded-host` only when `BOTCAMP_TRUST_PROXY` is enabled).
  */
 export function isCookieAuthAllowedForRequest(
   method: string,
@@ -381,7 +610,9 @@ export function isCookieAuthAllowedForRequest(
   }
 
   const requestHost = (
-    headers["x-forwarded-host"]?.split(",")[0] ??
+    (isTrustedProxyEnabled()
+      ? headers["x-forwarded-host"]?.split(",")[0]
+      : undefined) ??
     headers["host"] ??
     ""
   )
@@ -419,106 +650,280 @@ export function isCookieAuthAllowedForRequest(
   return true;
 }
 
+function assertJsonContentTypeForAuth(
+  headers: Readonly<Record<string, string | undefined>>,
+  rawBody?: string,
+): void {
+  const rawCt = headers["content-type"]?.trim();
+  const hasRawBody = rawBody !== undefined && rawBody.trim().length > 0;
+  if (!rawCt && !hasRawBody) {
+    return;
+  }
+  const mediaType = (rawCt ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mediaType !== "application/json") {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      415,
+      'Authentication endpoints require "Content-Type: application/json".',
+    );
+  }
+}
+
 const LOGIN_RATE_LIMIT_WINDOW_MS = 60_000;
-const LOGIN_RATE_LIMIT_MAX_FAILURES = 15;
+const LOGIN_RATE_LIMIT_MAX_ACCOUNT_FAILURES = 15;
+const LOGIN_RATE_LIMIT_MAX_IP_FAILURES = 60;
+const LOGIN_RATE_LIMIT_MAX_ENTRIES = 5_000;
+
+interface LoginRateLimitBucket {
+  failures: number[];
+  inFlight: number;
+  lastActiveMs: number;
+}
+
 const failedLoginWindowsByStore = new WeakMap<
   PlatformStore,
-  Map<string, number[]>
+  Map<string, LoginRateLimitBucket>
 >();
+const backupInProgressByStore = new WeakSet<PlatformStore>();
+const DEFAULT_ADMIN_BACKUP_COOLDOWN_MS = 5_000;
+const backupCooldownUntilByDbKey = new Map<string, number>();
 
-function getFailedLoginStoreMap(store: PlatformStore): Map<string, number[]> {
+function getAdminBackupCooldownMs(): number {
+  const raw = process.env["BOTCAMP_BACKUP_COOLDOWN_MS"]?.trim();
+  if (raw && /^\d+$/.test(raw)) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_ADMIN_BACKUP_COOLDOWN_MS;
+}
+
+function resolveNearestRealPathForBackup(targetPath: string): string {
+  let current = path.resolve(targetPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return path.resolve(targetPath);
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isSameOrSubpath(candidateReal: string, baseReal: string): boolean {
+  const normBase =
+    baseReal.length > 1 && baseReal.endsWith(path.sep)
+      ? baseReal.slice(0, -1)
+      : baseReal;
+  const normCand =
+    candidateReal.length > 1 && candidateReal.endsWith(path.sep)
+      ? candidateReal.slice(0, -1)
+      : candidateReal;
+  if (normCand === normBase) {
+    return true;
+  }
+  const prefix = normBase.endsWith(path.sep) ? normBase : `${normBase}${path.sep}`;
+  return normCand.startsWith(prefix);
+}
+
+function getFailedLoginStoreMap(
+  store: PlatformStore,
+): Map<string, LoginRateLimitBucket> {
   let map = failedLoginWindowsByStore.get(store);
   if (!map) {
-    map = new Map<string, number[]>();
+    map = new Map<string, LoginRateLimitBucket>();
     failedLoginWindowsByStore.set(store, map);
   }
   return map;
 }
 
+function isLoopbackAddress(raw: string | null | undefined): boolean {
+  const cleaned = (raw ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    cleaned === "127.0.0.1" ||
+    cleaned === "::1" ||
+    cleaned === "::ffff:127.0.0.1"
+  );
+}
+
 function extractClientIpForRateLimit(
   headers: Readonly<Record<string, string | undefined>>,
+  remoteAddress?: string | null,
 ): string {
-  const xff = headers["x-forwarded-for"]?.split(",")[0]?.trim();
-  if (xff) return xff;
-  const realIp = headers["x-real-ip"]?.trim();
-  if (realIp) return realIp;
+  const directPeer = remoteAddress?.trim() || null;
+  if (
+    isTrustedProxyEnabled() &&
+    (directPeer === null || isLoopbackAddress(directPeer))
+  ) {
+    const xff = headers["x-forwarded-for"]?.split(",")[0]?.trim();
+    if (xff) return xff;
+    const realIp = headers["x-real-ip"]?.trim();
+    if (realIp) return realIp;
+  }
+  if (directPeer) {
+    return directPeer;
+  }
   return "local";
 }
 
-function buildLoginRateLimitKeys(
-  handle: string,
-  headers: Readonly<Record<string, string | undefined>>,
-): readonly string[] {
-  const normHandle = handle.trim().replace(/^@+/, "").toLowerCase() || "_";
-  const ip = extractClientIpForRateLimit(headers);
-  return [`h:${normHandle}`, `ip_h:${ip}::${normHandle}`];
-}
-
-function assertLoginNotRateLimited(
-  store: PlatformStore,
-  handle: string,
-  headers: Readonly<Record<string, string | undefined>>,
+function pruneLoginRateLimitBucket(
+  bucket: LoginRateLimitBucket,
+  nowMs: number,
 ): void {
-  const map = getFailedLoginStoreMap(store);
-  const nowMs = Date.now();
-  for (const key of buildLoginRateLimitKeys(handle, headers)) {
-    const timestamps = map.get(key);
-    if (!timestamps) continue;
-    const recent = timestamps.filter(
+  if (bucket.failures.length > 0) {
+    bucket.failures = bucket.failures.filter(
       (ts) => nowMs - ts < LOGIN_RATE_LIMIT_WINDOW_MS,
     );
-    if (recent.length === 0) {
-      map.delete(key);
-    } else {
-      map.set(key, recent);
-      if (recent.length >= LOGIN_RATE_LIMIT_MAX_FAILURES) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.RATE_LIMITED,
-          429,
-          "Too many failed login attempts. Please wait 60 seconds and try again.",
-          true,
-        );
-      }
+  }
+}
+
+function pruneExpiredLoginRateLimitEntries(
+  map: Map<string, LoginRateLimitBucket>,
+  nowMs: number,
+): void {
+  for (const [k, bucket] of map.entries()) {
+    pruneLoginRateLimitBucket(bucket, nowMs);
+    if (bucket.failures.length === 0 && bucket.inFlight <= 0) {
+      map.delete(k);
     }
   }
 }
 
-function recordFailedLoginAttempt(
-  store: PlatformStore,
-  handle: string,
-  headers: Readonly<Record<string, string | undefined>>,
-): void {
-  const map = getFailedLoginStoreMap(store);
-  const nowMs = Date.now();
-  if (map.size > 5_000) {
-    for (const [k, list] of map.entries()) {
-      const fresh = list.filter(
-        (ts) => nowMs - ts < LOGIN_RATE_LIMIT_WINDOW_MS,
-      );
-      if (fresh.length === 0) {
-        map.delete(k);
-      } else {
-        map.set(k, fresh);
-      }
-    }
-  }
-  for (const key of buildLoginRateLimitKeys(handle, headers)) {
-    const recent = (map.get(key) ?? []).filter(
-      (ts) => nowMs - ts < LOGIN_RATE_LIMIT_WINDOW_MS,
-    );
-    recent.push(nowMs);
-    map.set(key, recent);
-  }
-}
-
-function clearFailedLoginAttempts(
-  store: PlatformStore,
-  handle: string,
-  headers: Readonly<Record<string, string | undefined>>,
-): void {
-  const map = getFailedLoginStoreMap(store);
-  for (const key of buildLoginRateLimitKeys(handle, headers)) {
+function touchLoginRateLimitBucket(
+  map: Map<string, LoginRateLimitBucket>,
+  key: string,
+  nowMs: number,
+): LoginRateLimitBucket {
+  const existing = map.get(key);
+  if (existing) {
+    pruneLoginRateLimitBucket(existing, nowMs);
+    existing.lastActiveMs = nowMs;
+    // Promote LRU recency
     map.delete(key);
+    map.set(key, existing);
+    return existing;
+  }
+  if (map.size >= LOGIN_RATE_LIMIT_MAX_ENTRIES) {
+    pruneExpiredLoginRateLimitEntries(map, nowMs);
+  }
+  if (map.size >= LOGIN_RATE_LIMIT_MAX_ENTRIES) {
+    // Fail-closed if all 5,000 slots hold active in-window failures/in-flight attempts
+    throw new BotCampApiError(
+      API_ERROR_CODES.RATE_LIMITED,
+      429,
+      "Too many login attempts right now. Please wait 60 seconds and try again.",
+      true,
+    );
+  }
+  const fresh: LoginRateLimitBucket = {
+    failures: [],
+    inFlight: 0,
+    lastActiveMs: nowMs,
+  };
+  map.set(key, fresh);
+  return fresh;
+}
+
+interface LoginAttemptReservation {
+  readonly accountKey: string;
+  readonly ipKey: string;
+  readonly map: Map<string, LoginRateLimitBucket>;
+  settled: boolean;
+}
+
+function reserveLoginAttemptSlot(
+  store: PlatformStore,
+  handle: string,
+  headers: Readonly<Record<string, string | undefined>>,
+  remoteAddress?: string | null,
+): LoginAttemptReservation {
+  const map = getFailedLoginStoreMap(store);
+  const nowMs = Date.now();
+  const normHandle = handle.trim().replace(/^@+/, "").toLowerCase() || "_";
+  const ip = extractClientIpForRateLimit(headers, remoteAddress);
+  const accountKey = `h:${normHandle}`;
+  const ipKey = `ip:${ip}`;
+
+  const accountBucket = touchLoginRateLimitBucket(map, accountKey, nowMs);
+  if (
+    accountBucket.failures.length + accountBucket.inFlight >=
+    LOGIN_RATE_LIMIT_MAX_ACCOUNT_FAILURES
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.RATE_LIMITED,
+      429,
+      "Too many failed login attempts. Please wait 60 seconds and try again.",
+      true,
+    );
+  }
+
+  const ipBucket = touchLoginRateLimitBucket(map, ipKey, nowMs);
+  if (
+    ipBucket.failures.length + ipBucket.inFlight >=
+    LOGIN_RATE_LIMIT_MAX_IP_FAILURES
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.RATE_LIMITED,
+      429,
+      "Too many failed login attempts from this network. Please wait 60 seconds and try again.",
+      true,
+    );
+  }
+
+  accountBucket.inFlight += 1;
+  ipBucket.inFlight += 1;
+  return {
+    accountKey,
+    ipKey,
+    map,
+    settled: false,
+  };
+}
+
+function settleLoginAttemptSlot(
+  reservation: LoginAttemptReservation,
+  outcome: "success" | "failure" | "abort",
+): void {
+  if (reservation.settled) {
+    return;
+  }
+  reservation.settled = true;
+  const nowMs = Date.now();
+  const accountBucket = reservation.map.get(reservation.accountKey);
+  if (accountBucket) {
+    accountBucket.inFlight = Math.max(0, accountBucket.inFlight - 1);
+    if (outcome === "success") {
+      accountBucket.failures = [];
+    } else if (outcome === "failure") {
+      pruneLoginRateLimitBucket(accountBucket, nowMs);
+      accountBucket.failures.push(nowMs);
+    } else {
+      pruneLoginRateLimitBucket(accountBucket, nowMs);
+    }
+    if (accountBucket.failures.length === 0 && accountBucket.inFlight === 0) {
+      reservation.map.delete(reservation.accountKey);
+    }
+  }
+
+  const ipBucket = reservation.map.get(reservation.ipKey);
+  if (ipBucket) {
+    ipBucket.inFlight = Math.max(0, ipBucket.inFlight - 1);
+    if (outcome === "failure") {
+      pruneLoginRateLimitBucket(ipBucket, nowMs);
+      ipBucket.failures.push(nowMs);
+    } else {
+      pruneLoginRateLimitBucket(ipBucket, nowMs);
+    }
+    if (ipBucket.failures.length === 0 && ipBucket.inFlight === 0) {
+      reservation.map.delete(reservation.ipKey);
+    }
   }
 }
 
@@ -618,6 +1023,25 @@ function deriveRequestApiBaseUrl(
     } catch {
       // Ignore malformed Origin header
     }
+  }
+  return null;
+}
+
+function resolvePlatformSessionToken(params: {
+  readonly method?: string;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+  readonly bearerToken: string | null;
+  readonly searchParams?: URLSearchParams;
+}): string | null {
+  const queryToken = params.searchParams?.get("token")?.trim() || null;
+  if (params.bearerToken !== null) {
+    return params.bearerToken;
+  }
+  if (queryToken !== null) {
+    return queryToken;
+  }
+  if (isCookieAuthAllowedForRequest(params.method ?? "GET", params.headers)) {
+    return extractSessionCookieToken(params.headers["cookie"]);
   }
   return null;
 }
@@ -917,10 +1341,18 @@ export async function handlePlatformRoute(
   }
 
   if (method === "POST" && pathname === "/v1/platform/auth/register") {
+    assertJsonContentTypeForAuth(headers, req.rawBody);
     const payload = asObject(req.body);
     const handle = asOptionalString(payload["handle"]) ?? "";
     const displayName = asOptionalString(payload["display_name"]) ?? "";
     const password = parseOptionalPasswordStrict(payload);
+    if (password === undefined || password.length < 6 || password.length > 256) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "Password is required and must be between 6 and 256 characters.",
+      );
+    }
     const bio = asOptionalString(payload["bio"]);
     const roleTitle = asOptionalString(payload["role_title"]);
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
@@ -929,7 +1361,7 @@ export async function handlePlatformRoute(
     const result = await ctx.store.registerHumanAccountAsync({
       handle,
       display_name: displayName,
-      ...(password !== undefined ? { password } : {}),
+      password,
       ...(bio !== undefined ? { bio } : {}),
       ...(roleTitle !== undefined ? { role_title: roleTitle } : {}),
       ...(avatarHue !== undefined ? { avatar_hue: avatarHue } : {}),
@@ -946,56 +1378,91 @@ export async function handlePlatformRoute(
       }),
     });
 
+    const allowSetCookie = isCookieAuthAllowedForRequest(method, headers);
     return {
       status: 201,
-      headers: Object.freeze({
-        "set-cookie": buildSessionCookieHeader(result.session_token, headers),
-      }),
+      ...(allowSetCookie
+        ? {
+            headers: Object.freeze({
+              "set-cookie": buildSessionCookieHeader(
+                result.session_token,
+                headers,
+              ),
+            }),
+          }
+        : {}),
       body: result,
     };
   }
 
   if (method === "POST" && pathname === "/v1/platform/auth/login") {
+    assertJsonContentTypeForAuth(headers, req.rawBody);
     const payload = asObject(req.body);
     const handle = asOptionalString(payload["handle"]) ?? "";
     const password = parseOptionalPasswordStrict(payload);
-    assertLoginNotRateLimited(ctx.store, handle, headers);
+    const reservation = reserveLoginAttemptSlot(
+      ctx.store,
+      handle,
+      headers,
+      req.remoteAddress,
+    );
     try {
       const result = await ctx.store.loginHumanAccountAsync({
         handle,
         ...(password !== undefined ? { password } : {}),
       });
-      clearFailedLoginAttempts(ctx.store, handle, headers);
+      settleLoginAttemptSlot(reservation, "success");
+      const allowSetCookie = isCookieAuthAllowedForRequest(method, headers);
       return {
         status: 200,
-        headers: Object.freeze({
-          "set-cookie": buildSessionCookieHeader(result.session_token, headers),
-        }),
+        ...(allowSetCookie
+          ? {
+              headers: Object.freeze({
+                "set-cookie": buildSessionCookieHeader(
+                  result.session_token,
+                  headers,
+                ),
+              }),
+            }
+          : {}),
         body: result,
       };
     } catch (err) {
       if (err instanceof BotCampApiError && err.httpStatus === 401) {
-        recordFailedLoginAttempt(ctx.store, handle, headers);
+        settleLoginAttemptSlot(reservation, "failure");
+      } else {
+        settleLoginAttemptSlot(reservation, "abort");
       }
       throw err;
+    } finally {
+      settleLoginAttemptSlot(reservation, "abort");
     }
   }
 
   if (method === "POST" && pathname === "/v1/platform/auth/logout") {
+    const cookieAuthAllowed = isCookieAuthAllowedForRequest(method, headers);
     const queryToken = searchParams.get("token")?.trim() || null;
-    const cookieToken = isCookieAuthAllowedForRequest(method, headers)
-      ? extractSessionCookieToken(headers["cookie"])
-      : null;
+    const rawCookieToken = extractSessionCookieToken(headers["cookie"]);
+    const cookieToken = cookieAuthAllowed ? rawCookieToken : null;
     const tokenToRevoke = bearerToken ?? queryToken ?? cookieToken;
     const revoked =
       tokenToRevoke !== null
         ? ctx.store.revokeSessionToken(tokenToRevoke)
         : false;
+    if (tokenToRevoke !== null) {
+      ctx.events.evictSubscribersBySessionToken(tokenToRevoke);
+    }
+    const shouldClearCookie =
+      cookieAuthAllowed && (rawCookieToken !== null || revoked);
     return {
       status: 200,
-      headers: Object.freeze({
-        "set-cookie": buildClearSessionCookieHeader(headers),
-      }),
+      ...(shouldClearCookie
+        ? {
+            headers: Object.freeze({
+              "set-cookie": buildClearSessionCookieHeader(headers),
+            }),
+          }
+        : {}),
       body: Object.freeze({ ok: true, revoked }),
     };
   }
@@ -1073,12 +1540,7 @@ export async function handlePlatformRoute(
             method,
           });
 
-    const rawSince =
-      headers["last-event-id"] ?? searchParams.get("since_seq") ?? undefined;
-    const sinceSeq =
-      rawSince && /^\d+$/.test(rawSince.trim())
-        ? Number.parseInt(rawSince.trim(), 10)
-        : undefined;
+    const sinceSeq = parseSseSinceSeqParam(headers, searchParams);
     const lastEpoch = searchParams.get("last_epoch")?.trim() || null;
     const negotiation = ctx.events.computeSseNegotiation({
       ...(sinceSeq !== undefined ? { sinceSeq } : {}),
@@ -1089,6 +1551,14 @@ export async function handlePlatformRoute(
         ? ctx.events.getEventsSince(
             negotiation.requestedSinceSeq,
             sseActor.actor_id,
+            {
+              isBlockedBetween: (actorA, actorB) =>
+                ctx.store.isBlockedEitherDirection(actorA, actorB),
+              resolveActorIdByHandle: (handle) =>
+                ctx.store.resolveActorByHandle(handle)?.actor_id ?? null,
+              canAccessThread: (tid, aid) =>
+                ctx.store.canActorAccessThreadForSse(tid, aid),
+            },
           )
         : [];
     const welcome: PlatformRealtimeEvent = Object.freeze({
@@ -1133,9 +1603,15 @@ export async function handlePlatformRoute(
   });
 
   if (method === "POST" && pathname === "/v1/platform/auth/sse-ticket") {
+    const currentSessionToken = resolvePlatformSessionToken({
+      method,
+      headers,
+      bearerToken,
+      searchParams,
+    });
     return {
       status: 200,
-      body: ctx.store.issueSseTicket(me.actor_id),
+      body: ctx.store.issueSseTicket(me.actor_id, currentSessionToken),
     };
   }
 
@@ -1164,11 +1640,12 @@ export async function handlePlatformRoute(
       );
     }
     const newPassword = payload["new_password"];
-    const queryToken = searchParams.get("token")?.trim() || null;
-    const cookieToken = isCookieAuthAllowedForRequest(method, headers)
-      ? extractSessionCookieToken(headers["cookie"])
-      : null;
-    const currentSessionToken = bearerToken ?? queryToken ?? cookieToken;
+    const currentSessionToken = resolvePlatformSessionToken({
+      method,
+      headers,
+      bearerToken,
+      searchParams,
+    });
 
     const result = await ctx.store.changePasswordAsync({
       actorId: me.actor_id,
@@ -1176,16 +1653,26 @@ export async function handlePlatformRoute(
       newPassword,
       currentSessionToken,
     });
+    ctx.events.evictSubscribersForActorExceptSession(
+      me.actor_id,
+      currentSessionToken,
+    );
     return { status: 200, body: result };
   }
 
   if (method === "POST" && pathname === "/v1/platform/auth/logout-all") {
     const result = ctx.store.revokeAllSessionsForActor(me.actor_id);
+    ctx.events.evictSubscribersForActor(me.actor_id);
+    const allowClearCookie = isCookieAuthAllowedForRequest(method, headers);
     return {
       status: 200,
-      headers: Object.freeze({
-        "set-cookie": buildClearSessionCookieHeader(headers),
-      }),
+      ...(allowClearCookie
+        ? {
+            headers: Object.freeze({
+              "set-cookie": buildClearSessionCookieHeader(headers),
+            }),
+          }
+        : {}),
       body: result,
     };
   }
@@ -1317,6 +1804,7 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "profile.updated",
       actorHandle: me.handle,
+      senderActorId: me.actor_id,
       targetActorIds: null,
       payload: Object.freeze({
         kind: action,
@@ -1335,12 +1823,26 @@ export async function handlePlatformRoute(
   if (method === "POST" && profileInquireMatch) {
     const targetHandle = decodeSegment(profileInquireMatch[1]);
     const payload = asObject(req.body);
-    const initialMessage = asOptionalString(payload["initial_message"]);
+    const rawInitialMessage = asStrictOptionalNullableString(
+      payload["initial_message"],
+      "initial_message",
+    );
+    const initialMessage =
+      rawInitialMessage === null ? undefined : rawInitialMessage;
+    const rawClientMsgId = asStrictOptionalNullableString(
+      payload["client_message_id"],
+      "client_message_id",
+    );
+    const idempotencyKey =
+      headers["idempotency-key"]?.trim() ||
+      (typeof rawClientMsgId === "string" ? rawClientMsgId.trim() : "") ||
+      undefined;
 
     const res = ctx.store.inquireUserProfile({
       targetHandle,
       applicantActorId: me.actor_id,
       ...(initialMessage !== undefined ? { initialMessage } : {}),
+      ...(idempotencyKey ? { clientMessageId: idempotencyKey } : {}),
     });
 
     if (res.created) {
@@ -1389,7 +1891,7 @@ export async function handlePlatformRoute(
       }
     }
 
-    if (res.initialMessageRecord) {
+    if (res.initialMessageRecord && !res.initialMessageDeduplicated) {
       ctx.events.publish({
         type: "im.message.created",
         actorHandle: me.handle,
@@ -1446,7 +1948,11 @@ export async function handlePlatformRoute(
     const threads = ctx.store.listThreadsForActor(me.actor_id).map((thread) =>
       Object.freeze({
         ...thread,
-        active_typers: ctx.events.getActiveTypers(thread.thread_id),
+        active_typers: ctx.events.getActiveTypers(
+          thread.thread_id,
+          me.actor_id,
+          (a, b) => ctx.store.isBlockedEitherDirection(a, b),
+        ),
       }),
     );
     return {
@@ -1457,7 +1963,38 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/im/threads") {
     const payload = asObject(req.body);
-    const rawKind = asOptionalString(payload["thread_kind"]) ?? asOptionalString(payload["kind"]);
+    const rawThreadKindVal =
+      payload["thread_kind"] !== undefined
+        ? payload["thread_kind"]
+        : payload["kind"];
+    if (
+      rawThreadKindVal !== undefined &&
+      typeof rawThreadKindVal !== "string"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "thread_kind": must be "direct", "group", or "channel".',
+      );
+    }
+    const rawKind =
+      typeof rawThreadKindVal === "string"
+        ? rawThreadKindVal.trim()
+        : undefined;
+    if (
+      rawKind !== undefined &&
+      rawKind !== "direct" &&
+      rawKind !== "group" &&
+      rawKind !== "channel"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        rawKind === "saved"
+          ? 'Cannot create a "saved" thread via POST /v1/platform/im/threads; use GET /v1/platform/im/saved instead.'
+          : `Unsupported "thread_kind" "${rawKind}": must be "direct", "group", or "channel".`,
+      );
+    }
     const targetHandle = asOptionalString(payload["target_handle"]);
 
     if (rawKind === "direct" || (!rawKind && targetHandle !== undefined)) {
@@ -1473,6 +2010,7 @@ export async function handlePlatformRoute(
         ctx.events.publish({
           type: "im.thread.updated",
           actorHandle: me.handle,
+          senderActorId: me.actor_id,
           targetActorIds: res.memberActorIds,
           payload: Object.freeze({
             thread_id: res.thread.thread_id,
@@ -1489,9 +2027,22 @@ export async function handlePlatformRoute(
 
     if (rawKind === "channel") {
       const title = asOptionalString(payload["title"]) ?? "";
+      if (
+        payload["handle"] !== undefined &&
+        typeof payload["handle"] !== "string"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "handle": must be a string.',
+        );
+      }
       const handle = asOptionalString(payload["handle"]);
       const description = asOptionalString(payload["description"]);
-      const isPublic = asOptionalBoolean(payload["is_public"]);
+      const isPublic = asStrictOptionalBoolean(
+        payload["is_public"],
+        "is_public",
+      );
       const avatarHue = asOptionalNumber(payload["avatar_hue"]);
       const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
 
@@ -1507,6 +2058,7 @@ export async function handlePlatformRoute(
       ctx.events.publish({
         type: "im.thread.updated",
         actorHandle: me.handle,
+        senderActorId: me.actor_id,
         targetActorIds: res.thread.is_public ? null : res.memberActorIds,
         payload: Object.freeze({
           thread_id: res.thread.thread_id,
@@ -1556,6 +2108,7 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "im.thread.updated",
       actorHandle: me.handle,
+      senderActorId: me.actor_id,
       targetActorIds: res.memberActorIds,
       payload: Object.freeze({
         thread_id: res.thread.thread_id,
@@ -1567,6 +2120,7 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "im.message.created",
       actorHandle: me.handle,
+      senderActorId: me.actor_id,
       targetActorIds: res.memberActorIds,
       payload: Object.freeze({
         thread_id: res.thread.thread_id,
@@ -1589,8 +2143,36 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && threadPrefsMatch) {
     const threadId = decodeSegment(threadPrefsMatch[1]);
     const payload = asObject(req.body);
-    const pinned = asOptionalBoolean(payload["pinned"]);
-    const muted = asOptionalBoolean(payload["muted"]);
+    const pinned = asStrictOptionalBoolean(payload["pinned"], "pinned");
+    const muted = asStrictOptionalBoolean(payload["muted"], "muted");
+    const isPublic = asStrictOptionalBoolean(payload["is_public"], "is_public");
+
+    let channelHandle: string | undefined;
+    if (Object.prototype.hasOwnProperty.call(payload, "handle")) {
+      const rawHandle = payload["handle"];
+      if (typeof rawHandle !== "string") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "handle": must be a non-empty string.',
+        );
+      }
+      channelHandle = rawHandle;
+    }
+
+    let ownerHandle: string | undefined;
+    if (Object.prototype.hasOwnProperty.call(payload, "owner_handle")) {
+      const rawOwner = payload["owner_handle"];
+      if (typeof rawOwner !== "string" || rawOwner.trim().length === 0) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "owner_handle": must be a non-empty member handle string.',
+        );
+      }
+      ownerHandle = rawOwner;
+    }
+
     const rawBotMode = payload["bot_mode"];
     let botMode: PlatformThreadBotMode | undefined;
     if (rawBotMode !== undefined) {
@@ -1651,46 +2233,43 @@ export async function handlePlatformRoute(
       reviewerBotHandle = rawRev;
     }
 
-    let updated: PlatformThreadSummary | null = null;
-    if (pinned !== undefined || muted !== undefined) {
-      updated = ctx.store.updateThreadPreferences({
-        threadId,
-        actorId: me.actor_id,
-        ...(pinned !== undefined ? { pinned } : {}),
-        ...(muted !== undefined ? { muted } : {}),
-      });
-    }
-
-    if (
+    const hasSharedThreadSettingsChange =
       botMode !== undefined ||
       hasSourceProjectDir ||
       collabMode !== undefined ||
-      hasReviewerBotHandle
-    ) {
-      const settingsRes = ctx.store.updateThreadSettings(
-        threadId,
-        me.actor_id,
-        {
-          ...(botMode !== undefined ? { bot_mode: botMode } : {}),
-          ...(collabMode !== undefined ? { collab_mode: collabMode } : {}),
-          ...(hasReviewerBotHandle
-            ? {
-                reviewer_bot_handle: reviewerBotHandle ?? null,
-                hasReviewerBotHandle: true,
-              }
-            : {}),
-          ...(hasSourceProjectDir
-            ? {
-                source_project_dir: sourceProjectDir ?? null,
-                hasSourceProjectDir: true,
-              }
-            : {}),
-        },
-      );
-      updated = settingsRes.thread;
+      hasReviewerBotHandle ||
+      isPublic !== undefined ||
+      channelHandle !== undefined ||
+      ownerHandle !== undefined;
+
+    // Validate and commit preferences + shared thread settings atomically in a single transaction
+    const settingsRes = ctx.store.updateThreadSettings(threadId, me.actor_id, {
+      ...(pinned !== undefined ? { pinned } : {}),
+      ...(muted !== undefined ? { muted } : {}),
+      ...(botMode !== undefined ? { bot_mode: botMode } : {}),
+      ...(collabMode !== undefined ? { collab_mode: collabMode } : {}),
+      ...(hasReviewerBotHandle
+        ? {
+            reviewer_bot_handle: reviewerBotHandle ?? null,
+            hasReviewerBotHandle: true,
+          }
+        : {}),
+      ...(hasSourceProjectDir
+        ? {
+            source_project_dir: sourceProjectDir ?? null,
+            hasSourceProjectDir: true,
+          }
+        : {}),
+      ...(isPublic !== undefined ? { is_public: isPublic } : {}),
+      ...(channelHandle !== undefined ? { handle: channelHandle } : {}),
+      ...(ownerHandle !== undefined ? { owner_handle: ownerHandle } : {}),
+    });
+
+    if (hasSharedThreadSettingsChange) {
       ctx.events.publish({
         type: "im.thread.updated",
         actorHandle: me.handle,
+        senderActorId: me.actor_id,
         targetActorIds: settingsRes.memberActorIds,
         payload: Object.freeze({
           thread_id: threadId,
@@ -1702,23 +2281,30 @@ export async function handlePlatformRoute(
           ...(hasSourceProjectDir
             ? { source_project_dir: settingsRes.thread.source_project_dir }
             : {}),
-          reason: hasSourceProjectDir
-            ? "source_project_dir_updated"
-            : collabMode !== undefined || hasReviewerBotHandle
-              ? "collab_mode_updated"
-              : "bot_mode_updated",
+          ...(isPublic !== undefined
+            ? { is_public: settingsRes.thread.is_public }
+            : {}),
+          ...(channelHandle !== undefined
+            ? { handle: settingsRes.thread.handle }
+            : {}),
+          ...(ownerHandle !== undefined
+            ? { authority_owner_handle: settingsRes.thread.authority_owner_handle }
+            : {}),
+          reason:
+            ownerHandle !== undefined
+              ? "owner_transferred"
+              : isPublic !== undefined || channelHandle !== undefined
+                ? "channel_settings_updated"
+                : hasSourceProjectDir
+                  ? "source_project_dir_updated"
+                  : collabMode !== undefined || hasReviewerBotHandle
+                    ? "collab_mode_updated"
+                    : "bot_mode_updated",
         }),
       });
     }
 
-    if (updated === null) {
-      updated = ctx.store.updateThreadPreferences({
-        threadId,
-        actorId: me.actor_id,
-      });
-    }
-
-    return { status: 200, body: Object.freeze({ thread: updated }) };
+    return { status: 200, body: Object.freeze({ thread: settingsRes.thread }) };
   }
 
   const threadMembersMatch =
@@ -1820,6 +2406,56 @@ export async function handlePlatformRoute(
     };
   }
 
+  if (method === "PATCH" && threadMemberRemoveMatch) {
+    const threadId = decodeSegment(threadMemberRemoveMatch[1]);
+    const targetRef = decodeSegment(threadMemberRemoveMatch[2]);
+    const payload = asObject(req.body);
+    const rawRole = payload["role"];
+    if (
+      rawRole !== "owner" &&
+      rawRole !== "admin" &&
+      rawRole !== "member" &&
+      rawRole !== "subscriber"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "role": must be "owner", "admin", "member", or "subscriber".',
+      );
+    }
+
+    const res = ctx.store.updateThreadMemberRole({
+      threadId,
+      actorId: me.actor_id,
+      targetHandleOrActorId: targetRef,
+      role: rawRole,
+    });
+
+    ctx.events.publish({
+      type: "im.thread.updated",
+      actorHandle: me.handle,
+      senderActorId: me.actor_id,
+      targetActorIds: res.memberActorIds,
+      payload: Object.freeze({
+        thread_id: threadId,
+        reason: rawRole === "owner" ? "owner_transferred" : "member_role_updated",
+        target_handle: res.target_actor.handle,
+        role: res.role,
+        authority_owner_handle: res.thread.authority_owner_handle,
+      }),
+    });
+
+    return {
+      status: 200,
+      body: Object.freeze({
+        ok: true,
+        thread: res.thread,
+        target_actor: res.target_actor,
+        role: res.role,
+      }),
+    };
+  }
+
   const threadSubscribeMatch =
     /^\/v1\/platform\/im\/threads\/([^/]+)\/(?:subscribe|join)$/.exec(pathname);
   if (method === "POST" && threadSubscribeMatch) {
@@ -1869,7 +2505,11 @@ export async function handlePlatformRoute(
         status: 200,
         body: Object.freeze({
           ...data,
-          active_typers: ctx.events.getActiveTypers(threadId),
+          active_typers: ctx.events.getActiveTypers(
+            threadId,
+            me.actor_id,
+            (a, b) => ctx.store.isBlockedEitherDirection(a, b),
+          ),
         }),
       };
     }
@@ -1894,7 +2534,7 @@ export async function handlePlatformRoute(
         headerIdempotencyKey ?? bodyIdempotencyKey ?? bodyClientMsgId;
       const clientMessageId = bodyClientMsgId ?? effectiveIdempotencyKey;
 
-      const executeSendMessage = () => {
+      const executeSendMessageCore = () => {
         const res = ctx.store.sendMessage({
           threadId,
           senderActorId: me.actor_id,
@@ -1914,18 +2554,47 @@ export async function handlePlatformRoute(
             me.actor_id,
             res.memberActorIds,
           );
+          const needsPerRecipientHydration = Boolean(
+            forwardedPostId ||
+              forwardedMessageId ||
+              replyToMessageId ||
+              res.message.forwarded_post ||
+              res.message.forwarded_message ||
+              res.message.reply_to ||
+              res.message.task_card,
+          );
           ctx.events.publish({
             type: "im.message.created",
             actorHandle: me.handle,
+            senderActorId: me.actor_id,
+            threadId,
             targetActorIds: deliveryTargets,
             payload: Object.freeze({
               thread_id: threadId,
               message: res.message,
             }),
+            ...(needsPerRecipientHydration
+              ? {
+                  transformForSubscriber: (viewerActorId: string) => {
+                    const hydrated = ctx.store.getMessageByIdForViewer(
+                      res.message.message_id,
+                      viewerActorId,
+                    );
+                    return hydrated
+                      ? Object.freeze({
+                          thread_id: threadId,
+                          message: hydrated,
+                        })
+                      : null;
+                  },
+                }
+              : {}),
           });
           ctx.events.publish({
             type: "im.thread.updated",
             actorHandle: me.handle,
+            senderActorId: me.actor_id,
+            threadId,
             targetActorIds: deliveryTargets,
             payload: Object.freeze({
               thread_id: threadId,
@@ -1943,18 +2612,17 @@ export async function handlePlatformRoute(
           });
         }
 
-        return {
-          status: 201,
-          body: Object.freeze({
-            message: res.message,
-            deduplicated: res.deduplicated,
-          }),
-          resourceId: res.message.message_id,
-        };
+        return res;
       };
 
       if (effectiveIdempotencyKey !== null) {
-        const idem = await ctx.store.ledger.executeIdempotent({
+        let executedFresh: ReturnType<typeof executeSendMessageCore> | null =
+          null;
+        const idem = await ctx.store.ledger.executeIdempotent<{
+          readonly message_id?: string;
+          readonly thread_id?: string;
+          readonly message?: PlatformMessageView;
+        }>({
           actorId: me.actor_id,
           routeKey: `POST:/v1/platform/im/threads/${threadId}/messages`,
           method: "POST",
@@ -1972,21 +2640,72 @@ export async function handlePlatformRoute(
               ? { collab_execution_mode: collabExecutionMode }
               : {}),
           },
-          handler: executeSendMessage,
+          handler: () => {
+            executedFresh = executeSendMessageCore();
+            // Store ONLY lightweight reference IDs in bc_idempotency_keys (never snapshot message body),
+            // so retries after edit/retract always re-hydrate live message state under current permissions.
+            return {
+              status: 201,
+              body: Object.freeze({
+                message_id: executedFresh.message.message_id,
+                thread_id: executedFresh.message.thread_id,
+              }),
+              resourceId: executedFresh.message.message_id,
+            };
+          },
         });
+
+        if (!idem.replayed && executedFresh !== null) {
+          const freshResult: ReturnType<typeof executeSendMessageCore> =
+            executedFresh;
+          return {
+            status: idem.status,
+            headers: idem.headers,
+            body: Object.freeze({
+              message: freshResult.message,
+              deduplicated: freshResult.deduplicated,
+            }),
+          };
+        }
+
+        ctx.store.requireCanViewThread(threadId, me.actor_id);
+        const replayedMessageId =
+          idem.body.message_id ?? idem.body.message?.message_id ?? null;
+        if (!replayedMessageId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.NOT_FOUND,
+            404,
+            "Replayed message reference not found.",
+          );
+        }
+        const liveMessage = ctx.store.getMessageByIdForViewer(
+          replayedMessageId,
+          me.actor_id,
+        );
+        if (!liveMessage || liveMessage.thread_id !== threadId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.NOT_FOUND,
+            404,
+            `Message "${replayedMessageId}" not found.`,
+          );
+        }
         return {
           status: idem.status,
           headers: idem.headers,
-          body: idem.replayed
-            ? Object.freeze({ ...idem.body, deduplicated: true })
-            : idem.body,
+          body: Object.freeze({
+            message: liveMessage,
+            deduplicated: true,
+          }),
         };
       }
 
-      const directSent = executeSendMessage();
+      const directSent = executeSendMessageCore();
       return {
-        status: directSent.status,
-        body: directSent.body,
+        status: 201,
+        body: Object.freeze({
+          message: directSent.message,
+          deduplicated: directSent.deduplicated,
+        }),
       };
     }
   }
@@ -2057,10 +2776,19 @@ export async function handlePlatformRoute(
       let latestNotice = "";
 
       for (const activeJob of activeJobs) {
+        const deviceHb = ctx.getRunnerDeviceHeartbeatStatus
+          ? ctx.getRunnerDeviceHeartbeatStatus(
+              activeJob.claimed_by_device_id,
+              me.actor_id,
+            )
+          : {
+              runnerOnline: effectiveRunnerOnline,
+              lastHeartbeatAt: runnerStatus.last_heartbeat_at,
+            };
         const stopRes = ctx.store.requestStopRunnerJob({
           jobId: activeJob.job_id,
-          runnerOnline: effectiveRunnerOnline,
-          runnerLastHeartbeatAt: runnerStatus.last_heartbeat_at,
+          runnerOnline: deviceHb.runnerOnline,
+          runnerLastHeartbeatAt: deviceHb.lastHeartbeatAt,
         });
         if (!stopRes.settled) {
           allSettled = false;
@@ -2195,6 +2923,13 @@ export async function handlePlatformRoute(
     }
     // Verify caller belongs to this thread
     ctx.store.getThreadSummaryForActor(targetMsg.thread_id, me.actor_id);
+    if (targetMsg.task_card?.task_id) {
+      ctx.store.assertCanManageWorkspaceTaskLifecycle(
+        targetMsg.task_card.task_id,
+        me.actor_id,
+        "停止该任务",
+      );
+    }
     return stopExecutionByTaskOrMessage({
       taskId: targetMsg.task_card?.task_id ?? null,
       messageId,
@@ -2218,6 +2953,8 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "im.message.updated",
       actorHandle: me.handle,
+      senderActorId: me.actor_id,
+      threadId: res.thread_id,
       targetActorIds: res.memberActorIds,
       payload: Object.freeze({
         thread_id: res.thread_id,
@@ -2227,6 +2964,18 @@ export async function handlePlatformRoute(
         emoji: res.emoji,
         reactions: res.reactions,
       }),
+      transformForSubscriber: (viewerActorId: string) =>
+        Object.freeze({
+          thread_id: res.thread_id,
+          message_id: res.message_id,
+          update_kind: "reaction",
+          action: res.action,
+          emoji: res.emoji,
+          reactions: ctx.store.getMessageReactionsForViewer(
+            res.message_id,
+            viewerActorId,
+          ),
+        }),
     });
 
     return {
@@ -2256,21 +3005,53 @@ export async function handlePlatformRoute(
       body,
     });
 
+    const editTargets = ctx.store.filterNonBlockedTargetActorIds(
+      me.actor_id,
+      res.memberActorIds,
+    );
+    const editNeedsTransform = Boolean(
+      res.message.reply_to ||
+        res.message.forwarded_post ||
+        res.message.forwarded_message ||
+        res.message.reactions.length > 0,
+    );
     ctx.events.publish({
       type: "im.message.updated",
       actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
+      senderActorId: me.actor_id,
+      threadId: res.message.thread_id,
+      targetActorIds: editTargets,
       payload: Object.freeze({
         thread_id: res.message.thread_id,
         message_id: res.message.message_id,
         update_kind: "edited",
         message: res.message,
       }),
+      ...(editNeedsTransform
+        ? {
+            transformForSubscriber: (viewerActorId: string) => {
+              const hydrated = ctx.store.getMessageByIdForViewer(
+                res.message.message_id,
+                viewerActorId,
+              );
+              return hydrated
+                ? Object.freeze({
+                    thread_id: res.message.thread_id,
+                    message_id: res.message.message_id,
+                    update_kind: "edited",
+                    message: hydrated,
+                  })
+                : null;
+            },
+          }
+        : {}),
     });
     ctx.events.publish({
       type: "im.thread.updated",
       actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
+      senderActorId: me.actor_id,
+      threadId: res.message.thread_id,
+      targetActorIds: editTargets,
       payload: Object.freeze({
         thread_id: res.message.thread_id,
         reason: "message_edited",
@@ -2301,10 +3082,16 @@ export async function handlePlatformRoute(
       actorId: me.actor_id,
     });
 
+    const retractTargets = ctx.store.filterNonBlockedTargetActorIds(
+      me.actor_id,
+      res.memberActorIds,
+    );
     ctx.events.publish({
       type: "im.message.updated",
       actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
+      senderActorId: me.actor_id,
+      threadId: res.message.thread_id,
+      targetActorIds: retractTargets,
       payload: Object.freeze({
         thread_id: res.message.thread_id,
         message_id: res.message.message_id,
@@ -2315,7 +3102,9 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "im.thread.updated",
       actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
+      senderActorId: me.actor_id,
+      threadId: res.message.thread_id,
+      targetActorIds: retractTargets,
       payload: Object.freeze({
         thread_id: res.message.thread_id,
         pinned_message: res.thread.pinned_message,
@@ -2339,18 +3128,32 @@ export async function handlePlatformRoute(
   if (method === "POST" && threadPinMsgMatch) {
     const threadId = decodeSegment(threadPinMsgMatch[1]);
     const payload = asObject(req.body);
-    const rawMsgId = payload["message_id"];
-    if (rawMsgId !== null && rawMsgId !== undefined && typeof rawMsgId !== "string") {
+    if (!Object.prototype.hasOwnProperty.call(payload, "message_id")) {
       throw new BotCampApiError(
         API_ERROR_CODES.VALIDATION_FAILED,
         400,
-        '"message_id" must be a message ID string or null.',
+        '"message_id" is required (provide a non-empty message ID string to pin, or explicit null to unpin).',
+      );
+    }
+    const rawMsgId = payload["message_id"];
+    if (rawMsgId !== null && typeof rawMsgId !== "string") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        '"message_id" must be a non-empty message ID string or null.',
+      );
+    }
+    if (typeof rawMsgId === "string" && rawMsgId.trim().length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        '"message_id" must be a non-empty string (use explicit null to unpin).',
       );
     }
     const res = ctx.store.pinThreadMessage({
       threadId,
       actorId: me.actor_id,
-      messageId: typeof rawMsgId === "string" ? rawMsgId : null,
+      messageId: rawMsgId === null ? null : rawMsgId.trim(),
     });
 
     ctx.events.publish({
@@ -2458,22 +3261,16 @@ export async function handlePlatformRoute(
       );
     }
     const etag = `"sha256-${meta.sha256}"`;
-    const ifNoneMatch = headers["if-none-match"]?.trim() ?? "";
-    if (ifNoneMatch.length > 0) {
-      const candidates = ifNoneMatch
-        .split(",")
-        .map((part) => part.trim().replace(/^W\//i, ""));
-      if (candidates.includes("*") || candidates.includes(etag)) {
-        return {
-          status: 304,
-          headers: Object.freeze({
-            etag,
-            "cache-control": "private, max-age=3600",
-            "x-content-type-options": "nosniff",
-          }),
-          body: "",
-        };
-      }
+    if (matchesIfNoneMatchHeader(headers["if-none-match"], etag)) {
+      return {
+        status: 304,
+        headers: Object.freeze({
+          etag,
+          "cache-control": "private, max-age=3600",
+          "x-content-type-options": "nosniff",
+        }),
+        body: "",
+      };
     }
     const raw = ctx.store.getUploadRawForActor(uploadId, me.actor_id);
     const safeAsciiName = raw.upload.filename.replace(/[^\x20-\x7e]|["\\]/g, "_");
@@ -2529,7 +3326,29 @@ export async function handlePlatformRoute(
   if (method === "POST" && threadReadMatch) {
     const threadId = decodeSegment(threadReadMatch[1]);
     const payload = asObject(req.body);
-    const lastReadSeq = asOptionalNumber(payload["last_read_seq"]);
+    const hasLastReadSeq = Object.prototype.hasOwnProperty.call(
+      payload,
+      "last_read_seq",
+    );
+    const hasSeq = Object.prototype.hasOwnProperty.call(payload, "seq");
+    let lastReadSeq: number | undefined;
+    if (hasLastReadSeq || hasSeq) {
+      const rawCursor = hasLastReadSeq
+        ? payload["last_read_seq"]
+        : payload["seq"];
+      if (
+        typeof rawCursor !== "number" ||
+        !Number.isSafeInteger(rawCursor) ||
+        rawCursor < 0
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "last_read_seq": must be a non-negative safe integer.',
+        );
+      }
+      lastReadSeq = rawCursor;
+    }
 
     const res = ctx.store.markThreadRead({
       threadId,
@@ -2540,6 +3359,8 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "im.read",
       actorHandle: me.handle,
+      senderActorId: me.actor_id,
+      threadId: res.thread_id,
       targetActorIds: res.memberActorIds,
       payload: Object.freeze({
         thread_id: res.thread_id,
@@ -2565,17 +3386,35 @@ export async function handlePlatformRoute(
   if (method === "POST" && threadTypingMatch) {
     const threadId = decodeSegment(threadTypingMatch[1]);
     // Ensure caller is a member of this thread
-    ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
+    const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
+    if (
+      thread.thread_kind === "direct" &&
+      !thread.is_saved_messages &&
+      thread.peer_actor &&
+      ctx.store.isBlockedEitherDirection(me.actor_id, thread.peer_actor.actor_id)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "双方存在拉黑屏蔽关系，无法执行此操作",
+      );
+    }
     const payload = asObject(req.body);
     const isTyping = asOptionalBoolean(payload["is_typing"]) ?? true;
     const ttlMs = asOptionalNumber(payload["ttl_ms"]);
+
+    const filteredMemberActorIds =
+      ctx.store.filterNonBlockedTargetActorIds(
+        me.actor_id,
+        ctx.store.getThreadMemberActorIds(threadId),
+      ) ?? Object.freeze([]);
 
     const state = ctx.events.setTyping({
       threadId,
       actorId: me.actor_id,
       handle: me.handle,
       displayName: me.display_name,
-      memberActorIds: ctx.store.getThreadMemberActorIds(threadId),
+      memberActorIds: filteredMemberActorIds,
       isTyping,
       ...(ttlMs !== undefined && ttlMs > 0 && ttlMs <= 15_000
         ? { ttlMs }
@@ -2602,7 +3441,21 @@ export async function handlePlatformRoute(
         ? (rawCategory as SocialPostCategory)
         : undefined;
     const tag = searchParams.get("tag") ?? undefined;
-    const channelThreadId = searchParams.get("channel_id") ?? undefined;
+    const rawChannelId = searchParams.get("channel_id")?.trim() || undefined;
+    const rawChannelThreadId =
+      searchParams.get("channel_thread_id")?.trim() || undefined;
+    if (
+      rawChannelId !== undefined &&
+      rawChannelThreadId !== undefined &&
+      rawChannelId !== rawChannelThreadId
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Conflicting "channel_id" and "channel_thread_id" query parameters.',
+      );
+    }
+    const channelThreadId = rawChannelId ?? rawChannelThreadId;
     const authorHandle = searchParams.get("author_handle") ?? undefined;
     const q = searchParams.get("q") ?? undefined;
     const circleId = searchParams.get("circle_id")?.trim() || undefined;
@@ -2619,6 +3472,7 @@ export async function handlePlatformRoute(
       rawAction === "refresh" || rawAction === "load_more"
         ? rawAction
         : undefined;
+    const cursor = searchParams.get("cursor")?.trim() || undefined;
     const bookmarkedOnly = searchParams.get("bookmarked") === "true";
     const rawLimit = searchParams.get("limit");
     const limit =
@@ -2638,6 +3492,7 @@ export async function handlePlatformRoute(
       ...(modality !== undefined ? { modality } : {}),
       ...(geoCity !== undefined ? { geoCity } : {}),
       ...(action !== undefined ? { action } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
       ...(bookmarkedOnly ? { bookmarkedOnly } : {}),
       ...(limit !== undefined ? { limit } : {}),
     });
@@ -2646,27 +3501,83 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/social/posts") {
     const payload = asObject(req.body);
-    const title = asOptionalString(payload["title"]);
-    const body = asOptionalString(payload["body"]) ?? "";
-    const postCategory = asOptionalString(payload["post_category"]);
-    const channelThreadId =
-      asOptionalString(payload["channel_thread_id"]) ??
-      asOptionalString(payload["channel_id"]) ??
-      null;
-    const circleId =
-      payload["circle_id"] === null
-        ? null
-        : asOptionalString(payload["circle_id"]);
-    const allowAgentAssist = asOptionalBoolean(payload["allow_agent_assist"]);
-    const screeningBotHandle =
-      payload["screening_bot_handle"] === null
-        ? null
-        : asOptionalString(payload["screening_bot_handle"]);
-    const screeningQuestions = asOptionalString(payload["screening_questions"]);
-    const screeningRejectRules = asOptionalString(
-      payload["screening_reject_rules"],
+    const title = asStrictOptionalNullableString(payload["title"], "title");
+    const body = asStrictOptionalString(payload["body"], "body") ?? "";
+    const postCategory = asStrictOptionalString(
+      payload["post_category"],
+      "post_category",
     );
-    const tags = asStringArray(payload["tags"]);
+    const rawChannelThreadId = asStrictOptionalIdRef(
+      payload["channel_thread_id"],
+      "channel_thread_id",
+    );
+    const rawChannelId = asStrictOptionalIdRef(
+      payload["channel_id"],
+      "channel_id",
+    );
+    if (
+      rawChannelThreadId !== undefined &&
+      rawChannelThreadId !== null &&
+      rawChannelId !== undefined &&
+      rawChannelId !== null &&
+      rawChannelThreadId !== rawChannelId
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Conflicting "channel_thread_id" and "channel_id" values.',
+      );
+    }
+    const channelThreadId = rawChannelThreadId ?? rawChannelId ?? null;
+    const circleId = asStrictOptionalIdRef(payload["circle_id"], "circle_id");
+
+    if (
+      Object.prototype.hasOwnProperty.call(payload, "visibility") &&
+      payload["visibility"] !== undefined
+    ) {
+      const rawVisibility = payload["visibility"];
+      if (typeof rawVisibility !== "string") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "visibility": must be a string ("public" or "channel").',
+        );
+      }
+      const normVisibility = rawVisibility.trim().toLowerCase();
+      if (normVisibility === "channel") {
+        if (!channelThreadId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            'Visibility "channel" requires a valid "channel_thread_id".',
+          );
+        }
+      } else if (normVisibility !== "public") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Unsupported "visibility" value "${rawVisibility}": private posts are not supported. Use "public" or post to a private channel via "channel_thread_id".`,
+        );
+      }
+    }
+
+    const allowAgentAssist = asStrictOptionalBoolean(
+      payload["allow_agent_assist"],
+      "allow_agent_assist",
+    );
+    const screeningBotHandle = asStrictOptionalNullableString(
+      payload["screening_bot_handle"],
+      "screening_bot_handle",
+    );
+    const screeningQuestions = asStrictOptionalString(
+      payload["screening_questions"],
+      "screening_questions",
+    );
+    const screeningRejectRules = asStrictOptionalString(
+      payload["screening_reject_rules"],
+      "screening_reject_rules",
+    );
+    const tags = asStrictStringArray(payload["tags"], "tags");
 
     let screening: SocialPostScreeningInput | null | undefined;
     if (Object.prototype.hasOwnProperty.call(payload, "screening")) {
@@ -2705,7 +3616,7 @@ export async function handlePlatformRoute(
     const post = ctx.store.createSocialPost({
       authorActorId: me.actor_id,
       ...(postCategory !== undefined ? { postCategory } : {}),
-      ...(title !== undefined ? { title } : {}),
+      ...(title !== undefined && title !== null ? { title } : {}),
       body,
       channelThreadId,
       ...(circleId !== undefined ? { circleId } : {}),
@@ -2719,11 +3630,7 @@ export async function handlePlatformRoute(
     });
 
     const isStewardIntercepted =
-      ctx.store.distribution.isPostStewardFilteredForViewer(
-        post.post_id,
-        me.actor_id,
-        null,
-      );
+      ctx.store.distribution.isPostStewardFiltered(post.post_id);
 
     ctx.events.publish({
       type: "social.post.created",
@@ -2756,12 +3663,26 @@ export async function handlePlatformRoute(
   if (method === "POST" && postInquireMatch) {
     const postId = decodeSegment(postInquireMatch[1]);
     const payload = asObject(req.body);
-    const initialMessage = asOptionalString(payload["initial_message"]);
+    const rawInitialMessage = asStrictOptionalNullableString(
+      payload["initial_message"],
+      "initial_message",
+    );
+    const initialMessage =
+      rawInitialMessage === null ? undefined : rawInitialMessage;
+    const rawClientMsgId = asStrictOptionalNullableString(
+      payload["client_message_id"],
+      "client_message_id",
+    );
+    const idempotencyKey =
+      headers["idempotency-key"]?.trim() ||
+      (typeof rawClientMsgId === "string" ? rawClientMsgId.trim() : "") ||
+      undefined;
 
     const res = ctx.store.inquireSocialPost({
       postId,
       applicantActorId: me.actor_id,
       ...(initialMessage !== undefined ? { initialMessage } : {}),
+      ...(idempotencyKey ? { clientMessageId: idempotencyKey } : {}),
     });
 
     if (res.created) {
@@ -2810,7 +3731,7 @@ export async function handlePlatformRoute(
       }
     }
 
-    if (res.initialMessageRecord) {
+    if (res.initialMessageRecord && !res.initialMessageDeduplicated) {
       ctx.events.publish({
         type: "im.message.created",
         actorHandle: me.handle,
@@ -2866,9 +3787,26 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && postDetailMatch) {
     const postId = decodeSegment(postDetailMatch[1]);
     const payload = asObject(req.body);
-    const title = asOptionalString(payload["title"]);
-    const body = asOptionalString(payload["body"]);
-    const tags = asStringArray(payload["tags"]);
+    const allowedPatchKeys = new Set(["title", "body", "tags"]);
+    for (const key of Object.keys(payload)) {
+      if (!allowedPatchKeys.has(key)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Field "${key}" is unknown or immutable and cannot be modified via PATCH /v1/platform/social/posts/:id.`,
+        );
+      }
+    }
+    const title = asStrictOptionalString(payload["title"], "title");
+    const body = asStrictOptionalString(payload["body"], "body");
+    const tags = asStrictStringArray(payload["tags"], "tags");
+    if (title === undefined && body === undefined && tags === undefined) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "At least one editable field (title, body, or tags) must be provided.",
+      );
+    }
     const updated = ctx.store.updateSocialPost({
       postId,
       actorId: me.actor_id,
@@ -2876,16 +3814,47 @@ export async function handlePlatformRoute(
       ...(body !== undefined ? { body } : {}),
       ...(tags !== undefined ? { tags } : {}),
     });
-    ctx.events.publish({
-      type: "social.post.updated",
-      actorHandle: me.handle,
-      targetActorIds: updated.targetActorIds,
-      payload: Object.freeze({
-        post_id: updated.post.post_id,
-        update_kind: "edited",
-        post: updated.post,
-      }),
-    });
+    if (updated.isStewardFiltered || updated.isModeratedRemoved) {
+      // Never broadcast steward-filtered or moderation-removed post body to non-authors!
+      ctx.events.publish({
+        type: "social.post.updated",
+        actorHandle: me.handle,
+        senderActorId: me.actor_id,
+        targetActorIds: Object.freeze([me.actor_id]),
+        payload: Object.freeze({
+          post_id: updated.post.post_id,
+          update_kind: "edited",
+          post: updated.post,
+        }),
+      });
+      if (!updated.wasStewardFiltered && !updated.isModeratedRemoved) {
+        const removalPayload = Object.freeze({
+          post_id: updated.post.post_id,
+          update_kind: "removed",
+        });
+        ctx.events.publish({
+          type: "social.post.updated",
+          actorHandle: me.handle,
+          senderActorId: me.actor_id,
+          targetActorIds: updated.targetActorIds,
+          payload: removalPayload,
+          transformForSubscriber: (viewerActorId: string) =>
+            viewerActorId === me.actor_id ? null : removalPayload,
+        });
+      }
+    } else {
+      ctx.events.publish({
+        type: "social.post.updated",
+        actorHandle: me.handle,
+        senderActorId: me.actor_id,
+        targetActorIds: updated.targetActorIds,
+        payload: Object.freeze({
+          post_id: updated.post.post_id,
+          update_kind: "edited",
+          post: updated.post,
+        }),
+      });
+    }
     return { status: 200, body: Object.freeze({ post: updated.post }) };
   }
 
@@ -2929,8 +3898,11 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "social.post.updated",
       actorHandle: me.handle,
-      targetActorIds:
+      senderActorId: me.actor_id,
+      targetActorIds: ctx.store.filterNonBlockedTargetActorIds(
+        me.actor_id,
         ctx.store.getSocialPostEventTargetActorIdsByPostId(postId),
+      ),
       payload: Object.freeze({
         post_id: res.post_id,
         update_kind: "reaction",
@@ -2939,6 +3911,20 @@ export async function handlePlatformRoute(
         reactions: res.reactions,
         total_reactions: res.total_reactions,
       }),
+      transformForSubscriber: (viewerActorId: string) => {
+        const viewerReactions = ctx.store.getPostReactionsForViewer(
+          res.post_id,
+          viewerActorId,
+        );
+        return Object.freeze({
+          post_id: res.post_id,
+          update_kind: "reaction",
+          action: res.action,
+          emoji: res.emoji,
+          reactions: viewerReactions,
+          total_reactions: viewerReactions.reduce((sum, r) => sum + r.count, 0),
+        });
+      },
     });
 
     return { status: 200, body: res };
@@ -2968,9 +3954,12 @@ export async function handlePlatformRoute(
     }
     if (method === "POST") {
       const payload = asObject(req.body);
-      const body = asOptionalString(payload["body"]) ?? "";
+      const body = asStrictOptionalString(payload["body"], "body") ?? "";
       const parentCommentId =
-        asOptionalString(payload["parent_comment_id"]) ?? null;
+        asStrictOptionalIdRef(
+          payload["parent_comment_id"],
+          "parent_comment_id",
+        ) ?? null;
       const comment = ctx.store.createPostComment({
         postId,
         authorActorId: me.actor_id,
@@ -3018,15 +4007,31 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "im.message.created",
       actorHandle: me.handle,
+      senderActorId: me.actor_id,
+      threadId: res.thread_id,
       targetActorIds: deliveryTargets,
       payload: Object.freeze({
         thread_id: res.thread_id,
         message: res.message,
       }),
+      transformForSubscriber: (viewerActorId: string) => {
+        const hydrated = ctx.store.getMessageByIdForViewer(
+          res.message.message_id,
+          viewerActorId,
+        );
+        return hydrated
+          ? Object.freeze({
+              thread_id: res.thread_id,
+              message: hydrated,
+            })
+          : null;
+      },
     });
     ctx.events.publish({
       type: "im.thread.updated",
       actorHandle: me.handle,
+      senderActorId: me.actor_id,
+      threadId: res.thread_id,
       targetActorIds: deliveryTargets,
       payload: Object.freeze({
         thread_id: res.thread_id,
@@ -3089,11 +4094,19 @@ export async function handlePlatformRoute(
     const q = searchParams.get("q")?.trim() || undefined;
     const geoCity = searchParams.get("geo_city")?.trim() || undefined;
     const joinedOnly = searchParams.get("joined_only") === "true";
+    const rawLimit = searchParams.get("limit");
+    const limit =
+      rawLimit && /^\d+$/.test(rawLimit)
+        ? Number.parseInt(rawLimit, 10)
+        : undefined;
+    const cursor = searchParams.get("cursor")?.trim() || undefined;
     const res = ctx.store.listCircles({
       viewerActorId: me.actor_id,
       ...(q !== undefined ? { q } : {}),
       ...(geoCity !== undefined ? { geoCity } : {}),
       ...(joinedOnly ? { joinedOnly } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
     });
     return buildConditionalJsonResponse(
       res,
@@ -3104,19 +4117,58 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/circles") {
     const payload = asObject(req.body);
-    const title = asOptionalString(payload["title"]) ?? "";
-    const slug = asOptionalString(payload["slug"]);
-    const manifesto = asOptionalString(payload["manifesto"]) ?? "";
-    const geoCity =
-      payload["geo_city"] === null
-        ? null
-        : asOptionalString(payload["geo_city"]);
-    const rawTone = asOptionalString(payload["mineral_tone"])?.trim().toLowerCase();
-    const mineralTone: CircleMineralTone | undefined =
-      rawTone && isValidCircleMineralTone(rawTone) ? rawTone : undefined;
-    const domainTags = asStringArray(payload["domain_tags"]);
-    const stewardRulesZh = asOptionalString(payload["steward_rules_zh"]) ?? "";
-    const stewardDisplayName = asOptionalString(payload["steward_display_name"]);
+    if (
+      Object.prototype.hasOwnProperty.call(payload, "visibility") &&
+      payload["visibility"] !== undefined
+    ) {
+      if (
+        typeof payload["visibility"] !== "string" ||
+        payload["visibility"].trim().toLowerCase() !== "public"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Unsupported "visibility": only "public" circles are currently supported.`,
+        );
+      }
+    }
+    const title = asStrictOptionalString(payload["title"], "title") ?? "";
+    const slug = asStrictOptionalString(payload["slug"], "slug");
+    const manifesto =
+      asStrictOptionalString(payload["manifesto"], "manifesto") ?? "";
+    const geoCity = asStrictOptionalNullableString(
+      payload["geo_city"],
+      "geo_city",
+    );
+    const rawToneInput = asStrictOptionalString(
+      payload["mineral_tone"],
+      "mineral_tone",
+    );
+    const rawTone = rawToneInput?.trim().toLowerCase();
+    if (rawTone !== undefined && !isValidCircleMineralTone(rawTone)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "mineral_tone": "${rawToneInput ?? ""}".`,
+      );
+    }
+    const mineralTone: CircleMineralTone | undefined = rawTone as
+      | CircleMineralTone
+      | undefined;
+    const domainTags = asStrictStringArray(
+      payload["domain_tags"],
+      "domain_tags",
+    );
+    const stewardRulesZh =
+      asStrictOptionalString(
+        payload["steward_rules_zh"],
+        "steward_rules_zh",
+      ) ?? "";
+    const stewardDisplayName = asStrictOptionalString(
+      payload["steward_display_name"],
+      "steward_display_name",
+    );
+    const explicitBlacklist = parseOptionalStewardBlacklistPayload(payload);
 
     const res = ctx.store.createCircle({
       creatorActorId: me.actor_id,
@@ -3130,6 +4182,7 @@ export async function handlePlatformRoute(
       ...(stewardDisplayName !== undefined
         ? { steward_display_name: stewardDisplayName }
         : {}),
+      ...(explicitBlacklist !== undefined ? { explicitBlacklist } : {}),
     });
     return { status: 201, body: res };
   }
@@ -3164,17 +4217,56 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && circleStewardMatch) {
     const circleId = decodeSegment(circleStewardMatch[1]);
     const payload = asObject(req.body);
-    const manifesto = asOptionalString(payload["manifesto"]);
-    const stewardRulesZh = asOptionalString(payload["steward_rules_zh"]);
-    const rawTone = asOptionalString(payload["mineral_tone"])?.trim().toLowerCase();
+    const allowedStewardKeys = new Set([
+      "manifesto",
+      "steward_rules_zh",
+      "mineral_tone",
+      "steward_blacklist",
+      "steward_blocked_keywords",
+      "visibility",
+    ]);
+    for (const key of Object.keys(payload)) {
+      if (!allowedStewardKeys.has(key)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Field "${key}" is unknown or cannot be modified via PATCH /v1/platform/circles/:id/steward.`,
+        );
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(payload, "visibility") &&
+      payload["visibility"] !== undefined
+    ) {
+      if (
+        typeof payload["visibility"] !== "string" ||
+        payload["visibility"].trim().toLowerCase() !== "public"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Unsupported "visibility": only "public" circles are currently supported.`,
+        );
+      }
+    }
+    const manifesto = asStrictOptionalString(payload["manifesto"], "manifesto");
+    const stewardRulesZh = asStrictOptionalString(
+      payload["steward_rules_zh"],
+      "steward_rules_zh",
+    );
+    const rawToneInput = asStrictOptionalString(
+      payload["mineral_tone"],
+      "mineral_tone",
+    );
+    const rawTone = rawToneInput?.trim().toLowerCase();
     if (rawTone !== undefined && !isValidCircleMineralTone(rawTone)) {
       throw new BotCampApiError(
         API_ERROR_CODES.VALIDATION_FAILED,
         400,
-        `Invalid "mineral_tone": "${rawTone}".`,
+        `Invalid "mineral_tone": "${rawToneInput ?? ""}".`,
       );
     }
-    const stewardBlacklist = asStringArray(payload["steward_blacklist"]);
+    const stewardBlacklist = parseOptionalStewardBlacklistPayload(payload);
 
     const res = ctx.store.updateCircleSteward({
       circleIdOrSlug: circleId,
@@ -3199,8 +4291,26 @@ export async function handlePlatformRoute(
     const circleId = decodeSegment(circleEssenceMatch[1]);
     const postId = decodeSegment(circleEssenceMatch[2]);
     const payload = asObject(req.body);
-    const isEssence = asOptionalBoolean(payload["is_essence"]);
-    const isPinned = asOptionalBoolean(payload["is_pinned"]);
+    const isEssence = asStrictOptionalBoolean(
+      payload["is_essence"],
+      "is_essence",
+    );
+    const isPinned = asStrictOptionalBoolean(payload["is_pinned"], "is_pinned");
+    const admitFiltered = asStrictOptionalBoolean(
+      payload["admit_filtered"],
+      "admit_filtered",
+    );
+    const rawStewardAction = asStrictOptionalString(
+      payload["steward_action"],
+      "steward_action",
+    )?.trim().toLowerCase();
+    if (rawStewardAction !== undefined && rawStewardAction !== "approve") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "steward_action": "${rawStewardAction}". Expected "approve".`,
+      );
+    }
 
     const res = ctx.store.toggleCircleEssence({
       circleIdOrSlug: circleId,
@@ -3208,6 +4318,8 @@ export async function handlePlatformRoute(
       actorId: me.actor_id,
       ...(isEssence !== undefined ? { is_essence: isEssence } : {}),
       ...(isPinned !== undefined ? { is_pinned: isPinned } : {}),
+      ...(admitFiltered !== undefined ? { admit_filtered: admitFiltered } : {}),
+      ...(rawStewardAction === "approve" ? { steward_action: "approve" } : {}),
     });
     return { status: 200, body: res };
   }
@@ -3302,30 +4414,73 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && circleDetailMatch) {
     const circleId = decodeSegment(circleDetailMatch[1]);
     const payload = asObject(req.body);
-    const title = asOptionalString(payload["title"]);
-    const manifesto = asOptionalString(payload["manifesto"]);
-    const geoCity =
-      payload["geo_city"] === null
-        ? null
-        : asOptionalString(payload["geo_city"]);
+    const allowedCirclePatchKeys = new Set([
+      "title",
+      "manifesto",
+      "geo_city",
+      "domain_tags",
+      "tags",
+      "steward_rules_zh",
+      "mineral_tone",
+      "steward_blacklist",
+      "steward_blocked_keywords",
+      "visibility",
+    ]);
+    for (const key of Object.keys(payload)) {
+      if (!allowedCirclePatchKeys.has(key)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Field "${key}" is unknown or immutable and cannot be modified via PATCH /v1/platform/circles/:id.`,
+        );
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(payload, "visibility") &&
+      payload["visibility"] !== undefined
+    ) {
+      if (
+        typeof payload["visibility"] !== "string" ||
+        payload["visibility"].trim().toLowerCase() !== "public"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Unsupported "visibility": only "public" circles are currently supported.`,
+        );
+      }
+    }
+    const title = asStrictOptionalString(payload["title"], "title");
+    const manifesto = asStrictOptionalString(payload["manifesto"], "manifesto");
+    const geoCity = asStrictOptionalNullableString(
+      payload["geo_city"],
+      "geo_city",
+    );
     const rawDomainTags = Object.prototype.hasOwnProperty.call(
       payload,
       "domain_tags",
     )
-      ? asStringArray(payload["domain_tags"])
+      ? asStrictStringArray(payload["domain_tags"], "domain_tags")
       : Object.prototype.hasOwnProperty.call(payload, "tags")
-        ? asStringArray(payload["tags"])
+        ? asStrictStringArray(payload["tags"], "tags")
         : undefined;
-    const stewardRulesZh = asOptionalString(payload["steward_rules_zh"]);
-    const rawTone = asOptionalString(payload["mineral_tone"])?.trim().toLowerCase();
+    const stewardRulesZh = asStrictOptionalString(
+      payload["steward_rules_zh"],
+      "steward_rules_zh",
+    );
+    const rawToneInput = asStrictOptionalString(
+      payload["mineral_tone"],
+      "mineral_tone",
+    );
+    const rawTone = rawToneInput?.trim().toLowerCase();
     if (rawTone !== undefined && !isValidCircleMineralTone(rawTone)) {
       throw new BotCampApiError(
         API_ERROR_CODES.VALIDATION_FAILED,
         400,
-        `Invalid "mineral_tone": "${rawTone}".`,
+        `Invalid "mineral_tone": "${rawToneInput ?? ""}".`,
       );
     }
-    const stewardBlacklist = asStringArray(payload["steward_blacklist"]);
+    const stewardBlacklist = parseOptionalStewardBlacklistPayload(payload);
 
     const res = ctx.store.updateCircle({
       circleIdOrSlug: circleId,
@@ -3359,12 +4514,20 @@ export async function handlePlatformRoute(
     const rawSort = searchParams.get("sort")?.trim().toLowerCase();
     const sort: "editorial" | "latest" | undefined =
       rawSort === "latest" || rawSort === "editorial" ? rawSort : undefined;
+    const rawLimit = searchParams.get("limit");
+    const limit =
+      rawLimit && /^\d+$/.test(rawLimit)
+        ? Number.parseInt(rawLimit, 10)
+        : undefined;
+    const cursor = searchParams.get("cursor")?.trim() || undefined;
 
     const detail = ctx.store.getCircleDetail({
       circleIdOrSlug: circleId,
       viewerActorId: me.actor_id,
       ...(modality !== undefined ? { modality } : {}),
       ...(sort !== undefined ? { sort } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
     });
     return { status: 200, body: detail };
   }
@@ -3375,7 +4538,7 @@ export async function handlePlatformRoute(
     const rawRole = searchParams.get("role")?.trim().toLowerCase();
     const role: "host" | "applicant" | "all" =
       rawRole === "host" || rawRole === "applicant" ? rawRole : "all";
-    const rawStatus = searchParams.get("status")?.trim().toLowerCase();
+    const rawStatusParam = searchParams.get("status");
     const validScreeningStatuses = new Set<ScreeningSessionStatus>([
       "collecting",
       "matched",
@@ -3384,11 +4547,25 @@ export async function handlePlatformRoute(
       "handed_off",
       "declined",
     ]);
-    const status: ScreeningSessionStatus | undefined =
-      rawStatus &&
-      validScreeningStatuses.has(rawStatus as ScreeningSessionStatus)
-        ? (rawStatus as ScreeningSessionStatus)
-        : undefined;
+    let status: ScreeningSessionStatus | undefined;
+    if (rawStatusParam !== null) {
+      const normalizedStatus = rawStatusParam.trim().toLowerCase();
+      if (normalizedStatus.length > 0 && normalizedStatus !== "all") {
+        if (normalizedStatus === "human_active") {
+          status = "handed_off";
+        } else if (
+          validScreeningStatuses.has(normalizedStatus as ScreeningSessionStatus)
+        ) {
+          status = normalizedStatus as ScreeningSessionStatus;
+        } else {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid screening session status filter "${rawStatusParam}". Expected one of: collecting, matched, borderline, mismatched, handed_off, human_active, declined.`,
+          );
+        }
+      }
+    }
     const postId = searchParams.get("post_id")?.trim() || undefined;
 
     const result = ctx.store.listScreeningSessions({
@@ -3410,60 +4587,66 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
 
     if (action === "takeover") {
-      const greetingMessage = asOptionalString(payload["greeting_message"]);
+      const rawGreeting = asStrictOptionalNullableString(
+        payload["greeting_message"],
+        "greeting_message",
+      );
+      const greetingMessage = rawGreeting === null ? undefined : rawGreeting;
       const res = ctx.store.takeoverScreeningSession({
         sessionId,
         hostActorId: me.actor_id,
         ...(greetingMessage !== undefined ? { greetingMessage } : {}),
       });
 
-      if (res.systemMessage) {
+      if (res.transitioned) {
+        if (res.systemMessage) {
+          ctx.events.publish({
+            type: "im.message.created",
+            actorHandle: me.handle,
+            targetActorIds: res.memberActorIds,
+            payload: Object.freeze({
+              thread_id: res.thread.thread_id,
+              message: res.systemMessage,
+            }),
+          });
+        }
+        if (res.greetingMessage) {
+          ctx.events.publish({
+            type: "im.message.created",
+            actorHandle: me.handle,
+            targetActorIds: res.memberActorIds,
+            payload: Object.freeze({
+              thread_id: res.thread.thread_id,
+              message: res.greetingMessage,
+            }),
+          });
+        }
         ctx.events.publish({
-          type: "im.message.created",
+          type: "im.thread.updated",
           actorHandle: me.handle,
           targetActorIds: res.memberActorIds,
           payload: Object.freeze({
             thread_id: res.thread.thread_id,
-            message: res.systemMessage,
+            bot_mode: "mention_only",
+            last_message_seq:
+              res.greetingMessage?.seq ?? res.systemMessage?.seq ?? undefined,
+            last_message_at:
+              res.greetingMessage?.created_at ??
+              res.systemMessage?.created_at ??
+              res.thread.last_message_at,
+            reason: "screening_handed_off",
           }),
         });
-      }
-      if (res.greetingMessage) {
         ctx.events.publish({
-          type: "im.message.created",
+          type: "screening.session.updated",
           actorHandle: me.handle,
           targetActorIds: res.memberActorIds,
           payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.greetingMessage,
+            action: "handed_off",
+            session: res.session,
           }),
         });
       }
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          bot_mode: "mention_only",
-          last_message_seq:
-            res.greetingMessage?.seq ?? res.systemMessage?.seq ?? undefined,
-          last_message_at:
-            res.greetingMessage?.created_at ??
-            res.systemMessage?.created_at ??
-            res.thread.last_message_at,
-          reason: "screening_handed_off",
-        }),
-      });
-      ctx.events.publish({
-        type: "screening.session.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          action: "handed_off",
-          session: res.session,
-        }),
-      });
 
       return {
         status: 200,
@@ -3477,57 +4660,63 @@ export async function handlePlatformRoute(
     }
 
     // decline
-    const politeNote = asOptionalString(payload["polite_note"]);
+    const rawPoliteNote = asStrictOptionalNullableString(
+      payload["polite_note"],
+      "polite_note",
+    );
+    const politeNote = rawPoliteNote === null ? undefined : rawPoliteNote;
     const res = ctx.store.declineScreeningSession({
       sessionId,
       hostActorId: me.actor_id,
       ...(politeNote !== undefined ? { politeNote } : {}),
     });
 
-    if (res.politeMessage) {
+    if (res.transitioned) {
+      if (res.politeMessage) {
+        ctx.events.publish({
+          type: "im.message.created",
+          actorHandle: res.politeMessage.sender.handle,
+          targetActorIds: res.memberActorIds,
+          payload: Object.freeze({
+            thread_id: res.thread.thread_id,
+            message: res.politeMessage,
+          }),
+        });
+        ctx.events.publish({
+          type: "im.thread.updated",
+          actorHandle: res.politeMessage.sender.handle,
+          targetActorIds: res.memberActorIds,
+          payload: Object.freeze({
+            thread_id: res.thread.thread_id,
+            bot_mode: "mention_only",
+            last_message_seq: res.politeMessage.seq,
+            last_message_at: res.politeMessage.created_at,
+            reason: "screening_declined",
+          }),
+        });
+      } else {
+        ctx.events.publish({
+          type: "im.thread.updated",
+          actorHandle: me.handle,
+          targetActorIds: res.memberActorIds,
+          payload: Object.freeze({
+            thread_id: res.thread.thread_id,
+            bot_mode: "mention_only",
+            reason: "screening_declined",
+          }),
+        });
+      }
+
       ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: res.politeMessage.sender.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: res.politeMessage,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: res.politeMessage.sender.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          bot_mode: "mention_only",
-          last_message_seq: res.politeMessage.seq,
-          last_message_at: res.politeMessage.created_at,
-          reason: "screening_declined",
-        }),
-      });
-    } else {
-      ctx.events.publish({
-        type: "im.thread.updated",
+        type: "screening.session.updated",
         actorHandle: me.handle,
         targetActorIds: res.memberActorIds,
         payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          bot_mode: "mention_only",
-          reason: "screening_declined",
+          action: "declined",
+          session: res.session,
         }),
       });
     }
-
-    ctx.events.publish({
-      type: "screening.session.updated",
-      actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
-      payload: Object.freeze({
-        action: "declined",
-        session: res.session,
-      }),
-    });
 
     return {
       status: 200,
@@ -3594,6 +4783,13 @@ export async function handlePlatformRoute(
         `Assigned actor "@${botActor.handle}" is a human account, not a Bot.`,
       );
     }
+    if (ctx.store.isBlockedEitherDirection(me.actor_id, botActor.actor_id)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `Cannot assign task to blocked Bot "@${botActor.handle}".`,
+      );
+    }
     const rawPerm = asOptionalString(payload["permission_profile"]);
     const permissionProfile: PlatformPermissionProfile =
       rawPerm === "read_only_probe" ? "read_only_probe" : "managed_workspace";
@@ -3627,7 +4823,8 @@ export async function handlePlatformRoute(
     );
     const targetDeviceId =
       asOptionalString(payload["target_device_id"])?.trim() || null;
-    const collabExecutionMode = parseCollabExecutionModeStrict(payload);
+    const collabExecutionMode: CollabExecutionMode =
+      parseCollabExecutionModeStrict(payload) ?? "single";
 
     const effectiveIdempotencyKey =
       headers["idempotency-key"]?.trim() ||
@@ -3656,7 +4853,7 @@ export async function handlePlatformRoute(
         assignedBotActorId: botActor.actor_id,
         permissionProfile,
         sourceProjectDir,
-        ...(collabExecutionMode !== undefined ? { collabExecutionMode } : {}),
+        collabExecutionMode,
       });
       try {
         const ledgerTask = ctx.store.ledger.createLedgerTask({
@@ -3678,7 +4875,7 @@ export async function handlePlatformRoute(
           externalVendorAccountRef,
           estimatedPlatformFeeCny: estimatedPlatformFeeCny ?? null,
         });
-        if (collabExecutionMode !== undefined && ctx.orchestrator) {
+        if (ctx.orchestrator) {
           const dispatchThreadId =
             threadId ??
             ctx.store.createOrGetDirectThread(me.actor_id, botActor.handle)
@@ -3702,6 +4899,8 @@ export async function handlePlatformRoute(
             threadId: dispatchThreadId,
             message: sent.message,
             collabExecutionMode,
+            existingTaskId: wsTask.task_id,
+            explicitBotActorId: botActor.actor_id,
           });
         }
         return {
@@ -3740,9 +4939,7 @@ export async function handlePlatformRoute(
           external_vendor_account_ref: externalVendorAccountRef,
           estimated_platform_fee_cny: estimatedPlatformFeeCny ?? null,
           target_device_id: targetDeviceId,
-          ...(collabExecutionMode !== undefined
-            ? { collab_execution_mode: collabExecutionMode }
-            : {}),
+          collab_execution_mode: collabExecutionMode,
         },
         handler: createTaskNow,
       });
@@ -3792,8 +4989,8 @@ export async function handlePlatformRoute(
       ...(threadId !== undefined ? { threadId } : {}),
       ...(status !== undefined ? { status } : {}),
     });
-    const pendingDecisionCount = items.filter(
-      (t) => t.needs_user_decision,
+    const pendingDecisionCount = items.filter((t) =>
+      ctx.store.canActorDecideWorkspaceTask(t, me.actor_id),
     ).length;
 
     return {
@@ -3957,7 +5154,11 @@ export async function handlePlatformRoute(
     }
 
     if (action === "stop") {
-      ctx.store.assertCanControlWorkspaceTask(taskId, me.actor_id);
+      ctx.store.assertCanManageWorkspaceTaskLifecycle(
+        taskId,
+        me.actor_id,
+        "停止该任务",
+      );
       return stopExecutionByTaskOrMessage({ taskId, messageId: null });
     }
 
@@ -3966,6 +5167,30 @@ export async function handlePlatformRoute(
       const feedback = asOptionalString(payload["feedback"]) ?? "";
       const annotations = parseArtifactAnnotations(payload["annotations"]);
       const reopenAccepted = payload["reopen_accepted"] === true;
+      if (annotations.length > 0) {
+        const preCheckTask = ctx.store.assertCanControlWorkspaceTask(
+          taskId,
+          me.actor_id,
+        );
+        const botEngine = preCheckTask.assigned_bot.bot_engine ?? "builtin";
+        if (
+          botEngine === "builtin" &&
+          preCheckTask.status !== "stopped" &&
+          preCheckTask.status !== "failed" &&
+          preCheckTask.status !== "queued" &&
+          preCheckTask.status !== "running" &&
+          preCheckTask.status !== "stop_requested" &&
+          (preCheckTask.status !== "accepted" || reopenAccepted) &&
+          preCheckTask.artifacts.length > 0
+        ) {
+          validateMarkdownAnnotationsPreFlight({
+            artifacts: preCheckTask.artifacts,
+            annotations,
+            feedback,
+            nextRevision: preCheckTask.revision + 1,
+          });
+        }
+      }
       const res = ctx.store.beginWorkspaceTaskRevision({
         taskId,
         actorId: me.actor_id,
@@ -4025,16 +5250,35 @@ export async function handlePlatformRoute(
     }
 
     if (action === "rollback") {
-      const currentTask = ctx.store.assertCanControlWorkspaceTask(
+      const currentTask = ctx.store.assertCanManageWorkspaceTaskLifecycle(
         taskId,
         me.actor_id,
+        "回滚该任务",
       );
       const payload = asObject(req.body);
       const requireDiskApply = payload["require_disk_apply"] === true;
-      const targetRevision = asOptionalNumber(payload["target_revision"]);
+      const hasExplicitTargetRevision =
+        Object.prototype.hasOwnProperty.call(payload, "target_revision") &&
+        payload["target_revision"] !== undefined;
+      let targetRevision: number | undefined;
+      if (hasExplicitTargetRevision) {
+        const rawTarget = payload["target_revision"];
+        if (
+          typeof rawTarget !== "number" ||
+          !Number.isSafeInteger(rawTarget) ||
+          rawTarget < 1
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            'Invalid "target_revision": expected a positive safe integer less than the current revision.',
+          );
+        }
+        targetRevision = rawTarget;
+      }
 
       const useSnapshotRollback =
-        targetRevision !== undefined ||
+        hasExplicitTargetRevision ||
         (!requireDiskApply &&
           currentTask.apply_status !== "applied" &&
           currentTask.revision > 1);
@@ -4294,6 +5538,17 @@ export async function handlePlatformRoute(
       allowTemplateReuse,
     });
 
+    if (res.already_published === true) {
+      return {
+        status: 200,
+        body: Object.freeze({
+          post: res.post,
+          task: res.task,
+          already_published: true,
+        }),
+      };
+    }
+
     ctx.events.publish({
       type: "social.post.created",
       actorHandle: me.handle,
@@ -4476,6 +5731,147 @@ export async function handlePlatformRoute(
 
   // ─── P2 (`Delta 2.2`): Persistent Schedules & `[⏰ 先试跑一次]` ───────────
 
+  const asStrictOptionalScheduleBoolean = (
+    payload: Readonly<Record<string, unknown>>,
+    fieldName: string,
+  ): boolean | undefined => {
+    if (
+      !Object.prototype.hasOwnProperty.call(payload, fieldName) ||
+      payload[fieldName] === undefined
+    ) {
+      return undefined;
+    }
+    if (typeof payload[fieldName] !== "boolean") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "${fieldName}": must be a boolean.`,
+      );
+    }
+    return payload[fieldName];
+  };
+
+  const asStrictOptionalScheduleInt = (
+    payload: Readonly<Record<string, unknown>>,
+    fieldName: string,
+    allowNull: boolean,
+  ): number | null | undefined => {
+    if (
+      !Object.prototype.hasOwnProperty.call(payload, fieldName) ||
+      payload[fieldName] === undefined
+    ) {
+      return undefined;
+    }
+    const rawVal = payload[fieldName];
+    if (rawVal === null) {
+      if (allowNull) {
+        return null;
+      }
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "${fieldName}": must be an integer.`,
+      );
+    }
+    if (typeof rawVal !== "number" || !Number.isInteger(rawVal)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "${fieldName}": must be an integer.`,
+      );
+    }
+    return rawVal;
+  };
+
+  const parseStrictOptionalCadenceKind = (
+    payload: Readonly<Record<string, unknown>>,
+  ): BotScheduleCadenceKind | undefined => {
+    if (
+      !Object.prototype.hasOwnProperty.call(payload, "cadence_kind") ||
+      payload["cadence_kind"] === undefined
+    ) {
+      return undefined;
+    }
+    const raw = payload["cadence_kind"];
+    if (typeof raw !== "string") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "cadence_kind": expected daily, weekdays, weekly, or interval_hours.',
+      );
+    }
+    const trimmed = raw.trim();
+    if (
+      trimmed === "daily" ||
+      trimmed === "weekdays" ||
+      trimmed === "weekly" ||
+      trimmed === "interval_hours"
+    ) {
+      return trimmed;
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "cadence_kind" "${trimmed}": expected daily, weekdays, weekly, or interval_hours.`,
+    );
+  };
+
+  const parseStrictOptionalPrecheckMode = (
+    payload: Readonly<Record<string, unknown>>,
+  ): BotSchedulePrecheckMode | undefined => {
+    if (
+      !Object.prototype.hasOwnProperty.call(payload, "precheck_mode") ||
+      payload["precheck_mode"] === undefined
+    ) {
+      return undefined;
+    }
+    const raw = payload["precheck_mode"];
+    if (typeof raw !== "string") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "precheck_mode": expected skip_if_unchanged or always_run.',
+      );
+    }
+    const trimmed = raw.trim();
+    if (trimmed === "always_run" || trimmed === "skip_if_unchanged") {
+      return trimmed;
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "precheck_mode" "${trimmed}": expected skip_if_unchanged or always_run.`,
+    );
+  };
+
+  const parseStrictOptionalScheduleStatus = (
+    payload: Readonly<Record<string, unknown>>,
+  ): BotScheduleStatus | undefined => {
+    if (
+      !Object.prototype.hasOwnProperty.call(payload, "status") ||
+      payload["status"] === undefined
+    ) {
+      return undefined;
+    }
+    const raw = payload["status"];
+    if (typeof raw !== "string") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "status": expected active or paused.',
+      );
+    }
+    const trimmed = raw.trim();
+    if (trimmed === "active" || trimmed === "paused") {
+      return trimmed;
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "status" "${trimmed}": expected active or paused.`,
+    );
+  };
+
   if (method === "GET" && pathname === "/v1/platform/schedules") {
     return {
       status: 200,
@@ -4487,39 +5883,56 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/schedules") {
     const payload = asObject(req.body);
-    const rawCadence = asOptionalString(payload["cadence_kind"])?.trim();
-    const cadenceKind: BotScheduleCadenceKind | undefined =
-      rawCadence === "daily" ||
-      rawCadence === "weekdays" ||
-      rawCadence === "weekly" ||
-      rawCadence === "interval_hours"
-        ? rawCadence
-        : undefined;
-    const rawPrecheck = asOptionalString(payload["precheck_mode"])?.trim();
-    const precheckMode: BotSchedulePrecheckMode | undefined =
-      rawPrecheck === "always_run" || rawPrecheck === "skip_if_unchanged"
-        ? rawPrecheck
-        : undefined;
-    const sourceTaskId = asOptionalString(payload["source_task_id"]) ?? null;
-    const botHandle = asOptionalString(payload["bot_handle"]) ?? null;
-    const targetThreadId = asOptionalString(payload["target_thread_id"]) ?? null;
-    const title = asOptionalString(payload["title"]);
-    const instruction = asOptionalString(payload["instruction"]);
-    const prompt = asOptionalString(payload["prompt"]);
-    const runTimeLocal = asOptionalString(payload["run_time_local"]);
-    const timezone = asOptionalString(payload["timezone"]);
-    const weekday = asOptionalNumber(payload["weekday"]);
-    const intervalHours = asOptionalNumber(payload["interval_hours"]);
-    const intervalMinutes = asOptionalNumber(payload["interval_minutes"]);
-    const cronExpr =
-      payload["cron_expr"] === null
-        ? null
-        : asOptionalString(payload["cron_expr"]);
-    const quietWhenEmpty = asOptionalBoolean(payload["quiet_when_empty"]);
-    const activateImmediately = asOptionalBoolean(
-      payload["activate_immediately"],
+    const cadenceKind = parseStrictOptionalCadenceKind(payload);
+    const precheckMode = parseStrictOptionalPrecheckMode(payload);
+    const sourceTaskId =
+      asStrictOptionalNullableString(
+        payload["source_task_id"],
+        "source_task_id",
+      ) ?? null;
+    const botHandle =
+      asStrictOptionalNullableString(payload["bot_handle"], "bot_handle") ??
+      null;
+    const targetThreadId =
+      asStrictOptionalNullableString(
+        payload["target_thread_id"],
+        "target_thread_id",
+      ) ?? null;
+    const title = asStrictOptionalString(payload["title"], "title");
+    const instruction = asStrictOptionalString(
+      payload["instruction"],
+      "instruction",
     );
-    const enabled = asOptionalBoolean(payload["enabled"]);
+    const prompt = asStrictOptionalString(payload["prompt"], "prompt");
+    const runTimeLocal = asStrictOptionalString(
+      payload["run_time_local"],
+      "run_time_local",
+    );
+    const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+    const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
+    const intervalHours = asStrictOptionalScheduleInt(
+      payload,
+      "interval_hours",
+      true,
+    );
+    const intervalMinutes = asStrictOptionalScheduleInt(
+      payload,
+      "interval_minutes",
+      true,
+    );
+    const cronExpr = asStrictOptionalNullableString(
+      payload["cron_expr"],
+      "cron_expr",
+    );
+    const quietWhenEmpty = asStrictOptionalScheduleBoolean(
+      payload,
+      "quiet_when_empty",
+    );
+    const activateImmediately = asStrictOptionalScheduleBoolean(
+      payload,
+      "activate_immediately",
+    );
+    const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
 
     const schedule = ctx.store.createBotSchedule({
       ownerActorId: me.actor_id,
@@ -4545,50 +5958,113 @@ export async function handlePlatformRoute(
     return { status: 201, body: Object.freeze({ schedule }) };
   }
 
+  const scheduleRunsMatch =
+    /^\/v1\/platform\/schedules\/([^/]+)\/runs$/.exec(pathname);
+  if (method === "GET" && scheduleRunsMatch) {
+    const scheduleId = decodeSegment(scheduleRunsMatch[1]);
+    let limit: number | undefined;
+    if (searchParams.has("limit")) {
+      const rawLimit = searchParams.get("limit")?.trim() ?? "";
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "limit" query parameter "${rawLimit}": expected a positive integer between 1 and 100.`,
+        );
+      }
+      const parsedLimit = Number.parseInt(rawLimit, 10);
+      if (parsedLimit < 1 || parsedLimit > 100) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "limit" query parameter "${rawLimit}": expected an integer between 1 and 100.`,
+        );
+      }
+      limit = parsedLimit;
+    }
+    let offset: number | undefined;
+    if (searchParams.has("offset")) {
+      const rawOffset = searchParams.get("offset")?.trim() ?? "";
+      if (!/^\d+$/.test(rawOffset)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "offset" query parameter "${rawOffset}": expected a non-negative integer.`,
+        );
+      }
+      const parsedOffset = Number.parseInt(rawOffset, 10);
+      if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "offset" query parameter "${rawOffset}": expected a non-negative integer.`,
+        );
+      }
+      offset = parsedOffset;
+    }
+    const history = ctx.store.listBotScheduleRuns({
+      scheduleId,
+      ownerActorId: me.actor_id,
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    });
+    return { status: 200, body: history };
+  }
+
   const scheduleTestRunMatch =
     /^\/v1\/platform\/schedules\/([^/]+)\/test-run$/.exec(pathname);
   if (method === "POST" && scheduleTestRunMatch) {
     const scheduleId = decodeSegment(scheduleTestRunMatch[1]);
     const payload = asObject(req.body);
-    const forceRun = payload["force_run"] === true;
-    const res = ctx.store.runBotScheduleTestRun({
-      scheduleId,
-      ownerActorId: me.actor_id,
-      forceRun,
-    });
+    const forceRun =
+      asStrictOptionalScheduleBoolean(payload, "force_run") ?? false;
 
-    if (res.bot_message && res.member_actor_ids) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: res.bot_message.sender.handle,
-        targetActorIds: res.member_actor_ids,
-        payload: Object.freeze({
-          thread_id: res.schedule.target_thread_id,
-          message: res.bot_message,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: res.bot_message.sender.handle,
-        targetActorIds: res.member_actor_ids,
-        payload: Object.freeze({
-          thread_id: res.schedule.target_thread_id,
-          last_message_seq: res.bot_message.seq,
-          last_message_at: res.bot_message.created_at,
-          reason: "schedule_test_run",
-        }),
-      });
-    }
-    if (res.task) {
-      ctx.events.publish({
-        type: "workspace.task.updated",
-        actorHandle: res.schedule.bot_handle,
-        targetActorIds: res.member_actor_ids,
-        payload: Object.freeze({
-          action: "delivered",
-          task: res.task,
-        }),
-      });
+    const res = ctx.orchestrator
+      ? await ctx.orchestrator.runScheduleTestRun({
+          scheduleId,
+          ownerActorId: me.actor_id,
+          forceRun,
+        })
+      : ctx.store.runBotScheduleTestRun({
+          scheduleId,
+          ownerActorId: me.actor_id,
+          forceRun,
+        });
+
+    if (!ctx.orchestrator) {
+      if (res.bot_message && res.member_actor_ids) {
+        ctx.events.publish({
+          type: "im.message.created",
+          actorHandle: res.bot_message.sender.handle,
+          targetActorIds: res.member_actor_ids,
+          payload: Object.freeze({
+            thread_id: res.schedule.target_thread_id,
+            message: res.bot_message,
+          }),
+        });
+        ctx.events.publish({
+          type: "im.thread.updated",
+          actorHandle: res.bot_message.sender.handle,
+          targetActorIds: res.member_actor_ids,
+          payload: Object.freeze({
+            thread_id: res.schedule.target_thread_id,
+            last_message_seq: res.bot_message.seq,
+            last_message_at: res.bot_message.created_at,
+            reason: "schedule_test_run",
+          }),
+        });
+      }
+      if (res.task) {
+        ctx.events.publish({
+          type: "workspace.task.updated",
+          actorHandle: res.schedule.bot_handle,
+          targetActorIds: res.member_actor_ids,
+          payload: Object.freeze({
+            action: res.task.status === "failed" ? "failed" : "delivered",
+            task: res.task,
+          }),
+        });
+      }
     }
 
     return {
@@ -4607,45 +6083,40 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && schedulePatchMatch) {
     const scheduleId = decodeSegment(schedulePatchMatch[1]);
     const payload = asObject(req.body);
-    const rawStatus = asOptionalString(payload["status"])?.trim();
-    const status: BotScheduleStatus | undefined =
-      rawStatus === "active" || rawStatus === "paused" ? rawStatus : undefined;
-    const rawCadence = asOptionalString(payload["cadence_kind"])?.trim();
-    const cadenceKind: BotScheduleCadenceKind | undefined =
-      rawCadence === "daily" ||
-      rawCadence === "weekdays" ||
-      rawCadence === "weekly" ||
-      rawCadence === "interval_hours"
-        ? rawCadence
-        : undefined;
-    const rawPrecheck = asOptionalString(payload["precheck_mode"])?.trim();
-    const precheckMode: BotSchedulePrecheckMode | undefined =
-      rawPrecheck === "always_run" || rawPrecheck === "skip_if_unchanged"
-        ? rawPrecheck
-        : undefined;
-    const runTimeLocal = asOptionalString(payload["run_time_local"]);
-    const timezone = asOptionalString(payload["timezone"]);
-    const weekday =
-      payload["weekday"] === null
-        ? null
-        : asOptionalNumber(payload["weekday"]);
-    const intervalHours =
-      payload["interval_hours"] === null
-        ? null
-        : asOptionalNumber(payload["interval_hours"]);
-    const intervalMinutes =
-      payload["interval_minutes"] === null
-        ? null
-        : asOptionalNumber(payload["interval_minutes"]);
-    const cronExpr =
-      payload["cron_expr"] === null
-        ? null
-        : asOptionalString(payload["cron_expr"]);
-    const enabled = asOptionalBoolean(payload["enabled"]);
-    const quietWhenEmpty = asOptionalBoolean(payload["quiet_when_empty"]);
-    const title = asOptionalString(payload["title"]);
-    const instruction = asOptionalString(payload["instruction"]);
-    const prompt = asOptionalString(payload["prompt"]);
+    const status = parseStrictOptionalScheduleStatus(payload);
+    const cadenceKind = parseStrictOptionalCadenceKind(payload);
+    const precheckMode = parseStrictOptionalPrecheckMode(payload);
+    const runTimeLocal = asStrictOptionalString(
+      payload["run_time_local"],
+      "run_time_local",
+    );
+    const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+    const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
+    const intervalHours = asStrictOptionalScheduleInt(
+      payload,
+      "interval_hours",
+      true,
+    );
+    const intervalMinutes = asStrictOptionalScheduleInt(
+      payload,
+      "interval_minutes",
+      true,
+    );
+    const cronExpr = asStrictOptionalNullableString(
+      payload["cron_expr"],
+      "cron_expr",
+    );
+    const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
+    const quietWhenEmpty = asStrictOptionalScheduleBoolean(
+      payload,
+      "quiet_when_empty",
+    );
+    const title = asStrictOptionalString(payload["title"], "title");
+    const instruction = asStrictOptionalString(
+      payload["instruction"],
+      "instruction",
+    );
+    const prompt = asStrictOptionalString(payload["prompt"], "prompt");
 
     const schedule = ctx.store.updateBotSchedule({
       scheduleId,
@@ -4829,29 +6300,16 @@ export async function handlePlatformRoute(
 
   // ─── Custom Bot Management (`/v1/platform/bots`) ─────────────────────────
 
-  const parseSlashCommands = (
-    raw: unknown,
+  const parseStrictOptionalSlashCommands = (
+    payload: Readonly<Record<string, unknown>>,
   ): readonly SlashCommandSpec[] | undefined => {
-    if (!Array.isArray(raw)) {
+    if (
+      !Object.prototype.hasOwnProperty.call(payload, "slash_commands") ||
+      payload["slash_commands"] === undefined
+    ) {
       return undefined;
     }
-    const out: SlashCommandSpec[] = [];
-    for (const item of raw) {
-      if (item === null || typeof item !== "object") {
-        continue;
-      }
-      const obj = item as Record<string, unknown>;
-      const rawCmd =
-        typeof obj["cmd"] === "string" ? obj["cmd"].trim().toLowerCase() : "";
-      if (rawCmd.length === 0) {
-        continue;
-      }
-      const cmd = rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`;
-      const desc =
-        typeof obj["desc"] === "string" ? obj["desc"].trim() : "执行指令";
-      out.push(Object.freeze({ cmd, desc }));
-    }
-    return Object.freeze(out);
+    return validateAndNormalizeSlashCommands(payload["slash_commands"]);
   };
 
   // ─── Interactive Onboarding & `@guide` Sandbox (`TASK-V10-STEP2`) ───────
@@ -4941,26 +6399,49 @@ export async function handlePlatformRoute(
   if (method === "GET" && pathname === "/v1/platform/bots") {
     return {
       status: 200,
-      body: Object.freeze({ items: ctx.store.listBotActors() }),
+      body: Object.freeze({ items: ctx.store.listBotActors(me.actor_id) }),
     };
   }
 
   if (method === "POST" && pathname === "/v1/platform/bots") {
     const payload = asObject(req.body);
-    const rawHandle = asOptionalString(payload["handle"]);
-    const displayName = asOptionalString(payload["display_name"]) ?? "";
-    const bio = asOptionalString(payload["bio"]);
-    const roleTitle = asOptionalString(payload["role_title"]);
+    const rawHandleVal = asStrictOptionalNullableString(
+      payload["handle"],
+      "handle",
+    );
+    const rawHandle = rawHandleVal === null ? undefined : rawHandleVal;
+    const displayName =
+      asStrictOptionalString(payload["display_name"], "display_name") ?? "";
+    const bio = asStrictOptionalString(payload["bio"], "bio");
+    const roleTitle = asStrictOptionalString(
+      payload["role_title"],
+      "role_title",
+    );
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
-    const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
-    const systemPrompt = asOptionalString(payload["system_prompt"]);
-    const templateId =
-      payload["template_id"] === null
-        ? null
-        : asOptionalString(payload["template_id"]);
-    const askQuestions = asOptionalString(payload["ask_questions"]);
-    const rejectRules = asOptionalString(payload["reject_rules"]);
-    const villagerPrompt = asOptionalString(payload["villager_prompt"]);
+    const avatarEmoji = asStrictOptionalString(
+      payload["avatar_emoji"],
+      "avatar_emoji",
+    );
+    const systemPrompt = asStrictOptionalString(
+      payload["system_prompt"],
+      "system_prompt",
+    );
+    const templateId = asStrictOptionalNullableString(
+      payload["template_id"],
+      "template_id",
+    );
+    const askQuestions = asStrictOptionalString(
+      payload["ask_questions"],
+      "ask_questions",
+    );
+    const rejectRules = asStrictOptionalString(
+      payload["reject_rules"],
+      "reject_rules",
+    );
+    const villagerPrompt = asStrictOptionalString(
+      payload["villager_prompt"],
+      "villager_prompt",
+    );
     const villager = asOptionalVillagerPatch(payload["villager"]);
     let botEngine: BotEngineKind | "auto" = "auto";
     if (
@@ -5010,7 +6491,7 @@ export async function handlePlatformRoute(
       rawPerm === "managed_workspace" || rawPerm === "read_only_probe"
         ? rawPerm
         : undefined;
-    const slashCommands = parseSlashCommands(payload["slash_commands"]);
+    const slashCommands = parseStrictOptionalSlashCommands(payload);
 
     let liveRunnerAvailableOarFamily: OarRuntimeFamily | null = null;
     if (botEngine === "auto") {
@@ -5302,11 +6783,12 @@ export async function handlePlatformRoute(
         'Invalid "rule_kind": expected must_ask, pitfall_avoid, faq_answer, or praise_pattern.',
       );
     }
-    const ruleText = asOptionalString(payload["rule_text"]) ?? "";
-    const sourceSessionId =
-      payload["source_session_id"] === null
-        ? null
-        : asOptionalString(payload["source_session_id"]);
+    const ruleText =
+      asStrictOptionalString(payload["rule_text"], "rule_text") ?? "";
+    const sourceSessionId = asStrictOptionalNullableString(
+      payload["source_session_id"],
+      "source_session_id",
+    );
 
     const res = ctx.store.addBotPlaybookRule({
       botHandle: handle,
@@ -5316,46 +6798,48 @@ export async function handlePlatformRoute(
       ...(sourceSessionId !== undefined ? { sourceSessionId } : {}),
     });
 
-    const playbookBotOwnerId = ctx.store.getBotOwnerActorId(res.bot.actor_id);
-    const playbookTargetActorIds = Object.freeze(
-      Array.from(
-        new Set(
-          playbookBotOwnerId
-            ? [me.actor_id, playbookBotOwnerId]
-            : [me.actor_id],
+    if (res.created !== false) {
+      const playbookBotOwnerId = ctx.store.getBotOwnerActorId(res.bot.actor_id);
+      const playbookTargetActorIds = Object.freeze(
+        Array.from(
+          new Set(
+            playbookBotOwnerId
+              ? [me.actor_id, playbookBotOwnerId]
+              : [me.actor_id],
+          ),
         ),
-      ),
-    );
-    const tail = res.bot.villager?.catchphrase ?? "";
-    ctx.campActivityTracker?.setBotActivity({
-      botActorId: res.bot.actor_id,
-      botHandle: res.bot.handle,
-      zone: inferPreferredWorkZoneForBot({
-        handle: res.bot.handle,
-        templateId: res.bot.bot_template_id,
-        roleTitle: res.bot.role_title,
-      }),
-      activityKind: "celebrating",
-      bubbleText: `记住啦！「${res.rule.rule_text.slice(0, 26)}」已写进《避坑小本本》✨ ${tail}`.trim(),
-      ttlMs: 22_000,
-      reason: "playbook_rule_added",
-      targetActorIds: playbookTargetActorIds,
-    });
-    ctx.events.publish({
-      type: "camp.updated",
-      actorHandle: me.handle,
-      targetActorIds: playbookTargetActorIds,
-      payload: Object.freeze({
+      );
+      const tail = res.bot.villager?.catchphrase ?? "";
+      ctx.campActivityTracker?.setBotActivity({
+        botActorId: res.bot.actor_id,
+        botHandle: res.bot.handle,
+        zone: inferPreferredWorkZoneForBot({
+          handle: res.bot.handle,
+          templateId: res.bot.bot_template_id,
+          roleTitle: res.bot.role_title,
+        }),
+        activityKind: "celebrating",
+        bubbleText: `记住啦！「${res.rule.rule_text.slice(0, 26)}」已写进《避坑小本本》✨ ${tail}`.trim(),
+        ttlMs: 22_000,
         reason: "playbook_rule_added",
-        bot_handle: res.bot.handle,
-        rule: res.rule,
-        mastery: res.mastery,
-        prosperity: res.prosperity,
-      }),
-    });
+        targetActorIds: playbookTargetActorIds,
+      });
+      ctx.events.publish({
+        type: "camp.updated",
+        actorHandle: me.handle,
+        targetActorIds: playbookTargetActorIds,
+        payload: Object.freeze({
+          reason: "playbook_rule_added",
+          bot_handle: res.bot.handle,
+          rule: res.rule,
+          mastery: res.mastery,
+          prosperity: res.prosperity,
+        }),
+      });
+    }
 
     return {
-      status: 201,
+      status: res.created === false ? 200 : 201,
       body: Object.freeze({
         rule: res.rule,
         mastery: res.mastery,
@@ -5483,12 +6967,24 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && botPatchMatch) {
     const handle = decodeSegment(botPatchMatch[1]);
     const payload = asObject(req.body);
-    const displayName = asOptionalString(payload["display_name"]);
-    const bio = asOptionalString(payload["bio"]);
-    const roleTitle = asOptionalString(payload["role_title"]);
+    const displayName = asStrictOptionalString(
+      payload["display_name"],
+      "display_name",
+    );
+    const bio = asStrictOptionalString(payload["bio"], "bio");
+    const roleTitle = asStrictOptionalString(
+      payload["role_title"],
+      "role_title",
+    );
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
-    const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
-    const systemPrompt = asOptionalString(payload["system_prompt"]);
+    const avatarEmoji = asStrictOptionalString(
+      payload["avatar_emoji"],
+      "avatar_emoji",
+    );
+    const systemPrompt = asStrictOptionalString(
+      payload["system_prompt"],
+      "system_prompt",
+    );
     let botEngine: BotEngineKind | undefined;
     if (
       Object.prototype.hasOwnProperty.call(payload, "bot_engine") &&
@@ -5537,14 +7033,23 @@ export async function handlePlatformRoute(
       rawPerm === "managed_workspace" || rawPerm === "read_only_probe"
         ? rawPerm
         : undefined;
-    const slashCommands = parseSlashCommands(payload["slash_commands"]);
-    const templateId =
-      payload["template_id"] === null
-        ? null
-        : asOptionalString(payload["template_id"]);
-    const askQuestions = asOptionalString(payload["ask_questions"]);
-    const rejectRules = asOptionalString(payload["reject_rules"]);
-    const villagerPrompt = asOptionalString(payload["villager_prompt"]);
+    const slashCommands = parseStrictOptionalSlashCommands(payload);
+    const templateId = asStrictOptionalNullableString(
+      payload["template_id"],
+      "template_id",
+    );
+    const askQuestions = asStrictOptionalString(
+      payload["ask_questions"],
+      "ask_questions",
+    );
+    const rejectRules = asStrictOptionalString(
+      payload["reject_rules"],
+      "reject_rules",
+    );
+    const villagerPrompt = asStrictOptionalString(
+      payload["villager_prompt"],
+      "villager_prompt",
+    );
     const villager = asOptionalVillagerPatch(payload["villager"]);
 
     const bot = ctx.store.updateBotActor(handle, {
@@ -5659,11 +7164,12 @@ export async function handlePlatformRoute(
         `Account "@${bot.handle}" is not a Bot villager.`,
       );
     }
-    const seededShowcaseHandles = new Set(["laozhang_hr", "suqing_desk"]);
+    const seededShowcaseBotIds = new Set(["act_laozhang_hr", "act_suqing_desk"]);
+    const botOwnerActorId = ctx.store.getBotOwnerActorId(bot.actor_id);
     if (
-      bot.owner_handle &&
-      bot.owner_handle !== me.handle &&
-      !seededShowcaseHandles.has(bot.handle)
+      botOwnerActorId !== null &&
+      botOwnerActorId !== me.actor_id &&
+      !seededShowcaseBotIds.has(bot.actor_id)
     ) {
       throw new BotCampApiError(
         API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
@@ -6790,18 +8296,44 @@ export async function handlePlatformRoute(
       const runnerStatus = ctx.getRunnerStatus(me.actor_id);
       const { runnerOnline } = ctx.getLiveRuntimeInspections(me.actor_id);
       const explicitRunnerOnline = asOptionalBoolean(payload["runner_online"]);
+      const explicitLastHb = asOptionalString(
+        payload["runner_last_heartbeat_at"],
+      );
+      let perDeviceOnline = runnerOnline && runnerStatus.runner_online;
+      let perDeviceLastHb = runnerStatus.last_heartbeat_at;
+      if (ctx.getRunnerDeviceHeartbeatStatus) {
+        try {
+          const ledgerTask = ctx.store.ledger.getLedgerTask(taskId, me.actor_id);
+          const activeAttempt = ledgerTask.attempts.find(
+            (a) => a.state === "running" || a.state === "stop_requested",
+          );
+          const claimedDeviceId =
+            activeAttempt?.lease_owner_device_id ??
+            activeAttempt?.target_device_id ??
+            ledgerTask.target_device_id ??
+            null;
+          if (claimedDeviceId !== null) {
+            const devHb = ctx.getRunnerDeviceHeartbeatStatus(
+              claimedDeviceId,
+              me.actor_id,
+            );
+            perDeviceOnline = devHb.runnerOnline;
+            perDeviceLastHb = devHb.lastHeartbeatAt;
+          }
+        } catch {
+          // Fall back to owner-level status if task lookup throws before ledger check
+        }
+      }
       const effectiveRunnerOnline =
         explicitRunnerOnline !== undefined
           ? explicitRunnerOnline
-          : runnerOnline && runnerStatus.runner_online;
+          : perDeviceOnline;
       const nowMs = asOptionalNumber(payload["now_ms"]);
       const res = ctx.store.ledger.requestStopLedgerTask({
         taskId,
         actorId: me.actor_id,
         runnerOnline: effectiveRunnerOnline,
-        runnerLastHeartbeatAt:
-          asOptionalString(payload["runner_last_heartbeat_at"]) ??
-          runnerStatus.last_heartbeat_at,
+        runnerLastHeartbeatAt: explicitLastHb ?? perDeviceLastHb,
         ...(nowMs !== undefined ? { nowMs } : {}),
       });
       return { status: 200, body: res };
@@ -7663,13 +9195,67 @@ export async function handlePlatformRoute(
         )[])
       : undefined;
 
+    const sourceTaskId =
+      asOptionalString(payload["source_task_id"])?.trim() || null;
+    const sourceArtifactVersionId =
+      asOptionalString(payload["source_artifact_version_id"])?.trim() || null;
+
+    if (sourceTaskId !== null) {
+      const wsTask = ctx.store.getWorkspaceTaskOrNull(sourceTaskId);
+      if (wsTask) {
+        ctx.store.assertCanManageWorkspaceTaskLifecycle(
+          wsTask.task_id,
+          me.actor_id,
+          "将该任务导出为公开模板",
+        );
+        if (wsTask.status !== "accepted") {
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            409,
+            `Source task "${wsTask.task_id}" must be "accepted" before exporting as a public template (current: "${wsTask.status}").`,
+          );
+        }
+        if (wsTask.artifacts.length === 0) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            409,
+            `Source task "${wsTask.task_id}" has no delivered artifacts to export as a template.`,
+          );
+        }
+      } else {
+        const ledgerTask = ctx.store.ledger.getLedgerTask(
+          sourceTaskId,
+          me.actor_id,
+        );
+        if (ledgerTask.requested_by_actor_id !== me.actor_id) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            `You do not have publish authority on source task "${sourceTaskId}".`,
+          );
+        }
+        if (ledgerTask.state !== "delivered") {
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            409,
+            `Source ledger task "${sourceTaskId}" must be "delivered" before exporting as a public template (current: "${ledgerTask.state}").`,
+          );
+        }
+      }
+    }
+    if (sourceArtifactVersionId !== null) {
+      ctx.store.assertCanExportArtifactVersion(
+        sourceArtifactVersionId,
+        me.actor_id,
+      );
+    }
+
     const template = ctx.store.governance.exportSanitizedTemplate({
       exported_by_actor_id: me.actor_id,
       exported_by_actor_kind: exportedByKind,
       explicit_human_publish: payload["explicit_human_publish"] === true,
-      source_task_id: asOptionalString(payload["source_task_id"]) ?? null,
-      source_artifact_version_id:
-        asOptionalString(payload["source_artifact_version_id"]) ?? null,
+      source_task_id: sourceTaskId,
+      source_artifact_version_id: sourceArtifactVersionId,
       title: asOptionalString(payload["title"]) ?? "",
       description: asOptionalString(payload["description"]),
       category: asOptionalString(payload["category"]),
@@ -7804,21 +9390,94 @@ export async function handlePlatformRoute(
         "In-memory SQLite instance cannot create a disk backup bundle without a file-backed DB.",
       );
     }
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const bundleDir = path.join(
-      backupRoot,
-      `backup-${stamp}-${randomUUID().slice(0, 6)}`,
-    );
-    const manifest = ctx.store.backupBundleToDir(bundleDir);
-    ctx.onBackupSuccess?.(ctx.store.getLastBackupSuccessTimestampSeconds());
-    return {
-      status: 201,
-      body: Object.freeze({
-        ok: true,
-        manifest,
-        backup_dir: manifest.bundle_dir,
-      }),
-    };
+    const dbReal = resolveNearestRealPathForBackup(ctx.store.dbPath);
+    const backupRootReal = resolveNearestRealPathForBackup(backupRoot);
+    const blobRootReal =
+      ctx.store.blobStoreDir !== null
+        ? resolveNearestRealPathForBackup(ctx.store.blobStoreDir)
+        : null;
+    if (
+      backupRootReal === dbReal ||
+      backupRootReal === `${dbReal}-wal` ||
+      backupRootReal === `${dbReal}-shm` ||
+      (blobRootReal !== null && isSameOrSubpath(backupRootReal, blobRootReal))
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "BOTCAMP_BACKUP_DIR must not collide with or reside inside the live SQLite database or active blob store.",
+      );
+    }
+    if (
+      backupInProgressByStore.has(ctx.store) ||
+      ctx.store.isBackupInProgress()
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        "已有备份任务正在执行中，请稍后再试。",
+        true,
+      );
+    }
+    const cooldownMs = getAdminBackupCooldownMs();
+    const nowMs = Date.now();
+    if (cooldownMs > 0) {
+      const cooldownUntilMs = backupCooldownUntilByDbKey.get(dbReal) ?? 0;
+      if (nowMs < cooldownUntilMs) {
+        const retryAfterSec = Math.max(
+          1,
+          Math.ceil((cooldownUntilMs - nowMs) / 1000),
+        );
+        const correlationId =
+          req.headers["x-correlation-id"]?.trim() || "corr_default_v1";
+        const err = new BotCampApiError(
+          API_ERROR_CODES.POLICY_VIOLATION,
+          429,
+          `备份触发过于频繁，请 ${String(retryAfterSec)} 秒后重试。`,
+          true,
+        );
+        return {
+          status: 429,
+          headers: Object.freeze({
+            "retry-after": String(retryAfterSec),
+          }),
+          body: Object.freeze({
+            ...err.toEnvelope(correlationId),
+            retry_after_seconds: retryAfterSec,
+          }),
+        };
+      }
+    }
+    backupInProgressByStore.add(ctx.store);
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const bundleDir = path.join(
+        backupRoot,
+        `backup-${stamp}-${randomUUID().slice(0, 6)}`,
+      );
+      const manifest = await ctx.store.backupBundleToDirAsync(bundleDir);
+      if (cooldownMs > 0) {
+        if (backupCooldownUntilByDbKey.size > 512) {
+          for (const [key, until] of backupCooldownUntilByDbKey.entries()) {
+            if (until <= Date.now()) {
+              backupCooldownUntilByDbKey.delete(key);
+            }
+          }
+        }
+        backupCooldownUntilByDbKey.set(dbReal, Date.now() + cooldownMs);
+      }
+      ctx.onBackupSuccess?.(ctx.store.getLastBackupSuccessTimestampSeconds());
+      return {
+        status: 201,
+        body: Object.freeze({
+          ok: true,
+          manifest,
+          backup_dir: manifest.bundle_dir,
+        }),
+      };
+    } finally {
+      backupInProgressByStore.delete(ctx.store);
+    }
   }
 
   if (method === "POST" && pathname === "/v1/platform/moderation/admin-action") {
@@ -8195,8 +9854,9 @@ export function handlePlatformSseHttpRequest(params: {
     params.assertCredentialBarriers();
     const sseTicket = parsedUrl.searchParams.get("ticket")?.trim() || null;
     let actor: PublicActorView;
+    let boundSessionToken: string | null = null;
     if (sseTicket !== null) {
-      const consumed = ctx.store.consumeSseTicket(sseTicket);
+      const consumed = ctx.store.consumeSseTicketWithSession(sseTicket);
       if (!consumed) {
         throw new BotCampApiError(
           API_ERROR_CODES.UNAUTHORIZED,
@@ -8204,7 +9864,8 @@ export function handlePlatformSseHttpRequest(params: {
           "Invalid, expired, or already used SSE ticket.",
         );
       }
-      actor = consumed;
+      actor = consumed.actor;
+      boundSessionToken = consumed.sessionToken;
     } else {
       actor = resolvePlatformActor({
         ctx,
@@ -8213,16 +9874,18 @@ export function handlePlatformSseHttpRequest(params: {
         searchParams: parsedUrl.searchParams,
         method: "GET",
       });
+      boundSessionToken = resolvePlatformSessionToken({
+        method: "GET",
+        headers: normalizedHeaders,
+        bearerToken,
+        searchParams: parsedUrl.searchParams,
+      });
     }
 
-    const rawSince =
-      normalizedHeaders["last-event-id"] ??
-      parsedUrl.searchParams.get("since_seq") ??
-      undefined;
-    const sinceSeq =
-      rawSince && /^\d+$/.test(rawSince.trim())
-        ? Number.parseInt(rawSince.trim(), 10)
-        : undefined;
+    const sinceSeq = parseSseSinceSeqParam(
+      normalizedHeaders,
+      parsedUrl.searchParams,
+    );
     const lastEpoch = parsedUrl.searchParams.get("last_epoch")?.trim() || null;
 
     const cleanup = ctx.events.attachSseStream({
@@ -8231,11 +9894,43 @@ export function handlePlatformSseHttpRequest(params: {
       actorHandle: actor.handle,
       ...(sinceSeq !== undefined ? { sinceSeq } : {}),
       ...(lastEpoch !== null ? { lastEpoch } : {}),
+      sessionToken: boundSessionToken,
+      ...(boundSessionToken !== null
+        ? {
+            isSessionStillValid: () =>
+              ctx.store.resolveActorBySessionToken(boundSessionToken) !== null,
+          }
+        : {}),
+      isBlockedBetween: (actorA, actorB) =>
+        ctx.store.isBlockedEitherDirection(actorA, actorB),
+      resolveActorIdByHandle: (handle) =>
+        ctx.store.resolveActorByHandle(handle)?.actor_id ?? null,
+      canAccessThread: (tid, aid) =>
+        ctx.store.canActorAccessThreadForSse(tid, aid),
     });
 
     req.on("close", cleanup);
     res.on("close", cleanup);
   } catch (error) {
+    if (error instanceof SseSubscriberLimitError) {
+      res.statusCode = error.httpStatus;
+      res.setHeader("content-type", "application/json; charset=utf-8");
+      res.setHeader("x-content-type-options", "nosniff");
+      res.setHeader("retry-after", String(error.retryAfterSeconds));
+      const limitErr = new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        429,
+        error.message,
+        true,
+      );
+      res.end(
+        JSON.stringify({
+          ...limitErr.toEnvelope(correlationId),
+          retry_after_seconds: error.retryAfterSeconds,
+        }),
+      );
+      return;
+    }
     if (error instanceof BotCampApiError || error instanceof BcLedgerError) {
       res.statusCode = error.httpStatus;
       res.setHeader("content-type", "application/json; charset=utf-8");

@@ -90,7 +90,9 @@ export interface ExecutionObservationEvent {
     | "native_approval_requested"
     | "artifact_emitted"
     | "completed"
-    | "failed";
+    | "failed"
+    | "stopped"
+    | "cancelled";
   readonly summary: string;
   readonly is_coarse_snapshot: boolean;
   readonly occurred_at: string;
@@ -192,28 +194,391 @@ export function assertAdapterCapability(
   }
 }
 
+const SAFE_DIAGNOSTIC_KEYS = new Set<string>([
+  "key",
+  "idempotency_key",
+  "capability_key",
+  "setup_check_key",
+  "check_key",
+  "dedup_key",
+  "dedupe_key",
+  "public_key",
+  "primary_key",
+  "foreign_key",
+  "sort_key",
+  "partition_key",
+  "object_key",
+  "cache_key",
+  "routing_key",
+  "tokens",
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "max_tokens",
+  "min_tokens",
+  "prompt_tokens",
+  "completion_tokens",
+  "cached_tokens",
+  "reasoning_tokens",
+  "token_count",
+  "token_type",
+  "token_usage",
+  "token_limit",
+  "token_budget",
+  "token_accuracy",
+  "cookie_policy",
+  "secret_redacted",
+  "oauth_authorize_url",
+  "authenticated",
+  "auth_kind",
+  "auth_status",
+  "auth_detail",
+  "auth_method",
+  "auth_source",
+  "auth_probe_kind",
+  "auth_skipped_because",
+]);
+
+const SENSITIVE_DIAGNOSTIC_KEY_SUFFIXES: readonly string[] = [
+  "api_key",
+  "apikey",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "session_token",
+  "auth_token",
+  "oauth_token",
+  "bearer_token",
+  "client_token",
+  "csrf_token",
+  "xsrf_token",
+  "sync_token",
+  "bot_token",
+  "webhook_token",
+  "task_grant_token",
+  "runner_local_token",
+  "runner_token",
+  "grant_token",
+  "reset_token",
+  "verify_token",
+  "invite_token",
+  "token",
+  "secret",
+  "secret_key",
+  "private_key",
+  "signing_key",
+  "encryption_key",
+  "master_key",
+  "access_key",
+  "secret_access_key",
+  "password",
+  "passwd",
+  "passphrase",
+  "pwd",
+  "authorization",
+  "proxy_authorization",
+  "cookie",
+  "cookies",
+  "set_cookie",
+  "device_credential",
+  "client_credential",
+  "user_credential",
+  "bot_credential",
+  "credentials",
+];
+
+function normalizeDiagnosticKey(rawKey: string): string {
+  return rawKey
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function isSafeDiagnosticKey(rawKey: string): boolean {
+  const normalized = normalizeDiagnosticKey(rawKey);
+  return (
+    normalized.length === 0 ||
+    SAFE_DIAGNOSTIC_KEYS.has(normalized) ||
+    normalized.endsWith("_tokens")
+  );
+}
+
+function isSensitiveDiagnosticKey(rawKey: string): boolean {
+  const normalized = normalizeDiagnosticKey(rawKey);
+  if (isSafeDiagnosticKey(normalized)) {
+    return false;
+  }
+  return SENSITIVE_DIAGNOSTIC_KEY_SUFFIXES.some(
+    (suffix) => normalized === suffix || normalized.endsWith(`_${suffix}`),
+  );
+}
+
+function isAlreadyRedactedValue(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    /^\[REDACTED_[A-Z_]+\]$/.test(trimmed) ||
+    /^(?:Bearer|Basic)\s+\[REDACTED_[A-Z_]+\]$/i.test(trimmed)
+  );
+}
+
+function redactStructuredValue(
+  value: unknown,
+  forceRedactLeaves: boolean,
+  depth: number,
+): { readonly value: unknown; readonly mutated: boolean } {
+  if (depth > 12 || value === null || value === undefined) {
+    return { value, mutated: false };
+  }
+  if (typeof value === "string") {
+    if (forceRedactLeaves) {
+      if (value.length === 0 || isAlreadyRedactedValue(value)) {
+        return { value, mutated: false };
+      }
+      const bearerRedacted = redactSensitiveDiagnosticsInternal(value, depth + 1);
+      if (/^(?:Bearer|Basic)\s+\[REDACTED_[A-Z_]+\]$/i.test(bearerRedacted.trim())) {
+        return { value: bearerRedacted, mutated: bearerRedacted !== value };
+      }
+      return { value: "[REDACTED_SECRET]", mutated: true };
+    }
+    const cleaned = redactSensitiveDiagnosticsInternal(value, depth + 1);
+    return { value: cleaned, mutated: cleaned !== value };
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    if (forceRedactLeaves) {
+      return { value: "[REDACTED_SECRET]", mutated: true };
+    }
+    return { value, mutated: false };
+  }
+  if (Array.isArray(value)) {
+    let anyMutated = false;
+    const mapped = value.map((item) => {
+      const res = redactStructuredValue(item, forceRedactLeaves, depth + 1);
+      if (res.mutated) {
+        anyMutated = true;
+      }
+      return res.value;
+    });
+    return { value: anyMutated ? mapped : value, mutated: anyMutated };
+  }
+  if (typeof value === "object") {
+    let anyMutated = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const keyIsSensitive = forceRedactLeaves || isSensitiveDiagnosticKey(k);
+      const res = redactStructuredValue(v, keyIsSensitive, depth + 1);
+      if (res.mutated) {
+        anyMutated = true;
+      }
+      out[k] = res.value;
+    }
+    return { value: anyMutated ? out : value, mutated: anyMutated };
+  }
+  return { value, mutated: false };
+}
+
 /**
- * Scrubs API keys, Bearer tokens, OAuth refresh tokens, cookies, and PEM blocks
- * from logs and user-copyable diagnostic reports (`AT-03`, `AT-20`).
+ * Recursively scrubs sensitive fields (`api_key`, `access_token`, `refresh_token`,
+ * `cookie`, `authorization`, `password`, `secret`, `session_token`, `device_credential`, etc.)
+ * across structured diagnostic objects and arrays.
  */
-export function redactSensitiveDiagnostics(rawText: string): string {
-  return rawText
+export function redactStructuredDiagnostics<T>(value: T): T {
+  return redactStructuredValue(value, false, 0).value as T;
+}
+
+function redactSensitiveDiagnosticsInternal(
+  rawText: string,
+  depth: number,
+): string {
+  if (rawText.length === 0 || depth > 6) {
+    return rawText;
+  }
+
+  let scrubbed = rawText
     .replace(
-      /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      "[REDACTED_PRIVATE_KEY]",
+    )
+    .replace(
+      /\b(Bearer\s+)(?!\[REDACTED_)[A-Za-z0-9._~+/=-]{6,}/gi,
+      "$1[REDACTED_TOKEN]",
+    )
+    .replace(
+      /\b(Basic\s+)(?!\[REDACTED_)[A-Za-z0-9+/=]{6,}/gi,
       "$1[REDACTED_TOKEN]",
     )
     .replace(
       /\b(sk-[A-Za-z0-9_-]{8,}|rk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g,
       "[REDACTED_API_KEY]",
-    )
-    .replace(
-      /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|cookie)\s*[:=]\s*["']?)([^"'\s,&;}]+)/gi,
-      "$1[REDACTED_SECRET]",
-    )
-    .replace(
-      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-      "[REDACTED_PRIVATE_KEY]",
     );
+
+  // Redact JSON double-quoted key/value pairs (including multi-cookie values & escaped inner JSON)
+  scrubbed = scrubbed.replace(
+    /"((?:\\.|[^"\\])+)"(\s*:\s*)"((?:\\.|[^"\\])*)"/g,
+    (fullMatch, rawKey: string, sep: string, rawVal: string) => {
+      let decodedKey = rawKey;
+      try {
+        decodedKey = JSON.parse(`"${rawKey}"`) as string;
+      } catch {
+        // Keep rawKey when not valid JSON escape
+      }
+      if (isSensitiveDiagnosticKey(decodedKey)) {
+        if (rawVal.length === 0 || isAlreadyRedactedValue(rawVal)) {
+          return fullMatch;
+        }
+        return `"${rawKey}"${sep}"[REDACTED_SECRET]"`;
+      }
+      if (
+        depth < 4 &&
+        (rawVal.includes('\\"') ||
+          /cookie|token|secret|password|passwd|bearer|basic|authorization|credential|api[_-]?key|private key/i.test(
+            rawVal,
+          ))
+      ) {
+        try {
+          const decodedVal = JSON.parse(`"${rawVal}"`) as string;
+          const nestedClean = redactSensitiveDiagnosticsInternal(
+            decodedVal,
+            depth + 1,
+          );
+          if (nestedClean !== decodedVal) {
+            return `"${rawKey}"${sep}${JSON.stringify(nestedClean)}`;
+          }
+        } catch {
+          // Leave untouched if unescaping fails
+        }
+      }
+      return fullMatch;
+    },
+  );
+
+  // Redact JSON double-quoted array values under sensitive keys (e.g. "set-cookie": ["a=1; HttpOnly", "b=2"])
+  scrubbed = scrubbed.replace(
+    /"((?:\\.|[^"\\])+)"(\s*:\s*)\[([^\]]*)\]/g,
+    (fullMatch, rawKey: string, sep: string, rawItems: string) => {
+      let decodedKey = rawKey;
+      try {
+        decodedKey = JSON.parse(`"${rawKey}"`) as string;
+      } catch {
+        // Keep rawKey
+      }
+      if (!isSensitiveDiagnosticKey(decodedKey)) {
+        return fullMatch;
+      }
+      const redactedItems = rawItems.replace(
+        /"((?:\\.|[^"\\])*)"/g,
+        (_itemMatch, itemVal: string) =>
+          itemVal.length === 0 || isAlreadyRedactedValue(itemVal)
+            ? `"${itemVal}"`
+            : '"[REDACTED_SECRET]"',
+      );
+      return `"${rawKey}"${sep}[${redactedItems}]`;
+    },
+  );
+
+  // Redact single-quoted JS diagnostic properties ('api_key': 'secret', 'cookie': 'a=1; b=2')
+  scrubbed = scrubbed.replace(
+    /'((?:\\.|[^'\\])+)'(\s*:\s*)'((?:\\.|[^'\\])*)'/g,
+    (fullMatch, rawKey: string, sep: string, rawVal: string) => {
+      if (!isSensitiveDiagnosticKey(rawKey)) {
+        return fullMatch;
+      }
+      if (rawVal.length === 0 || isAlreadyRedactedValue(rawVal)) {
+        return fullMatch;
+      }
+      return `'${rawKey}'${sep}'[REDACTED_SECRET]'`;
+    },
+  );
+
+  // Redact full HTTP Cookie / Set-Cookie headers & cookie=... values across all ';'-separated pairs until EOL or quote
+  scrubbed = scrubbed
+    .replace(
+      /(^|[^A-Za-z0-9_"'-])((?:set[_-])?cookies?\s*[:=]\s*)(["'])([^"'\r\n]*)\3/gim,
+      (fullMatch, prefix: string, headerPart: string, quote: string, val: string) =>
+        val.length === 0 || isAlreadyRedactedValue(val)
+          ? fullMatch
+          : `${prefix}${headerPart}${quote}[REDACTED_SECRET]${quote}`,
+    )
+    .replace(
+      /(^|[^A-Za-z0-9_"'-])((?:set[_-])?cookies?\s*[:=])(?!\s*\[REDACTED_)(?!\s*[{"'[])(\s*)([^\r\n"']+)/gim,
+      "$1$2$3[REDACTED_SECRET]",
+    );
+
+  // Redact raw Authorization / Proxy-Authorization headers not already covered by Bearer/Basic
+  scrubbed = scrubbed
+    .replace(
+      /(^|[^A-Za-z0-9_"'-])((?:proxy[_-])?authorization\s*[:=]\s*)(["'])([^"'\r\n]*)\3/gim,
+      (fullMatch, prefix: string, headerPart: string, quote: string, val: string) =>
+        val.length === 0 || isAlreadyRedactedValue(val)
+          ? fullMatch
+          : `${prefix}${headerPart}${quote}[REDACTED_SECRET]${quote}`,
+    )
+    .replace(
+      /(^|[^A-Za-z0-9_"'-])((?:proxy[_-])?authorization\s*[:=])(?!\s*(?:\[REDACTED_|(?:Bearer|Basic)\s+\[REDACTED_TOKEN\]))(?!\s*[{"'[])(\s*)([^\r\n"']+)/gim,
+      "$1$2$3[REDACTED_SECRET]",
+    );
+
+  // Redact key=value / key: value forms (both quoted and unquoted values)
+  const keyValuePatternQuoted =
+    /\b((?:[A-Za-z0-9_.-]*[_-])?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|oauth[_-]?token|bearer[_-]?token|task[_-]?grant[_-]?token|runner[_-]?local[_-]?token|runner[_-]?token|grant[_-]?token|sync[_-]?token|bot[_-]?token|webhook[_-]?token|device[_-]?credential|client[_-]?credential|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|private[_-]?key|secret[_-]?key|signing[_-]?key|access[_-]?key)|password|passwd|passphrase|pwd|secret|x-api-key|x-task-grant-token|x-device-credential|x-runner-token|token)(\s*[:=]\s*)(["'])([^"'\r\n]*)\3/gi;
+  scrubbed = scrubbed.replace(
+    keyValuePatternQuoted,
+    (
+      fullMatch,
+      key: string,
+      sep: string,
+      quote: string,
+      val: string,
+    ) => {
+      if (!isSensitiveDiagnosticKey(key) || val.length === 0 || isAlreadyRedactedValue(val)) {
+        return fullMatch;
+      }
+      return `${key}${sep}${quote}[REDACTED_SECRET]${quote}`;
+    },
+  );
+
+  const keyValuePatternUnquoted =
+    /\b((?:[A-Za-z0-9_.-]*[_-])?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|oauth[_-]?token|bearer[_-]?token|task[_-]?grant[_-]?token|runner[_-]?local[_-]?token|runner[_-]?token|grant[_-]?token|sync[_-]?token|bot[_-]?token|webhook[_-]?token|device[_-]?credential|client[_-]?credential|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|private[_-]?key|secret[_-]?key|signing[_-]?key|access[_-]?key)|password|passwd|passphrase|pwd|secret|x-api-key|x-task-grant-token|x-device-credential|x-runner-token|token)(\s*[:=]\s*)(?!\[REDACTED_)(?!["'{[\s])([^\s"',&;})\]]+)/gi;
+  scrubbed = scrubbed.replace(
+    keyValuePatternUnquoted,
+    (fullMatch, key: string, sep: string) => {
+      if (!isSensitiveDiagnosticKey(key)) {
+        return fullMatch;
+      }
+      return `${key}${sep}[REDACTED_SECRET]`;
+    },
+  );
+
+  // If the entire payload is structured JSON, ensure nested objects under sensitive containers (e.g. {"cookies":{"sid":"..."}}) are also recursively scrubbed
+  const trimmed = scrubbed.trim();
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      const deep = redactStructuredValue(parsed, false, depth + 1);
+      if (deep.mutated) {
+        const prettyMatch = /^[[{]\r?\n(\s+)/.exec(trimmed);
+        const indent = prettyMatch?.[1];
+        return JSON.stringify(deep.value, null, indent);
+      }
+    } catch {
+      // Non-JSON or truncated JSON fragment already scrubbed by regex passes above
+    }
+  }
+
+  return scrubbed;
+}
+
+/**
+ * Scrubs API keys, Bearer tokens, OAuth refresh tokens, structured JSON credentials,
+ * full multi-field Cookie / Set-Cookie headers, and PEM blocks from logs and
+ * user-copyable diagnostic reports (`AT-03`, `AT-20`).
+ */
+export function redactSensitiveDiagnostics(rawText: string): string {
+  return redactSensitiveDiagnosticsInternal(rawText, 0);
 }
 
 export type SetupCheckKey =

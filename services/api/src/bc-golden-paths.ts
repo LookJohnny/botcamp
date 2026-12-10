@@ -5,6 +5,7 @@ export const BC_GOLDEN_PATHS_ERROR_CODES = Object.freeze({
   PAIR_CODE_EXPIRED: "PAIR_CODE_EXPIRED",
   PAIR_CODE_ALREADY_USED: "PAIR_CODE_ALREADY_USED",
   OWNER_APPROVAL_REQUIRED: "OWNER_APPROVAL_REQUIRED",
+  ANNOTATION_TARGET_NOT_FOUND: "ANNOTATION_TARGET_NOT_FOUND",
 } as const);
 
 export type BcGoldenPathsErrorCode =
@@ -280,72 +281,203 @@ export function formatAnnotationsForPrompt(
   return `[局部锚点精确批注清单（请仅精准修改对应位置，保持未选中段落稳定）]\n${rows.join("\n\n")}`;
 }
 
+function splitLinesPreservingEof(text: string): {
+  readonly lines: readonly string[];
+  readonly endsWithNewline: boolean;
+} {
+  if (text.length === 0) {
+    return { lines: [], endsWithNewline: false };
+  }
+  if (text.endsWith("\n")) {
+    return { lines: text.slice(0, -1).split("\n"), endsWithNewline: true };
+  }
+  return { lines: text.split("\n"), endsWithNewline: false };
+}
+
 export function buildSimpleUnifiedDiff(
   filename: string,
   beforeContent: string,
   afterContent: string,
+  options?: {
+    readonly isAdded?: boolean;
+    readonly isDeleted?: boolean;
+  },
 ): string | null {
   if (beforeContent === afterContent) {
     return null;
   }
-  const beforeLines = beforeContent.split("\n");
-  const afterLines = afterContent.split("\n");
+
+  const before = splitLinesPreservingEof(beforeContent);
+  const after = splitLinesPreservingEof(afterContent);
+  const beforeKeys = before.lines.map((line, idx) =>
+    idx === before.lines.length - 1 && !before.endsWithNewline
+      ? `${line}\0NO_NL`
+      : `${line}\n`,
+  );
+  const afterKeys = after.lines.map((line, idx) =>
+    idx === after.lines.length - 1 && !after.endsWithNewline
+      ? `${line}\0NO_NL`
+      : `${line}\n`,
+  );
+
   let prefix = 0;
   while (
-    prefix < beforeLines.length &&
-    prefix < afterLines.length &&
-    beforeLines[prefix] === afterLines[prefix]
+    prefix < beforeKeys.length &&
+    prefix < afterKeys.length &&
+    beforeKeys[prefix] === afterKeys[prefix]
   ) {
     prefix += 1;
   }
-  let beforeSuffix = beforeLines.length - 1;
-  let afterSuffix = afterLines.length - 1;
+
+  let beforeSuffix = beforeKeys.length - 1;
+  let afterSuffix = afterKeys.length - 1;
   while (
     beforeSuffix >= prefix &&
     afterSuffix >= prefix &&
-    beforeLines[beforeSuffix] === afterLines[afterSuffix]
+    beforeKeys[beforeSuffix] === afterKeys[afterSuffix]
   ) {
     beforeSuffix -= 1;
     afterSuffix -= 1;
   }
 
-  const ctxStart = Math.max(0, prefix - 2);
-  const beforeEnd = Math.min(beforeLines.length - 1, beforeSuffix + 2);
-  const afterEnd = Math.min(afterLines.length - 1, afterSuffix + 2);
+  const contextLines = 3;
+  const ctxStart = Math.max(0, prefix - contextLines);
+  const beforeEnd = Math.min(before.lines.length - 1, beforeSuffix + contextLines);
+  const afterEnd = Math.min(after.lines.length - 1, afterSuffix + contextLines);
 
   const hunkLines: string[] = [];
+  let oldCount = 0;
+  let newCount = 0;
+
+  // Leading context
   for (let i = ctxStart; i < prefix; i += 1) {
-    hunkLines.push(` ${beforeLines[i] ?? ""}`);
-  }
-  for (let i = prefix; i <= beforeSuffix; i += 1) {
-    hunkLines.push(`-${beforeLines[i] ?? ""}`);
-  }
-  for (let i = prefix; i <= afterSuffix; i += 1) {
-    hunkLines.push(`+${afterLines[i] ?? ""}`);
-  }
-  for (let i = beforeSuffix + 1; i <= beforeEnd && i - beforeSuffix + afterSuffix <= afterEnd; i += 1) {
-    hunkLines.push(` ${beforeLines[i] ?? ""}`);
+    hunkLines.push(` ${before.lines[i] ?? ""}`);
+    oldCount += 1;
+    newCount += 1;
   }
 
-  const oldCount = Math.max(0, beforeEnd - ctxStart + 1);
-  const newCount = Math.max(0, afterEnd - ctxStart + 1);
-  return [
-    `--- a/${filename}`,
-    `+++ b/${filename}`,
-    `@@ -${String(ctxStart + 1)},${String(oldCount)} +${String(ctxStart + 1)},${String(newCount)} @@`,
-    ...hunkLines,
-  ].join("\n");
+  // Removed lines
+  for (let i = prefix; i <= beforeSuffix; i += 1) {
+    hunkLines.push(`-${before.lines[i] ?? ""}`);
+    oldCount += 1;
+    if (i === before.lines.length - 1 && !before.endsWithNewline) {
+      hunkLines.push("\\ No newline at end of file");
+    }
+  }
+
+  // Added lines
+  for (let i = prefix; i <= afterSuffix; i += 1) {
+    hunkLines.push(`+${after.lines[i] ?? ""}`);
+    newCount += 1;
+    if (i === after.lines.length - 1 && !after.endsWithNewline) {
+      hunkLines.push("\\ No newline at end of file");
+    }
+  }
+
+  // Trailing context
+  const trailingCount = Math.min(
+    Math.max(0, beforeEnd - beforeSuffix),
+    Math.max(0, afterEnd - afterSuffix),
+  );
+  for (let offset = 1; offset <= trailingCount; offset += 1) {
+    const bIdx = beforeSuffix + offset;
+    const aIdx = afterSuffix + offset;
+    hunkLines.push(` ${before.lines[bIdx] ?? ""}`);
+    oldCount += 1;
+    newCount += 1;
+    if (
+      bIdx === before.lines.length - 1 &&
+      !before.endsWithNewline &&
+      aIdx === after.lines.length - 1 &&
+      !after.endsWithNewline
+    ) {
+      hunkLines.push("\\ No newline at end of file");
+    }
+  }
+
+  const oldStart = oldCount === 0 ? ctxStart : ctxStart + 1;
+  const newStart = newCount === 0 ? ctxStart : ctxStart + 1;
+  const fromHeader = options?.isAdded === true ? "--- /dev/null" : `--- a/${filename}`;
+  const toHeader = options?.isDeleted === true ? "+++ /dev/null" : `+++ b/${filename}`;
+
+  return (
+    [
+      fromHeader,
+      toHeader,
+      `@@ -${String(oldStart)},${String(oldCount)} +${String(newStart)},${String(newCount)} @@`,
+      ...hunkLines,
+    ].join("\n") + "\n"
+  );
+}
+
+const MATCHED_QUOTE_CLOSERS: Readonly<Record<string, string>> = Object.freeze({
+  "「": "」",
+  "『": "』",
+  "“": "”",
+  '"': '"',
+  "'": "'",
+});
+
+export function extractMatchedQuotedSegment(rawAfterKeyword: string): string | null {
+  const trimmed = rawAfterKeyword.trimStart();
+  if (trimmed.length < 2) {
+    return null;
+  }
+  const opener = trimmed[0] ?? "";
+  const closer = MATCHED_QUOTE_CLOSERS[opener];
+  if (!closer) {
+    return null;
+  }
+  if (opener !== closer) {
+    let depth = 1;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i] ?? "";
+      if (ch === opener) {
+        depth += 1;
+      } else if (ch === closer) {
+        depth -= 1;
+        if (depth === 0) {
+          return trimmed.slice(1, i);
+        }
+      }
+    }
+    return null;
+  }
+
+  // Symmetric quote (`"` or `'`): prefer closing quote at end of clause/string (ignoring escaped quotes)
+  let lastValidEnd = -1;
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i] ?? "";
+    if (ch === "\\" && i + 1 < trimmed.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === closer) {
+      const rest = trimmed.slice(i + 1).trim();
+      if (rest.length === 0 || /^[。；;，,！!？?\s]/u.test(rest)) {
+        lastValidEnd = i;
+      } else if (lastValidEnd === -1) {
+        lastValidEnd = i;
+      }
+    }
+  }
+  if (lastValidEnd > 0) {
+    return trimmed.slice(1, lastValidEnd);
+  }
+  return null;
 }
 
 function extractExplicitReplacement(instruction: string): string | null {
-  const quoted =
-    /(?:改为|改成|替换为|变成|换为|换成|修改为)\s*[「“"']([^」”"']+)[」”"']/u.exec(
-      instruction,
-    );
-  if (quoted?.[1]) {
-    return quoted[1].trim();
+  const kwMatch =
+    /(?:改为|改成|替换为|变成|换为|换成|修改为)\s*[：:]?\s*/u.exec(instruction);
+  if (kwMatch) {
+    const after = instruction.slice(kwMatch.index + kwMatch[0].length);
+    const matched = extractMatchedQuotedSegment(after);
+    if (matched !== null && matched.trim().length > 0) {
+      return matched.trim();
+    }
   }
-  const plainAfter = /^(?:改为|改成|替换为)[：:\s]+(.+)$/u.exec(
+  const plainAfter = /^(?:改为|改成|替换为)[：:\s]+([\s\S]+)$/u.exec(
     instruction.trim(),
   );
   if (plainAfter?.[1]) {
@@ -354,21 +486,386 @@ function extractExplicitReplacement(instruction: string): string | null {
   return null;
 }
 
-function extractNewColumnName(instruction: string): string {
+export function extractNewColumnName(instruction: string): string {
+  const cleanedInst = instruction.trim().replace(/[。；;！!？?\s]+$/u, "");
+  const quotedCol =
+    /(?:补上|加上|新增|添加|补充)\s*(?:一列|一个|新的)?\s*[「『“"']([^」』”"']{1,24})[」』”"']\s*(?:列|字段)?/u.exec(
+      cleanedInst,
+    );
+  if (quotedCol?.[1]?.trim()) {
+    return quotedCol[1].trim();
+  }
   const colMatch =
-    /(?:补上|加上|新增|添加|补充)([^，,。；;\s]{2,14}?)(?:列|字段)?$/u.exec(
-      instruction.trim(),
+    /(?:补上|加上|新增|添加|补充)\s*(?:一列|一个|新的)?\s*([^，,。；;\s]{1,18}?)(?:列|字段)?$/u.exec(
+      cleanedInst,
     );
   if (colMatch?.[1]) {
-    const candidate = colMatch[1].replace(/^(?:一列|一个)/u, "").trim();
+    const candidate = colMatch[1]
+      .replace(/^(?:一列|一个|新的)/u, "")
+      .replace(/(?:列|字段)$/u, "")
+      .trim();
     if (candidate.length > 0) {
       return candidate;
     }
   }
-  if (instruction.includes("同比")) {
+  if (cleanedInst.includes("同比")) {
     return "同比变化";
   }
-  return "补充指标(v2)";
+  return "备注";
+}
+
+function findClosingBacktickRun(
+  text: string,
+  startIdx: number,
+  runLen: number,
+): number {
+  let i = startIdx;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === "`") {
+      let len = 1;
+      while (i + len < text.length && text[i + len] === "`") {
+        len += 1;
+      }
+      if (len === runLen) {
+        return i;
+      }
+      i += len;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Checks whether a single line contains at least one unescaped `|` outside inline backtick spans.
+ * Matches frontend `hasUnescapedGfmPipe` in MarkdownBody.tsx / ArtifactAnnotatableViewer.tsx.
+ */
+export function hasUnescapedGfmPipe(line: string): boolean {
+  const deadBacktickLens = new Set<number>();
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let runLen = 1;
+      while (i + runLen < line.length && line[i + runLen] === "`") {
+        runLen += 1;
+      }
+      if (!deadBacktickLens.has(runLen)) {
+        const closePos = findClosingBacktickRun(line, i + runLen, runLen);
+        if (closePos !== -1) {
+          i = closePos + runLen;
+          continue;
+        }
+        deadBacktickLens.add(runLen);
+      }
+      i += runLen;
+      continue;
+    }
+    if (ch === "|") {
+      return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+export function hasUnescapedTrailingPipe(trimmedLine: string): boolean {
+  if (!trimmedLine.endsWith("|")) {
+    return false;
+  }
+  let trailingBackslashes = 0;
+  for (
+    let i = trimmedLine.length - 2;
+    i >= 0 && trimmedLine[i] === "\\";
+    i -= 1
+  ) {
+    trailingBackslashes += 1;
+  }
+  return trailingBackslashes % 2 === 0;
+}
+
+/**
+ * Splits a GFM pipe table row into raw cell strings (preserving `\|` escapes so
+ * cell-level rewrites keep untouched escaped pipes intact).
+ * Supports both outer-piped (`| A | B |`) and outer-pipe-less (`A | B`) rows.
+ */
+export function splitGfmPipeRowRaw(line: string): string[] {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  const rawSegments: string[] = [];
+  const deadBacktickLens = new Set<number>();
+  let current = "";
+  let startedWithPipe = false;
+  let endedWithUnescapedPipe = false;
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i] ?? "";
+    if (ch === "\\" && i + 1 < trimmed.length) {
+      endedWithUnescapedPipe = false;
+      current += ch + (trimmed[i + 1] ?? "");
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      endedWithUnescapedPipe = false;
+      let runLen = 1;
+      while (i + runLen < trimmed.length && trimmed[i + runLen] === "`") {
+        runLen += 1;
+      }
+      if (!deadBacktickLens.has(runLen)) {
+        const closePos = findClosingBacktickRun(trimmed, i + runLen, runLen);
+        if (closePos !== -1) {
+          current += trimmed.slice(i, closePos + runLen);
+          i = closePos + runLen;
+          continue;
+        }
+        deadBacktickLens.add(runLen);
+      }
+      current += "`".repeat(runLen);
+      i += runLen;
+      continue;
+    }
+    if (ch === "|") {
+      if (i === 0) {
+        startedWithPipe = true;
+      }
+      rawSegments.push(current);
+      current = "";
+      endedWithUnescapedPipe = true;
+      i += 1;
+      continue;
+    }
+    endedWithUnescapedPipe = false;
+    current += ch;
+    i += 1;
+  }
+  rawSegments.push(current);
+  let startSlice = 0;
+  let endSlice = rawSegments.length;
+  if (startedWithPipe && endSlice > startSlice) {
+    startSlice += 1;
+  }
+  if (endedWithUnescapedPipe && endSlice > startSlice) {
+    endSlice -= 1;
+  }
+  return rawSegments.slice(startSlice, endSlice).map((c) => c.trim());
+}
+
+export function parseGfmTableSeparatorCells(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("-") || !hasUnescapedGfmPipe(trimmed)) {
+    return null;
+  }
+  const parts = splitGfmPipeRowRaw(trimmed);
+  if (parts.length < 1) {
+    return null;
+  }
+  if (!parts.every((p) => /^:?-{1,}:?$/.test(p))) {
+    return null;
+  }
+  return parts;
+}
+
+export function isGfmTableSeparatorLine(line: string): boolean {
+  return parseGfmTableSeparatorCells(line) !== null;
+}
+
+export function isGfmTableRowCandidate(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length === 0 || !hasUnescapedGfmPipe(trimmed)) {
+    return false;
+  }
+  return !isGfmTableSeparatorLine(trimmed);
+}
+
+export interface MarkdownTableLineRange {
+  readonly headerIdx: number;
+  readonly separatorIdx: number;
+  readonly endIdx: number;
+}
+
+function parseSimpleCodeFenceOpen(
+  line: string,
+): { readonly char: "`" | "~"; readonly len: number } | null {
+  const m = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+  if (!m?.[1]) return null;
+  const ch = m[1][0] === "~" ? "~" : "`";
+  return { char: ch, len: m[1].length };
+}
+
+function isSimpleCodeFenceClose(
+  line: string,
+  open: { readonly char: "`" | "~"; readonly len: number },
+): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < open.len) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] !== open.char) return false;
+  }
+  return true;
+}
+
+export function findAllGfmMarkdownTables(
+  lines: readonly string[],
+): MarkdownTableLineRange[] {
+  const tables: MarkdownTableLineRange[] = [];
+  let activeFence: { readonly char: "`" | "~"; readonly len: number } | null =
+    null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (activeFence) {
+      if (isSimpleCodeFenceClose(line, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const fenceOpen = parseSimpleCodeFenceOpen(line);
+    if (fenceOpen) {
+      activeFence = fenceOpen;
+      continue;
+    }
+    if (
+      i + 1 < lines.length &&
+      isGfmTableRowCandidate(line) &&
+      isGfmTableSeparatorLine(lines[i + 1] ?? "")
+    ) {
+      let endIdx = i + 1;
+      while (endIdx + 1 < lines.length) {
+        const nextRow = lines[endIdx + 1] ?? "";
+        if (parseSimpleCodeFenceOpen(nextRow)) {
+          break;
+        }
+        if (!isGfmTableRowCandidate(nextRow)) {
+          break;
+        }
+        if (
+          endIdx + 2 < lines.length &&
+          isGfmTableSeparatorLine(lines[endIdx + 2] ?? "")
+        ) {
+          break;
+        }
+        endIdx += 1;
+      }
+      tables.push({ headerIdx: i, separatorIdx: i + 1, endIdx });
+      i = endIdx;
+    }
+  }
+  return tables;
+}
+
+export function findTargetMarkdownTableRange(
+  lines: readonly string[],
+  ann: ArtifactAnnotationItem,
+): MarkdownTableLineRange | null {
+  const tables = findAllGfmMarkdownTables(lines);
+  if (tables.length === 0) {
+    return null;
+  }
+  if (ann.line_start !== undefined) {
+    if (ann.line_start < 1 || ann.line_start > lines.length) {
+      return null;
+    }
+    const targetStart = ann.line_start - 1;
+    const targetEnd = Math.max(
+      targetStart,
+      Math.min(lines.length - 1, (ann.line_end ?? ann.line_start) - 1),
+    );
+    const byLine = tables.find(
+      (tbl) => tbl.headerIdx <= targetEnd && tbl.endIdx >= targetStart,
+    );
+    // Explicit line anchor must match a real GFM table — NEVER silently fall back to tables[0]!
+    return byLine ?? null;
+  }
+  const cleanExcerpt = ann.excerpt.trim();
+  const hasExplicitExcerpt =
+    cleanExcerpt.length > 0 && cleanExcerpt !== ann.artifact_filename;
+  if (hasExplicitExcerpt) {
+    const unescapedExcerpt = cleanExcerpt.replace(/\\\|/g, "|");
+    const matching = tables.filter((tbl) => {
+      const block = lines.slice(tbl.headerIdx, tbl.endIdx + 1).join("\n");
+      return (
+        block.includes(cleanExcerpt) ||
+        block.replace(/\\\|/g, "|").includes(unescapedExcerpt)
+      );
+    });
+    if (matching.length === 1) {
+      return matching[0] ?? null;
+    }
+    // 0 matches or ambiguous multi-table match without line_start: never guess tables[0]
+    return null;
+  }
+  if (ann.selector !== undefined && ann.selector.trim().length > 0) {
+    return tables.length === 1 ? (tables[0] ?? null) : null;
+  }
+  return tables[0] ?? null;
+}
+
+export function tryAppendColumnToMarkdownTable(
+  content: string,
+  ann: ArtifactAnnotationItem,
+): { readonly updated: string; readonly applied: boolean } {
+  const lines = content.split("\n");
+  const targetTable = findTargetMarkdownTableRange(lines, ann);
+  if (!targetTable) {
+    return { updated: content, applied: false };
+  }
+  const colName = extractNewColumnName(ann.instruction);
+  const nextLines = [...lines];
+  const headerTrimmed = (nextLines[targetTable.headerIdx] ?? "").trim();
+  const tableUsesOuterPipes =
+    headerTrimmed.startsWith("|") && hasUnescapedTrailingPipe(headerTrimmed);
+  for (let i = targetTable.headerIdx; i <= targetTable.endIdx; i += 1) {
+    const line = nextLines[i] ?? "";
+    const trimmedEnd = line.trimEnd();
+    if (trimmedEnd.trim().length === 0) {
+      continue;
+    }
+    const rowEndsWithPipe = hasUnescapedTrailingPipe(trimmedEnd);
+    if (rowEndsWithPipe) {
+      if (i === targetTable.headerIdx) {
+        nextLines[i] = `${trimmedEnd} ${colName} |`;
+      } else if (i === targetTable.separatorIdx) {
+        nextLines[i] = `${trimmedEnd} --- |`;
+      } else {
+        nextLines[i] = `${trimmedEnd}  |`;
+      }
+    } else if (tableUsesOuterPipes) {
+      if (i === targetTable.headerIdx) {
+        nextLines[i] = `${trimmedEnd} | ${colName} |`;
+      } else if (i === targetTable.separatorIdx) {
+        nextLines[i] = `${trimmedEnd} | --- |`;
+      } else {
+        nextLines[i] = `${trimmedEnd} |  |`;
+      }
+    } else {
+      if (i === targetTable.headerIdx) {
+        nextLines[i] = `${trimmedEnd} | ${colName}`;
+      } else if (i === targetTable.separatorIdx) {
+        nextLines[i] = `${trimmedEnd} | ---`;
+      } else {
+        nextLines[i] = `${trimmedEnd} | `;
+      }
+    }
+  }
+  return { updated: nextLines.join("\n"), applied: true };
+}
+
+export function appendColumnToMarkdownTable(
+  content: string,
+  ann: ArtifactAnnotationItem,
+): string {
+  return tryAppendColumnToMarkdownTable(content, ann).updated;
 }
 
 function applySingleAnnotationToContent(
@@ -386,28 +883,18 @@ function applySingleAnnotationToContent(
       ann.instruction,
     );
     const lines = content.split("\n");
-    const isMarkdownTable = lines.some((l) => /^\s*\|.*\|\s*$/.test(l));
+    const isMarkdownTable = findAllGfmMarkdownTables(lines).length > 0;
 
     if (isMarkdownTable && wantsAddColumn) {
-      const colName = extractNewColumnName(ann.instruction);
-      let tableRowIdx = 0;
-      return lines
-        .map((line) => {
-          if (!/^\s*\|.*\|\s*$/.test(line)) {
-            return line;
-          }
-          const trimmed = line.trim().replace(/\|$/, "");
-          if (/^\|\s*[-:]+/.test(trimmed)) {
-            return `${trimmed} --- |`;
-          }
-          if (tableRowIdx === 0) {
-            tableRowIdx += 1;
-            return `${trimmed} ${colName} |`;
-          }
-          tableRowIdx += 1;
-          return `${trimmed} +${String(8 + tableRowIdx * 3)}.5% |`;
-        })
-        .join("\n");
+      const appended = tryAppendColumnToMarkdownTable(content, ann);
+      if (!appended.applied) {
+        throw new BcGoldenPathsError(
+          BC_GOLDEN_PATHS_ERROR_CODES.ANNOTATION_TARGET_NOT_FOUND,
+          409,
+          "批注未能定位到有效的目标 Markdown 表格，无法新增列，请检查行号或表格锚点。",
+        );
+      }
+      return appended.updated;
     }
 
     if (
@@ -422,7 +909,7 @@ function applySingleAnnotationToContent(
         .map((line, idx) => {
           if (line.trim().length === 0) return line;
           if (idx === 0) return `${line}${sep}${colName}`;
-          return `${line}${sep}+${String(10 + idx * 2)}%`;
+          return `${line}${sep}`;
         })
         .join("\n");
     }
@@ -914,6 +1401,7 @@ export function ensureGoldenPathsSchema(db: DatabaseSync): void {
       device_id TEXT NOT NULL UNIQUE,
       owner_actor_id TEXT NOT NULL,
       device_label TEXT NOT NULL,
+      revoked_at TEXT DEFAULT NULL,
       created_at TEXT NOT NULL
     );
 

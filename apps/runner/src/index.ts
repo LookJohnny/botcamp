@@ -20,6 +20,7 @@ export {
   type LocalControlDispatchRequest,
   type LocalControlDispatchResponse,
   type RunnerControlHealthState,
+  type RunnerDisconnectHook,
   type RunnerEmergencyStopHook,
   type RunnerLocalControlPlaneOptions,
   type RunnerLocalStatusSnapshot,

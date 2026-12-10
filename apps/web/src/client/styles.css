@@ -25,8 +25,8 @@
   --border-subtle: rgba(255, 255, 255, 0.075);
   --border-strong: rgba(255, 255, 255, 0.14);
   --text-primary: #eef4fa;
-  --text-secondary: #a2b5c8;
-  --text-muted: #6f869c;
+  --text-secondary: #b0c2d4;
+  --text-muted: #8fa5ba;
   --accent-blue: #3b82f6;
   --accent-sky: #38bdf8;
   --accent-bot: #8b5cf6;
@@ -75,7 +75,7 @@
   --border-strong: rgba(24, 24, 27, 0.13);
   --text-primary: #18181B;
   --text-secondary: #52525B;
-  --text-muted: #8A8A93;
+  --text-muted: #6B6B74;
   --accent-blue: #2563EB;
   --accent-sky: #0369A1;
   --accent-bot: #6D28D9;
@@ -1324,6 +1324,12 @@ button {
   list-style: none;
   padding-left: 4px;
 }
+.bc-md li > ul,
+.bc-md li > ol.bc-md-ol,
+.bc-md li > ul.bc-md-task-list {
+  margin: 3px 0 4px;
+  padding-left: 20px;
+}
 .bc-md li {
   margin-bottom: 3px;
 }
@@ -1898,6 +1904,7 @@ button {
 .bc-field-textarea,
 .bc-field-select {
   width: 100%;
+  min-width: 0;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
@@ -1905,6 +1912,33 @@ button {
   font-size: 13.5px;
   color: var(--text-primary);
   outline: none;
+}
+.bc-provider-config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.bc-provider-key-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.bc-provider-key-row .bc-field-input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.bc-directory-contact-trigger {
+  border-radius: 8px;
+}
+.bc-directory-contact-trigger:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 3px;
+}
+@media (max-width: 480px) {
+  .bc-provider-config-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .bc-field-input:focus,
 .bc-field-textarea:focus,
@@ -11192,6 +11226,11 @@ button {
   position: absolute;
   z-index: 12;
   width: 316px;
+  max-width: calc(100vw - 28px);
+  max-height: calc(100vh - 96px);
+  max-height: calc(100dvh - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 13px;
   background: #FAF6EE;
   color: #1F1C18;
@@ -12332,7 +12371,17 @@ button {
     bottom: 12px !important;
     width: auto !important;
     max-width: calc(100% - 20px);
-    max-height: 62%;
+    max-height: min(62%, calc(100dvh - 96px));
+    overflow-y: auto;
+  }
+}
+
+@media (max-height: 500px) {
+  .bc-office-pop,
+  .bc-office-pop.composer {
+    top: 10px !important;
+    bottom: auto !important;
+    max-height: min(calc(100% - 20px), calc(100dvh - 96px));
     overflow-y: auto;
   }
 }
@@ -14099,7 +14148,8 @@ button {
 .bc-create-circle-modal {
   width: 560px;
   max-width: calc(100vw - 28px);
-  max-height: calc(100vh - 36px);
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
   border-radius: 16px;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
@@ -14115,6 +14165,7 @@ button {
   gap: 12px;
   padding: 18px 20px 14px;
   border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 .bc-create-circle-head-main {
   display: flex;
@@ -14141,6 +14192,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  flex-shrink: 0;
 }
 .bc-create-circle-presets-label {
   font-size: 11px;
@@ -14174,7 +14226,10 @@ button {
 
 .bc-create-circle-body {
   padding: 16px 20px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -15228,6 +15283,7 @@ button {
   justify-content: space-between;
   padding: 16px 18px 12px;
   border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 .bc-minimal-modal-title {
   margin: 0;
@@ -15237,6 +15293,10 @@ button {
 }
 .bc-minimal-modal-body {
   padding: 16px 18px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
   gap: 13px;
@@ -15266,6 +15326,7 @@ button {
   gap: 8px;
   padding: 12px 18px;
   border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 /* ─── v1.0 Mobile Stage Navigation & Cloud Sync Modal ──────────────────── */

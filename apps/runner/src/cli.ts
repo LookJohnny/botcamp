@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -408,6 +409,27 @@ export function resolveRunnerStartupConfig(params?: {
   });
 }
 
+export function clearSavedRunnerPairRecord(
+  pairFilePath: string,
+  expectedDeviceId?: string | null,
+): boolean {
+  try {
+    if (!fs.existsSync(pairFilePath)) {
+      return false;
+    }
+    if (expectedDeviceId && expectedDeviceId.trim().length > 0) {
+      const existing = loadSavedRunnerPairRecord(pairFilePath);
+      if (existing && existing.device_id !== expectedDeviceId.trim()) {
+        return false;
+      }
+    }
+    fs.unlinkSync(pairFilePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function exchangeRunnerPairShortCode(params: {
   readonly apiUrl: string;
   readonly shortCodeOrOffer: string;
@@ -423,93 +445,162 @@ export async function exchangeRunnerPairShortCode(params: {
 
   const doFetch = params.fetchImpl ?? fetch;
   const timeoutMs = Math.max(100, params.fetchTimeoutMs ?? DEFAULT_PAIR_TIMEOUT_MS);
-  const response = await doFetch(`${params.apiUrl}/v1/runner/pair-exchange`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(requestBody),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
 
-  const text = await response.text();
-  let parsed: Record<string, unknown> = {};
-  if (text.trim().length > 0) {
-    try {
-      const candidate = JSON.parse(text) as unknown;
-      if (
-        candidate !== null &&
-        typeof candidate === "object" &&
-        !Array.isArray(candidate)
-      ) {
-        parsed = candidate as Record<string, unknown>;
-      }
-    } catch {
-      if (!response.ok) {
-        const snippet = text.trim().replace(/\s+/g, " ").slice(0, 160);
-        throw new Error(
-          `Pair exchange failed with HTTP ${String(response.status)}${snippet.length > 0 ? `: ${snippet}` : ""}`,
-        );
-      }
-      throw new Error(
-        `Pair exchange returned non-JSON response (HTTP ${String(response.status)}).`,
-      );
-    }
-  }
-  if (!response.ok) {
-    const errMessage =
-      parsed["error"] !== null &&
-      typeof parsed["error"] === "object" &&
-      typeof (parsed["error"] as { message?: unknown }).message === "string"
-        ? (parsed["error"] as { message: string }).message
-        : `Pair exchange failed with HTTP ${String(response.status)}`;
-    throw new Error(errMessage);
-  }
-
-  const deviceId =
-    typeof parsed["device_id"] === "string" ? parsed["device_id"].trim() : "";
-  const credentialToken =
-    typeof parsed["credential_token"] === "string"
-      ? parsed["credential_token"].trim()
-      : "";
-  const ownerHandle =
-    typeof parsed["owner_handle"] === "string"
-      ? parsed["owner_handle"].trim()
-      : "";
-  if (deviceId.length === 0 || credentialToken.length === 0) {
-    throw new Error("Pair exchange response missing device_id or credential_token.");
-  }
-
-  const record: SavedRunnerPairRecord = {
-    device_id: deviceId,
-    credential_token: credentialToken,
-    owner_handle: ownerHandle,
-    api_url: params.apiUrl,
-    paired_at: new Date().toISOString(),
-  };
-
-  fs.mkdirSync(path.dirname(params.pairFilePath), { recursive: true });
-  fs.writeFileSync(
-    params.pairFilePath,
-    `${JSON.stringify(record, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
+  // Pre-verify writable `0o600` temp file BEFORE redeeming the one-time pairing code (`r07_a` #10)!
+  const pairDir = path.dirname(params.pairFilePath);
+  fs.mkdirSync(pairDir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${params.pairFilePath}.${String(process.pid)}.${randomBytes(6).toString("hex")}.tmp`;
+  let tmpFd: number | null = fs.openSync(
+    tmpPath,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+    0o600,
   );
   try {
-    fs.chmodSync(params.pairFilePath, 0o600);
+    fs.chmodSync(tmpPath, 0o600);
   } catch {
-    // Ignore chmod on filesystems that do not support POSIX mode bits
+    // Ignore chmod on filesystems without POSIX mode bits
   }
 
-  console.log(
-    JSON.stringify({
-      event: "botcamp_runner_paired",
-      device_id: record.device_id,
-      owner_handle: record.owner_handle,
-      pair_file: params.pairFilePath,
-      api_url: params.apiUrl,
-      timestamp: record.paired_at,
-    }),
-  );
+  let mintedCredentialToken: string | null = null;
+  let renamed = false;
 
-  return record;
+  try {
+    const response = await doFetch(`${params.apiUrl}/v1/runner/pair-exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(requestBody),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    const text = await response.text();
+    let parsed: Record<string, unknown> = {};
+    if (text.trim().length > 0) {
+      try {
+        const candidate = JSON.parse(text) as unknown;
+        if (
+          candidate !== null &&
+          typeof candidate === "object" &&
+          !Array.isArray(candidate)
+        ) {
+          parsed = candidate as Record<string, unknown>;
+        }
+      } catch {
+        if (!response.ok) {
+          const snippet = text.trim().replace(/\s+/g, " ").slice(0, 160);
+          throw new Error(
+            `Pair exchange failed with HTTP ${String(response.status)}${snippet.length > 0 ? `: ${snippet}` : ""}`,
+          );
+        }
+        throw new Error(
+          `Pair exchange returned non-JSON response (HTTP ${String(response.status)}).`,
+        );
+      }
+    }
+    if (!response.ok) {
+      const errMessage =
+        parsed["error"] !== null &&
+        typeof parsed["error"] === "object" &&
+        typeof (parsed["error"] as { message?: unknown }).message === "string"
+          ? (parsed["error"] as { message: string }).message
+          : `Pair exchange failed with HTTP ${String(response.status)}`;
+      throw new Error(errMessage);
+    }
+
+    const deviceId =
+      typeof parsed["device_id"] === "string" ? parsed["device_id"].trim() : "";
+    const credentialToken =
+      typeof parsed["credential_token"] === "string"
+        ? parsed["credential_token"].trim()
+        : "";
+    const ownerHandle =
+      typeof parsed["owner_handle"] === "string"
+        ? parsed["owner_handle"].trim()
+        : "";
+    if (deviceId.length === 0 || credentialToken.length === 0) {
+      throw new Error(
+        "Pair exchange response missing device_id or credential_token.",
+      );
+    }
+    mintedCredentialToken = credentialToken;
+
+    const record: SavedRunnerPairRecord = {
+      device_id: deviceId,
+      credential_token: credentialToken,
+      owner_handle: ownerHandle,
+      api_url: params.apiUrl,
+      paired_at: new Date().toISOString(),
+    };
+
+    const serialized = `${JSON.stringify(record, null, 2)}\n`;
+    fs.writeFileSync(tmpFd, serialized, { encoding: "utf8" });
+    try {
+      fs.fsyncSync(tmpFd);
+    } catch {
+      // Ignore fsync errors on virtual filesystems
+    }
+    fs.closeSync(tmpFd);
+    tmpFd = null;
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Ignore chmod on filesystems that do not support POSIX mode bits
+    }
+    fs.renameSync(tmpPath, params.pairFilePath);
+    renamed = true;
+    try {
+      fs.chmodSync(params.pairFilePath, 0o600);
+    } catch {
+      // Ignore chmod on filesystems that do not support POSIX mode bits
+    }
+
+    console.log(
+      JSON.stringify({
+        event: "botcamp_runner_paired",
+        device_id: record.device_id,
+        owner_handle: record.owner_handle,
+        pair_file: params.pairFilePath,
+        api_url: params.apiUrl,
+        timestamp: record.paired_at,
+      }),
+    );
+
+    return record;
+  } catch (err) {
+    if (mintedCredentialToken !== null && !renamed) {
+      // Local persistence failed after redeeming -> best-effort revoke orphaned device credential!
+      try {
+        await doFetch(`${params.apiUrl}/v1/runner/disconnect`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-device-credential": mintedCredentialToken,
+          },
+          body: JSON.stringify({ reason: "pair_credential_save_failed" }),
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
+        });
+      } catch {
+        // Best-effort revocation
+      }
+    }
+    throw err;
+  } finally {
+    if (tmpFd !== null) {
+      try {
+        fs.closeSync(tmpFd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+    if (!renamed) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore temp file cleanup errors
+      }
+    }
+  }
 }
 
 async function main(): Promise<void> {
@@ -659,6 +750,9 @@ async function main(): Promise<void> {
       return false;
     }
     const status = controlPlane.getStatusSnapshot();
+    if (status.connection_state === "disconnected") {
+      return false;
+    }
     if (reprobe && !status.paused_locally) {
       try {
         const freshInspections = await probeLocalRuntimes(orientDepth);
@@ -674,6 +768,9 @@ async function main(): Promise<void> {
     const activeWorkspaceRoots = status.active_executions.map(
       (exec) => exec.workspace_dir,
     );
+    const activeJobs = botJobWorkerRef
+      ? botJobWorkerRef.getActiveJobLeases()
+      : undefined;
 
     try {
       const response = await fetch(`${apiUrl}/v1/runner/heartbeat`, {
@@ -686,6 +783,7 @@ async function main(): Promise<void> {
           paused_locally: status.paused_locally,
           active_workspace_roots: activeWorkspaceRoots,
           runtime_inspections: latestInspections,
+          ...(activeJobs !== undefined ? { active_jobs: activeJobs } : {}),
         }),
         signal: AbortSignal.timeout(DEFAULT_HEARTBEAT_TIMEOUT_MS),
       });
@@ -725,7 +823,10 @@ async function main(): Promise<void> {
     defaultSourceProjectDir,
     ...(allowedSourceRoots.length > 0 ? { allowedSourceRoots } : {}),
     env: buildProbeEnv(),
-    isPaused: () => controlPlane.getStatusSnapshot().paused_locally,
+    isPaused: () => {
+      const st = controlPlane.getStatusSnapshot();
+      return st.paused_locally || st.connection_state === "disconnected";
+    },
     onControlDirective: (directive) => handleControlDirective(directive),
     onRuntimeTurnSucceeded: (runtimeFamily) => {
       confirmedReadyConnectors.add(connectorIdForRuntimeFamily(runtimeFamily));
@@ -739,6 +840,37 @@ async function main(): Promise<void> {
   botJobWorkerRef = botJobWorker;
   controlPlane.registerEmergencyStopHook((reason) => {
     botJobWorker.abortAllActiveJobs(reason);
+  });
+  controlPlane.registerDisconnectHook(async (prevDeviceId) => {
+    stopHeartbeatTimer();
+    botJobWorker.stop("device_disconnected");
+    const targetDeviceId = prevDeviceId ?? deviceId;
+    clearSavedRunnerPairRecord(startupConfig.pairFilePath, targetDeviceId);
+    const defaultHomePairFile = path.join(
+      os.homedir(),
+      ".botcamp",
+      "runner-pairing.json",
+    );
+    const legacyHomePairFile = resolveLegacyRunnerPairFilePath(os.homedir());
+    if (defaultHomePairFile !== startupConfig.pairFilePath) {
+      clearSavedRunnerPairRecord(defaultHomePairFile, targetDeviceId);
+    }
+    if (legacyHomePairFile !== startupConfig.pairFilePath) {
+      clearSavedRunnerPairRecord(legacyHomePairFile, targetDeviceId);
+    }
+    try {
+      await fetch(`${apiUrl}/v1/runner/disconnect`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-device-credential": deviceCredential,
+        },
+        body: JSON.stringify({ reason: "local_control_disconnect" }),
+        signal: AbortSignal.timeout(Math.min(DEFAULT_HEARTBEAT_TIMEOUT_MS, 5_000)),
+      });
+    } catch {
+      // Best-effort server revocation; local state and pair file are already cleared
+    }
   });
   botJobWorker.start();
 

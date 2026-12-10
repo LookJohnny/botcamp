@@ -875,7 +875,10 @@ export function DirectoryStage({
                 <div style={{ fontWeight: 700, fontSize: "14.5px" }}>
                   新增自定义 OpenAI / Anthropic 兼容接口
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div
+                  className="bc-provider-config-grid"
+                  style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}
+                >
                   <input
                     type="text"
                     className="bc-field-input"
@@ -894,7 +897,10 @@ export function DirectoryStage({
                     <option value="anthropic_messages">Anthropic Messages 协议</option>
                   </select>
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div
+                  className="bc-provider-config-grid"
+                  style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}
+                >
                   <input
                     type="text"
                     className="bc-field-input"
@@ -1016,8 +1022,8 @@ export function DirectoryStage({
             {/* Cloud Providers List */}
             {providers.map((prov) => (
               <div key={prov.provider_id} className="bc-card">
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-                  <div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+                  <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 700, fontSize: "14.5px", display: "flex", alignItems: "center", gap: 8 }}>
                       <span>{prov.display_name}</span>
                       <span style={{ fontSize: "11px", color: "var(--text-muted)", fontWeight: 500 }}>
@@ -1100,10 +1106,14 @@ export function DirectoryStage({
                   </div>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+                <div
+                  className="bc-provider-config-grid"
+                  style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginBottom: 8 }}
+                >
                   <input
                     type="text"
                     className="bc-field-input"
+                    style={{ minWidth: 0 }}
                     value={urlDrafts[prov.provider_id] ?? prov.base_url}
                     onChange={(e) =>
                       setUrlDrafts((prev) => ({
@@ -1116,6 +1126,7 @@ export function DirectoryStage({
                   <input
                     type="text"
                     className="bc-field-input"
+                    style={{ minWidth: 0 }}
                     value={modelDrafts[prov.provider_id] ?? prov.default_model}
                     onChange={(e) =>
                       setModelDrafts((prev) => ({
@@ -1127,10 +1138,14 @@ export function DirectoryStage({
                   />
                 </div>
 
-                <div style={{ display: "flex", gap: 8 }}>
+                <div
+                  className="bc-provider-key-row"
+                  style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
+                >
                   <input
                     type="password"
                     className="bc-field-input"
+                    style={{ flex: "1 1 200px", minWidth: 0 }}
                     placeholder={
                       prov.has_api_key
                         ? `已配置 (${prov.api_key_masked ?? "sk-••••"}) · 输入新 Key 以替换`
@@ -1349,7 +1364,20 @@ export function DirectoryStage({
                       : item.actor.display_name
                   }
                 />
-                <div style={{ flex: 1, minWidth: 0, cursor: "pointer" }} onClick={() => onOpenProfile(item.actor.handle)}>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`查看 ${item.actor.display_name} (@${item.actor.handle}) 的主页`}
+                  className="bc-directory-contact-trigger"
+                  style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
+                  onClick={() => onOpenProfile(item.actor.handle)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onOpenProfile(item.actor.handle);
+                    }
+                  }}
+                >
                   <div style={{ fontWeight: 700, fontSize: "15px" }}>
                     {item.actor.display_name}
                   </div>

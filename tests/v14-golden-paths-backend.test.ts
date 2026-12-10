@@ -478,7 +478,7 @@ describe("TASK-V14-BACKEND: First-Edition Three Golden Paths (P0 + P1 + P2)", ()
       requestedByActorId: aliceActor?.actor_id ?? "act_alice",
       assignedBotActorId: agyActor?.actor_id ?? "act_agy_coder",
       sourceProjectDir: "/Users/alice/Documents/secret-kpi",
-      status: "delivered",
+      status: "accepted",
       summary: "已完成客户周报结构化模板交付",
       artifacts: [
         {

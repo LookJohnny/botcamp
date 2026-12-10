@@ -29,9 +29,25 @@ export interface PlatformRealtimeEvent<T = unknown> {
   readonly payload: T;
 }
 
+export interface PlatformEventAccessChecks {
+  readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
+  readonly resolveActorIdByHandle?: (handle: string) => string | null;
+  readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
+}
+
 interface StoredRealtimeEvent {
   readonly event: PlatformRealtimeEvent;
   readonly targetActorIds: ReadonlySet<string> | null;
+  readonly senderActorId: string | null;
+  readonly threadId: string | null;
+  readonly transformForSubscriber?: (actorId: string) => unknown | null;
+}
+
+interface PendingDispatchItem {
+  readonly stored: StoredRealtimeEvent;
+  readonly preformattedFrame: string;
+  readonly matchedSubscribers: readonly SubscriberEntry[];
+  cursor: number;
 }
 
 export interface ActiveTyperView {
@@ -56,18 +72,64 @@ interface TypingEntry {
 interface SubscriberEntry {
   readonly subscriberId: string;
   readonly actorId: string;
+  readonly sessionToken: string | null;
   readonly listener: (
     event: PlatformRealtimeEvent,
     preformattedFrame: string,
   ) => void;
+  readonly onEvict?: () => void;
 }
 
 const DEFAULT_TYPING_TTL_MS = 5_000;
 const DEFAULT_MAX_HISTORY_SIZE = 2_000;
+const DEFAULT_MAX_SUBSCRIBERS_TOTAL = 20_000;
+const DEFAULT_MAX_SUBSCRIBERS_PER_ACTOR = 2_000;
 const SSE_KEEPALIVE_INTERVAL_MS = 20_000;
 const SSE_FANOUT_SYNC_THRESHOLD = 16;
 const SSE_FANOUT_BATCH_SIZE = 64;
-const SSE_MAX_CONSECUTIVE_DROPS = 32;
+const SSE_MAX_PENDING_FRAMES = 32;
+const SSE_MAX_PENDING_BYTES = 512 * 1024;
+
+export class SseSubscriberLimitError extends Error {
+  readonly httpStatus = 429;
+  readonly retryAfterSeconds: number;
+  readonly scope: "global" | "actor";
+  readonly limit: number;
+
+  constructor(
+    scope: "global" | "actor",
+    limit: number,
+    retryAfterSeconds = 5,
+  ) {
+    super(
+      scope === "global"
+        ? `Active SSE subscriber capacity exceeded (max ${String(limit)} total connections).`
+        : `Active SSE subscriber quota exceeded for actor (max ${String(limit)} connections per actor).`,
+    );
+    this.name = "SseSubscriberLimitError";
+    this.scope = scope;
+    this.limit = limit;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+function parsePositiveIntOption(
+  explicit: number | undefined,
+  envVarName: string,
+  fallback: number,
+): number {
+  if (explicit !== undefined && Number.isInteger(explicit) && explicit > 0) {
+    return explicit;
+  }
+  const rawEnv = process.env[envVarName]?.trim();
+  if (rawEnv && /^\d+$/.test(rawEnv)) {
+    const parsed = Number.parseInt(rawEnv, 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return fallback;
+}
 
 export function formatSseFrame(
   event: PlatformRealtimeEvent,
@@ -81,6 +143,8 @@ export interface ExternalEventEnvelope<T = unknown> {
   readonly origin_node_id: string;
   readonly type: PlatformEventType;
   readonly actor_handle: string | null;
+  readonly sender_actor_id?: string | null;
+  readonly thread_id?: string | null;
   readonly target_actor_ids: readonly string[] | null;
   readonly payload: T;
   readonly timestamp: string;
@@ -99,6 +163,11 @@ export interface PlatformEventHubOptions {
   readonly nodeId?: string;
   readonly externalBus?: ExternalEventBusAdapter;
   readonly maxHistorySize?: number;
+  readonly maxSubscribersTotal?: number;
+  readonly maxSubscribersPerActor?: number;
+  readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
+  readonly resolveActorIdByHandle?: (handle: string) => string | null;
+  readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
 }
 
 /**
@@ -148,14 +217,25 @@ export class PlatformEventHub {
   private nextSeq = 1;
   private readonly serverEpoch = `ep_${randomUUID().slice(0, 12)}`;
   private readonly subscribers = new Map<string, SubscriberEntry>();
+  private readonly subscriberIdsByActor = new Map<string, Set<string>>();
   private readonly history: StoredRealtimeEvent[] = [];
   private readonly maxHistorySize: number;
+  private readonly maxSubscribersTotal: number;
+  private readonly maxSubscribersPerActor: number;
   private readonly typingEntries = new Map<string, TypingEntry>();
   private readonly activeSseCleanups = new Set<() => void>();
   private readonly sseKeepaliveWriters = new Set<() => void>();
+  private readonly dispatchQueue: PendingDispatchItem[] = [];
+  private dispatchScheduled = false;
   private readonly externalBus: ExternalEventBusAdapter | null;
   private externalBusUnsubscribe: (() => void) | null = null;
   private sharedHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private isBlockedBetween: ((actorA: string, actorB: string) => boolean) | null =
+    null;
+  private resolveActorIdByHandle: ((handle: string) => string | null) | null =
+    null;
+  private canAccessThread: ((threadId: string, actorId: string) => boolean) | null =
+    null;
   private droppedSlowTotal = 0;
   private closed = false;
 
@@ -170,6 +250,19 @@ export class PlatformEventHub {
       options.maxHistorySize > 0
         ? options.maxHistorySize
         : DEFAULT_MAX_HISTORY_SIZE;
+    this.maxSubscribersTotal = parsePositiveIntOption(
+      options?.maxSubscribersTotal,
+      "BOTCAMP_SSE_MAX_SUBSCRIBERS_TOTAL",
+      DEFAULT_MAX_SUBSCRIBERS_TOTAL,
+    );
+    this.maxSubscribersPerActor = parsePositiveIntOption(
+      options?.maxSubscribersPerActor,
+      "BOTCAMP_SSE_MAX_SUBSCRIBERS_PER_ACTOR",
+      DEFAULT_MAX_SUBSCRIBERS_PER_ACTOR,
+    );
+    this.isBlockedBetween = options?.isBlockedBetween ?? null;
+    this.resolveActorIdByHandle = options?.resolveActorIdByHandle ?? null;
+    this.canAccessThread = options?.canAccessThread ?? null;
     this.externalBus = options?.externalBus ?? null;
     if (this.externalBus) {
       this.externalBusUnsubscribe = this.externalBus.subscribe((envelope) => {
@@ -182,11 +275,29 @@ export class PlatformEventHub {
         this.publishLocal({
           type: envelope.type,
           actorHandle: envelope.actor_handle,
+          ...(envelope.sender_actor_id !== undefined
+            ? { senderActorId: envelope.sender_actor_id }
+            : {}),
+          ...(envelope.thread_id !== undefined
+            ? { threadId: envelope.thread_id }
+            : {}),
           targetActorIds: envelope.target_actor_ids,
           payload: envelope.payload,
           timestamp: envelope.timestamp,
         });
       });
+    }
+  }
+
+  configureAccessChecks(checks: PlatformEventAccessChecks): void {
+    if (checks.isBlockedBetween !== undefined) {
+      this.isBlockedBetween = checks.isBlockedBetween;
+    }
+    if (checks.resolveActorIdByHandle !== undefined) {
+      this.resolveActorIdByHandle = checks.resolveActorIdByHandle;
+    }
+    if (checks.canAccessThread !== undefined) {
+      this.canAccessThread = checks.canAccessThread;
     }
   }
 
@@ -217,12 +328,13 @@ export class PlatformEventHub {
   } {
     const latestSeq = this.getLatestSeq();
     const historyFloor = this.getHistoryFloor();
-    const requestedSinceSeq =
-      params?.sinceSeq !== undefined &&
-      Number.isInteger(params.sinceSeq) &&
-      params.sinceSeq >= 0
-        ? params.sinceSeq
-        : null;
+    const hasExplicitSince = params?.sinceSeq !== undefined;
+    const isValidSince =
+      hasExplicitSince &&
+      Number.isSafeInteger(params.sinceSeq) &&
+      (params.sinceSeq as number) >= 0;
+    const requestedSinceSeq = isValidSince ? (params.sinceSeq as number) : null;
+    const invalidExplicitSince = hasExplicitSince && !isValidSince;
     const trimmedLastEpoch = params?.lastEpoch?.trim() || null;
     const epochMismatch =
       trimmedLastEpoch !== null && trimmedLastEpoch !== this.serverEpoch;
@@ -233,7 +345,9 @@ export class PlatformEventHub {
       latestSeq,
       historyFloor,
       requestedSinceSeq,
-      resetRequired: Boolean(epochMismatch || seqOutOfWindow),
+      resetRequired: Boolean(
+        invalidExplicitSince || epochMismatch || seqOutOfWindow,
+      ),
     };
   }
 
@@ -267,20 +381,222 @@ export class PlatformEventHub {
     }
   }
 
+  private inferThreadId(
+    type: PlatformEventType,
+    payload: unknown,
+    explicitThreadId?: string | null,
+  ): string | null {
+    if (explicitThreadId !== undefined) {
+      return explicitThreadId ?? null;
+    }
+    if (
+      (type === "im.message.created" ||
+        type === "im.message.updated" ||
+        type === "im.thread.updated" ||
+        type === "im.typing" ||
+        type === "im.read") &&
+      payload !== null &&
+      typeof payload === "object"
+    ) {
+      const candidate = (payload as Record<string, unknown>)["thread_id"];
+      if (typeof candidate === "string" && candidate.length > 0) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private resolveSenderActorId(
+    explicitSenderActorId: string | null | undefined,
+    actorHandle: string | null | undefined,
+    checks?: PlatformEventAccessChecks,
+  ): string | null {
+    if (explicitSenderActorId) {
+      return explicitSenderActorId;
+    }
+    if (!actorHandle) {
+      return null;
+    }
+    const resolver =
+      checks?.resolveActorIdByHandle ?? this.resolveActorIdByHandle;
+    if (!resolver) {
+      return null;
+    }
+    try {
+      return resolver(actorHandle);
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveDeliveryForActor(
+    stored: StoredRealtimeEvent,
+    actorId: string,
+    defaultFrame: string | null,
+    checks?: PlatformEventAccessChecks,
+  ): {
+    readonly event: PlatformRealtimeEvent;
+    readonly frame: string;
+  } | null {
+    if (stored.targetActorIds !== null && !stored.targetActorIds.has(actorId)) {
+      return null;
+    }
+
+    const blockChecker = checks?.isBlockedBetween ?? this.isBlockedBetween;
+    if (blockChecker) {
+      const senderId =
+        stored.senderActorId ??
+        this.resolveSenderActorId(undefined, stored.event.actor_handle, checks);
+      if (senderId && senderId !== actorId) {
+        try {
+          if (blockChecker(actorId, senderId)) {
+            return null;
+          }
+        } catch {
+          // Ignore access-check failure on torn-down store
+        }
+      }
+    }
+
+    const threadChecker = checks?.canAccessThread ?? this.canAccessThread;
+    if (threadChecker && stored.threadId !== null) {
+      try {
+        if (!threadChecker(stored.threadId, actorId)) {
+          return null;
+        }
+      } catch {
+        // Ignore access-check failure on torn-down store
+      }
+    }
+
+    if (stored.transformForSubscriber) {
+      let transformedPayload: unknown;
+      try {
+        transformedPayload = stored.transformForSubscriber(actorId);
+      } catch {
+        return null;
+      }
+      if (transformedPayload === null || transformedPayload === undefined) {
+        return null;
+      }
+      const customizedEvent: PlatformRealtimeEvent = Object.freeze({
+        id: stored.event.id,
+        seq: stored.event.seq,
+        type: stored.event.type,
+        timestamp: stored.event.timestamp,
+        actor_handle: stored.event.actor_handle,
+        payload: transformedPayload,
+      });
+      return {
+        event: customizedEvent,
+        frame: formatSseFrame(customizedEvent),
+      };
+    }
+
+    return {
+      event: stored.event,
+      frame: defaultFrame ?? formatSseFrame(stored.event),
+    };
+  }
+
+  private deliverStoredToSubscriber(
+    stored: StoredRealtimeEvent,
+    defaultFrame: string,
+    sub: SubscriberEntry,
+  ): void {
+    if (this.closed || !this.subscribers.has(sub.subscriberId)) {
+      return;
+    }
+    const resolved = this.resolveDeliveryForActor(
+      stored,
+      sub.actorId,
+      defaultFrame,
+    );
+    if (!resolved) {
+      return;
+    }
+    try {
+      sub.listener(resolved.event, resolved.frame);
+    } catch {
+      // Isolate misbehaving listener from the fanout loop
+    }
+  }
+
+  private drainDispatchQueue(): void {
+    this.dispatchScheduled = false;
+    if (this.closed) {
+      this.dispatchQueue.length = 0;
+      return;
+    }
+    let remainingBudget = SSE_FANOUT_BATCH_SIZE;
+    while (
+      remainingBudget > 0 &&
+      this.dispatchQueue.length > 0 &&
+      !this.closed
+    ) {
+      const current = this.dispatchQueue[0];
+      if (!current) {
+        this.dispatchQueue.shift();
+        continue;
+      }
+      const end = Math.min(
+        current.cursor + remainingBudget,
+        current.matchedSubscribers.length,
+      );
+      const batchCount = end - current.cursor;
+      for (; current.cursor < end; current.cursor += 1) {
+        const sub = current.matchedSubscribers[current.cursor];
+        if (sub) {
+          this.deliverStoredToSubscriber(
+            current.stored,
+            current.preformattedFrame,
+            sub,
+          );
+        }
+      }
+      remainingBudget -= batchCount;
+      if (current.cursor >= current.matchedSubscribers.length) {
+        this.dispatchQueue.shift();
+      }
+    }
+    if (this.dispatchQueue.length > 0 && !this.closed) {
+      this.dispatchScheduled = true;
+      setImmediate(() => {
+        this.drainDispatchQueue();
+      });
+    }
+  }
+
   publish<T>(params: {
     readonly type: PlatformEventType;
     readonly actorHandle?: string | null;
+    readonly senderActorId?: string | null;
+    readonly threadId?: string | null;
     readonly targetActorIds?: readonly string[] | null;
     readonly payload: T;
     readonly timestamp?: string;
+    readonly transformForSubscriber?: (actorId: string) => T | null;
   }): PlatformRealtimeEvent<T> {
     const event = this.publishLocal(params);
 
     if (this.externalBus && !this.closed) {
+      const resolvedSenderId = this.resolveSenderActorId(
+        params.senderActorId,
+        params.actorHandle,
+      );
+      const inferredThreadId = this.inferThreadId(
+        params.type,
+        params.payload,
+        params.threadId,
+      );
       const envelope: ExternalEventEnvelope<T> = Object.freeze({
         origin_node_id: this.nodeId,
         type: event.type,
         actor_handle: event.actor_handle,
+        ...(resolvedSenderId !== null
+          ? { sender_actor_id: resolvedSenderId }
+          : {}),
+        ...(inferredThreadId !== null ? { thread_id: inferredThreadId } : {}),
         target_actor_ids:
           params.targetActorIds !== undefined && params.targetActorIds !== null
             ? Object.freeze([...params.targetActorIds])
@@ -311,9 +627,12 @@ export class PlatformEventHub {
   private publishLocal<T>(params: {
     readonly type: PlatformEventType;
     readonly actorHandle?: string | null;
+    readonly senderActorId?: string | null;
+    readonly threadId?: string | null;
     readonly targetActorIds?: readonly string[] | null;
     readonly payload: T;
     readonly timestamp?: string;
+    readonly transformForSubscriber?: (actorId: string) => T | null;
   }): PlatformRealtimeEvent<T> {
     const seq = this.nextSeq++;
     const event: PlatformRealtimeEvent<T> = Object.freeze({
@@ -329,14 +648,35 @@ export class PlatformEventHub {
       params.targetActorIds !== undefined && params.targetActorIds !== null
         ? new Set(params.targetActorIds)
         : null;
+    const senderActorId = this.resolveSenderActorId(
+      params.senderActorId,
+      params.actorHandle,
+    );
+    const threadId = this.inferThreadId(
+      params.type,
+      params.payload,
+      params.threadId,
+    );
 
-    this.history.push({ event, targetActorIds: targetSet });
+    const stored: StoredRealtimeEvent = {
+      event,
+      targetActorIds: targetSet,
+      senderActorId,
+      threadId,
+      ...(params.transformForSubscriber
+        ? { transformForSubscriber: params.transformForSubscriber }
+        : {}),
+    };
+
+    this.history.push(stored);
     if (this.history.length > this.maxHistorySize) {
       this.history.shift();
     }
 
-    // Pre-serialize the SSE frame once per publish instead of once per subscriber
-    const preformattedFrame = formatSseFrame(event);
+    // Pre-serialize default SSE frame once when no per-subscriber transform is needed
+    const preformattedFrame = stored.transformForSubscriber
+      ? ""
+      : formatSseFrame(event);
     const matchedSubscribers: SubscriberEntry[] = [];
     for (const sub of this.subscribers.values()) {
       if (targetSet !== null && !targetSet.has(sub.actorId)) {
@@ -349,44 +689,31 @@ export class PlatformEventHub {
       return event;
     }
 
-    const deliverEntry = (sub: SubscriberEntry): void => {
-      if (this.closed || !this.subscribers.has(sub.subscriberId)) {
-        return;
-      }
-      try {
-        sub.listener(event, preformattedFrame);
-      } catch {
-        // Isolate misbehaving listener from the fanout loop
-      }
-    };
-
-    if (this.subscribers.size <= SSE_FANOUT_SYNC_THRESHOLD) {
+    // Strict FIFO ordering: deliver synchronously only when queue is empty and subscriber count is small;
+    // otherwise enqueue onto the single FIFO dispatch queue so Event N finishes across all subscribers
+    // before Event N+1 starts.
+    if (
+      this.dispatchQueue.length === 0 &&
+      this.subscribers.size <= SSE_FANOUT_SYNC_THRESHOLD
+    ) {
       for (const sub of matchedSubscribers) {
-        deliverEntry(sub);
+        this.deliverStoredToSubscriber(stored, preformattedFrame, sub);
       }
       return event;
     }
 
-    let cursor = 0;
-    const drainBatch = (): void => {
-      if (this.closed) {
-        return;
-      }
-      const end = Math.min(
-        cursor + SSE_FANOUT_BATCH_SIZE,
-        matchedSubscribers.length,
-      );
-      for (; cursor < end; cursor += 1) {
-        const sub = matchedSubscribers[cursor];
-        if (sub) {
-          deliverEntry(sub);
-        }
-      }
-      if (cursor < matchedSubscribers.length && !this.closed) {
-        setImmediate(drainBatch);
-      }
-    };
-    setImmediate(drainBatch);
+    this.dispatchQueue.push({
+      stored,
+      preformattedFrame,
+      matchedSubscribers,
+      cursor: 0,
+    });
+    if (!this.dispatchScheduled && !this.closed) {
+      this.dispatchScheduled = true;
+      setImmediate(() => {
+        this.drainDispatchQueue();
+      });
+    }
 
     return event;
   }
@@ -394,43 +721,154 @@ export class PlatformEventHub {
   subscribe(
     actorId: string,
     listener: (event: PlatformRealtimeEvent) => void,
+    options?: {
+      readonly sessionToken?: string | null;
+      readonly onEvict?: () => void;
+    },
   ): () => void {
-    return this.subscribeWithFrame(actorId, (event) => {
-      listener(event);
-    });
+    return this.subscribeWithFrame(
+      actorId,
+      (event) => {
+        listener(event);
+      },
+      options,
+    );
+  }
+
+  private assertCanAcceptSubscriber(actorId: string): void {
+    if (this.subscribers.size >= this.maxSubscribersTotal) {
+      throw new SseSubscriberLimitError("global", this.maxSubscribersTotal);
+    }
+    const actorSubs = this.subscriberIdsByActor.get(actorId);
+    if (actorSubs && actorSubs.size >= this.maxSubscribersPerActor) {
+      throw new SseSubscriberLimitError("actor", this.maxSubscribersPerActor);
+    }
+  }
+
+  private removeSubscriberById(subscriberId: string): boolean {
+    const existing = this.subscribers.get(subscriberId);
+    if (!existing) {
+      return false;
+    }
+    this.subscribers.delete(subscriberId);
+    const actorSubs = this.subscriberIdsByActor.get(existing.actorId);
+    if (actorSubs) {
+      actorSubs.delete(subscriberId);
+      if (actorSubs.size === 0) {
+        this.subscriberIdsByActor.delete(existing.actorId);
+      }
+    }
+    return true;
   }
 
   private subscribeWithFrame(
     actorId: string,
     listener: (event: PlatformRealtimeEvent, preformattedFrame: string) => void,
+    options?: {
+      readonly sessionToken?: string | null;
+      readonly onEvict?: () => void;
+    },
   ): () => void {
+    this.assertCanAcceptSubscriber(actorId);
     const subscriberId = `sub_${randomUUID()}`;
+    const trimmedSessionToken = options?.sessionToken?.trim() || null;
     this.subscribers.set(subscriberId, {
       subscriberId,
       actorId,
+      sessionToken: trimmedSessionToken,
       listener,
+      ...(options?.onEvict ? { onEvict: options.onEvict } : {}),
     });
+    let actorSubs = this.subscriberIdsByActor.get(actorId);
+    if (!actorSubs) {
+      actorSubs = new Set<string>();
+      this.subscriberIdsByActor.set(actorId, actorSubs);
+    }
+    actorSubs.add(subscriberId);
     return () => {
-      this.subscribers.delete(subscriberId);
+      this.removeSubscriberById(subscriberId);
     };
+  }
+
+  evictSubscribersBySessionToken(sessionToken: string): number {
+    const trimmed = sessionToken.trim();
+    if (trimmed.length === 0) {
+      return 0;
+    }
+    let evicted = 0;
+    for (const sub of [...this.subscribers.values()]) {
+      if (sub.sessionToken === trimmed) {
+        this.removeSubscriberById(sub.subscriberId);
+        evicted += 1;
+        try {
+          sub.onEvict?.();
+        } catch {
+          // Isolate eviction cleanup errors
+        }
+      }
+    }
+    return evicted;
+  }
+
+  evictSubscribersForActor(actorId: string): number {
+    let evicted = 0;
+    for (const sub of [...this.subscribers.values()]) {
+      if (sub.actorId === actorId) {
+        this.removeSubscriberById(sub.subscriberId);
+        evicted += 1;
+        try {
+          sub.onEvict?.();
+        } catch {
+          // Isolate eviction cleanup errors
+        }
+      }
+    }
+    return evicted;
+  }
+
+  evictSubscribersForActorExceptSession(
+    actorId: string,
+    keepSessionToken: string | null,
+  ): number {
+    const keepTrimmed = keepSessionToken?.trim() || null;
+    let evicted = 0;
+    for (const sub of [...this.subscribers.values()]) {
+      if (
+        sub.actorId === actorId &&
+        (keepTrimmed === null || sub.sessionToken !== keepTrimmed)
+      ) {
+        this.removeSubscriberById(sub.subscriberId);
+        evicted += 1;
+        try {
+          sub.onEvict?.();
+        } catch {
+          // Isolate eviction cleanup errors
+        }
+      }
+    }
+    return evicted;
   }
 
   getEventsSince(
     sinceSeq: number,
     actorId: string,
+    accessChecks?: PlatformEventAccessChecks,
   ): readonly PlatformRealtimeEvent[] {
     const out: PlatformRealtimeEvent[] = [];
     for (const entry of this.history) {
       if (entry.event.seq <= sinceSeq) {
         continue;
       }
-      if (
-        entry.targetActorIds !== null &&
-        !entry.targetActorIds.has(actorId)
-      ) {
+      const resolved = this.resolveDeliveryForActor(
+        entry,
+        actorId,
+        null,
+        accessChecks,
+      );
+      if (!resolved) {
         continue;
       }
-      out.push(entry.event);
+      out.push(resolved.event);
     }
     return Object.freeze(out);
   }
@@ -441,6 +879,20 @@ export class PlatformEventHub {
 
   getSubscriberCount(): number {
     return this.subscribers.size;
+  }
+
+  getActorSubscriberCount(actorId: string): number {
+    return this.subscriberIdsByActor.get(actorId)?.size ?? 0;
+  }
+
+  getSubscriberLimits(): {
+    readonly maxSubscribersTotal: number;
+    readonly maxSubscribersPerActor: number;
+  } {
+    return Object.freeze({
+      maxSubscribersTotal: this.maxSubscribersTotal,
+      maxSubscribersPerActor: this.maxSubscribersPerActor,
+    });
   }
 
   setTyping(params: {
@@ -471,6 +923,8 @@ export class PlatformEventHub {
       this.publish({
         type: "im.typing",
         actorHandle: params.handle,
+        senderActorId: params.actorId,
+        threadId: params.threadId,
         targetActorIds: params.memberActorIds,
         payload: stopped,
       });
@@ -491,6 +945,8 @@ export class PlatformEventHub {
         this.publish({
           type: "im.typing",
           actorHandle: params.handle,
+          senderActorId: params.actorId,
+          threadId: params.threadId,
           targetActorIds: params.memberActorIds,
           payload: Object.freeze({
             thread_id: params.threadId,
@@ -525,6 +981,8 @@ export class PlatformEventHub {
     this.publish({
       type: "im.typing",
       actorHandle: params.handle,
+      senderActorId: params.actorId,
+      threadId: params.threadId,
       targetActorIds: params.memberActorIds,
       payload: active,
     });
@@ -543,6 +1001,8 @@ export class PlatformEventHub {
       this.publish({
         type: "im.typing",
         actorHandle: existing.handle,
+        senderActorId: existing.actorId,
+        threadId: existing.threadId,
         targetActorIds: existing.memberActorIds,
         payload: Object.freeze({
           thread_id: existing.threadId,
@@ -555,8 +1015,13 @@ export class PlatformEventHub {
     }
   }
 
-  getActiveTypers(threadId: string): readonly ActiveTyperView[] {
+  getActiveTypers(
+    threadId: string,
+    viewerActorId?: string | null,
+    isBlockedBetween?: (actorA: string, actorB: string) => boolean,
+  ): readonly ActiveTyperView[] {
     const nowMs = Date.now();
+    const blockChecker = isBlockedBetween ?? this.isBlockedBetween;
     const active: ActiveTyperView[] = [];
     for (const [key, entry] of this.typingEntries.entries()) {
       if (entry.expiresAtMs <= nowMs) {
@@ -565,6 +1030,14 @@ export class PlatformEventHub {
         continue;
       }
       if (entry.threadId === threadId) {
+        if (
+          viewerActorId &&
+          blockChecker &&
+          entry.actorId !== viewerActorId &&
+          blockChecker(viewerActorId, entry.actorId)
+        ) {
+          continue;
+        }
         active.push(
           Object.freeze({
             thread_id: entry.threadId,
@@ -589,8 +1062,32 @@ export class PlatformEventHub {
     readonly actorHandle: string;
     readonly sinceSeq?: number;
     readonly lastEpoch?: string | null;
+    readonly sessionToken?: string | null;
+    readonly isSessionStillValid?: () => boolean;
+    readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
+    readonly resolveActorIdByHandle?: (handle: string) => string | null;
+    readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
   }): () => void {
-    const { res, actorId, actorHandle, sinceSeq, lastEpoch } = params;
+    const {
+      res,
+      actorId,
+      actorHandle,
+      sinceSeq,
+      lastEpoch,
+      sessionToken,
+      isSessionStillValid,
+      isBlockedBetween,
+      resolveActorIdByHandle,
+      canAccessThread,
+    } = params;
+    const accessChecks: PlatformEventAccessChecks = {
+      ...(isBlockedBetween !== undefined ? { isBlockedBetween } : {}),
+      ...(resolveActorIdByHandle !== undefined
+        ? { resolveActorIdByHandle }
+        : {}),
+      ...(canAccessThread !== undefined ? { canAccessThread } : {}),
+    };
+    this.assertCanAcceptSubscriber(actorId);
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -602,13 +1099,22 @@ export class PlatformEventHub {
     let cleaned = false;
     let unsubscribe = (): void => {};
     let writeKeepalive = (): void => {};
-    let consecutiveDrops = 0;
+    let flushPending = (): void => {};
+    const pendingChunks: string[] = [];
+    let pendingBytes = 0;
+    let waitingForDrain = false;
 
     const cleanup = (): void => {
       if (cleaned) {
         return;
       }
       cleaned = true;
+      pendingChunks.length = 0;
+      pendingBytes = 0;
+      waitingForDrain = false;
+      if (typeof res.off === "function") {
+        res.off("drain", flushPending);
+      }
       this.sseKeepaliveWriters.delete(writeKeepalive);
       this.stopSharedHeartbeatIfIdle();
       unsubscribe();
@@ -622,22 +1128,78 @@ export class PlatformEventHub {
       }
     };
 
-    const writeSafe = (chunk: string): void => {
-      if (cleaned || res.writableEnded || res.destroyed) {
+    const isSessionRevoked = (): boolean => {
+      if (!isSessionStillValid) {
+        return false;
+      }
+      try {
+        return !isSessionStillValid();
+      } catch {
+        return true;
+      }
+    };
+
+    flushPending = (): void => {
+      waitingForDrain = false;
+      if (cleaned || res.writableEnded || res.destroyed || isSessionRevoked()) {
         cleanup();
         return;
       }
-      if (res.writableNeedDrain) {
-        consecutiveDrops += 1;
-        this.droppedSlowTotal += 1;
-        if (consecutiveDrops >= SSE_MAX_CONSECUTIVE_DROPS) {
-          cleanup();
+      while (pendingChunks.length > 0) {
+        if (res.writableNeedDrain) {
+          waitingForDrain = true;
+          return;
         }
+        const next = pendingChunks.shift();
+        if (next === undefined) {
+          break;
+        }
+        pendingBytes -= Buffer.byteLength(next, "utf8");
+        try {
+          const ok = res.write(next);
+          if (!ok || res.writableNeedDrain) {
+            waitingForDrain = true;
+            return;
+          }
+        } catch {
+          cleanup();
+          return;
+        }
+      }
+    };
+
+    if (typeof res.on === "function") {
+      res.on("drain", flushPending);
+    }
+
+    const writeSafe = (chunk: string, isKeepalive = false): void => {
+      if (cleaned || res.writableEnded || res.destroyed || isSessionRevoked()) {
+        cleanup();
         return;
       }
-      consecutiveDrops = 0;
+      if (waitingForDrain || res.writableNeedDrain || pendingChunks.length > 0) {
+        if (isKeepalive) {
+          return;
+        }
+        const chunkBytes = Buffer.byteLength(chunk, "utf8");
+        if (
+          pendingChunks.length + 1 > SSE_MAX_PENDING_FRAMES ||
+          pendingBytes + chunkBytes > SSE_MAX_PENDING_BYTES
+        ) {
+          this.droppedSlowTotal += 1;
+          cleanup();
+          return;
+        }
+        pendingChunks.push(chunk);
+        pendingBytes += chunkBytes;
+        waitingForDrain = true;
+        return;
+      }
       try {
-        res.write(chunk);
+        const ok = res.write(chunk);
+        if (!ok || res.writableNeedDrain) {
+          waitingForDrain = true;
+        }
       } catch {
         cleanup();
       }
@@ -650,7 +1212,11 @@ export class PlatformEventHub {
 
     const missedEvents =
       negotiation.requestedSinceSeq !== null && !negotiation.resetRequired
-        ? this.getEventsSince(negotiation.requestedSinceSeq, actorId)
+        ? this.getEventsSince(
+            negotiation.requestedSinceSeq,
+            actorId,
+            accessChecks,
+          )
         : [];
 
     const welcomeEvent: PlatformRealtimeEvent = Object.freeze({
@@ -672,7 +1238,14 @@ export class PlatformEventHub {
     writeSafe(formatSseFrame(welcomeEvent, { omitId: missedEvents.length > 0 }));
 
     for (const missed of missedEvents) {
+      if (cleaned) {
+        break;
+      }
       writeSafe(formatSseFrame(missed));
+    }
+
+    if (cleaned) {
+      return cleanup;
     }
 
     unsubscribe = this.subscribeWithFrame(
@@ -680,10 +1253,14 @@ export class PlatformEventHub {
       (_event, preformattedFrame) => {
         writeSafe(preformattedFrame);
       },
+      {
+        sessionToken: sessionToken ?? null,
+        onEvict: cleanup,
+      },
     );
 
     writeKeepalive = (): void => {
-      writeSafe(": keepalive\n\n");
+      writeSafe(": keepalive\n\n", true);
     };
     this.sseKeepaliveWriters.add(writeKeepalive);
     this.ensureSharedHeartbeatRunning();
@@ -694,6 +1271,8 @@ export class PlatformEventHub {
 
   close(): void {
     this.closed = true;
+    this.dispatchQueue.length = 0;
+    this.dispatchScheduled = false;
     if (this.externalBusUnsubscribe !== null) {
       try {
         this.externalBusUnsubscribe();
@@ -716,5 +1295,6 @@ export class PlatformEventHub {
     }
     this.activeSseCleanups.clear();
     this.subscribers.clear();
+    this.subscriberIdsByActor.clear();
   }
 }

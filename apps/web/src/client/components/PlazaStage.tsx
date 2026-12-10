@@ -37,6 +37,7 @@ import type {
   UpdateCirclePatchInput,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
+import { attachModalFocusTrap } from "../ux-state.js";
 import { Avatar } from "./Avatar.js";
 import { CampSharePosterModal } from "./CampSharePosterModal.js";
 import { MarkdownBody } from "./MarkdownBody.js";
@@ -160,6 +161,7 @@ export function CreateCircleModal({
   const [stewardRules, setStewardRules] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -172,6 +174,11 @@ export function CreateCircleModal({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    return attachModalFocusTrap(dialogRef.current);
+  }, [open]);
 
   if (!open) return null;
 
@@ -216,6 +223,8 @@ export function CreateCircleModal({
       role="presentation"
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="bc-create-circle-modal bc-minimal-circle-modal"
         data-testid="create-circle-modal"
         role="dialog"
@@ -411,7 +420,10 @@ export interface PlazaStageProps {
   ) => Promise<void> | void;
   readonly onDeletePost?: (postId: string) => Promise<void> | void;
   readonly focusedPostId?: string | null;
+  readonly focusedPostStatus?: "idle" | "loading" | "not_found";
   readonly onClearFocusedPost?: () => void;
+  readonly searchQuery?: string;
+  readonly onSearchQueryChange?: (query: string) => void;
   readonly openPairingsSignal?: number;
   readonly onToggleCircleEssence?: (
     circleId: string,
@@ -482,7 +494,10 @@ export function PlazaStage({
   onUpdatePost,
   onDeletePost,
   focusedPostId = null,
+  focusedPostStatus = "idle",
   onClearFocusedPost,
+  searchQuery,
+  onSearchQueryChange,
   openPairingsSignal = 0,
   onToggleCircleEssence,
   onConnectCirclePairing,
@@ -508,7 +523,14 @@ export function PlazaStage({
   const [screeningQuestions, setScreeningQuestions] = useState<string>("");
   const [screeningRejectRules, setScreeningRejectRules] = useState<string>("");
   const [publishing, setPublishing] = useState(false);
-  const [plazaSearchQuery, setPlazaSearchQuery] = useState<string>("");
+  const [localPlazaSearchQuery, setLocalPlazaSearchQuery] =
+    useState<string>("");
+  const plazaSearchQuery =
+    searchQuery !== undefined ? searchQuery : localPlazaSearchQuery;
+  const updatePlazaSearchQuery = (nextVal: string): void => {
+    setLocalPlazaSearchQuery(nextVal);
+    onSearchQueryChange?.(nextVal);
+  };
   const [aiScreeningOnly, setAiScreeningOnly] = useState<boolean>(false);
 
   const [inquiringPostId, setInquiringPostId] = useState<string | null>(null);
@@ -612,24 +634,58 @@ export function PlazaStage({
     }
   }, [openPairingsSignal, selectedCircleId]);
 
+  const onLoadCommentsRef = useRef(onLoadComments);
+  const onClearFocusedPostRef = useRef(onClearFocusedPost);
+  onLoadCommentsRef.current = onLoadComments;
+  onClearFocusedPostRef.current = onClearFocusedPost;
+  const loadedFocusedPostIdRef = useRef<string | null>(null);
+  const scrolledFocusedPostIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!focusedPostId) return;
+    if (!focusedPostId) {
+      loadedFocusedPostIdRef.current = null;
+      scrolledFocusedPostIdRef.current = null;
+      return;
+    }
+    if (loadedFocusedPostIdRef.current === focusedPostId) {
+      return;
+    }
+    loadedFocusedPostIdRef.current = focusedPostId;
     setExpandedPostIds((prev) =>
       prev[focusedPostId] ? prev : { ...prev, [focusedPostId]: true },
     );
-    void onLoadComments(focusedPostId).catch(() => undefined);
-    const timer = window.setTimeout(() => {
-      const el = document.getElementById(`editorial-post-${focusedPostId}`);
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 120);
+    void onLoadCommentsRef.current(focusedPostId).catch(() => undefined);
+  }, [focusedPostId]);
+
+  useEffect(() => {
+    if (!focusedPostId) return undefined;
+    if (scrolledFocusedPostIdRef.current === focusedPostId) {
+      return undefined;
+    }
+    const targetEl =
+      typeof document !== "undefined"
+        ? document.getElementById(`editorial-post-${focusedPostId}`)
+        : null;
+    if (!targetEl && focusedPostStatus !== "not_found") {
+      return undefined;
+    }
+    scrolledFocusedPostIdRef.current = focusedPostId;
+    const scrollTimer = targetEl
+      ? window.setTimeout(() => {
+          const el = document.getElementById(`editorial-post-${focusedPostId}`);
+          el?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 120)
+      : null;
     const clearTimer = window.setTimeout(() => {
-      onClearFocusedPost?.();
+      onClearFocusedPostRef.current?.();
     }, 5000);
     return () => {
-      window.clearTimeout(timer);
+      if (scrollTimer !== null) {
+        window.clearTimeout(scrollTimer);
+      }
       window.clearTimeout(clearTimer);
     };
-  }, [focusedPostId, onLoadComments, onClearFocusedPost]);
+  }, [focusedPostId, focusedPostStatus, posts, circleDetail, selectedCircleId]);
 
   useEffect(() => {
     if (!openMenuPostId && !headerMoreOpen && !stewardPopoverOpen) return;
@@ -1024,6 +1080,9 @@ export function PlazaStage({
     );
     const isFocusedDeepLink = focusedPostId === post.post_id;
     const isEssence = Boolean(post.distribution?.is_circle_essence);
+    const isStewardFiltered =
+      post.distribution?.steward_status === "steward_filtered" ||
+      post.distribution?.circle_admission === "steward_filtered";
     const isMenuOpen = openMenuPostId === post.post_id;
 
     const heartReaction = post.reactions.find((r) => r.emoji === "❤️");
@@ -1060,8 +1119,17 @@ export function PlazaStage({
         data-testid={`plaza-post-${post.post_id}`}
       >
         <header className="bc-minimal-post-header">
-          <div
+          <button
+            type="button"
             className="bc-minimal-post-author"
+            style={{
+              background: "transparent",
+              border: 0,
+              padding: 0,
+              font: "inherit",
+              textAlign: "left",
+            }}
+            aria-label={`查看 ${post.author.display_name} (@${post.author.handle}) 的个人资料`}
             onClick={() => onOpenProfile(post.author.handle)}
           >
             <Avatar
@@ -1089,9 +1157,27 @@ export function PlazaStage({
                 已编辑
               </span>
             ) : null}
-          </div>
+          </button>
 
           <div className="bc-minimal-post-header-right">
+            {isStewardFiltered ? (
+              <span
+                className="bc-modality-badge alert"
+                data-testid={`post-steward-filtered-badge-${post.post_id}`}
+                title={
+                  post.distribution?.steward_reason_zh ??
+                  "该动态未通过圈子守圈规则，当前仅自己可见，修改内容后将重新判定"
+                }
+                style={{
+                  background: "rgba(245, 158, 11, 0.16)",
+                  color: "var(--accent-amber, #d97706)",
+                  border: "1px solid rgba(245, 158, 11, 0.42)",
+                  fontWeight: 700,
+                }}
+              >
+                守圈待调整 · 仅自己可见
+              </span>
+            ) : null}
             {post.channel ? (
               <span
                 className="bc-minimal-circle-chip"
@@ -1278,6 +1364,49 @@ export function PlazaStage({
             </div>
           </div>
         </header>
+
+        {isStewardFiltered && isOwnPost && editingPostId !== post.post_id ? (
+          <div
+            data-testid={`post-steward-filtered-notice-${post.post_id}`}
+            role="status"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              padding: "8px 11px",
+              marginBottom: 8,
+              borderRadius: 9,
+              background: "rgba(245, 158, 11, 0.1)",
+              border: "1px solid rgba(245, 158, 11, 0.35)",
+              fontSize: "12.5px",
+              color: "var(--text-primary)",
+            }}
+          >
+            <span>
+              {post.distribution?.steward_reason_zh
+                ? `守圈提示：${post.distribution.steward_reason_zh}（当前仅自己可见）`
+                : "动态已被守圈规则拦截（仅自己可见），请根据提示调整内容"}
+            </span>
+            {onUpdatePost ? (
+              <button
+                type="button"
+                className="bc-btn sm"
+                data-testid={`steward-adjust-post-btn-${post.post_id}`}
+                onClick={() => {
+                  setConfirmDeletePostId(null);
+                  setEditingPostId(post.post_id);
+                  setEditPostTitle(post.title);
+                  setEditPostBody(post.body);
+                  setEditPostTags(post.tags.join(", "));
+                }}
+              >
+                调整内容
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         {confirmDeletePostId === post.post_id && canDeletePost ? (
           <div
@@ -1569,20 +1698,43 @@ export function PlazaStage({
                     className="bc-minimal-comment-item"
                     style={{ paddingLeft: cmt.parent_comment_id ? 22 : 0 }}
                   >
-                    <Avatar
-                      hue={cmt.author.avatar_hue}
-                      emoji={cmt.author.avatar_emoji}
-                      label={cmt.author.display_name}
-                      size={24}
-                      kind={cmt.author.kind}
-                      villager={null}
+                    <button
+                      type="button"
+                      aria-label={`查看 ${cmt.author.display_name} (@${cmt.author.handle}) 的个人资料`}
                       onClick={() => onOpenProfile(cmt.author.handle)}
-                    />
+                      style={{
+                        background: "transparent",
+                        border: 0,
+                        padding: 0,
+                        cursor: "pointer",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Avatar
+                        hue={cmt.author.avatar_hue}
+                        emoji={cmt.author.avatar_emoji}
+                        label={cmt.author.display_name}
+                        size={24}
+                        kind={cmt.author.kind}
+                        villager={null}
+                      />
+                    </button>
                     <div className="bc-minimal-comment-content">
                       <div className="bc-minimal-comment-meta">
-                        <span className="bc-minimal-comment-name">
+                        <button
+                          type="button"
+                          className="bc-minimal-comment-name"
+                          onClick={() => onOpenProfile(cmt.author.handle)}
+                          style={{
+                            background: "transparent",
+                            border: 0,
+                            padding: 0,
+                            font: "inherit",
+                            cursor: "pointer",
+                          }}
+                        >
                           {cmt.author.display_name}
-                        </span>
+                        </button>
                         <button
                           type="button"
                           className="bc-minimal-reply-btn"
@@ -1744,14 +1896,19 @@ export function PlazaStage({
         (isCircleFounder || activeCircle.my_role === "moderator"),
     );
 
-    const rawStreamPosts = circleDetail?.stream_posts ?? [];
+    const verifiedCircleDetail =
+      circleDetail && circleDetail.circle.circle_id === selectedCircleId
+        ? circleDetail
+        : null;
+    const rawStreamPosts = verifiedCircleDetail?.stream_posts ?? [];
     const circleStreamPosts = rawStreamPosts.filter(
       (p) => !isPostDismissed(p.post_id),
     );
-    const essencePosts = (circleDetail?.essence_posts ?? []).filter(
+    const essencePosts = (verifiedCircleDetail?.essence_posts ?? []).filter(
       (p) => !isPostDismissed(p.post_id),
     );
-    const pairings: readonly CirclePairingView[] = circleDetail?.pairings ?? [];
+    const pairings: readonly CirclePairingView[] =
+      verifiedCircleDetail?.pairings ?? [];
     const essenceCount = activeCircle?.essence_count ?? essencePosts.length;
 
     return (
@@ -2029,8 +2186,11 @@ export function PlazaStage({
                       className="bc-minimal-post-list"
                       data-testid="plaza-feed-list"
                     >
-                      {circleLoading && circleStreamPosts.length === 0 ? (
-                        <div className="bc-minimal-empty">加载中…</div>
+                      {(!verifiedCircleDetail || circleLoading) &&
+                      circleStreamPosts.length === 0 ? (
+                        <div className="bc-minimal-empty">
+                          {circleLoading ? "加载中…" : "暂无动态，发布第一条信息吧。"}
+                        </div>
                       ) : circleStreamPosts.length === 0 ? (
                         <div className="bc-minimal-empty">
                           暂无动态，发布第一条信息吧。
@@ -2215,12 +2375,12 @@ export function PlazaStage({
 
   // ─── Mode A: Minimalist Discovery Feed (`发现`) ──────────────────────────
   const normalizedPlazaSearch = plazaSearchQuery.trim().toLowerCase();
-  const filteredPublicPosts = (
-    savedOnly ? posts.filter((p) => p.bookmarked_by_me) : posts
-  )
-    .filter((p) => !isPostDismissed(p.post_id))
-    .filter((p) => (!aiScreeningOnly ? true : Boolean(p.screening?.enabled)))
+  const filteredPublicPosts = posts
     .filter((p) => {
+      if (focusedPostId && p.post_id === focusedPostId) return true;
+      if (savedOnly && !p.bookmarked_by_me) return false;
+      if (isPostDismissed(p.post_id)) return false;
+      if (aiScreeningOnly && !p.screening?.enabled) return false;
       if (!normalizedPlazaSearch) return true;
       const haystack = [
         p.title,
@@ -2273,14 +2433,14 @@ export function PlazaStage({
                 placeholder="搜索动态、圈子或关键词…"
                 aria-label="搜索广场动态"
                 value={plazaSearchQuery}
-                onChange={(e) => setPlazaSearchQuery(e.target.value)}
+                onChange={(e) => updatePlazaSearchQuery(e.target.value)}
               />
               {plazaSearchQuery ? (
                 <button
                   type="button"
                   className="bc-plaza-search-clear"
                   aria-label="清空搜索"
-                  onClick={() => setPlazaSearchQuery("")}
+                  onClick={() => updatePlazaSearchQuery("")}
                 >
                   <X size={12} />
                 </button>
@@ -2395,6 +2555,16 @@ export function PlazaStage({
         <div className="bc-minimal-plaza-container">
           {renderMinimalComposer()}
 
+          {focusedPostId && focusedPostStatus === "not_found" ? (
+            <div
+              className="bc-minimal-empty"
+              data-testid="plaza-focused-post-missing"
+              role="status"
+            >
+              未能定位目标动态：该动态可能已被删除或当前不可见。
+            </div>
+          ) : null}
+
           <div className="bc-minimal-post-list" data-testid="plaza-feed-list">
             {filteredPublicPosts.length === 0 ? (
               <div className="bc-minimal-empty">
@@ -2417,19 +2587,17 @@ export function PlazaStage({
             )}
           </div>
 
-          {!savedOnly && filteredPublicPosts.length > 0 && onRefreshFeed ? (
+          {feedHasMore && onRefreshFeed ? (
             <div className="bc-minimal-feed-more">
-              {feedHasMore ? (
-                <button
-                  type="button"
-                  className="bc-minimal-more-btn"
-                  data-testid="plaza-load-more-btn"
-                  disabled={feedRefreshing}
-                  onClick={() => void onRefreshFeed("load_more")}
-                >
-                  {feedRefreshing ? "加载中…" : "加载更多"}
-                </button>
-              ) : null}
+              <button
+                type="button"
+                className="bc-minimal-more-btn"
+                data-testid="plaza-load-more-btn"
+                disabled={feedRefreshing}
+                onClick={() => void onRefreshFeed("load_more")}
+              >
+                {feedRefreshing ? "加载中…" : "加载更多"}
+              </button>
             </div>
           ) : null}
         </div>

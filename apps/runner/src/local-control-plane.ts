@@ -91,6 +91,7 @@ export interface DisconnectDeviceResult {
 }
 
 export type RunnerEmergencyStopHook = (reason: string) => unknown;
+export type RunnerDisconnectHook = (deviceId: string | null) => unknown;
 
 export interface RunnerLocalControlPlaneOptions {
   readonly ledger: RunnerPersistentLedger;
@@ -101,6 +102,7 @@ export interface RunnerLocalControlPlaneOptions {
   readonly last_cloud_heartbeat_at?: string | null;
   readonly allowed_origins?: readonly string[];
   readonly onEmergencyStop?: RunnerEmergencyStopHook;
+  readonly onDisconnect?: RunnerDisconnectHook;
 }
 
 export interface StartLoopbackServerOptions {
@@ -159,10 +161,47 @@ export interface StandaloneRunnerBundleSpec {
   readonly binary_entrypoint: string;
 }
 
+const MINIMAL_SUPERVISOR_ENV_ALLOWLIST: readonly string[] = Object.freeze([
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TZ",
+  "SYSTEMROOT",
+  "WINDIR",
+]);
+
+function buildMinimalSupervisorEnv(
+  extraEnv?: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of MINIMAL_SUPERVISOR_ENV_ALLOWLIST) {
+    const val = process.env[key];
+    if (typeof val === "string") {
+      env[key] = val;
+    }
+  }
+  if (extraEnv) {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (typeof val === "string") {
+        env[key] = val;
+      }
+    }
+  }
+  return env;
+}
+
 interface ManagedSubprocessRecord {
   readonly snapshot: ActiveLocalExecutionSnapshot;
   readonly child: ChildProcess;
-  exited: boolean;
+  leaderExited: boolean;
 }
 
 function getErrorCode(err: unknown): string | undefined {
@@ -313,9 +352,28 @@ export class SubprocessGroupSupervisor {
     ManagedSubprocessRecord
   >();
 
+  private isRecordGroupAlive(record: ManagedSubprocessRecord): boolean {
+    if (!record.leaderExited) {
+      return true;
+    }
+    if (process.platform === "win32") {
+      return isProcessAliveById(record.snapshot.pid);
+    }
+    return isProcessAliveById(-record.snapshot.pgid);
+  }
+
+  private pruneExitedGroups(): void {
+    for (const [attemptId, record] of this.activeExecutions.entries()) {
+      if (record.leaderExited && !this.isRecordGroupAlive(record)) {
+        this.activeExecutions.delete(attemptId);
+      }
+    }
+  }
+
   spawnManagedSubprocess(
     params: SpawnManagedSubprocessParams,
   ): ActiveLocalExecutionSnapshot {
+    this.pruneExitedGroups();
     if (this.activeExecutions.has(params.attempt_id)) {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -325,11 +383,12 @@ export class SubprocessGroupSupervisor {
     }
 
     const isPosix = process.platform !== "win32";
+    // Strict minimal allowlist env (`r07_b` #1): NEVER inherit raw host `process.env` secrets!
     const child = spawn(params.command, [...params.args], {
       cwd: params.workspace_dir,
       detached: isPosix,
       stdio: "ignore",
-      env: params.env ? { ...process.env, ...params.env } : process.env,
+      env: buildMinimalSupervisorEnv(params.env),
     });
 
     const pid = child.pid;
@@ -355,28 +414,32 @@ export class SubprocessGroupSupervisor {
     const record: ManagedSubprocessRecord = {
       snapshot,
       child,
-      exited: false,
+      leaderExited: false,
     };
 
     this.activeExecutions.set(params.attempt_id, record);
 
-    const cleanup = (): void => {
-      record.exited = true;
-      const current = this.activeExecutions.get(params.attempt_id);
-      if (current === record) {
-        this.activeExecutions.delete(params.attempt_id);
+    const onLeaderExit = (): void => {
+      record.leaderExited = true;
+      // Keep tracking the `-pgid` process group if any descendants remain alive (`r07_b` #3)!
+      if (!this.isRecordGroupAlive(record)) {
+        const current = this.activeExecutions.get(params.attempt_id);
+        if (current === record) {
+          this.activeExecutions.delete(params.attempt_id);
+        }
       }
     };
 
-    child.once("exit", cleanup);
-    child.once("error", cleanup);
+    child.once("exit", onLeaderExit);
+    child.once("error", onLeaderExit);
 
     return snapshot;
   }
 
   listActiveExecutions(): readonly ActiveLocalExecutionSnapshot[] {
+    this.pruneExitedGroups();
     const snapshots = [...this.activeExecutions.values()]
-      .filter((r) => !r.exited)
+      .filter((r) => this.isRecordGroupAlive(r))
       .map((r) => r.snapshot)
       .sort((a, b) => a.started_at.localeCompare(b.started_at));
     return Object.freeze(snapshots);
@@ -385,8 +448,9 @@ export class SubprocessGroupSupervisor {
   getActiveExecution(
     attemptId: string,
   ): ActiveLocalExecutionSnapshot | undefined {
+    this.pruneExitedGroups();
     const record = this.activeExecutions.get(attemptId);
-    if (!record || record.exited) {
+    if (!record || !this.isRecordGroupAlive(record)) {
       return undefined;
     }
     return record.snapshot;
@@ -409,7 +473,10 @@ export class SubprocessGroupSupervisor {
       options?.maxTimeoutMs ?? DEFAULT_MAX_STOP_TIMEOUT_MS,
     );
 
-    const targets = [...this.activeExecutions.values()].map((r) => r.snapshot);
+    this.pruneExitedGroups();
+    const targets = [...this.activeExecutions.values()]
+      .filter((r) => this.isRecordGroupAlive(r))
+      .map((r) => r.snapshot);
     this.activeExecutions.clear();
 
     if (targets.length === 0) {
@@ -497,6 +564,7 @@ export class RunnerLocalControlPlane {
   private readonly recentUploadedFiles: string[] = [];
   private readonly defaultAllowedOrigins: ReadonlySet<string>;
   private readonly emergencyStopHooks = new Set<RunnerEmergencyStopHook>();
+  private readonly disconnectHooks = new Set<RunnerDisconnectHook>();
   private readonly dispatchMetaByAttempt = new Map<
     string,
     LocalDispatchRecord
@@ -518,6 +586,9 @@ export class RunnerLocalControlPlane {
     if (options.onEmergencyStop) {
       this.emergencyStopHooks.add(options.onEmergencyStop);
     }
+    if (options.onDisconnect) {
+      this.disconnectHooks.add(options.onDisconnect);
+    }
   }
 
   /**
@@ -528,6 +599,17 @@ export class RunnerLocalControlPlane {
     this.emergencyStopHooks.add(hook);
     return () => {
       this.emergencyStopHooks.delete(hook);
+    };
+  }
+
+  /**
+   * Registers a disconnect/revocation hook invoked during `disconnectAndRevokeDevice()`
+   * to stop job claiming, delete persisted local credentials, and revoke the server credential.
+   */
+  registerDisconnectHook(hook: RunnerDisconnectHook): () => void {
+    this.disconnectHooks.add(hook);
+    return () => {
+      this.disconnectHooks.delete(hook);
     };
   }
 
@@ -713,11 +795,34 @@ export class RunnerLocalControlPlane {
   }
 
   async disconnectAndRevokeDevice(): Promise<DisconnectDeviceResult> {
-    const stopOutcome = await this.triggerEmergencyStop("device_disconnected");
+    const previousDeviceId = this.deviceId;
+    // Mark disconnected BEFORE stopping so no new dispatches/claims can sneak in (`r07_a` #7)
     this.disconnected = true;
     this.pausedLocally = false;
     this.deviceId = null;
+
+    const stopOutcome = await this.triggerEmergencyStop("device_disconnected");
     this.dispatchMetaByAttempt.clear();
+
+    const disconnectPromises: Promise<unknown>[] = [];
+    for (const hook of this.disconnectHooks) {
+      try {
+        const res = hook(previousDeviceId);
+        if (
+          res !== null &&
+          res !== undefined &&
+          typeof res === "object" &&
+          "then" in res
+        ) {
+          disconnectPromises.push(Promise.resolve(res));
+        }
+      } catch {
+        // Disconnect hook error must not block local disconnect completion
+      }
+    }
+    if (disconnectPromises.length > 0) {
+      await Promise.allSettled(disconnectPromises);
+    }
 
     return Object.freeze({
       connection_state: "disconnected",

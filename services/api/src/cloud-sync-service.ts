@@ -5,6 +5,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   API_ERROR_CODES,
   BotCampApiError,
+  type CircleMemberRole,
   type CircleMineralTone,
   type CircleSummaryView,
   type ConfigureSyncUpstreamRequest,
@@ -14,6 +15,7 @@ import {
   type SyncBotMemoryRuleKind,
   type SyncBotSlashCommandItem,
   type SyncCircleItem,
+  type SyncCircleMemberRole,
   type SyncCollabExecutionMode,
   type SyncCustomBotItem,
   type SyncDeletedBotMemoryRuleItem,
@@ -36,6 +38,12 @@ import {
   type SyncUpstreamState,
   type SyncWorkspaceTaskStatus,
 } from "@botcamp/contracts";
+import {
+  cleanBlacklistKeywords,
+  extractBlacklistFromRules,
+  mergeBlacklistKeywords,
+  resolveCircleCustomBlacklist,
+} from "./distribution-service.js";
 
 const VALID_MINERAL_TONES = new Set<CircleMineralTone>([
   "celadon",
@@ -91,13 +99,15 @@ const MAX_PULL_PAGES = 200;
 const MAX_PUSH_ARRAY_ITEMS = 500;
 const OUTBOUND_PUSH_CHUNK_SIZE = 200;
 const MAX_SYNC_UPLOAD_BYTES = 2 * 1024 * 1024;
-const MAX_OUTBOUND_CHUNK_ESTIMATED_BYTES = 3_500_000;
+const MAX_OUTBOUND_CHUNK_UTF8_BYTES = 3_200_000;
+const MAX_UPSTREAM_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_UPLOAD_TEXT_EXCERPT_BYTES = 4_000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 10 * 60_000;
 const SELF_LOOP_ERROR_MESSAGE = "不能将当前服务器自身绑定为上游云端服务器";
 const REMOTE_AUTH_EXPIRED_ERROR_MESSAGE =
   "远端凭证已失效（可能远端节点已重置），请重新登录绑定";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+export const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 
 const ISO_8601_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -112,10 +122,17 @@ export interface CloudSyncServiceHost {
   readonly createSyncedCircle: (params: {
     readonly creatorActorId: string;
     readonly item: SyncCircleItem;
+    readonly memberActorId?: string;
+    readonly memberRole?: CircleMemberRole;
+    readonly memberJoinedAt?: string;
+    readonly useStewardAsCreator?: boolean;
   }) => CircleSummaryView;
   readonly joinExistingCircle: (params: {
     readonly circleIdOrSlug: string;
     readonly actorId: string;
+    readonly role?: CircleMemberRole;
+    readonly joinedAt?: string;
+    readonly preserveCircleUpdatedAt?: boolean;
   }) => { readonly joined: boolean };
   readonly syncStewardBotPromptForCircle: (params: {
     readonly botActorId: string;
@@ -156,6 +173,7 @@ interface SyncUpstreamRow {
   readonly last_pushed_seq: number;
   readonly last_synced_at: string | null;
   readonly last_error: string | null;
+  readonly partial_sync_has_more?: number;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -191,6 +209,7 @@ interface SyncTombstoneRow {
 interface BookmarkSyncRow {
   readonly post_id: string;
   readonly created_at: string;
+  readonly author_handle?: string | null;
 }
 
 interface DeferredBookmarkSyncRow {
@@ -198,6 +217,8 @@ interface DeferredBookmarkSyncRow {
   readonly post_id: string;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly post_snapshot_json?: string | null;
+  readonly expected_author_handle?: string | null;
 }
 
 interface ActorSyncRow {
@@ -314,8 +335,13 @@ interface CircleSyncRow {
   readonly creator_actor_id: string;
   readonly steward_bot_actor_id: string | null;
   readonly steward_rules_zh: string;
+  readonly steward_blacklist_json?: string;
+  readonly steward_custom_blacklist_json?: string | null;
+  readonly synced_founder_handle?: string | null;
   readonly updated_at: string;
   readonly joined_at?: string;
+  readonly member_role?: string;
+  readonly founder_handle?: string | null;
 }
 
 interface ReadCursorSyncRow {
@@ -361,9 +387,17 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+const SYNC_HANDLE_REGEX = /^[a-z0-9_]{2,32}$/;
+const RESERVED_SYNC_HANDLES: ReadonlySet<string> = new Set([
+  "me",
+  "admin",
+  "system",
+  "all",
+]);
+
 function normalizeSyncHandle(raw: string): string | null {
   const cleaned = raw.trim().replace(/^@+/, "").toLowerCase();
-  if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(cleaned)) {
+  if (!SYNC_HANDLE_REGEX.test(cleaned)) {
     return null;
   }
   return cleaned;
@@ -822,10 +856,147 @@ function countBundleItems(bundle: SyncDeltaBundle): number {
   );
 }
 
+export function isSensitiveUploadFilename(filename: string): boolean {
+  const lower = filename.trim().toLowerCase();
+  if (lower.length === 0) {
+    return true;
+  }
+  if (
+    lower === ".env" ||
+    lower.startsWith(".env.") ||
+    lower.endsWith(".env") ||
+    lower === "id_rsa" ||
+    lower === "id_dsa" ||
+    lower === "id_ed25519" ||
+    lower === "id_ecdsa" ||
+    lower === ".npmrc" ||
+    lower === ".netrc" ||
+    lower === ".pypirc" ||
+    lower === "credentials.json" ||
+    lower === "secrets.json" ||
+    lower === "service-account.json" ||
+    lower === ".htpasswd"
+  ) {
+    return true;
+  }
+  if (
+    /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk)$/i.test(lower) ||
+    /^id_(?:rsa|ed25519|ecdsa|dsa)\./i.test(lower)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeUploadFilename(rawFilename: string): string {
+  const trimmed = rawFilename.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 160 ||
+    trimmed.includes("\0") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("..") ||
+    trimmed === "."
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid upload filename "${rawFilename}": must be a clean basename without path separators or traversal.`,
+    );
+  }
+  if (isSensitiveUploadFilename(trimmed)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Uploading sensitive secret or private-key file "${trimmed}" is blocked by security policy.`,
+    );
+  }
+  return trimmed;
+}
+
+export function decodeStrictBase64Payload(
+  rawBase64: string,
+  maxBytes: number,
+  fieldLabel: string,
+): Buffer {
+  const stripped = rawBase64.trim().replace(/\s+/g, "");
+  if (stripped.length === 0) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `${fieldLabel} must be a non-empty valid Base64 payload.`,
+    );
+  }
+  const maxBase64Len = Math.ceil((maxBytes * 4) / 3) + 4;
+  if (stripped.length > maxBase64Len) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `${fieldLabel} exceeds maximum ${String(maxBytes)} bytes size limit.`,
+    );
+  }
+  const hasPadding = stripped.includes("=");
+  let canonicalPadded: string;
+  if (hasPadding) {
+    if (
+      stripped.length % 4 !== 0 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)$/.test(
+        stripped,
+      )
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `${fieldLabel} has malformed Base64 padding or length.`,
+      );
+    }
+    canonicalPadded = stripped;
+  } else {
+    const rem = stripped.length % 4;
+    if (rem === 1 || !/^[A-Za-z0-9+/]+$/.test(stripped)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `${fieldLabel} must be a valid Base64 payload.`,
+      );
+    }
+    canonicalPadded =
+      rem === 0 ? stripped : `${stripped}${"=".repeat(4 - rem)}`;
+  }
+  const decoded = Buffer.from(canonicalPadded, "base64");
+  if (decoded.byteLength === 0) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `${fieldLabel} cannot be empty (0 bytes).`,
+    );
+  }
+  if (decoded.toString("base64") !== canonicalPadded) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `${fieldLabel} failed canonical Base64 round-trip verification.`,
+    );
+  }
+  return decoded;
+}
+
+function normalizeSyncCircleMemberRole(
+  raw: unknown,
+): SyncCircleMemberRole | undefined {
+  if (raw === "founder" || raw === "steward" || raw === "member") {
+    return raw;
+  }
+  if (raw === "moderator") {
+    return "steward";
+  }
+  return undefined;
+}
+
 function sanitizeUploadFilenameForSync(raw: string): string {
-  const base = path.basename(raw.trim().replace(/\\/g, "/")).replace(/\0/g, "");
-  const cleaned = base.replace(/[\r\n\t]+/g, " ").trim().slice(0, 200);
-  return cleaned.length > 0 ? cleaned : "attachment.bin";
+  const cleaned = raw.trim().replace(/[\r\n\t]+/g, " ");
+  return sanitizeUploadFilename(cleaned);
 }
 
 function isLikelyBinaryBufferForSync(buf: Buffer): boolean {
@@ -1088,6 +1259,20 @@ function normalizeDomainTags(
   return Object.freeze(out);
 }
 
+const SYNC_SLASH_COMMAND_NAME_REGEX = /^[a-z0-9_\u4e00-\u9fff-]{1,32}$/i;
+
+function sliceStringByCodePoints(str: string, maxCodePoints: number): string {
+  const cps = Array.from(str);
+  if (cps.length <= maxCodePoints) {
+    return str;
+  }
+  return cps.slice(0, maxCodePoints).join("");
+}
+
+function normalizeSyncRuleTextForDedup(raw: string): string {
+  return raw.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 function normalizeSlashCommands(
   raw: readonly SyncBotSlashCommandItem[] | undefined,
 ): readonly SyncBotSlashCommandItem[] {
@@ -1101,14 +1286,19 @@ function normalizeSlashCommands(
     if (rawCmd.length === 0) {
       continue;
     }
-    const cmd = (rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`).slice(0, 48);
-    const dedupKey = cmd.toLowerCase();
-    if (seen.has(dedupKey)) {
+    const stripped = rawCmd.startsWith("/") ? rawCmd.slice(1) : rawCmd;
+    if (!SYNC_SLASH_COMMAND_NAME_REGEX.test(stripped)) {
       continue;
     }
-    seen.add(dedupKey);
+    const cmd = `/${stripped.toLowerCase()}`;
+    if (seen.has(cmd)) {
+      continue;
+    }
+    seen.add(cmd);
     const desc =
-      typeof entry.desc === "string" ? entry.desc.trim().slice(0, 200) : "";
+      typeof entry.desc === "string"
+        ? sliceStringByCodePoints(entry.desc.trim(), 200)
+        : "";
     out.push(Object.freeze({ cmd, desc }));
     if (out.length >= 24) {
       break;
@@ -1242,9 +1432,20 @@ function computeTaskEntityHash(item: SyncTaskItem): string {
         snap.artifacts,
         snap.revision,
       ),
+      has_variant_candidates:
+        Object.prototype.hasOwnProperty.call(snap, "variant_candidates") &&
+        snap.variant_candidates !== undefined,
       variant_candidates: normalizeVariantCandidatesForSync(
         snap.variant_candidates,
       ),
+      has_selected_variant_id:
+        Object.prototype.hasOwnProperty.call(snap, "selected_variant_id") &&
+        snap.selected_variant_id !== undefined,
+      selected_variant_id:
+        typeof snap.selected_variant_id === "string" &&
+        snap.selected_variant_id.trim().length > 0
+          ? snap.selected_variant_id.trim()
+          : null,
       updated_at: snap.updated_at,
     }));
   return sha256Hex(
@@ -1315,7 +1516,7 @@ function computeCircleEntityHash(item: SyncCircleItem): string {
         slug: item.slug.toLowerCase(),
         joined: false,
         deleted: true,
-        deleted_at: item.deleted_at ?? item.updated_at,
+        deleted_at: item.deleted_at ?? item.member_changed_at ?? item.updated_at,
       }),
     );
   }
@@ -1325,10 +1526,16 @@ function computeCircleEntityHash(item: SyncCircleItem): string {
       title: item.title,
       manifesto: item.manifesto,
       steward_rules_zh: item.steward_rules_zh,
+      steward_custom_blacklist: cleanBlacklistKeywords(
+        item.steward_custom_blacklist ?? [],
+      ),
       mineral_tone: item.mineral_tone,
       geo_city: item.geo_city,
       domain_tags: normalizeDomainTags(item.domain_tags),
       joined: true,
+      member_changed_at: item.member_changed_at ?? null,
+      member_role: item.member_role ?? null,
+      founder_handle: item.founder_handle?.toLowerCase() ?? null,
     }),
   );
 }
@@ -1388,10 +1595,16 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       p["updated_at"],
       "bundle.preferences.updated_at",
     );
-    const displayName =
-      typeof p["display_name"] === "string"
-        ? p["display_name"].trim().slice(0, 64)
-        : "";
+    const rawDisplayName =
+      typeof p["display_name"] === "string" ? p["display_name"].trim() : "";
+    if (rawDisplayName.length > 64) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "bundle.preferences.display_name must be between 1 and 64 characters.",
+      );
+    }
+    const displayName = rawDisplayName;
     if (displayName.length > 0) {
       normalizedPref = Object.freeze({
         display_name: displayName,
@@ -1505,6 +1718,7 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
 
   interface NormalizedBookmarkRaw {
     readonly post_id: string;
+    readonly author_handle?: string;
     readonly created_at?: string;
     readonly updated_at?: string;
     readonly deleted?: boolean;
@@ -1538,10 +1752,15 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     if (postId.length === 0) {
       continue;
     }
+    const authorHandle =
+      typeof bm["author_handle"] === "string"
+        ? (normalizeSyncHandle(bm["author_handle"]) ?? undefined)
+        : undefined;
     const deleted = bm["deleted"] === true;
     normalizedBookmarks.push(
       Object.freeze({
         post_id: postId,
+        ...(authorHandle !== undefined ? { author_handle: authorHandle } : {}),
         ...(createdAt !== undefined ? { created_at: createdAt } : {}),
         ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
         ...(deleted ? { deleted: true } : {}),
@@ -1601,14 +1820,24 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       `bundle.custom_bots[${String(i)}].deleted_at`,
     );
     const deleted = b["deleted"] === true;
-    const handle =
-      typeof b["handle"] === "string"
-        ? normalizeSyncHandle(b["handle"])
-        : null;
+    const rawBotHandle = typeof b["handle"] === "string" ? b["handle"] : "";
+    const handle = normalizeSyncHandle(rawBotHandle);
+    if (rawBotHandle.trim().length > 0 && (!handle || RESERVED_SYNC_HANDLES.has(handle))) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid or reserved custom_bots[${String(i)}].handle "${rawBotHandle}": must be 2-32 lowercase letters, digits, or underscores and not reserved.`,
+      );
+    }
     const rawDisplayName =
-      typeof b["display_name"] === "string"
-        ? b["display_name"].trim().slice(0, 64)
-        : "";
+      typeof b["display_name"] === "string" ? b["display_name"].trim() : "";
+    if (!deleted && rawDisplayName.length > 64) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `bundle.custom_bots[${String(i)}].display_name must be between 1 and 64 characters.`,
+      );
+    }
     const rawRules = assertArrayWithinLimit(
       b["memory_rules"],
       `custom_bots[${String(i)}].memory_rules`,
@@ -1786,6 +2015,7 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     readonly summary: string;
     readonly artifacts: readonly SyncTaskArtifactItem[];
     readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
+    readonly selected_variant_id?: string | null;
     readonly updated_at?: string;
   }
 
@@ -2069,9 +2299,18 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
             s["variant_candidates"],
             `tasks[${String(i)}].revision_history[${String(h)}].variant_candidates`,
           );
-          const parsedVars = parseRawVariantList(rawSnapVars);
-          if (parsedVars.length > 0) {
-            snapVariants = parsedVars;
+          snapVariants = parseRawVariantList(rawSnapVars);
+        }
+        let snapSelectedVariantId: string | null | undefined;
+        if (
+          Object.prototype.hasOwnProperty.call(s, "selected_variant_id") &&
+          s["selected_variant_id"] !== undefined
+        ) {
+          if (s["selected_variant_id"] === null) {
+            snapSelectedVariantId = null;
+          } else if (typeof s["selected_variant_id"] === "string") {
+            const trimmedSel = s["selected_variant_id"].trim().slice(0, 64);
+            snapSelectedVariantId = trimmedSel.length > 0 ? trimmedSel : null;
           }
         }
         byRev.set(
@@ -2085,6 +2324,9 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
             artifacts: snapArtifacts,
             ...(snapVariants !== undefined
               ? { variant_candidates: snapVariants }
+              : {}),
+            ...(snapSelectedVariantId !== undefined
+              ? { selected_variant_id: snapSelectedVariantId }
               : {}),
             ...(snapUpdatedAt !== undefined
               ? { updated_at: snapUpdatedAt }
@@ -2150,10 +2392,14 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     readonly title: string;
     readonly manifesto: string;
     readonly steward_rules_zh: string;
+    readonly steward_custom_blacklist?: readonly string[];
     readonly mineral_tone: CircleMineralTone;
     readonly geo_city: string | null;
     readonly domain_tags?: readonly string[];
     readonly joined: boolean;
+    readonly member_changed_at?: string;
+    readonly member_role?: SyncCircleMemberRole;
+    readonly founder_handle?: string;
     readonly deleted?: boolean;
     readonly deleted_at?: string | null;
     readonly updated_at?: string;
@@ -2174,6 +2420,10 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     const updatedAt = validateOptionalIsoTimestamp(
       c["updated_at"],
       `bundle.circles[${String(i)}].updated_at`,
+    );
+    const memberChangedAt = validateOptionalIsoTimestamp(
+      c["member_changed_at"],
+      `bundle.circles[${String(i)}].member_changed_at`,
     );
     const deletedAt = validateNullableIsoTimestamp(
       c["deleted_at"],
@@ -2227,6 +2477,25 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
             rawDomainTags.filter((x): x is string => typeof x === "string"),
           )
         : undefined;
+    const rawCustomBlacklist =
+      c["steward_custom_blacklist"] !== undefined
+        ? assertArrayWithinLimit(
+            c["steward_custom_blacklist"],
+            `circles[${String(i)}].steward_custom_blacklist`,
+            64,
+          )
+        : undefined;
+    const stewardCustomBlacklist =
+      rawCustomBlacklist !== undefined
+        ? cleanBlacklistKeywords(
+            rawCustomBlacklist.filter((x): x is string => typeof x === "string"),
+          )
+        : undefined;
+    const memberRole = normalizeSyncCircleMemberRole(c["member_role"]);
+    const founderHandle =
+      typeof c["founder_handle"] === "string"
+        ? (normalizeSyncHandle(c["founder_handle"]) ?? undefined)
+        : undefined;
 
     normalizedCircles.push(
       Object.freeze({
@@ -2234,6 +2503,9 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
         title,
         manifesto,
         steward_rules_zh: stewardRules,
+        ...(stewardCustomBlacklist !== undefined
+          ? { steward_custom_blacklist: stewardCustomBlacklist }
+          : {}),
         mineral_tone: mineralTone,
         geo_city:
           typeof c["geo_city"] === "string" && c["geo_city"].trim().length > 0
@@ -2241,6 +2513,13 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
             : null,
         ...(domainTags !== undefined ? { domain_tags: domainTags } : {}),
         joined: !isLeaveOrDelete,
+        ...(memberChangedAt !== undefined
+          ? { member_changed_at: memberChangedAt }
+          : {}),
+        ...(memberRole !== undefined ? { member_role: memberRole } : {}),
+        ...(founderHandle !== undefined
+          ? { founder_handle: founderHandle }
+          : {}),
         ...(isLeaveOrDelete ? { deleted: true } : {}),
         ...(deletedAt !== undefined ? { deleted_at: deletedAt } : {}),
         ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
@@ -2316,11 +2595,13 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       `bundle.uploads[${String(i)}].created_at`,
     );
     const uploadId =
-      typeof u["upload_id"] === "string"
-        ? u["upload_id"].trim().slice(0, 128)
-        : "";
-    if (uploadId.length === 0) {
-      continue;
+      typeof u["upload_id"] === "string" ? u["upload_id"].trim() : "";
+    if (!UPLOAD_ID_RE.test(uploadId)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid bundle.uploads[${String(i)}].upload_id "${uploadId}": must match ^[a-zA-Z0-9_-]{3,80}$.`,
+      );
     }
     const rawFilename = typeof u["filename"] === "string" ? u["filename"] : "";
     const filename = sanitizeUploadFilenameForSync(rawFilename);
@@ -2340,20 +2621,6 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
         `Invalid bundle.uploads[${String(i)}].sha256: expected 64-char hex SHA-256.`,
       );
     }
-    const rawBase64 =
-      typeof u["content_base64"] === "string"
-        ? u["content_base64"].trim().replace(/\s+/g, "")
-        : "";
-    if (
-      rawBase64.length === 0 ||
-      !/^[A-Za-z0-9+/]*={0,2}$/.test(rawBase64)
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid bundle.uploads[${String(i)}].content_base64: expected valid base64.`,
-      );
-    }
     const rawByteSize = u["byte_size"];
     if (
       typeof rawByteSize !== "number" ||
@@ -2367,15 +2634,13 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
         `Invalid bundle.uploads[${String(i)}].byte_size: must be between 1 and ${String(MAX_SYNC_UPLOAD_BYTES)} bytes.`,
       );
     }
-    // Guard against huge base64 strings before decoding
-    if (rawBase64.length > Math.ceil((MAX_SYNC_UPLOAD_BYTES * 4) / 3) + 16) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Sync upload "${uploadId}" exceeds maximum 2 MiB size limit.`,
-      );
-    }
-    const decoded = Buffer.from(rawBase64, "base64");
+    const rawBase64 =
+      typeof u["content_base64"] === "string" ? u["content_base64"] : "";
+    const decoded = decodeStrictBase64Payload(
+      rawBase64,
+      MAX_SYNC_UPLOAD_BYTES,
+      `bundle.uploads[${String(i)}].content_base64`,
+    );
     if (
       decoded.byteLength <= 0 ||
       decoded.byteLength > MAX_SYNC_UPLOAD_BYTES ||
@@ -2571,6 +2836,9 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     const createdAt = bm.created_at ?? updatedAt;
     return Object.freeze({
       post_id: bm.post_id,
+      ...(bm.author_handle !== undefined
+        ? { author_handle: bm.author_handle }
+        : {}),
       created_at: createdAt,
       updated_at: updatedAt,
       ...(isDeleted
@@ -2651,9 +2919,11 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
                 revision: snap.revision,
                 summary: snap.summary,
                 artifacts: snap.artifacts,
-                ...(snap.variant_candidates !== undefined &&
-                snap.variant_candidates.length > 0
+                ...(snap.variant_candidates !== undefined
                   ? { variant_candidates: snap.variant_candidates }
+                  : {}),
+                ...(snap.selected_variant_id !== undefined
+                  ? { selected_variant_id: snap.selected_variant_id }
                   : {}),
                 updated_at: snap.updated_at ?? updatedAt,
               }),
@@ -2697,19 +2967,31 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
   const circles: SyncCircleItem[] = normalizedCircles.map((c) => {
     const isDeleted = c.deleted === true || c.joined === false;
     const effectiveDeletedAt = isDeleted
-      ? (c.deleted_at ?? c.updated_at ?? fallbackNowIso)
+      ? (c.deleted_at ?? c.member_changed_at ?? c.updated_at ?? fallbackNowIso)
       : c.deleted_at;
     const updatedAt =
       c.updated_at ?? (isDeleted ? effectiveDeletedAt ?? fallbackNowIso : fallbackNowIso);
+    const memberChangedAt =
+      c.member_changed_at ?? (isDeleted ? effectiveDeletedAt ?? updatedAt : undefined);
     return Object.freeze({
       slug: c.slug,
       title: c.title,
       manifesto: c.manifesto,
       steward_rules_zh: c.steward_rules_zh,
+      ...(c.steward_custom_blacklist !== undefined
+        ? { steward_custom_blacklist: c.steward_custom_blacklist }
+        : {}),
       mineral_tone: c.mineral_tone,
       geo_city: c.geo_city,
       ...(c.domain_tags !== undefined ? { domain_tags: c.domain_tags } : {}),
       joined: !isDeleted,
+      ...(memberChangedAt !== undefined
+        ? { member_changed_at: memberChangedAt }
+        : {}),
+      ...(c.member_role !== undefined ? { member_role: c.member_role } : {}),
+      ...(c.founder_handle !== undefined
+        ? { founder_handle: c.founder_handle }
+        : {}),
       updated_at: updatedAt,
       ...(isDeleted
         ? { deleted: true, deleted_at: effectiveDeletedAt ?? updatedAt }
@@ -3035,8 +3317,17 @@ export class CloudSyncService {
         last_pushed_seq INTEGER NOT NULL DEFAULT 0,
         last_synced_at TEXT DEFAULT NULL,
         last_error TEXT DEFAULT NULL,
+        partial_sync_has_more INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS platform_sync_upstream_watermarks (
+        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        entity_key TEXT NOT NULL,
+        version_token TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (actor_id, entity_key)
       );
 
       CREATE TABLE IF NOT EXISTS platform_sync_deferred_bookmarks (
@@ -3044,6 +3335,8 @@ export class CloudSyncService {
         post_id TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        post_snapshot_json TEXT DEFAULT NULL,
+        expected_author_handle TEXT DEFAULT NULL,
         PRIMARY KEY (actor_id, post_id)
       );
       CREATE INDEX IF NOT EXISTS idx_platform_sync_deferred_bookmarks_post
@@ -3162,7 +3455,8 @@ export class CloudSyncService {
           AND entity_key = NEW.post_id;
       END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_sync_circle_left
+      DROP TRIGGER IF EXISTS trg_sync_circle_left;
+      CREATE TRIGGER trg_sync_circle_left
       AFTER DELETE ON dist_circle_members
       WHEN EXISTS (SELECT 1 FROM platform_actors WHERE actor_id = OLD.actor_id)
         AND EXISTS (SELECT 1 FROM dist_circles WHERE circle_id = OLD.circle_id)
@@ -3174,7 +3468,14 @@ export class CloudSyncService {
           OLD.actor_id,
           'circle',
           LOWER(c.slug),
-          strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+          CASE
+            WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > strftime('%Y-%m-%dT%H:%M:%fZ', OLD.joined_at)
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ELSE COALESCE(
+              strftime('%Y-%m-%dT%H:%M:%fZ', OLD.joined_at, '+0.001 seconds'),
+              strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+          END,
           0,
           json_object(
             'slug', c.slug,
@@ -3196,10 +3497,42 @@ export class CloudSyncService {
           payload_json = excluded.payload_json;
       END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_sync_circle_joined
+      DROP TRIGGER IF EXISTS trg_sync_circle_joined;
+      CREATE TRIGGER trg_sync_circle_joined
       AFTER INSERT ON dist_circle_members
       BEGIN
+        UPDATE dist_circle_members
+        SET joined_at = COALESCE(
+          strftime('%Y-%m-%dT%H:%M:%fZ', (
+            SELECT MAX(t.deleted_at)
+            FROM platform_sync_tombstones t
+            JOIN dist_circles c ON LOWER(c.slug) = t.entity_key
+            WHERE t.actor_id = NEW.actor_id
+              AND t.entity_kind = 'circle'
+              AND c.circle_id = NEW.circle_id
+          ), '+0.001 seconds'),
+          joined_at
+        )
+        WHERE circle_id = NEW.circle_id
+          AND actor_id = NEW.actor_id
+          AND EXISTS (
+            SELECT 1
+            FROM platform_sync_tombstones t
+            JOIN dist_circles c ON LOWER(c.slug) = t.entity_key
+            WHERE t.actor_id = NEW.actor_id
+              AND t.entity_kind = 'circle'
+              AND c.circle_id = NEW.circle_id
+              AND strftime('%Y-%m-%dT%H:%M:%fZ', t.deleted_at) >= strftime('%Y-%m-%dT%H:%M:%fZ', NEW.joined_at)
+          );
+
         DELETE FROM platform_sync_tombstones
+        WHERE actor_id = NEW.actor_id
+          AND entity_kind = 'circle'
+          AND entity_key = (
+            SELECT LOWER(c.slug) FROM dist_circles c WHERE c.circle_id = NEW.circle_id
+          );
+
+        DELETE FROM platform_sync_entity_seq
         WHERE actor_id = NEW.actor_id
           AND entity_kind = 'circle'
           AND entity_key = (
@@ -3207,9 +3540,33 @@ export class CloudSyncService {
           );
       END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_sync_bot_memory_inserted
+      DROP TRIGGER IF EXISTS trg_sync_bot_memory_inserted;
+      CREATE TRIGGER trg_sync_bot_memory_inserted
       AFTER INSERT ON platform_bot_memories
       BEGIN
+        UPDATE platform_bot_memories
+        SET created_at = COALESCE(
+          strftime('%Y-%m-%dT%H:%M:%fZ', (
+            SELECT MAX(rt.deleted_at)
+            FROM platform_sync_rule_tombstones rt
+            JOIN platform_actors b ON LOWER(b.handle) = rt.bot_handle
+            WHERE rt.owner_actor_id = NEW.owner_actor_id
+              AND b.actor_id = NEW.bot_actor_id
+              AND rt.rule_key = NEW.rule_kind || '::' || TRIM(NEW.rule_text)
+          ), '+0.001 seconds'),
+          created_at
+        )
+        WHERE memory_id = NEW.memory_id
+          AND EXISTS (
+            SELECT 1
+            FROM platform_sync_rule_tombstones rt
+            JOIN platform_actors b ON LOWER(b.handle) = rt.bot_handle
+            WHERE rt.owner_actor_id = NEW.owner_actor_id
+              AND b.actor_id = NEW.bot_actor_id
+              AND rt.rule_key = NEW.rule_kind || '::' || TRIM(NEW.rule_text)
+              AND strftime('%Y-%m-%dT%H:%M:%fZ', rt.deleted_at) >= strftime('%Y-%m-%dT%H:%M:%fZ', NEW.created_at)
+          );
+
         UPDATE platform_actors
         SET updated_at = CASE
           WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > updated_at
@@ -3252,7 +3609,50 @@ export class CloudSyncService {
         WHERE actor_id = OLD.bot_actor_id;
       END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_sync_custom_bot_deleted
+      DROP TRIGGER IF EXISTS trg_sync_custom_bot_before_delete_rules;
+      CREATE TRIGGER trg_sync_custom_bot_before_delete_rules
+      BEFORE DELETE ON platform_actors
+      WHEN OLD.kind = 'bot'
+        AND OLD.owner_actor_id IS NOT NULL
+        AND OLD.actor_id != 'act_bot_guide'
+        AND COALESCE(OLD.connector_id, '') != 'builtin-guide'
+        AND COALESCE(OLD.bot_template_id, '') != 'tpl_circle_steward'
+        AND EXISTS (SELECT 1 FROM platform_actors WHERE actor_id = OLD.owner_actor_id)
+      BEGIN
+        INSERT INTO platform_sync_rule_tombstones (
+          owner_actor_id, bot_handle, rule_key, rule_kind, rule_text, deleted_at
+        )
+        SELECT
+          OLD.owner_actor_id,
+          LOWER(OLD.handle),
+          m.rule_kind || '::' || TRIM(m.rule_text),
+          m.rule_kind,
+          TRIM(m.rule_text),
+          MAX(
+            strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            COALESCE(
+              strftime('%Y-%m-%dT%H:%M:%fZ', m.created_at, '+0.001 seconds'),
+              strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ),
+            COALESCE(
+              strftime('%Y-%m-%dT%H:%M:%fZ', OLD.updated_at, '+0.001 seconds'),
+              strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+          )
+        FROM platform_bot_memories m
+        WHERE m.bot_actor_id = OLD.actor_id
+        ON CONFLICT(owner_actor_id, bot_handle, rule_key) DO UPDATE SET
+          rule_kind = excluded.rule_kind,
+          rule_text = excluded.rule_text,
+          deleted_at = CASE
+            WHEN excluded.deleted_at > platform_sync_rule_tombstones.deleted_at
+            THEN excluded.deleted_at
+            ELSE platform_sync_rule_tombstones.deleted_at
+          END;
+      END;
+
+      DROP TRIGGER IF EXISTS trg_sync_custom_bot_deleted;
+      CREATE TRIGGER trg_sync_custom_bot_deleted
       AFTER DELETE ON platform_actors
       WHEN OLD.kind = 'bot'
         AND OLD.owner_actor_id IS NOT NULL
@@ -3267,14 +3667,19 @@ export class CloudSyncService {
           OLD.owner_actor_id,
           'custom_bot',
           LOWER(OLD.handle),
-          CASE
-            WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > OLD.updated_at
-            THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            ELSE COALESCE(
+          MAX(
+            strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            COALESCE(
               strftime('%Y-%m-%dT%H:%M:%fZ', OLD.updated_at, '+0.001 seconds'),
               strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            )
-          END,
+            ),
+            COALESCE((
+              SELECT MAX(rt.deleted_at)
+              FROM platform_sync_rule_tombstones rt
+              WHERE rt.owner_actor_id = OLD.owner_actor_id
+                AND rt.bot_handle = LOWER(OLD.handle)
+            ), '')
+          ),
           0,
           json_object(
             'handle', OLD.handle,
@@ -3291,7 +3696,8 @@ export class CloudSyncService {
           payload_json = excluded.payload_json;
       END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_sync_custom_bot_inserted
+      DROP TRIGGER IF EXISTS trg_sync_custom_bot_inserted;
+      CREATE TRIGGER trg_sync_custom_bot_inserted
       AFTER INSERT ON platform_actors
       WHEN NEW.kind = 'bot'
         AND NEW.owner_actor_id IS NOT NULL
@@ -3299,20 +3705,52 @@ export class CloudSyncService {
         AND COALESCE(NEW.connector_id, '') != 'builtin-guide'
         AND COALESCE(NEW.bot_template_id, '') != 'tpl_circle_steward'
       BEGIN
+        UPDATE platform_actors
+        SET updated_at = COALESCE(
+          strftime('%Y-%m-%dT%H:%M:%fZ', (
+            SELECT MAX(t.deleted_at)
+            FROM platform_sync_tombstones t
+            WHERE t.actor_id = NEW.owner_actor_id
+              AND t.entity_kind = 'custom_bot'
+              AND t.entity_key = LOWER(NEW.handle)
+          ), '+0.001 seconds'),
+          updated_at
+        )
+        WHERE actor_id = NEW.actor_id
+          AND EXISTS (
+            SELECT 1 FROM platform_sync_tombstones t
+            WHERE t.actor_id = NEW.owner_actor_id
+              AND t.entity_kind = 'custom_bot'
+              AND t.entity_key = LOWER(NEW.handle)
+              AND strftime('%Y-%m-%dT%H:%M:%fZ', t.deleted_at) >= strftime('%Y-%m-%dT%H:%M:%fZ', NEW.updated_at)
+          );
+
         DELETE FROM platform_sync_tombstones
+        WHERE actor_id = NEW.owner_actor_id
+          AND entity_kind = 'custom_bot'
+          AND entity_key = LOWER(NEW.handle);
+
+        DELETE FROM platform_sync_entity_seq
         WHERE actor_id = NEW.owner_actor_id
           AND entity_kind = 'custom_bot'
           AND entity_key = LOWER(NEW.handle);
       END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_sync_materialize_deferred_bookmarks
+      DROP TRIGGER IF EXISTS trg_sync_materialize_deferred_bookmarks;
+      CREATE TRIGGER trg_sync_materialize_deferred_bookmarks
       AFTER INSERT ON social_posts
       BEGIN
         INSERT OR IGNORE INTO social_bookmarks (post_id, actor_id, created_at)
         SELECT NEW.post_id, d.actor_id, d.created_at
         FROM platform_sync_deferred_bookmarks d
+        JOIN platform_actors pa ON pa.actor_id = NEW.author_actor_id
         WHERE d.post_id = NEW.post_id
           AND EXISTS (SELECT 1 FROM platform_actors a WHERE a.actor_id = d.actor_id)
+          AND (
+            d.expected_author_handle IS NULL
+            OR TRIM(d.expected_author_handle) = ''
+            OR LOWER(pa.handle) = LOWER(TRIM(d.expected_author_handle))
+          )
           AND NOT EXISTS (
             SELECT 1 FROM platform_sync_tombstones t
             WHERE t.actor_id = d.actor_id
@@ -3322,7 +3760,16 @@ export class CloudSyncService {
           );
 
         DELETE FROM platform_sync_deferred_bookmarks
-        WHERE post_id = NEW.post_id;
+        WHERE post_id = NEW.post_id
+          AND (
+            expected_author_handle IS NULL
+            OR TRIM(expected_author_handle) = ''
+            OR EXISTS (
+              SELECT 1 FROM platform_actors pa
+              WHERE pa.actor_id = NEW.author_actor_id
+                AND LOWER(pa.handle) = LOWER(TRIM(expected_author_handle))
+            )
+          );
       END;
 
       CREATE TRIGGER IF NOT EXISTS trg_sync_bookmark_clear_deferred
@@ -3433,6 +3880,39 @@ export class CloudSyncService {
     if (!upstreamCols.some((c) => c.name === "remote_server_instance_id")) {
       this.db.exec(
         "ALTER TABLE platform_sync_upstreams ADD COLUMN remote_server_instance_id TEXT DEFAULT NULL;",
+      );
+    }
+    if (!upstreamCols.some((c) => c.name === "partial_sync_has_more")) {
+      this.db.exec(
+        "ALTER TABLE platform_sync_upstreams ADD COLUMN partial_sync_has_more INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
+
+    const deferredBmCols = this.db
+      .prepare("PRAGMA table_info(platform_sync_deferred_bookmarks)")
+      .all() as { readonly name: string }[];
+    if (deferredBmCols.length > 0) {
+      if (!deferredBmCols.some((c) => c.name === "post_snapshot_json")) {
+        this.db.exec(
+          "ALTER TABLE platform_sync_deferred_bookmarks ADD COLUMN post_snapshot_json TEXT DEFAULT NULL;",
+        );
+      }
+      if (!deferredBmCols.some((c) => c.name === "expected_author_handle")) {
+        this.db.exec(
+          "ALTER TABLE platform_sync_deferred_bookmarks ADD COLUMN expected_author_handle TEXT DEFAULT NULL;",
+        );
+      }
+    }
+
+    const circleCols = this.db
+      .prepare("PRAGMA table_info(dist_circles)")
+      .all() as { readonly name: string }[];
+    if (
+      circleCols.length > 0 &&
+      !circleCols.some((c) => c.name === "synced_founder_handle")
+    ) {
+      this.db.exec(
+        "ALTER TABLE dist_circles ADD COLUMN synced_founder_handle TEXT DEFAULT NULL;",
       );
     }
 
@@ -3642,6 +4122,7 @@ export class CloudSyncService {
         last_pushed_seq: 0,
         last_synced_at: null,
         last_error: null,
+        partial_sync_has_more: false,
       });
     }
     return Object.freeze({
@@ -3654,6 +4135,7 @@ export class CloudSyncService {
       last_pushed_seq: row.last_pushed_seq,
       last_synced_at: row.last_synced_at,
       last_error: row.last_error,
+      partial_sync_has_more: row.partial_sync_has_more === 1,
     });
   }
 
@@ -3750,6 +4232,7 @@ export class CloudSyncService {
       mineral_tone: mineralTone,
       geo_city: geoCity,
       joined: false,
+      member_changed_at: tombstone.deleted_at,
       deleted: true,
       deleted_at: tombstone.deleted_at,
       updated_at: tombstone.deleted_at,
@@ -3907,18 +4390,32 @@ export class CloudSyncService {
           snapRev,
           snapRev,
         );
-        const snapVars = Array.isArray(s["variant_candidates"])
+        const hasSnapVars = Array.isArray(s["variant_candidates"]);
+        const snapVars = hasSnapVars
           ? normalizeVariantCandidatesForSync(
               s["variant_candidates"] as readonly SyncTaskVariantCandidateItem[],
             )
-          : [];
+          : undefined;
+        const hasSnapSelectedVariant =
+          Object.prototype.hasOwnProperty.call(s, "selected_variant_id") &&
+          s["selected_variant_id"] !== undefined;
+        const snapSelectedVariantId: string | null | undefined =
+          hasSnapSelectedVariant
+            ? typeof s["selected_variant_id"] === "string" &&
+              s["selected_variant_id"].trim().length > 0
+              ? s["selected_variant_id"].trim()
+              : null
+            : undefined;
         byRev.set(
           snapRev,
           Object.freeze({
             revision: snapRev,
             summary: typeof s["summary"] === "string" ? s["summary"] : "",
             artifacts: dedupedSnapArts,
-            ...(snapVars.length > 0 ? { variant_candidates: snapVars } : {}),
+            ...(snapVars !== undefined ? { variant_candidates: snapVars } : {}),
+            ...(snapSelectedVariantId !== undefined
+              ? { selected_variant_id: snapSelectedVariantId }
+              : {}),
             updated_at:
               typeof s["updated_at"] === "string" &&
               isValidIsoTimestamp(s["updated_at"])
@@ -4171,6 +4668,13 @@ export class CloudSyncService {
       readonly updatedAt: string;
       readonly materialize: () => SyncUploadItem | null;
     }[];
+    readonly unreadableUploads: readonly {
+      readonly key: string;
+      readonly row: UploadSyncRow;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[];
+    readonly oversizedUploadIds: readonly string[];
     readonly bookmarkedPosts: readonly {
       readonly key: string;
       readonly item: SyncBookmarkedPostItem;
@@ -4268,15 +4772,18 @@ export class CloudSyncService {
     // 2b. Social Bookmarks (materialized + deferred pending-post bookmarks)
     const bookmarkRows = this.db
       .prepare(
-        `SELECT post_id, created_at
-         FROM social_bookmarks
-         WHERE actor_id = ?
-         ORDER BY created_at ASC`,
+        `SELECT b.post_id, b.created_at, a.handle AS author_handle
+         FROM social_bookmarks b
+         LEFT JOIN social_posts p ON p.post_id = b.post_id
+         LEFT JOIN platform_actors a ON a.actor_id = p.author_actor_id
+         WHERE b.actor_id = ?
+         ORDER BY b.created_at ASC`,
       )
       .all(actorId) as unknown as BookmarkSyncRow[];
     const deferredBookmarkRows = this.db
       .prepare(
-        `SELECT actor_id, post_id, created_at, updated_at
+        `SELECT actor_id, post_id, created_at, updated_at,
+                post_snapshot_json, expected_author_handle
          FROM platform_sync_deferred_bookmarks
          WHERE actor_id = ?
          ORDER BY created_at ASC`,
@@ -4291,8 +4798,14 @@ export class CloudSyncService {
     }[] = [];
     for (const row of bookmarkRows) {
       seenBookmarkPostIds.add(row.post_id);
+      const authorHandle =
+        typeof row.author_handle === "string" &&
+        row.author_handle.trim().length > 0
+          ? row.author_handle.trim().toLowerCase()
+          : undefined;
       const item: SyncBookmarkItem = Object.freeze({
         post_id: row.post_id,
+        ...(authorHandle !== undefined ? { author_handle: authorHandle } : {}),
         created_at: row.created_at,
         updated_at: row.created_at,
       });
@@ -4308,8 +4821,14 @@ export class CloudSyncService {
         continue;
       }
       seenBookmarkPostIds.add(row.post_id);
+      const authorHandle =
+        typeof row.expected_author_handle === "string" &&
+        row.expected_author_handle.trim().length > 0
+          ? row.expected_author_handle.trim().toLowerCase()
+          : undefined;
       const item: SyncBookmarkItem = Object.freeze({
         post_id: row.post_id,
+        ...(authorHandle !== undefined ? { author_handle: authorHandle } : {}),
         created_at: row.created_at,
         updated_at: row.updated_at,
       });
@@ -4428,15 +4947,20 @@ export class CloudSyncService {
       };
     });
 
-    // 5. Joined Circles
+    // 5. Joined Circles (independent metadata updated_at vs membership member_changed_at,
+    //    role/founder identity, and custom steward blacklist)
     const circleRows = this.db
       .prepare(
         `SELECT c.circle_id, c.slug, c.title, c.mineral_tone, c.manifesto,
                 c.geo_city, c.domain_tags_json, c.creator_actor_id,
-                c.steward_bot_actor_id, c.steward_rules_zh, c.updated_at,
-                m.joined_at
+                c.steward_bot_actor_id, c.steward_rules_zh,
+                c.steward_blacklist_json, c.steward_custom_blacklist_json,
+                c.synced_founder_handle, c.updated_at,
+                m.joined_at, m.role AS member_role,
+                fa.handle AS founder_handle
          FROM dist_circles c
          JOIN dist_circle_members m ON m.circle_id = c.circle_id
+         LEFT JOIN platform_actors fa ON fa.actor_id = c.creator_actor_id
          WHERE m.actor_id = ?
          ORDER BY c.updated_at ASC`,
       )
@@ -4450,20 +4974,47 @@ export class CloudSyncService {
       const domainTags = normalizeDomainTags(
         safeJsonParse<string[]>(c.domain_tags_json, []),
       );
+      const customBlacklist = resolveCircleCustomBlacklist({
+        steward_blacklist_json: c.steward_blacklist_json ?? "[]",
+        steward_custom_blacklist_json: c.steward_custom_blacklist_json ?? null,
+        steward_rules_zh: c.steward_rules_zh,
+      });
+      const memberChangedAt = c.joined_at ?? c.updated_at;
+      const memberRole: SyncCircleMemberRole =
+        c.member_role === "founder" || c.creator_actor_id === actorId
+          ? "founder"
+          : c.member_role === "steward" || c.member_role === "moderator"
+            ? "steward"
+            : "member";
+      const rawFounderHandle =
+        (typeof c.synced_founder_handle === "string" &&
+        c.synced_founder_handle.trim().length > 0
+          ? c.synced_founder_handle.trim().toLowerCase()
+          : null) ??
+        (typeof c.founder_handle === "string" &&
+        c.founder_handle.trim().length > 0
+          ? c.founder_handle.trim().toLowerCase()
+          : null);
       const effectiveUpdatedAt =
-        c.joined_at && compareTimestamps(c.joined_at, c.updated_at) > 0
-          ? c.joined_at
+        compareTimestamps(memberChangedAt, c.updated_at) > 0
+          ? memberChangedAt
           : c.updated_at;
       const item: SyncCircleItem = Object.freeze({
         slug: c.slug,
         title: c.title,
         manifesto: c.manifesto,
         steward_rules_zh: c.steward_rules_zh,
+        steward_custom_blacklist: customBlacklist,
         mineral_tone: mineralTone,
         geo_city: c.geo_city,
         domain_tags: domainTags,
         joined: true,
-        updated_at: effectiveUpdatedAt,
+        member_changed_at: memberChangedAt,
+        member_role: memberRole,
+        ...(rawFounderHandle !== null
+          ? { founder_handle: rawFounderHandle }
+          : {}),
+        updated_at: c.updated_at,
       });
       return {
         key: c.slug.toLowerCase(),
@@ -4499,7 +5050,7 @@ export class CloudSyncService {
       };
     });
 
-    // 7. Actor's Own Binary Uploads (content-addressed, <= 2 MiB, skipping missing blobs)
+    // 7. Actor's Own Binary Uploads (content-addressed, <= 2 MiB; track unreadable & oversized explicitly)
     const uploadRows = this.db
       .prepare(
         `SELECT upload_id, uploader_actor_id, thread_id, filename, mime_type,
@@ -4512,6 +5063,16 @@ export class CloudSyncService {
          ORDER BY created_at ASC`,
       )
       .all(actorId, MAX_SYNC_UPLOAD_BYTES) as unknown as UploadSyncRow[];
+    const oversizedUploadRows = this.db
+      .prepare(
+        `SELECT upload_id
+         FROM platform_uploads
+         WHERE uploader_actor_id = ?
+           AND byte_length > ?
+         ORDER BY created_at ASC`,
+      )
+      .all(actorId, MAX_SYNC_UPLOAD_BYTES) as { readonly upload_id: string }[];
+    const oversizedUploadIds = oversizedUploadRows.map((r) => r.upload_id);
     const uploads: {
       readonly key: string;
       readonly row: UploadSyncRow;
@@ -4519,10 +5080,13 @@ export class CloudSyncService {
       readonly updatedAt: string;
       readonly materialize: () => SyncUploadItem | null;
     }[] = [];
+    const unreadableUploads: {
+      readonly key: string;
+      readonly row: UploadSyncRow;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[] = [];
     for (const row of uploadRows) {
-      if (!this.hasReadableUploadPayload(row)) {
-        continue;
-      }
       const cleanSha = row.sha256.trim().toLowerCase();
       const hash = computeUploadEntityHash({
         upload_id: row.upload_id,
@@ -4532,6 +5096,15 @@ export class CloudSyncService {
         sha256: cleanSha,
         created_at: row.created_at,
       });
+      if (!this.hasReadableUploadPayload(row)) {
+        unreadableUploads.push({
+          key: row.upload_id,
+          row,
+          hash,
+          updatedAt: row.created_at,
+        });
+        continue;
+      }
       uploads.push({
         key: row.upload_id,
         row,
@@ -4557,6 +5130,7 @@ export class CloudSyncService {
     }
 
     // 8. Existing social_posts referenced by actor's bookmarks (for immediate peer hydration)
+    //    plus preserved post snapshots from deferred bookmarks for cross-peer propagation
     const bookmarkedPostRows = this.db
       .prepare(
         `SELECT p.post_id, p.author_actor_id, a.handle AS author_handle,
@@ -4606,6 +5180,76 @@ export class CloudSyncService {
         updatedAt: row.updated_at,
       });
     }
+    for (const defRow of deferredBookmarkRows) {
+      if (
+        seenBookmarkedPostIds.has(defRow.post_id) ||
+        !defRow.post_snapshot_json
+      ) {
+        continue;
+      }
+      const parsed = safeJsonParse<Record<string, unknown> | null>(
+        defRow.post_snapshot_json,
+        null,
+      );
+      if (
+        !parsed ||
+        typeof parsed["author_handle"] !== "string" ||
+        typeof parsed["body"] !== "string" ||
+        parsed["body"].trim().length === 0
+      ) {
+        continue;
+      }
+      const authorHandle = normalizeSyncHandle(parsed["author_handle"]);
+      if (!authorHandle) {
+        continue;
+      }
+      seenBookmarkedPostIds.add(defRow.post_id);
+      const tags = normalizeDomainTags(
+        Array.isArray(parsed["tags"])
+          ? (parsed["tags"] as unknown[]).filter(
+              (t): t is string => typeof t === "string",
+            )
+          : [],
+      );
+      const createdAt =
+        typeof parsed["created_at"] === "string" &&
+        isValidIsoTimestamp(parsed["created_at"])
+          ? parsed["created_at"]
+          : defRow.created_at;
+      const updatedAt =
+        typeof parsed["updated_at"] === "string" &&
+        isValidIsoTimestamp(parsed["updated_at"])
+          ? parsed["updated_at"]
+          : defRow.updated_at;
+      const item: SyncBookmarkedPostItem = Object.freeze({
+        post_id: defRow.post_id,
+        author_handle: authorHandle,
+        author_display_name:
+          typeof parsed["author_display_name"] === "string" &&
+          parsed["author_display_name"].trim().length > 0
+            ? parsed["author_display_name"].trim().slice(0, 64)
+            : authorHandle,
+        circle_id:
+          typeof parsed["circle_id"] === "string" &&
+          parsed["circle_id"].trim().length > 0
+            ? parsed["circle_id"].trim()
+            : null,
+        title:
+          typeof parsed["title"] === "string"
+            ? parsed["title"].trim().slice(0, 200)
+            : "",
+        body: parsed["body"].trim().slice(0, 16_000),
+        tags,
+        created_at: createdAt,
+        updated_at: updatedAt,
+      });
+      bookmarkedPosts.push({
+        key: defRow.post_id,
+        item,
+        hash: computeBookmarkedPostEntityHash(item),
+        updatedAt,
+      });
+    }
 
     return {
       preferences: { item: preferences, hash: prefHash },
@@ -4617,6 +5261,8 @@ export class CloudSyncService {
       circles,
       readCursors,
       uploads,
+      unreadableUploads,
+      oversizedUploadIds,
       bookmarkedPosts,
     };
   }
@@ -4678,11 +5324,15 @@ export class CloudSyncService {
       contentHash: string,
       updatedAt: string,
       tombstoneEntityKind?: string,
+      bumpOnNewerTimestamp = false,
     ): void => {
       const mapKey = `${entityKind}::${entityKey}`;
       liveKeys.add(mapKey);
       const tombKind = tombstoneEntityKind ?? entityKind;
       const tombMapKey = `${tombKind}::${entityKey}`;
+      const hadTombstone =
+        tombstoneMap.has(tombMapKey) ||
+        (tombKind !== entityKind && tombstoneMap.has(mapKey));
       if (tombstoneMap.has(tombMapKey)) {
         pendingTombstoneDeletes.push({ entityKind: tombKind, entityKey });
       }
@@ -4690,7 +5340,16 @@ export class CloudSyncService {
         pendingTombstoneDeletes.push({ entityKind, entityKey });
       }
       const existing = seqMap.get(mapKey);
-      if (!existing || existing.content_hash !== contentHash) {
+      const timestampAdvanced =
+        bumpOnNewerTimestamp &&
+        existing !== undefined &&
+        compareTimestamps(updatedAt, existing.updated_at) > 0;
+      if (
+        !existing ||
+        existing.content_hash !== contentHash ||
+        hadTombstone ||
+        timestampAdvanced
+      ) {
         pendingUpserts.push({
           entityKind,
           entityKey,
@@ -4716,7 +5375,7 @@ export class CloudSyncService {
       checkLive("bookmark", bm.key, bm.hash, bm.updatedAt);
     }
     for (const b of entities.customBots) {
-      checkLive("custom_bot", b.key, b.hash, b.updatedAt);
+      checkLive("custom_bot", b.key, b.hash, b.updatedAt, undefined, true);
     }
     for (const t of entities.tasks) {
       checkLive("task", t.key, t.hash, t.updatedAt, "workspace_task");
@@ -4728,6 +5387,9 @@ export class CloudSyncService {
       checkLive("read_cursor", r.key, r.hash, r.updatedAt);
     }
     for (const u of entities.uploads) {
+      checkLive("upload", u.key, u.hash, u.updatedAt);
+    }
+    for (const u of entities.unreadableUploads) {
       checkLive("upload", u.key, u.hash, u.updatedAt);
     }
 
@@ -4953,7 +5615,8 @@ export class CloudSyncService {
 
   getStatus(actorId: string): SyncStatusView {
     const actor = this.requireActorRow(actorId);
-    const { actorMaxSeq } = this.refreshActorEntitySeqs(actorId);
+    const { entities, actorMaxSeq } = this.refreshActorEntitySeqs(actorId);
+    const oversizedIds = entities.oversizedUploadIds;
     return Object.freeze({
       deployment_mode: this.host.deploymentMode,
       server_instance_id: this.serverInstanceId,
@@ -4961,6 +5624,10 @@ export class CloudSyncService {
       actor_handle: actor.handle,
       upstream: this.readUpstreamState(actorId),
       counts: this.computeActorCounts(actorId),
+      skipped_oversized_uploads_count: oversizedIds.length,
+      ...(oversizedIds.length > 0
+        ? { skipped_oversized_upload_ids: Object.freeze([...oversizedIds]) }
+        : {}),
     });
   }
 
@@ -5089,12 +5756,28 @@ export class CloudSyncService {
         deltas.push({ kind: "read_cursor", seq, item: r.item });
       }
     }
+    let minUnreadableSeq: number | null = null;
+    const unreadableUploadIds: string[] = [];
+    for (const u of entities.unreadableUploads) {
+      const seq = seqMap.get(`upload::${u.key}`)?.sync_seq ?? 0;
+      if (seq > fromSeq) {
+        unreadableUploadIds.push(u.key);
+        if (minUnreadableSeq === null || seq < minUnreadableSeq) {
+          minUnreadableSeq = seq;
+        }
+      }
+    }
     for (const u of entities.uploads) {
       const seq = seqMap.get(`upload::${u.key}`)?.sync_seq ?? 0;
       if (seq > fromSeq) {
         const materialized = u.materialize();
         if (materialized) {
           deltas.push({ kind: "upload", seq, item: materialized });
+        } else {
+          unreadableUploadIds.push(u.key);
+          if (minUnreadableSeq === null || seq < minUnreadableSeq) {
+            minUnreadableSeq = seq;
+          }
         }
       }
     }
@@ -5155,9 +5838,15 @@ export class CloudSyncService {
       }
     }
 
-    deltas.sort((a, b) => a.seq - b.seq);
-    const hasMore = deltas.length > limit;
-    const page = hasMore ? deltas.slice(0, limit) : deltas;
+    const deliverableDeltas =
+      minUnreadableSeq !== null
+        ? deltas.filter((d) => d.seq < minUnreadableSeq)
+        : deltas;
+    deliverableDeltas.sort((a, b) => a.seq - b.seq);
+    const hasMore = deliverableDeltas.length > limit;
+    const page = hasMore
+      ? deliverableDeltas.slice(0, limit)
+      : deliverableDeltas;
 
     let preferences: SyncPreferencesItem | null = null;
     const savedNotes: SyncSavedNoteItem[] = [];
@@ -5203,13 +5892,27 @@ export class CloudSyncService {
 
     const pageMaxSeq =
       page.length > 0 ? (page[page.length - 1]?.seq ?? fromSeq) : fromSeq;
-    const latestSeq = hasMore ? pageMaxSeq : Math.max(fromSeq, actorMaxSeq);
+    const latestSeq =
+      minUnreadableSeq !== null
+        ? Math.max(fromSeq, Math.min(pageMaxSeq, minUnreadableSeq - 1))
+        : hasMore
+          ? pageMaxSeq
+          : Math.max(fromSeq, actorMaxSeq);
+    const oversizedIds = entities.oversizedUploadIds;
 
     return Object.freeze({
       server_instance_id: this.serverInstanceId,
       from_seq: fromSeq,
       latest_seq: latestSeq,
       has_more: hasMore,
+      skipped_oversized_uploads_count: oversizedIds.length,
+      ...(oversizedIds.length > 0
+        ? { skipped_oversized_upload_ids: Object.freeze([...oversizedIds]) }
+        : {}),
+      unreadable_uploads_count: unreadableUploadIds.length,
+      ...(unreadableUploadIds.length > 0
+        ? { unreadable_upload_ids: Object.freeze([...unreadableUploadIds]) }
+        : {}),
       bundle: Object.freeze({
         preferences,
         saved_notes: Object.freeze(savedNotes),
@@ -5291,12 +5994,98 @@ export class CloudSyncService {
   private deleteCustomBotActorSafely(
     botActorId: string,
     ownerActorId: string,
+    effectiveDeletedAt?: string,
   ): void {
+    const nowIso = new Date().toISOString();
+    const botRow = this.db
+      .prepare(
+        `SELECT actor_id, handle, display_name, kind, avatar_hue, avatar_emoji,
+                bio, role_title, is_demo_account, bot_engine, oar_runtime_family,
+                connector_id, cloud_provider_id, cloud_model, default_permission_profile,
+                slash_commands_json, bot_template_id, bot_ask_questions, bot_reject_rules,
+                created_at
+         FROM platform_actors
+         WHERE actor_id = ?`,
+      )
+      .get(botActorId) as
+      | {
+          readonly actor_id: string;
+          readonly handle: string;
+          readonly display_name: string;
+          readonly kind: "bot" | "human";
+          readonly avatar_hue: number;
+          readonly avatar_emoji: string;
+          readonly bio: string;
+          readonly role_title: string;
+          readonly is_demo_account: number;
+          readonly bot_engine: string | null;
+          readonly oar_runtime_family: string | null;
+          readonly connector_id: string | null;
+          readonly cloud_provider_id: string | null;
+          readonly cloud_model: string | null;
+          readonly default_permission_profile: string | null;
+          readonly slash_commands_json: string;
+          readonly bot_template_id: string | null;
+          readonly bot_ask_questions: string;
+          readonly bot_reject_rules: string;
+          readonly created_at: string;
+        }
+      | undefined;
+    const ownerRow = this.db
+      .prepare("SELECT handle FROM platform_actors WHERE actor_id = ?")
+      .get(ownerActorId) as { readonly handle: string } | undefined;
+    const deletedBotSnapshotJson = botRow
+      ? JSON.stringify({
+          actor_id: botRow.actor_id,
+          handle: botRow.handle,
+          display_name: botRow.display_name,
+          kind: "bot",
+          avatar_hue: botRow.avatar_hue,
+          avatar_emoji: botRow.avatar_emoji,
+          bio: botRow.bio,
+          role_title: botRow.role_title,
+          online_state: "offline",
+          is_demo_account: botRow.is_demo_account === 1,
+          owner_handle: ownerRow?.handle ?? null,
+          bot_engine: botRow.bot_engine ?? "builtin",
+          oar_runtime_family: botRow.oar_runtime_family,
+          connector_id: botRow.connector_id,
+          cloud_provider_id: botRow.cloud_provider_id,
+          cloud_model: botRow.cloud_model,
+          default_permission_profile:
+            botRow.default_permission_profile ?? "read_only_probe",
+          slash_commands: parseSlashCommandsJson(botRow.slash_commands_json),
+          bot_template_id: botRow.bot_template_id,
+          bot_ask_questions: botRow.bot_ask_questions,
+          bot_reject_rules: botRow.bot_reject_rules,
+          gatekeeper: {
+            enabled: false,
+            bot_handle: null,
+            welcome_tip: "",
+            rules: "",
+          },
+          followers_count: 0,
+          following_count: 0,
+          posts_count: 0,
+          created_at: botRow.created_at,
+        })
+      : null;
+
+    const systemBotRow = this.db
+      .prepare(
+        "SELECT actor_id FROM platform_actors WHERE handle = 'screening_helper' AND kind = 'bot' LIMIT 1",
+      )
+      .get() as { readonly actor_id: string } | undefined;
+    const fallbackMessageSenderId =
+      systemBotRow && systemBotRow.actor_id !== botActorId
+        ? systemBotRow.actor_id
+        : ownerActorId;
+
     this.db
       .prepare(
-        "UPDATE platform_actors SET gatekeeper_bot_actor_id = NULL, gatekeeper_enabled = 0 WHERE gatekeeper_bot_actor_id = ?",
+        "UPDATE platform_actors SET gatekeeper_bot_actor_id = NULL, gatekeeper_enabled = 0, updated_at = ? WHERE gatekeeper_bot_actor_id = ?",
       )
-      .run(botActorId);
+      .run(nowIso, botActorId);
     this.db
       .prepare(
         "UPDATE platform_actors SET owner_actor_id = NULL WHERE owner_actor_id = ?",
@@ -5318,14 +6107,25 @@ export class CloudSyncService {
       .run(botActorId, botActorId);
     this.db
       .prepare(
-        `DELETE FROM workspace_task_reviews
+        `UPDATE workspace_task_reviews
+         SET reviewer_snapshot_json = COALESCE(reviewer_snapshot_json, ?),
+             reviewer_bot_actor_id = NULL
          WHERE reviewer_bot_actor_id = ?
-            OR task_id IN (
-              SELECT task_id FROM workspace_tasks
-              WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?
-            )`,
+           AND task_id NOT IN (
+             SELECT task_id FROM workspace_tasks
+             WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?
+           )`,
       )
-      .run(botActorId, botActorId, botActorId);
+      .run(deletedBotSnapshotJson, botActorId, botActorId, botActorId);
+    this.db
+      .prepare(
+        `DELETE FROM workspace_task_reviews
+         WHERE task_id IN (
+           SELECT task_id FROM workspace_tasks
+           WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?
+         )`,
+      )
+      .run(botActorId, botActorId);
     this.db
       .prepare(
         "DELETE FROM workspace_tasks WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?",
@@ -5334,19 +6134,42 @@ export class CloudSyncService {
     this.db
       .prepare("DELETE FROM runner_bot_jobs WHERE bot_actor_id = ?")
       .run(botActorId);
+    // Preserve historical screening sessions & stop auto-screening on unfinished ones (`r05_b` #3)
     this.db
       .prepare(
-        "DELETE FROM screening_sessions WHERE assistant_bot_actor_id = ?",
+        `UPDATE im_threads
+         SET bot_mode = 'mention_only', updated_at = ?
+         WHERE thread_id IN (
+           SELECT thread_id FROM screening_sessions WHERE assistant_bot_actor_id = ?
+         )`,
       )
-      .run(botActorId);
+      .run(nowIso, botActorId);
+    this.db
+      .prepare(
+        `UPDATE screening_sessions
+         SET assistant_bot_snapshot_json = COALESCE(assistant_bot_snapshot_json, ?),
+             assistant_bot_actor_id = NULL,
+             auto_screening_active = 0,
+             status_label_zh = CASE
+               WHEN status = 'collecting' THEN '助理已停用（初筛已停止）'
+               ELSE status_label_zh
+             END,
+             updated_at = ?
+         WHERE assistant_bot_actor_id = ?`,
+      )
+      .run(deletedBotSnapshotJson, nowIso, botActorId);
     this.db
       .prepare("DELETE FROM platform_camp_harvests WHERE bot_actor_id = ?")
       .run(botActorId);
     this.db
       .prepare(
-        "UPDATE im_messages SET sender_actor_id = ? WHERE sender_actor_id = ?",
+        `UPDATE im_messages
+         SET sender_snapshot_json = COALESCE(sender_snapshot_json, ?),
+             sender_actor_id = ?,
+             client_message_id = NULL
+         WHERE sender_actor_id = ?`,
       )
-      .run(ownerActorId, botActorId);
+      .run(deletedBotSnapshotJson, fallbackMessageSenderId, botActorId);
     this.db
       .prepare(
         "UPDATE im_threads SET created_by_actor_id = ? WHERE created_by_actor_id = ?",
@@ -5372,21 +6195,78 @@ export class CloudSyncService {
         "UPDATE dist_circles SET steward_bot_actor_id = NULL WHERE steward_bot_actor_id = ?",
       )
       .run(botActorId);
+    const existingBotMemories = this.db
+      .prepare(
+        `SELECT rule_kind, rule_text, created_at
+         FROM platform_bot_memories
+         WHERE bot_actor_id = ?`,
+      )
+      .all(botActorId) as {
+      readonly rule_kind: string;
+      readonly rule_text: string;
+      readonly created_at: string;
+    }[];
+    const botHandleLower = botRow?.handle.trim().toLowerCase() ?? null;
+    const prevRuleTombDeletedAt = new Map<string, string>();
+    if (botHandleLower !== null && existingBotMemories.length > 0) {
+      const prevRows = this.db
+        .prepare(
+          `SELECT rule_key, deleted_at
+           FROM platform_sync_rule_tombstones
+           WHERE owner_actor_id = ? AND bot_handle = ?`,
+        )
+        .all(ownerActorId, botHandleLower) as {
+        readonly rule_key: string;
+        readonly deleted_at: string;
+      }[];
+      for (const r of prevRows) {
+        prevRuleTombDeletedAt.set(r.rule_key, r.deleted_at);
+      }
+    }
+
     this.db
       .prepare("DELETE FROM platform_actors WHERE actor_id = ?")
       .run(botActorId);
-  }
 
-  private applyBundleInternal(
-    actorId: string,
-    bundle: SyncDeltaBundle,
-  ): {
-    readonly appliedCount: number;
-    readonly appliedEntityVersions: Map<string, string>;
-  } {
-    return this.runInTransaction(() =>
-      this.applyBundleInCurrentTransaction(actorId, bundle),
-    );
+    // If deleting due to a synced tombstone with explicit deleted_at, preserve exact
+    // tombstone timestamp on rule tombstones so late arrival does not inflate them past newer rules!
+    if (
+      effectiveDeletedAt !== undefined &&
+      botHandleLower !== null &&
+      existingBotMemories.length > 0
+    ) {
+      const canonicalDelete = toCanonicalIso(effectiveDeletedAt);
+      const setRuleTombStmt = this.db.prepare(
+        `INSERT INTO platform_sync_rule_tombstones (
+           owner_actor_id, bot_handle, rule_key, rule_kind, rule_text, deleted_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(owner_actor_id, bot_handle, rule_key) DO UPDATE SET
+           rule_kind = excluded.rule_kind,
+           rule_text = excluded.rule_text,
+           deleted_at = excluded.deleted_at`,
+      );
+      for (const mem of existingBotMemories) {
+        const trimmedText = mem.rule_text.trim();
+        const ruleKey = `${mem.rule_kind}::${trimmedText}`;
+        const prevTs = prevRuleTombDeletedAt.get(ruleKey);
+        let targetTs = canonicalDelete;
+        if (prevTs && compareTimestamps(prevTs, targetTs) > 0) {
+          targetTs = prevTs;
+        }
+        if (compareTimestamps(mem.created_at, targetTs) >= 0) {
+          const createdMs = parseTimestampMs(mem.created_at);
+          targetTs = new Date(createdMs + 1).toISOString();
+        }
+        setRuleTombStmt.run(
+          ownerActorId,
+          botHandleLower,
+          ruleKey,
+          mem.rule_kind,
+          trimmedText,
+          targetTs,
+        );
+      }
+    }
   }
 
   private applyBundleInCurrentTransaction(
@@ -5585,9 +6465,9 @@ export class CloudSyncService {
            deleted_at = excluded.deleted_at`,
       );
       const insertMemStmt = this.db.prepare(
-        `INSERT INTO platform_bot_memories (
-           memory_id, bot_actor_id, owner_actor_id, rule_kind, rule_text, source_session_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+        `INSERT OR IGNORE INTO platform_bot_memories (
+           memory_id, bot_actor_id, owner_actor_id, rule_kind, rule_text, normalized_rule_text, source_session_id, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
       );
 
       for (const bot of bundle.custom_bots) {
@@ -5652,7 +6532,11 @@ export class CloudSyncService {
             ) {
               continue;
             }
-            this.deleteCustomBotActorSafely(existing.actor_id, actorId);
+            this.deleteCustomBotActorSafely(
+              existing.actor_id,
+              actorId,
+              incomingDeletedAt,
+            );
             recordAppliedTombstone(
               "custom_bot",
               handleKey,
@@ -5789,6 +6673,7 @@ export class CloudSyncService {
               actorId,
               rule.rule_kind,
               rule.rule_text,
+              normalizeSyncRuleTextForDedup(rule.rule_text),
               rule.created_at,
             );
           }
@@ -6009,6 +6894,19 @@ export class CloudSyncService {
               );
             nextScalarUpdatedAt = bot.updated_at;
             scalarMutated = true;
+          } else if (
+            !fieldsDiffer &&
+            compareTimestamps(bot.updated_at, existing.updated_at) > 0
+          ) {
+            // Recreated bot with identical scalar fields: persist strictly newer updated_at
+            // so a late-arriving older tombstone cannot delete the recreated bot!
+            this.db
+              .prepare(
+                "UPDATE platform_actors SET updated_at = ? WHERE actor_id = ?",
+              )
+              .run(bot.updated_at, existing.actor_id);
+            nextScalarUpdatedAt = bot.updated_at;
+            scalarMutated = true;
           }
 
           // Step D: Apply per-rule diffs WITHOUT deleting live rules (so DELETE trigger
@@ -6050,6 +6948,7 @@ export class CloudSyncService {
                   actorId,
                   desired.rule_kind,
                   desired.rule_text,
+                  normalizeSyncRuleTextForDedup(desired.rule_text),
                   desired.created_at,
                 );
               }
@@ -6166,7 +7065,63 @@ export class CloudSyncService {
         }
       }
 
-      // 3. Autonomous Circles (join, leave tombstone, non-resurrection & LWW metadata)
+      // 3. Autonomous Circles (order-independent membership timestamps, role/founder
+      //    preservation, LWW metadata & steward custom blacklist + derived merge)
+      const localActorForCircles = this.requireActorRow(actorId);
+      const buildPersistedCircleSyncItem = (
+        row: CircleSyncRow,
+      ): { readonly item: SyncCircleItem; readonly effectiveUpdatedAt: string } => {
+        const mineralTone: CircleMineralTone = VALID_MINERAL_TONES.has(
+          row.mineral_tone as CircleMineralTone,
+        )
+          ? (row.mineral_tone as CircleMineralTone)
+          : "slate";
+        const customBlacklist = resolveCircleCustomBlacklist({
+          steward_blacklist_json: row.steward_blacklist_json ?? "[]",
+          steward_custom_blacklist_json:
+            row.steward_custom_blacklist_json ?? null,
+          steward_rules_zh: row.steward_rules_zh,
+        });
+        const memberChangedAt = row.joined_at ?? row.updated_at;
+        const memberRole: SyncCircleMemberRole =
+          row.member_role === "founder" || row.creator_actor_id === actorId
+            ? "founder"
+            : row.member_role === "steward" || row.member_role === "moderator"
+              ? "steward"
+              : "member";
+        const founderHandle =
+          (typeof row.synced_founder_handle === "string" &&
+          row.synced_founder_handle.trim().length > 0
+            ? row.synced_founder_handle.trim().toLowerCase()
+            : null) ??
+          (typeof row.founder_handle === "string" &&
+          row.founder_handle.trim().length > 0
+            ? row.founder_handle.trim().toLowerCase()
+            : null);
+        const effectiveUpdatedAt =
+          compareTimestamps(memberChangedAt, row.updated_at) > 0
+            ? memberChangedAt
+            : row.updated_at;
+        const item: SyncCircleItem = Object.freeze({
+          slug: row.slug,
+          title: row.title,
+          manifesto: row.manifesto,
+          steward_rules_zh: row.steward_rules_zh,
+          steward_custom_blacklist: customBlacklist,
+          mineral_tone: mineralTone,
+          geo_city: row.geo_city,
+          domain_tags: normalizeDomainTags(
+            safeJsonParse<string[]>(row.domain_tags_json, []),
+          ),
+          joined: true,
+          member_changed_at: memberChangedAt,
+          member_role: memberRole,
+          ...(founderHandle !== null ? { founder_handle: founderHandle } : {}),
+          updated_at: row.updated_at,
+        });
+        return { item, effectiveUpdatedAt };
+      };
+
       for (const circle of bundle.circles) {
         const slugKey = circle.slug.toLowerCase();
         const existingTombstone = findTombstoneStmt.get(
@@ -6182,7 +7137,9 @@ export class CloudSyncService {
           circle.joined === false || circle.deleted === true;
 
         if (isLeaveOrDelete) {
-          const effectiveDeletedAt = circle.deleted_at ?? circle.updated_at;
+          const effectiveDeletedAt = toCanonicalIso(
+            circle.deleted_at ?? circle.member_changed_at ?? circle.updated_at,
+          );
           const payloadJson = JSON.stringify({
             slug: existing?.slug ?? circle.slug,
             title: existing?.title ?? circle.title,
@@ -6201,6 +7158,7 @@ export class CloudSyncService {
             mineral_tone: circle.mineral_tone,
             geo_city: existing?.geo_city ?? circle.geo_city,
             joined: false,
+            member_changed_at: effectiveDeletedAt,
             deleted: true,
             deleted_at: effectiveDeletedAt,
             updated_at: effectiveDeletedAt,
@@ -6231,11 +7189,13 @@ export class CloudSyncService {
                 "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE circle_id = ?",
               )
               .get(existing.circle_id) as { readonly cnt: number };
+            // Do NOT overwrite dist_circles.updated_at on member leave — metadata
+            // LWW and membership LWW are strictly independent!
             this.db
               .prepare(
-                "UPDATE dist_circles SET member_count = ?, updated_at = ? WHERE circle_id = ?",
+                "UPDATE dist_circles SET member_count = ? WHERE circle_id = ?",
               )
-              .run(Math.max(1, cntRow.cnt), effectiveDeletedAt, existing.circle_id);
+              .run(Math.max(1, cntRow.cnt), existing.circle_id);
             recordAppliedTombstone(
               "circle",
               slugKey,
@@ -6261,10 +7221,19 @@ export class CloudSyncService {
           continue;
         }
 
-        // Prevent pre-leave cached bundles from resurrecting left circle membership
+        // Adjudicate joined vs left strictly by membership timestamp (`member_changed_at`),
+        // independently of circle metadata `updated_at`!
+        const incomingMemberChangedAt = toCanonicalIso(
+          circle.member_changed_at ?? circle.updated_at,
+        );
+        const incomingMetadataUpdatedAt = toCanonicalIso(circle.updated_at);
+
         if (
           existingTombstone &&
-          compareTimestamps(circle.updated_at, existingTombstone.deleted_at) <= 0
+          compareTimestamps(
+            incomingMemberChangedAt,
+            existingTombstone.deleted_at,
+          ) <= 0
         ) {
           continue;
         }
@@ -6274,47 +7243,77 @@ export class CloudSyncService {
         }
 
         if (!existing) {
+          const isSyncingActorFounder =
+            circle.member_role === "founder"
+              ? true
+              : circle.member_role === "member" ||
+                  circle.member_role === "steward"
+                ? false
+                : circle.founder_handle !== undefined
+                  ? circle.founder_handle.toLowerCase() ===
+                    localActorForCircles.handle.toLowerCase()
+                  : true;
+          const desiredMemberRole: CircleMemberRole = isSyncingActorFounder
+            ? "founder"
+            : circle.member_role === "steward"
+              ? "steward"
+              : "member";
+
+          let targetCreatorActorId = actorId;
+          let useStewardAsCreator = false;
+          if (!isSyncingActorFounder) {
+            const matchedFounder = circle.founder_handle
+              ? (this.db
+                  .prepare(
+                    "SELECT actor_id FROM platform_actors WHERE LOWER(handle) = LOWER(?) AND actor_id != ? LIMIT 1",
+                  )
+                  .get(circle.founder_handle, actorId) as
+                  | { readonly actor_id: string }
+                  | undefined)
+              : undefined;
+            if (matchedFounder) {
+              targetCreatorActorId = matchedFounder.actor_id;
+            } else {
+              useStewardAsCreator = true;
+            }
+          }
+
           this.host.createSyncedCircle({
-            creatorActorId: actorId,
-            item: circle,
+            creatorActorId: targetCreatorActorId,
+            item: {
+              ...circle,
+              updated_at: incomingMetadataUpdatedAt,
+            },
+            memberActorId: actorId,
+            memberRole: desiredMemberRole,
+            memberJoinedAt: incomingMemberChangedAt,
+            useStewardAsCreator,
           });
+
+          if (useStewardAsCreator && circle.founder_handle) {
+            this.db
+              .prepare(
+                "UPDATE dist_circles SET synced_founder_handle = ? WHERE LOWER(slug) = LOWER(?)",
+              )
+              .run(circle.founder_handle.toLowerCase(), circle.slug);
+          }
+
           const createdRow = this.db
             .prepare(
-              `SELECT c.*, m.joined_at
+              `SELECT c.*, m.joined_at, m.role AS member_role, fa.handle AS founder_handle
                FROM dist_circles c
                JOIN dist_circle_members m ON m.circle_id = c.circle_id
+               LEFT JOIN platform_actors fa ON fa.actor_id = c.creator_actor_id
                WHERE LOWER(c.slug) = LOWER(?) AND m.actor_id = ?`,
             )
             .get(circle.slug, actorId) as unknown as CircleSyncRow | undefined;
           if (createdRow) {
-            const mineralTone: CircleMineralTone = VALID_MINERAL_TONES.has(
-              createdRow.mineral_tone as CircleMineralTone,
-            )
-              ? (createdRow.mineral_tone as CircleMineralTone)
-              : "slate";
-            const effectiveUpdatedAt =
-              createdRow.joined_at &&
-              compareTimestamps(createdRow.joined_at, createdRow.updated_at) > 0
-                ? createdRow.joined_at
-                : createdRow.updated_at;
-            const persistedItem: SyncCircleItem = Object.freeze({
-              slug: createdRow.slug,
-              title: createdRow.title,
-              manifesto: createdRow.manifesto,
-              steward_rules_zh: createdRow.steward_rules_zh,
-              mineral_tone: mineralTone,
-              geo_city: createdRow.geo_city,
-              domain_tags: normalizeDomainTags(
-                safeJsonParse<string[]>(createdRow.domain_tags_json, []),
-              ),
-              joined: true,
-              updated_at: effectiveUpdatedAt,
-            });
+            const persisted = buildPersistedCircleSyncItem(createdRow);
             recordAppliedEntity(
               "circle",
               slugKey,
-              computeCircleEntityHash(persistedItem),
-              effectiveUpdatedAt,
+              computeCircleEntityHash(persisted.item),
+              persisted.effectiveUpdatedAt,
             );
           }
           appliedCount += 1;
@@ -6324,18 +7323,49 @@ export class CloudSyncService {
         let circleMutated = false;
         const memberRow = this.db
           .prepare(
-            "SELECT 1 FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
+            "SELECT role, joined_at FROM dist_circle_members WHERE circle_id = ? AND actor_id = ?",
           )
-          .get(existing.circle_id, actorId);
+          .get(existing.circle_id, actorId) as
+          | { readonly role: string; readonly joined_at: string }
+          | undefined;
         if (!memberRow) {
+          const desiredRole: CircleMemberRole =
+            existing.creator_actor_id === actorId
+              ? "founder"
+              : circle.member_role === "steward"
+                ? "steward"
+                : "member";
           this.host.joinExistingCircle({
             circleIdOrSlug: existing.circle_id,
             actorId,
+            role: desiredRole,
+            joinedAt: incomingMemberChangedAt,
+            preserveCircleUpdatedAt: true,
           });
+          circleMutated = true;
+        } else if (
+          compareTimestamps(incomingMemberChangedAt, memberRow.joined_at) > 0
+        ) {
+          // Persist strictly newer rejoin timestamp even when already a member
+          // so a late-arriving older leave tombstone cannot evict the member!
+          this.db
+            .prepare(
+              "UPDATE dist_circle_members SET joined_at = ?, last_visited_at = ? WHERE circle_id = ? AND actor_id = ?",
+            )
+            .run(
+              incomingMemberChangedAt,
+              incomingMemberChangedAt,
+              existing.circle_id,
+              actorId,
+            );
           circleMutated = true;
         }
 
-        if (existing.creator_actor_id === actorId) {
+        const canUpdateMetadata =
+          existing.creator_actor_id === actorId ||
+          (existing.steward_bot_actor_id !== null &&
+            existing.creator_actor_id === existing.steward_bot_actor_id);
+        if (canUpdateMetadata) {
           const existingTags = normalizeDomainTags(
             safeJsonParse<string[]>(existing.domain_tags_json, []),
           );
@@ -6346,18 +7376,48 @@ export class CloudSyncService {
           const tagsDiffer =
             existingTags.length !== nextTags.length ||
             existingTags.some((tag, idx) => tag !== nextTags[idx]);
+          const existingCustomBlacklist = resolveCircleCustomBlacklist({
+            steward_blacklist_json: existing.steward_blacklist_json ?? "[]",
+            steward_custom_blacklist_json:
+              existing.steward_custom_blacklist_json ?? null,
+            steward_rules_zh: existing.steward_rules_zh,
+          });
+          const nextCustomBlacklist =
+            circle.steward_custom_blacklist !== undefined
+              ? cleanBlacklistKeywords(circle.steward_custom_blacklist)
+              : existingCustomBlacklist;
+          const nextDerivedBlacklist = extractBlacklistFromRules(
+            circle.steward_rules_zh,
+          );
+          const nextEffectiveBlacklist = mergeBlacklistKeywords(
+            nextCustomBlacklist,
+            nextDerivedBlacklist,
+          );
+          const existingEffectiveBlacklist = cleanBlacklistKeywords(
+            safeJsonParse<string[]>(existing.steward_blacklist_json, []),
+          );
+          const customBlacklistDiffers =
+            canonicalJson(existingCustomBlacklist) !==
+            canonicalJson(nextCustomBlacklist);
+          const effectiveBlacklistDiffers =
+            canonicalJson(existingEffectiveBlacklist) !==
+            canonicalJson(nextEffectiveBlacklist);
           const differs =
             existing.title !== circle.title ||
             existing.manifesto !== circle.manifesto ||
             existing.steward_rules_zh !== circle.steward_rules_zh ||
             existing.mineral_tone !== circle.mineral_tone ||
             (existing.geo_city ?? null) !== (circle.geo_city ?? null) ||
-            tagsDiffer;
+            tagsDiffer ||
+            customBlacklistDiffers ||
+            effectiveBlacklistDiffers;
           const existingCircleHash = sha256Hex(
             canonicalJson({
               title: existing.title,
               manifesto: existing.manifesto,
               steward_rules_zh: existing.steward_rules_zh,
+              steward_custom_blacklist: existingCustomBlacklist,
+              steward_blacklist: existingEffectiveBlacklist,
               mineral_tone: existing.mineral_tone,
               geo_city: existing.geo_city ?? null,
               domain_tags: existingTags,
@@ -6368,6 +7428,8 @@ export class CloudSyncService {
               title: circle.title,
               manifesto: circle.manifesto,
               steward_rules_zh: circle.steward_rules_zh,
+              steward_custom_blacklist: nextCustomBlacklist,
+              steward_blacklist: nextEffectiveBlacklist,
               mineral_tone: circle.mineral_tone,
               geo_city: circle.geo_city ?? null,
               domain_tags: nextTags,
@@ -6376,7 +7438,7 @@ export class CloudSyncService {
           if (
             differs &&
             compareTimestamps(
-              circle.updated_at,
+              incomingMetadataUpdatedAt,
               existing.updated_at,
               incomingCircleHash,
               existingCircleHash,
@@ -6386,6 +7448,7 @@ export class CloudSyncService {
               .prepare(
                 `UPDATE dist_circles
                  SET title = ?, manifesto = ?, steward_rules_zh = ?,
+                     steward_blacklist_json = ?, steward_custom_blacklist_json = ?,
                      mineral_tone = ?, geo_city = ?, domain_tags_json = ?, updated_at = ?
                  WHERE circle_id = ?`,
               )
@@ -6393,10 +7456,12 @@ export class CloudSyncService {
                 circle.title,
                 circle.manifesto,
                 circle.steward_rules_zh,
+                JSON.stringify(nextEffectiveBlacklist),
+                JSON.stringify(nextCustomBlacklist),
                 circle.mineral_tone,
                 circle.geo_city,
                 JSON.stringify(nextTags),
-                circle.updated_at,
+                incomingMetadataUpdatedAt,
                 existing.circle_id,
               );
             if (existing.steward_bot_actor_id) {
@@ -6414,59 +7479,50 @@ export class CloudSyncService {
         if (circleMutated) {
           const persistedRow = this.db
             .prepare(
-              `SELECT c.*, m.joined_at
+              `SELECT c.*, m.joined_at, m.role AS member_role, fa.handle AS founder_handle
                FROM dist_circles c
                JOIN dist_circle_members m ON m.circle_id = c.circle_id
+               LEFT JOIN platform_actors fa ON fa.actor_id = c.creator_actor_id
                WHERE c.circle_id = ? AND m.actor_id = ?`,
             )
             .get(existing.circle_id, actorId) as unknown as
             | CircleSyncRow
             | undefined;
           if (persistedRow) {
-            const mineralTone: CircleMineralTone = VALID_MINERAL_TONES.has(
-              persistedRow.mineral_tone as CircleMineralTone,
-            )
-              ? (persistedRow.mineral_tone as CircleMineralTone)
-              : "slate";
-            const effectiveUpdatedAt =
-              persistedRow.joined_at &&
-              compareTimestamps(persistedRow.joined_at, persistedRow.updated_at) >
-                0
-                ? persistedRow.joined_at
-                : persistedRow.updated_at;
-            const persistedItem: SyncCircleItem = Object.freeze({
-              slug: persistedRow.slug,
-              title: persistedRow.title,
-              manifesto: persistedRow.manifesto,
-              steward_rules_zh: persistedRow.steward_rules_zh,
-              mineral_tone: mineralTone,
-              geo_city: persistedRow.geo_city,
-              domain_tags: normalizeDomainTags(
-                safeJsonParse<string[]>(persistedRow.domain_tags_json, []),
-              ),
-              joined: true,
-              updated_at: effectiveUpdatedAt,
-            });
+            const persisted = buildPersistedCircleSyncItem(persistedRow);
             recordAppliedEntity(
               "circle",
               slugKey,
-              computeCircleEntityHash(persistedItem),
-              effectiveUpdatedAt,
+              computeCircleEntityHash(persisted.item),
+              persisted.effectiveUpdatedAt,
             );
           }
           appliedCount += 1;
         }
       }
 
-      // 3.5. Bookmarked Posts Hydration (applied BEFORE Bookmarks so bookmarked own/local
-      //      posts resolve immediately on Peer B instead of waiting in deferred bookmarks!)
+      // 3.5. Bookmarked Posts Hydration — strict authenticated author ownership!
+      //      NEVER forge or attribute a synced post to a different local human account!
+      //      Own-authored posts support LWW edits; external posts not present locally
+      //      are preserved as deferred snapshots in platform_sync_deferred_bookmarks.
+      const incomingBookmarkedPostById = new Map<string, SyncBookmarkedPostItem>();
+      const deferredPostSnapshots = new Map<string, SyncBookmarkedPostItem>();
+      const conflictingBookmarkedPostIds = new Set<string>();
+      const ownHydratedPostIds = new Set<string>();
+      const incomingBookmarkIdSet = new Set<string>(
+        (bundle.bookmarks ?? []).map((b) => b.post_id),
+      );
       if ((bundle.bookmarked_posts?.length ?? 0) > 0) {
-        const localActor = this.requireActorRow(actorId);
-        const postExistsStmt = this.db.prepare(
-          "SELECT 1 FROM social_posts WHERE post_id = ?",
+        const localActor = localActorForCircles;
+        const otherActorWithHandleStmt = this.db.prepare(
+          "SELECT 1 FROM platform_actors WHERE LOWER(handle) = LOWER(?) AND actor_id != ? LIMIT 1",
         );
-        const actorByHandleStmt = this.db.prepare(
-          "SELECT actor_id FROM platform_actors WHERE LOWER(handle) = LOWER(?)",
+        const findExistingPostStmt = this.db.prepare(
+          `SELECT p.post_id, p.author_actor_id, a.handle AS author_handle,
+                  p.title, p.body, p.tags_json, p.created_at, p.updated_at
+           FROM social_posts p
+           JOIN platform_actors a ON a.actor_id = p.author_actor_id
+           WHERE p.post_id = ?`,
         );
         const insertBookmarkedPostStmt = this.db.prepare(
           `INSERT OR IGNORE INTO social_posts (
@@ -6476,6 +7532,11 @@ export class CloudSyncService {
              screening_questions, screening_reject_rules,
              created_at, updated_at
            ) VALUES (?, ?, NULL, 'general', ?, ?, ?, NULL, NULL, 0, 0, NULL, '', '', '', ?, ?)`,
+        );
+        const updateOwnBookmarkedPostStmt = this.db.prepare(
+          `UPDATE social_posts
+           SET title = ?, body = ?, tags_json = ?, updated_at = ?
+           WHERE post_id = ? AND author_actor_id = ?`,
         );
         const findCircleStmt = this.db.prepare(
           "SELECT circle_id FROM dist_circles WHERE circle_id = ? OR LOWER(slug) = LOWER(?)",
@@ -6494,58 +7555,257 @@ export class CloudSyncService {
                ) VALUES (?, ?, ?, ?, ?, ?)`,
             )
           : null;
+        const updateEnrichTimestampStmt = hasEnrichTable
+          ? this.db.prepare(
+              `UPDATE dist_post_enrichments
+               SET last_active_at_ms = MAX(last_active_at_ms, ?),
+                   updated_at_ms = MAX(updated_at_ms, ?)
+               WHERE post_id = ?`,
+            )
+          : null;
+        const findDeferredRowStmt = this.db.prepare(
+          `SELECT actor_id, post_id, created_at, updated_at, post_snapshot_json, expected_author_handle
+           FROM platform_sync_deferred_bookmarks
+           WHERE actor_id = ? AND post_id = ?`,
+        );
 
         for (const bp of bundle.bookmarked_posts ?? []) {
-          if (postExistsStmt.get(bp.post_id)) {
-            continue;
-          }
-          let targetAuthorActorId: string | null = null;
-          if (
-            bp.is_own_post === true ||
-            bp.author_handle.toLowerCase() === localActor.handle.toLowerCase()
-          ) {
-            targetAuthorActorId = actorId;
-          } else {
-            const matchedAuthor = actorByHandleStmt.get(bp.author_handle) as
-              | { readonly actor_id: string }
-              | undefined;
-            if (matchedAuthor) {
-              targetAuthorActorId = matchedAuthor.actor_id;
-            }
-          }
-          if (!targetAuthorActorId) {
-            continue;
-          }
+          incomingBookmarkedPostById.set(bp.post_id, bp);
           const createdAt = toCanonicalIso(bp.created_at);
           const updatedAt = toCanonicalIso(bp.updated_at);
-          const insertRes = insertBookmarkedPostStmt.run(
-            bp.post_id,
-            targetAuthorActorId,
-            bp.title,
-            bp.body,
-            JSON.stringify(normalizeDomainTags(bp.tags)),
-            createdAt,
-            updatedAt,
-          );
-          if (Number(insertRes.changes) > 0) {
-            if (bp.circle_id && insertEnrichStmt) {
-              const matchedCircle = findCircleStmt.get(
-                bp.circle_id,
-                bp.circle_id,
-              ) as { readonly circle_id: string } | undefined;
-              if (matchedCircle) {
-                const createdMs = Math.max(0, parseTimestampMs(createdAt) || Date.now());
-                const updatedMs = Math.max(createdMs, parseTimestampMs(updatedAt) || createdMs);
-                insertEnrichStmt.run(
-                  bp.post_id,
-                  targetAuthorActorId,
-                  matchedCircle.circle_id,
-                  updatedMs,
-                  createdMs,
-                  updatedMs,
-                );
+          const normalizedAuthorHandle = bp.author_handle.trim().toLowerCase();
+          const localHandleLower = localActor.handle.trim().toLowerCase();
+          const anotherLocalActorHasHandle =
+            normalizedAuthorHandle !== localHandleLower &&
+            otherActorWithHandleStmt.get(normalizedAuthorHandle, actorId) !==
+              undefined;
+          const isOwnAuthoredPost =
+            normalizedAuthorHandle === localHandleLower ||
+            (bp.is_own_post === true && !anotherLocalActorHasHandle);
+
+          const existingPost = findExistingPostStmt.get(bp.post_id) as
+            | {
+                readonly post_id: string;
+                readonly author_actor_id: string;
+                readonly author_handle: string;
+                readonly title: string;
+                readonly body: string;
+                readonly tags_json: string;
+                readonly created_at: string;
+                readonly updated_at: string;
               }
+            | undefined;
+
+          if (isOwnAuthoredPost) {
+            if (!existingPost) {
+              const insertRes = insertBookmarkedPostStmt.run(
+                bp.post_id,
+                actorId,
+                bp.title,
+                bp.body,
+                JSON.stringify(normalizeDomainTags(bp.tags)),
+                createdAt,
+                updatedAt,
+              );
+              if (Number(insertRes.changes) > 0) {
+                if (bp.circle_id && insertEnrichStmt) {
+                  const matchedCircle = findCircleStmt.get(
+                    bp.circle_id,
+                    bp.circle_id,
+                  ) as { readonly circle_id: string } | undefined;
+                  if (matchedCircle) {
+                    const createdMs = Math.max(
+                      0,
+                      parseTimestampMs(createdAt) || Date.now(),
+                    );
+                    const updatedMs = Math.max(
+                      createdMs,
+                      parseTimestampMs(updatedAt) || createdMs,
+                    );
+                    insertEnrichStmt.run(
+                      bp.post_id,
+                      actorId,
+                      matchedCircle.circle_id,
+                      updatedMs,
+                      createdMs,
+                      updatedMs,
+                    );
+                  }
+                }
+                ownHydratedPostIds.add(bp.post_id);
+                const persistedBp: SyncBookmarkedPostItem = Object.freeze({
+                  ...bp,
+                  author_handle: localActor.handle,
+                  author_display_name: localActor.display_name,
+                  created_at: createdAt,
+                  updated_at: updatedAt,
+                  is_own_post: true,
+                });
+                recordAppliedEntity(
+                  "bookmarked_post",
+                  bp.post_id,
+                  computeBookmarkedPostEntityHash(persistedBp),
+                  updatedAt,
+                );
+                appliedCount += 1;
+              }
+            } else if (existingPost.author_actor_id === actorId) {
+              ownHydratedPostIds.add(bp.post_id);
+              const existingTags = normalizeDomainTags(
+                safeJsonParse<string[]>(existingPost.tags_json, []),
+              );
+              const incomingTags = normalizeDomainTags(bp.tags);
+              const differs =
+                existingPost.title !== bp.title ||
+                existingPost.body !== bp.body ||
+                canonicalJson(existingTags) !== canonicalJson(incomingTags);
+              const existingPostHash = sha256Hex(
+                canonicalJson({
+                  post_id: existingPost.post_id,
+                  author_handle: existingPost.author_handle.toLowerCase(),
+                  title: existingPost.title,
+                  body: existingPost.body,
+                  tags: existingTags,
+                  created_at: existingPost.created_at,
+                }),
+              );
+              const incomingPostHash = sha256Hex(
+                canonicalJson({
+                  post_id: bp.post_id,
+                  author_handle: normalizedAuthorHandle,
+                  title: bp.title,
+                  body: bp.body,
+                  tags: incomingTags,
+                  created_at: createdAt,
+                }),
+              );
+              if (
+                (differs &&
+                  compareTimestamps(
+                    updatedAt,
+                    existingPost.updated_at,
+                    incomingPostHash,
+                    existingPostHash,
+                  ) > 0) ||
+                (!differs &&
+                  compareTimestamps(updatedAt, existingPost.updated_at) > 0)
+              ) {
+                updateOwnBookmarkedPostStmt.run(
+                  bp.title,
+                  bp.body,
+                  JSON.stringify(incomingTags),
+                  updatedAt,
+                  bp.post_id,
+                  actorId,
+                );
+                if (updateEnrichTimestampStmt) {
+                  const updatedMs = Math.max(
+                    0,
+                    parseTimestampMs(updatedAt) || Date.now(),
+                  );
+                  updateEnrichTimestampStmt.run(
+                    updatedMs,
+                    updatedMs,
+                    bp.post_id,
+                  );
+                }
+                const persistedBp: SyncBookmarkedPostItem = Object.freeze({
+                  ...bp,
+                  author_handle: localActor.handle,
+                  author_display_name: localActor.display_name,
+                  created_at: existingPost.created_at,
+                  updated_at: updatedAt,
+                  is_own_post: true,
+                });
+                recordAppliedEntity(
+                  "bookmarked_post",
+                  bp.post_id,
+                  computeBookmarkedPostEntityHash(persistedBp),
+                  updatedAt,
+                );
+                appliedCount += 1;
+              }
+            } else {
+              // Cross-instance post_id collision with a different local author!
+              conflictingBookmarkedPostIds.add(bp.post_id);
             }
+            continue;
+          }
+
+          // External author's post: NEVER forge a social_posts row under another local user!
+          if (existingPost) {
+            if (
+              existingPost.author_handle.trim().toLowerCase() !==
+              normalizedAuthorHandle
+            ) {
+              conflictingBookmarkedPostIds.add(bp.post_id);
+            }
+            continue;
+          }
+
+          // External post not yet present locally: preserve its snapshot in deferred bookmarks
+          deferredPostSnapshots.set(bp.post_id, bp);
+          const bmTomb = findTombstoneStmt.get(
+            actorId,
+            "bookmark",
+            bp.post_id,
+          ) as unknown as SyncTombstoneRow | undefined;
+          if (bmTomb && compareTimestamps(updatedAt, bmTomb.deleted_at) <= 0) {
+            continue;
+          }
+          const existingDeferred = findDeferredRowStmt.get(
+            actorId,
+            bp.post_id,
+          ) as unknown as DeferredBookmarkSyncRow | undefined;
+          const snapshotJson = JSON.stringify(bp);
+          if (existingDeferred) {
+            const prevSnapshot = existingDeferred.post_snapshot_json
+              ? safeJsonParse<Record<string, unknown> | null>(
+                  existingDeferred.post_snapshot_json,
+                  null,
+                )
+              : null;
+            const prevSnapUpdatedAt =
+              typeof prevSnapshot?.["updated_at"] === "string"
+                ? prevSnapshot["updated_at"]
+                : null;
+            if (
+              !existingDeferred.post_snapshot_json ||
+              prevSnapUpdatedAt === null ||
+              compareTimestamps(updatedAt, prevSnapUpdatedAt) > 0 ||
+              existingDeferred.expected_author_handle !== normalizedAuthorHandle
+            ) {
+              this.db
+                .prepare(
+                  `UPDATE platform_sync_deferred_bookmarks
+                   SET post_snapshot_json = ?, expected_author_handle = ?
+                   WHERE actor_id = ? AND post_id = ?`,
+                )
+                .run(snapshotJson, normalizedAuthorHandle, actorId, bp.post_id);
+              recordAppliedEntity(
+                "bookmarked_post",
+                bp.post_id,
+                computeBookmarkedPostEntityHash(bp),
+                updatedAt,
+              );
+              appliedCount += 1;
+            }
+          } else if (!incomingBookmarkIdSet.has(bp.post_id)) {
+            this.db
+              .prepare(
+                `INSERT OR IGNORE INTO platform_sync_deferred_bookmarks (
+                   actor_id, post_id, created_at, updated_at,
+                   post_snapshot_json, expected_author_handle
+                 ) VALUES (?, ?, ?, ?, ?, ?)`,
+              )
+              .run(
+                actorId,
+                bp.post_id,
+                createdAt,
+                updatedAt,
+                snapshotJson,
+                normalizedAuthorHandle,
+              );
             recordAppliedEntity(
               "bookmarked_post",
               bp.post_id,
@@ -6683,8 +7943,11 @@ export class CloudSyncService {
               revision: snap.revision,
               summary: snap.summary,
               artifacts: [], // filled below with hydrated artifact_ids
-              ...(snap.variant_candidates && snap.variant_candidates.length > 0
-                ? { variant_candidates: snap.variant_candidates }
+              ...(snap.variant_candidates !== undefined
+                ? { variant_candidates: [...snap.variant_candidates] }
+                : {}),
+              ...(snap.selected_variant_id !== undefined
+                ? { selected_variant_id: snap.selected_variant_id }
                 : {}),
               updated_at: snap.updated_at,
             });
@@ -7204,10 +8467,14 @@ export class CloudSyncService {
           `SELECT message_id, thread_id, seq, sender_actor_id, message_kind,
                   body, client_message_id, retracted_at, created_at, updated_at
            FROM im_messages
-           WHERE thread_id = ? AND created_at = ? AND retracted_at IS NULL`,
+           WHERE thread_id = ?
+             AND created_at = ?
+             AND retracted_at IS NULL
+             AND (client_message_id IS NULL OR TRIM(client_message_id) = '')`,
         );
 
         const bySyncId = new Map<string, SavedMessageSyncRow>();
+        const claimedLegacyMessageIds = new Set<string>();
         const tombstoneCache = new Map<string, SyncTombstoneRow | null>();
 
         const lookupExistingNote = (
@@ -7415,7 +8682,8 @@ export class CloudSyncService {
             continue;
           }
 
-          // Fallback dedup by (created_at, content_hash) using indexed lookup ONLY when ID missed
+          // Fallback dedup by (created_at, content_hash) ONLY for legacy local notes
+          // whose client_message_id IS NULL — NEVER merge into a note with a different explicit ID!
           if (!existing) {
             const incomingBodyHash = computeSavedNoteContentHash(note.body);
             const sameCreatedAtRows = findByCreatedAtStmt.all(
@@ -7423,9 +8691,18 @@ export class CloudSyncService {
               note.created_at,
             ) as unknown as SavedMessageSyncRow[];
             for (const candidate of sameCreatedAtRows) {
+              if (
+                claimedLegacyMessageIds.has(candidate.message_id) ||
+                (candidate.client_message_id !== null &&
+                  candidate.client_message_id.trim().length > 0 &&
+                  candidate.client_message_id.trim() !== note.client_sync_id)
+              ) {
+                continue;
+              }
               const candHash = computeSavedNoteContentHash(candidate.body);
               if (candHash === incomingBodyHash || candHash === note.content_hash) {
                 existing = candidate;
+                claimedLegacyMessageIds.add(candidate.message_id);
                 bySyncId.set(note.client_sync_id, candidate);
                 break;
               }
@@ -7653,7 +8930,8 @@ export class CloudSyncService {
           .get(bm.post_id, actorId) as unknown as BookmarkSyncRow | undefined;
         const existingDeferred = this.db
           .prepare(
-            `SELECT actor_id, post_id, created_at, updated_at
+            `SELECT actor_id, post_id, created_at, updated_at,
+                    post_snapshot_json, expected_author_handle
              FROM platform_sync_deferred_bookmarks
              WHERE actor_id = ? AND post_id = ?`,
           )
@@ -7749,14 +9027,49 @@ export class CloudSyncService {
         }
 
         if (!existingBm) {
-          const postExists = this.db
-            .prepare("SELECT 1 FROM social_posts WHERE post_id = ?")
-            .get(bm.post_id);
+          const matchedSnapshot =
+            deferredPostSnapshots.get(bm.post_id) ??
+            incomingBookmarkedPostById.get(bm.post_id);
+          const expectedAuthorHandle =
+            bm.author_handle?.trim().toLowerCase() ??
+            matchedSnapshot?.author_handle.trim().toLowerCase() ??
+            existingDeferred?.expected_author_handle?.trim().toLowerCase() ??
+            null;
+          const postRow = this.db
+            .prepare(
+              `SELECT p.post_id, a.handle AS author_handle
+               FROM social_posts p
+               JOIN platform_actors a ON a.actor_id = p.author_actor_id
+               WHERE p.post_id = ?`,
+            )
+            .get(bm.post_id) as
+            | { readonly post_id: string; readonly author_handle: string }
+            | undefined;
           const createdAt = toCanonicalIso(bm.created_at ?? bm.updated_at);
           const updatedAt = toCanonicalIso(bm.updated_at);
-          if (!postExists) {
+          const hasAuthorMismatch =
+            conflictingBookmarkedPostIds.has(bm.post_id) ||
+            (postRow !== undefined &&
+              !ownHydratedPostIds.has(bm.post_id) &&
+              expectedAuthorHandle !== null &&
+              postRow.author_handle.trim().toLowerCase() !==
+                expectedAuthorHandle);
+
+          if (hasAuthorMismatch) {
+            // Cross-instance post_id collision: NEVER bind bookmark to a different author's local post!
+            continue;
+          }
+
+          if (!postRow) {
+            const snapshotJson = matchedSnapshot
+              ? JSON.stringify(matchedSnapshot)
+              : (existingDeferred?.post_snapshot_json ?? null);
+            const snapshotChanged =
+              snapshotJson !== null &&
+              snapshotJson !== (existingDeferred?.post_snapshot_json ?? null);
             if (
               existingDeferred &&
+              !snapshotChanged &&
               compareTimestamps(updatedAt, existingDeferred.updated_at) <= 0
             ) {
               continue;
@@ -7767,13 +9080,23 @@ export class CloudSyncService {
             this.db
               .prepare(
                 `INSERT INTO platform_sync_deferred_bookmarks (
-                   actor_id, post_id, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?)
+                   actor_id, post_id, created_at, updated_at,
+                   post_snapshot_json, expected_author_handle
+                 ) VALUES (?, ?, ?, ?, ?, ?)
                  ON CONFLICT(actor_id, post_id) DO UPDATE SET
                    created_at = excluded.created_at,
-                   updated_at = excluded.updated_at`,
+                   updated_at = excluded.updated_at,
+                   post_snapshot_json = COALESCE(excluded.post_snapshot_json, platform_sync_deferred_bookmarks.post_snapshot_json),
+                   expected_author_handle = COALESCE(excluded.expected_author_handle, platform_sync_deferred_bookmarks.expected_author_handle)`,
               )
-              .run(actorId, bm.post_id, createdAt, updatedAt);
+              .run(
+                actorId,
+                bm.post_id,
+                createdAt,
+                updatedAt,
+                snapshotJson,
+                expectedAuthorHandle,
+              );
             recordAppliedEntity(
               "bookmark",
               bm.post_id,
@@ -7784,6 +9107,14 @@ export class CloudSyncService {
               }),
               updatedAt,
             );
+            if (matchedSnapshot) {
+              recordAppliedEntity(
+                "bookmarked_post",
+                bm.post_id,
+                computeBookmarkedPostEntityHash(matchedSnapshot),
+                toCanonicalIso(matchedSnapshot.updated_at),
+              );
+            }
             appliedCount += 1;
             continue;
           }
@@ -7820,7 +9151,8 @@ export class CloudSyncService {
       // 6.5. Content-Addressed Binary Uploads (SHA-256 & <= 2 MiB verified, atomic blob write)
       if ((bundle.uploads?.length ?? 0) > 0) {
         const findUploadStmt = this.db.prepare(
-          `SELECT upload_id, uploader_actor_id, storage_mode, blob_relpath, data_base64
+          `SELECT upload_id, uploader_actor_id, sha256, byte_length,
+                  storage_mode, blob_relpath, data_base64
            FROM platform_uploads WHERE upload_id = ?`,
         );
         const checkThreadMemberStmt = this.db.prepare(
@@ -7854,6 +9186,8 @@ export class CloudSyncService {
             | {
                 readonly upload_id: string;
                 readonly uploader_actor_id: string;
+                readonly sha256: string;
+                readonly byte_length: number;
                 readonly storage_mode: string;
                 readonly blob_relpath: string | null;
                 readonly data_base64: string;
@@ -7862,9 +9196,24 @@ export class CloudSyncService {
 
           if (existingUpload) {
             if (existingUpload.uploader_actor_id !== actorId) {
-              continue;
+              throw new BotCampApiError(
+                API_ERROR_CODES.POLICY_VIOLATION,
+                409,
+                `Sync upload_id "${upl.upload_id}" conflicts with an existing upload owned by another account.`,
+              );
             }
-            // Heal missing on-disk blob for an existing upload owned by this actor
+            const existingSha = existingUpload.sha256.trim().toLowerCase();
+            if (
+              existingSha !== actualSha ||
+              existingUpload.byte_length !== decoded.byteLength
+            ) {
+              throw new BotCampApiError(
+                API_ERROR_CODES.POLICY_VIOLATION,
+                409,
+                `Sync upload "${upl.upload_id}" content digest/length conflict with existing record (expected sha256=${existingSha}, bytes=${String(existingUpload.byte_length)}).`,
+              );
+            }
+            // Heal missing on-disk blob ONLY after verifying exact SHA-256 & byte length match
             if (
               this.blobStoreDir !== null &&
               existingUpload.storage_mode === "fs_sha256"
@@ -8120,6 +9469,78 @@ export class CloudSyncService {
     }
   }
 
+  private async readBoundedUpstreamResponseText(
+    resp: Response,
+    maxBytes: number,
+  ): Promise<string> {
+    const rawContentLength =
+      typeof resp.headers?.get === "function"
+        ? resp.headers.get("content-length")
+        : null;
+    if (rawContentLength !== null && /^\d+$/.test(rawContentLength.trim())) {
+      const declaredBytes = Number.parseInt(rawContentLength.trim(), 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // Ignore stream cancel errors
+        }
+        throw new Error(
+          `Sync upstream response exceeded maximum allowed size of ${String(maxBytes)} bytes (content-length=${String(declaredBytes)}).`,
+        );
+      }
+    }
+
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          if (!value || value.byteLength === 0) {
+            continue;
+          }
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore cancel errors
+            }
+            throw new Error(
+              `Sync upstream response body exceeded maximum allowed size of ${String(maxBytes)} bytes.`,
+            );
+          }
+          chunks.push(
+            Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+          );
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors
+        }
+      }
+      return chunks.length === 0
+        ? ""
+        : Buffer.concat(chunks, totalBytes).toString("utf8");
+    }
+
+    const text = await resp.text();
+    const textBytes = Buffer.byteLength(text, "utf8");
+    if (textBytes > maxBytes) {
+      throw new Error(
+        `Sync upstream response exceeded maximum allowed size of ${String(maxBytes)} bytes (got ${String(textBytes)} bytes).`,
+      );
+    }
+    return text;
+  }
+
   private async fetchUpstreamJson<T>(
     url: string,
     init: {
@@ -8150,7 +9571,10 @@ export class CloudSyncService {
         redirect: "error",
         signal: controller.signal,
       });
-      const text = await resp.text();
+      const text = await this.readBoundedUpstreamResponseText(
+        resp,
+        MAX_UPSTREAM_RESPONSE_BYTES,
+      );
       let parsed: unknown = null;
       if (text.trim().length > 0) {
         try {
@@ -8372,8 +9796,8 @@ export class CloudSyncService {
            actor_id, upstream_url, remote_handle, remote_token,
            remote_server_instance_id, auto_sync,
            last_pulled_seq, last_pushed_seq, last_synced_at, last_error,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+           partial_sync_has_more, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
          ON CONFLICT(actor_id) DO UPDATE SET
            upstream_url = excluded.upstream_url,
            remote_handle = excluded.remote_handle,
@@ -8384,6 +9808,7 @@ export class CloudSyncService {
            last_pushed_seq = excluded.last_pushed_seq,
            last_synced_at = excluded.last_synced_at,
            last_error = NULL,
+           partial_sync_has_more = excluded.partial_sync_has_more,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -8396,9 +9821,17 @@ export class CloudSyncService {
         sameTarget ? existing.last_pulled_seq : 0,
         sameTarget ? existing.last_pushed_seq : 0,
         sameTarget ? existing.last_synced_at : null,
+        sameTarget ? (existing.partial_sync_has_more ?? 0) : 0,
         existing?.created_at ?? nowIso,
         nowIso,
       );
+    if (!sameTarget) {
+      this.db
+        .prepare(
+          "DELETE FROM platform_sync_upstream_watermarks WHERE actor_id = ?",
+        )
+        .run(actorId);
+    }
 
     this.ensureAutoSyncTimerState();
     return this.getStatus(actorId);
@@ -8408,6 +9841,11 @@ export class CloudSyncService {
     this.requireActorRow(actorId);
     this.db
       .prepare("DELETE FROM platform_sync_upstreams WHERE actor_id = ?")
+      .run(actorId);
+    this.db
+      .prepare(
+        "DELETE FROM platform_sync_upstream_watermarks WHERE actor_id = ?",
+      )
       .run(actorId);
     this.ensureAutoSyncTimerState();
     return this.getStatus(actorId);
@@ -8442,13 +9880,39 @@ export class CloudSyncService {
         allowPrivateNet: this.allowPrivateNetSync,
       });
 
-      // 1. Pull remote delta pages from upstream (with automatic cursor reset on remote DB reset)
+      // 1. Pull remote delta pages from upstream (with automatic cursor reset on remote DB reset
+      //    and persistent pulled entity watermarks across page retries!)
       let pullCursor = upstream.last_pulled_seq;
       let persistedLastPushedSeq = upstream.last_pushed_seq;
       let knownRemoteInstanceId = upstream.remote_server_instance_id ?? null;
       let remoteInstanceResetDone = false;
       let pulledItems = 0;
+      let pullHasMoreRemaining = false;
+      let upstreamUnreadableUploadsCount = 0;
+      const upstreamOversizedUploadIds = new Set<string>();
       const pulledEntityVersions = new Map<string, string>();
+      const persistedWatermarkRows = this.db
+        .prepare(
+          `SELECT entity_key, version_token
+           FROM platform_sync_upstream_watermarks
+           WHERE actor_id = ?`,
+        )
+        .all(actorId) as {
+        readonly entity_key: string;
+        readonly version_token: string;
+      }[];
+      for (const wm of persistedWatermarkRows) {
+        pulledEntityVersions.set(wm.entity_key, wm.version_token);
+      }
+
+      const upsertWatermarkStmt = this.db.prepare(
+        `INSERT INTO platform_sync_upstream_watermarks (
+           actor_id, entity_key, version_token, updated_at
+         ) VALUES (?, ?, ?, ?)
+         ON CONFLICT(actor_id, entity_key) DO UPDATE SET
+           version_token = excluded.version_token,
+           updated_at = excluded.updated_at`,
+      );
 
       for (let pageIdx = 0; pageIdx < MAX_PULL_PAGES; pageIdx += 1) {
         const pullUrl = `${safeUpstreamUrl}/v1/platform/sync/pull?since_seq=${String(pullCursor)}&limit=200`;
@@ -8487,7 +9951,7 @@ export class CloudSyncService {
         }
 
         // If upstream's server_instance_id changed (e.g. cloud DB was wiped/rebuilt),
-        // reset both pull & push cursors to 0 so full bidirectional state re-syncs cleanly!
+        // reset both pull & push cursors and watermarks so full bidirectional state re-syncs cleanly!
         if (
           observedRemoteInstanceId !== null &&
           knownRemoteInstanceId !== null &&
@@ -8505,10 +9969,16 @@ export class CloudSyncService {
                SET remote_server_instance_id = ?,
                    last_pulled_seq = 0,
                    last_pushed_seq = 0,
+                   partial_sync_has_more = 0,
                    updated_at = ?
                WHERE actor_id = ?`,
             )
             .run(knownRemoteInstanceId, new Date().toISOString(), actorId);
+          this.db
+            .prepare(
+              "DELETE FROM platform_sync_upstream_watermarks WHERE actor_id = ?",
+            )
+            .run(actorId);
           continue;
         }
         if (
@@ -8523,30 +9993,66 @@ export class CloudSyncService {
             .run(knownRemoteInstanceId, new Date().toISOString(), actorId);
         }
 
+        if (
+          typeof pullResp.data.unreadable_uploads_count === "number" &&
+          pullResp.data.unreadable_uploads_count > upstreamUnreadableUploadsCount
+        ) {
+          upstreamUnreadableUploadsCount =
+            pullResp.data.unreadable_uploads_count;
+        }
+        if (Array.isArray(pullResp.data.skipped_oversized_upload_ids)) {
+          for (const oid of pullResp.data.skipped_oversized_upload_ids) {
+            if (typeof oid === "string" && oid.trim().length > 0) {
+              upstreamOversizedUploadIds.add(oid.trim());
+            }
+          }
+        }
+
         const { bundle: sanitizedIncoming } = sanitizeIncomingBundleWithDigest(
           pullResp.data.bundle ?? emptyBundle(),
         );
-        const applied = this.applyBundleInternal(actorId, sanitizedIncoming);
-        pulledItems += applied.appliedCount;
-        for (const [k, version] of applied.appliedEntityVersions.entries()) {
-          pulledEntityVersions.set(k, version);
-        }
-
         const nextSeq =
           typeof pullResp.data.latest_seq === "number" &&
           Number.isInteger(pullResp.data.latest_seq)
             ? Math.max(pullCursor, pullResp.data.latest_seq)
             : pullCursor;
-        if (nextSeq > pullCursor) {
+
+        // Apply bundle, persist pulled entity watermarks, and advance last_pulled_seq
+        // atomically so a later page failure never loses watermarks and never re-pushes Page 1!
+        const applied = this.runInTransaction(() => {
+          const res = this.applyBundleInCurrentTransaction(
+            actorId,
+            sanitizedIncoming,
+          );
+          const pageNowIso = new Date().toISOString();
+          for (const [k, version] of res.appliedEntityVersions.entries()) {
+            upsertWatermarkStmt.run(actorId, k, version, pageNowIso);
+          }
+          if (nextSeq > pullCursor) {
+            this.db
+              .prepare(
+                "UPDATE platform_sync_upstreams SET last_pulled_seq = ?, updated_at = ? WHERE actor_id = ?",
+              )
+              .run(nextSeq, pageNowIso, actorId);
+          }
+          return res;
+        });
+        pulledItems += applied.appliedCount;
+        for (const [k, version] of applied.appliedEntityVersions.entries()) {
+          pulledEntityVersions.set(k, version);
+        }
+        const cursorAdvanced = nextSeq > pullCursor;
+        if (cursorAdvanced) {
           pullCursor = nextSeq;
-          this.db
-            .prepare(
-              "UPDATE platform_sync_upstreams SET last_pulled_seq = ?, updated_at = ? WHERE actor_id = ?",
-            )
-            .run(pullCursor, new Date().toISOString(), actorId);
         }
 
         if (!pullResp.data.has_more) {
+          pullHasMoreRemaining = false;
+          break;
+        }
+        pullHasMoreRemaining = true;
+        if (!cursorAdvanced) {
+          // Guard against non-advancing upstream cursor while preserving continuation state
           break;
         }
       }
@@ -8682,12 +10188,28 @@ export class CloudSyncService {
           outboundEntries.push({ kind: "read_cursor", seq, item: r.item });
         }
       }
+      let minUnreadablePushSeq: number | null = null;
+      const localUnreadableUploadIds: string[] = [];
+      for (const u of entities.unreadableUploads) {
+        const seq = shouldPush(`upload::${u.key}`, u.hash, u.updatedAt);
+        if (seq !== null) {
+          localUnreadableUploadIds.push(u.key);
+          if (minUnreadablePushSeq === null || seq < minUnreadablePushSeq) {
+            minUnreadablePushSeq = seq;
+          }
+        }
+      }
       for (const u of entities.uploads) {
         const seq = shouldPush(`upload::${u.key}`, u.hash, u.updatedAt);
         if (seq !== null) {
           const materialized = u.materialize();
           if (materialized) {
             outboundEntries.push({ kind: "upload", seq, item: materialized });
+          } else {
+            localUnreadableUploadIds.push(u.key);
+            if (minUnreadablePushSeq === null || seq < minUnreadablePushSeq) {
+              minUnreadablePushSeq = seq;
+            }
           }
         }
       }
@@ -8766,44 +10288,21 @@ export class CloudSyncService {
         }
       }
 
-      // Sort by monotonic sync_seq ASC so per-chunk cursor advancement never skips lower seqs
-      outboundEntries.sort((a, b) => a.seq - b.seq);
+      // Hold outbound push strictly before any unreadable local upload blob so
+      // last_pushed_seq never advances silently past a temporarily missing file!
+      const deliverableOutbound =
+        minUnreadablePushSeq !== null
+          ? outboundEntries.filter((entry) => entry.seq < minUnreadablePushSeq)
+          : outboundEntries;
 
-      const estimateEntryBytes = (entry: OutboundEntry): number => {
-        if (entry.kind === "upload") {
-          return entry.item.content_base64.length + 512;
-        }
-        return JSON.stringify(entry.item).length + 64;
+      // Sort by monotonic sync_seq ASC so per-chunk cursor advancement never skips lower seqs
+      deliverableOutbound.sort((a, b) => a.seq - b.seq);
+
+      const measureEntryUtf8Bytes = (entry: OutboundEntry): number => {
+        return Buffer.byteLength(JSON.stringify(entry.item), "utf8") + 64;
       };
 
-      // 3. Push outbound local delta in chunks of <= 200 items and <= 3.5 MiB,
-      //    advancing last_pushed_seq ONLY per acked chunk
-      let pushedItems = 0;
-      let offset = 0;
-      while (offset < outboundEntries.length) {
-        const chunk: OutboundEntry[] = [];
-        let estimatedBytes = 0;
-        while (
-          offset < outboundEntries.length &&
-          chunk.length < OUTBOUND_PUSH_CHUNK_SIZE
-        ) {
-          const nextEntry = outboundEntries[offset];
-          if (!nextEntry) {
-            offset += 1;
-            continue;
-          }
-          const entryBytes = estimateEntryBytes(nextEntry);
-          if (
-            chunk.length > 0 &&
-            estimatedBytes + entryBytes > MAX_OUTBOUND_CHUNK_ESTIMATED_BYTES
-          ) {
-            break;
-          }
-          chunk.push(nextEntry);
-          estimatedBytes += entryBytes;
-          offset += 1;
-        }
-
+      const buildChunkBundle = (chunk: readonly OutboundEntry[]): SyncDeltaBundle => {
         let preferences: SyncPreferencesItem | null = null;
         const savedNotes: SyncSavedNoteItem[] = [];
         const bookmarks: SyncBookmarkItem[] = [];
@@ -8846,7 +10345,7 @@ export class CloudSyncService {
           }
         }
 
-        const chunkBundle: SyncDeltaBundle = Object.freeze({
+        return Object.freeze({
           preferences,
           saved_notes: Object.freeze(savedNotes),
           bookmarks: Object.freeze(bookmarks),
@@ -8857,7 +10356,47 @@ export class CloudSyncService {
           uploads: Object.freeze(uploads),
           bookmarked_posts: Object.freeze(bookmarkedPosts),
         });
+      };
 
+      // 3. Build initial UTF-8 byte-bounded chunks (<= 200 items and <= 3.2 MiB UTF-8 bytes),
+      //    splitting in half and retrying automatically if upstream ever returns HTTP 413!
+      const pendingChunks: OutboundEntry[][] = [];
+      let offset = 0;
+      while (offset < deliverableOutbound.length) {
+        const chunk: OutboundEntry[] = [];
+        let utf8Bytes = 256; // JSON envelope overhead
+        while (
+          offset < deliverableOutbound.length &&
+          chunk.length < OUTBOUND_PUSH_CHUNK_SIZE
+        ) {
+          const nextEntry = deliverableOutbound[offset];
+          if (!nextEntry) {
+            offset += 1;
+            continue;
+          }
+          const entryBytes = measureEntryUtf8Bytes(nextEntry);
+          if (
+            chunk.length > 0 &&
+            utf8Bytes + entryBytes > MAX_OUTBOUND_CHUNK_UTF8_BYTES
+          ) {
+            break;
+          }
+          chunk.push(nextEntry);
+          utf8Bytes += entryBytes;
+          offset += 1;
+        }
+        if (chunk.length > 0) {
+          pendingChunks.push(chunk);
+        }
+      }
+
+      let pushedItems = 0;
+      while (pendingChunks.length > 0) {
+        const chunk = pendingChunks.shift();
+        if (!chunk || chunk.length === 0) {
+          continue;
+        }
+        const chunkBundle = buildChunkBundle(chunk);
         if (countBundleItems(chunkBundle) === 0) {
           continue;
         }
@@ -8865,6 +10404,7 @@ export class CloudSyncService {
         const chunkMinSeq = chunk[0]?.seq ?? persistedLastPushedSeq;
         const chunkMaxSeq =
           chunk[chunk.length - 1]?.seq ?? persistedLastPushedSeq;
+        const chunkUploads = chunkBundle.uploads ?? [];
         const idempotencyKey = `sync_${this.serverInstanceId}_${sha256Hex(
           canonicalJson({
             actorId,
@@ -8872,7 +10412,7 @@ export class CloudSyncService {
             chunkMaxSeq,
             bundle: {
               ...chunkBundle,
-              uploads: uploads.map((u) => ({
+              uploads: chunkUploads.map((u) => ({
                 upload_id: u.upload_id,
                 sha256: u.sha256,
                 byte_size: u.byte_size,
@@ -8886,6 +10426,18 @@ export class CloudSyncService {
           idempotency_key: idempotencyKey,
           bundle: chunkBundle,
         };
+
+        // Pre-flight exact UTF-8 payload check: split in half if serialized body exceeds cap
+        if (
+          chunk.length > 1 &&
+          Buffer.byteLength(JSON.stringify(pushReq), "utf8") >
+            MAX_OUTBOUND_CHUNK_UTF8_BYTES
+        ) {
+          const mid = Math.floor(chunk.length / 2);
+          pendingChunks.unshift(chunk.slice(0, mid), chunk.slice(mid));
+          continue;
+        }
+
         const pushResp = await this.fetchUpstreamJson<SyncPushResponse>(
           `${safeUpstreamUrl}/v1/platform/sync/push`,
           {
@@ -8894,6 +10446,14 @@ export class CloudSyncService {
             body: pushReq,
           },
         );
+
+        // Adaptive 413 Payload Too Large fallback: halve chunk and retry in strict seq order
+        if (pushResp.status === 413 && chunk.length > 1) {
+          const mid = Math.floor(chunk.length / 2);
+          pendingChunks.unshift(chunk.slice(0, mid), chunk.slice(mid));
+          continue;
+        }
+
         if (!pushResp.data || !pushResp.data.accepted) {
           if (pushResp.status === 401) {
             throw new BotCampApiError(
@@ -8923,24 +10483,54 @@ export class CloudSyncService {
           .run(persistedLastPushedSeq, new Date().toISOString(), actorId);
       }
 
-      const finalPushedSeq = Math.max(persistedLastPushedSeq, actorMaxSeq);
+      const finalPushedSeq =
+        minUnreadablePushSeq !== null
+          ? Math.max(
+              persistedLastPushedSeq,
+              Math.min(actorMaxSeq, minUnreadablePushSeq - 1),
+            )
+          : Math.max(persistedLastPushedSeq, actorMaxSeq);
+      const totalUnreadableUploads =
+        localUnreadableUploadIds.length + upstreamUnreadableUploadsCount;
+      const partialSyncHasMore =
+        pullHasMoreRemaining || totalUnreadableUploads > 0;
       const syncedAt = new Date().toISOString();
+      const partialNotice = pullHasMoreRemaining
+        ? `Sync paused at ${String(MAX_PULL_PAGES)}-page safety cap with more remote items pending; run sync again to continue.`
+        : totalUnreadableUploads > 0
+          ? `Sync paused before ${String(totalUnreadableUploads)} unreadable upload blob(s); restore missing blob file and retry.`
+          : null;
+
       this.db
         .prepare(
           `UPDATE platform_sync_upstreams
            SET remote_server_instance_id = ?,
-               last_pulled_seq = ?, last_pushed_seq = ?,
-               last_synced_at = ?, last_error = NULL, updated_at = ?
+               last_pulled_seq = ?,
+               last_pushed_seq = ?,
+               last_synced_at = ?,
+               last_error = ?,
+               partial_sync_has_more = ?,
+               updated_at = ?
            WHERE actor_id = ?`,
         )
         .run(
           knownRemoteInstanceId,
           pullCursor,
           finalPushedSeq,
-          syncedAt,
+          partialSyncHasMore ? upstream.last_synced_at : syncedAt,
+          partialNotice,
+          partialSyncHasMore ? 1 : 0,
           syncedAt,
           actorId,
         );
+
+      if (!partialSyncHasMore && finalPushedSeq >= actorMaxSeq) {
+        this.db
+          .prepare(
+            "DELETE FROM platform_sync_upstream_watermarks WHERE actor_id = ?",
+          )
+          .run(actorId);
+      }
 
       if (pulledItems > 0 || pushedItems > 0) {
         this.notifySyncApplied(actorId, {
@@ -8949,11 +10539,43 @@ export class CloudSyncService {
         });
       }
 
+      if (
+        pullHasMoreRemaining &&
+        upstream.auto_sync === 1 &&
+        !this.closed
+      ) {
+        const contTimer = setTimeout(() => {
+          if (!this.closed && !this.inFlightReplications.has(actorId)) {
+            void this.replicateWithUpstream(actorId).catch(() => {
+              // Errors persisted into platform_sync_upstreams.last_error
+            });
+          }
+        }, 250);
+        contTimer.unref();
+      }
+
+      const combinedOversizedIds = Array.from(
+        new Set<string>([
+          ...entities.oversizedUploadIds,
+          ...upstreamOversizedUploadIds,
+        ]),
+      );
+
       return Object.freeze({
         status: this.getStatus(actorId),
         pulled_items: pulledItems,
         pushed_items: pushedItems,
         synced_at: syncedAt,
+        partial_sync_has_more: partialSyncHasMore,
+        skipped_oversized_uploads_count: combinedOversizedIds.length,
+        ...(combinedOversizedIds.length > 0
+          ? {
+              skipped_oversized_upload_ids: Object.freeze(combinedOversizedIds),
+            }
+          : {}),
+        ...(totalUnreadableUploads > 0
+          ? { unreadable_uploads_count: totalUnreadableUploads }
+          : {}),
       });
     } catch (error) {
       this.persistUpstreamError(actorId, error, upstream.remote_token);

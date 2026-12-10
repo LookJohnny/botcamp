@@ -14,6 +14,16 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import {
+  hasUnescapedGfmPipe,
+  isMarkdownFenceClose,
+  measureLeadingIndentColumns,
+  parseGfmTableSeparator,
+  parseMarkdownFenceOpen,
+  renderLinearInlineMarkdown,
+  resolveNestedListDepth,
+  splitGfmPipeRow,
+} from "./MarkdownBody.js";
 
 // ─── Exported Contracts ─────────────────────────────────────────────────────
 
@@ -92,6 +102,7 @@ type RichBlock =
       readonly kind: "list_item";
       readonly blockIndex: number;
       readonly marker: string;
+      readonly depth: number;
       readonly text: string;
       readonly lineStart: number;
       readonly lineEnd: number;
@@ -262,106 +273,28 @@ function truncateSnippet(raw: string, maxChars = 84): string {
   return `${normalized.slice(0, maxChars)}…`;
 }
 
-// ─── Inline Markdown Formatter (Clean & Safe) ───────────────────────────────
+// ─── Inline Markdown Formatter (Linear-Time, Zero Backtracking) ─────────────
 
-const VIEWER_SAFE_WEB_SCHEME_RE = new RegExp(
-  `^(?:${["http", "https"].join("|")})://\\S+$`,
-  "i",
-);
-const VIEWER_SAFE_MAIL_SCHEME_RE = new RegExp("^mailto:[^\\s<>]+$", "i");
+const VIEWER_INLINE_CODE_STYLE: CSSProperties = {
+  padding: "1px 5px",
+  borderRadius: 5,
+  background: "var(--bg-input)",
+  border: "1px solid var(--border-subtle)",
+  fontSize: "0.9em",
+  whiteSpace: "nowrap",
+};
 
-function sanitizeViewerLinkHref(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  if (
-    VIEWER_SAFE_WEB_SCHEME_RE.test(trimmed) ||
-    VIEWER_SAFE_MAIL_SCHEME_RE.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  return null;
-}
+const VIEWER_STRONG_STYLE: CSSProperties = {
+  fontWeight: 700,
+};
 
 function renderFormattedInline(text: string, allowLinks = true): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  const regex =
-    /(`[^`\n]+`|\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)|\*\*(?:[^*\n]+|\*(?!\*)[^*\n]*)+\*\*|\*[^\s*](?:[^*\n]*?[^\s*])?\*)/g;
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-  let k = 0;
-
-  while ((match = regex.exec(text)) !== null) {
-    const token = match[0];
-    if (match.index > lastIdx) {
-      nodes.push(text.slice(lastIdx, match.index));
-    }
-    if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code
-          key={`c_${String(k++)}`}
-          className="bc-inline-code"
-          style={{
-            padding: "1px 5px",
-            borderRadius: 5,
-            background: "var(--bg-input)",
-            border: "1px solid var(--border-subtle)",
-            fontSize: "0.9em",
-            whiteSpace: "nowrap",
-          }}
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (
-      token.startsWith("[") &&
-      match[2] !== undefined &&
-      match[3] !== undefined
-    ) {
-      const label = match[2];
-      const rawUrl = match[3];
-      const safeHref = allowLinks ? sanitizeViewerLinkHref(rawUrl) : null;
-      if (safeHref) {
-        nodes.push(
-          <a
-            key={`lnk_${String(k++)}`}
-            href={safeHref}
-            className="bc-md-link"
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {renderFormattedInline(label, false)}
-          </a>,
-        );
-      } else {
-        nodes.push(
-          <span key={`ulnk_${String(k++)}`}>
-            {renderFormattedInline(label, false)}
-          </span>,
-        );
-      }
-    } else if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
-      nodes.push(
-        <strong key={`b_${String(k++)}`} style={{ fontWeight: 700 }}>
-          {renderFormattedInline(token.slice(2, -2), allowLinks)}
-        </strong>,
-      );
-    } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
-      nodes.push(
-        <em key={`i_${String(k++)}`}>
-          {renderFormattedInline(token.slice(1, -1), allowLinks)}
-        </em>,
-      );
-    } else {
-      nodes.push(token);
-    }
-    lastIdx = match.index + token.length;
-  }
-
-  if (lastIdx < text.length) {
-    nodes.push(text.slice(lastIdx));
-  }
-  return nodes;
+  return renderLinearInlineMarkdown(text, {
+    allowLinks,
+    enableMentionsAndTags: false,
+    inlineCodeStyle: VIEWER_INLINE_CODE_STYLE,
+    strongStyle: VIEWER_STRONG_STYLE,
+  });
 }
 
 // ─── CSV / TSV & Markdown Pipe Table Parsers ────────────────────────────────
@@ -447,18 +380,11 @@ function parseCsvOrTsvTable(
 }
 
 function splitMarkdownPipeRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((cell) => cell.trim());
+  return splitGfmPipeRow(line);
 }
 
 function isMarkdownTableSeparator(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
-  const cells = splitMarkdownPipeRow(trimmed);
-  if (cells.length === 0) return false;
-  return cells.every((c) => /^:?-{2,}:?$/.test(c));
+  return parseGfmTableSeparator(line) !== null;
 }
 
 // ─── Rich Document Block Parser ─────────────────────────────────────────────
@@ -466,6 +392,7 @@ function isMarkdownTableSeparator(line: string): boolean {
 function parseRichDocumentBlocks(content: string): RichBlock[] {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const blocks: RichBlock[] = [];
+  let listIndentStack: number[] = [];
   let blockIndex = 0;
   let i = 0;
 
@@ -478,14 +405,14 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
       continue;
     }
 
-    // 1. Fenced code block
-    const fenceMatch = /^```([^\s`]*)/.exec(trimmed);
-    if (fenceMatch) {
-      const lang = fenceMatch[1] ?? "text";
+    // 1. Fenced code block (supports ``` / ````+ and ~~~+ fences)
+    const openFence = parseMarkdownFenceOpen(line);
+    if (openFence) {
+      listIndentStack = [];
       const startLine = i + 1;
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !(lines[i] ?? "").trim().startsWith("```")) {
+      while (i < lines.length && !isMarkdownFenceClose(lines[i] ?? "", openFence)) {
         codeLines.push(lines[i] ?? "");
         i += 1;
       }
@@ -496,7 +423,7 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
       blocks.push({
         kind: "code",
         blockIndex: blockIndex++,
-        lang,
+        lang: openFence.lang,
         code: codeLines.join("\n"),
         lineStart: startLine,
         lineEnd: endLine,
@@ -507,10 +434,11 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
     // 2. Markdown pipe table
     const nextLine = lines[i + 1];
     if (
-      trimmed.includes("|") &&
+      hasUnescapedGfmPipe(trimmed) &&
       nextLine !== undefined &&
       isMarkdownTableSeparator(nextLine)
     ) {
+      listIndentStack = [];
       const startLine = i + 1;
       const rawHeaders = splitMarkdownPipeRow(line);
       const colCount = Math.max(1, rawHeaders.length);
@@ -521,9 +449,10 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
       i += 2;
       while (i < lines.length) {
         const rowCandidate = lines[i] ?? "";
+        const rowTrimmed = rowCandidate.trim();
         if (
-          rowCandidate.trim().length === 0 ||
-          !rowCandidate.includes("|")
+          rowTrimmed.length === 0 ||
+          !hasUnescapedGfmPipe(rowTrimmed)
         ) {
           break;
         }
@@ -556,6 +485,7 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
     // 3. Heading
     const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
+      listIndentStack = [];
       const hashes = headingMatch[1] ?? "#";
       const headingText = headingMatch[2] ?? trimmed;
       const level = Math.min(4, Math.max(1, hashes.length)) as 1 | 2 | 3 | 4;
@@ -571,16 +501,26 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
       continue;
     }
 
-    // 4. Bullet or numbered list item (each item selectable as its own block)
-    const listMatch = /^([-*•]|\d+\.)\s+(.+)$/.exec(trimmed);
+    // 4. Bullet or numbered list item (preserving nested indentation depth)
+    const { indentCols, rest: listCandidate } = measureLeadingIndentColumns(line);
+    const listMatch = /^([-*•]|\d+\.)\s+(.+)$/.exec(listCandidate);
     if (listMatch) {
+      const depth = resolveNestedListDepth(indentCols, listIndentStack);
       const rawMarker = listMatch[1] ?? "•";
-      const marker = /^\d+\.$/.test(rawMarker) ? rawMarker : "•";
+      const isNumbered = /^\d+\.$/.test(rawMarker);
+      const marker = isNumbered
+        ? rawMarker
+        : depth === 0
+          ? "•"
+          : depth === 1
+            ? "◦"
+            : "▪";
       const itemText = listMatch[2] ?? "";
       blocks.push({
         kind: "list_item",
         blockIndex: blockIndex++,
         marker,
+        depth,
         text: itemText.trim(),
         lineStart: i + 1,
         lineEnd: i + 1,
@@ -591,6 +531,7 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
 
     // 5. Blockquote
     if (trimmed.startsWith(">")) {
+      listIndentStack = [];
       const startLine = i + 1;
       const quoteLines: string[] = [];
       while (i < lines.length && (lines[i] ?? "").trim().startsWith(">")) {
@@ -609,23 +550,26 @@ function parseRichDocumentBlocks(content: string): RichBlock[] {
 
     // 6. Horizontal rule -> skip visual divider line
     if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      listIndentStack = [];
       i += 1;
       continue;
     }
 
     // 7. Standard paragraph (consecutive prose lines)
+    listIndentStack = [];
     const startLine = i + 1;
     const paraLines: string[] = [trimmed];
     i += 1;
     while (i < lines.length) {
-      const peek = (lines[i] ?? "").trim();
+      const rawPeek = lines[i] ?? "";
+      const peek = rawPeek.trim();
       if (
         peek.length === 0 ||
-        peek.startsWith("```") ||
+        parseMarkdownFenceOpen(rawPeek) !== null ||
         peek.startsWith("#") ||
         peek.startsWith(">") ||
         /^([-*•]|\d+\.)\s+/.test(peek) ||
-        (peek.includes("|") &&
+        (hasUnescapedGfmPipe(peek) &&
           lines[i + 1] !== undefined &&
           isMarkdownTableSeparator(lines[i + 1] ?? ""))
       ) {
@@ -2369,7 +2313,7 @@ export function ArtifactAnnotatableViewer({
   });
 
   const handleAddDraftPin = (): void => {
-    if (!activeDraftTarget) return;
+    if (readOnly || !activeDraftTarget) return;
     const trimmed = instructionInput.trim();
     if (!trimmed || busy || submitting) return;
 
@@ -2382,7 +2326,7 @@ export function ArtifactAnnotatableViewer({
   };
 
   const handleSubmitSingleNow = async (): Promise<void> => {
-    if (!activeDraftTarget) return;
+    if (readOnly || !activeDraftTarget) return;
     const trimmed = instructionInput.trim();
     if (!trimmed || busy || submitting) return;
 
@@ -2407,13 +2351,15 @@ export function ArtifactAnnotatableViewer({
       setActiveTargetKey(null);
       setInstructionInput("");
       window.getSelection()?.removeAllRanges();
+    } catch {
+      // Submission rejected (e.g. read-only state transition or API error): preserve draft queue
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleSubmitBatchQueue = async (): Promise<void> => {
-    if (annotationsQueue.length === 0 || busy || submitting) return;
+    if (readOnly || annotationsQueue.length === 0 || busy || submitting) return;
     const payload = annotationsQueue.map(toCleanInlineAnnotation);
     const trimmedSummary = batchSummaryNote.trim();
 
@@ -2430,6 +2376,8 @@ export function ArtifactAnnotatableViewer({
       setActiveDraftTarget(null);
       setActiveTargetKey(null);
       setInstructionInput("");
+    } catch {
+      // Submission rejected (e.g. read-only state transition or API error): preserve draft queue
     } finally {
       setSubmitting(false);
     }
@@ -2445,6 +2393,7 @@ export function ArtifactAnnotatableViewer({
     lineNumber: number,
     shiftKey: boolean,
   ): void => {
+    if (readOnly) return;
     const start =
       shiftKey && selectedLineStart !== null
         ? Math.min(selectedLineStart, lineNumber)
@@ -2795,6 +2744,7 @@ export function ArtifactAnnotatableViewer({
                                     display: "flex",
                                     alignItems: "baseline",
                                     gap: 8,
+                                    paddingLeft: block.depth * 20,
                                     fontSize: "14.5px",
                                     lineHeight: 1.75,
                                     color: "var(--text-primary)",
@@ -2879,23 +2829,25 @@ export function ArtifactAnnotatableViewer({
                         </div>
 
                         {/* Quiet per-block annotate pill: fades in on paragraph hover (see .bc-block-annotate-btn) */}
-                        <button
-                          type="button"
-                          data-testid={`block-annotate-btn-${String(block.blockIndex)}`}
-                          className={`bc-block-annotate-btn ${isActive ? "active" : ""} ${
-                            isPinned ? "pinned" : ""
-                          } ${isHovered ? "visible" : ""}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            triggerBlockAnnotation();
-                          }}
-                          title="点击批注并修改这一段"
-                          aria-label="💬 批注此段"
-                        >
-                          {isPinned
-                            ? `已标 #${String(pinIndex + 1)}`
-                            : "💬 批注此段"}
-                        </button>
+                        {!readOnly ? (
+                          <button
+                            type="button"
+                            data-testid={`block-annotate-btn-${String(block.blockIndex)}`}
+                            className={`bc-block-annotate-btn ${isActive ? "active" : ""} ${
+                              isPinned ? "pinned" : ""
+                            } ${isHovered ? "visible" : ""}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              triggerBlockAnnotation();
+                            }}
+                            title="点击批注并修改这一段"
+                            aria-label="💬 批注此段"
+                          >
+                            {isPinned
+                              ? `已标 #${String(pinIndex + 1)}`
+                              : "💬 批注此段"}
+                          </button>
+                        ) : null}
                       </div>
                     </div>
                   );
@@ -3424,7 +3376,9 @@ export function ArtifactAnnotatableViewer({
               📌 待提交修改单（已标 {String(annotationsQueue.length)} 处）
             </span>
             <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-              可继续点选多处后一次性提交
+              {readOnly
+                ? "当前处于只读状态，草稿已保留（开启新修订后可提交）"
+                : "可继续点选多处后一次性提交"}
             </span>
           </div>
 
@@ -3488,6 +3442,7 @@ export function ArtifactAnnotatableViewer({
             data-testid="annotation-batch-summary-input"
             className="bc-field-input"
             placeholder="整体补充说明（选填，例如：保持篇幅在一页内）"
+            disabled={Boolean(readOnly) || isBusy}
             value={batchSummaryNote}
             onChange={(e) => setBatchSummaryNote(e.target.value)}
             style={{ padding: "6px 10px", fontSize: "12px" }}
@@ -3497,7 +3452,12 @@ export function ArtifactAnnotatableViewer({
             type="button"
             data-testid="submit-batch-annotations-btn"
             className="bc-btn primary"
-            disabled={isBusy}
+            disabled={Boolean(readOnly) || isBusy}
+            title={
+              readOnly
+                ? "当前版本处于只读锁定状态，请先返回可修订版本或开启新修订"
+                : undefined
+            }
             onClick={() => {
               void handleSubmitBatchQueue();
             }}
@@ -3505,9 +3465,11 @@ export function ArtifactAnnotatableViewer({
           >
             <Send size={14} />
             <span>
-              {submitting
-                ? "正在提交修改单..."
-                : `提交全部 ${String(annotationsQueue.length)} 处修改 → 生成新版本`}
+              {readOnly
+                ? `只读锁定中 · 已保留 ${String(annotationsQueue.length)} 处批注草稿`
+                : submitting
+                  ? "正在提交修改单..."
+                  : `提交全部 ${String(annotationsQueue.length)} 处修改 → 生成新版本`}
             </span>
           </button>
         </div>

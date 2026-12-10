@@ -54,6 +54,8 @@ import {
 import {
   CloudLlmAbortedError,
   CloudLlmDriver,
+  CloudLlmStreamError,
+  CloudLlmStreamTruncatedError,
   type CloudLlmChatMessage,
   type CloudLlmDriverOptions,
   type CloudLlmStreamRequest,
@@ -62,6 +64,7 @@ import {
 import {
   InMemorySharedEventBus,
   PlatformEventHub,
+  SseSubscriberLimitError,
   formatSseFrame,
   type ActiveTyperView,
   type ExternalEventBusAdapter,
@@ -235,6 +238,7 @@ import {
   buildGuideWelcomeMessage,
   computeBotMastery,
   computeCampProsperity,
+  computeRunnerJobCompleteReceiptSha256,
   defaultActivityKindForZone,
   defaultZoneForActivityKind,
   evaluateScreeningHeuristically,
@@ -561,6 +565,8 @@ export {
   CampActivityTracker,
   CloudLlmAbortedError,
   CloudLlmDriver,
+  CloudLlmStreamError,
+  CloudLlmStreamTruncatedError,
   DEFAULT_PLATFORM_TASK_GRANT_TTL_MS,
   InMemorySharedEventBus,
   PLATFORM_TASK_GRANT_TOKEN_PREFIX,
@@ -578,6 +584,7 @@ export {
   buildGuideWelcomeMessage,
   computeBotMastery,
   computeCampProsperity,
+  computeRunnerJobCompleteReceiptSha256,
   defaultActivityKindForZone,
   defaultZoneForActivityKind,
   evaluateScreeningHeuristically,
@@ -588,6 +595,7 @@ export {
   findMatchingFaqAnswers,
   formatBotMemoriesPromptBlock,
   formatSseFrame,
+  SseSubscriberLimitError,
   generateVillagerSpecFromPrompt,
   getBotScenarioTemplateById,
   inferCampWorkForMessage,
@@ -801,6 +809,33 @@ interface StoredIdempotentEntry {
   readonly payloadHash: string;
   readonly status: number;
   readonly body: unknown;
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface IdempotencyCoordinatorOptions {
+  readonly ttlMs?: number;
+  readonly maxEntries?: number;
+}
+
+const DEFAULT_IDEMPOTENCY_COORDINATOR_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_IDEMPOTENCY_COORDINATOR_MAX_ENTRIES = 5_000;
+const PAIR_EXCHANGE_RATE_LIMIT_MAX_FAILURES = 10;
+const PAIR_EXCHANGE_RATE_LIMIT_WINDOW_MS = 60_000;
+const PAIR_EXCHANGE_RATE_LIMIT_MAX_ENTRIES = 5_000;
+const DEFAULT_STAGING_ARTIFACT_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_STAGING_MANIFESTS = 2_000;
+const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
+
+interface PairExchangeRateLimitBucket {
+  failures: number[];
+  lastActiveMs: number;
+}
+
+interface StagingManifestMeta {
+  readonly expiresAtMs: number;
+  readonly storageKeys: readonly string[];
+  promoted: boolean;
 }
 
 function canonicalizeJson(value: unknown): string {
@@ -832,6 +867,8 @@ export function hashRequestParameters(payload: unknown): string {
  */
 export class IdempotencyCoordinator {
   private readonly completed = new Map<string, StoredIdempotentEntry>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
   private readonly inFlight = new Map<
     string,
     {
@@ -842,6 +879,48 @@ export class IdempotencyCoordinator {
       }>;
     }
   >();
+
+  constructor(options?: IdempotencyCoordinatorOptions) {
+    this.ttlMs = Math.max(
+      1,
+      Math.trunc(options?.ttlMs ?? DEFAULT_IDEMPOTENCY_COORDINATOR_TTL_MS),
+    );
+    this.maxEntries = Math.max(
+      1,
+      Math.trunc(
+        options?.maxEntries ?? DEFAULT_IDEMPOTENCY_COORDINATOR_MAX_ENTRIES,
+      ),
+    );
+  }
+
+  getCompletedCount(): number {
+    return this.completed.size;
+  }
+
+  pruneExpired(nowMs = Date.now()): number {
+    let removed = 0;
+    for (const [key, entry] of this.completed.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.completed.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  private evictOverflow(nowMs: number): void {
+    if (this.completed.size < this.maxEntries) {
+      return;
+    }
+    this.pruneExpired(nowMs);
+    while (this.completed.size >= this.maxEntries) {
+      const oldestKey = this.completed.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.completed.delete(oldestKey);
+    }
+  }
 
   async execute<T>(params: {
     readonly principalId: string;
@@ -861,21 +940,29 @@ export class IdempotencyCoordinator {
 
     const compositeKey = `${params.principalId}::${params.routeKey}::${rawKey}`;
     const payloadHash = hashRequestParameters(params.requestPayload);
+    const nowMs = Date.now();
 
     const existing = this.completed.get(compositeKey);
     if (existing) {
-      if (existing.payloadHash !== payloadHash) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.IDEMPOTENCY_PARAMETER_CONFLICT,
-          409,
-          `Idempotency-Key "${rawKey}" was already used with different request parameters.`,
-        );
+      if (existing.expiresAtMs <= nowMs) {
+        this.completed.delete(compositeKey);
+      } else {
+        if (existing.payloadHash !== payloadHash) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.IDEMPOTENCY_PARAMETER_CONFLICT,
+            409,
+            `Idempotency-Key "${rawKey}" was already used with different request parameters.`,
+          );
+        }
+        // Promote LRU recency on hit
+        this.completed.delete(compositeKey);
+        this.completed.set(compositeKey, existing);
+        return Object.freeze({
+          status: existing.status,
+          body: existing.body as T,
+          replayed: true,
+        });
       }
-      return Object.freeze({
-        status: existing.status,
-        body: existing.body as T,
-        replayed: true,
-      });
     }
 
     const inflight = this.inFlight.get(compositeKey);
@@ -903,10 +990,14 @@ export class IdempotencyCoordinator {
 
     try {
       const outcome = await executionPromise;
+      const settledNowMs = Date.now();
+      this.evictOverflow(settledNowMs);
       this.completed.set(compositeKey, {
         payloadHash,
         status: outcome.status,
         body: outcome.body,
+        createdAtMs: settledNowMs,
+        expiresAtMs: settledNowMs + this.ttlMs,
       });
       return Object.freeze({
         status: outcome.status,
@@ -921,6 +1012,7 @@ export class IdempotencyCoordinator {
 
 export interface ApiGatewayRequest {
   readonly method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  readonly metricMethod?: string;
   readonly path: string;
   readonly headers?: Readonly<Record<string, string | undefined>>;
   readonly body?: unknown;
@@ -958,6 +1050,10 @@ export interface BotCampApiGatewayOptions {
   readonly allowLoopbackSync?: boolean;
   readonly cloudSyncFetch?: typeof fetch;
   readonly corsAllowedOrigins?: readonly string[];
+  readonly maintenanceIntervalMs?: number;
+  readonly stagingArtifactTtlMs?: number;
+  readonly maxSseSubscribersTotal?: number;
+  readonly maxSseSubscribersPerActor?: number;
 }
 
 export interface ApiGatewayResponse {
@@ -1162,7 +1258,7 @@ const GZIP_COMPRESSIBLE_ASSET_EXTS = new Set<string>([".js", ".mjs", ".css"]);
 
 const ALLOWED_HTTP_METHODS = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS";
 const CORS_ALLOWED_HEADERS =
-  "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-Correlation-Id, X-Actor-Handle, If-None-Match";
+  "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-Correlation-Id, X-Actor-Handle, If-None-Match, X-Client-Device-Id";
 const CORS_EXPOSED_HEADERS =
   "Content-Type, Authorization, Last-Event-ID, Content-Disposition, ETag";
 
@@ -1292,38 +1388,157 @@ function matchesIfNoneMatch(
   if (raw.length === 0) {
     return false;
   }
-  const normalizedTarget = etag.trim().replace(/^W\//i, "");
-  const candidates = raw
-    .split(",")
-    .map((part) => part.trim().replace(/^W\//i, ""));
-  return candidates.includes("*") || candidates.includes(normalizedTarget);
+  if (raw === "*") {
+    return true;
+  }
+  const normalizedTarget = etag.trim().replace(/^W\//, "");
+  const matches = raw.match(/(?:W\/)?"(?:[^"\\]|\\.)*"/g) ?? [];
+  for (const token of matches) {
+    if (token.replace(/^W\//, "") === normalizedTarget) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function computeDirTotalBytes(dirPath: string): number {
-  if (!fs.existsSync(dirPath)) {
-    return 0;
+function parseAcceptEncodingQValue(rawQ: string): number | null {
+  const trimmed = rawQ.trim();
+  if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(trimmed)) {
+    return null;
   }
+  const num = Number.parseFloat(trimmed);
+  return Number.isFinite(num) && num >= 0 && num <= 1 ? num : null;
+}
+
+function negotiateAcceptEncoding(
+  acceptEncoding: string | undefined,
+  gzipAvailable: boolean,
+): "gzip" | "identity" | "not_acceptable" {
+  const raw = acceptEncoding?.trim() ?? "";
+  if (raw.length === 0) {
+    return "identity";
+  }
+
+  let gzipExplicitQ: number | null = null;
+  let identityExplicitQ: number | null = null;
+  let wildcardQ: number | null = null;
+
+  for (const entry of raw.split(",")) {
+    const trimmedEntry = entry.trim();
+    if (trimmedEntry.length === 0) {
+      continue;
+    }
+    const segments = trimmedEntry.split(";");
+    const coding = (segments[0] ?? "").trim().toLowerCase();
+    if (coding.length === 0) {
+      continue;
+    }
+    let q = 1;
+    let invalidQ = false;
+    for (let i = 1; i < segments.length; i += 1) {
+      const param = (segments[i] ?? "").trim();
+      const eqIdx = param.indexOf("=");
+      if (eqIdx === -1) continue;
+      const key = param.slice(0, eqIdx).trim().toLowerCase();
+      if (key === "q") {
+        const parsedQ = parseAcceptEncodingQValue(param.slice(eqIdx + 1));
+        if (parsedQ === null) {
+          invalidQ = true;
+        } else {
+          q = parsedQ;
+        }
+        break;
+      }
+    }
+    if (invalidQ) {
+      continue;
+    }
+    if (coding === "gzip" || coding === "x-gzip") {
+      gzipExplicitQ = gzipExplicitQ === null ? q : Math.max(gzipExplicitQ, q);
+    } else if (coding === "identity") {
+      identityExplicitQ =
+        identityExplicitQ === null ? q : Math.max(identityExplicitQ, q);
+    } else if (coding === "*") {
+      wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q);
+    }
+  }
+
+  const effectiveGzipQ = gzipAvailable
+    ? (gzipExplicitQ ?? (wildcardQ ?? 0))
+    : 0;
+  const effectiveIdentityQ = identityExplicitQ ?? (wildcardQ ?? 1);
+
+  if (effectiveGzipQ <= 0 && effectiveIdentityQ <= 0) {
+    return "not_acceptable";
+  }
+  if (
+    gzipAvailable &&
+    effectiveGzipQ > 0 &&
+    (effectiveIdentityQ <= 0 ||
+      effectiveGzipQ > effectiveIdentityQ ||
+      (gzipExplicitQ !== null && effectiveGzipQ >= effectiveIdentityQ))
+  ) {
+    return "gzip";
+  }
+  if (effectiveIdentityQ > 0) {
+    return "identity";
+  }
+  return "not_acceptable";
+}
+
+const BLOB_BYTES_CACHE_TTL_MS = 5_000;
+const BLOB_BYTES_SCAN_MAX_ENTRIES = 2_500;
+const BLOB_BYTES_SCAN_YIELD_BATCH = 64;
+const STATIC_ASSET_CACHE_MAX_ENTRIES = 128;
+const STATIC_ASSET_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const LEGACY_TASKS_MAX_ENTRIES = 2_000;
+const RUNNER_HEARTBEAT_CACHE_MAX_DEVICES = 1_000;
+
+async function computeDirTotalBytesBoundedAsync(
+  dirPath: string,
+  maxEntries: number,
+  isCancelled: () => boolean,
+): Promise<number> {
   let total = 0;
+  let scannedEntries = 0;
+  let sinceYield = 0;
   const stack: string[] = [dirPath];
-  while (stack.length > 0) {
+  while (stack.length > 0 && scannedEntries < maxEntries && !isCancelled()) {
     const current = stack.pop();
     if (!current) continue;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
+      entries = await fs.promises.readdir(current, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
+      if (scannedEntries >= maxEntries || isCancelled()) {
+        break;
+      }
+      scannedEntries += 1;
+      sinceYield += 1;
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(fullPath);
       } else if (entry.isFile()) {
         try {
-          total += fs.statSync(fullPath).size;
+          const st = await fs.promises.lstat(fullPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            total += st.size;
+          }
         } catch {
           // Ignore transient vanished file
         }
+      }
+      if (sinceYield >= BLOB_BYTES_SCAN_YIELD_BATCH) {
+        sinceYield = 0;
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
       }
     }
   }
@@ -1612,20 +1827,36 @@ export class BotCampApiGateway {
     {
       readonly mtimeMs: number;
       readonly size: number;
+      readonly totalBytes: number;
       readonly raw: Buffer;
       readonly rawEtag: string;
       readonly gzip: Buffer | null;
       readonly gzipEtag: string | null;
     }
   >();
+  private staticAssetCacheBytes = 0;
   private readonly httpRequestsTotal = new Map<string, number>();
   private readonly httpDurationMsSum = new Map<string, number>();
   private readonly httpDurationMsCount = new Map<string, number>();
   private eventLoopHistogram: ReturnType<typeof monitorEventLoopDelay> | null =
     null;
-  private blobBytesCache: { measuredAtMs: number; bytes: number } | null = null;
+  private blobBytesCache: { completedAtMs: number; bytes: number } | null = null;
+  private blobBytesRefreshInFlight = false;
+  private gatewayClosed = false;
   private lastBackupSuccessTimestampSec = 0;
   private scheduleRunnerTimer: ReturnType<typeof setInterval> | null = null;
+  private scheduleTickInFlight = false;
+  private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly stagingArtifactTtlMs: number;
+  private readonly pairExchangeFailures = new Map<
+    string,
+    PairExchangeRateLimitBucket
+  >();
+  private readonly stagingManifestMeta = new Map<string, StagingManifestMeta>();
+  private readonly rawRevokeDataPlaneDevice: (
+    deviceId: string,
+    revokedAtIso?: string,
+  ) => number;
   private readonly tasks = new Map<string, CreatedTaskRecord>();
   private readonly interactiveTasks = new Map<string, InteractiveTaskCardRecord>();
   private readonly conversations = new Map<string, InteractiveConversationRecord>();
@@ -1653,6 +1884,12 @@ export class BotCampApiGateway {
     this.deploymentMode = options?.deploymentMode ?? "saas";
     this.allowDevImpersonation = options?.allowDevImpersonation ?? true;
     this.billingWebhookSecret = options?.billingWebhookSecret?.trim() || null;
+    this.stagingArtifactTtlMs = Math.max(
+      1_000,
+      Math.trunc(
+        options?.stagingArtifactTtlMs ?? DEFAULT_STAGING_ARTIFACT_TTL_MS,
+      ),
+    );
     this.corsAllowedOrigins = Object.freeze([
       ...(options?.corsAllowedOrigins ?? []),
     ]);
@@ -1681,6 +1918,12 @@ export class BotCampApiGateway {
         ...(options?.nodeId !== undefined ? { nodeId: options.nodeId } : {}),
         ...(options?.externalEventBus !== undefined
           ? { externalBus: options.externalEventBus }
+          : {}),
+        ...(options?.maxSseSubscribersTotal !== undefined
+          ? { maxSubscribersTotal: options.maxSseSubscribersTotal }
+          : {}),
+        ...(options?.maxSseSubscribersPerActor !== undefined
+          ? { maxSubscribersPerActor: options.maxSseSubscribersPerActor }
           : {}),
       });
     try {
@@ -1724,6 +1967,14 @@ export class BotCampApiGateway {
           });
         },
       });
+    this.platformEvents.configureAccessChecks({
+      isBlockedBetween: (actorA, actorB) =>
+        this.platformStore.isBlockedEitherDirection(actorA, actorB),
+      resolveActorIdByHandle: (handle) =>
+        this.platformStore.resolveActorByHandle(handle)?.actor_id ?? null,
+      canAccessThread: (threadId, actorId) =>
+        this.platformStore.canActorAccessThreadForSse(threadId, actorId),
+    });
     this.cloudLlmDriver =
       options?.cloudLlmDriver ??
       new CloudLlmDriver({
@@ -1773,60 +2024,432 @@ export class BotCampApiGateway {
       this.devBootstrapDeviceId = null;
     }
 
-    this.scheduleRunnerTimer = setInterval(() => {
+    // Ensure direct server-side device revocations via `dataPlane.revokeDeviceControlCredential`
+    // ALSO persist `revoked_at` in SQLite and reconcile orphan active jobs (`r07_a` #7).
+    this.rawRevokeDataPlaneDevice =
+      this.dataPlane.revokeDeviceControlCredential.bind(this.dataPlane);
+    this.dataPlane.revokeDeviceControlCredential = (
+      deviceId: string,
+      revokedAtIso?: string,
+    ): number => {
+      const count = this.rawRevokeDataPlaneDevice(deviceId, revokedAtIso);
       try {
-        this.tickDueBotSchedules();
+        this.reconcileRevokedRunnerDevice(
+          deviceId,
+          "device_credential_revoked",
+        );
       } catch {
-        // Isolate background schedule tick errors from HTTP gateway lifecycle
+        // Best-effort reconciliation if store already closed
       }
+      return count;
+    };
+
+    // Sweep expired Runner job leases immediately on startup (`r07_a` #1)
+    try {
+      this.runMaintenanceSweep();
+    } catch {
+      // Isolate startup maintenance errors
+    }
+
+    this.scheduleRunnerTimer = setInterval(() => {
+      if (this.scheduleTickInFlight) {
+        return;
+      }
+      this.scheduleTickInFlight = true;
+      void this.tickDueBotSchedules()
+        .catch(() => {
+          // Isolate background schedule tick errors from HTTP gateway lifecycle
+        })
+        .finally(() => {
+          this.scheduleTickInFlight = false;
+        });
     }, 15_000);
     this.scheduleRunnerTimer.unref();
+
+    const maintenanceIntervalMs = Math.max(
+      250,
+      Math.trunc(
+        options?.maintenanceIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS,
+      ),
+    );
+    this.maintenanceTimer = setInterval(() => {
+      try {
+        this.runMaintenanceSweep();
+      } catch {
+        // Isolate background maintenance tick errors from HTTP gateway lifecycle
+      }
+    }, maintenanceIntervalMs);
+    this.maintenanceTimer.unref();
   }
 
-  tickDueBotSchedules(nowMs?: number): number {
-    const executed = this.platformStore.runDueBotSchedules(nowMs);
-    for (const res of executed) {
-      if (res.bot_message && res.member_actor_ids) {
+  private publishReconciledRunnerJobs(
+    reconciled: readonly {
+      readonly job: { readonly bot_handle: string };
+      readonly task: WorkspaceTaskView | null;
+      readonly message: PlatformMessageView | null;
+      readonly memberActorIds: readonly string[] | null;
+    }[],
+    action: string,
+  ): void {
+    for (const item of reconciled) {
+      if (item.message) {
         this.platformEvents.publish({
-          type: "im.message.created",
-          actorHandle: res.bot_message.sender.handle,
-          targetActorIds: res.member_actor_ids,
+          type: "im.message.updated",
+          actorHandle: item.job.bot_handle,
+          targetActorIds: item.memberActorIds,
           payload: Object.freeze({
-            thread_id: res.schedule.target_thread_id,
-            message: res.bot_message,
-          }),
-        });
-        this.platformEvents.publish({
-          type: "im.thread.updated",
-          actorHandle: res.bot_message.sender.handle,
-          targetActorIds: res.member_actor_ids,
-          payload: Object.freeze({
-            thread_id: res.schedule.target_thread_id,
-            last_message_seq: res.bot_message.seq,
-            last_message_at: res.bot_message.created_at,
-            reason: "schedule_auto_run",
+            thread_id: item.message.thread_id,
+            message_id: item.message.message_id,
+            update_kind: "stream_error",
+            message: item.message,
+            streaming_state: "error",
           }),
         });
       }
-      if (res.task) {
+      if (item.task) {
         this.platformEvents.publish({
           type: "workspace.task.updated",
-          actorHandle: res.schedule.bot_handle,
-          targetActorIds: res.member_actor_ids,
+          actorHandle: item.job.bot_handle,
+          targetActorIds: item.memberActorIds,
           payload: Object.freeze({
-            action: "delivered",
-            task: res.task,
+            action,
+            task: item.task,
           }),
         });
       }
     }
+  }
+
+  private reconcileRevokedRunnerDevice(
+    deviceId: string,
+    reason: string,
+  ): {
+    readonly revoked: boolean;
+    readonly device_id: string;
+    readonly owner_actor_id: string | null;
+    readonly reconciled_job_ids: readonly string[];
+  } {
+    const trimmed = deviceId.trim();
+    const prevHb = this.runnerHeartbeatsByDevice.get(trimmed);
+    this.runnerHeartbeatsByDevice.delete(trimmed);
+    for (const [ownerKey, hb] of this.runnerHeartbeatsByOwner.entries()) {
+      if (hb.device_id === trimmed) {
+        this.runnerHeartbeatsByOwner.delete(ownerKey);
+      }
+    }
+
+    const storeRes = this.platformStore.revokePairedDeviceCredential({
+      deviceId: trimmed,
+      reason,
+    });
+    this.publishReconciledRunnerJobs(
+      storeRes.reconciled_jobs,
+      "verification_required",
+    );
+
+    const ownerActorId =
+      storeRes.owner_actor_id ??
+      (prevHb ? this.resolveOwnerKey(prevHb.owner_principal_id) : null);
+    if (ownerActorId) {
+      this.publishRunnerStatusEvent(ownerActorId, null, {
+        reason: "device_revoked",
+        revoked_device_id: trimmed,
+      });
+    }
+
+    return Object.freeze({
+      revoked: storeRes.revoked,
+      device_id: trimmed,
+      owner_actor_id: ownerActorId,
+      reconciled_job_ids: Object.freeze(
+        storeRes.reconciled_jobs.map((r) => r.job.job_id),
+      ),
+    });
+  }
+
+  revokeRunnerDevice(
+    deviceId: string,
+    reason = "runner_device_revoked",
+  ): {
+    readonly revoked: boolean;
+    readonly device_id: string;
+    readonly owner_actor_id: string | null;
+    readonly reconciled_job_ids: readonly string[];
+  } {
+    this.rawRevokeDataPlaneDevice(deviceId);
+    return this.reconcileRevokedRunnerDevice(deviceId, reason);
+  }
+
+  /**
+   * Marks a staging manifest as promoted to a formal artifact so TTL cleanup preserves it.
+   */
+  promoteStagingManifest(manifestId: string): boolean {
+    const meta = this.stagingManifestMeta.get(manifestId);
+    if (!meta) {
+      return false;
+    }
+    meta.promoted = true;
+    return true;
+  }
+
+  /**
+   * Removes expired unpromoted staging manifests and any unreferenced uploaded blobs (`r07_c` #4).
+   */
+  pruneExpiredStagingArtifacts(nowMs = Date.now()): {
+    readonly removed_manifests: number;
+    readonly removed_artifacts: number;
+  } {
+    let removedManifests = 0;
+    for (const [manifestId, meta] of this.stagingManifestMeta.entries()) {
+      if (!meta.promoted && meta.expiresAtMs <= nowMs) {
+        this.stagingManifestMeta.delete(manifestId);
+        this.stagingManifests.delete(manifestId);
+        removedManifests += 1;
+      }
+    }
+
+    // Also enforce bounded staging capacity (evicting oldest unpromoted manifests first)
+    if (this.stagingManifests.size > DEFAULT_MAX_STAGING_MANIFESTS) {
+      for (const [manifestId, meta] of this.stagingManifestMeta.entries()) {
+        if (this.stagingManifests.size <= DEFAULT_MAX_STAGING_MANIFESTS) {
+          break;
+        }
+        if (!meta.promoted) {
+          this.stagingManifestMeta.delete(manifestId);
+          this.stagingManifests.delete(manifestId);
+          removedManifests += 1;
+        }
+      }
+    }
+
+    let removedArtifacts = 0;
+    if (removedManifests > 0 || this.uploadedArtifacts.size > 0) {
+      const referencedKeys = new Set<string>();
+      for (const meta of this.stagingManifestMeta.values()) {
+        for (const key of meta.storageKeys) {
+          referencedKeys.add(key);
+        }
+      }
+      for (const storageKey of [...this.uploadedArtifacts.keys()]) {
+        if (!referencedKeys.has(storageKey)) {
+          this.uploadedArtifacts.delete(storageKey);
+          removedArtifacts += 1;
+        }
+      }
+    }
+
+    return Object.freeze({
+      removed_manifests: removedManifests,
+      removed_artifacts: removedArtifacts,
+    });
+  }
+
+  private deleteStaticAssetCacheEntry(candidate: string): void {
+    const prev = this.staticAssetCache.get(candidate);
+    if (!prev) {
+      return;
+    }
+    this.staticAssetCache.delete(candidate);
+    this.staticAssetCacheBytes = Math.max(
+      0,
+      this.staticAssetCacheBytes - prev.totalBytes,
+    );
+  }
+
+  private setStaticAssetCacheEntry(
+    candidate: string,
+    entry: {
+      readonly mtimeMs: number;
+      readonly size: number;
+      readonly totalBytes: number;
+      readonly raw: Buffer;
+      readonly rawEtag: string;
+      readonly gzip: Buffer | null;
+      readonly gzipEtag: string | null;
+    },
+  ): void {
+    this.deleteStaticAssetCacheEntry(candidate);
+    if (entry.totalBytes > STATIC_ASSET_CACHE_MAX_BYTES) {
+      return;
+    }
+    while (
+      this.staticAssetCache.size >= STATIC_ASSET_CACHE_MAX_ENTRIES ||
+      (this.staticAssetCacheBytes + entry.totalBytes >
+        STATIC_ASSET_CACHE_MAX_BYTES &&
+        this.staticAssetCache.size > 0)
+    ) {
+      const oldestKey = this.staticAssetCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.deleteStaticAssetCacheEntry(oldestKey);
+    }
+    this.staticAssetCache.set(candidate, entry);
+    this.staticAssetCacheBytes += entry.totalBytes;
+  }
+
+  private pruneInvalidStaticAssets(): number {
+    let removed = 0;
+    for (const [filePath, entry] of [...this.staticAssetCache.entries()]) {
+      try {
+        const st = fs.statSync(filePath);
+        if (
+          !st.isFile() ||
+          st.mtimeMs !== entry.mtimeMs ||
+          st.size !== entry.size
+        ) {
+          this.deleteStaticAssetCacheEntry(filePath);
+          removed += 1;
+        }
+      } catch {
+        this.deleteStaticAssetCacheEntry(filePath);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  private reconcileRunnerHeartbeatOwners(nowMs: number): void {
+    const freshestByOwnerKey = new Map<string, RunnerHeartbeatSnapshot>();
+    for (const hb of this.runnerHeartbeatsByDevice.values()) {
+      const hbMs = Date.parse(hb.last_heartbeat_at);
+      if (!Number.isFinite(hbMs) || nowMs - hbMs > RUNNER_HEARTBEAT_FRESH_MS) {
+        continue;
+      }
+      const keys = new Set<string>([
+        hb.owner_principal_id,
+        this.resolveOwnerKey(hb.owner_principal_id),
+      ]);
+      for (const key of keys) {
+        const current = freshestByOwnerKey.get(key);
+        if (
+          !current ||
+          Date.parse(hb.last_heartbeat_at) >= Date.parse(current.last_heartbeat_at)
+        ) {
+          freshestByOwnerKey.set(key, hb);
+        }
+      }
+    }
+    for (const [ownerKey, hb] of [...this.runnerHeartbeatsByOwner.entries()]) {
+      const activeDevice = this.runnerHeartbeatsByDevice.get(hb.device_id);
+      const hbMs = Date.parse(hb.last_heartbeat_at);
+      const isExpired =
+        !activeDevice ||
+        !Number.isFinite(hbMs) ||
+        nowMs - hbMs > RUNNER_HEARTBEAT_FRESH_MS;
+      if (isExpired) {
+        const replacement = freshestByOwnerKey.get(ownerKey);
+        if (replacement) {
+          this.runnerHeartbeatsByOwner.set(ownerKey, replacement);
+        } else {
+          this.runnerHeartbeatsByOwner.delete(ownerKey);
+        }
+      }
+    }
+  }
+
+  private recordRunnerHeartbeatSnapshot(
+    snapshot: RunnerHeartbeatSnapshot,
+    ownerKey: string,
+  ): void {
+    this.runnerHeartbeatsByDevice.delete(snapshot.device_id);
+    this.runnerHeartbeatsByDevice.set(snapshot.device_id, snapshot);
+    this.runnerHeartbeatsByOwner.set(snapshot.owner_principal_id, snapshot);
+    this.runnerHeartbeatsByOwner.set(ownerKey, snapshot);
+    if (this.runnerHeartbeatsByDevice.size > RUNNER_HEARTBEAT_CACHE_MAX_DEVICES) {
+      while (
+        this.runnerHeartbeatsByDevice.size > RUNNER_HEARTBEAT_CACHE_MAX_DEVICES
+      ) {
+        const oldestDeviceId = this.runnerHeartbeatsByDevice.keys().next().value;
+        if (oldestDeviceId === undefined) {
+          break;
+        }
+        this.runnerHeartbeatsByDevice.delete(oldestDeviceId);
+      }
+      this.reconcileRunnerHeartbeatOwners(Date.now());
+    }
+  }
+
+  private pruneExpiredRunnerHeartbeats(nowMs: number): number {
+    let pruned = 0;
+    for (const [deviceId, hb] of [...this.runnerHeartbeatsByDevice.entries()]) {
+      const hbMs = Date.parse(hb.last_heartbeat_at);
+      if (!Number.isFinite(hbMs) || nowMs - hbMs > RUNNER_HEARTBEAT_FRESH_MS) {
+        this.runnerHeartbeatsByDevice.delete(deviceId);
+        pruned += 1;
+      }
+    }
+    while (
+      this.runnerHeartbeatsByDevice.size > RUNNER_HEARTBEAT_CACHE_MAX_DEVICES
+    ) {
+      const oldestDeviceId = this.runnerHeartbeatsByDevice.keys().next().value;
+      if (oldestDeviceId === undefined) {
+        break;
+      }
+      this.runnerHeartbeatsByDevice.delete(oldestDeviceId);
+      pruned += 1;
+    }
+    this.reconcileRunnerHeartbeatOwners(nowMs);
+    return pruned;
+  }
+
+  /**
+   * Runs one periodic maintenance pass: expired Runner job lease sweep (`r07_a` #1),
+   * SQLite TTL cleanup (`r07_c` #3), in-memory idempotency pruning (`r07_c` #5),
+   * staging artifact GC (`r07_c` #4), pair-exchange rate-limiter bucket pruning,
+   * expired Runner heartbeat pruning (`r09_b` #5), and deleted static asset cache eviction (`r09_b` #4).
+   */
+  runMaintenanceSweep(nowMs = Date.now()): {
+    readonly expired_runner_jobs: number;
+    readonly ttl_cleanup: {
+      readonly deleted_sessions: number;
+      readonly expired_pair_codes_marked: number;
+      readonly deleted_pair_codes: number;
+      readonly deleted_idempotency_keys: number;
+      readonly deleted_task_grants: number;
+    };
+    readonly pruned_idempotency_entries: number;
+    readonly pruned_staging_manifests: number;
+    readonly pruned_staging_artifacts: number;
+    readonly pruned_runner_heartbeats: number;
+    readonly pruned_static_assets: number;
+  } {
+    const expiredJobs = this.platformStore.sweepExpiredRunnerJobLeases(nowMs);
+    if (expiredJobs.length > 0) {
+      this.publishReconciledRunnerJobs(expiredJobs, "verification_required");
+    }
+    const ttlCleanup = this.platformStore.runTtlCleanup({ nowMs });
+    const prunedIdem = this.idempotency.pruneExpired(nowMs);
+    const prunedStaging = this.pruneExpiredStagingArtifacts(nowMs);
+    this.pruneExpiredPairExchangeRateLimits(nowMs);
+    const prunedHeartbeats = this.pruneExpiredRunnerHeartbeats(nowMs);
+    const prunedStaticAssets = this.pruneInvalidStaticAssets();
+
+    return Object.freeze({
+      expired_runner_jobs: expiredJobs.length,
+      ttl_cleanup: ttlCleanup,
+      pruned_idempotency_entries: prunedIdem,
+      pruned_staging_manifests: prunedStaging.removed_manifests,
+      pruned_staging_artifacts: prunedStaging.removed_artifacts,
+      pruned_runner_heartbeats: prunedHeartbeats,
+      pruned_static_assets: prunedStaticAssets,
+    });
+  }
+
+  async tickDueBotSchedules(nowMs?: number): Promise<number> {
+    const executed = await this.botOrchestrator.runDueSchedules(nowMs);
     return executed.length;
   }
 
   close(): void {
+    this.gatewayClosed = true;
     if (this.scheduleRunnerTimer !== null) {
       clearInterval(this.scheduleRunnerTimer);
       this.scheduleRunnerTimer = null;
+    }
+    if (this.maintenanceTimer !== null) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = null;
     }
     if (this.eventLoopHistogram !== null) {
       try {
@@ -1913,6 +2536,114 @@ export class BotCampApiGateway {
       Date.now() - Date.parse(latest.last_heartbeat_at) <=
         RUNNER_HEARTBEAT_FRESH_MS;
     return { latest, isFresh };
+  }
+
+  /**
+   * Per-device heartbeat freshness check (`r07_a` #5):
+   * When `deviceId` is specified, checks ONLY that exact device's heartbeat so another
+   * online device on the same account is NEVER attributed to a silent claiming device.
+   */
+  private getRunnerDeviceHeartbeatStatus(
+    deviceId: string | null,
+    ownerActorId?: string,
+  ): {
+    readonly runnerOnline: boolean;
+    readonly lastHeartbeatAt: string | null;
+  } {
+    if (deviceId !== null && deviceId.trim().length > 0) {
+      const hb = this.runnerHeartbeatsByDevice.get(deviceId.trim());
+      if (!hb) {
+        return Object.freeze({ runnerOnline: false, lastHeartbeatAt: null });
+      }
+      const isFresh =
+        Date.now() - Date.parse(hb.last_heartbeat_at) <=
+        RUNNER_HEARTBEAT_FRESH_MS;
+      return Object.freeze({
+        runnerOnline: isFresh,
+        lastHeartbeatAt: hb.last_heartbeat_at,
+      });
+    }
+    const { latest, isFresh } = this.getLatestRunnerHeartbeatEntry(ownerActorId);
+    return Object.freeze({
+      runnerOnline: isFresh && latest !== undefined,
+      lastHeartbeatAt: latest?.last_heartbeat_at ?? null,
+    });
+  }
+
+  private pruneExpiredPairExchangeRateLimits(nowMs: number): void {
+    const cutoff = nowMs - PAIR_EXCHANGE_RATE_LIMIT_WINDOW_MS;
+    for (const [key, bucket] of this.pairExchangeFailures.entries()) {
+      bucket.failures = bucket.failures.filter((ts) => ts > cutoff);
+      if (bucket.failures.length === 0) {
+        this.pairExchangeFailures.delete(key);
+      }
+    }
+  }
+
+  private checkPairExchangeRateLimit(
+    keys: readonly string[],
+    nowMs: number,
+  ): { readonly limited: boolean; readonly retryAfterSeconds: number } {
+    const cutoff = nowMs - PAIR_EXCHANGE_RATE_LIMIT_WINDOW_MS;
+    let maxRetryAfterSec = 0;
+    for (const key of keys) {
+      const bucket = this.pairExchangeFailures.get(key);
+      if (!bucket) {
+        continue;
+      }
+      bucket.failures = bucket.failures.filter((ts) => ts > cutoff);
+      if (bucket.failures.length === 0) {
+        this.pairExchangeFailures.delete(key);
+        continue;
+      }
+      if (bucket.failures.length >= PAIR_EXCHANGE_RATE_LIMIT_MAX_FAILURES) {
+        const oldest = bucket.failures[0] ?? nowMs;
+        const retrySec = Math.max(
+          1,
+          Math.ceil((oldest + PAIR_EXCHANGE_RATE_LIMIT_WINDOW_MS - nowMs) / 1000),
+        );
+        if (retrySec > maxRetryAfterSec) {
+          maxRetryAfterSec = retrySec;
+        }
+      }
+    }
+    return {
+      limited: maxRetryAfterSec > 0,
+      retryAfterSeconds: maxRetryAfterSec,
+    };
+  }
+
+  private recordPairExchangeFailure(
+    keys: readonly string[],
+    nowMs: number,
+  ): void {
+    const cutoff = nowMs - PAIR_EXCHANGE_RATE_LIMIT_WINDOW_MS;
+    for (const key of keys) {
+      let bucket = this.pairExchangeFailures.get(key);
+      if (bucket) {
+        bucket.failures = bucket.failures.filter((ts) => ts > cutoff);
+        bucket.failures.push(nowMs);
+        bucket.lastActiveMs = nowMs;
+        // Promote LRU recency
+        this.pairExchangeFailures.delete(key);
+        this.pairExchangeFailures.set(key, bucket);
+        continue;
+      }
+      if (this.pairExchangeFailures.size >= PAIR_EXCHANGE_RATE_LIMIT_MAX_ENTRIES) {
+        this.pruneExpiredPairExchangeRateLimits(nowMs);
+      }
+      while (
+        this.pairExchangeFailures.size >= PAIR_EXCHANGE_RATE_LIMIT_MAX_ENTRIES
+      ) {
+        const oldestKey = this.pairExchangeFailures.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.pairExchangeFailures.delete(oldestKey);
+      }
+      bucket = { failures: [nowMs], lastActiveMs: nowMs };
+      this.pairExchangeFailures.set(key, bucket);
+    }
   }
 
   private getPlatformRunnerStatus(
@@ -2157,6 +2888,10 @@ export class BotCampApiGateway {
       },
       getRunnerStatus: (ownerActorId?: string) =>
         this.getPlatformRunnerStatus(ownerActorId),
+      getRunnerDeviceHeartbeatStatus: (
+        deviceId: string | null,
+        ownerActorId?: string,
+      ) => this.getRunnerDeviceHeartbeatStatus(deviceId, ownerActorId),
       controlRunner: (params) => this.controlPlatformRunner(params),
       onBackupSuccess: (timestampSec) => {
         if (timestampSec > this.lastBackupSuccessTimestampSec) {
@@ -2188,18 +2923,45 @@ export class BotCampApiGateway {
     );
   }
 
+  private refreshBlobStoreBytesAsync(blobDir: string): void {
+    if (this.gatewayClosed || this.blobBytesRefreshInFlight) {
+      return;
+    }
+    this.blobBytesRefreshInFlight = true;
+    void computeDirTotalBytesBoundedAsync(
+      blobDir,
+      BLOB_BYTES_SCAN_MAX_ENTRIES,
+      () => this.gatewayClosed,
+    )
+      .then((bytes) => {
+        if (!this.gatewayClosed) {
+          this.blobBytesCache = {
+            completedAtMs: Date.now(),
+            bytes,
+          };
+        }
+      })
+      .catch(() => {
+        // Keep last known cached gauge on transient filesystem errors
+      })
+      .finally(() => {
+        this.blobBytesRefreshInFlight = false;
+      });
+  }
+
   private getBlobStoreBytesCached(): number {
     const blobDir = this.platformStore.blobStoreDir;
     if (!blobDir) {
       return 0;
     }
     const nowMs = Date.now();
-    if (this.blobBytesCache && nowMs - this.blobBytesCache.measuredAtMs < 5_000) {
-      return this.blobBytesCache.bytes;
+    const needsRefresh =
+      this.blobBytesCache === null ||
+      nowMs - this.blobBytesCache.completedAtMs >= BLOB_BYTES_CACHE_TTL_MS;
+    if (needsRefresh && !this.blobBytesRefreshInFlight && !this.gatewayClosed) {
+      this.refreshBlobStoreBytesAsync(blobDir);
     }
-    const bytes = computeDirTotalBytes(blobDir);
-    this.blobBytesCache = { measuredAtMs: nowMs, bytes };
-    return bytes;
+    return this.blobBytesCache?.bytes ?? 0;
   }
 
   private renderPrometheusMetrics(): string {
@@ -2219,24 +2981,21 @@ export class BotCampApiGateway {
     }
 
     lines.push(
-      "# HELP botcamp_http_request_duration_ms_sum Cumulative HTTP request duration in milliseconds by route_group.",
+      "# HELP botcamp_http_request_duration_ms HTTP request duration in milliseconds by route_group.",
     );
-    lines.push("# TYPE botcamp_http_request_duration_ms_sum counter");
-    for (const [routeGroup, sumMs] of [...this.httpDurationMsSum.entries()].sort(
-      (a, b) => a[0].localeCompare(b[0]),
-    )) {
+    lines.push("# TYPE botcamp_http_request_duration_ms summary");
+    const durationRouteGroups = [
+      ...new Set([
+        ...this.httpDurationMsSum.keys(),
+        ...this.httpDurationMsCount.keys(),
+      ]),
+    ].sort((a, b) => a.localeCompare(b));
+    for (const routeGroup of durationRouteGroups) {
+      const sumMs = this.httpDurationMsSum.get(routeGroup) ?? 0;
+      const cnt = this.httpDurationMsCount.get(routeGroup) ?? 0;
       lines.push(
         `botcamp_http_request_duration_ms_sum{route_group="${routeGroup}"} ${sumMs.toFixed(3)}`,
       );
-    }
-
-    lines.push(
-      "# HELP botcamp_http_request_duration_ms_count Total HTTP request observations by route_group.",
-    );
-    lines.push("# TYPE botcamp_http_request_duration_ms_count counter");
-    for (const [routeGroup, cnt] of [...this.httpDurationMsCount.entries()].sort(
-      (a, b) => a[0].localeCompare(b[0]),
-    )) {
       lines.push(
         `botcamp_http_request_duration_ms_count{route_group="${routeGroup}"} ${String(cnt)}`,
       );
@@ -2349,13 +3108,24 @@ export class BotCampApiGateway {
       );
     }
 
-    const paired = this.platformStore.verifyPairedDeviceCredential(
+    const pairedState = this.platformStore.lookupPairedDeviceCredential(
       effectiveCredential,
     );
-    if (paired && !this.dataPlane.isDeviceControlCredential(effectiveCredential)) {
+    if (pairedState && pairedState.revoked_at !== null) {
+      this.dataPlane.revokeDeviceControlCredential(pairedState.device_id);
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `Device control credential for device "${pairedState.device_id}" has been revoked.`,
+      );
+    }
+    if (
+      pairedState &&
+      !this.dataPlane.isDeviceControlCredential(effectiveCredential)
+    ) {
       this.dataPlane.registerBootstrapDeviceControlCredential({
-        device_id: paired.device_id,
-        owner_principal_id: paired.owner_actor_id,
+        device_id: pairedState.device_id,
+        owner_principal_id: pairedState.owner_actor_id,
         raw_token: effectiveCredential,
       });
     }
@@ -2539,6 +3309,7 @@ export class BotCampApiGateway {
     rawUrlPath: string,
     acceptEncoding?: string,
     ifNoneMatch?: string,
+    correlationId = "corr_default_v1",
   ): ApiGatewayResponse | null {
     // Reject traversal patterns explicitly before URL normalization
     const pathWithoutQuery = rawUrlPath.split("?")[0] ?? rawUrlPath;
@@ -2553,15 +3324,38 @@ export class BotCampApiGateway {
       return null;
     }
 
+    const buildNotAcceptableEncodingResponse = (): ApiGatewayResponse => ({
+      status: 406,
+      headers: Object.freeze({
+        ...SECURITY_RESPONSE_HEADERS,
+        vary: "Accept-Encoding, Origin",
+      }),
+      body: new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        406,
+        "Not Acceptable: none of the requested Accept-Encoding values are supported.",
+      ).toEnvelope(correlationId),
+    });
+
     const respondStaticText = (params: {
       readonly body: string;
       readonly contentType: string;
       readonly extraHeaders: Readonly<Record<string, string>>;
     }): ApiGatewayResponse => {
+      if (negotiateAcceptEncoding(acceptEncoding, false) === "not_acceptable") {
+        return buildNotAcceptableEncodingResponse();
+      }
       const etag = computeStaticEtag(params.body);
+      const existingVary = params.extraHeaders["vary"];
+      const varyValue = existingVary
+        ? existingVary.toLowerCase().includes("origin")
+          ? existingVary
+          : `${existingVary}, Origin`
+        : "Origin";
       const respHeaders = Object.freeze({
         ...SECURITY_RESPONSE_HEADERS,
         ...params.extraHeaders,
+        vary: varyValue,
         etag,
       });
       if (matchesIfNoneMatch(ifNoneMatch, etag)) {
@@ -2657,44 +3451,68 @@ export class BotCampApiGateway {
       const assetsRoot = path.resolve(this.webClientDir, "assets");
       const candidate = path.resolve(assetsRoot, filename);
       const rel = path.relative(assetsRoot, candidate);
-      if (
-        rel.startsWith("..") ||
-        path.isAbsolute(rel) ||
-        !fs.existsSync(candidate)
-      ) {
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
         return null;
       }
-      const stat = fs.statSync(candidate);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(candidate);
+        if (!stat.isFile()) {
+          this.deleteStaticAssetCacheEntry(candidate);
+          return null;
+        }
+      } catch {
+        this.deleteStaticAssetCacheEntry(candidate);
+        return null;
+      }
       const compressible = GZIP_COMPRESSIBLE_ASSET_EXTS.has(ext);
       let cached = this.staticAssetCache.get(candidate);
       if (
-        !cached ||
-        cached.mtimeMs !== stat.mtimeMs ||
-        cached.size !== stat.size
+        cached &&
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.size === stat.size
       ) {
-        const rawBuf = fs.readFileSync(candidate);
+        // Refresh LRU recency on cache hit
+        this.staticAssetCache.delete(candidate);
+        this.staticAssetCache.set(candidate, cached);
+      } else {
+        let rawBuf: Buffer;
+        try {
+          rawBuf = fs.readFileSync(candidate);
+        } catch {
+          this.deleteStaticAssetCacheEntry(candidate);
+          return null;
+        }
         const gzipBuf = compressible ? gzipSync(rawBuf, { level: 6 }) : null;
         cached = {
           mtimeMs: stat.mtimeMs,
           size: stat.size,
+          totalBytes: rawBuf.byteLength + (gzipBuf ? gzipBuf.byteLength : 0),
           raw: rawBuf,
           rawEtag: computeStaticEtag(rawBuf),
           gzip: gzipBuf,
           gzipEtag: gzipBuf ? computeStaticEtag(gzipBuf, "gzip") : null,
         };
-        this.staticAssetCache.set(candidate, cached);
+        this.setStaticAssetCacheEntry(candidate, cached);
       }
-      const clientAcceptsGzip =
-        compressible &&
+      const gzipAvailable =
+        compressible && cached.gzip !== null && cached.gzipEtag !== null;
+      const negotiatedEncoding = negotiateAcceptEncoding(
+        acceptEncoding,
+        gzipAvailable,
+      );
+      if (negotiatedEncoding === "not_acceptable") {
+        return buildNotAcceptableEncodingResponse();
+      }
+      if (
+        negotiatedEncoding === "gzip" &&
         cached.gzip !== null &&
-        cached.gzipEtag !== null &&
-        typeof acceptEncoding === "string" &&
-        /\bgzip\b/i.test(acceptEncoding);
-      if (clientAcceptsGzip && cached.gzip !== null && cached.gzipEtag !== null) {
+        cached.gzipEtag !== null
+      ) {
         const gzHeaders = Object.freeze({
           ...SECURITY_RESPONSE_HEADERS,
           "content-encoding": "gzip",
-          vary: "Accept-Encoding",
+          vary: "Accept-Encoding, Origin",
           "cache-control": "public, max-age=31536000, immutable",
           etag: cached.gzipEtag,
         });
@@ -2715,7 +3533,7 @@ export class BotCampApiGateway {
       }
       const rawHeaders = Object.freeze({
         ...SECURITY_RESPONSE_HEADERS,
-        ...(compressible ? { vary: "Accept-Encoding" } : {}),
+        vary: compressible ? "Accept-Encoding, Origin" : "Origin",
         "cache-control": "public, max-age=31536000, immutable",
         etag: cached.rawEtag,
       });
@@ -3096,7 +3914,7 @@ export class BotCampApiGateway {
     const metricPath = parsedForMetrics?.pathname ?? "/other";
     const resp = await this.dispatchInternal(req);
     this.recordHttpMetric(
-      req.method,
+      req.metricMethod ?? req.method,
       metricPath,
       resp.status,
       performance.now() - startedMs,
@@ -3174,7 +3992,7 @@ export class BotCampApiGateway {
       }
 
       if (req.method === "GET" && pathname === "/readyz") {
-        const dbOk = this.platformStore.pingDatabase();
+        const dbOk = this.platformStore.pingDatabaseWritable();
         return {
           status: dbOk ? 200 : 503,
           body: {
@@ -3198,6 +4016,7 @@ export class BotCampApiGateway {
           req.path,
           headers["accept-encoding"],
           headers["if-none-match"],
+          correlationId,
         );
         if (assetResp !== null) {
           return assetResp;
@@ -3234,11 +4053,55 @@ export class BotCampApiGateway {
             ? payload["device_label"]
             : undefined;
 
-        const exchanged = this.platformStore.exchangeRunnerPairCode({
-          ...(shortCode !== undefined ? { shortCode } : {}),
-          ...(offerToken !== undefined ? { offerToken } : {}),
-          ...(deviceLabel !== undefined ? { deviceLabel } : {}),
-        });
+        const nowMs = Date.now();
+        const sourceIp =
+          (typeof req.remoteAddress === "string" &&
+          req.remoteAddress.trim().length > 0
+            ? req.remoteAddress.trim()
+            : headers["x-forwarded-for"]?.split(",")[0]?.trim()) || "local";
+        const rateKeys: string[] = [`ip:${sourceIp}`];
+        const codeMaterial = (shortCode ?? offerToken ?? "").trim();
+        if (codeMaterial.length > 0) {
+          rateKeys.push(
+            `code:${createHash("sha256").update(codeMaterial.toUpperCase(), "utf8").digest("hex").slice(0, 24)}`,
+          );
+        }
+
+        const rateCheck = this.checkPairExchangeRateLimit(rateKeys, nowMs);
+        if (rateCheck.limited) {
+          const err = new BotCampApiError(
+            API_ERROR_CODES.RATE_LIMITED,
+            429,
+            `配对兑换失败次数过多，请在 ${String(rateCheck.retryAfterSeconds)} 秒后重试。`,
+            true,
+          );
+          return {
+            status: 429,
+            headers: Object.freeze({
+              "retry-after": String(rateCheck.retryAfterSeconds),
+            }),
+            body: Object.freeze({
+              ...err.toEnvelope(correlationId),
+              retry_after_seconds: rateCheck.retryAfterSeconds,
+            }),
+          };
+        }
+
+        let exchanged: ReturnType<PlatformStore["exchangeRunnerPairCode"]>;
+        try {
+          exchanged = this.platformStore.exchangeRunnerPairCode({
+            ...(shortCode !== undefined ? { shortCode } : {}),
+            ...(offerToken !== undefined ? { offerToken } : {}),
+            ...(deviceLabel !== undefined ? { deviceLabel } : {}),
+          });
+        } catch (pairErr) {
+          this.recordPairExchangeFailure(rateKeys, Date.now());
+          throw pairErr;
+        }
+
+        if (rateKeys.length > 1 && rateKeys[1] !== undefined) {
+          this.pairExchangeFailures.delete(rateKeys[1]);
+        }
 
         this.dataPlane.registerBootstrapDeviceControlCredential({
           device_id: exchanged.device_id,
@@ -3270,6 +4133,42 @@ export class BotCampApiGateway {
 
       // Dedicated Runner control-plane endpoint (AT-34): accepts ONLY DeviceControlCredential
       const taskGrantHeader = headers["x-task-grant-token"]?.trim();
+
+      if (
+        req.method === "POST" &&
+        (pathname === "/v1/runner/disconnect" || pathname === "/v1/runner/revoke")
+      ) {
+        const claims = this.verifyRunnerControlCredential(
+          deviceCredentialHeader,
+          bearerToken,
+          "report_runner_status",
+          taskGrantHeader,
+        );
+        const payload =
+          req.body !== null &&
+          req.body !== undefined &&
+          typeof req.body === "object" &&
+          !Array.isArray(req.body)
+            ? (req.body as Record<string, unknown>)
+            : {};
+        const reason =
+          typeof payload["reason"] === "string" &&
+          payload["reason"].trim().length > 0
+            ? payload["reason"].trim().slice(0, 200)
+            : "runner_local_disconnect";
+        const revoked = this.revokeRunnerDevice(claims.device_id, reason);
+        return {
+          status: 200,
+          body: Object.freeze({
+            ok: true,
+            disconnected: true,
+            revoked: true,
+            device_id: claims.device_id,
+            reconciled_job_ids: revoked.reconciled_job_ids,
+          }),
+        };
+      }
+
       if (req.method === "POST" && pathname === "/v1/runner/heartbeat") {
         const claims = this.verifyRunnerControlCredential(
           deviceCredentialHeader,
@@ -3301,6 +4200,43 @@ export class BotCampApiGateway {
         const runtimeInspections = sanitizeConnectionInspections(
           payload["runtime_inspections"],
         );
+        const reportedActiveJobs = Array.isArray(payload["active_jobs"])
+          ? (payload["active_jobs"] as unknown[])
+              .map((entry): { readonly job_id: string; readonly lease_epoch?: number } | null => {
+                if (typeof entry === "string" && entry.trim().length > 0) {
+                  return { job_id: entry.trim() };
+                }
+                if (entry !== null && typeof entry === "object") {
+                  const obj = entry as Record<string, unknown>;
+                  const jId =
+                    typeof obj["job_id"] === "string" ? obj["job_id"].trim() : "";
+                  if (jId.length === 0) {
+                    return null;
+                  }
+                  const ep =
+                    typeof obj["lease_epoch"] === "number" &&
+                    Number.isFinite(obj["lease_epoch"])
+                      ? obj["lease_epoch"]
+                      : undefined;
+                  return ep !== undefined
+                    ? { job_id: jId, lease_epoch: ep }
+                    : { job_id: jId };
+                }
+                return null;
+              })
+              .filter(
+                (
+                  item,
+                ): item is { readonly job_id: string; readonly lease_epoch?: number } =>
+                  item !== null,
+              )
+          : undefined;
+        const renewedLeaseCount = this.platformStore.renewRunnerDeviceJobLeases({
+          deviceId: claims.device_id,
+          ...(reportedActiveJobs !== undefined
+            ? { activeJobs: reportedActiveJobs }
+            : {}),
+        });
 
         const snapshot: RunnerHeartbeatSnapshot = Object.freeze({
           device_id: claims.device_id,
@@ -3311,9 +4247,7 @@ export class BotCampApiGateway {
           last_heartbeat_at: nowIso,
         });
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
-        this.runnerHeartbeatsByDevice.set(claims.device_id, snapshot);
-        this.runnerHeartbeatsByOwner.set(claims.owner_principal_id, snapshot);
-        this.runnerHeartbeatsByOwner.set(ownerKey, snapshot);
+        this.recordRunnerHeartbeatSnapshot(snapshot, ownerKey);
         const controlDirectives = this.drainRunnerControlDirectives(ownerKey);
         const desiredPaused =
           this.desiredRunnerPausedByOwner.get(ownerKey) === true;
@@ -3350,6 +4284,7 @@ export class BotCampApiGateway {
             device_id: claims.device_id,
             server_time: nowIso,
             paused: effectivePaused,
+            renewed_job_leases: renewedLeaseCount,
             control_directives: controlDirectives,
             stop_requested_job_ids: this.platformStore.listStopRequestedJobIds(
               claims.device_id,
@@ -3400,9 +4335,46 @@ export class BotCampApiGateway {
             existingHb?.runtime_inspections ?? Object.freeze([]),
           last_heartbeat_at: nowIso,
         });
-        this.runnerHeartbeatsByDevice.set(claims.device_id, refreshed);
-        this.runnerHeartbeatsByOwner.set(claims.owner_principal_id, refreshed);
-        this.runnerHeartbeatsByOwner.set(ownerKey, refreshed);
+        this.recordRunnerHeartbeatSnapshot(refreshed, ownerKey);
+        if (Array.isArray(payload["active_jobs"])) {
+          const pollActiveJobs = (payload["active_jobs"] as unknown[])
+            .map((entry): { readonly job_id: string; readonly lease_epoch?: number } | null => {
+              if (typeof entry === "string" && entry.trim().length > 0) {
+                return { job_id: entry.trim() };
+              }
+              if (entry !== null && typeof entry === "object") {
+                const obj = entry as Record<string, unknown>;
+                const jId =
+                  typeof obj["job_id"] === "string" ? obj["job_id"].trim() : "";
+                if (jId.length === 0) {
+                  return null;
+                }
+                const ep =
+                  typeof obj["lease_epoch"] === "number" &&
+                  Number.isFinite(obj["lease_epoch"])
+                    ? obj["lease_epoch"]
+                    : undefined;
+                return ep !== undefined
+                  ? { job_id: jId, lease_epoch: ep }
+                  : { job_id: jId };
+              }
+              return null;
+            })
+            .filter(
+              (
+                item,
+              ): item is { readonly job_id: string; readonly lease_epoch?: number } =>
+                item !== null,
+            );
+          this.platformStore.renewRunnerDeviceJobLeases({
+            deviceId: claims.device_id,
+            activeJobs: pollActiveJobs,
+          });
+        } else {
+          this.platformStore.renewRunnerDeviceJobLeases({
+            deviceId: claims.device_id,
+          });
+        }
 
         const controlDirectives = this.drainRunnerControlDirectives(ownerKey);
         const desiredPaused =
@@ -3441,6 +4413,13 @@ export class BotCampApiGateway {
               control_directives: controlDirectives,
             }),
           };
+        }
+        const expiredBeforeClaim = this.platformStore.sweepExpiredRunnerJobLeases();
+        if (expiredBeforeClaim.length > 0) {
+          this.publishReconciledRunnerJobs(
+            expiredBeforeClaim,
+            "verification_required",
+          );
         }
         const claimed = this.platformStore.claimNextRunnerBotJob(
           claims.device_id,
@@ -3645,55 +4624,58 @@ export class BotCampApiGateway {
               ? { leaseEpoch: parsedLeaseEpoch }
               : {}),
           });
-          if (res.message) {
-            this.platformEvents.publish({
-              type: "im.message.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.message.thread_id,
-                message_id: res.message.message_id,
-                update_kind: "stream_final",
-                message: res.message,
-                streaming_state: "final",
-              }),
-            });
-            this.platformEvents.publish({
-              type: "im.thread.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.message.thread_id,
-                last_message_seq: res.message.seq,
-                last_message_at: res.message.updated_at,
-                reason: "bot_stopped",
-              }),
-            });
-          } else if (res.refreshedTaskMessage) {
-            this.platformEvents.publish({
-              type: "im.message.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.refreshedTaskMessage.thread_id,
-                message_id: res.refreshedTaskMessage.message_id,
-                update_kind: "task_review_updated",
-                message: res.refreshedTaskMessage,
-              }),
-            });
-          }
-          if (res.task) {
-            this.platformEvents.publish({
-              type: "workspace.task.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({ action: "stopped", task: res.task }),
-            });
+          if (!res.replayed) {
+            if (res.message) {
+              this.platformEvents.publish({
+                type: "im.message.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.message.thread_id,
+                  message_id: res.message.message_id,
+                  update_kind: "stream_final",
+                  message: res.message,
+                  streaming_state: "final",
+                }),
+              });
+              this.platformEvents.publish({
+                type: "im.thread.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.message.thread_id,
+                  last_message_seq: res.message.seq,
+                  last_message_at: res.message.updated_at,
+                  reason: "bot_stopped",
+                }),
+              });
+            } else if (res.refreshedTaskMessage) {
+              this.platformEvents.publish({
+                type: "im.message.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.refreshedTaskMessage.thread_id,
+                  message_id: res.refreshedTaskMessage.message_id,
+                  update_kind: "task_review_updated",
+                  message: res.refreshedTaskMessage,
+                }),
+              });
+            }
+            if (res.task) {
+              this.platformEvents.publish({
+                type: "workspace.task.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({ action: "stopped", task: res.task }),
+              });
+            }
           }
           return {
             status: 200,
             body: Object.freeze({
               ok: true,
+              replayed: res.replayed,
               job: res.job,
               message: res.message,
               task: res.task,
@@ -3756,7 +4738,7 @@ export class BotCampApiGateway {
             status: 200,
             body: Object.freeze({
               ok: true,
-              accepted: true,
+              accepted: res.accepted,
               stop_requested: res.stopRequested,
               job: res.job,
             }),
@@ -3764,21 +4746,6 @@ export class BotCampApiGateway {
         }
 
         if (action === "complete") {
-          if (this.platformStore.hasIssuedGrantForJob(jobId)) {
-            const effectiveGrantToken = taskGrantHeader ?? "";
-            if (effectiveGrantToken.length === 0) {
-              throw new BotCampApiError(
-                API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-                403,
-                "Missing x-task-grant-token header required to complete this runner job.",
-              );
-            }
-            this.platformStore.verifyTaskScopedGrant({
-              rawToken: effectiveGrantToken,
-              expectedJobId: jobId,
-            });
-          }
-
           const assistantText =
             typeof payload["assistant_text"] === "string"
               ? payload["assistant_text"]
@@ -3823,6 +4790,28 @@ export class BotCampApiGateway {
               typeof obj["next_sha256"] === "string" ? obj["next_sha256"] : null;
             const baseContent =
               typeof obj["base_content"] === "string" ? obj["base_content"] : null;
+            const contentBase64 =
+              typeof obj["content_base64"] === "string"
+                ? obj["content_base64"]
+                : null;
+            const baseContentBase64 =
+              typeof obj["base_content_base64"] === "string"
+                ? obj["base_content_base64"]
+                : null;
+            const baseMode =
+              typeof obj["base_mode"] === "number" &&
+              Number.isInteger(obj["base_mode"]) &&
+              obj["base_mode"] >= 0 &&
+              obj["base_mode"] <= 0o7777
+                ? obj["base_mode"]
+                : null;
+            const nextMode =
+              typeof obj["next_mode"] === "number" &&
+              Number.isInteger(obj["next_mode"]) &&
+              obj["next_mode"] >= 0 &&
+              obj["next_mode"] <= 0o7777
+                ? obj["next_mode"]
+                : null;
             artifacts.push(
               Object.freeze({
                 filename,
@@ -3833,6 +4822,12 @@ export class BotCampApiGateway {
                 base_sha256: baseSha256,
                 next_sha256: nextSha256,
                 base_content: baseContent,
+                ...(contentBase64 !== null ? { content_base64: contentBase64 } : {}),
+                ...(baseContentBase64 !== null
+                  ? { base_content_base64: baseContentBase64 }
+                  : {}),
+                ...(baseMode !== null ? { base_mode: baseMode } : {}),
+                ...(nextMode !== null ? { next_mode: nextMode } : {}),
                 ...(summary !== undefined ? { summary } : {}),
               }),
             );
@@ -3857,6 +4852,40 @@ export class BotCampApiGateway {
               ? payload["applied_at"]
               : null;
 
+          if (this.platformStore.hasIssuedGrantForJob(jobId)) {
+            const effectiveGrantToken = taskGrantHeader ?? "";
+            if (effectiveGrantToken.length === 0) {
+              throw new BotCampApiError(
+                API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+                403,
+                "Missing x-task-grant-token header required to complete this runner job.",
+              );
+            }
+            const candidateReceiptSha = computeRunnerJobCompleteReceiptSha256({
+              leaseEpoch: parsedLeaseEpoch ?? existingJob.lease_epoch,
+              assistantText,
+              artifacts,
+              unifiedDiff,
+              diffSha256,
+              hasSourceChanges,
+              ...(appliedPaths !== undefined ? { appliedPaths } : {}),
+              appliedAt,
+            });
+            const allowCompletedReplay =
+              this.platformStore.isExactCompletedReceiptReplay({
+                jobId,
+                receiptSha256: candidateReceiptSha,
+                ...(parsedLeaseEpoch !== undefined
+                  ? { leaseEpoch: parsedLeaseEpoch }
+                  : {}),
+              });
+            this.platformStore.verifyTaskScopedGrant({
+              rawToken: effectiveGrantToken,
+              expectedJobId: jobId,
+              allowCompletedReplay,
+            });
+          }
+
           const res = this.platformStore.completeRunnerJob({
             jobId,
             assistantText,
@@ -3871,184 +4900,186 @@ export class BotCampApiGateway {
               : {}),
           });
 
-          if (res.message) {
-            this.platformEvents.publish({
-              type: "im.message.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.message.thread_id,
-                message_id: res.message.message_id,
-                update_kind: "stream_final",
-                message: res.message,
-                streaming_state: "final",
-              }),
-            });
-            this.platformEvents.publish({
-              type: "im.thread.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.message.thread_id,
-                last_message_seq: res.message.seq,
-                last_message_at: res.message.updated_at,
-                reason: "bot_completed",
-              }),
-            });
-          } else if (res.refreshedTaskMessage) {
-            this.platformEvents.publish({
-              type: "im.message.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.refreshedTaskMessage.thread_id,
-                message_id: res.refreshedTaskMessage.message_id,
-                update_kind: "task_review_updated",
-                message: res.refreshedTaskMessage,
-              }),
-            });
-          }
-          if (res.noticeMessage) {
-            this.platformEvents.publish({
-              type: "im.message.created",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.noticeMessage.thread_id,
-                message: res.noticeMessage,
-              }),
-            });
-            this.platformEvents.publish({
-              type: "im.thread.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                thread_id: res.noticeMessage.thread_id,
-                last_message_seq: res.noticeMessage.seq,
-                last_message_at: res.noticeMessage.created_at,
-                reason:
-                  res.job.job_kind === "rollback_changes"
-                    ? "task_rolled_back"
-                    : "task_applied",
-              }),
-            });
-          }
-          if (res.comment && res.job.target_comment_post_id) {
-            this.platformEvents.publish({
-              type: "social.comment.created",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: null,
-              payload: Object.freeze({
-                post_id: res.job.target_comment_post_id,
-                comment: res.comment,
-              }),
-            });
-          }
-          if (res.screeningSession) {
-            this.platformEvents.publish({
-              type: "screening.session.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                action: "evaluated",
-                session: res.screeningSession,
-              }),
-            });
-            const scrBot = res.screeningSession.assistant_bot;
-            const scrTail = scrBot.villager?.catchphrase ?? "";
-            if (res.screeningSession.status === "matched") {
-              this.campActivityTracker.setBotActivity({
-                botActorId: scrBot.actor_id,
-                botHandle: scrBot.handle,
-                zone: "tea_patio",
-                activityKind: "celebrating",
-                bubbleText: `太棒啦！在初筛接待驿站筛出高匹配人选 ${res.screeningSession.applicant.display_name}（${String(res.screeningSession.match_score ?? 90)}分）${scrTail}`.trim(),
-                activeThreadId: res.screeningSession.thread_id,
-                ttlMs: 30_000,
-                reason: "screening_matched",
+          if (!res.replayed) {
+            if (res.message) {
+              this.platformEvents.publish({
+                type: "im.message.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.message.thread_id,
+                  message_id: res.message.message_id,
+                  update_kind: "stream_final",
+                  message: res.message,
+                  streaming_state: "final",
+                }),
               });
-            } else if (
-              res.screeningSession.status === "mismatched" ||
-              res.screeningSession.status === "borderline"
-            ) {
-              this.campActivityTracker.setBotActivity({
-                botActorId: scrBot.actor_id,
-                botHandle: scrBot.handle,
-                zone: "tea_patio",
-                activityKind: "screening",
-                bubbleText: `已在初筛接待驿站礼貌把关 ${res.screeningSession.applicant.display_name}，回执放进成果邮筒啦 ${scrTail}`.trim(),
-                activeThreadId: res.screeningSession.thread_id,
-                ttlMs: 25_000,
-                reason: "screening_guarded",
+              this.platformEvents.publish({
+                type: "im.thread.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.message.thread_id,
+                  last_message_seq: res.message.seq,
+                  last_message_at: res.message.updated_at,
+                  reason: "bot_completed",
+                }),
+              });
+            } else if (res.refreshedTaskMessage) {
+              this.platformEvents.publish({
+                type: "im.message.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.refreshedTaskMessage.thread_id,
+                  message_id: res.refreshedTaskMessage.message_id,
+                  update_kind: "task_review_updated",
+                  message: res.refreshedTaskMessage,
+                }),
               });
             }
-          }
-          if (res.task) {
-            this.platformEvents.publish({
-              type: "workspace.task.updated",
-              actorHandle: res.job.bot_handle,
-              targetActorIds: res.memberActorIds,
-              payload: Object.freeze({
-                action:
-                  res.job.review_id !== null
-                    ? "review_completed"
-                    : res.job.job_kind === "apply_changes"
-                      ? "applied"
-                      : res.job.job_kind === "rollback_changes"
-                        ? "rolled_back"
-                        : "completed",
-                task: res.task,
-              }),
-            });
-
-            if (res.review) {
-              this.campActivityTracker.setRoundTablePair({
-                primaryBot: {
-                  actor_id: res.task.assigned_bot.actor_id,
-                  handle: res.task.assigned_bot.handle,
-                  catchphrase: res.task.assigned_bot.villager?.catchphrase ?? "",
-                },
-                reviewerBot: {
-                  actor_id: res.review.reviewer_bot.actor_id,
-                  handle: res.review.reviewer_bot.handle,
-                  catchphrase:
-                    res.review.reviewer_bot.villager?.catchphrase ?? "",
-                },
-                activityKind: "celebrating",
-                activeThreadId: res.task.thread_id,
-                taskTitle: res.task.title,
-                ttlMs: 25_000,
+            if (res.noticeMessage) {
+              this.platformEvents.publish({
+                type: "im.message.created",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.noticeMessage.thread_id,
+                  message: res.noticeMessage,
+                }),
               });
-            } else if (
-              res.task.status === "waiting_approval" ||
-              res.task.status === "delivered"
-            ) {
-              const assigned = res.task.assigned_bot;
-              this.campActivityTracker.setBotActivity({
-                botActorId: assigned.actor_id,
-                botHandle: assigned.handle,
-                zone: "craft_workshop",
-                activityKind: "celebrating",
-                bubbleText: `造物研发工坊手作成果包已交付，快去成果邮筒查收 ${assigned.villager?.catchphrase ?? ""}`.trim(),
-                activeThreadId: res.task.thread_id,
-                ttlMs: 25_000,
-                reason: "task_delivered",
+              this.platformEvents.publish({
+                type: "im.thread.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  thread_id: res.noticeMessage.thread_id,
+                  last_message_seq: res.noticeMessage.seq,
+                  last_message_at: res.noticeMessage.created_at,
+                  reason:
+                    res.job.job_kind === "rollback_changes"
+                      ? "task_rolled_back"
+                      : "task_applied",
+                }),
               });
             }
-
-            // Single-hop depth=1 handoff hook (`TASK-V09-STEP2`):
-            // Triggered ONLY for depth=0 primary `execute` jobs (NEVER for review jobs or depth >= 1!)
-            if (
-              res.job.job_kind === "execute" &&
-              res.job.delegation_depth === 0 &&
-              res.job.review_id === null
-            ) {
-              this.botOrchestrator.onPrimaryTaskCompleted({
-                task: res.task,
-                assistantText: res.assistantText,
-                delegationDepth: 0,
-                runnerRecentlyActive: true,
+            if (res.comment && res.job.target_comment_post_id) {
+              this.platformEvents.publish({
+                type: "social.comment.created",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: null,
+                payload: Object.freeze({
+                  post_id: res.job.target_comment_post_id,
+                  comment: res.comment,
+                }),
               });
+            }
+            if (res.screeningSession) {
+              this.platformEvents.publish({
+                type: "screening.session.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  action: "evaluated",
+                  session: res.screeningSession,
+                }),
+              });
+              const scrBot = res.screeningSession.assistant_bot;
+              const scrTail = scrBot.villager?.catchphrase ?? "";
+              if (res.screeningSession.status === "matched") {
+                this.campActivityTracker.setBotActivity({
+                  botActorId: scrBot.actor_id,
+                  botHandle: scrBot.handle,
+                  zone: "tea_patio",
+                  activityKind: "celebrating",
+                  bubbleText: `太棒啦！在初筛接待驿站筛出高匹配人选 ${res.screeningSession.applicant.display_name}（${String(res.screeningSession.match_score ?? 90)}分）${scrTail}`.trim(),
+                  activeThreadId: res.screeningSession.thread_id,
+                  ttlMs: 30_000,
+                  reason: "screening_matched",
+                });
+              } else if (
+                res.screeningSession.status === "mismatched" ||
+                res.screeningSession.status === "borderline"
+              ) {
+                this.campActivityTracker.setBotActivity({
+                  botActorId: scrBot.actor_id,
+                  botHandle: scrBot.handle,
+                  zone: "tea_patio",
+                  activityKind: "screening",
+                  bubbleText: `已在初筛接待驿站礼貌把关 ${res.screeningSession.applicant.display_name}，回执放进成果邮筒啦 ${scrTail}`.trim(),
+                  activeThreadId: res.screeningSession.thread_id,
+                  ttlMs: 25_000,
+                  reason: "screening_guarded",
+                });
+              }
+            }
+            if (res.task) {
+              this.platformEvents.publish({
+                type: "workspace.task.updated",
+                actorHandle: res.job.bot_handle,
+                targetActorIds: res.memberActorIds,
+                payload: Object.freeze({
+                  action:
+                    res.job.review_id !== null
+                      ? "review_completed"
+                      : res.job.job_kind === "apply_changes"
+                        ? "applied"
+                        : res.job.job_kind === "rollback_changes"
+                          ? "rolled_back"
+                          : "completed",
+                  task: res.task,
+                }),
+              });
+
+              if (res.review) {
+                this.campActivityTracker.setRoundTablePair({
+                  primaryBot: {
+                    actor_id: res.task.assigned_bot.actor_id,
+                    handle: res.task.assigned_bot.handle,
+                    catchphrase: res.task.assigned_bot.villager?.catchphrase ?? "",
+                  },
+                  reviewerBot: {
+                    actor_id: res.review.reviewer_bot.actor_id,
+                    handle: res.review.reviewer_bot.handle,
+                    catchphrase:
+                      res.review.reviewer_bot.villager?.catchphrase ?? "",
+                  },
+                  activityKind: "celebrating",
+                  activeThreadId: res.task.thread_id,
+                  taskTitle: res.task.title,
+                  ttlMs: 25_000,
+                });
+              } else if (
+                res.task.status === "waiting_approval" ||
+                res.task.status === "delivered"
+              ) {
+                const assigned = res.task.assigned_bot;
+                this.campActivityTracker.setBotActivity({
+                  botActorId: assigned.actor_id,
+                  botHandle: assigned.handle,
+                  zone: "craft_workshop",
+                  activityKind: "celebrating",
+                  bubbleText: `造物研发工坊手作成果包已交付，快去成果邮筒查收 ${assigned.villager?.catchphrase ?? ""}`.trim(),
+                  activeThreadId: res.task.thread_id,
+                  ttlMs: 25_000,
+                  reason: "task_delivered",
+                });
+              }
+
+              // Single-hop depth=1 handoff hook (`TASK-V09-STEP2`):
+              // Triggered ONLY for depth=0 primary `execute` jobs (NEVER for review jobs or depth >= 1!)
+              if (
+                res.job.job_kind === "execute" &&
+                res.job.delegation_depth === 0 &&
+                res.job.review_id === null
+              ) {
+                this.botOrchestrator.onPrimaryTaskCompleted({
+                  task: res.task,
+                  assistantText: res.assistantText,
+                  delegationDepth: 0,
+                  runnerRecentlyActive: true,
+                });
+              }
             }
           }
 
@@ -4056,6 +5087,7 @@ export class BotCampApiGateway {
             status: 200,
             body: Object.freeze({
               ok: true,
+              replayed: res.replayed,
               job: res.job,
               message: res.message,
               notice_message: res.noticeMessage,
@@ -4085,71 +5117,78 @@ export class BotCampApiGateway {
             ? { leaseEpoch: parsedLeaseEpoch }
             : {}),
         });
-        if (res.message) {
-          this.platformEvents.publish({
-            type: "im.message.updated",
-            actorHandle: res.job.bot_handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.message.thread_id,
-              message_id: res.message.message_id,
-              update_kind: "stream_error",
-              message: res.message,
-              streaming_state: "error",
-            }),
-          });
-        } else if (res.refreshedTaskMessage) {
-          this.platformEvents.publish({
-            type: "im.message.updated",
-            actorHandle: res.job.bot_handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.refreshedTaskMessage.thread_id,
-              message_id: res.refreshedTaskMessage.message_id,
-              update_kind: "task_review_updated",
-              message: res.refreshedTaskMessage,
-            }),
-          });
-        }
-        if (res.noticeMessage) {
-          this.platformEvents.publish({
-            type: "im.message.created",
-            actorHandle: res.job.bot_handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.noticeMessage.thread_id,
-              message: res.noticeMessage,
-            }),
-          });
-        }
-        if (res.comment && res.job.target_comment_post_id) {
-          this.platformEvents.publish({
-            type: "social.comment.created",
-            actorHandle: res.job.bot_handle,
-            targetActorIds: null,
-            payload: Object.freeze({
-              post_id: res.job.target_comment_post_id,
-              comment: res.comment,
-            }),
-          });
-        }
-        if (res.task) {
-          this.platformEvents.publish({
-            type: "workspace.task.updated",
-            actorHandle: res.job.bot_handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              action:
-                res.job.job_kind === "apply_changes"
-                  ? "apply_conflict"
-                  : "failed",
-              task: res.task,
-            }),
-          });
+        if (!res.replayed) {
+          if (res.message) {
+            this.platformEvents.publish({
+              type: "im.message.updated",
+              actorHandle: res.job.bot_handle,
+              targetActorIds: res.memberActorIds,
+              payload: Object.freeze({
+                thread_id: res.message.thread_id,
+                message_id: res.message.message_id,
+                update_kind: "stream_error",
+                message: res.message,
+                streaming_state: "error",
+              }),
+            });
+          } else if (res.refreshedTaskMessage) {
+            this.platformEvents.publish({
+              type: "im.message.updated",
+              actorHandle: res.job.bot_handle,
+              targetActorIds: res.memberActorIds,
+              payload: Object.freeze({
+                thread_id: res.refreshedTaskMessage.thread_id,
+                message_id: res.refreshedTaskMessage.message_id,
+                update_kind: "task_review_updated",
+                message: res.refreshedTaskMessage,
+              }),
+            });
+          }
+          if (res.noticeMessage) {
+            this.platformEvents.publish({
+              type: "im.message.created",
+              actorHandle: res.job.bot_handle,
+              targetActorIds: res.memberActorIds,
+              payload: Object.freeze({
+                thread_id: res.noticeMessage.thread_id,
+                message: res.noticeMessage,
+              }),
+            });
+          }
+          if (res.comment && res.job.target_comment_post_id) {
+            this.platformEvents.publish({
+              type: "social.comment.created",
+              actorHandle: res.job.bot_handle,
+              targetActorIds: null,
+              payload: Object.freeze({
+                post_id: res.job.target_comment_post_id,
+                comment: res.comment,
+              }),
+            });
+          }
+          if (res.task) {
+            this.platformEvents.publish({
+              type: "workspace.task.updated",
+              actorHandle: res.job.bot_handle,
+              targetActorIds: res.memberActorIds,
+              payload: Object.freeze({
+                action:
+                  res.job.job_kind === "apply_changes"
+                    ? "apply_conflict"
+                    : "failed",
+                task: res.task,
+              }),
+            });
+          }
         }
         return {
           status: 200,
-          body: Object.freeze({ ok: true, job: res.job, task: res.task }),
+          body: Object.freeze({
+            ok: true,
+            replayed: res.replayed,
+            job: res.job,
+            task: res.task,
+          }),
         };
       }
 
@@ -4408,7 +5447,20 @@ export class BotCampApiGateway {
               total_bytes: totalBytes,
               created_at: nowIso,
             });
+            const nowMs = Date.now();
+            const grantExpiresAtMs = Date.parse(verified.claims.expires_at);
+            const expiresAtMs = Number.isFinite(grantExpiresAtMs)
+              ? Math.min(nowMs + this.stagingArtifactTtlMs, grantExpiresAtMs)
+              : nowMs + this.stagingArtifactTtlMs;
             this.stagingManifests.set(manifest.manifest_id, manifest);
+            this.stagingManifestMeta.set(manifest.manifest_id, {
+              expiresAtMs,
+              storageKeys: Object.freeze(
+                storageKeys.map((s) => s.storage_object_key),
+              ),
+              promoted: false,
+            });
+            this.pruneExpiredStagingArtifacts(nowMs);
 
             const responseBody: DataPlaneArtifactUploadResponse = Object.freeze({
               ...manifest,
@@ -4471,6 +5523,7 @@ export class BotCampApiGateway {
               req.remoteAddress,
               headers,
             ),
+            remoteAddress: req.remoteAddress ?? null,
           },
           this.buildPlatformRouteContext(),
         );
@@ -5163,6 +6216,13 @@ export class BotCampApiGateway {
               goal,
               created_by_principal_id: resolvedPrincipalId,
             });
+            while (this.tasks.size >= LEGACY_TASKS_MAX_ENTRIES) {
+              const oldestTaskId = this.tasks.keys().next().value;
+              if (oldestTaskId === undefined) {
+                break;
+              }
+              this.tasks.delete(oldestTaskId);
+            }
             this.tasks.set(taskId, created);
             return { status: 201, body: created };
           },
@@ -5285,6 +6345,7 @@ export class BotCampApiGateway {
     );
     const rawBody = params.rawBody ?? "";
 
+    const startedMs = performance.now();
     const upperMethod = params.method.toUpperCase();
     if (upperMethod === "OPTIONS") {
       const optHeaders = mergeResponseHeadersWithCors(
@@ -5294,6 +6355,13 @@ export class BotCampApiGateway {
         },
         allowedCorsOrigin,
         true,
+      );
+      const metricPath = safeParseGatewayUrl(params.url)?.pathname ?? "/other";
+      this.recordHttpMetric(
+        "OPTIONS",
+        metricPath,
+        204,
+        performance.now() - startedMs,
       );
       return {
         status: 204,
@@ -5356,6 +6424,7 @@ export class BotCampApiGateway {
       upperMethod === "HEAD" ? "GET" : upperMethod;
     const response = await this.dispatch({
       method,
+      metricMethod: upperMethod,
       path: params.url,
       headers: normalizedHeaders,
       body: parsedBody,
@@ -5451,6 +6520,7 @@ export class BotCampApiGateway {
           req.pause();
           res.statusCode = 413;
           applySecurityResponseHeaders(res);
+          applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
           res.setHeader("content-type", "application/json; charset=utf-8");
           res.setHeader("connection", "close");
           res.end(
@@ -5511,6 +6581,7 @@ export class BotCampApiGateway {
           } catch (err) {
             res.statusCode = 500;
             applySecurityResponseHeaders(res);
+            applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
             res.setHeader("content-type", "application/json; charset=utf-8");
             res.end(
               JSON.stringify(

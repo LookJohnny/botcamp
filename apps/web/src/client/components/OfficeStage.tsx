@@ -82,6 +82,7 @@ import { VillagerSprite } from "./VillagerSprite.js";
 export interface OfficeStageProps {
   readonly villagers: readonly CampVillagerOverviewItem[];
   readonly workspaceTasks: readonly WorkspaceTask[];
+  readonly viewerHandle?: string | null;
   readonly loading?: boolean;
   readonly onRefresh: () => void;
   readonly onSendLiveTask: (
@@ -168,6 +169,7 @@ export function OfficeStage(props: OfficeStageProps) {
   const {
     villagers,
     workspaceTasks,
+    viewerHandle = null,
     loading = false,
     onSendLiveTask,
     onExecuteStudioPipeline,
@@ -255,8 +257,8 @@ export function OfficeStage(props: OfficeStageProps) {
   );
 
   const office = useMemo(
-    () => deriveOfficeState(villagers, workspaceTasks),
-    [villagers, workspaceTasks],
+    () => deriveOfficeState(villagers, workspaceTasks, Date.now(), viewerHandle),
+    [villagers, workspaceTasks, viewerHandle],
   );
 
   const desks: OfficeDesk[] = useMemo(
@@ -893,6 +895,27 @@ export function OfficeStage(props: OfficeStageProps) {
   const inboxAnchor = anchors.get("inbox");
   const containerW = containerRef.current?.clientWidth ?? 1200;
   const containerH = containerRef.current?.clientHeight ?? 700;
+  const [deskPopHeight, setDeskPopHeight] = useState(296);
+
+  const measureDeskPopoverRef = (el: HTMLDivElement | null): void => {
+    if (!el) return;
+    const h = el.offsetHeight;
+    if (h > 0 && Math.abs(h - deskPopHeight) > 2) {
+      setDeskPopHeight(h);
+    }
+  };
+
+  const clampFloatingPopoverTop = (
+    desiredTop: number,
+    estimatedHeight: number,
+  ): number => {
+    const maxCardH = Math.max(120, containerH - 24);
+    const effectiveH = Math.min(estimatedHeight, maxCardH);
+    return Math.max(
+      12,
+      Math.min(desiredTop, Math.max(12, containerH - effectiveH - 12)),
+    );
+  };
 
   const isDropHover = (key: string) => {
     if (!drag?.moved || !dropTarget) return false;
@@ -1195,7 +1218,9 @@ export function OfficeStage(props: OfficeStageProps) {
             className="bc-office-pop composer"
             style={{
               left: Math.max(12, Math.min(inboxAnchor.x - 40, Math.max(12, containerW - 348))),
-              top: Math.max(16, Math.min(inboxAnchor.y + 34, Math.max(16, containerH - 230))),
+              top: clampFloatingPopoverTop(inboxAnchor.y + 34, 230),
+              maxHeight: "min(calc(100dvh - 96px), calc(100% - 24px))",
+              overflowY: "auto",
             }}
             onPointerDown={(e) => e.stopPropagation()}
             onSubmit={submitComposer}
@@ -1241,16 +1266,16 @@ export function OfficeStage(props: OfficeStageProps) {
         {/* Desk focused studio card */}
         {selected && selectedAnchor ? (
           <div
+            ref={measureDeskPopoverRef}
             className="bc-office-pop desk"
             style={{
               left: Math.max(
                 14,
                 Math.min(selectedAnchor.x + 28, Math.max(14, containerW - 332)),
               ),
-              top: Math.max(
-                14,
-                Math.min(selectedAnchor.y - 165, Math.min(340, Math.max(14, containerH - 296))),
-              ),
+              top: clampFloatingPopoverTop(selectedAnchor.y - 165, deskPopHeight),
+              maxHeight: "min(calc(100dvh - 96px), calc(100% - 24px))",
+              overflowY: "auto",
             }}
             onPointerDown={(e) => e.stopPropagation()}
             data-testid="office-desk-popover"
@@ -1389,10 +1414,9 @@ export function OfficeStage(props: OfficeStageProps) {
                 16,
                 Math.min((anchors.get("meeting")?.x ?? 160) - 140, Math.max(16, containerW - 332)),
               ),
-              top: Math.max(
-                16,
-                Math.min((anchors.get("meeting")?.y ?? 100) + 22, Math.max(16, containerH - 180)),
-              ),
+              top: clampFloatingPopoverTop((anchors.get("meeting")?.y ?? 100) + 22, 180),
+              maxHeight: "min(calc(100dvh - 96px), calc(100% - 24px))",
+              overflowY: "auto",
             }}
             onPointerDown={(e) => e.stopPropagation()}
           >

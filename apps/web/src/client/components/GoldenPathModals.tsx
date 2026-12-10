@@ -10,8 +10,16 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { platformApi } from "../api.js";
+import {
+  SCHEDULE_WEEKDAY_OPTIONS,
+  buildScheduleTimingPayload,
+  buildScheduleUpdatePatch,
+  cadenceLabelZh,
+  normalizeScheduleWeekday,
+} from "../schedule-helpers.js";
+import { attachModalFocusTrap } from "../ux-state.js";
 import type {
   ActorView,
   BotScheduleCadenceKind,
@@ -56,22 +64,7 @@ export interface GoldenPathModalsProps {
   readonly onNotifyError?: (message: string) => void;
 }
 
-function cadenceLabelZh(
-  cadence: BotScheduleCadenceKind,
-  runTimeLocal: string,
-  intervalHours: number | null,
-): string {
-  switch (cadence) {
-    case "daily":
-      return `每天 ${runTimeLocal}`;
-    case "weekdays":
-      return `每个工作日 ${runTimeLocal}`;
-    case "weekly":
-      return `每周一 ${runTimeLocal}`;
-    case "interval_hours":
-      return `每隔 ${String(intervalHours ?? 4)} 小时`;
-  }
-}
+export { buildScheduleUpdatePatch, cadenceLabelZh };
 
 export function GoldenPathModals({
   state,
@@ -95,6 +88,7 @@ export function GoldenPathModals({
   const [schedInstruction, setSchedInstruction] = useState("");
   const [schedCadence, setSchedCadence] =
     useState<BotScheduleCadenceKind>("weekdays");
+  const [schedWeekday, setSchedWeekday] = useState<number>(1);
   const [schedTime, setSchedTime] = useState("09:00");
   const [schedIntervalHours, setSchedIntervalHours] = useState(4);
   const [skipIfUnchanged, setSkipIfUnchanged] = useState(true);
@@ -123,9 +117,14 @@ export function GoldenPathModals({
   const [editSchedInstruction, setEditSchedInstruction] = useState("");
   const [editSchedCadence, setEditSchedCadence] =
     useState<BotScheduleCadenceKind>("weekdays");
+  const [editSchedWeekday, setEditSchedWeekday] = useState<number>(1);
   const [editSchedTime, setEditSchedTime] = useState("09:00");
   const [editSchedIntervalHours, setEditSchedIntervalHours] = useState(4);
+  const [editSchedUseCron, setEditSchedUseCron] = useState(false);
+  const [editSchedCronExpr, setEditSchedCronExpr] = useState("");
+  const [editSchedTimingDirty, setEditSchedTimingDirty] = useState(false);
   const [editSchedEnabled, setEditSchedEnabled] = useState(true);
+  const modalDialogRef = useRef<HTMLDivElement | null>(null);
 
   // ─── Template Instantiate Modal State ───────────────────────────────────
   const [previewTemplate, setPreviewTemplate] =
@@ -151,6 +150,7 @@ export function GoldenPathModals({
         state.task.goal || state.task.summary || "按上次标准汇总最新消息并生成简报",
       );
       setSchedCadence("weekdays");
+      setSchedWeekday(1);
       setSchedTime("09:00");
       setSchedIntervalHours(4);
       setSkipIfUnchanged(true);
@@ -178,6 +178,7 @@ export function GoldenPathModals({
       setSchedTitle("每日跟进与摘要巡检");
       setSchedInstruction("汇总会话内最新沟通进展，按要点输出行动清单");
       setSchedCadence("weekdays");
+      setSchedWeekday(1);
       setSchedTime("09:00");
       setSchedIntervalHours(4);
       setSkipIfUnchanged(true);
@@ -260,6 +261,11 @@ export function GoldenPathModals({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [state.kind, onClose]);
 
+  useEffect(() => {
+    if (state.kind === "none") return undefined;
+    return attachModalFocusTrap(modalDialogRef.current);
+  }, [state.kind]);
+
   if (state.kind === "none") {
     return null;
   }
@@ -295,20 +301,26 @@ export function GoldenPathModals({
       <div
         className="bc-modal-backdrop"
         onClick={onClose}
-        role="dialog"
-        aria-modal="true"
-        aria-label="以后交给它 · 沉淀任务经验"
+        role="presentation"
       >
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="promote-task-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bc-promote-task-heading"
           onClick={(e) => e.stopPropagation()}
           style={{ maxWidth: 480 }}
         >
           <div className="bc-modal-header">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <BookmarkPlus size={18} color="var(--accent-sky)" />
-              <span style={{ fontWeight: 800, fontSize: "15.5px" }}>
+              <span
+                id="bc-promote-task-heading"
+                style={{ fontWeight: 800, fontSize: "15.5px" }}
+              >
                 以后交给它 · 一键沉淀本次修改经验
               </span>
             </div>
@@ -414,8 +426,11 @@ export function GoldenPathModals({
 
             {promoteMode === "create_bot" ? (
               <div>
-                <label className="bc-field-label">新专属小助理名称</label>
+                <label className="bc-field-label" htmlFor="bc-promote-bot-name-input">
+                  新专属小助理名称
+                </label>
                 <input
+                  id="bc-promote-bot-name-input"
                   type="text"
                   className="bc-field-input"
                   data-testid="promote-bot-name-input"
@@ -427,10 +442,14 @@ export function GoldenPathModals({
             ) : null}
 
             <div>
-              <label className="bc-field-label">
+              <label
+                className="bc-field-label"
+                htmlFor="bc-promote-trigger-hint-input"
+              >
                 补充触发场景提示（选填）
               </label>
               <input
+                id="bc-promote-trigger-hint-input"
                 type="text"
                 className="bc-field-input"
                 data-testid="promote-trigger-hint-input"
@@ -487,13 +506,18 @@ export function GoldenPathModals({
     };
 
     const beginEditSchedule = (item: BotScheduleView): void => {
+      const existingCron = (item.cron_expr ?? "").trim();
       setConfirmDeleteScheduleId(null);
       setEditingScheduleId(item.schedule_id);
       setEditSchedTitle(item.title);
       setEditSchedInstruction(item.instruction || item.prompt || "");
       setEditSchedCadence(item.cadence_kind);
+      setEditSchedWeekday(normalizeScheduleWeekday(item.weekday));
       setEditSchedTime(item.run_time_local || "09:00");
       setEditSchedIntervalHours(item.interval_hours ?? 4);
+      setEditSchedCronExpr(existingCron);
+      setEditSchedUseCron(existingCron.length > 0);
+      setEditSchedTimingDirty(false);
       setEditSchedEnabled(
         item.enabled !== undefined ? item.enabled : item.status === "active",
       );
@@ -503,24 +527,29 @@ export function GoldenPathModals({
       scheduleId: string,
     ): Promise<void> => {
       if (schedBusy !== null) return;
-      const cleanTitle = editSchedTitle.trim() || "定期巡检任务";
-      const cleanPrompt = editSchedInstruction.trim() || cleanTitle;
+      if (editSchedTimingDirty && editSchedUseCron && !editSchedCronExpr.trim()) {
+        onNotifyError?.("请输入有效的 5 段 Cron 表达式");
+        return;
+      }
       setSchedBusy("edit");
       try {
-        await platformApi.updateSchedule(scheduleId, {
-          title: cleanTitle,
-          instruction: cleanPrompt,
-          prompt: cleanPrompt,
-          cadence_kind: editSchedCadence,
-          run_time_local: editSchedTime,
-          interval_hours:
-            editSchedCadence === "interval_hours"
-              ? editSchedIntervalHours
-              : null,
-          status: editSchedEnabled ? "active" : "paused",
-          enabled: editSchedEnabled,
-        });
+        await platformApi.updateSchedule(
+          scheduleId,
+          buildScheduleUpdatePatch({
+            title: editSchedTitle,
+            instruction: editSchedInstruction,
+            enabled: editSchedEnabled,
+            timingChanged: editSchedTimingDirty,
+            useCron: editSchedUseCron,
+            cronExpr: editSchedCronExpr,
+            cadence: editSchedCadence,
+            runTimeLocal: editSchedTime,
+            weekday: editSchedWeekday,
+            intervalHours: editSchedIntervalHours,
+          }),
+        );
         setEditingScheduleId(null);
+        setEditSchedTimingDirty(false);
         await Promise.all([
           refreshScheduleList(),
           Promise.resolve(onScheduleDataChanged()),
@@ -610,12 +639,13 @@ export function GoldenPathModals({
           ...(manageThreadId ? { target_thread_id: manageThreadId } : {}),
           title: cleanTitle,
           instruction: cleanInstr,
-          cadence_kind: schedCadence,
-          run_time_local: schedTime,
+          ...buildScheduleTimingPayload({
+            cadence: schedCadence,
+            runTimeLocal: schedTime,
+            weekday: schedWeekday,
+            intervalHours: schedIntervalHours,
+          }),
           timezone: "Asia/Shanghai",
-          ...(schedCadence === "interval_hours"
-            ? { interval_hours: schedIntervalHours }
-            : {}),
           precheck_mode: skipIfUnchanged ? "skip_if_unchanged" : "always_run",
           quiet_when_empty: skipIfUnchanged,
           activate_immediately: true,
@@ -636,20 +666,26 @@ export function GoldenPathModals({
       <div
         className="bc-modal-backdrop"
         onClick={onClose}
-        role="dialog"
-        aria-modal="true"
-        aria-label="定时任务管理"
+        role="presentation"
       >
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="schedules-manager-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bc-schedules-manager-heading"
           onClick={(e) => e.stopPropagation()}
           style={{ maxWidth: 560 }}
         >
           <div className="bc-modal-header">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Clock size={18} color="var(--accent-amber)" />
-              <span style={{ fontWeight: 800, fontSize: "15.5px" }}>
+              <span
+                id="bc-schedules-manager-heading"
+                style={{ fontWeight: 800, fontSize: "15.5px" }}
+              >
                 定时任务管理
               </span>
             </div>
@@ -697,8 +733,14 @@ export function GoldenPathModals({
                 }}
               >
                 <div>
-                  <label className="bc-field-label">定时任务名称</label>
+                  <label
+                    className="bc-field-label"
+                    htmlFor="bc-manage-schedule-title-input"
+                  >
+                    定时任务名称
+                  </label>
                   <input
+                    id="bc-manage-schedule-title-input"
                     type="text"
                     className="bc-field-input"
                     data-testid="manage-schedule-title-input"
@@ -714,8 +756,14 @@ export function GoldenPathModals({
                   }}
                 >
                   <div>
-                    <label className="bc-field-label">执行助理</label>
+                    <label
+                      className="bc-field-label"
+                      htmlFor="bc-manage-schedule-bot-select"
+                    >
+                      执行助理
+                    </label>
                     <select
+                      id="bc-manage-schedule-bot-select"
                       className="bc-field-select"
                       value={manageBotHandle}
                       onChange={(e) => setManageBotHandle(e.target.value)}
@@ -732,8 +780,14 @@ export function GoldenPathModals({
                     </select>
                   </div>
                   <div>
-                    <label className="bc-field-label">投递目标会话</label>
+                    <label
+                      className="bc-field-label"
+                      htmlFor="bc-manage-schedule-thread-select"
+                    >
+                      投递目标会话
+                    </label>
                     <select
+                      id="bc-manage-schedule-thread-select"
                       className="bc-field-select"
                       value={manageThreadId}
                       onChange={(e) => setManageThreadId(e.target.value)}
@@ -749,13 +803,22 @@ export function GoldenPathModals({
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
+                    gridTemplateColumns:
+                      schedCadence === "weekly"
+                        ? "repeat(auto-fit, minmax(130px, 1fr))"
+                        : "1fr 1fr",
                     gap: 8,
                   }}
                 >
                   <div>
-                    <label className="bc-field-label">执行频率</label>
+                    <label
+                      className="bc-field-label"
+                      htmlFor="bc-manage-schedule-cadence-select"
+                    >
+                      执行频率
+                    </label>
                     <select
+                      id="bc-manage-schedule-cadence-select"
                       className="bc-field-select"
                       value={schedCadence}
                       onChange={(e) =>
@@ -766,14 +829,47 @@ export function GoldenPathModals({
                     >
                       <option value="daily">每天</option>
                       <option value="weekdays">每个工作日（周一至周五）</option>
-                      <option value="weekly">每周一</option>
+                      <option value="weekly">每周</option>
                       <option value="interval_hours">每隔几小时</option>
                     </select>
                   </div>
+                  {schedCadence === "weekly" ? (
+                    <div>
+                      <label
+                        className="bc-field-label"
+                        htmlFor="bc-manage-schedule-weekday-select"
+                      >
+                        执行星期
+                      </label>
+                      <select
+                        id="bc-manage-schedule-weekday-select"
+                        className="bc-field-select"
+                        data-testid="manage-schedule-weekday-select"
+                        value={String(schedWeekday)}
+                        onChange={(e) =>
+                          setSchedWeekday(
+                            normalizeScheduleWeekday(Number(e.target.value)),
+                          )
+                        }
+                      >
+                        {SCHEDULE_WEEKDAY_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={String(opt.value)}>
+                            {opt.optionZh}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : null}
                   {schedCadence === "interval_hours" ? (
                     <div>
-                      <label className="bc-field-label">间隔小时数</label>
+                      <label
+                        className="bc-field-label"
+                        htmlFor="bc-manage-schedule-interval-select"
+                      >
+                        间隔小时数
+                      </label>
                       <select
+                        id="bc-manage-schedule-interval-select"
                         className="bc-field-select"
                         value={String(schedIntervalHours)}
                         onChange={(e) =>
@@ -788,8 +884,14 @@ export function GoldenPathModals({
                     </div>
                   ) : (
                     <div>
-                      <label className="bc-field-label">执行时间</label>
+                      <label
+                        className="bc-field-label"
+                        htmlFor="bc-manage-schedule-time-input"
+                      >
+                        执行时间
+                      </label>
                       <input
+                        id="bc-manage-schedule-time-input"
                         type="time"
                         className="bc-field-input"
                         value={schedTime}
@@ -801,8 +903,14 @@ export function GoldenPathModals({
                   )}
                 </div>
                 <div>
-                  <label className="bc-field-label">定时执行要求</label>
+                  <label
+                    className="bc-field-label"
+                    htmlFor="bc-manage-schedule-instruction-input"
+                  >
+                    定时执行要求
+                  </label>
                   <textarea
+                    id="bc-manage-schedule-instruction-input"
                     className="bc-field-textarea"
                     rows={2}
                     value={schedInstruction}
@@ -929,6 +1037,9 @@ export function GoldenPathModals({
                               item.cadence_kind,
                               item.run_time_local,
                               item.interval_hours,
+                              item.weekday,
+                              item.cron_expr,
+                              item.interval_minutes,
                             )}{" "}
                             · @{item.bot_handle}
                             {item.target_thread_title
@@ -1055,8 +1166,14 @@ export function GoldenPathModals({
                           }}
                         >
                           <div>
-                            <label className="bc-field-label">任务标题</label>
+                            <label
+                              className="bc-field-label"
+                              htmlFor={`bc-sched-edit-title-${item.schedule_id}`}
+                            >
+                              任务标题
+                            </label>
                             <input
+                              id={`bc-sched-edit-title-${item.schedule_id}`}
                               type="text"
                               className="bc-field-input"
                               data-testid="schedule-edit-title-input"
@@ -1067,64 +1184,163 @@ export function GoldenPathModals({
                           <div
                             style={{
                               display: "grid",
-                              gridTemplateColumns: "1fr 1fr",
+                              gridTemplateColumns:
+                                !editSchedUseCron && editSchedCadence === "weekly"
+                                  ? "repeat(auto-fit, minmax(130px, 1fr))"
+                                  : "1fr 1fr",
                               gap: 8,
                             }}
                           >
                             <div>
-                              <label className="bc-field-label">执行频率</label>
+                              <label
+                                className="bc-field-label"
+                                htmlFor={`bc-sched-edit-cadence-${item.schedule_id}`}
+                              >
+                                执行频率
+                              </label>
                               <select
+                                id={`bc-sched-edit-cadence-${item.schedule_id}`}
                                 className="bc-field-select"
                                 data-testid="schedule-edit-cadence-select"
-                                value={editSchedCadence}
-                                onChange={(e) =>
-                                  setEditSchedCadence(
-                                    e.target.value as BotScheduleCadenceKind,
-                                  )
+                                value={
+                                  editSchedUseCron ? "cron" : editSchedCadence
                                 }
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setEditSchedTimingDirty(true);
+                                  if (nextVal === "cron") {
+                                    setEditSchedUseCron(true);
+                                  } else {
+                                    setEditSchedUseCron(false);
+                                    setEditSchedCadence(
+                                      nextVal as BotScheduleCadenceKind,
+                                    );
+                                  }
+                                }}
                               >
                                 <option value="daily">每天</option>
                                 <option value="weekdays">每个工作日（周一至周五）</option>
-                                <option value="weekly">每周一</option>
+                                <option value="weekly">每周</option>
                                 <option value="interval_hours">每隔几小时</option>
+                                <option value="cron">Cron 表达式</option>
                               </select>
                             </div>
-                            {editSchedCadence === "interval_hours" ? (
+                            {editSchedUseCron ? (
                               <div>
-                                <label className="bc-field-label">间隔小时数</label>
-                                <select
-                                  className="bc-field-select"
-                                  value={String(editSchedIntervalHours)}
-                                  onChange={(e) =>
-                                    setEditSchedIntervalHours(
-                                      Number(e.target.value) || 4,
-                                    )
-                                  }
+                                <label
+                                  className="bc-field-label"
+                                  htmlFor={`bc-sched-edit-cron-${item.schedule_id}`}
                                 >
-                                  <option value="2">每 2 小时</option>
-                                  <option value="4">每 4 小时</option>
-                                  <option value="6">每 6 小时</option>
-                                  <option value="12">每 12 小时</option>
-                                </select>
-                              </div>
-                            ) : (
-                              <div>
-                                <label className="bc-field-label">执行时间</label>
+                                  Cron 表达式
+                                </label>
                                 <input
-                                  type="time"
+                                  id={`bc-sched-edit-cron-${item.schedule_id}`}
+                                  type="text"
                                   className="bc-field-input"
-                                  data-testid="schedule-edit-time-input"
-                                  value={editSchedTime}
-                                  onChange={(e) =>
-                                    setEditSchedTime(e.target.value || "09:00")
-                                  }
+                                  data-testid="schedule-edit-cron-input"
+                                  placeholder="例如 15 9 * * 1"
+                                  value={editSchedCronExpr}
+                                  onChange={(e) => {
+                                    setEditSchedCronExpr(e.target.value);
+                                    setEditSchedTimingDirty(true);
+                                  }}
                                 />
                               </div>
+                            ) : (
+                              <>
+                                {editSchedCadence === "weekly" ? (
+                                  <div>
+                                    <label
+                                      className="bc-field-label"
+                                      htmlFor={`bc-sched-edit-weekday-${item.schedule_id}`}
+                                    >
+                                      执行星期
+                                    </label>
+                                    <select
+                                      id={`bc-sched-edit-weekday-${item.schedule_id}`}
+                                      className="bc-field-select"
+                                      data-testid="schedule-edit-weekday-select"
+                                      value={String(editSchedWeekday)}
+                                      onChange={(e) => {
+                                        setEditSchedWeekday(
+                                          normalizeScheduleWeekday(
+                                            Number(e.target.value),
+                                          ),
+                                        );
+                                        setEditSchedTimingDirty(true);
+                                      }}
+                                    >
+                                      {SCHEDULE_WEEKDAY_OPTIONS.map((opt) => (
+                                        <option
+                                          key={opt.value}
+                                          value={String(opt.value)}
+                                        >
+                                          {opt.optionZh}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                ) : null}
+                                {editSchedCadence === "interval_hours" ? (
+                                  <div>
+                                    <label
+                                      className="bc-field-label"
+                                      htmlFor={`bc-sched-edit-interval-${item.schedule_id}`}
+                                    >
+                                      间隔小时数
+                                    </label>
+                                    <select
+                                      id={`bc-sched-edit-interval-${item.schedule_id}`}
+                                      className="bc-field-select"
+                                      value={String(editSchedIntervalHours)}
+                                      onChange={(e) => {
+                                        setEditSchedIntervalHours(
+                                          Number(e.target.value) || 4,
+                                        );
+                                        setEditSchedTimingDirty(true);
+                                      }}
+                                    >
+                                      <option value="2">每 2 小时</option>
+                                      <option value="4">每 4 小时</option>
+                                      <option value="6">每 6 小时</option>
+                                      <option value="12">每 12 小时</option>
+                                    </select>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <label
+                                      className="bc-field-label"
+                                      htmlFor={`bc-sched-edit-time-${item.schedule_id}`}
+                                    >
+                                      执行时间
+                                    </label>
+                                    <input
+                                      id={`bc-sched-edit-time-${item.schedule_id}`}
+                                      type="time"
+                                      className="bc-field-input"
+                                      data-testid="schedule-edit-time-input"
+                                      value={editSchedTime}
+                                      onChange={(e) => {
+                                        setEditSchedTime(
+                                          e.target.value || "09:00",
+                                        );
+                                        setEditSchedTimingDirty(true);
+                                      }}
+                                    />
+                                  </div>
+                                )}
+                              </>
                             )}
                           </div>
                           <div>
-                            <label className="bc-field-label">执行指令 / 提示词</label>
+                            <label
+                              className="bc-field-label"
+                              htmlFor={`bc-sched-edit-prompt-${item.schedule_id}`}
+                            >
+                              执行指令 / 提示词
+                            </label>
                             <textarea
+                              id={`bc-sched-edit-prompt-${item.schedule_id}`}
                               className="bc-field-textarea"
                               data-testid="schedule-edit-prompt-input"
                               rows={2}
@@ -1223,11 +1439,13 @@ export function GoldenPathModals({
           {
             title: effectiveTitle,
             instruction: effectiveInstruction,
-            cadence_kind: schedCadence,
-            run_time_local: schedTime,
+            ...buildScheduleTimingPayload({
+              cadence: schedCadence,
+              runTimeLocal: schedTime,
+              weekday: schedWeekday,
+              intervalHours: schedIntervalHours,
+            }),
             timezone: "Asia/Shanghai",
-            interval_hours:
-              schedCadence === "interval_hours" ? schedIntervalHours : null,
             precheck_mode: precheckMode,
             quiet_when_empty: skipIfUnchanged,
           },
@@ -1242,12 +1460,13 @@ export function GoldenPathModals({
         ...(task.thread_id ? { target_thread_id: task.thread_id } : {}),
         title: effectiveTitle,
         instruction: effectiveInstruction,
-        cadence_kind: schedCadence,
-        run_time_local: schedTime,
+        ...buildScheduleTimingPayload({
+          cadence: schedCadence,
+          runTimeLocal: schedTime,
+          weekday: schedWeekday,
+          intervalHours: schedIntervalHours,
+        }),
         timezone: "Asia/Shanghai",
-        ...(schedCadence === "interval_hours"
-          ? { interval_hours: schedIntervalHours }
-          : {}),
         precheck_mode: precheckMode,
         quiet_when_empty: skipIfUnchanged,
       });
@@ -1297,13 +1516,18 @@ export function GoldenPathModals({
     };
 
     const beginEditExistingSchedule = (item: BotScheduleView): void => {
+      const existingCron = (item.cron_expr ?? "").trim();
       setConfirmDeleteScheduleId(null);
       setEditingScheduleId(item.schedule_id);
       setEditSchedTitle(item.title);
       setEditSchedInstruction(item.instruction || item.prompt || "");
       setEditSchedCadence(item.cadence_kind);
+      setEditSchedWeekday(normalizeScheduleWeekday(item.weekday));
       setEditSchedTime(item.run_time_local || "09:00");
       setEditSchedIntervalHours(item.interval_hours ?? 4);
+      setEditSchedCronExpr(existingCron);
+      setEditSchedUseCron(existingCron.length > 0);
+      setEditSchedTimingDirty(false);
       setEditSchedEnabled(
         item.enabled !== undefined ? item.enabled : item.status === "active",
       );
@@ -1313,27 +1537,32 @@ export function GoldenPathModals({
       scheduleId: string,
     ): Promise<void> => {
       if (schedBusy !== null) return;
-      const cleanTitle = editSchedTitle.trim() || "定期巡检任务";
-      const cleanPrompt = editSchedInstruction.trim() || cleanTitle;
+      if (editSchedTimingDirty && editSchedUseCron && !editSchedCronExpr.trim()) {
+        onNotifyError?.("请输入有效的 5 段 Cron 表达式");
+        return;
+      }
       setSchedBusy("edit");
       try {
-        const updated = await platformApi.updateSchedule(scheduleId, {
-          title: cleanTitle,
-          instruction: cleanPrompt,
-          prompt: cleanPrompt,
-          cadence_kind: editSchedCadence,
-          run_time_local: editSchedTime,
-          interval_hours:
-            editSchedCadence === "interval_hours"
-              ? editSchedIntervalHours
-              : null,
-          status: editSchedEnabled ? "active" : "paused",
-          enabled: editSchedEnabled,
-        });
+        const updated = await platformApi.updateSchedule(
+          scheduleId,
+          buildScheduleUpdatePatch({
+            title: editSchedTitle,
+            instruction: editSchedInstruction,
+            enabled: editSchedEnabled,
+            timingChanged: editSchedTimingDirty,
+            useCron: editSchedUseCron,
+            cronExpr: editSchedCronExpr,
+            cadence: editSchedCadence,
+            runTimeLocal: editSchedTime,
+            weekday: editSchedWeekday,
+            intervalHours: editSchedIntervalHours,
+          }),
+        );
         if (draftSchedule?.schedule_id === scheduleId) {
           setDraftSchedule(updated.schedule);
         }
         setEditingScheduleId(null);
+        setEditSchedTimingDirty(false);
         await Promise.all([
           refreshScheduleList(),
           Promise.resolve(onScheduleDataChanged()),
@@ -1403,20 +1632,26 @@ export function GoldenPathModals({
       <div
         className="bc-modal-backdrop"
         onClick={onClose}
-        role="dialog"
-        aria-modal="true"
-        aria-label="设为定时任务"
+        role="presentation"
       >
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="task-schedule-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bc-task-schedule-heading"
           onClick={(e) => e.stopPropagation()}
           style={{ maxWidth: 520 }}
         >
           <div className="bc-modal-header">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Clock size={18} color="var(--accent-amber)" />
-              <span style={{ fontWeight: 800, fontSize: "15.5px" }}>
+              <span
+                id="bc-task-schedule-heading"
+                style={{ fontWeight: 800, fontSize: "15.5px" }}
+              >
                 设为定时任务（支持先试跑 &amp; 0 消耗静默跳过）
               </span>
             </div>
@@ -1441,8 +1676,11 @@ export function GoldenPathModals({
             }}
           >
             <div>
-              <label className="bc-field-label">定时任务名称</label>
+              <label className="bc-field-label" htmlFor="bc-schedule-title-input">
+                定时任务名称
+              </label>
               <input
+                id="bc-schedule-title-input"
                 type="text"
                 className="bc-field-input"
                 data-testid="schedule-title-input"
@@ -1454,13 +1692,19 @@ export function GoldenPathModals({
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+                gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
                 gap: 8,
               }}
             >
               <div>
-                <label className="bc-field-label">执行频率</label>
+                <label
+                  className="bc-field-label"
+                  htmlFor="bc-schedule-cadence-select"
+                >
+                  执行频率
+                </label>
                 <select
+                  id="bc-schedule-cadence-select"
                   className="bc-field-select"
                   data-testid="schedule-cadence-select"
                   value={schedCadence}
@@ -1470,16 +1714,51 @@ export function GoldenPathModals({
                 >
                   <option value="daily">每天</option>
                   <option value="weekdays">每个工作日（周一至周五）</option>
-                  <option value="weekly">每周一</option>
+                  <option value="weekly">每周</option>
                   <option value="interval_hours">每隔几小时</option>
                 </select>
               </div>
 
+              {schedCadence === "weekly" ? (
+                <div>
+                  <label
+                    className="bc-field-label"
+                    htmlFor="bc-schedule-weekday-select"
+                  >
+                    执行星期
+                  </label>
+                  <select
+                    id="bc-schedule-weekday-select"
+                    className="bc-field-select"
+                    data-testid="schedule-weekday-select"
+                    value={String(schedWeekday)}
+                    onChange={(e) =>
+                      setSchedWeekday(
+                        normalizeScheduleWeekday(Number(e.target.value)),
+                      )
+                    }
+                  >
+                    {SCHEDULE_WEEKDAY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={String(opt.value)}>
+                        {opt.optionZh}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+
               {schedCadence === "interval_hours" ? (
                 <div>
-                  <label className="bc-field-label">间隔小时数</label>
+                  <label
+                    className="bc-field-label"
+                    htmlFor="bc-schedule-interval-select"
+                  >
+                    间隔小时数
+                  </label>
                   <select
+                    id="bc-schedule-interval-select"
                     className="bc-field-select"
+                    data-testid="schedule-interval-select"
                     value={String(schedIntervalHours)}
                     onChange={(e) =>
                       setSchedIntervalHours(Number(e.target.value) || 4)
@@ -1493,8 +1772,14 @@ export function GoldenPathModals({
                 </div>
               ) : (
                 <div>
-                  <label className="bc-field-label">执行时间</label>
+                  <label
+                    className="bc-field-label"
+                    htmlFor="bc-schedule-time-input"
+                  >
+                    执行时间
+                  </label>
                   <input
+                    id="bc-schedule-time-input"
                     type="time"
                     className="bc-field-input"
                     data-testid="schedule-time-input"
@@ -1552,8 +1837,14 @@ export function GoldenPathModals({
             </label>
 
             <div>
-              <label className="bc-field-label">定时执行要求</label>
+              <label
+                className="bc-field-label"
+                htmlFor="bc-schedule-instruction-input"
+              >
+                定时执行要求
+              </label>
               <textarea
+                id="bc-schedule-instruction-input"
                 className="bc-field-textarea"
                 data-testid="schedule-instruction-input"
                 rows={2}
@@ -1716,6 +2007,9 @@ export function GoldenPathModals({
                               item.cadence_kind,
                               item.run_time_local,
                               item.interval_hours,
+                              item.weekday,
+                              item.cron_expr,
+                              item.interval_minutes,
                             )}{" "}
                             · @{item.bot_handle}
                             {item.latest_run
@@ -1829,8 +2123,14 @@ export function GoldenPathModals({
                           }}
                         >
                           <div>
-                            <label className="bc-field-label">任务标题</label>
+                            <label
+                              className="bc-field-label"
+                              htmlFor={`bc-sched-edit-title-${item.schedule_id}`}
+                            >
+                              任务标题
+                            </label>
                             <input
+                              id={`bc-sched-edit-title-${item.schedule_id}`}
                               type="text"
                               className="bc-field-input"
                               data-testid="schedule-edit-title-input"
@@ -1841,64 +2141,163 @@ export function GoldenPathModals({
                           <div
                             style={{
                               display: "grid",
-                              gridTemplateColumns: "1fr 1fr",
+                              gridTemplateColumns:
+                                !editSchedUseCron && editSchedCadence === "weekly"
+                                  ? "repeat(auto-fit, minmax(130px, 1fr))"
+                                  : "1fr 1fr",
                               gap: 8,
                             }}
                           >
                             <div>
-                              <label className="bc-field-label">执行频率</label>
+                              <label
+                                className="bc-field-label"
+                                htmlFor={`bc-sched-edit-cadence-${item.schedule_id}`}
+                              >
+                                执行频率
+                              </label>
                               <select
+                                id={`bc-sched-edit-cadence-${item.schedule_id}`}
                                 className="bc-field-select"
                                 data-testid="schedule-edit-cadence-select"
-                                value={editSchedCadence}
-                                onChange={(e) =>
-                                  setEditSchedCadence(
-                                    e.target.value as BotScheduleCadenceKind,
-                                  )
+                                value={
+                                  editSchedUseCron ? "cron" : editSchedCadence
                                 }
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setEditSchedTimingDirty(true);
+                                  if (nextVal === "cron") {
+                                    setEditSchedUseCron(true);
+                                  } else {
+                                    setEditSchedUseCron(false);
+                                    setEditSchedCadence(
+                                      nextVal as BotScheduleCadenceKind,
+                                    );
+                                  }
+                                }}
                               >
                                 <option value="daily">每天</option>
                                 <option value="weekdays">每个工作日（周一至周五）</option>
-                                <option value="weekly">每周一</option>
+                                <option value="weekly">每周</option>
                                 <option value="interval_hours">每隔几小时</option>
+                                <option value="cron">Cron 表达式</option>
                               </select>
                             </div>
-                            {editSchedCadence === "interval_hours" ? (
+                            {editSchedUseCron ? (
                               <div>
-                                <label className="bc-field-label">间隔小时数</label>
-                                <select
-                                  className="bc-field-select"
-                                  value={String(editSchedIntervalHours)}
-                                  onChange={(e) =>
-                                    setEditSchedIntervalHours(
-                                      Number(e.target.value) || 4,
-                                    )
-                                  }
+                                <label
+                                  className="bc-field-label"
+                                  htmlFor={`bc-sched-edit-cron-${item.schedule_id}`}
                                 >
-                                  <option value="2">每 2 小时</option>
-                                  <option value="4">每 4 小时</option>
-                                  <option value="6">每 6 小时</option>
-                                  <option value="12">每 12 小时</option>
-                                </select>
-                              </div>
-                            ) : (
-                              <div>
-                                <label className="bc-field-label">执行时间</label>
+                                  Cron 表达式
+                                </label>
                                 <input
-                                  type="time"
+                                  id={`bc-sched-edit-cron-${item.schedule_id}`}
+                                  type="text"
                                   className="bc-field-input"
-                                  data-testid="schedule-edit-time-input"
-                                  value={editSchedTime}
-                                  onChange={(e) =>
-                                    setEditSchedTime(e.target.value || "09:00")
-                                  }
+                                  data-testid="schedule-edit-cron-input"
+                                  placeholder="例如 15 9 * * 1"
+                                  value={editSchedCronExpr}
+                                  onChange={(e) => {
+                                    setEditSchedCronExpr(e.target.value);
+                                    setEditSchedTimingDirty(true);
+                                  }}
                                 />
                               </div>
+                            ) : (
+                              <>
+                                {editSchedCadence === "weekly" ? (
+                                  <div>
+                                    <label
+                                      className="bc-field-label"
+                                      htmlFor={`bc-sched-edit-weekday-${item.schedule_id}`}
+                                    >
+                                      执行星期
+                                    </label>
+                                    <select
+                                      id={`bc-sched-edit-weekday-${item.schedule_id}`}
+                                      className="bc-field-select"
+                                      data-testid="schedule-edit-weekday-select"
+                                      value={String(editSchedWeekday)}
+                                      onChange={(e) => {
+                                        setEditSchedWeekday(
+                                          normalizeScheduleWeekday(
+                                            Number(e.target.value),
+                                          ),
+                                        );
+                                        setEditSchedTimingDirty(true);
+                                      }}
+                                    >
+                                      {SCHEDULE_WEEKDAY_OPTIONS.map((opt) => (
+                                        <option
+                                          key={opt.value}
+                                          value={String(opt.value)}
+                                        >
+                                          {opt.optionZh}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                ) : null}
+                                {editSchedCadence === "interval_hours" ? (
+                                  <div>
+                                    <label
+                                      className="bc-field-label"
+                                      htmlFor={`bc-sched-edit-interval-${item.schedule_id}`}
+                                    >
+                                      间隔小时数
+                                    </label>
+                                    <select
+                                      id={`bc-sched-edit-interval-${item.schedule_id}`}
+                                      className="bc-field-select"
+                                      value={String(editSchedIntervalHours)}
+                                      onChange={(e) => {
+                                        setEditSchedIntervalHours(
+                                          Number(e.target.value) || 4,
+                                        );
+                                        setEditSchedTimingDirty(true);
+                                      }}
+                                    >
+                                      <option value="2">每 2 小时</option>
+                                      <option value="4">每 4 小时</option>
+                                      <option value="6">每 6 小时</option>
+                                      <option value="12">每 12 小时</option>
+                                    </select>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <label
+                                      className="bc-field-label"
+                                      htmlFor={`bc-sched-edit-time-${item.schedule_id}`}
+                                    >
+                                      执行时间
+                                    </label>
+                                    <input
+                                      id={`bc-sched-edit-time-${item.schedule_id}`}
+                                      type="time"
+                                      className="bc-field-input"
+                                      data-testid="schedule-edit-time-input"
+                                      value={editSchedTime}
+                                      onChange={(e) => {
+                                        setEditSchedTime(
+                                          e.target.value || "09:00",
+                                        );
+                                        setEditSchedTimingDirty(true);
+                                      }}
+                                    />
+                                  </div>
+                                )}
+                              </>
                             )}
                           </div>
                           <div>
-                            <label className="bc-field-label">执行指令 / 提示词</label>
+                            <label
+                              className="bc-field-label"
+                              htmlFor={`bc-sched-edit-prompt-${item.schedule_id}`}
+                            >
+                              执行指令 / 提示词
+                            </label>
                             <textarea
+                              id={`bc-sched-edit-prompt-${item.schedule_id}`}
                               className="bc-field-textarea"
                               data-testid="schedule-edit-prompt-input"
                               rows={2}
@@ -1999,20 +2398,26 @@ export function GoldenPathModals({
     <div
       className="bc-modal-backdrop"
       onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label="照这个做 · 复用脱敏模板"
+      role="presentation"
     >
       <div
+        ref={modalDialogRef}
+        tabIndex={-1}
         className="bc-modal"
         data-testid="template-instantiate-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="bc-template-instantiate-heading"
         onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: 500 }}
       >
         <div className="bc-modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Sparkles size={18} color="var(--accent-sky)" />
-            <span style={{ fontWeight: 800, fontSize: "15.5px" }}>
+            <span
+              id="bc-template-instantiate-heading"
+              style={{ fontWeight: 800, fontSize: "15.5px" }}
+            >
               照这个做 · {activeTemplate.title}
             </span>
           </div>
@@ -2075,8 +2480,14 @@ export function GoldenPathModals({
 
           {activeTemplate.slots.map((slot, idx) => (
             <div key={slot.key}>
-              <label className="bc-field-label">{slot.label_zh}</label>
+              <label
+                className="bc-field-label"
+                htmlFor={`bc-template-slot-${slot.key}`}
+              >
+                {slot.label_zh}
+              </label>
               <input
+                id={`bc-template-slot-${slot.key}`}
                 type="text"
                 className="bc-field-input"
                 data-testid={`template-slot-input-${String(idx)}`}

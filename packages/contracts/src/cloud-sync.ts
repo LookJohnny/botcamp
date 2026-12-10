@@ -17,6 +17,7 @@ export interface SyncUpstreamState {
   readonly last_pushed_seq: number;
   readonly last_synced_at: string | null;
   readonly last_error: string | null;
+  readonly partial_sync_has_more?: boolean;
 }
 
 export interface SyncEntityCounts {
@@ -34,6 +35,8 @@ export interface SyncStatusView {
   readonly actor_handle: string;
   readonly upstream: SyncUpstreamState;
   readonly counts: SyncEntityCounts;
+  readonly skipped_oversized_uploads_count?: number;
+  readonly skipped_oversized_upload_ids?: readonly string[];
 }
 
 export interface SyncPreferencesItem {
@@ -60,6 +63,7 @@ export type SyncedSavedNoteItem = SyncSavedNoteItem;
 
 export interface SyncBookmarkItem {
   readonly post_id: string;
+  readonly author_handle?: string;
   readonly created_at?: string;
   readonly updated_at: string;
   readonly deleted?: boolean;
@@ -150,6 +154,7 @@ export interface SyncTaskRevisionSnapshot {
   readonly summary: string;
   readonly artifacts: readonly SyncTaskArtifactItem[];
   readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
+  readonly selected_variant_id?: string | null;
   readonly updated_at: string;
 }
 
@@ -173,15 +178,21 @@ export interface SyncTaskItem {
   readonly deleted_at?: string | null;
 }
 
+export type SyncCircleMemberRole = "founder" | "steward" | "member";
+
 export interface SyncCircleItem {
   readonly slug: string;
   readonly title: string;
   readonly manifesto: string;
   readonly steward_rules_zh: string;
+  readonly steward_custom_blacklist?: readonly string[];
   readonly mineral_tone: CircleMineralTone;
   readonly geo_city: string | null;
   readonly domain_tags?: readonly string[];
   readonly joined?: boolean;
+  readonly member_changed_at?: string;
+  readonly member_role?: SyncCircleMemberRole;
+  readonly founder_handle?: string;
   readonly updated_at: string;
   readonly deleted?: boolean;
   readonly deleted_at?: string | null;
@@ -239,6 +250,10 @@ export interface SyncPullResponse {
   readonly latest_seq: number;
   readonly has_more: boolean;
   readonly bundle: SyncDeltaBundle;
+  readonly skipped_oversized_uploads_count?: number;
+  readonly skipped_oversized_upload_ids?: readonly string[];
+  readonly unreadable_uploads_count?: number;
+  readonly unreadable_upload_ids?: readonly string[];
 }
 
 export interface SyncPushRequest {
@@ -268,4 +283,8 @@ export interface SyncReplicateResult {
   readonly pulled_items: number;
   readonly pushed_items: number;
   readonly synced_at: string;
+  readonly partial_sync_has_more?: boolean;
+  readonly skipped_oversized_uploads_count?: number;
+  readonly skipped_oversized_upload_ids?: readonly string[];
+  readonly unreadable_uploads_count?: number;
 }

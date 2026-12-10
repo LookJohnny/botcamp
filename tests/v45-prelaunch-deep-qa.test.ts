@@ -160,12 +160,13 @@ async function registerAndLogin(
   server: Server,
   handle: string,
   displayName: string,
+  password = "TestPassword123!",
 ): Promise<{ readonly token: string; readonly handle: string }> {
   const res = await reqJson<{
     readonly session_token: string;
     readonly actor: { readonly handle: string };
   }>(server, "POST", "/v1/platform/auth/register", {
-    body: { handle, display_name: displayName },
+    body: { handle, display_name: displayName, password },
   });
   expect(res.status).toBe(201);
   return { token: res.body.session_token, handle: res.body.actor.handle };

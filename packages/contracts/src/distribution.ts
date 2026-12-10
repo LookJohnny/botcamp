@@ -76,6 +76,8 @@ export interface PostDistributionMeta {
   readonly consumed_count: number;
   readonly high_value_count: number;
   readonly circle_admission?: CircleAdmissionStatus;
+  readonly steward_status?: CircleAdmissionStatus;
+  readonly steward_reason_zh?: string | null;
 }
 
 export interface CircleSummaryView {

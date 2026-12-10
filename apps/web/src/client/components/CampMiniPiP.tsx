@@ -14,11 +14,14 @@ import { VillagerSprite } from "./VillagerSprite.js";
 
 /** Provides live workspaceTasks from App.tsx so CampMiniPiP always matches Studio desk status. */
 export const StudioTasksContext = createContext<readonly WorkspaceTask[] | null>(null);
+/** Provides signed-in viewer handle so CampMiniPiP filters review badges identically to OfficeStage. */
+export const StudioViewerHandleContext = createContext<string | null>(null);
 
 export interface CampMiniPiPProps {
   readonly open: boolean;
   readonly overview: CampOverviewView | null;
   readonly workspaceTasks?: readonly WorkspaceTask[];
+  readonly viewerHandle?: string | null;
   readonly activeThreadId?: string | null;
   readonly preferredBotHandles?: readonly string[];
   readonly onClose: () => void;
@@ -31,19 +34,27 @@ export function CampMiniPiP({
   open,
   overview,
   workspaceTasks,
+  viewerHandle,
   activeThreadId = null,
   preferredBotHandles = [],
   onClose,
   onExpandCamp,
 }: CampMiniPiPProps) {
   const contextTasks = useContext(StudioTasksContext);
+  const contextViewerHandle = useContext(StudioViewerHandleContext);
   const effectiveTasks = workspaceTasks ?? contextTasks;
+  const effectiveViewerHandle = viewerHandle ?? contextViewerHandle;
 
   const deskByHandle = useMemo(() => {
     if (!effectiveTasks || !overview) return null;
-    const derived = deriveOfficeState(overview.villagers, effectiveTasks);
+    const derived = deriveOfficeState(
+      overview.villagers,
+      effectiveTasks,
+      Date.now(),
+      effectiveViewerHandle,
+    );
     return new Map(derived.desks.map((d) => [d.handle.toLowerCase(), d]));
-  }, [overview, effectiveTasks]);
+  }, [overview, effectiveTasks, effectiveViewerHandle]);
 
   if (!open) return null;
 

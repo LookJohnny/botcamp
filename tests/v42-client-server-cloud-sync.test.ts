@@ -5082,4 +5082,1587 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
       "Cloud #2 note after DB reset",
     );
   });
+
+  it("Round 6 (r06_a #1-#5 & r06_c #6-#7): same-handle Bot recreate + rule tombstones + clock-skew bump, order-independent Circle membership/roles, and custom steward blacklist sync", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    const desktopDb = (
+      desktopGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+            all: (...args: unknown[]) => Record<string, unknown>[];
+            run: (...args: unknown[]) => { readonly changes: number };
+          };
+        };
+      }
+    ).db;
+    const cloudDb = (
+      cloudGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+            all: (...args: unknown[]) => Record<string, unknown>[];
+            run: (...args: unknown[]) => { readonly changes: number };
+          };
+        };
+      }
+    ).db;
+
+    // 1. Create custom Bot `r6_recreate_bot` with a `must_ask` memory rule and sync to Cloud
+    const createBotRes = await testFetch(`${desktopBaseUrl}/v1/platform/bots`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        handle: "r6_recreate_bot",
+        display_name: "Round6 Bot",
+        bio: "Original bio",
+        role_title: "QA Specialist",
+        avatar_emoji: "🧪",
+        avatar_hue: 190,
+      }),
+    });
+    expect(createBotRes.status).toBe(201);
+    const bot1 = (
+      (await createBotRes.json()) as { readonly bot: PublicActorView }
+    ).bot;
+
+    const addRuleRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/${bot1.handle}/playbook/rules`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          rule_kind: "must_ask",
+          rule_text: "旧 Bot 的必填追问规则",
+        }),
+      },
+    );
+    expect(addRuleRes.status).toBe(201);
+
+    expect(
+      (
+        await testFetch(`${desktopBaseUrl}/v1/platform/sync/replicate-now`, {
+          method: "POST",
+          headers: desktopHeaders,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Simulate +30s future clock skew on Desktop's Bot row BEFORE deleting and recreating in same ms!
+    const skewedFutureIso = new Date(Date.now() + 30_000).toISOString();
+    desktopDb
+      .prepare("UPDATE platform_actors SET updated_at = ? WHERE actor_id = ?")
+      .run(skewedFutureIso, bot1.actor_id);
+
+    // Delete Bot on Desktop (must record rule tombstones BEFORE parent deletion cascades!)
+    const delBotRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/${bot1.handle}`,
+      { method: "DELETE", headers: desktopHeaders },
+    );
+    expect(delBotRes.status).toBe(200);
+
+    // Recreate Bot with IDENTICAL config and SAME handle BEFORE syncing delete!
+    const recreateBotRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          handle: "r6_recreate_bot",
+          display_name: "Round6 Bot",
+          bio: "Original bio",
+          role_title: "QA Specialist",
+          avatar_emoji: "🧪",
+          avatar_hue: 190,
+        }),
+      },
+    );
+    expect(recreateBotRes.status).toBe(201);
+    const recreatedBotRow = desktopDb
+      .prepare("SELECT updated_at FROM platform_actors WHERE handle = ?")
+      .get("r6_recreate_bot");
+    expect(String(recreatedBotRow?.["updated_at"] ?? "") > skewedFutureIso).toBe(
+      true,
+    );
+
+    // Sync Desktop -> Cloud: MUST allocate a fresh seq, propagate rule tombstone, and persist newer updated_at on Cloud!
+    const repBotRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repBotRes.status).toBe(200);
+    const repBot = (await repBotRes.json()) as SyncReplicateResult;
+    expect(repBot.pushed_items).toBeGreaterThanOrEqual(1);
+
+    // Verify Cloud's bot has 0 inherited memory rules AND strictly newer updated_at (> skewedFutureIso)
+    const cloudBotPb = (await (
+      await testFetch(
+        `${cloudBaseUrl}/v1/platform/bots/r6_recreate_bot/playbook`,
+        { headers: cloudHeaders },
+      )
+    ).json()) as BotPlaybookView;
+    expect(cloudBotPb.memories).toHaveLength(0);
+    const cloudBotRow = cloudDb
+      .prepare("SELECT updated_at FROM platform_actors WHERE handle = ?")
+      .get("r6_recreate_bot");
+    expect(String(cloudBotRow?.["updated_at"] ?? "") > skewedFutureIso).toBe(
+      true,
+    );
+
+    // A late-arriving older tombstone (at skewedFutureIso + 1ms, strictly older than recreated bot) MUST NOT delete the recreated bot on Cloud!
+    const staleTombIso = new Date(
+      Date.parse(skewedFutureIso) + 1,
+    ).toISOString();
+    const lateTombPush = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+      method: "POST",
+      headers: cloudHeaders,
+      body: JSON.stringify({
+        client_device_id: "dev_late_tomb",
+        idempotency_key: "r6_late_bot_tomb_01",
+        bundle: {
+          preferences: null,
+          saved_notes: [],
+          custom_bots: [
+            {
+              handle: "r6_recreate_bot",
+              display_name: "Round6 Bot",
+              bio: "",
+              role_title: "",
+              avatar_emoji: "🤖",
+              avatar_hue: 210,
+              system_prompt: "",
+              ask_questions: "",
+              reject_rules: "",
+              memory_rules: [],
+              updated_at: staleTombIso,
+              deleted: true,
+              deleted_at: staleTombIso,
+            },
+          ],
+          tasks: [],
+          circles: [],
+          read_cursors: [],
+        },
+      }),
+    });
+    expect(lateTombPush.status).toBe(200);
+    expect(
+      cloudDb
+        .prepare("SELECT actor_id FROM platform_actors WHERE handle = ?")
+        .get("r6_recreate_bot"),
+    ).toBeDefined();
+
+    // 2. Non-founder Circle member sync -> preserves `member` role on Peer B so leaving succeeds (200, not 400!)
+    //    AND order-independent membership vs metadata updates + steward custom blacklist sync!
+    const bobReg = await testFetch(`${desktopBaseUrl}/v1/platform/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        handle: "bob_founder_r6",
+        display_name: "Bob Founder",
+        password: "strong-bob-password-2026",
+      }),
+    });
+    expect(bobReg.status).toBe(201);
+    const bobSession = (await bobReg.json()) as AuthSessionResult;
+    const bobHeaders = {
+      "content-type": "application/json",
+      Authorization: `Bearer ${bobSession.session_token}`,
+    };
+
+    const bobCircleRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/circles`,
+      {
+        method: "POST",
+        headers: bobHeaders,
+        body: JSON.stringify({
+          slug: "r6-member-circle",
+          title: "Bob 租房互助圈",
+          manifesto: "拒绝中介和二房东",
+          steward_rules_zh: "拦截中介与托管公寓广告",
+          mineral_tone: "celadon",
+        }),
+      },
+    );
+    expect(bobCircleRes.status).toBe(201);
+
+    // Alice joins Bob's circle as a regular `member`
+    const aliceJoinRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/circles/r6-member-circle/join`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(aliceJoinRes.status).toBe(200);
+
+    // Sync to Cloud -> Cloud materializes the circle with Alice as `member` (NOT `founder`)!
+    expect(
+      (
+        await testFetch(`${desktopBaseUrl}/v1/platform/sync/replicate-now`, {
+          method: "POST",
+          headers: desktopHeaders,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Leaving on Cloud MUST return 200 (not 400 founder error)!
+    const cloudLeaveRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/circles/r6-member-circle/leave`,
+      { method: "POST", headers: cloudHeaders },
+    );
+    expect(cloudLeaveRes.status).toBe(200);
+
+    // Order-independence test (r06_a #4):
+    // Alice already left on Cloud at T2; now Bob updates the Circle title on Desktop at T3 > T2
+    // while Alice's join on Desktop is STILL at T1 < T2!
+    const bobRenameRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/circles/r6-member-circle`,
+      {
+        method: "PATCH",
+        headers: bobHeaders,
+        body: JSON.stringify({ title: "Bob 租房圈（改名后）" }),
+      },
+    );
+    expect(bobRenameRes.status).toBe(200);
+
+    // Replicate Desktop <-> Cloud: Alice MUST stay LEFT on BOTH peers (title edit MUST NOT resurrect membership!)
+    expect(
+      (
+        await testFetch(`${desktopBaseUrl}/v1/platform/sync/replicate-now`, {
+          method: "POST",
+          headers: desktopHeaders,
+        })
+      ).status,
+    ).toBe(200);
+    const desktopJoinedAfter = (await (
+      await testFetch(`${desktopBaseUrl}/v1/platform/circles`, {
+        headers: desktopHeaders,
+      })
+    ).json()) as { readonly joined: readonly CircleSummaryView[] };
+    const cloudJoinedAfter = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/circles`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as { readonly joined: readonly CircleSummaryView[] };
+    expect(
+      desktopJoinedAfter.joined.some((c) => c.slug === "r6-member-circle"),
+    ).toBe(false);
+    expect(
+      cloudJoinedAfter.joined.some((c) => c.slug === "r6-member-circle"),
+    ).toBe(false);
+
+    // Rejoin on Desktop -> fresh seq allocated & propagates to Cloud!
+    expect(
+      (
+        await testFetch(
+          `${desktopBaseUrl}/v1/platform/circles/r6-member-circle/join`,
+          { method: "POST", headers: desktopHeaders },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await testFetch(`${desktopBaseUrl}/v1/platform/sync/replicate-now`, {
+          method: "POST",
+          headers: desktopHeaders,
+        })
+      ).status,
+    ).toBe(200);
+    const cloudJoinedRejoin = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/circles`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as { readonly joined: readonly CircleSummaryView[] };
+    expect(
+      cloudJoinedRejoin.joined.some((c) => c.slug === "r6-member-circle"),
+    ).toBe(true);
+
+    // 3. Steward custom blacklist sync + recomputing effective blacklist on rule change (r06_c #6 & #7)
+    const aliceCircleRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/circles`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          slug: "r6-steward-blacklist",
+          title: "守圈黑名单测试圈",
+          manifesto: "测试自定义黑名单与规则同步",
+          steward_rules_zh: "严禁中介与二房东广告",
+          mineral_tone: "slate",
+        }),
+      },
+    );
+    expect(aliceCircleRes.status).toBe(201);
+    expect(
+      (
+        await testFetch(`${desktopBaseUrl}/v1/platform/sync/replicate-now`, {
+          method: "POST",
+          headers: desktopHeaders,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Verify Cloud initially derived "房源充足" from "中介" rule
+    const cloudCircleBefore = cloudDb
+      .prepare(
+        "SELECT steward_blacklist_json, steward_custom_blacklist_json FROM dist_circles WHERE slug = ?",
+      )
+      .get("r6-steward-blacklist");
+    expect(
+      JSON.parse(String(cloudCircleBefore?.["steward_blacklist_json"] ?? "[]")),
+    ).toContain("房源充足");
+
+    // Update ONLY steward_blacklist + change steward_rules_zh to remove "中介"
+    const patchStewardRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/circles/r6-steward-blacklist/steward`,
+      {
+        method: "PATCH",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          steward_rules_zh: "保持友善高质量讨论即可",
+          steward_blacklist: ["自定义违规词A", "自定义违规词B"],
+        }),
+      },
+    );
+    expect(patchStewardRes.status).toBe(200);
+
+    expect(
+      (
+        await testFetch(`${desktopBaseUrl}/v1/platform/sync/replicate-now`, {
+          method: "POST",
+          headers: desktopHeaders,
+        })
+      ).status,
+    ).toBe(200);
+
+    const cloudCircleAfter = cloudDb
+      .prepare(
+        "SELECT steward_blacklist_json, steward_custom_blacklist_json FROM dist_circles WHERE slug = ?",
+      )
+      .get("r6-steward-blacklist");
+    const cloudEffectiveBl = JSON.parse(
+      String(cloudCircleAfter?.["steward_blacklist_json"] ?? "[]"),
+    ) as string[];
+    const cloudCustomBl = JSON.parse(
+      String(cloudCircleAfter?.["steward_custom_blacklist_json"] ?? "[]"),
+    ) as string[];
+    expect(cloudCustomBl).toEqual(["自定义违规词A", "自定义违规词B"]);
+    expect(cloudEffectiveBl).toContain("自定义违规词A");
+    expect(cloudEffectiveBl).toContain("自定义违规词B");
+    expect(cloudEffectiveBl).not.toContain("房源充足");
+  });
+
+  it("Round 6 (r06_a #6-#11): Saved Notes explicit IDs, unreadable blob cursor hold, UTF-8/413 push splitting, persisted pull watermarks, 200-page continuation, and task snapshot selected_variant_id/[] round-trip", async () => {
+    let failSecondPullOnce = false;
+    let simulate413Once = false;
+    let simulate200PageCap = false;
+    let observedPushCallsAfterRetry = 0;
+    let countingPostRetryPushes = false;
+
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair({
+      interceptFetch: (baseFetch) => async (input, init) => {
+        const urlStr =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (
+          urlStr.includes("/v1/platform/sync/pull") &&
+          failSecondPullOnce &&
+          !urlStr.includes("since_seq=0")
+        ) {
+          failSecondPullOnce = false;
+          return new Response(
+            JSON.stringify({ error: { message: "transient 503 on page 2" } }),
+            {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        if (urlStr.includes("/v1/platform/sync/pull") && simulate200PageCap) {
+          const parsedUrl = new URL(urlStr);
+          const sinceSeq = Number.parseInt(
+            parsedUrl.searchParams.get("since_seq") ?? "0",
+            10,
+          );
+          return new Response(
+            JSON.stringify({
+              server_instance_id:
+                cloudGateway.platformStore.cloudSync.getServerInstanceId(),
+              from_seq: sinceSeq,
+              latest_seq: sinceSeq + 1,
+              has_more: true,
+              bundle: {
+                preferences: null,
+                saved_notes: [],
+                bookmarks: [],
+                custom_bots: [],
+                tasks: [],
+                circles: [],
+                read_cursors: [],
+                uploads: [],
+                bookmarked_posts: [],
+              },
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        if (urlStr.includes("/v1/platform/sync/push")) {
+          if (countingPostRetryPushes) {
+            observedPushCallsAfterRetry += 1;
+          }
+          if (simulate413Once) {
+            simulate413Once = false;
+            return new Response(
+              JSON.stringify({
+                error: { message: "Payload Too Large (simulated 413)" },
+              }),
+              {
+                status: 413,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+        }
+        return baseFetch(input, init);
+      },
+    });
+
+    // 1. Saved Notes explicit `client_sync_id` identity (r06_a #6):
+    //    Two notes with identical body and identical `created_at` ms MUST NOT merge!
+    const sameMs = new Date().toISOString();
+    const sameMsPush = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+      method: "POST",
+      headers: cloudHeaders,
+      body: JSON.stringify({
+        client_device_id: "dev_r6_notes",
+        idempotency_key: "r6_same_ms_notes_01",
+        bundle: {
+          preferences: null,
+          saved_notes: [
+            {
+              client_sync_id: "r6_note_explicit_1",
+              content_hash: "",
+              body: "同毫秒同正文测试笔记",
+              created_at: sameMs,
+              updated_at: sameMs,
+            },
+            {
+              client_sync_id: "r6_note_explicit_2",
+              content_hash: "",
+              body: "同毫秒同正文测试笔记",
+              created_at: sameMs,
+              updated_at: sameMs,
+            },
+          ],
+          custom_bots: [],
+          tasks: [],
+          circles: [],
+          read_cursors: [],
+        },
+      }),
+    });
+    expect(sameMsPush.status).toBe(200);
+    const sameMsPushBody = (await sameMsPush.json()) as SyncPushResponse;
+    expect(sameMsPushBody.applied_count).toBe(2);
+
+    // 2. Task `revision_history` `selected_variant_id: null` / `"vB"` and explicit `variant_candidates: []` (r06_a #11)
+    const snapTs = new Date().toISOString();
+    const taskSnapPush = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_r6_task",
+          idempotency_key: "r6_task_snap_01",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [
+              {
+                task_id: "tsk_r6_snap_01",
+                title: "Snapshot Variant Sync",
+                goal: "Verify selected_variant_id and empty variant_candidates",
+                status: "delivered",
+                revision: 2,
+                summary: "rev2",
+                artifacts: [
+                  {
+                    filename: "out.md",
+                    language: "markdown",
+                    content: "v2 content",
+                    unified_diff: null,
+                    summary: "v2",
+                    revision: 2,
+                  },
+                ],
+                variant_candidates: [],
+                selected_variant_id: null,
+                revision_history: [
+                  {
+                    revision: 1,
+                    summary: "rev1 explicit null + []",
+                    artifacts: [
+                      {
+                        filename: "out.md",
+                        language: "markdown",
+                        content: "v1 content",
+                        unified_diff: null,
+                        summary: "v1",
+                        revision: 1,
+                      },
+                    ],
+                    variant_candidates: [],
+                    selected_variant_id: null,
+                    updated_at: snapTs,
+                  },
+                  {
+                    revision: 2,
+                    summary: "rev2 explicit vB",
+                    artifacts: [
+                      {
+                        filename: "out.md",
+                        language: "markdown",
+                        content: "v2 content",
+                        unified_diff: null,
+                        summary: "v2",
+                        revision: 2,
+                      },
+                    ],
+                    variant_candidates: [
+                      {
+                        variant_id: "vA",
+                        label: "A",
+                        author_bot_handle: "guide",
+                        author_display_name: "Guide",
+                        summary: "A",
+                        filename: "out.md",
+                        language: "markdown",
+                        content: "vA",
+                      },
+                      {
+                        variant_id: "vB",
+                        label: "B",
+                        author_bot_handle: "guide",
+                        author_display_name: "Guide",
+                        summary: "B",
+                        filename: "out.md",
+                        language: "markdown",
+                        content: "v2 content",
+                      },
+                    ],
+                    selected_variant_id: "vB",
+                    updated_at: snapTs,
+                  },
+                ],
+                updated_at: snapTs,
+              },
+            ],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(taskSnapPush.status).toBe(200);
+    const cloudPullAfterSnap = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const exportedTask = cloudPullAfterSnap.bundle.tasks.find(
+      (t) => t.task_id === "tsk_r6_snap_01",
+    );
+    expect(exportedTask?.revision_history?.[0]?.variant_candidates).toEqual([]);
+    expect(exportedTask?.revision_history?.[0]?.selected_variant_id).toBeNull();
+    expect(exportedTask?.revision_history?.[1]?.selected_variant_id).toBe("vB");
+
+    // 3. Persisted pulled watermarks across interrupted multi-page pull (r06_a #9):
+    //    Seed 210 notes on Cloud so Desktop pulls 2 pages; fail page 2 with 503 once;
+    //    on retry, Desktop MUST NOT re-push Page 1 back to Cloud!
+    const cloudSaved = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/im/saved`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    const cloudActorId = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/auth/me`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly actor: PublicActorView }
+    ).actor.actor_id;
+    const cloudDb = (
+      cloudGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            run: (...args: unknown[]) => void;
+          };
+        };
+      }
+    ).db;
+    const baseMs = Date.now() - 10_000;
+    for (let i = 0; i < 210; i += 1) {
+      const ts = new Date(baseMs + i).toISOString();
+      cloudDb
+        .prepare(
+          `INSERT INTO im_messages (
+             message_id, thread_id, seq, sender_actor_id, message_kind, body,
+             reply_to_message_id, forwarded_post_id, forwarded_message_id,
+             mentions_json, commands_json, attachments_json, task_id,
+             streaming_state, client_message_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'text', ?, NULL, NULL, NULL, '[]', '[]', '[]', NULL, 'final', ?, ?, ?)`,
+        )
+        .run(
+          `msg_r6_page_${String(i)}`,
+          cloudSaved.thread_id,
+          1000 + i,
+          cloudActorId,
+          `Page pull note #${String(i)}`,
+          `cid_r6_page_${String(i)}`,
+          ts,
+          ts,
+        );
+    }
+
+    failSecondPullOnce = true;
+    const failedPullRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(failedPullRes.status).toBe(502);
+
+    // Retry replicate-now: Page 2 completes AND Page 1 is NOT re-pushed (0 pushes for pulled notes)!
+    // (Note: Desktop's own preferences may push once if seq > 0, so push once before measuring or verify applied_count)
+    const retryRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(retryRes.status).toBe(200);
+    const retryData = (await retryRes.json()) as SyncReplicateResult;
+    // Only Desktop's own initial preferences (<=1) could be pushed, NEVER the 200 Page-1 notes!
+    expect(retryData.pushed_items).toBeLessThanOrEqual(1);
+    countingPostRetryPushes = true;
+    observedPushCallsAfterRetry = 0;
+    const steadyRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(steadyRes.status).toBe(200);
+    expect(observedPushCallsAfterRetry).toBe(0);
+    countingPostRetryPushes = false;
+
+    // 4. Adaptive HTTP 413 split-and-retry + UTF-8 Chinese chunking (r06_a #8)
+    const desktopSaved = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/im/saved`, {
+          headers: desktopHeaders,
+        })
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    for (let i = 0; i < 4; i += 1) {
+      expect(
+        (
+          await testFetch(
+            `${desktopBaseUrl}/v1/platform/im/threads/${desktopSaved.thread_id}/messages`,
+            {
+              method: "POST",
+              headers: desktopHeaders,
+              body: JSON.stringify({
+                body: `中文 UTF-8 分包测试笔记 #${String(i)} ${"中".repeat(400)}`,
+              }),
+            },
+          )
+        ).status,
+      ).toBe(201);
+    }
+    simulate413Once = true;
+    const splitRepRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(splitRepRes.status).toBe(200);
+    const splitRep = (await splitRepRes.json()) as SyncReplicateResult;
+    expect(splitRep.pushed_items).toBe(4);
+
+    // 5. Unreadable `fs_sha256` blob holds cursor strictly BEFORE the upload until restored (r06_a #7)
+    const payloadBuf = Buffer.from("round6-unreadable-blob-recovery", "utf8");
+    const uploadRes = await testFetch(`${desktopBaseUrl}/v1/platform/uploads`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        filename: "recover-me.txt",
+        mime_type: "text/plain",
+        content_base64: payloadBuf.toString("base64"),
+      }),
+    });
+    expect(uploadRes.status).toBe(201);
+    const createdUpl = (
+      (await uploadRes.json()) as {
+        readonly upload: { readonly upload_id: string; readonly sha256: string };
+      }
+    ).upload;
+    // Also create a note AFTER the upload so its seq > upload's seq
+    expect(
+      (
+        await testFetch(
+          `${desktopBaseUrl}/v1/platform/im/threads/${desktopSaved.thread_id}/messages`,
+          {
+            method: "POST",
+            headers: desktopHeaders,
+            body: JSON.stringify({ body: "Note created after upload" }),
+          },
+        )
+      ).status,
+    ).toBe(201);
+
+    const desktopBlobDir = (
+      desktopGateway.platformStore as unknown as {
+        readonly blobStoreDir: string;
+      }
+    ).blobStoreDir;
+    const blobAbs = path.join(
+      desktopBlobDir,
+      "sha256",
+      createdUpl.sha256.slice(0, 2),
+      createdUpl.sha256.slice(2, 4),
+      `${createdUpl.sha256}.blob`,
+    );
+    const hiddenBlobAbs = `${blobAbs}.offline`;
+    fs.renameSync(blobAbs, hiddenBlobAbs);
+
+    const heldRepRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(heldRepRes.status).toBe(200);
+    const heldRep = (await heldRepRes.json()) as SyncReplicateResult;
+    expect(heldRep.partial_sync_has_more).toBe(true);
+    expect(heldRep.unreadable_uploads_count).toBeGreaterThanOrEqual(1);
+    // Cloud does NOT have the upload yet
+    expect(
+      (
+        await testFetch(
+          `${cloudBaseUrl}/v1/platform/uploads/${createdUpl.upload_id}/raw`,
+          { headers: cloudHeaders },
+        )
+      ).status,
+    ).toBe(404);
+
+    // Restore the blob file -> next sync delivers BOTH the upload AND the note after it!
+    fs.renameSync(hiddenBlobAbs, blobAbs);
+    const recoveredRepRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(recoveredRepRes.status).toBe(200);
+    const recoveredRep = (await recoveredRepRes.json()) as SyncReplicateResult;
+    expect(recoveredRep.partial_sync_has_more).toBe(false);
+    expect(
+      (
+        await testFetch(
+          `${cloudBaseUrl}/v1/platform/uploads/${createdUpl.upload_id}/raw`,
+          { headers: cloudHeaders },
+        )
+      ).status,
+    ).toBe(200);
+
+    // 6. 200-page safety cap with `has_more === true` surfaces `partial_sync_has_more: true` (r06_a #10)
+    const syncedAtBeforeCap = recoveredRep.status.upstream.last_synced_at;
+    simulate200PageCap = true;
+    const cappedRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    simulate200PageCap = false;
+    expect(cappedRes.status).toBe(200);
+    const capped = (await cappedRes.json()) as SyncReplicateResult;
+    expect(capped.partial_sync_has_more).toBe(true);
+    expect(capped.status.upstream.partial_sync_has_more).toBe(true);
+    expect(capped.status.upstream.last_synced_at).toBe(syncedAtBeforeCap);
+    expect(capped.status.upstream.last_error).toContain("200-page");
+  });
+
+  it("Round 6 (r06_b #1-#8): post-commit blob unlink on rollback/bot-delete, SHA-verified blob repair, 409 cross-user upload_id collision, strict upload_id/filename/Base64 validation, and oversized upload warnings", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    const desktopStoreAny = desktopGateway.platformStore as unknown as {
+      readonly db: {
+        exec: (sql: string) => void;
+        prepare: (sql: string) => {
+          get: (...args: unknown[]) => Record<string, unknown> | undefined;
+          run: (...args: unknown[]) => void;
+        };
+      };
+      readonly blobStoreDir: string;
+    };
+    const cloudStoreAny = cloudGateway.platformStore as unknown as {
+      readonly db: {
+        prepare: (sql: string) => {
+          get: (...args: unknown[]) => Record<string, unknown> | undefined;
+          run: (...args: unknown[]) => void;
+        };
+      };
+      readonly blobStoreDir: string;
+    };
+
+    // 1. Strict Base64 padding validation (`YQ=` MUST be rejected with 400 at BOTH local & sync endpoints, r06_b #7)
+    const badLocalB64 = await testFetch(`${desktopBaseUrl}/v1/platform/uploads`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        filename: "badpad.txt",
+        mime_type: "text/plain",
+        content_base64: "YQ=",
+      }),
+    });
+    expect(badLocalB64.status).toBe(400);
+
+    const aSha = createHash("sha256").update(Buffer.from("a")).digest("hex");
+    const badSyncB64 = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+      method: "POST",
+      headers: cloudHeaders,
+      body: JSON.stringify({
+        client_device_id: "dev_r6_b64",
+        idempotency_key: "r6_bad_b64_01",
+        bundle: {
+          preferences: null,
+          saved_notes: [],
+          custom_bots: [],
+          tasks: [],
+          circles: [],
+          read_cursors: [],
+          uploads: [
+            {
+              upload_id: "upl_bad_pad_01",
+              filename: "badpad.txt",
+              mime_type: "text/plain",
+              byte_size: 1,
+              sha256: aSha,
+              content_base64: "YQ=",
+              created_at: new Date().toISOString(),
+            },
+          ],
+        },
+      }),
+    });
+    expect(badSyncB64.status).toBe(400);
+
+    // 2. Reject invalid `upload_id` (`bad/id` & 81-char ID) and sensitive filenames (`../../.env`, `.npmrc`, `id_rsa`) (r06_b #4 & #6)
+    for (const badCase of [
+      { upload_id: "bad/id", filename: "ok.txt", key: "r6_bad_id_slash" },
+      { upload_id: "u".repeat(81), filename: "ok.txt", key: "r6_bad_id_len" },
+      { upload_id: "upl_env_01", filename: "../../.env", key: "r6_bad_env" },
+      { upload_id: "upl_npmrc_01", filename: ".npmrc", key: "r6_bad_npmrc" },
+      { upload_id: "upl_key_01", filename: "id_rsa", key: "r6_bad_idrsa" },
+    ]) {
+      const res = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_r6_val",
+          idempotency_key: badCase.key,
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+            uploads: [
+              {
+                upload_id: badCase.upload_id,
+                filename: badCase.filename,
+                mime_type: "text/plain",
+                byte_size: 1,
+                sha256: aSha,
+                content_base64: "YQ==",
+                created_at: new Date().toISOString(),
+              },
+            ],
+          },
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    // 3. Deferred post-commit `.blob` unlink on retract rollback (r06_b #1):
+    //    Inject a SQLite AFTER DELETE trigger error on platform_uploads so retract rolls back;
+    //    BOTH DB row AND `.blob` file MUST survive rollback!
+    const desktopSaved = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/im/saved`, {
+          headers: desktopHeaders,
+        })
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    const retractBuf = Buffer.from("rollback-protected-blob-payload", "utf8");
+    const retractUpl = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/uploads`, {
+          method: "POST",
+          headers: desktopHeaders,
+          body: JSON.stringify({
+            filename: "retract-test.txt",
+            mime_type: "text/plain",
+            content_base64: retractBuf.toString("base64"),
+            thread_id: desktopSaved.thread_id,
+          }),
+        })
+      ).json()) as {
+        readonly upload: { readonly upload_id: string; readonly sha256: string };
+      }
+    ).upload;
+    const msgRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/im/threads/${desktopSaved.thread_id}/messages`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          body: "attached file",
+          attachments: [
+            {
+              kind: "file",
+              title: "retract-test.txt",
+              filename: "retract-test.txt",
+              upload_id: retractUpl.upload_id,
+            },
+          ],
+        }),
+      },
+    );
+    expect(msgRes.status).toBe(201);
+    const sentMsg = (
+      (await msgRes.json()) as { readonly message: PlatformMessageView }
+    ).message;
+    const retractBlobAbs = path.join(
+      desktopStoreAny.blobStoreDir,
+      "sha256",
+      retractUpl.sha256.slice(0, 2),
+      retractUpl.sha256.slice(2, 4),
+      `${retractUpl.sha256}.blob`,
+    );
+    expect(fs.existsSync(retractBlobAbs)).toBe(true);
+
+    // Inject rollback right after DELETE FROM platform_uploads
+    desktopStoreAny.db.exec(`
+      CREATE TRIGGER trg_test_abort_upload_delete
+      AFTER DELETE ON platform_uploads
+      WHEN OLD.upload_id = '${retractUpl.upload_id}'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated_post_delete_failure');
+      END;
+    `);
+    const abortedRetract = await testFetch(
+      `${desktopBaseUrl}/v1/platform/im/messages/${sentMsg.message_id}`,
+      { method: "DELETE", headers: desktopHeaders },
+    );
+    expect(abortedRetract.status).toBe(500);
+    // DB row rolled back AND `.blob` file MUST still exist on disk!
+    expect(fs.existsSync(retractBlobAbs)).toBe(true);
+    expect(
+      (
+        await testFetch(
+          `${desktopBaseUrl}/v1/platform/uploads/${retractUpl.upload_id}/raw`,
+          { headers: desktopHeaders },
+        )
+      ).status,
+    ).toBe(200);
+
+    // Remove injected abort trigger -> commit succeeds and unreferenced `.blob` IS cleaned up!
+    desktopStoreAny.db.exec("DROP TRIGGER trg_test_abort_upload_delete;");
+    const okRetract = await testFetch(
+      `${desktopBaseUrl}/v1/platform/im/messages/${sentMsg.message_id}`,
+      { method: "DELETE", headers: desktopHeaders },
+    );
+    expect(okRetract.status).toBe(200);
+    expect(fs.existsSync(retractBlobAbs)).toBe(false);
+
+    // 4. Deleting custom Bot cleans exclusive `.blob` after commit while preserving shared `.blob` (r06_b #5)
+    const botCreate = await testFetch(`${desktopBaseUrl}/v1/platform/bots`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        handle: "r6_blob_bot",
+        display_name: "Blob Bot",
+        bio: "Uploads blobs",
+        role_title: "Helper",
+      }),
+    });
+    expect(botCreate.status).toBe(201);
+    const blobBot = (
+      (await botCreate.json()) as { readonly bot: PublicActorView }
+    ).bot;
+    const exclusiveBuf = Buffer.from("bot-exclusive-blob-bytes", "utf8");
+    const sharedBuf = Buffer.from("bot-and-human-shared-blob-bytes", "utf8");
+    const humanSharedUpl = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/uploads`, {
+          method: "POST",
+          headers: desktopHeaders,
+          body: JSON.stringify({
+            filename: "shared-human.txt",
+            mime_type: "text/plain",
+            content_base64: sharedBuf.toString("base64"),
+          }),
+        })
+      ).json()) as {
+        readonly upload: { readonly upload_id: string; readonly sha256: string };
+      }
+    ).upload;
+    const botExclUpl = desktopGateway.platformStore.createUpload({
+      uploaderActorId: blobBot.actor_id,
+      filename: "bot-only.txt",
+      mimeType: "text/plain",
+      contentBase64: exclusiveBuf.toString("base64"),
+    });
+    desktopGateway.platformStore.createUpload({
+      uploaderActorId: blobBot.actor_id,
+      filename: "bot-shared.txt",
+      mimeType: "text/plain",
+      contentBase64: sharedBuf.toString("base64"),
+    });
+    const exclBlobAbs = path.join(
+      desktopStoreAny.blobStoreDir,
+      "sha256",
+      botExclUpl.sha256.slice(0, 2),
+      botExclUpl.sha256.slice(2, 4),
+      `${botExclUpl.sha256}.blob`,
+    );
+    const sharedBlobAbs = path.join(
+      desktopStoreAny.blobStoreDir,
+      "sha256",
+      humanSharedUpl.sha256.slice(0, 2),
+      humanSharedUpl.sha256.slice(2, 4),
+      `${humanSharedUpl.sha256}.blob`,
+    );
+    expect(fs.existsSync(exclBlobAbs)).toBe(true);
+    expect(fs.existsSync(sharedBlobAbs)).toBe(true);
+
+    expect(
+      (
+        await testFetch(`${desktopBaseUrl}/v1/platform/bots/r6_blob_bot`, {
+          method: "DELETE",
+          headers: desktopHeaders,
+        })
+      ).status,
+    ).toBe(200);
+    expect(fs.existsSync(exclBlobAbs)).toBe(false);
+    expect(fs.existsSync(sharedBlobAbs)).toBe(true);
+
+    // 5. Missing-blob repair verifies SHA-256 & byte length (`409` on mismatch, heals on match, r06_b #2)
+    //    AND cross-user `upload_id` collision returns `409` instead of silent `accepted: true` (r06_b #3)!
+    const origBytes = Buffer.from("original-14byt", "utf8");
+    const origSha = createHash("sha256").update(origBytes).digest("hex");
+    const cloudOrig = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/uploads`, {
+          method: "POST",
+          headers: cloudHeaders,
+          body: JSON.stringify({
+            filename: "heal.txt",
+            mime_type: "text/plain",
+            content_base64: origBytes.toString("base64"),
+          }),
+        })
+      ).json()) as {
+        readonly upload: { readonly upload_id: string; readonly sha256: string };
+      }
+    ).upload;
+    const cloudHealAbs = path.join(
+      cloudStoreAny.blobStoreDir,
+      "sha256",
+      origSha.slice(0, 2),
+      origSha.slice(2, 4),
+      `${origSha}.blob`,
+    );
+    fs.unlinkSync(cloudHealAbs);
+
+    const wrongBytes = Buffer.from("replacement-17byt", "utf8");
+    const wrongSha = createHash("sha256").update(wrongBytes).digest("hex");
+    const mismatchHealRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_r6_heal",
+          idempotency_key: "r6_heal_mismatch_01",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+            uploads: [
+              {
+                upload_id: cloudOrig.upload_id,
+                filename: "heal.txt",
+                mime_type: "text/plain",
+                byte_size: wrongBytes.byteLength,
+                sha256: wrongSha,
+                content_base64: wrongBytes.toString("base64"),
+                created_at: new Date().toISOString(),
+              },
+            ],
+          },
+        }),
+      },
+    );
+    expect(mismatchHealRes.status).toBe(409);
+    expect(fs.existsSync(cloudHealAbs)).toBe(false);
+
+    // Exact SHA + length match heals cleanly!
+    const exactHealRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_r6_heal",
+          idempotency_key: "r6_heal_match_01",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+            uploads: [
+              {
+                upload_id: cloudOrig.upload_id,
+                filename: "heal.txt",
+                mime_type: "text/plain",
+                byte_size: origBytes.byteLength,
+                sha256: origSha,
+                content_base64: origBytes.toString("base64"),
+                created_at: new Date().toISOString(),
+              },
+            ],
+          },
+        }),
+      },
+    );
+    expect(exactHealRes.status).toBe(200);
+    expect(fs.existsSync(cloudHealAbs)).toBe(true);
+
+    // Cross-user upload_id collision on Cloud: register another user on Cloud, try pushing cloudOrig.upload_id as that user -> 409!
+    const otherReg = await testFetch(`${cloudBaseUrl}/v1/platform/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        handle: "charlie_cloud_r6",
+        display_name: "Charlie Cloud",
+        password: "strong-charlie-password-2026",
+      }),
+    });
+    expect(otherReg.status).toBe(201);
+    const otherSession = (await otherReg.json()) as AuthSessionResult;
+    const collisionRes = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${otherSession.session_token}`,
+      },
+      body: JSON.stringify({
+        client_device_id: "dev_r6_collide",
+        idempotency_key: "r6_collide_01",
+        bundle: {
+          preferences: null,
+          saved_notes: [],
+          custom_bots: [],
+          tasks: [],
+          circles: [],
+          read_cursors: [],
+          uploads: [
+            {
+              upload_id: cloudOrig.upload_id,
+              filename: "steal.txt",
+              mime_type: "text/plain",
+              byte_size: origBytes.byteLength,
+              sha256: origSha,
+              content_base64: origBytes.toString("base64"),
+              created_at: new Date().toISOString(),
+            },
+          ],
+        },
+      }),
+    });
+    expect(collisionRes.status).toBe(409);
+
+    // 6. Local upload > 2 MiB exposes `skipped_oversized_uploads_count` metadata (r06_b #8)
+    const desktopActorId = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/auth/me`, {
+          headers: desktopHeaders,
+        })
+      ).json()) as { readonly actor: PublicActorView }
+    ).actor.actor_id;
+    desktopStoreAny.db
+      .prepare(
+        `INSERT INTO platform_uploads (
+           upload_id, uploader_actor_id, thread_id, filename, mime_type,
+           byte_length, sha256, is_image, text_excerpt, data_base64,
+           storage_mode, blob_relpath, created_at
+         ) VALUES (?, ?, NULL, 'huge-legacy.bin', 'application/octet-stream', ?, ?, 0, NULL, '', 'inline_base64', NULL, ?)`,
+      )
+      .run(
+        "upl_oversized_r6_01",
+        desktopActorId,
+        2 * 1024 * 1024 + 1,
+        aSha,
+        new Date().toISOString(),
+      );
+    const statusWithOversized = (await (
+      await testFetch(`${desktopBaseUrl}/v1/platform/sync/status`, {
+        headers: desktopHeaders,
+      })
+    ).json()) as SyncStatusView;
+    expect(statusWithOversized.skipped_oversized_uploads_count).toBe(1);
+    expect(statusWithOversized.skipped_oversized_upload_ids).toEqual([
+      "upl_oversized_r6_01",
+    ]);
+    const pullWithOversized = (await (
+      await testFetch(`${desktopBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: desktopHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    expect(pullWithOversized.skipped_oversized_uploads_count).toBe(1);
+    expect(pullWithOversized.skipped_oversized_upload_ids).toEqual([
+      "upl_oversized_r6_01",
+    ]);
+  });
+
+  it("Round 6 (r06_c #1-#5): strict bookmarked_posts author ownership, LWW own-post edit sync, cross-instance post_id collision protection, deferred snapshots, and bounded 16 MiB streaming upstream HTTP reader", async () => {
+    let oversizedMode: "none" | "header" | "stream" = "none";
+    let streamCancelled: boolean;
+
+    const {
+      cloudGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair({
+      interceptFetch: (baseFetch) => async (input, init) => {
+        const urlStr =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (
+          urlStr.includes("/v1/platform/sync/pull") &&
+          oversizedMode === "header"
+        ) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(64));
+            },
+            cancel() {
+              streamCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "content-length": String(20 * 1024 * 1024),
+            },
+          });
+        }
+        if (
+          urlStr.includes("/v1/platform/sync/pull") &&
+          oversizedMode === "stream"
+        ) {
+          let emitted = 0;
+          const chunk = new Uint8Array(1024 * 1024).fill(65);
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (emitted < 20) {
+                emitted += 1;
+                controller.enqueue(chunk);
+              } else {
+                controller.close();
+              }
+            },
+            cancel() {
+              streamCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return baseFetch(input, init);
+      },
+    });
+
+    const cloudDb = (
+      cloudGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+            run: (...args: unknown[]) => void;
+          };
+        };
+      }
+    ).db;
+
+    // Register a second local human user `@victim_r6` on Cloud
+    const victimReg = await testFetch(
+      `${cloudBaseUrl}/v1/platform/auth/register`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          handle: "victim_r6",
+          display_name: "Victim User",
+          password: "strong-victim-password-2026",
+        }),
+      },
+    );
+    expect(victimReg.status).toBe(201);
+    const victimSession = (await victimReg.json()) as AuthSessionResult;
+    const victimHeaders = {
+      "content-type": "application/json",
+      Authorization: `Bearer ${victimSession.session_token}`,
+    };
+
+    // Victim creates a real post on Cloud so we can test cross-instance post_id collision!
+    const victimPostRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/social/posts`,
+      {
+        method: "POST",
+        headers: victimHeaders,
+        body: JSON.stringify({
+          title: "Victim Original Post",
+          body: "Victim authentic content",
+        }),
+      },
+    );
+    expect(victimPostRes.status).toBe(201);
+    const victimPostId = (
+      (await victimPostRes.json()) as {
+        readonly post: { readonly post_id: string };
+      }
+    ).post.post_id;
+
+    const t1 = new Date(Date.now() - 2000).toISOString();
+    const t2 = new Date(Date.now() - 1000).toISOString();
+
+    // 1. Syncing user (`alice_v11`) pushes:
+    //    (a) a forged external post claiming `author_handle: "victim_r6"` (even with `is_own_post: true`!)
+    //        -> MUST NOT create a `social_posts` row under `victim_r6`! Must store in deferred bookmarks instead!
+    //    (b) a cross-instance `post_id` collision using `victimPostId` with `author_handle: "external_bob"`
+    //        -> MUST NOT overwrite victim's post AND MUST NOT create a bookmark on victim's post!
+    //    (c) her own post `post_alice_r6_own` -> MUST materialize AND later accept LWW edit!
+    const pushMixed = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+      method: "POST",
+      headers: cloudHeaders,
+      body: JSON.stringify({
+        client_device_id: "dev_r6_bm",
+        idempotency_key: "r6_bm_security_01",
+        bundle: {
+          preferences: null,
+          saved_notes: [],
+          custom_bots: [],
+          tasks: [],
+          circles: [],
+          read_cursors: [],
+          bookmarked_posts: [
+            {
+              post_id: "post_forged_victim_01",
+              author_handle: "victim_r6",
+              author_display_name: "Victim Spoof",
+              title: "Spoofed Victim Post",
+              body: "Should NEVER be attributed to victim_r6!",
+              tags: ["spoof"],
+              created_at: t1,
+              updated_at: t1,
+              is_own_post: true,
+            },
+            {
+              post_id: victimPostId,
+              author_handle: "external_bob",
+              author_display_name: "External Bob",
+              title: "Colliding Post",
+              body: "Different post on remote instance",
+              tags: ["collide"],
+              created_at: t1,
+              updated_at: t1,
+            },
+            {
+              post_id: "post_alice_r6_own",
+              author_handle: "alice_v11",
+              author_display_name: "Alice v1.1",
+              title: "Alice Own Post v1",
+              body: "Initial body v1",
+              tags: ["v1"],
+              created_at: t1,
+              updated_at: t1,
+              is_own_post: true,
+            },
+          ],
+          bookmarks: [
+            {
+              post_id: "post_forged_victim_01",
+              author_handle: "victim_r6",
+              created_at: t1,
+              updated_at: t1,
+            },
+            {
+              post_id: victimPostId,
+              author_handle: "external_bob",
+              created_at: t1,
+              updated_at: t1,
+            },
+            {
+              post_id: "post_alice_r6_own",
+              author_handle: "alice_v11",
+              created_at: t1,
+              updated_at: t1,
+            },
+          ],
+        },
+      }),
+    });
+    expect(pushMixed.status).toBe(200);
+
+    // (a) Forged post MUST NOT exist in social_posts, and its snapshot IS preserved in deferred bookmarks!
+    expect(
+      cloudDb
+        .prepare("SELECT post_id FROM social_posts WHERE post_id = ?")
+        .get("post_forged_victim_01"),
+    ).toBeUndefined();
+    const deferredSnap = cloudDb
+      .prepare(
+        "SELECT post_snapshot_json, expected_author_handle FROM platform_sync_deferred_bookmarks WHERE post_id = ?",
+      )
+      .get("post_forged_victim_01");
+    expect(deferredSnap?.["expected_author_handle"]).toBe("victim_r6");
+    expect(String(deferredSnap?.["post_snapshot_json"] ?? "")).toContain(
+      "Spoofed Victim Post",
+    );
+
+    // (b) Cross-instance colliding `victimPostId` MUST NOT be overwritten AND MUST NOT be bookmarked by alice_v11!
+    const victimPostRow = cloudDb
+      .prepare("SELECT title FROM social_posts WHERE post_id = ?")
+      .get(victimPostId);
+    expect(victimPostRow?.["title"]).toBe("Victim Original Post");
+    const aliceActorId = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/auth/me`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly actor: PublicActorView }
+    ).actor.actor_id;
+    expect(
+      cloudDb
+        .prepare(
+          "SELECT 1 FROM social_bookmarks WHERE post_id = ? AND actor_id = ?",
+        )
+        .get(victimPostId, aliceActorId),
+    ).toBeUndefined();
+
+    // (c) Own post `post_alice_r6_own` materialized AND accepts LWW edit at t2 > t1 (r06_c #4)!
+    const editOwnPush = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+      method: "POST",
+      headers: cloudHeaders,
+      body: JSON.stringify({
+        client_device_id: "dev_r6_bm",
+        idempotency_key: "r6_bm_lww_edit_01",
+        bundle: {
+          preferences: null,
+          saved_notes: [],
+          custom_bots: [],
+          tasks: [],
+          circles: [],
+          read_cursors: [],
+          bookmarked_posts: [
+            {
+              post_id: "post_alice_r6_own",
+              author_handle: "alice_v11",
+              author_display_name: "Alice v1.1",
+              title: "Alice Own Post v2 Edited",
+              body: "Updated body v2",
+              tags: ["v2"],
+              created_at: t1,
+              updated_at: t2,
+              is_own_post: true,
+            },
+          ],
+        },
+      }),
+    });
+    expect(editOwnPush.status).toBe(200);
+    const updatedOwnRow = cloudDb
+      .prepare("SELECT title, body FROM social_posts WHERE post_id = ?")
+      .get("post_alice_r6_own");
+    expect(updatedOwnRow?.["title"]).toBe("Alice Own Post v2 Edited");
+    expect(updatedOwnRow?.["body"]).toBe("Updated body v2");
+
+    // 2. Bounded streaming upstream HTTP response reader (16 MiB cap, r06_c #5):
+    //    (a) Rejects Content-Length > 16 MiB immediately and cancels stream
+    oversizedMode = "header";
+    streamCancelled = false;
+    const headerCapRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(headerCapRes.status).toBe(502);
+    expect(streamCancelled).toBe(true);
+
+    //    (b) Rejects chunked ReadableStream > 16 MiB (no Content-Length) and cancels stream mid-read
+    oversizedMode = "stream";
+    streamCancelled = false;
+    const streamCapRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    oversizedMode = "none";
+    expect(streamCapRes.status).toBe(502);
+    expect(streamCancelled).toBe(true);
+    const errStatus = (await (
+      await testFetch(`${desktopBaseUrl}/v1/platform/sync/status`, {
+        headers: desktopHeaders,
+      })
+    ).json()) as SyncStatusView;
+    expect(errStatus.upstream.last_error).toContain("exceeded maximum allowed size");
+  });
 });

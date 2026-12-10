@@ -19,7 +19,10 @@ import {
   type StudioPipelineExecutionRequest,
   type StudioPipelineExecutionResult,
 } from "./office/office-model.js";
-import { StudioTasksContext } from "./components/CampMiniPiP.js";
+import {
+  StudioTasksContext,
+  StudioViewerHandleContext,
+} from "./components/CampMiniPiP.js";
 import { CampSharePosterModal } from "./components/CampSharePosterModal.js";
 import { CloudSyncModal } from "./components/CloudSyncModal.js";
 import { ContextSidebar } from "./components/ContextSidebar.js";
@@ -79,6 +82,7 @@ import type {
   PlatformThreadBotMode,
   PlatformThreadCollabMode,
   PlatformUploadView,
+  PostDistributionMeta,
   ProfileListItem,
   PublicReusableTemplateSummary,
   RailSection,
@@ -91,6 +95,7 @@ import type {
   SocialCommentView,
   SocialFeedTab,
   SocialPostCategory,
+  SocialPostPublicEditPatch,
   SocialPostView,
   SocialProfileDetail,
   SwitchableAccount,
@@ -104,7 +109,9 @@ import type {
 import {
   NAV_POSITION_STORAGE_KEY,
   THEME_STORAGE_KEY,
+  buildAccountThreadScopeKey,
   detectPrefersReducedMotion,
+  extractScopedDraftsForActor,
   loadMinimalistMode,
   loadNavPosition,
   loadThreadDrafts,
@@ -180,6 +187,113 @@ function deriveNewTaskTitle(body: string, fallback: string): string {
   const base = (firstLine ?? fallback).replace(/^[：:，,。.\s]+/, "");
   const short = base.length > 18 ? `${base.slice(0, 18)}…` : base;
   return short || fallback;
+}
+
+function isMobileViewportNow(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    window.innerWidth <= 768 ||
+    (typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 768px)").matches)
+  );
+}
+
+function isStewardFilteredPost(post: SocialPostView): boolean {
+  return (
+    post.distribution?.steward_status === "steward_filtered" ||
+    post.distribution?.circle_admission === "steward_filtered"
+  );
+}
+
+function mergePublicPostEditFields(
+  existing: SocialPostView,
+  patch: SocialPostPublicEditPatch,
+): SocialPostView {
+  return {
+    ...existing,
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
+    ...(patch.body !== undefined ? { body: patch.body } : {}),
+    ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+    ...(patch.edited_at !== undefined ? { edited_at: patch.edited_at } : {}),
+    ...(patch.updated_at !== undefined ? { updated_at: patch.updated_at } : {}),
+    ...(patch.distribution !== undefined
+      ? { distribution: patch.distribution }
+      : {}),
+  };
+}
+
+function mergeThreadSnapshotWithLiveMessages(
+  snapshot: readonly MessageView[],
+  currentLive: readonly MessageView[] | undefined,
+): readonly MessageView[] {
+  if (!currentLive || currentLive.length === 0) {
+    return snapshot;
+  }
+  const maxSnapshotSeq = snapshot.reduce(
+    (max, msg) => (msg.seq > max ? msg.seq : max),
+    0,
+  );
+  const liveById = new Map<string, MessageView>();
+  for (const liveMsg of currentLive) {
+    liveById.set(liveMsg.message_id, liveMsg);
+  }
+  const mergedById = new Map<string, MessageView>();
+  for (const snapMsg of snapshot) {
+    const liveMatch = liveById.get(snapMsg.message_id);
+    if (
+      liveMatch &&
+      (liveMatch.updated_at > snapMsg.updated_at ||
+        (Boolean(liveMatch.is_retracted) && !snapMsg.is_retracted) ||
+        (liveMatch.streaming_state === "final" &&
+          snapMsg.streaming_state === "streaming"))
+    ) {
+      mergedById.set(snapMsg.message_id, liveMatch);
+    } else {
+      mergedById.set(snapMsg.message_id, snapMsg);
+    }
+  }
+  for (const liveMsg of currentLive) {
+    if (!mergedById.has(liveMsg.message_id) && liveMsg.seq > maxSnapshotSeq) {
+      mergedById.set(liveMsg.message_id, liveMsg);
+    }
+  }
+  return [...mergedById.values()].sort((a, b) => a.seq - b.seq);
+}
+
+function computeSseBackoffDelayMs(attempt: number): number {
+  const cappedExp = Math.min(30_000, 1800 * Math.pow(2, Math.min(attempt, 5)));
+  const jitter = 0.85 + Math.random() * 0.3;
+  return Math.min(30_000, Math.max(900, Math.round(cappedExp * jitter)));
+}
+
+function isTyperActiveNow(typer: ActiveTyper, nowMs: number): boolean {
+  if (!typer.is_typing) return false;
+  if (!typer.expires_at) return true;
+  const parsed = Date.parse(typer.expires_at);
+  if (!Number.isFinite(parsed)) return true;
+  return parsed > nowMs;
+}
+
+interface BotCampHistoryEntry {
+  readonly owned: true;
+  readonly seq: number;
+  readonly overlay: "none" | "drawer" | "mobile-chat";
+  readonly section: RailSection;
+  readonly mobileImView: "threads" | "chat";
+  readonly selectedThreadId: string | null;
+  readonly imHomeMode: boolean;
+  readonly drawer: DrawerState;
+}
+
+function extractBotCampHistoryEntry(
+  rawState: unknown,
+): BotCampHistoryEntry | null {
+  if (!rawState || typeof rawState !== "object") return null;
+  const candidate = (rawState as { readonly __botcamp?: unknown }).__botcamp;
+  if (!candidate || typeof candidate !== "object") return null;
+  const entry = candidate as Partial<BotCampHistoryEntry>;
+  if (entry.owned !== true || typeof entry.seq !== "number") return null;
+  return entry as BotCampHistoryEntry;
 }
 
 export function App() {
@@ -387,38 +501,345 @@ export function App() {
   const [focusedPlazaPostId, setFocusedPlazaPostId] = useState<string | null>(
     null,
   );
+  const [focusedPostStatus, setFocusedPostStatus] = useState<
+    "idle" | "loading" | "not_found"
+  >("idle");
+  const [plazaSearchQuery, setPlazaSearchQuery] = useState<string>("");
+  const [debouncedPlazaSearch, setDebouncedPlazaSearch] = useState<string>("");
+  const [isBootingAuth, setIsBootingAuth] = useState<boolean>(true);
   const [openCirclePairingsSignal, setOpenCirclePairingsSignal] = useState(0);
   const [blockedHandles, setBlockedHandles] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
 
-  const deepLinkHandledRef = useRef(false);
+  const sessionGenerationRef = useRef<number>(1);
+  const authTransitionSeqRef = useRef<number>(0);
+  const activeSseCleanupRef = useRef<(() => void) | null>(null);
+  const postDispatchTimersRef = useRef<Set<number>>(new Set());
+  const messageReqSeqByThreadRef = useRef<Map<string, number>>(new Map());
+  const campRequestSeqRef = useRef<number>(0);
+  const circleRequestSeqRef = useRef<number>(0);
+  const feedRequestSeqRef = useRef<number>(0);
+  const feedNextCursorRef = useRef<{
+    readonly filterKey: string;
+    readonly cursor: string | null;
+  }>({ filterKey: "", cursor: null });
+  const focusedPostRequestSeqRef = useRef<number>(0);
+  const profileRequestSeqRef = useRef<number>(0);
+  const ownStewardFilteredPostsRef = useRef<Map<string, SocialPostView>>(
+    new Map(),
+  );
+  const needsInitialSseCatchupRef = useRef<boolean>(true);
+  const lastAppliedDeepLinkKeyRef = useRef<string | null>(null);
   const lastSeenServerEpochRef = useRef<string | null>(null);
   const lastAppliedSseSeqRef = useRef<number>(0);
   const handlingPopStateRef = useRef(false);
-  const pushedMobileChatHistoryRef = useRef(false);
-  const pushedDrawerHistoryRef = useRef(false);
+  const historyEntrySeqRef = useRef<number>(0);
+  const overlayHistoryDepthRef = useRef<number>(0);
+  const prevDrawerKindRef = useRef<DrawerState["kind"]>(drawer.kind);
+  const prevMobileChatOverlayRef = useRef<boolean>(false);
   const mobileImViewRef = useRef<"threads" | "chat">(mobileImView);
   mobileImViewRef.current = mobileImView;
 
   const selectedThreadRef = useRef<string | null>(null);
+  const imHomeModeRef = useRef<boolean>(imHomeMode);
+  const minimalistModeRef = useRef<boolean>(minimalistMode);
+  const apiBaseUrlRef = useRef<string>(apiBaseUrl);
   const sectionRef = useRef<RailSection>(section);
   const meRef = useRef<ActorView | null>(me);
   const drawerRef = useRef<DrawerState>(drawer);
   const selectedCircleIdRef = useRef<string | null>(selectedCircleId);
   const circleModalityRef = useRef<"all" | ContentModality>(circleModalityFilter);
   const circleSortRef = useRef<"editorial" | "latest">(circleSort);
+  const feedPostsRef = useRef<readonly SocialPostView[]>(feedPosts);
+  const circleDetailRef = useRef<CircleDetailView | null>(circleDetail);
   const seenCommentIdsRef = useRef<Map<string, Set<string>>>(new Map());
   selectedThreadRef.current = selectedThreadId;
+  imHomeModeRef.current = imHomeMode;
+  minimalistModeRef.current = minimalistMode;
+  apiBaseUrlRef.current = apiBaseUrl;
   sectionRef.current = section;
   meRef.current = me;
   drawerRef.current = drawer;
   selectedCircleIdRef.current = selectedCircleId;
   circleModalityRef.current = circleModalityFilter;
   circleSortRef.current = circleSort;
+  feedPostsRef.current = feedPosts;
+  circleDetailRef.current = circleDetail;
 
+  const clearAllPostDispatchTimers = useCallback(() => {
+    for (const timerId of postDispatchTimersRef.current) {
+      window.clearTimeout(timerId);
+    }
+    postDispatchTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearAllPostDispatchTimers();
+    };
+  }, [clearAllPostDispatchTimers]);
+
+  const beginNewSessionEpoch = useCallback((): number => {
+    sessionGenerationRef.current += 1;
+    const nextGen = sessionGenerationRef.current;
+    if (activeSseCleanupRef.current) {
+      const cleanup = activeSseCleanupRef.current;
+      activeSseCleanupRef.current = null;
+      cleanup();
+    }
+    clearAllPostDispatchTimers();
+    messageReqSeqByThreadRef.current.clear();
+    ownStewardFilteredPostsRef.current.clear();
+    seenCommentIdsRef.current.clear();
+    campRequestSeqRef.current += 1;
+    circleRequestSeqRef.current += 1;
+    feedRequestSeqRef.current += 1;
+    focusedPostRequestSeqRef.current += 1;
+    profileRequestSeqRef.current += 1;
+    feedNextCursorRef.current = { filterKey: "", cursor: null };
+    lastSeenServerEpochRef.current = null;
+    lastAppliedSseSeqRef.current = 0;
+    needsInitialSseCatchupRef.current = true;
+    lastAppliedDeepLinkKeyRef.current = null;
+    return nextGen;
+  }, [clearAllPostDispatchTimers]);
+
+  const clearAccountScopedClientState = useCallback(() => {
+    meRef.current = null;
+    setMe(null);
+    setProfiles([]);
+    setProfileDetail(null);
+    setProfileLoading(false);
+    setThreads([]);
+    setMessagesByThread({});
+    setTypingByThread({});
+    setCommentsByPost({});
+    selectedThreadRef.current = null;
+    setSelectedThreadId(null);
+    setPreviousThreadId(null);
+    setImHomeMode(true);
+    setWorkspaceTasks([]);
+    setSelectedWorkspaceTaskId(null);
+    setStopRequestedTaskIds(new Set());
+    setPreviewVariantByTask({});
+    setFeedPosts([]);
+    setAvailableTags([]);
+    setFeedHasMore(false);
+    setFeedRefreshing(false);
+    setFeedNotifications([]);
+    setPlazaSearchQuery("");
+    setDebouncedPlazaSearch("");
+    setJoinedCircles([]);
+    setDiscoverCircles([]);
+    selectedCircleIdRef.current = null;
+    setSelectedCircleId(null);
+    setCircleDetail(null);
+    setCircleLoading(false);
+    setCampOverview(null);
+    setCampLoading(false);
+    setCampPipOpen(false);
+    setCustomizerBotHandle(null);
+    setScreeningSessions([]);
+    setScreeningCounts(null);
+    setOnboardingState(null);
+    setAiProviders(null);
+    setRunnerStatus(null);
+    setCloudSyncStatus(null);
+    setGoldenModal({ kind: "none" });
+    setSetupWizardOpen(false);
+    setCreateCircleModalOpen(false);
+    setManualFirstRunOpen(false);
+    setCoachBarState(INACTIVE_COACH_STATE);
+    setDrawer({ kind: "closed" });
+    setStudioSharePosterOpen(false);
+    setStudioSharePosterPost(null);
+    setVisitingHostHandle(null);
+    setDismissedPostIds(new Set());
+    setBlockedHandles(new Set());
+    setFocusedPlazaPostId(null);
+    setFocusedPostStatus("idle");
+    setHighlightedMessageId(null);
+    setWorkspaceSubTab("screening");
+    setScreeningFilter("all");
+    setWorkspaceFilter("all");
+  }, []);
+
+  const stripDeepLinkParamsFromUrl = useCallback(
+    (keysToRemove: readonly ("circle" | "post" | "host")[]) => {
+      if (
+        typeof window === "undefined" ||
+        typeof window.history?.replaceState !== "function"
+      ) {
+        return;
+      }
+      try {
+        const url = new URL(window.location.href);
+        let changed = false;
+        for (const k of keysToRemove) {
+          if (url.searchParams.has(k)) {
+            url.searchParams.delete(k);
+            changed = true;
+          }
+        }
+        if (changed) {
+          const nextSearch = url.searchParams.toString();
+          const nextRelative = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
+          window.history.replaceState(window.history.state, "", nextRelative);
+          const c = url.searchParams.get("circle")?.trim() ?? "";
+          const p = url.searchParams.get("post")?.trim() ?? "";
+          const h =
+            url.searchParams.get("host")?.trim().replace(/^@+/, "") ?? "";
+          lastAppliedDeepLinkKeyRef.current =
+            !c && !p && !h ? "" : `circle=${c}&post=${p}&host=${h}`;
+        }
+      } catch {
+        // Ignore malformed location URLs in non-browser hosts
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const trimmed = plazaSearchQuery.trim();
+    if (trimmed === debouncedPlazaSearch) return undefined;
+    const timer = window.setTimeout(() => {
+      setDebouncedPlazaSearch(trimmed);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [plazaSearchQuery, debouncedPlazaSearch]);
+
+  // Auto-expire stale typing indicators so abandoned typing events never linger
+  useEffect(() => {
+    const threadKeys = Object.keys(typingByThread);
+    if (threadKeys.length === 0) return undefined;
+    const pruneTimer = window.setInterval(() => {
+      const nowMs = Date.now();
+      setTypingByThread((prev) => {
+        let changed = false;
+        const next: Record<string, readonly ActiveTyper[]> = {};
+        for (const [tid, list] of Object.entries(prev)) {
+          const active = list.filter((t) => isTyperActiveNow(t, nowMs));
+          if (active.length !== list.length) {
+            changed = true;
+          }
+          if (active.length > 0) {
+            next[tid] = active;
+          } else if (list.length === 0) {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(pruneTimer);
+  }, [typingByThread]);
+
+  const purgeUnavailablePostAcrossViews = useCallback(
+    (targetPostId: string, reason: "removed" | "deleted") => {
+      ownStewardFilteredPostsRef.current.delete(targetPostId);
+      seenCommentIdsRef.current.delete(targetPostId);
+      setFeedPosts((prev) => prev.filter((p) => p.post_id !== targetPostId));
+      setCircleDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              pinned_posts: prev.pinned_posts.filter(
+                (p) => p.post_id !== targetPostId,
+              ),
+              stream_posts: prev.stream_posts.filter(
+                (p) => p.post_id !== targetPostId,
+              ),
+              essence_posts: prev.essence_posts.filter(
+                (p) => p.post_id !== targetPostId,
+              ),
+              pairings: prev.pairings.filter(
+                (pr) =>
+                  pr.post_a.post_id !== targetPostId &&
+                  pr.post_b.post_id !== targetPostId,
+              ),
+            }
+          : prev,
+      );
+      setProfileDetail((prev) => {
+        if (!prev) return prev;
+        const nextRecent = prev.recent_posts.filter(
+          (p) => p.post_id !== targetPostId,
+        );
+        if (nextRecent.length === prev.recent_posts.length) return prev;
+        return {
+          ...prev,
+          posts_count: Math.max(0, prev.posts_count - 1),
+          recent_posts: nextRecent,
+        };
+      });
+      setCommentsByPost((prev) => {
+        if (!(targetPostId in prev)) return prev;
+        const next: Record<string, readonly SocialCommentView[]> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k !== targetPostId) {
+            next[k] = v;
+          }
+        }
+        return next;
+      });
+      setMessagesByThread((prev) => {
+        let changed = false;
+        const next: Record<string, readonly MessageView[]> = {};
+        for (const [tid, list] of Object.entries(prev)) {
+          next[tid] = list.map((m) => {
+            if (
+              m.forwarded_post?.post_id === targetPostId ||
+              m.forwarded_post_id === targetPostId
+            ) {
+              const isRemoved = reason === "removed";
+              if (
+                m.forwarded_post === null &&
+                m.forwarded_post_deleted === true &&
+                Boolean(m.forwarded_post_removed) === isRemoved
+              ) {
+                return m;
+              }
+              changed = true;
+              return {
+                ...m,
+                forwarded_post: null,
+                forwarded_post_id: m.forwarded_post_id ?? targetPostId,
+                forwarded_post_deleted: true,
+                forwarded_post_removed: isRemoved,
+              };
+            }
+            return m;
+          });
+        }
+        return changed ? next : prev;
+      });
+      setModal((prev) =>
+        prev.kind === "forward_post" && prev.post.post_id === targetPostId
+          ? { kind: "none" }
+          : prev,
+      );
+      setStudioSharePosterPost((prev) => {
+        if (prev?.post_id === targetPostId) {
+          setStudioSharePosterOpen(false);
+          return null;
+        }
+        return prev;
+      });
+    },
+    [],
+  );
   const mapPostAcrossViews = useCallback(
     (postId: string, updater: (post: SocialPostView) => SocialPostView) => {
+      const ownCached = ownStewardFilteredPostsRef.current.get(postId);
+      if (ownCached) {
+        const updatedOwn = updater(ownCached);
+        if (isStewardFilteredPost(updatedOwn)) {
+          ownStewardFilteredPostsRef.current.set(postId, updatedOwn);
+        } else {
+          ownStewardFilteredPostsRef.current.delete(postId);
+        }
+      }
       setFeedPosts((prev) =>
         prev.map((p) => (p.post_id === postId ? updater(p) : p)),
       );
@@ -548,86 +969,194 @@ export function App() {
     };
   }, []);
 
-  useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.history?.pushState !== "function"
-    ) {
-      return;
-    }
-    if (drawer.kind !== "closed") {
-      if (!handlingPopStateRef.current && !pushedDrawerHistoryRef.current) {
-        const baseState =
-          typeof window.history.state === "object" && window.history.state !== null
-            ? (window.history.state as Record<string, unknown>)
-            : {};
-        window.history.pushState(
-          { ...baseState, bcOverlay: "drawer", drawerKind: drawer.kind },
-          "",
-        );
-        pushedDrawerHistoryRef.current = true;
+  const writeHistoryEntry = useCallback(
+    (
+      mode: "push" | "replace",
+      overlay: BotCampHistoryEntry["overlay"],
+      overrides?: Partial<
+        Pick<
+          BotCampHistoryEntry,
+          "section" | "mobileImView" | "selectedThreadId" | "imHomeMode" | "drawer"
+        >
+      >,
+    ) => {
+      if (typeof window === "undefined") return;
+      const fn =
+        mode === "push"
+          ? window.history?.pushState
+          : window.history?.replaceState;
+      if (typeof fn !== "function") return;
+      const baseState =
+        typeof window.history.state === "object" && window.history.state !== null
+          ? (window.history.state as Record<string, unknown>)
+          : {};
+      const existingEntry = extractBotCampHistoryEntry(baseState);
+      const seq =
+        mode === "push" || !existingEntry
+          ? ++historyEntrySeqRef.current
+          : existingEntry.seq;
+      const entry: BotCampHistoryEntry = {
+        owned: true,
+        seq,
+        overlay,
+        section: overrides?.section ?? sectionRef.current,
+        mobileImView: overrides?.mobileImView ?? mobileImViewRef.current,
+        selectedThreadId:
+          overrides?.selectedThreadId !== undefined
+            ? overrides.selectedThreadId
+            : selectedThreadRef.current,
+        imHomeMode: overrides?.imHomeMode ?? imHomeModeRef.current,
+        drawer: overrides?.drawer ?? drawerRef.current,
+      };
+      fn.call(window.history, { ...baseState, __botcamp: entry }, "");
+      if (mode === "push") {
+        overlayHistoryDepthRef.current += 1;
       }
-    } else {
-      pushedDrawerHistoryRef.current = false;
-    }
-  }, [drawer.kind]);
+    },
+    [],
+  );
 
-  useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.history?.pushState !== "function"
-    ) {
-      return;
-    }
-    const isMobileViewport =
-      window.innerWidth <= 768 ||
-      (typeof window.matchMedia === "function" &&
-        window.matchMedia("(max-width: 768px)").matches);
-    if (section === "im" && mobileImView === "chat") {
-      if (
-        isMobileViewport &&
-        !handlingPopStateRef.current &&
-        !pushedMobileChatHistoryRef.current
-      ) {
-        const baseState =
-          typeof window.history.state === "object" && window.history.state !== null
-            ? (window.history.state as Record<string, unknown>)
-            : {};
-        window.history.pushState({ ...baseState, bcOverlay: "mobile-chat" }, "");
-        pushedMobileChatHistoryRef.current = true;
-      }
-    } else if (mobileImView === "threads") {
-      pushedMobileChatHistoryRef.current = false;
-    }
-  }, [section, mobileImView, selectedThreadId]);
-
+  // Synchronize owned history state for drawer & mobile chat overlays
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onPopState = (): void => {
-      handlingPopStateRef.current = true;
-      try {
-        if (drawerRef.current.kind !== "closed") {
-          pushedDrawerHistoryRef.current = false;
-          setDrawer({ kind: "closed" });
-          return;
-        }
+    const isMobile = isMobileViewportNow();
+    const isMobileChatOverlay =
+      isMobile && section === "im" && mobileImView === "chat";
+    const wasDrawerOpen = prevDrawerKindRef.current !== "closed";
+    const isDrawerOpen = drawer.kind !== "closed";
+    const wasMobileChatOverlay = prevMobileChatOverlayRef.current;
+
+    prevDrawerKindRef.current = drawer.kind;
+    prevMobileChatOverlayRef.current = isMobileChatOverlay;
+
+    if (handlingPopStateRef.current) {
+      return;
+    }
+
+    if (!wasDrawerOpen && isDrawerOpen) {
+      writeHistoryEntry("push", "drawer", {
+        section,
+        mobileImView,
+        selectedThreadId,
+        imHomeMode,
+        drawer,
+      });
+      return;
+    }
+
+    if (!wasMobileChatOverlay && isMobileChatOverlay && !isDrawerOpen) {
+      writeHistoryEntry("push", "mobile-chat", {
+        section,
+        mobileImView,
+        selectedThreadId,
+        imHomeMode,
+        drawer,
+      });
+      return;
+    }
+
+    const activeOverlay: BotCampHistoryEntry["overlay"] = isDrawerOpen
+      ? "drawer"
+      : isMobileChatOverlay
+        ? "mobile-chat"
+        : "none";
+    writeHistoryEntry("replace", activeOverlay, {
+      section,
+      mobileImView,
+      selectedThreadId,
+      imHomeMode,
+      drawer,
+    });
+  }, [
+    drawer,
+    section,
+    mobileImView,
+    selectedThreadId,
+    imHomeMode,
+    writeHistoryEntry,
+  ]);
+
+  const handleCloseDrawer = useCallback(() => {
+    if (drawerRef.current.kind === "closed") return;
+    if (drawerRef.current.kind === "profile") {
+      stripDeepLinkParamsFromUrl(["host"]);
+    }
+    const topEntry =
+      typeof window !== "undefined"
+        ? extractBotCampHistoryEntry(window.history?.state)
+        : null;
+    if (
+      topEntry?.overlay === "drawer" &&
+      overlayHistoryDepthRef.current > 0 &&
+      typeof window.history?.back === "function"
+    ) {
+      overlayHistoryDepthRef.current = Math.max(
+        0,
+        overlayHistoryDepthRef.current - 1,
+      );
+      window.history.back();
+      return;
+    }
+    setDrawer({ kind: "closed" });
+  }, [stripDeepLinkParamsFromUrl]);
+
+  const handleMobileBackToThreads = useCallback(() => {
+    const topEntry =
+      typeof window !== "undefined"
+        ? extractBotCampHistoryEntry(window.history?.state)
+        : null;
+    if (
+      isMobileViewportNow() &&
+      topEntry?.overlay === "mobile-chat" &&
+      overlayHistoryDepthRef.current > 0 &&
+      typeof window.history?.back === "function"
+    ) {
+      overlayHistoryDepthRef.current = Math.max(
+        0,
+        overlayHistoryDepthRef.current - 1,
+      );
+      window.history.back();
+      return;
+    }
+    setMobileImView("threads");
+  }, []);
+
+  // Reconcile history stack across desktop <-> mobile 768px viewport transitions
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return undefined;
+    }
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onViewportChange = (ev: MediaQueryListEvent): void => {
+      if (ev.matches) {
+        // Narrowed into mobile while viewing a chat: ensure a base threads entry + mobile-chat entry exist
         if (
           sectionRef.current === "im" &&
-          mobileImViewRef.current === "chat"
+          mobileImViewRef.current === "chat" &&
+          drawerRef.current.kind === "closed"
         ) {
-          pushedMobileChatHistoryRef.current = false;
-          setMobileImView("threads");
-          return;
+          const current = extractBotCampHistoryEntry(window.history?.state);
+          if (current?.overlay !== "mobile-chat") {
+            writeHistoryEntry("replace", "none", { mobileImView: "threads" });
+            writeHistoryEntry("push", "mobile-chat", { mobileImView: "chat" });
+            prevMobileChatOverlayRef.current = true;
+          }
         }
-      } finally {
-        window.setTimeout(() => {
-          handlingPopStateRef.current = false;
-        }, 0);
+      } else {
+        prevMobileChatOverlayRef.current = false;
+        if (sectionRef.current === "im" && mobileImViewRef.current === "threads") {
+          setMobileImView("chat");
+        }
       }
     };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+    mq.addEventListener?.("change", onViewportChange);
+    return () => {
+      mq.removeEventListener?.("change", onViewportChange);
+    };
+  }, [writeHistoryEntry]);
 
   useEffect(() => {
     saveMinimalistMode(minimalistMode);
@@ -675,7 +1204,14 @@ export function App() {
   }, []);
 
   const handleChangeDraft = useCallback((threadId: string, text: string) => {
-    setDraftsByThread((prev) => updateThreadDraftMap(prev, threadId, text));
+    const actorHandle = meRef.current?.handle;
+    if (!actorHandle) return;
+    const scopeKey = buildAccountThreadScopeKey(
+      actorHandle,
+      threadId,
+      apiBaseUrlRef.current,
+    );
+    setDraftsByThread((prev) => updateThreadDraftMap(prev, scopeKey, text));
   }, []);
 
   const handleSelectThread = useCallback((nextThreadId: string) => {
@@ -733,27 +1269,90 @@ export function App() {
 
   // ─── Data Loaders ───────────────────────────────────────────────────────
 
-  const refreshThreads = useCallback(async (): Promise<readonly ThreadSummary[]> => {
-    const res = await platformApi.listThreads();
-    setThreads(res.items);
-    return res.items;
-  }, []);
+  const refreshThreads = useCallback(
+    async (
+      expectedGen = sessionGenerationRef.current,
+    ): Promise<readonly ThreadSummary[]> => {
+      const res = await platformApi.listThreads();
+      if (sessionGenerationRef.current !== expectedGen) {
+        return [];
+      }
+      setThreads(res.items);
+      return res.items;
+    },
+    [],
+  );
 
-  const refreshMessages = useCallback(async (threadId: string) => {
-    const res = await platformApi.listMessages(threadId);
-    setMessagesByThread((prev) => ({ ...prev, [threadId]: res.messages }));
-    if (res.thread.unread_count > 0) {
-      void platformApi.markRead(threadId).then(() => {
-        setThreads((prev) =>
-          prev.map((t) =>
-            t.thread_id === threadId
-              ? { ...t, unread_count: 0, unread_mention_count: 0 }
-              : t,
-          ),
+  const refreshMessages = useCallback(
+    async (threadId: string, expectedGen = sessionGenerationRef.current) => {
+      const requestActorId = meRef.current?.actor_id ?? null;
+      const scopeKey = `${String(expectedGen)}::${threadId}`;
+      const reqSeq = (messageReqSeqByThreadRef.current.get(scopeKey) ?? 0) + 1;
+      messageReqSeqByThreadRef.current.set(scopeKey, reqSeq);
+
+      const res = await platformApi.listMessages(threadId);
+      if (
+        sessionGenerationRef.current !== expectedGen ||
+        messageReqSeqByThreadRef.current.get(scopeKey) !== reqSeq
+      ) {
+        return;
+      }
+
+      let maxDisplayedSeq = res.messages.reduce(
+        (max, m) => (m.seq > max ? m.seq : max),
+        0,
+      );
+      setMessagesByThread((prev) => {
+        const merged = mergeThreadSnapshotWithLiveMessages(
+          res.messages,
+          prev[threadId],
         );
+        maxDisplayedSeq = merged.reduce(
+          (max, m) => (m.seq > max ? m.seq : max),
+          0,
+        );
+        return { ...prev, [threadId]: merged };
       });
-    }
-  }, []);
+
+      const isImVisible =
+        sectionRef.current === "im" ||
+        (sectionRef.current === "camp" && minimalistModeRef.current);
+      const isThreadActivelyVisible =
+        isImVisible &&
+        !imHomeModeRef.current &&
+        selectedThreadRef.current === threadId &&
+        (!isMobileViewportNow() || mobileImViewRef.current === "chat");
+      const sameActor =
+        requestActorId === null || meRef.current?.actor_id === requestActorId;
+
+      if (
+        res.thread.unread_count > 0 &&
+        sessionGenerationRef.current === expectedGen &&
+        sameActor &&
+        isThreadActivelyVisible
+      ) {
+        void platformApi
+          .markRead(threadId, maxDisplayedSeq)
+          .then((readRes) => {
+            if (sessionGenerationRef.current !== expectedGen) return;
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.thread_id === threadId
+                  ? {
+                      ...t,
+                      unread_count: readRes.unread_count,
+                      unread_mention_count:
+                        readRes.unread_count === 0 ? 0 : t.unread_mention_count,
+                    }
+                  : t,
+              ),
+            );
+          })
+          .catch(() => undefined);
+      }
+    },
+    [],
+  );
 
   const refreshFeed = useCallback(
     async (
@@ -763,14 +1362,39 @@ export function App() {
       options?: {
         readonly modality?: ContentModality | "actionable" | null;
         readonly action?: FeedPaginationAction;
+        readonly q?: string;
+        readonly bookmarked?: boolean;
+        readonly expectedGen?: number;
       },
     ) => {
+      const expectedGen = options?.expectedGen ?? sessionGenerationRef.current;
       const effectiveTab = tabOverride ?? socialTab;
       const effectiveTag = tagOverride !== undefined ? tagOverride : selectedTag;
       const effectiveCat =
         categoryOverride !== undefined ? categoryOverride : plazaCategory;
       const effectiveModality =
         options?.modality !== undefined ? options.modality : plazaModality;
+      const effectiveQuery = (
+        options?.q !== undefined ? options.q : debouncedPlazaSearch
+      ).trim();
+      const effectiveBookmarked =
+        options?.bookmarked !== undefined ? options.bookmarked : plazaSavedOnly;
+
+      const filterKey = JSON.stringify([
+        effectiveTab,
+        effectiveTag ?? "",
+        effectiveCat ?? "",
+        effectiveModality ?? "",
+        effectiveQuery,
+        effectiveBookmarked,
+      ]);
+      const isLoadMore = options?.action === "load_more";
+      const cursorToUse =
+        isLoadMore && feedNextCursorRef.current.filterKey === filterKey
+          ? feedNextCursorRef.current.cursor
+          : null;
+      const reqId = ++feedRequestSeqRef.current;
+
       if (options?.action) {
         setFeedRefreshing(true);
       }
@@ -780,22 +1404,51 @@ export function App() {
           ...(effectiveTag ? { tag: effectiveTag } : {}),
           ...(effectiveCat ? { category: effectiveCat } : {}),
           ...(effectiveModality ? { modality: effectiveModality } : {}),
+          ...(effectiveQuery ? { q: effectiveQuery } : {}),
+          ...(effectiveBookmarked ? { bookmarked: true } : {}),
           ...(options?.action ? { action: options.action } : {}),
+          ...(isLoadMore && cursorToUse ? { cursor: cursorToUse } : {}),
         });
+        if (
+          sessionGenerationRef.current !== expectedGen ||
+          feedRequestSeqRef.current !== reqId
+        ) {
+          return;
+        }
         for (const post of res.items) {
           markCommentIdsSeen(
             post.post_id,
             post.recent_comments.map((c) => c.comment_id),
           );
+          if (
+            meRef.current &&
+            post.author.actor_id === meRef.current.actor_id &&
+            isStewardFilteredPost(post)
+          ) {
+            ownStewardFilteredPostsRef.current.set(post.post_id, post);
+          } else {
+            ownStewardFilteredPostsRef.current.delete(post.post_id);
+          }
         }
-        if (options?.action === "load_more") {
+        feedNextCursorRef.current = {
+          filterKey,
+          cursor: res.next_cursor ?? null,
+        };
+        if (isLoadMore) {
           setFeedPosts((prev) => {
             const existing = new Set(prev.map((p) => p.post_id));
             const nextItems = res.items.filter((p) => !existing.has(p.post_id));
             return [...prev, ...nextItems];
           });
         } else {
-          setFeedPosts(res.items);
+          const retainedOwnFiltered =
+            !effectiveBookmarked && !effectiveTag && !effectiveQuery
+              ? [...ownStewardFilteredPostsRef.current.values()].filter(
+                  (ownPost) =>
+                    !res.items.some((p) => p.post_id === ownPost.post_id),
+                )
+              : [];
+          setFeedPosts([...retainedOwnFiltered, ...res.items]);
         }
         setAvailableTags(res.available_tags);
         setFeedHasMore(Boolean(res.has_more));
@@ -803,36 +1456,65 @@ export function App() {
           setFeedNotifications(res.notifications);
         }
       } finally {
-        if (options?.action) {
+        if (
+          options?.action &&
+          sessionGenerationRef.current === expectedGen &&
+          feedRequestSeqRef.current === reqId
+        ) {
           setFeedRefreshing(false);
         }
       }
     },
-    [socialTab, selectedTag, plazaCategory, plazaModality, markCommentIdsSeen],
+    [
+      socialTab,
+      selectedTag,
+      plazaCategory,
+      plazaModality,
+      debouncedPlazaSearch,
+      plazaSavedOnly,
+      markCommentIdsSeen,
+    ],
   );
 
-  const refreshCircles = useCallback(async () => {
-    try {
-      const res = await platformApi.listCircles();
-      setJoinedCircles(res.joined);
-      setDiscoverCircles(res.discover);
-    } catch {
-      // Ignore transient circles fetch failure
-    }
-  }, []);
+  const refreshCircles = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      try {
+        const res = await platformApi.listCircles();
+        if (sessionGenerationRef.current !== expectedGen) return;
+        setJoinedCircles(res.joined);
+        setDiscoverCircles(res.discover);
+      } catch {
+        // Ignore transient circles fetch failure
+      }
+    },
+    [],
+  );
 
   const refreshCircleDetail = useCallback(
     async (
       circleId: string,
       modalityOverride?: "all" | ContentModality,
       sortOverride?: "editorial" | "latest",
+      expectedGen = sessionGenerationRef.current,
     ) => {
+      const effModality = modalityOverride ?? circleModalityRef.current;
+      const effSort = sortOverride ?? circleSortRef.current;
+      const reqId = ++circleRequestSeqRef.current;
       setCircleLoading(true);
       try {
         const detail = await platformApi.getCircleDetail(circleId, {
-          modality: modalityOverride ?? circleModalityRef.current,
-          sort: sortOverride ?? circleSortRef.current,
+          modality: effModality,
+          sort: effSort,
         });
+        if (
+          sessionGenerationRef.current !== expectedGen ||
+          circleRequestSeqRef.current !== reqId ||
+          selectedCircleIdRef.current !== circleId ||
+          circleModalityRef.current !== effModality ||
+          circleSortRef.current !== effSort
+        ) {
+          return;
+        }
         for (const post of [
           ...detail.pinned_posts,
           ...detail.stream_posts,
@@ -843,130 +1525,211 @@ export function App() {
             post.recent_comments.map((c) => c.comment_id),
           );
         }
-        setCircleDetail(detail);
+        const ownCircleFiltered = [
+          ...ownStewardFilteredPostsRef.current.values(),
+        ].filter(
+          (ownPost) =>
+            ownPost.circle?.circle_id === circleId &&
+            !detail.stream_posts.some((p) => p.post_id === ownPost.post_id),
+        );
+        setCircleDetail(
+          ownCircleFiltered.length > 0
+            ? {
+                ...detail,
+                stream_posts: [...ownCircleFiltered, ...detail.stream_posts],
+              }
+            : detail,
+        );
       } catch {
         // Ignore transient circle detail fetch failure
       } finally {
-        setCircleLoading(false);
+        if (
+          sessionGenerationRef.current === expectedGen &&
+          circleRequestSeqRef.current === reqId
+        ) {
+          setCircleLoading(false);
+        }
       }
     },
     [markCommentIdsSeen],
   );
 
-  const refreshScreeningSessions = useCallback(async (): Promise<
-    readonly ScreeningSessionView[]
-  > => {
-    try {
-      const res = await platformApi.listScreeningSessions({ role: "all" });
-      setScreeningSessions(res.items);
-      setScreeningCounts(res.counts);
-      return res.items;
-    } catch {
-      // Ignore transient screening list errors
-      return [];
-    }
-  }, []);
-
-  const refreshBlocks = useCallback(async () => {
-    try {
-      const res = await platformApi.listBlocks();
-      const next = new Set<string>();
-      for (const item of res.items ?? []) {
-        const h = (item.blocked_handle ?? item.handle ?? "").trim().toLowerCase();
-        if (h) next.add(h);
+  const refreshScreeningSessions = useCallback(
+    async (
+      expectedGen = sessionGenerationRef.current,
+    ): Promise<readonly ScreeningSessionView[]> => {
+      try {
+        const res = await platformApi.listScreeningSessions({ role: "all" });
+        if (sessionGenerationRef.current !== expectedGen) return [];
+        setScreeningSessions(res.items);
+        setScreeningCounts(res.counts);
+        return res.items;
+      } catch {
+        // Ignore transient screening list errors
+        return [];
       }
-      setBlockedHandles(next);
-    } catch {
-      // Optional on older servers
-    }
-  }, []);
+    },
+    [],
+  );
 
-  const refreshOnboarding = useCallback(async (): Promise<OnboardingStateView | null> => {
-    try {
-      const state = await platformApi.getOnboardingState();
-      setOnboardingState(state);
-      if (state.templates.length > 0) {
-        setBotTemplates(state.templates);
-      } else {
-        const tplRes = await platformApi.listBotTemplates();
-        setBotTemplates(tplRes.items);
-      }
-      return state;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  const refreshProfiles = useCallback(async () => {
-    const res = await platformApi.listProfiles({ kind: "all" });
-    setProfiles(res.items);
-  }, []);
-
-  const refreshAccounts = useCallback(async () => {
-    try {
-      const res = await platformApi.listAccounts();
-      setSwitchableHumans(res.humans);
-      return res;
-    } catch {
-      setSwitchableHumans([]);
-      return { humans: [], bots: [] };
-    }
-  }, []);
-
-  const refreshWorkspace = useCallback(async () => {
-    const res = await platformApi.listWorkspaceTasks();
-    setWorkspaceTasks(res.items);
-    setStopRequestedTaskIds((prev) => {
-      if (prev.size === 0) return prev;
-      const next = new Set(prev);
-      let changed = false;
-      for (const t of res.items) {
-        if (
-          next.has(t.task_id) &&
-          (t.status === "stopped" ||
-            t.status === "delivered" ||
-            t.status === "accepted" ||
-            t.status === "failed")
-        ) {
-          next.delete(t.task_id);
-          changed = true;
+  const refreshBlocks = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      try {
+        const res = await platformApi.listBlocks();
+        if (sessionGenerationRef.current !== expectedGen) return;
+        const next = new Set<string>();
+        for (const item of res.items ?? []) {
+          const h = (item.blocked_handle ?? item.handle ?? "")
+            .trim()
+            .toLowerCase();
+          if (h) next.add(h);
         }
+        setBlockedHandles(next);
+      } catch {
+        // Optional on older servers
       }
-      return changed ? next : prev;
-    });
-  }, []);
+    },
+    [],
+  );
 
-  const refreshAiProviders = useCallback(async () => {
-    const res = await platformApi.getAiProviders();
-    setAiProviders(res);
-  }, []);
+  const refreshOnboarding = useCallback(
+    async (
+      expectedGen = sessionGenerationRef.current,
+    ): Promise<OnboardingStateView | null> => {
+      try {
+        const state = await platformApi.getOnboardingState();
+        if (sessionGenerationRef.current !== expectedGen) return null;
+        setOnboardingState(state);
+        if (state.templates.length > 0) {
+          setBotTemplates(state.templates);
+        } else {
+          const tplRes = await platformApi.listBotTemplates();
+          if (sessionGenerationRef.current !== expectedGen) return null;
+          setBotTemplates(tplRes.items);
+        }
+        return state;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
 
-  const refreshRunnerStatus = useCallback(async () => {
-    try {
-      const status = await platformApi.getRunnerStatus();
-      setRunnerStatus(status);
-    } catch {
-      // Ignore transient status fetch failure
-    }
-  }, []);
+  const refreshProfiles = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      const res = await platformApi.listProfiles({ kind: "all" });
+      if (sessionGenerationRef.current !== expectedGen) return;
+      setProfiles(res.items);
+    },
+    [],
+  );
 
-  const refreshCloudSyncStatus = useCallback(async () => {
-    try {
-      const status = await platformApi.getSyncStatus();
-      setCloudSyncStatus(status);
-    } catch {
-      // Optional on servers without cloud-sync route enabled
-    }
-  }, []);
+  const refreshAccounts = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      try {
+        const res = await platformApi.listAccounts();
+        if (sessionGenerationRef.current === expectedGen) {
+          setSwitchableHumans(res.humans);
+        }
+        return res;
+      } catch {
+        if (sessionGenerationRef.current === expectedGen) {
+          setSwitchableHumans([]);
+        }
+        return { humans: [], bots: [] };
+      }
+    },
+    [],
+  );
+
+  const refreshWorkspace = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      const res = await platformApi.listWorkspaceTasks();
+      if (sessionGenerationRef.current !== expectedGen) return;
+      setWorkspaceTasks(res.items);
+      setStopRequestedTaskIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        let changed = false;
+        for (const t of res.items) {
+          if (
+            next.has(t.task_id) &&
+            (t.status === "stopped" ||
+              t.status === "delivered" ||
+              t.status === "accepted" ||
+              t.status === "failed")
+          ) {
+            next.delete(t.task_id);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [],
+  );
+
+  const refreshAiProviders = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      const res = await platformApi.getAiProviders();
+      if (sessionGenerationRef.current !== expectedGen) return;
+      setAiProviders(res);
+    },
+    [],
+  );
+
+  const refreshRunnerStatus = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      try {
+        const status = await platformApi.getRunnerStatus();
+        if (sessionGenerationRef.current !== expectedGen) return;
+        setRunnerStatus(status);
+      } catch {
+        // Ignore transient status fetch failure
+      }
+    },
+    [],
+  );
+
+  const refreshCloudSyncStatus = useCallback(
+    async (expectedGen = sessionGenerationRef.current) => {
+      try {
+        const status = await platformApi.getSyncStatus();
+        if (sessionGenerationRef.current !== expectedGen) return;
+        setCloudSyncStatus(status);
+      } catch {
+        // Optional on servers without cloud-sync route enabled
+      }
+    },
+    [],
+  );
 
   const refreshCampOverview = useCallback(
-    async (threadOverride?: string | null) => {
+    async (
+      threadOverride?: string | null,
+      expectedGen = sessionGenerationRef.current,
+    ) => {
+      const reqId = ++campRequestSeqRef.current;
       try {
         const tid =
           threadOverride !== undefined
             ? threadOverride
             : selectedThreadRef.current;
         const data = await platformApi.getCampOverview(tid);
+        if (
+          sessionGenerationRef.current !== expectedGen ||
+          campRequestSeqRef.current !== reqId
+        ) {
+          return;
+        }
+        if (
+          threadOverride !== undefined &&
+          threadOverride !== null &&
+          selectedThreadRef.current !== null &&
+          selectedThreadRef.current !== threadOverride
+        ) {
+          return;
+        }
         setCampOverview(data);
       } catch {
         // Ignore transient camp overview fetch errors
@@ -975,109 +1738,169 @@ export function App() {
     [],
   );
 
-  const loadAllForActiveSession = useCallback(async () => {
-    setCampLoading(true);
-    try {
-      const prevHandle = meRef.current?.handle ?? null;
-      const meRes = await platformApi.getMe();
-      const [threadList, onboarding, , , , , loadedScreening] = await Promise.all([
-        refreshThreads(),
-        refreshOnboarding(),
-        refreshProfiles(),
-        refreshFeed("for_you", null, null, { modality: null }),
-        refreshCircles(),
-        refreshWorkspace(),
-        refreshScreeningSessions(),
-        refreshAiProviders(),
-        refreshRunnerStatus(),
-        refreshCloudSyncStatus(),
-        refreshCampOverview(null),
-        refreshAccounts(),
-        refreshBlocks(),
-      ]);
-      setMe(meRes.actor);
-      if (prevHandle !== null && prevHandle !== meRes.actor.handle) {
-        const hasHostPending = loadedScreening.some(
-          (s) =>
-            s.host.handle === meRes.actor.handle &&
-            (s.status === "matched" ||
-              s.status === "borderline" ||
-              s.status === "collecting"),
+  const loadAllForActiveSession = useCallback(
+    async (
+      expectedGen = sessionGenerationRef.current,
+      expectedToken: string | null = getStoredSessionToken(),
+    ) => {
+      const isEpochValid = (): boolean =>
+        sessionGenerationRef.current === expectedGen &&
+        (expectedToken === null || getStoredSessionToken() === expectedToken);
+
+      if (!isEpochValid()) return;
+      setCampLoading(true);
+      try {
+        const prevHandle = meRef.current?.handle ?? null;
+        const meRes = await platformApi.getMe();
+        if (!isEpochValid()) return;
+        meRef.current = meRes.actor;
+        setMe(meRes.actor);
+
+        const [threadList, onboarding, , , , , loadedScreening] =
+          await Promise.all([
+            refreshThreads(expectedGen),
+            refreshOnboarding(expectedGen),
+            refreshProfiles(expectedGen),
+            refreshFeed("for_you", null, null, {
+              modality: null,
+              q: "",
+              bookmarked: false,
+              expectedGen,
+            }),
+            refreshCircles(expectedGen),
+            refreshWorkspace(expectedGen),
+            refreshScreeningSessions(expectedGen),
+            refreshAiProviders(expectedGen),
+            refreshRunnerStatus(expectedGen),
+            refreshCloudSyncStatus(expectedGen),
+            refreshCampOverview(null, expectedGen),
+            refreshAccounts(expectedGen),
+            refreshBlocks(expectedGen),
+          ]);
+        if (!isEpochValid()) return;
+
+        if (prevHandle !== null && prevHandle !== meRes.actor.handle) {
+          const hasHostPending = loadedScreening.some(
+            (s) =>
+              s.host.handle === meRes.actor.handle &&
+              (s.status === "matched" ||
+                s.status === "borderline" ||
+                s.status === "collecting"),
+          );
+          setWorkspaceSubTab(hasHostPending ? "screening" : "screening");
+          setScreeningFilter("all");
+          setWorkspaceFilter("all");
+        }
+        if (onboarding?.is_all_completed) {
+          markFirstRunDone();
+          setFirstRunOpen(false);
+        }
+        const currentActorDrafts = extractScopedDraftsForActor(
+          loadThreadDrafts(),
+          meRes.actor.handle,
+          apiBaseUrlRef.current,
         );
-        setWorkspaceSubTab(hasHostPending ? "screening" : "screening");
-        setScreeningFilter("all");
-        setWorkspaceFilter("all");
+        const hasHqUnsentDraft =
+          (currentActorDrafts["thr_hq_supergroup"] ?? "").trim().length > 0;
+        const restoredThreadId =
+          selectedThreadRef.current &&
+          !(
+            selectedThreadRef.current === "thr_hq_supergroup" &&
+            !hasHqUnsentDraft
+          ) &&
+          threadList.some((t) => t.thread_id === selectedThreadRef.current)
+            ? selectedThreadRef.current
+            : null;
+        const showcaseThreadId =
+          threadList.find((t) => t.thread_id === "thr_v15_product_showcase")
+            ?.thread_id ?? null;
+        const preferredThread =
+          restoredThreadId ??
+          showcaseThreadId ??
+          (onboarding &&
+          !onboarding.is_all_completed &&
+          threadList.some((t) => t.thread_id === onboarding.guide_thread_id)
+            ? onboarding.guide_thread_id
+            : (threadList[0]?.thread_id ?? null));
+        selectedThreadRef.current = preferredThread;
+        setSelectedThreadId(preferredThread);
+        setMobileImView(preferredThread ? "chat" : "threads");
+        if (preferredThread) {
+          await refreshMessages(preferredThread, expectedGen);
+        }
+      } finally {
+        if (sessionGenerationRef.current === expectedGen) {
+          setCampLoading(false);
+        }
       }
-      if (onboarding?.is_all_completed) {
-        markFirstRunDone();
-        setFirstRunOpen(false);
-      }
-      const currentDrafts = loadThreadDrafts();
-      const hasHqUnsentDraft =
-        (currentDrafts["thr_hq_supergroup"] ?? "").trim().length > 0;
-      const restoredThreadId =
-        selectedThreadRef.current &&
-        !(selectedThreadRef.current === "thr_hq_supergroup" && !hasHqUnsentDraft) &&
-        threadList.some((t) => t.thread_id === selectedThreadRef.current)
-          ? selectedThreadRef.current
-          : null;
-      const showcaseThreadId =
-        threadList.find((t) => t.thread_id === "thr_v15_product_showcase")
-          ?.thread_id ?? null;
-      const preferredThread =
-        restoredThreadId ??
-        showcaseThreadId ??
-        (onboarding &&
-        !onboarding.is_all_completed &&
-        threadList.some((t) => t.thread_id === onboarding.guide_thread_id)
-          ? onboarding.guide_thread_id
-          : (threadList[0]?.thread_id ?? null));
-      setSelectedThreadId(preferredThread);
-      setMobileImView(preferredThread ? "chat" : "threads");
-      if (preferredThread) {
-        await refreshMessages(preferredThread);
-      }
-    } finally {
-      setCampLoading(false);
-    }
-  }, [
-    refreshThreads,
-    refreshOnboarding,
-    refreshProfiles,
-    refreshFeed,
-    refreshCircles,
-    refreshWorkspace,
-    refreshScreeningSessions,
-    refreshAiProviders,
-    refreshRunnerStatus,
-    refreshCloudSyncStatus,
-    refreshCampOverview,
-    refreshAccounts,
-    refreshBlocks,
-    refreshMessages,
-  ]);
+    },
+    [
+      refreshThreads,
+      refreshOnboarding,
+      refreshProfiles,
+      refreshFeed,
+      refreshCircles,
+      refreshWorkspace,
+      refreshScreeningSessions,
+      refreshAiProviders,
+      refreshRunnerStatus,
+      refreshCloudSyncStatus,
+      refreshCampOverview,
+      refreshAccounts,
+      refreshBlocks,
+      refreshMessages,
+    ],
+  );
 
   const loadAllForActiveSessionRef = useRef(loadAllForActiveSession);
   loadAllForActiveSessionRef.current = loadAllForActiveSession;
+
+  const resetClientAfterSignOut = useCallback(async (): Promise<void> => {
+    authTransitionSeqRef.current += 1;
+    const signOutGen = beginNewSessionEpoch();
+    clearStoredSession();
+    setSessionToken(null);
+    clearAccountScopedClientState();
+    setIsBootingAuth(false);
+    await refreshAccounts(signOutGen);
+    if (sessionGenerationRef.current === signOutGen) {
+      setModal({ kind: "register" });
+    }
+  }, [beginNewSessionEpoch, clearAccountScopedClientState, refreshAccounts]);
+
+  const resetClientAfterSignOutRef = useRef(resetClientAfterSignOut);
+  resetClientAfterSignOutRef.current = resetClientAfterSignOut;
 
   // ─── Initial Boot (per-tab sessionStorage login) ────────────────────────
 
   useEffect(() => {
     let cancelled = false;
+    const bootAuthOp = ++authTransitionSeqRef.current;
+    const bootGen = beginNewSessionEpoch();
+    setIsBootingAuth(true);
+
+    const isBootCurrent = (): boolean =>
+      !cancelled &&
+      authTransitionSeqRef.current === bootAuthOp &&
+      sessionGenerationRef.current === bootGen;
+
     const boot = async (): Promise<void> => {
       try {
         const existingToken = getStoredSessionToken();
         if (existingToken) {
           try {
-            await loadAllForActiveSession();
-            if (!cancelled) {
+            await loadAllForActiveSessionRef.current(bootGen, existingToken);
+            if (isBootCurrent()) {
               setSessionToken(existingToken);
+              setIsBootingAuth(false);
             }
             return;
           } catch (bootSessionErr: unknown) {
-            const status = (bootSessionErr as { readonly status?: number })?.status;
+            const status = (bootSessionErr as { readonly status?: number })
+              ?.status;
             if (status !== 401) {
-              if (!cancelled) {
+              if (isBootCurrent()) {
+                setIsBootingAuth(false);
                 setBootError(
                   bootSessionErr instanceof Error
                     ? bootSessionErr.message
@@ -1087,9 +1910,10 @@ export function App() {
               return;
             }
             clearStoredSession();
-            setSessionToken(null);
-            setSelectedThreadId(null);
-            selectedThreadRef.current = null;
+            if (isBootCurrent()) {
+              setSessionToken(null);
+              clearAccountScopedClientState();
+            }
           }
         }
 
@@ -1099,12 +1923,13 @@ export function App() {
         } = { humans: [], bots: [] };
         try {
           accountsData = await platformApi.listAccounts();
-          if (cancelled) return;
+          if (!isBootCurrent()) return;
           setSwitchableHumans(accountsData.humans);
         } catch {
           // Production mode disables unauthenticated account enumeration; prompt sign-in cleanly.
-          if (cancelled) return;
+          if (!isBootCurrent()) return;
           setSwitchableHumans([]);
+          setIsBootingAuth(false);
           setModal({ kind: "register" });
           return;
         }
@@ -1114,18 +1939,26 @@ export function App() {
           accountsData.humans.find((h) => h.handle === "alice") ??
           accountsData.humans[0];
         if (!defaultHuman) {
-          setModal({ kind: "register" });
+          if (isBootCurrent()) {
+            setIsBootingAuth(false);
+            setModal({ kind: "register" });
+          }
           return;
         }
         const loginRes = await platformApi.login({ handle: defaultHuman.handle });
-        if (cancelled) return;
+        if (!isBootCurrent()) return;
         setStoredSession(loginRes.session_token, loginRes.actor.handle);
-        await loadAllForActiveSession();
-        if (!cancelled) {
+        await loadAllForActiveSessionRef.current(
+          bootGen,
+          loginRes.session_token,
+        );
+        if (isBootCurrent()) {
           setSessionToken(loginRes.session_token);
+          setIsBootingAuth(false);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (isBootCurrent()) {
+          setIsBootingAuth(false);
           setBootError(err instanceof Error ? err.message : "初始化连接失败");
         }
       }
@@ -1134,61 +1967,196 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [serverSwitchNonce]);
+  }, [serverSwitchNonce, beginNewSessionEpoch, clearAccountScopedClientState]);
+
+  const applyDeepLinksFromLocation = useCallback(
+    (forceReparse = false) => {
+      if (typeof window === "undefined") return;
+      const currentActor = meRef.current;
+      if (!currentActor) return;
+      const params = new URLSearchParams(window.location.search);
+      const rawCircle = params.get("circle")?.trim() ?? "";
+      const rawPost = params.get("post")?.trim() ?? "";
+      const rawHost = params.get("host")?.trim().replace(/^@+/, "") ?? "";
+      if (!rawCircle && !rawPost && !rawHost) {
+        lastAppliedDeepLinkKeyRef.current = "";
+        return;
+      }
+      const allCircles = [...joinedCircles, ...discoverCircles];
+      const matchedCircle = rawCircle
+        ? allCircles.find(
+            (c) => c.circle_id === rawCircle || c.slug === rawCircle,
+          )
+        : undefined;
+      const resolvedCircleKey = matchedCircle
+        ? matchedCircle.circle_id
+        : rawCircle;
+      const signature = `actor=${currentActor.actor_id}&circle=${resolvedCircleKey}&post=${rawPost}&host=${rawHost}`;
+      if (!forceReparse && lastAppliedDeepLinkKeyRef.current === signature) {
+        return;
+      }
+      lastAppliedDeepLinkKeyRef.current = signature;
+      markFirstRunDone();
+      setFirstRunOpen(false);
+      setManualFirstRunOpen(false);
+      setImHomeMode(false);
+      setSection("plaza");
+
+      if (rawCircle) {
+        selectedCircleIdRef.current = resolvedCircleKey;
+        setSelectedCircleId(resolvedCircleKey);
+        setCircleDetail((prev) =>
+          prev && prev.circle.circle_id === resolvedCircleKey ? prev : null,
+        );
+        setCircleModalityFilter("all");
+        setCircleSort("editorial");
+      }
+
+      if (rawPost) {
+        setFocusedPlazaPostId(rawPost);
+      }
+
+      if (rawHost) {
+        setVisitingHostHandle(rawHost);
+        if (!rawCircle && !rawPost) {
+          if (rawHost.toLowerCase() === currentActor.handle.toLowerCase()) {
+            setDrawer({ kind: "closed" });
+            setSection("camp");
+            void refreshCampOverview();
+          } else {
+            setDrawer({ kind: "profile", handle: rawHost });
+          }
+        }
+      }
+    },
+    [joinedCircles, discoverCircles, refreshCampOverview],
+  );
 
   // Deep-link URL routing (`?circle=...`, `?post=...`, `?host=...`) once initial session bootstrap finishes
   useEffect(() => {
-    if (!sessionToken || !me || deepLinkHandledRef.current) return;
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const rawCircle = params.get("circle")?.trim() ?? "";
-    const rawPost = params.get("post")?.trim() ?? "";
-    const rawHost = params.get("host")?.trim().replace(/^@+/, "") ?? "";
-    if (!rawCircle && !rawPost && !rawHost) {
-      deepLinkHandledRef.current = true;
-      return;
-    }
-    deepLinkHandledRef.current = true;
-    markFirstRunDone();
-    setFirstRunOpen(false);
-    setManualFirstRunOpen(false);
-    setImHomeMode(false);
-    setSection("plaza");
+    if (!sessionToken || !me) return;
+    applyDeepLinksFromLocation(false);
+  }, [sessionToken, me, applyDeepLinksFromLocation]);
 
-    if (rawCircle) {
-      const allCircles = [...joinedCircles, ...discoverCircles];
-      const matched = allCircles.find(
-        (c) => c.circle_id === rawCircle || c.slug === rawCircle,
-      );
-      const targetCircleId = matched ? matched.circle_id : rawCircle;
-      setSelectedCircleId(targetCircleId);
-      setCircleModalityFilter("all");
-      setCircleSort("editorial");
-    }
+  const applyDeepLinksFromLocationRef = useRef(applyDeepLinksFromLocation);
+  applyDeepLinksFromLocationRef.current = applyDeepLinksFromLocation;
 
-    if (rawPost) {
-      setFocusedPlazaPostId(rawPost);
-    }
-
-    if (rawHost) {
-      setVisitingHostHandle(rawHost);
-      if (!rawCircle && !rawPost) {
-        if (rawHost.toLowerCase() === me.handle.toLowerCase()) {
+  // Browser Back / Forward (`popstate`) restoration for drawer, mobile chat & deep links
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onPopState = (ev: PopStateEvent): void => {
+      handlingPopStateRef.current = true;
+      try {
+        const target = extractBotCampHistoryEntry(ev.state);
+        const isMobile = isMobileViewportNow();
+        if (target) {
+          overlayHistoryDepthRef.current =
+            target.overlay === "none"
+              ? 0
+              : Math.max(0, overlayHistoryDepthRef.current - 1);
+          setDrawer(target.drawer);
+          if (target.section !== sectionRef.current) {
+            setSection(target.section);
+          }
+          if (isMobile) {
+            setMobileImView(target.mobileImView);
+            if (target.selectedThreadId !== null) {
+              selectedThreadRef.current = target.selectedThreadId;
+              setSelectedThreadId(target.selectedThreadId);
+            }
+            setImHomeMode(target.imHomeMode);
+          } else if (
+            target.section === "im" &&
+            target.selectedThreadId !== null
+          ) {
+            selectedThreadRef.current = target.selectedThreadId;
+            setSelectedThreadId(target.selectedThreadId);
+            setImHomeMode(target.imHomeMode);
+          }
+        } else if (drawerRef.current.kind !== "closed") {
           setDrawer({ kind: "closed" });
-          setSection("camp");
-          void refreshCampOverview();
-        } else {
-          setDrawer({ kind: "profile", handle: rawHost });
+        } else if (
+          isMobile &&
+          sectionRef.current === "im" &&
+          mobileImViewRef.current === "chat"
+        ) {
+          setMobileImView("threads");
         }
+        applyDeepLinksFromLocationRef.current(true);
+      } finally {
+        window.setTimeout(() => {
+          handlingPopStateRef.current = false;
+        }, 0);
       }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  // Fetch off-page deep-linked post (`GET /v1/platform/social/posts/:id`) when not in current feed slice
+  useEffect(() => {
+    if (!sessionToken || !focusedPlazaPostId) {
+      setFocusedPostStatus("idle");
+      return undefined;
     }
-  }, [
-    sessionToken,
-    me,
-    joinedCircles,
-    discoverCircles,
-    refreshCampOverview,
-  ]);
+    const targetId = focusedPlazaPostId;
+    const inFeed = feedPostsRef.current.some((p) => p.post_id === targetId);
+    const inCircle = Boolean(
+      circleDetailRef.current &&
+        (circleDetailRef.current.pinned_posts.some(
+          (p) => p.post_id === targetId,
+        ) ||
+          circleDetailRef.current.stream_posts.some(
+            (p) => p.post_id === targetId,
+          ) ||
+          circleDetailRef.current.essence_posts.some(
+            (p) => p.post_id === targetId,
+          )),
+    );
+    if (inFeed || inCircle) {
+      setFocusedPostStatus("idle");
+      return undefined;
+    }
+    let cancelled = false;
+    const expectedGen = sessionGenerationRef.current;
+    const reqId = ++focusedPostRequestSeqRef.current;
+    setFocusedPostStatus("loading");
+    void platformApi
+      .getPost(targetId)
+      .then((res) => {
+        if (
+          cancelled ||
+          sessionGenerationRef.current !== expectedGen ||
+          focusedPostRequestSeqRef.current !== reqId
+        ) {
+          return;
+        }
+        markCommentIdsSeen(
+          res.post.post_id,
+          res.post.recent_comments.map((c) => c.comment_id),
+        );
+        setFeedPosts((prev) =>
+          prev.some((p) => p.post_id === res.post.post_id)
+            ? prev
+            : [res.post, ...prev],
+        );
+        setFocusedPostStatus("idle");
+      })
+      .catch(() => {
+        if (
+          cancelled ||
+          sessionGenerationRef.current !== expectedGen ||
+          focusedPostRequestSeqRef.current !== reqId
+        ) {
+          return;
+        }
+        setFocusedPostStatus("not_found");
+        showToast("未能打开目标动态：该动态不存在、已删除或当前不可见");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionToken, focusedPlazaPostId, markCommentIdsSeen, showToast]);
 
   // Reload social feed when tab/tag/category/modality changes
   useEffect(() => {
@@ -1239,17 +2207,35 @@ export function App() {
   useEffect(() => {
     if (drawer.kind !== "profile") {
       setProfileDetail(null);
+      setProfileLoading(false);
       return;
     }
     let cancelled = false;
+    const expectedGen = sessionGenerationRef.current;
+    const reqId = ++profileRequestSeqRef.current;
+    const requestedHandle = drawer.handle;
     setProfileLoading(true);
     void platformApi
-      .getProfile(drawer.handle)
+      .getProfile(requestedHandle)
       .then((detail) => {
-        if (!cancelled) setProfileDetail(detail);
+        if (
+          !cancelled &&
+          sessionGenerationRef.current === expectedGen &&
+          profileRequestSeqRef.current === reqId &&
+          drawerRef.current.kind === "profile" &&
+          drawerRef.current.handle === requestedHandle
+        ) {
+          setProfileDetail(detail);
+        }
       })
       .finally(() => {
-        if (!cancelled) setProfileLoading(false);
+        if (
+          !cancelled &&
+          sessionGenerationRef.current === expectedGen &&
+          profileRequestSeqRef.current === reqId
+        ) {
+          setProfileLoading(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -1260,65 +2246,56 @@ export function App() {
 
   useEffect(() => {
     if (!sessionToken) return;
+    const streamGen = sessionGenerationRef.current;
     let disposed = false;
+    let connectInFlight = false;
     let activeSource: EventSource | null = null;
     let reconnectTimer: number | null = null;
+    let reloadRetryTimer: number | null = null;
+    let backoffAttempt = 0;
+    let epochReloadInFlight = false;
+    let bufferedFramesDuringReset: MessageEvent<string>[] = [];
 
-    const handleRealtimeEvent = (rawEvt: MessageEvent<string>): void => {
-      let evt: PlatformRealtimeEvent;
-      try {
-        evt = JSON.parse(rawEvt.data) as PlatformRealtimeEvent;
-      } catch {
-        return;
+    const isStreamCurrent = (): boolean =>
+      !disposed && sessionGenerationRef.current === streamGen;
+
+    const cleanupStreamNow = (): void => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
+      if (reloadRetryTimer !== null) {
+        window.clearTimeout(reloadRetryTimer);
+        reloadRetryTimer = null;
+      }
+      if (activeSource) {
+        activeSource.close();
+        activeSource = null;
+      }
+      bufferedFramesDuringReset = [];
+    };
+    activeSseCleanupRef.current = cleanupStreamNow;
 
+    const processNonConnectedFrame = (
+      evt: PlatformRealtimeEvent,
+      rawEvt: MessageEvent<string>,
+    ): void => {
+      if (!isStreamCurrent()) return;
       const payload = (evt.payload ?? {}) as Record<string, unknown>;
-      if (evt.type === "connected" || rawEvt.type === "connected") {
-        const rawTop = evt as unknown as Record<string, unknown>;
-        const incomingEpoch =
-          typeof payload["server_epoch"] === "string"
-            ? payload["server_epoch"]
-            : typeof rawTop["server_epoch"] === "string"
-              ? rawTop["server_epoch"]
-              : null;
-        const resetRequired =
-          payload["reset_required"] === true ||
-          rawTop["reset_required"] === true;
-        const payloadSeq =
-          typeof payload["seq"] === "number"
-            ? payload["seq"]
-            : typeof payload["latest_seq"] === "number"
-              ? payload["latest_seq"]
-              : typeof evt.seq === "number"
-                ? evt.seq
-                : 0;
-        const previousEpoch = lastSeenServerEpochRef.current;
-        const epochChanged =
-          previousEpoch !== null &&
-          incomingEpoch !== null &&
-          previousEpoch !== incomingEpoch;
-        if (incomingEpoch) {
-          lastSeenServerEpochRef.current = incomingEpoch;
-        }
-        if (epochChanged || resetRequired) {
-          lastAppliedSseSeqRef.current = payloadSeq >= 0 ? payloadSeq : 0;
-          void loadAllForActiveSessionRef.current().catch(() => undefined);
-        } else if (previousEpoch === null && lastAppliedSseSeqRef.current === 0) {
-          lastAppliedSseSeqRef.current = payloadSeq >= 0 ? payloadSeq : 0;
-        }
-        return;
-      }
-
       const parsedLastEventId =
-        typeof rawEvt.lastEventId === "string" && /^\d+$/.test(rawEvt.lastEventId)
+        typeof rawEvt.lastEventId === "string" &&
+        /^\d+$/.test(rawEvt.lastEventId)
           ? Number.parseInt(rawEvt.lastEventId, 10)
           : null;
       const frameSeq =
         typeof evt.seq === "number" && evt.seq >= 0
           ? evt.seq
-          : typeof payload["seq"] === "number" && (payload["seq"] as number) >= 0
+          : typeof payload["seq"] === "number" &&
+              (payload["seq"] as number) >= 0
             ? (payload["seq"] as number)
             : parsedLastEventId;
+
       const advanceAppliedSeq = (): void => {
         if (
           typeof frameSeq === "number" &&
@@ -1330,18 +2307,25 @@ export function App() {
 
       const applyBusinessEvent = (): void => {
         if (evt.type === "sync.applied" || rawEvt.type === "sync.applied") {
-          void refreshThreads();
-          void refreshFeed();
-          void refreshWorkspace();
-          void refreshCircles();
-          void refreshProfiles();
-          void refreshCloudSyncStatus();
-          void refreshCampOverview();
+          void refreshThreads(streamGen);
+          void refreshFeed(undefined, undefined, undefined, {
+            expectedGen: streamGen,
+          });
+          void refreshWorkspace(streamGen);
+          void refreshCircles(streamGen);
+          void refreshProfiles(streamGen);
+          void refreshCloudSyncStatus(streamGen);
+          void refreshCampOverview(undefined, streamGen);
           if (selectedCircleIdRef.current) {
-            void refreshCircleDetail(selectedCircleIdRef.current);
+            void refreshCircleDetail(
+              selectedCircleIdRef.current,
+              undefined,
+              undefined,
+              streamGen,
+            );
           }
           if (selectedThreadRef.current) {
-            void refreshMessages(selectedThreadRef.current);
+            void refreshMessages(selectedThreadRef.current, streamGen);
           }
           return;
         }
@@ -1354,34 +2338,16 @@ export function App() {
         ) {
           const deletedId = payload["post_id"] as string | undefined;
           if (deletedId) {
-            setFeedPosts((prev) => prev.filter((p) => p.post_id !== deletedId));
-            setMessagesByThread((prev) => {
-              let changed = false;
-              const next: Record<string, readonly MessageView[]> = {};
-              for (const [tid, list] of Object.entries(prev)) {
-                const updatedList = list.map((m) => {
-                  if (
-                    m.forwarded_post?.post_id === deletedId ||
-                    m.forwarded_post_id === deletedId
-                  ) {
-                    changed = true;
-                    return {
-                      ...m,
-                      forwarded_post: null,
-                      forwarded_post_deleted: true,
-                    };
-                  }
-                  return m;
-                });
-                next[tid] = updatedList;
-              }
-              return changed ? next : prev;
-            });
+            purgeUnavailablePostAcrossViews(deletedId, "deleted");
           }
-          void refreshFeed();
-          void refreshCircles();
+          void refreshCircles(streamGen);
           if (selectedCircleIdRef.current) {
-            void refreshCircleDetail(selectedCircleIdRef.current);
+            void refreshCircleDetail(
+              selectedCircleIdRef.current,
+              undefined,
+              undefined,
+              streamGen,
+            );
           }
           return;
         }
@@ -1395,16 +2361,42 @@ export function App() {
               if (current.some((m) => m.message_id === msg.message_id)) {
                 return prev;
               }
-              return { ...prev, [threadId]: [...current, msg] };
+              return {
+                ...prev,
+                [threadId]: [...current, msg].sort((a, b) => a.seq - b.seq),
+              };
             });
+            setTypingByThread((prev) => {
+              const list = prev[threadId];
+              if (!list || !list.some((t) => t.handle === msg.sender.handle)) {
+                return prev;
+              }
+              const nextList = list.filter(
+                (t) => t.handle !== msg.sender.handle,
+              );
+              const next: Record<string, readonly ActiveTyper[]> = {};
+              for (const [k, v] of Object.entries(prev)) {
+                if (k === threadId) {
+                  if (nextList.length > 0) next[k] = nextList;
+                } else {
+                  next[k] = v;
+                }
+              }
+              return next;
+            });
+            const isImVisible =
+              sectionRef.current === "im" ||
+              (sectionRef.current === "camp" && minimalistModeRef.current);
             if (
-              sectionRef.current === "im" &&
+              isImVisible &&
+              !imHomeModeRef.current &&
               selectedThreadRef.current === threadId &&
+              (!isMobileViewportNow() || mobileImViewRef.current === "chat") &&
               msg.sender.handle !== meRef.current?.handle
             ) {
-              void platformApi.markRead(threadId);
+              void platformApi.markRead(threadId, msg.seq).catch(() => undefined);
             }
-            void refreshThreads();
+            void refreshThreads(streamGen);
           }
           return;
         }
@@ -1448,9 +2440,9 @@ export function App() {
               updateKind === "edited" ||
               updateKind === "retracted"
             ) {
-              void refreshThreads();
+              void refreshThreads(streamGen);
               if (updateKind !== "edited" && updateKind !== "retracted") {
-                void refreshWorkspace();
+                void refreshWorkspace(streamGen);
               }
             }
           }
@@ -1458,7 +2450,7 @@ export function App() {
         }
 
         if (evt.type === "im.thread.updated") {
-          void refreshThreads();
+          void refreshThreads(streamGen);
           return;
         }
 
@@ -1467,13 +2459,21 @@ export function App() {
           const handle = payload["handle"] as string | undefined;
           const displayName = payload["display_name"] as string | undefined;
           const isTyping = payload["is_typing"] === true;
-          const expiresAt = (payload["expires_at"] as string | undefined) ?? "";
+          const rawExpiresAt =
+            typeof payload["expires_at"] === "string"
+              ? payload["expires_at"].trim()
+              : "";
+          const effectiveExpiresAt =
+            rawExpiresAt && Number.isFinite(Date.parse(rawExpiresAt))
+              ? rawExpiresAt
+              : new Date(Date.now() + 8000).toISOString();
           if (threadId && handle) {
             setTypingByThread((prev) => {
+              const nowMs = Date.now();
               const existing = (prev[threadId] ?? []).filter(
-                (t) => t.handle !== handle,
+                (t) => t.handle !== handle && isTyperActiveNow(t, nowMs),
               );
-              const next = isTyping
+              const nextList = isTyping
                 ? [
                     ...existing,
                     {
@@ -1481,11 +2481,20 @@ export function App() {
                       handle,
                       display_name: displayName ?? handle,
                       is_typing: true,
-                      expires_at: expiresAt,
+                      expires_at: effectiveExpiresAt,
                     },
                   ]
                 : existing;
-              return { ...prev, [threadId]: next };
+              const next: Record<string, readonly ActiveTyper[]> = {};
+              for (const [k, v] of Object.entries(prev)) {
+                if (k !== threadId && v.length > 0) {
+                  next[k] = v;
+                }
+              }
+              if (nextList.length > 0) {
+                next[threadId] = nextList;
+              }
+              return next;
             });
           }
           return;
@@ -1518,7 +2527,7 @@ export function App() {
                 }),
               };
             });
-            void refreshThreads();
+            void refreshThreads(streamGen);
           }
           return;
         }
@@ -1532,53 +2541,156 @@ export function App() {
           evt.type === "social.post.created" ||
           rawEvt.type === "social.post.created";
         if (isPostUpdateEvt || isPostCreateEvt) {
-          const updatedPost = payload["post"] as SocialPostView | undefined;
-          if (updatedPost && isPostUpdateEvt) {
-            mapPostAcrossViews(updatedPost.post_id, () => updatedPost);
-            setProfileDetail((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    recent_posts: prev.recent_posts.map((p) =>
-                      p.post_id === updatedPost.post_id ? updatedPost : p,
-                    ),
-                  }
-                : prev,
-            );
-            setMessagesByThread((prev) => {
-              let changed = false;
-              const next: Record<string, readonly MessageView[]> = {};
-              for (const [tid, list] of Object.entries(prev)) {
-                next[tid] = list.map((m) => {
-                  if (m.forwarded_post?.post_id === updatedPost.post_id) {
-                    changed = true;
-                    return {
-                      ...m,
-                      forwarded_post: {
-                        ...m.forwarded_post,
-                        title: updatedPost.title,
-                        body_preview: updatedPost.body.slice(0, 220),
-                      },
-                    };
-                  }
-                  return m;
-                });
-              }
-              return changed ? next : prev;
-            });
+          const updateKind =
+            typeof payload["update_kind"] === "string"
+              ? payload["update_kind"]
+              : undefined;
+          const payloadPostId =
+            typeof payload["post_id"] === "string"
+              ? payload["post_id"]
+              : undefined;
+
+          if (
+            isPostUpdateEvt &&
+            (updateKind === "removed" || updateKind === "deleted")
+          ) {
+            if (payloadPostId) {
+              purgeUnavailablePostAcrossViews(payloadPostId, updateKind);
+            }
+            void refreshCircles(streamGen);
+            if (selectedCircleIdRef.current) {
+              void refreshCircleDetail(
+                selectedCircleIdRef.current,
+                undefined,
+                undefined,
+                streamGen,
+              );
+            }
+            return;
           }
-          void refreshFeed();
-          void refreshCircles();
+
+          const incomingPost = payload["post"] as SocialPostView | undefined;
+          if (isPostUpdateEvt) {
+            const targetPostId = incomingPost?.post_id ?? payloadPostId;
+            const publicPatch: SocialPostPublicEditPatch = {
+              ...(incomingPost?.title !== undefined
+                ? { title: incomingPost.title }
+                : typeof payload["title"] === "string"
+                  ? { title: payload["title"] }
+                  : {}),
+              ...(incomingPost?.body !== undefined
+                ? { body: incomingPost.body }
+                : typeof payload["body"] === "string"
+                  ? { body: payload["body"] }
+                  : {}),
+              ...(incomingPost?.tags !== undefined
+                ? { tags: incomingPost.tags }
+                : Array.isArray(payload["tags"])
+                  ? { tags: payload["tags"] as readonly string[] }
+                  : {}),
+              ...(incomingPost?.edited_at !== undefined
+                ? { edited_at: incomingPost.edited_at }
+                : payload["edited_at"] === null ||
+                    typeof payload["edited_at"] === "string"
+                  ? { edited_at: payload["edited_at"] as string | null }
+                  : {}),
+              ...(incomingPost?.updated_at !== undefined
+                ? { updated_at: incomingPost.updated_at }
+                : {}),
+              ...(incomingPost?.distribution !== undefined
+                ? { distribution: incomingPost.distribution }
+                : payload["distribution"] !== undefined
+                  ? {
+                      distribution: payload[
+                        "distribution"
+                      ] as PostDistributionMeta | null,
+                    }
+                  : {}),
+            };
+            if (targetPostId) {
+              mapPostAcrossViews(targetPostId, (existing) =>
+                mergePublicPostEditFields(existing, publicPatch),
+              );
+              setProfileDetail((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      recent_posts: prev.recent_posts.map((p) =>
+                        p.post_id === targetPostId
+                          ? mergePublicPostEditFields(p, publicPatch)
+                          : p,
+                      ),
+                    }
+                  : prev,
+              );
+              setMessagesByThread((prev) => {
+                let changed = false;
+                const next: Record<string, readonly MessageView[]> = {};
+                for (const [tid, list] of Object.entries(prev)) {
+                  next[tid] = list.map((m) => {
+                    if (m.forwarded_post?.post_id === targetPostId) {
+                      changed = true;
+                      return {
+                        ...m,
+                        forwarded_post: {
+                          ...m.forwarded_post,
+                          ...(publicPatch.title !== undefined
+                            ? { title: publicPatch.title }
+                            : {}),
+                          ...(publicPatch.body !== undefined
+                            ? { body_preview: publicPatch.body.slice(0, 220) }
+                            : {}),
+                          ...(publicPatch.tags !== undefined
+                            ? { tags: publicPatch.tags }
+                            : {}),
+                        },
+                      };
+                    }
+                    return m;
+                  });
+                }
+                return changed ? next : prev;
+              });
+            }
+            void refreshCircles(streamGen);
+            if (selectedCircleIdRef.current) {
+              void refreshCircleDetail(
+                selectedCircleIdRef.current,
+                undefined,
+                undefined,
+                streamGen,
+              );
+            }
+            return;
+          }
+
+          void refreshFeed(undefined, undefined, undefined, {
+            expectedGen: streamGen,
+          });
+          void refreshCircles(streamGen);
           if (selectedCircleIdRef.current) {
-            void refreshCircleDetail(selectedCircleIdRef.current);
+            void refreshCircleDetail(
+              selectedCircleIdRef.current,
+              undefined,
+              undefined,
+              streamGen,
+            );
           }
           return;
         }
 
-        if (evt.type === "circle.updated" || evt.type === "social.circle.updated") {
-          void refreshCircles();
+        if (
+          evt.type === "circle.updated" ||
+          evt.type === "social.circle.updated"
+        ) {
+          void refreshCircles(streamGen);
           if (selectedCircleIdRef.current) {
-            void refreshCircleDetail(selectedCircleIdRef.current);
+            void refreshCircleDetail(
+              selectedCircleIdRef.current,
+              undefined,
+              undefined,
+              streamGen,
+            );
           }
           return;
         }
@@ -1593,13 +2705,13 @@ export function App() {
         }
 
         if (evt.type === "workspace.task.updated") {
-          void refreshWorkspace();
-          void refreshCampOverview();
+          void refreshWorkspace(streamGen);
+          void refreshCampOverview(undefined, streamGen);
           const tid = selectedThreadRef.current;
           if (tid) {
-            void refreshMessages(tid);
+            void refreshMessages(tid, streamGen);
           }
-          void refreshThreads();
+          void refreshThreads(streamGen);
           return;
         }
 
@@ -1624,12 +2736,23 @@ export function App() {
                 }
               : prev,
           );
-          void refreshRunnerStatus();
+          void refreshRunnerStatus(streamGen);
           const currentDrawer = drawerRef.current;
           if (currentDrawer.kind === "profile") {
+            const targetHandle = currentDrawer.handle;
+            const reqId = ++profileRequestSeqRef.current;
             void platformApi
-              .getProfile(currentDrawer.handle)
-              .then((detail) => setProfileDetail(detail))
+              .getProfile(targetHandle)
+              .then((detail) => {
+                if (
+                  isStreamCurrent() &&
+                  profileRequestSeqRef.current === reqId &&
+                  drawerRef.current.kind === "profile" &&
+                  drawerRef.current.handle === targetHandle
+                ) {
+                  setProfileDetail(detail);
+                }
+              })
               .catch(() => {
                 // Ignore transient drawer refresh errors
               });
@@ -1638,38 +2761,163 @@ export function App() {
         }
 
         if (evt.type === "screening.session.updated") {
-          void refreshScreeningSessions();
-          void refreshThreads();
-          void refreshFeed();
-          void refreshCircles();
+          void refreshScreeningSessions(streamGen);
+          void refreshThreads(streamGen);
+          void refreshFeed(undefined, undefined, undefined, {
+            expectedGen: streamGen,
+          });
+          void refreshCircles(streamGen);
           if (selectedCircleIdRef.current) {
-            void refreshCircleDetail(selectedCircleIdRef.current);
+            void refreshCircleDetail(
+              selectedCircleIdRef.current,
+              undefined,
+              undefined,
+              streamGen,
+            );
           }
-          void refreshCampOverview();
+          void refreshCampOverview(undefined, streamGen);
           return;
         }
 
         if (evt.type === "onboarding.updated") {
-          void refreshOnboarding();
-          void refreshProfiles();
-          void refreshCampOverview();
+          void refreshOnboarding(streamGen);
+          void refreshProfiles(streamGen);
+          void refreshCampOverview(undefined, streamGen);
           return;
         }
 
         if (evt.type === "camp.updated") {
-          void refreshCampOverview();
+          void refreshCampOverview(undefined, streamGen);
           return;
         }
 
         if (evt.type === "profile.updated") {
-          void refreshProfiles();
-          void refreshAccounts();
-          void refreshCampOverview();
+          void refreshProfiles(streamGen);
+          void refreshAccounts(streamGen);
+          void refreshCampOverview(undefined, streamGen);
         }
       };
 
       applyBusinessEvent();
       advanceAppliedSeq();
+    };
+
+    const runEpochResetReload = (
+      incomingEpoch: string | null,
+      payloadSeq: number,
+      retryAttempt = 0,
+    ): void => {
+      if (!isStreamCurrent()) return;
+      epochReloadInFlight = true;
+      setTypingByThread({});
+      void loadAllForActiveSessionRef
+        .current(streamGen, sessionToken)
+        .then(() => {
+          if (!isStreamCurrent()) return;
+          if (incomingEpoch) {
+            lastSeenServerEpochRef.current = incomingEpoch;
+          }
+          lastAppliedSseSeqRef.current = Math.max(
+            lastAppliedSseSeqRef.current,
+            payloadSeq >= 0 ? payloadSeq : 0,
+          );
+          epochReloadInFlight = false;
+          const pending = bufferedFramesDuringReset;
+          bufferedFramesDuringReset = [];
+          for (const rawBuffered of pending) {
+            try {
+              const parsed = JSON.parse(
+                rawBuffered.data,
+              ) as PlatformRealtimeEvent;
+              processNonConnectedFrame(parsed, rawBuffered);
+            } catch {
+              // Ignore malformed buffered frame
+            }
+          }
+        })
+        .catch(() => {
+          if (!isStreamCurrent()) return;
+          if (reloadRetryTimer !== null) {
+            window.clearTimeout(reloadRetryTimer);
+          }
+          const delayMs = computeSseBackoffDelayMs(retryAttempt);
+          reloadRetryTimer = window.setTimeout(() => {
+            reloadRetryTimer = null;
+            runEpochResetReload(incomingEpoch, payloadSeq, retryAttempt + 1);
+          }, delayMs);
+        });
+    };
+
+    const handleRealtimeEvent = (rawEvt: MessageEvent<string>): void => {
+      if (!isStreamCurrent()) return;
+      let evt: PlatformRealtimeEvent;
+      try {
+        evt = JSON.parse(rawEvt.data) as PlatformRealtimeEvent;
+      } catch {
+        return;
+      }
+      backoffAttempt = 0;
+
+      const payload = (evt.payload ?? {}) as Record<string, unknown>;
+      if (evt.type === "connected" || rawEvt.type === "connected") {
+        const rawTop = evt as unknown as Record<string, unknown>;
+        const incomingEpoch =
+          typeof payload["server_epoch"] === "string"
+            ? payload["server_epoch"]
+            : typeof rawTop["server_epoch"] === "string"
+              ? rawTop["server_epoch"]
+              : null;
+        const resetRequired =
+          payload["reset_required"] === true ||
+          rawTop["reset_required"] === true;
+        const payloadSeq =
+          typeof payload["seq"] === "number"
+            ? payload["seq"]
+            : typeof payload["latest_seq"] === "number"
+              ? payload["latest_seq"]
+              : typeof evt.seq === "number"
+                ? evt.seq
+                : 0;
+        const previousEpoch = lastSeenServerEpochRef.current;
+        const epochChanged =
+          previousEpoch !== null &&
+          incomingEpoch !== null &&
+          previousEpoch !== incomingEpoch;
+
+        if (epochChanged || resetRequired) {
+          bufferedFramesDuringReset = [];
+          runEpochResetReload(incomingEpoch, payloadSeq, 0);
+          return;
+        }
+
+        if (incomingEpoch) {
+          lastSeenServerEpochRef.current = incomingEpoch;
+        }
+        if (previousEpoch === null && lastAppliedSseSeqRef.current === 0) {
+          lastAppliedSseSeqRef.current = payloadSeq >= 0 ? payloadSeq : 0;
+        }
+        if (needsInitialSseCatchupRef.current) {
+          needsInitialSseCatchupRef.current = false;
+          void Promise.all([
+            refreshThreads(streamGen),
+            refreshWorkspace(streamGen),
+            refreshCircles(streamGen),
+            ...(selectedThreadRef.current
+              ? [refreshMessages(selectedThreadRef.current, streamGen)]
+              : []),
+          ]).catch(() => undefined);
+        }
+        return;
+      }
+
+      if (epochReloadInFlight) {
+        if (bufferedFramesDuringReset.length < 250) {
+          bufferedFramesDuringReset.push(rawEvt);
+        }
+        return;
+      }
+
+      processNonConnectedFrame(evt, rawEvt);
     };
 
     const eventNames = [
@@ -1697,16 +2945,44 @@ export function App() {
       "profile.updated",
     ];
 
-    const connectStream = async (): Promise<void> => {
-      const ticketRes = await platformApi.issueSseTicket();
-      if (disposed) return;
-      const usedShortTicket = Boolean(ticketRes?.ticket);
-      const qs = new URLSearchParams();
-      if (ticketRes?.ticket) {
-        qs.set("ticket", ticketRes.ticket);
-      } else {
-        qs.set("token", sessionToken);
+    const scheduleReconnectWithBackoff = (): void => {
+      if (!isStreamCurrent()) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
       }
+      const delayMs = computeSseBackoffDelayMs(backoffAttempt);
+      backoffAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        void connectStream();
+      }, delayMs);
+    };
+
+    const connectStream = async (): Promise<void> => {
+      if (!isStreamCurrent() || connectInFlight) return;
+      connectInFlight = true;
+      let ticketRes: Awaited<ReturnType<typeof platformApi.issueSseTicket>>;
+      try {
+        ticketRes = await platformApi.issueSseTicket({ sessionToken });
+      } finally {
+        connectInFlight = false;
+      }
+      if (!isStreamCurrent()) return;
+
+      if (ticketRes && "unauthorized" in ticketRes && ticketRes.unauthorized) {
+        cleanupStreamNow();
+        void resetClientAfterSignOutRef.current();
+        showToast("当前会话已过期，请重新登录");
+        return;
+      }
+
+      if (!ticketRes || !("ticket" in ticketRes) || !ticketRes.ticket) {
+        scheduleReconnectWithBackoff();
+        return;
+      }
+
+      const qs = new URLSearchParams();
+      qs.set("ticket", ticketRes.ticket);
       if (lastSeenServerEpochRef.current) {
         qs.set("last_epoch", lastSeenServerEpochRef.current);
       }
@@ -1724,32 +3000,37 @@ export function App() {
         source.addEventListener(name, handleRealtimeEvent as EventListener);
       }
 
-      if (usedShortTicket) {
-        source.onerror = () => {
-          if (disposed) return;
-          source.close();
-          if (activeSource === source) {
-            activeSource = null;
-          }
-          if (reconnectTimer !== null) {
-            window.clearTimeout(reconnectTimer);
-          }
-          reconnectTimer = window.setTimeout(() => {
-            reconnectTimer = null;
-            void connectStream();
-          }, 1800);
-        };
+      source.onerror = () => {
+        if (!isStreamCurrent()) return;
+        source.close();
+        if (activeSource === source) {
+          activeSource = null;
+        }
+        scheduleReconnectWithBackoff();
+      };
+    };
+
+    const handleWindowOnline = (): void => {
+      if (!isStreamCurrent()) return;
+      backoffAttempt = 0;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (!activeSource || activeSource.readyState === EventSource.CLOSED) {
+        void connectStream();
       }
     };
 
+    window.addEventListener("online", handleWindowOnline);
     void connectStream();
 
     return () => {
-      disposed = true;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
+      window.removeEventListener("online", handleWindowOnline);
+      if (activeSseCleanupRef.current === cleanupStreamNow) {
+        activeSseCleanupRef.current = null;
       }
-      activeSource?.close();
+      cleanupStreamNow();
     };
   }, [
     sessionToken,
@@ -1764,38 +3045,25 @@ export function App() {
     refreshOnboarding,
     refreshProfiles,
     refreshAccounts,
+    refreshRunnerStatus,
     refreshCloudSyncStatus,
     refreshCampOverview,
     recordIncomingComment,
+    mapPostAcrossViews,
+    purgeUnavailablePostAcrossViews,
+    showToast,
   ]);
 
   // ─── Action Handlers ────────────────────────────────────────────────────
 
   const handleDirectServerChange = async (nextBaseUrl: string): Promise<void> => {
+    authTransitionSeqRef.current += 1;
+    beginNewSessionEpoch();
     clearStoredSession();
     setSessionToken(null);
-    setMe(null);
     setBootError(null);
-    setThreads([]);
-    setMessagesByThread({});
-    setTypingByThread({});
-    setCommentsByPost({});
-    seenCommentIdsRef.current.clear();
-    selectedThreadRef.current = null;
-    setSelectedThreadId(null);
-    setPreviousThreadId(null);
-    setImHomeMode(true);
-    setDrawer({ kind: "closed" });
-    setStudioSharePosterOpen(false);
-    setStudioSharePosterPost(null);
-    setVisitingHostHandle(null);
-    setSelectedCircleId(null);
-    setCircleDetail(null);
-    setDismissedPostIds(new Set());
-    setBlockedHandles(new Set());
-    lastSeenServerEpochRef.current = null;
-    lastAppliedSseSeqRef.current = 0;
-    setCloudSyncStatus(null);
+    clearAccountScopedClientState();
+    apiBaseUrlRef.current = nextBaseUrl;
     setApiBaseUrl(nextBaseUrl);
     setServerSwitchNonce((n) => n + 1);
     showToast(
@@ -1810,69 +3078,72 @@ export function App() {
       setModal({ kind: "password_login", account });
       return;
     }
+    const authOpId = ++authTransitionSeqRef.current;
+    // Immediately invalidate previous account's SSE stream, timers, and in-flight requests
+    const preSwitchGen = beginNewSessionEpoch();
+    setSessionToken(null);
     try {
       const res = await platformApi.login({ handle: account.handle });
+      if (
+        authTransitionSeqRef.current !== authOpId ||
+        sessionGenerationRef.current !== preSwitchGen
+      ) {
+        return;
+      }
+      const nextGen = beginNewSessionEpoch();
       setStoredSession(res.session_token, res.actor.handle);
-      setThreads([]);
-      setMessagesByThread({});
-      setTypingByThread({});
-      setCommentsByPost({});
-      seenCommentIdsRef.current.clear();
-      selectedThreadRef.current = null;
-      setSelectedThreadId(null);
-      setPreviousThreadId(null);
-      setImHomeMode(true);
-      setDrawer({ kind: "closed" });
-      setVisitingHostHandle(null);
-      setSelectedCircleId(null);
-      setCircleDetail(null);
-      setDismissedPostIds(new Set());
-      setBlockedHandles(new Set());
-      setWorkspaceSubTab("screening");
-      setScreeningFilter("all");
-      lastSeenServerEpochRef.current = null;
-      lastAppliedSseSeqRef.current = 0;
-      await loadAllForActiveSession();
+      clearAccountScopedClientState();
+      setIsBootingAuth(false);
+      await loadAllForActiveSession(nextGen, res.session_token);
+      if (
+        authTransitionSeqRef.current !== authOpId ||
+        sessionGenerationRef.current !== nextGen
+      ) {
+        return;
+      }
       setSessionToken(res.session_token);
       showToast(`已切换为 ${res.actor.display_name} (@${res.actor.handle})`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "切换账号失败");
+      if (authTransitionSeqRef.current === authOpId) {
+        const fallbackToken = getStoredSessionToken();
+        if (fallbackToken) {
+          setSessionToken(fallbackToken);
+        }
+        showToast(err instanceof Error ? err.message : "切换账号失败");
+      }
     }
   };
 
   const handleRegisterAccount = async (params: {
     readonly handle: string;
     readonly display_name: string;
-    readonly password?: string;
+    readonly password: string;
     readonly bio?: string;
     readonly avatar_emoji?: string;
   }): Promise<void> => {
+    const authOpId = ++authTransitionSeqRef.current;
     try {
       const res = await platformApi.register(params);
+      if (authTransitionSeqRef.current !== authOpId) {
+        return;
+      }
+      const nextGen = beginNewSessionEpoch();
       setStoredSession(res.session_token, res.actor.handle);
-      setThreads([]);
-      setMessagesByThread({});
-      setCommentsByPost({});
-      seenCommentIdsRef.current.clear();
-      selectedThreadRef.current = null;
-      setSelectedThreadId(null);
-      setPreviousThreadId(null);
-      setImHomeMode(true);
-      setDrawer({ kind: "closed" });
-      setVisitingHostHandle(null);
-      setSelectedCircleId(null);
-      setCircleDetail(null);
-      setDismissedPostIds(new Set());
-      setBlockedHandles(new Set());
-      setWorkspaceSubTab("screening");
-      setScreeningFilter("all");
-      lastSeenServerEpochRef.current = null;
-      lastAppliedSseSeqRef.current = 0;
-      await loadAllForActiveSession();
+      clearAccountScopedClientState();
+      setIsBootingAuth(false);
+      await loadAllForActiveSession(nextGen, res.session_token);
+      if (
+        authTransitionSeqRef.current !== authOpId ||
+        sessionGenerationRef.current !== nextGen
+      ) {
+        return;
+      }
       setSessionToken(res.session_token);
       showToast(`欢迎加入 BotCamp，${res.actor.display_name} (@${res.actor.handle})！`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "注册失败");
+      if (authTransitionSeqRef.current === authOpId) {
+        showToast(err instanceof Error ? err.message : "注册失败");
+      }
       throw err;
     }
   };
@@ -1881,32 +3152,29 @@ export function App() {
     handle: string,
     password: string,
   ): Promise<void> => {
+    const authOpId = ++authTransitionSeqRef.current;
     try {
       const res = await platformApi.login({ handle, password });
+      if (authTransitionSeqRef.current !== authOpId) {
+        return;
+      }
+      const nextGen = beginNewSessionEpoch();
       setStoredSession(res.session_token, res.actor.handle);
-      setThreads([]);
-      setMessagesByThread({});
-      setCommentsByPost({});
-      seenCommentIdsRef.current.clear();
-      selectedThreadRef.current = null;
-      setSelectedThreadId(null);
-      setPreviousThreadId(null);
-      setImHomeMode(true);
-      setDrawer({ kind: "closed" });
-      setVisitingHostHandle(null);
-      setSelectedCircleId(null);
-      setCircleDetail(null);
-      setDismissedPostIds(new Set());
-      setBlockedHandles(new Set());
-      setWorkspaceSubTab("screening");
-      setScreeningFilter("all");
-      lastSeenServerEpochRef.current = null;
-      lastAppliedSseSeqRef.current = 0;
-      await loadAllForActiveSession();
+      clearAccountScopedClientState();
+      setIsBootingAuth(false);
+      await loadAllForActiveSession(nextGen, res.session_token);
+      if (
+        authTransitionSeqRef.current !== authOpId ||
+        sessionGenerationRef.current !== nextGen
+      ) {
+        return;
+      }
       setSessionToken(res.session_token);
       showToast(`欢迎回来，${res.actor.display_name}！`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "密码校验失败");
+      if (authTransitionSeqRef.current === authOpId) {
+        showToast(err instanceof Error ? err.message : "密码校验失败");
+      }
       throw err;
     }
   };
@@ -2093,35 +3361,6 @@ export function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : "删除助理失败");
     }
-  };
-
-  const resetClientAfterSignOut = async (): Promise<void> => {
-    clearStoredSession();
-    setSessionToken(null);
-    setMe(null);
-    setThreads([]);
-    setMessagesByThread({});
-    setTypingByThread({});
-    setCommentsByPost({});
-    seenCommentIdsRef.current.clear();
-    selectedThreadRef.current = null;
-    setSelectedThreadId(null);
-    setPreviousThreadId(null);
-    setImHomeMode(true);
-    setDrawer({ kind: "closed" });
-    setStudioSharePosterOpen(false);
-    setStudioSharePosterPost(null);
-    setVisitingHostHandle(null);
-    setSelectedCircleId(null);
-    setCircleDetail(null);
-    setDismissedPostIds(new Set());
-    setBlockedHandles(new Set());
-    setWorkspaceSubTab("screening");
-    setScreeningFilter("all");
-    lastSeenServerEpochRef.current = null;
-    lastAppliedSseSeqRef.current = 0;
-    await refreshAccounts();
-    setModal({ kind: "register" });
   };
 
   const handleChangePassword = async (params: {
@@ -2713,16 +3952,24 @@ export function App() {
     setWorkspaceSubTab("screening");
   };
 
-  const handleSelectCircle = (circleId: string | null): void => {
-    setSection("plaza");
-    setSelectedCircleId(circleId);
-    if (circleId === null) {
-      setCircleDetail(null);
-    } else {
-      setCircleModalityFilter("all");
-      setCircleSort("editorial");
-    }
-  };
+  const handleSelectCircle = useCallback(
+    (circleId: string | null): void => {
+      setSection("plaza");
+      selectedCircleIdRef.current = circleId;
+      setSelectedCircleId(circleId);
+      stripDeepLinkParamsFromUrl(["circle", "post"]);
+      if (circleId === null) {
+        setCircleDetail(null);
+      } else {
+        setCircleDetail((prev) =>
+          prev && prev.circle.circle_id === circleId ? prev : null,
+        );
+        setCircleModalityFilter("all");
+        setCircleSort("editorial");
+      }
+    },
+    [stripDeepLinkParamsFromUrl],
+  );
 
   const handleCreateCircle = async (req: CreateCircleRequest): Promise<void> => {
     const res = await platformApi.createCircle(req);
@@ -2808,62 +4055,84 @@ export function App() {
       readonly tags?: readonly string[];
     },
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const res = await platformApi.updatePost(postId, patch);
+      if (sessionGenerationRef.current !== opGen) return;
+      const intercepted = isStewardFilteredPost(res.post);
+      if (intercepted) {
+        ownStewardFilteredPostsRef.current.set(postId, res.post);
+      } else {
+        ownStewardFilteredPostsRef.current.delete(postId);
+      }
       mapPostAcrossViews(postId, () => res.post);
       await Promise.all([
-        refreshFeed(),
-        refreshCircles(),
-        ...(selectedCircleId ? [refreshCircleDetail(selectedCircleId)] : []),
+        refreshFeed(undefined, undefined, undefined, { expectedGen: opGen }),
+        refreshCircles(opGen),
+        ...(selectedCircleId
+          ? [refreshCircleDetail(selectedCircleId, undefined, undefined, opGen)]
+          : []),
       ]);
-      showToast("✏️ 动态已更新");
+      if (sessionGenerationRef.current !== opGen) return;
+      if (intercepted) {
+        setFeedPosts((prev) =>
+          prev.some((p) => p.post_id === postId)
+            ? prev.map((p) => (p.post_id === postId ? res.post : p))
+            : [res.post, ...prev],
+        );
+        if (
+          res.post.circle &&
+          selectedCircleIdRef.current === res.post.circle.circle_id
+        ) {
+          setCircleDetail((prev) => {
+            if (!prev || prev.circle.circle_id !== res.post.circle?.circle_id) {
+              return prev;
+            }
+            const hasInStream = prev.stream_posts.some(
+              (p) => p.post_id === postId,
+            );
+            return {
+              ...prev,
+              stream_posts: hasInStream
+                ? prev.stream_posts.map((p) =>
+                    p.post_id === postId ? res.post : p,
+                  )
+                : [res.post, ...prev.stream_posts],
+            };
+          });
+        }
+        showToast("动态已被守圈规则拦截（仅自己可见），请根据提示调整内容");
+      } else {
+        showToast("✏️ 动态已更新");
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "保存动态修改失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "保存动态修改失败");
+      }
       throw err;
     }
   };
 
   const handleDeletePost = async (postId: string): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       await platformApi.deletePost(postId);
-      setFeedPosts((prev) => prev.filter((p) => p.post_id !== postId));
-      setCircleDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              pinned_posts: prev.pinned_posts.filter((p) => p.post_id !== postId),
-              stream_posts: prev.stream_posts.filter((p) => p.post_id !== postId),
-              essence_posts: prev.essence_posts.filter(
-                (p) => p.post_id !== postId,
-              ),
-            }
-          : prev,
-      );
-      setMessagesByThread((prev) => {
-        let changed = false;
-        const next: Record<string, readonly MessageView[]> = {};
-        for (const [tid, list] of Object.entries(prev)) {
-          next[tid] = list.map((m) => {
-            if (
-              m.forwarded_post?.post_id === postId ||
-              m.forwarded_post_id === postId
-            ) {
-              changed = true;
-              return { ...m, forwarded_post: null, forwarded_post_deleted: true };
-            }
-            return m;
-          });
-        }
-        return changed ? next : prev;
-      });
+      if (sessionGenerationRef.current !== opGen) return;
+      purgeUnavailablePostAcrossViews(postId, "deleted");
       await Promise.all([
-        refreshFeed(),
-        refreshCircles(),
-        ...(selectedCircleId ? [refreshCircleDetail(selectedCircleId)] : []),
+        refreshFeed(undefined, undefined, undefined, { expectedGen: opGen }),
+        refreshCircles(opGen),
+        ...(selectedCircleId
+          ? [refreshCircleDetail(selectedCircleId, undefined, undefined, opGen)]
+          : []),
       ]);
-      showToast("已删除该动态");
+      if (sessionGenerationRef.current === opGen) {
+        showToast("已删除该动态");
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "删除动态失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "删除动态失败");
+      }
     }
   };
 
@@ -3023,6 +4292,7 @@ export function App() {
     botHandle: string,
     text: string,
   ): Promise<WorkspaceTask | null> => {
+    const dispatchGen = sessionGenerationRef.current;
     try {
       const readyDirect = isBotReadyForDirectExecution(botHandle);
       let targetThreadId: string;
@@ -3034,6 +4304,7 @@ export function App() {
       );
       if (readyDirect || !hasDocHelperProfile) {
         const { thread } = await platformApi.openDirectThread(botHandle);
+        if (sessionGenerationRef.current !== dispatchGen) return null;
         targetThreadId = thread.thread_id;
       } else {
         const groupRes = await platformApi.createGroupThread({
@@ -3042,6 +4313,7 @@ export function App() {
           member_handles: [botHandle, "doc_helper"],
           avatar_emoji: "📋",
         });
+        if (sessionGenerationRef.current !== dispatchGen) return null;
         targetThreadId = groupRes.thread.thread_id;
         if (!effectiveBody.startsWith("@") && !effectiveBody.startsWith("/")) {
           effectiveBody = `@doc_helper ${effectiveBody}`;
@@ -3052,35 +4324,57 @@ export function App() {
         body: effectiveBody,
         ...(useDeliverableMode ? { collab_execution_mode: "split_roles" } : {}),
       });
+      if (sessionGenerationRef.current !== dispatchGen) return null;
       setMessagesByThread((prev) => {
         const cur = prev[targetThreadId] ?? [];
         if (cur.some((m) => m.message_id === sent.message.message_id)) {
           return prev;
         }
-        return { ...prev, [targetThreadId]: [...cur, sent.message] };
+        return {
+          ...prev,
+          [targetThreadId]: [...cur, sent.message].sort((a, b) => a.seq - b.seq),
+        };
       });
+      const msgScopeKey = `${String(dispatchGen)}::${targetThreadId}`;
+      const msgReqSeq =
+        (messageReqSeqByThreadRef.current.get(msgScopeKey) ?? 0) + 1;
+      messageReqSeqByThreadRef.current.set(msgScopeKey, msgReqSeq);
+
       const [msgRes, wsRes] = await Promise.all([
         platformApi.listMessages(targetThreadId),
         platformApi.listWorkspaceTasks(),
-        refreshCampOverview(targetThreadId),
-        refreshThreads(),
+        refreshCampOverview(targetThreadId, dispatchGen),
+        refreshThreads(dispatchGen),
       ]);
-      setMessagesByThread((prev) => ({
-        ...prev,
-        [targetThreadId]: msgRes.messages,
-      }));
+      if (sessionGenerationRef.current !== dispatchGen) return null;
+      if (messageReqSeqByThreadRef.current.get(msgScopeKey) === msgReqSeq) {
+        setMessagesByThread((prev) => ({
+          ...prev,
+          [targetThreadId]: mergeThreadSnapshotWithLiveMessages(
+            msgRes.messages,
+            prev[targetThreadId],
+          ),
+        }));
+      }
       setWorkspaceTasks(wsRes.items);
       const createdTask =
         msgRes.tasks[0] ??
         wsRes.items.find((t) => t.thread_id === targetThreadId) ??
         null;
-      window.setTimeout(() => {
-        void refreshCampOverview(targetThreadId);
-        void refreshWorkspace();
+
+      const delayedTimerId = window.setTimeout(() => {
+        postDispatchTimersRef.current.delete(delayedTimerId);
+        if (sessionGenerationRef.current !== dispatchGen) return;
+        void refreshCampOverview(targetThreadId, dispatchGen);
+        void refreshWorkspace(dispatchGen);
       }, 2400);
+      postDispatchTimersRef.current.add(delayedTimerId);
+
       return createdTask;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "现场派单发送失败");
+      if (sessionGenerationRef.current === dispatchGen) {
+        showToast(err instanceof Error ? err.message : "现场派单发送失败");
+      }
       return null;
     }
   };
@@ -3090,10 +4384,15 @@ export function App() {
   ): Promise<StudioPipelineExecutionResult | null> => {
     const { goalText, nodes, preferCompareTwo, onStageProgress } = req;
     if (nodes.length === 0) return null;
+    const pipelineGen = sessionGenerationRef.current;
 
     const pauseRelay = (ms: number): Promise<void> =>
       new Promise((resolve) => {
-        window.setTimeout(resolve, ms);
+        const timerId = window.setTimeout(() => {
+          postDispatchTimersRef.current.delete(timerId);
+          resolve();
+        }, ms);
+        postDispatchTimersRef.current.add(timerId);
       });
 
     try {
@@ -3111,6 +4410,7 @@ export function App() {
             zone: stage1.zone,
           })
           .catch(() => undefined);
+        if (sessionGenerationRef.current !== pipelineGen) return null;
       }
 
       // 2) Create dedicated multi-specialist project thread & execute real WorkspaceTask synthesis
@@ -3145,6 +4445,7 @@ export function App() {
         member_handles: memberHandles,
         avatar_emoji: "⚡",
       });
+      if (sessionGenerationRef.current !== pipelineGen) return null;
       const threadId = groupRes.thread.thread_id;
 
       const collabMode: CollabExecutionMode =
@@ -3179,18 +4480,31 @@ export function App() {
           ? { collab_execution_mode: collabMode }
           : {}),
       });
+      if (sessionGenerationRef.current !== pipelineGen) return null;
+
+      const firstScopeKey = `${String(pipelineGen)}::${threadId}`;
+      const firstReqSeq =
+        (messageReqSeqByThreadRef.current.get(firstScopeKey) ?? 0) + 1;
+      messageReqSeqByThreadRef.current.set(firstScopeKey, firstReqSeq);
 
       const firstMsgRes = await platformApi.listMessages(threadId);
-      setMessagesByThread((prev) => ({
-        ...prev,
-        [threadId]: firstMsgRes.messages,
-      }));
+      if (sessionGenerationRef.current !== pipelineGen) return null;
+      if (messageReqSeqByThreadRef.current.get(firstScopeKey) === firstReqSeq) {
+        setMessagesByThread((prev) => ({
+          ...prev,
+          [threadId]: mergeThreadSnapshotWithLiveMessages(
+            firstMsgRes.messages,
+            prev[threadId],
+          ),
+        }));
+      }
       let latestTask: WorkspaceTask | null = firstMsgRes.tasks[0] ?? null;
 
       // 3) Advance through Stage 2 (and Stage 3+ reviewer handoff) on the Studio floor
       const stage2 = nodes[1];
       if (stage2) {
         await pauseRelay(320);
+        if (sessionGenerationRef.current !== pipelineGen) return null;
         onStageProgress?.({
           activeStepIndex: 1,
           completedThroughIndex: 0,
@@ -3202,6 +4516,7 @@ export function App() {
             zone: stage2.zone,
           })
           .catch(() => undefined);
+        if (sessionGenerationRef.current !== pipelineGen) return null;
       }
 
       const reviewerStage =
@@ -3213,6 +4528,7 @@ export function App() {
         const revIdx = nodes.indexOf(reviewerStage);
         if (revIdx >= 2) {
           await pauseRelay(320);
+          if (sessionGenerationRef.current !== pipelineGen) return null;
           onStageProgress?.({
             activeStepIndex: revIdx,
             completedThroughIndex: revIdx - 1,
@@ -3224,6 +4540,7 @@ export function App() {
               zone: reviewerStage.zone,
             })
             .catch(() => undefined);
+          if (sessionGenerationRef.current !== pipelineGen) return null;
         }
 
         if (
@@ -3242,6 +4559,7 @@ export function App() {
                 instructions: `请围绕「${goalText}」执行${reviewerStage.roleLabel}交叉核查`,
               },
             );
+            if (sessionGenerationRef.current !== pipelineGen) return null;
             latestTask = handoffRes.task;
           } catch {
             // Keep primary delivered task if reviewer bot is offline or already reviewed
@@ -3250,17 +4568,29 @@ export function App() {
       }
 
       await pauseRelay(240);
+      if (sessionGenerationRef.current !== pipelineGen) return null;
+      const finalScopeKey = `${String(pipelineGen)}::${threadId}`;
+      const finalReqSeq =
+        (messageReqSeqByThreadRef.current.get(finalScopeKey) ?? 0) + 1;
+      messageReqSeqByThreadRef.current.set(finalScopeKey, finalReqSeq);
+
       const [wsRes, finalMsgRes] = await Promise.all([
         platformApi.listWorkspaceTasks(),
         platformApi.listMessages(threadId),
-        refreshThreads(),
-        refreshCampOverview(threadId),
+        refreshThreads(pipelineGen),
+        refreshCampOverview(threadId, pipelineGen),
       ]);
+      if (sessionGenerationRef.current !== pipelineGen) return null;
       setWorkspaceTasks(wsRes.items);
-      setMessagesByThread((prev) => ({
-        ...prev,
-        [threadId]: finalMsgRes.messages,
-      }));
+      if (messageReqSeqByThreadRef.current.get(finalScopeKey) === finalReqSeq) {
+        setMessagesByThread((prev) => ({
+          ...prev,
+          [threadId]: mergeThreadSnapshotWithLiveMessages(
+            finalMsgRes.messages,
+            prev[threadId],
+          ),
+        }));
+      }
 
       const resolvedTask =
         (latestTask
@@ -3390,12 +4720,27 @@ export function App() {
     readonly collab_execution_mode?: CollabExecutionMode;
     readonly reuseLocalId?: string;
   }): Promise<void> => {
+    const senderActor = meRef.current;
+    if (!senderActor) {
+      showToast("请先登录账号后再发送消息");
+      return;
+    }
+    const senderHandle = senderActor.handle;
+    const serverKey = apiBaseUrlRef.current;
+    const sendGen = sessionGenerationRef.current;
+    const scopeKey = buildAccountThreadScopeKey(
+      senderHandle,
+      params.threadId,
+      serverKey,
+    );
     const localId =
       params.reuseLocalId ??
       `local_${String(Date.now())}_${Math.random().toString(36).slice(2, 8)}`;
     const optimisticEntry: LocalOutboundMessage = {
       local_id: localId,
       thread_id: params.threadId,
+      sender_handle: senderHandle,
+      server_key: serverKey,
       body: params.body,
       reply_to_message_id: params.replyToMessageId,
       attachments: params.attachments,
@@ -3403,10 +4748,10 @@ export function App() {
       created_at: new Date().toISOString(),
     };
     setLocalOutboundByThread((prev) => {
-      const existing = (prev[params.threadId] ?? []).filter(
+      const existing = (prev[scopeKey] ?? []).filter(
         (m) => m.local_id !== localId,
       );
-      return { ...prev, [params.threadId]: [...existing, optimisticEntry] };
+      return { ...prev, [scopeKey]: [...existing, optimisticEntry] };
     });
 
     try {
@@ -3423,30 +4768,39 @@ export function App() {
       });
       setLocalOutboundByThread((prev) => ({
         ...prev,
-        [params.threadId]: (prev[params.threadId] ?? []).filter(
+        [scopeKey]: (prev[scopeKey] ?? []).filter(
           (m) => m.local_id !== localId,
         ),
       }));
+      if (sessionGenerationRef.current !== sendGen) {
+        return;
+      }
       setMessagesByThread((prev) => {
         const cur = prev[params.threadId] ?? [];
         if (cur.some((m) => m.message_id === res.message.message_id)) {
           return prev;
         }
-        return { ...prev, [params.threadId]: [...cur, res.message] };
+        return {
+          ...prev,
+          [params.threadId]: [...cur, res.message].sort((a, b) => a.seq - b.seq),
+        };
       });
-      void refreshThreads();
+      void refreshThreads(sendGen);
     } catch (err) {
       const errMsg =
         err instanceof Error ? err.message : "发送失败，请重试";
       setLocalOutboundByThread((prev) => ({
         ...prev,
-        [params.threadId]: (prev[params.threadId] ?? []).map((m) =>
+        [scopeKey]: (prev[scopeKey] ?? []).map((m) =>
           m.local_id === localId
             ? { ...m, state: "failed", error_message: errMsg }
             : m,
         ),
       }));
-      if (params.body.trim().startsWith("/")) {
+      if (
+        sessionGenerationRef.current === sendGen &&
+        params.body.trim().startsWith("/")
+      ) {
         showToast(errMsg);
       }
       throw err;
@@ -3456,6 +4810,17 @@ export function App() {
   const handleRetryLocalMessage = async (
     localMsg: LocalOutboundMessage,
   ): Promise<void> => {
+    const activeActor = meRef.current;
+    if (
+      !activeActor ||
+      !localMsg.sender_handle ||
+      localMsg.sender_handle.toLowerCase() !==
+        activeActor.handle.toLowerCase() ||
+      (localMsg.server_key ?? "") !== apiBaseUrlRef.current
+    ) {
+      showToast("该待发消息属于上一登录账号，已阻止跨账号重发");
+      return;
+    }
     await handleSendMessageOptimistic({
       threadId: localMsg.thread_id,
       body: localMsg.body,
@@ -3471,9 +4836,16 @@ export function App() {
     threadId: string,
     localId: string,
   ): void => {
+    const activeHandle = meRef.current?.handle;
+    if (!activeHandle) return;
+    const scopeKey = buildAccountThreadScopeKey(
+      activeHandle,
+      threadId,
+      apiBaseUrlRef.current,
+    );
     setLocalOutboundByThread((prev) => ({
       ...prev,
-      [threadId]: (prev[threadId] ?? []).filter((m) => m.local_id !== localId),
+      [scopeKey]: (prev[scopeKey] ?? []).filter((m) => m.local_id !== localId),
     }));
   };
 
@@ -3730,8 +5102,30 @@ export function App() {
 
   // Global Cmd+K / Ctrl+K quick search & universal Escape overlay dismissal
   useEffect(() => {
+    const unauthenticatedNow = me === null && sessionToken === null;
+    const onboardingVisible =
+      !unauthenticatedNow &&
+      (manualFirstRunOpen ||
+        (firstRunOpen &&
+          onboardingState !== null &&
+          !onboardingState.is_all_completed));
+    const anyModalOpen =
+      unauthenticatedNow ||
+      studioSharePosterOpen ||
+      cloudSyncOpen ||
+      createCircleModalOpen ||
+      customizerBotHandle !== null ||
+      goldenModal.kind !== "none" ||
+      setupWizardOpen ||
+      modal.kind !== "none" ||
+      onboardingVisible;
+
     const onGlobalKeyDown = (ev: KeyboardEvent): void => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+        if (anyModalOpen) {
+          ev.preventDefault();
+          return;
+        }
         ev.preventDefault();
         if (section === "plaza") {
           const plazaInput = document.querySelector<HTMLInputElement>(
@@ -3792,11 +5186,6 @@ export function App() {
           }
           return;
         }
-        const onboardingVisible =
-          manualFirstRunOpen ||
-          (firstRunOpen &&
-            onboardingState !== null &&
-            !onboardingState.is_all_completed);
         if (onboardingVisible) {
           handleFirstRunSkip();
           return;
@@ -3806,13 +5195,14 @@ export function App() {
           return;
         }
         if (drawer.kind !== "closed") {
-          setDrawer({ kind: "closed" });
+          handleCloseDrawer();
         }
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, [
+    sessionToken,
     section,
     studioSharePosterOpen,
     cloudSyncOpen,
@@ -3828,6 +5218,7 @@ export function App() {
     campPipOpen,
     drawer.kind,
     handleFirstRunSkip,
+    handleCloseDrawer,
   ]);
   const showcaseThread = useMemo(
     () => threads.find((t) => t.thread_id === SHOWCASE_THREAD_ID) ?? null,
@@ -3946,9 +5337,41 @@ export function App() {
     handleJumpToScreeningCenter();
   };
 
+  const activeActorDraftsByThread = useMemo(
+    () => extractScopedDraftsForActor(draftsByThread, me?.handle, apiBaseUrl),
+    [draftsByThread, me?.handle, apiBaseUrl],
+  );
+
+  const handleLoadPostComments = useCallback(
+    async (postId: string): Promise<void> => {
+      const expectedGen = sessionGenerationRef.current;
+      const res = await platformApi.listComments(postId);
+      if (sessionGenerationRef.current !== expectedGen) return;
+      markCommentIdsSeen(
+        postId,
+        res.items.map((c) => c.comment_id),
+      );
+      setCommentsByPost((prev) => ({ ...prev, [postId]: res.items }));
+      mapPostAcrossViews(postId, (p) => ({
+        ...p,
+        comment_count: res.items.length,
+      }));
+    },
+    [markCommentIdsSeen, mapPostAcrossViews],
+  );
+
+  const handleClearFocusedPost = useCallback((): void => {
+    setFocusedPlazaPostId(null);
+    setFocusedPostStatus("idle");
+    stripDeepLinkParamsFromUrl(["post"]);
+  }, [stripDeepLinkParamsFromUrl]);
+
   const isWorkbenchOpen = drawer.kind === "workspace_task";
+  const isUnauthenticated = me === null && sessionToken === null;
+  const sidebarScopeKey = `${apiBaseUrl}::${sessionToken ?? "anon"}::${me?.actor_id ?? "none"}`;
 
   return (
+    <StudioViewerHandleContext.Provider value={me?.handle ?? null}>
     <StudioTasksContext.Provider value={workspaceTasks}>
     <div
       className={`bc-shell ${mobileShellModeClass} ${minimalistMode ? "bc-minimalist-mode" : ""} ${sidebarCollapsed && section !== "camp" ? "bc-sidebar-collapsed" : ""} ${isWorkbenchOpen ? "bc-shell-workbench-open" : ""}`}
@@ -3981,6 +5404,11 @@ export function App() {
             (typeof window !== "undefined" && window.innerWidth <= 900)
           ) {
             setDrawer({ kind: "closed" });
+          }
+          if (section === "plaza" && next !== "plaza") {
+            stripDeepLinkParamsFromUrl(["circle", "post", "host"]);
+          } else if (section === "camp" && next !== "camp") {
+            stripDeepLinkParamsFromUrl(["host"]);
           }
           if (section === "im" && next !== "im" && selectedThreadId) {
             setPreviousThreadId(selectedThreadId);
@@ -4071,9 +5499,11 @@ export function App() {
         onToggleMinimalistMode={handleToggleMinimalistMode}
       />
 
-      {/* Pane 2: Dynamic Context Sidebar (hidden on full-screen Camp & Docking Center) */}
-      {section !== "camp" && section !== "workspace" ? (
+      {/* Pane 2: Dynamic Context Sidebar (hidden on full-screen Camp, Docking Center & unauthenticated login wall) */}
+      {!isUnauthenticated && section !== "camp" && section !== "workspace" ? (
         <ContextSidebar
+          key={sidebarScopeKey}
+          sessionScopeKey={sidebarScopeKey}
           section={section}
           me={me}
           threads={threads}
@@ -4110,8 +5540,10 @@ export function App() {
           }}
           socialTab={socialTab}
           onSelectSocialTab={(nextTab) => {
+            selectedCircleIdRef.current = null;
             setSelectedCircleId(null);
             setCircleDetail(null);
+            stripDeepLinkParamsFromUrl(["circle", "post"]);
             setSocialTab(nextTab);
           }}
           availableTags={availableTags}
@@ -4154,7 +5586,7 @@ export function App() {
             setDrawer({ kind: "workspace_task", taskId });
           }}
           minimalistMode={minimalistMode}
-          draftsByThread={draftsByThread}
+          draftsByThread={activeActorDraftsByThread}
           savedThreadId={savedMessagesThread?.thread_id ?? null}
           onJumpToSavedMessages={handleOpenSavedMessages}
           onOpenSetupWizard={() => {
@@ -4170,7 +5602,24 @@ export function App() {
       ) : null}
 
       {/* Pane 3: Fluid Main Stage */}
-      {section === "camp" && !minimalistMode ? (
+      {isUnauthenticated ? (
+        <main
+          className="bc-stage"
+          data-testid="auth-required-stage"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+            color: "var(--text-secondary)",
+            fontSize: "14px",
+          }}
+        >
+          {isBootingAuth
+            ? "正在校验会话登录状态…"
+            : "请先登录或注册 BotCamp 账号"}
+        </main>
+      ) : section === "camp" && !minimalistMode ? (
         <Suspense
           fallback={
             <main className="bc-office-stage" data-testid="office-stage">
@@ -4180,6 +5629,7 @@ export function App() {
         >
           <OfficeStage
             villagers={campOverview?.villagers ?? []}
+            viewerHandle={me?.handle ?? null}
             loading={campLoading}
             onRefresh={() => void refreshCampOverview()}
             onSendLiveTask={handleSendLiveTaskFromCamp}
@@ -4235,7 +5685,7 @@ export function App() {
           }}
           needsActionCount={homeNeedsActionCount}
           onJumpToNeedsAction={jumpToHomeNeedsAction}
-          onMobileBackToThreads={() => setMobileImView("threads")}
+          onMobileBackToThreads={handleMobileBackToThreads}
           onOpenAccountSwitch={() => setModal({ kind: "register" })}
           savedNotes={savedNotes}
           onOpenSavedMessages={handleOpenSavedMessages}
@@ -4249,9 +5699,11 @@ export function App() {
           }
           activeTypers={
             selectedThread
-              ? (typingByThread[selectedThread.thread_id] ??
-                selectedThread.active_typers ??
-                [])
+              ? (
+                  typingByThread[selectedThread.thread_id] ??
+                  selectedThread.active_typers ??
+                  []
+                ).filter((t) => isTyperActiveNow(t, Date.now()))
               : []
           }
           runnerOnline={
@@ -4260,13 +5712,29 @@ export function App() {
               : (aiProviders?.runner_online ?? false)
           }
           draft={
-            selectedThread ? (draftsByThread[selectedThread.thread_id] ?? "") : ""
+            selectedThread
+              ? (activeActorDraftsByThread[selectedThread.thread_id] ?? "")
+              : ""
           }
           onChangeDraft={handleChangeDraft}
           onSendMessage={handleSendMessageOptimistic}
           localOutboundMessages={
-            selectedThread
-              ? (localOutboundByThread[selectedThread.thread_id] ?? [])
+            selectedThread && me
+              ? (
+                  localOutboundByThread[
+                    buildAccountThreadScopeKey(
+                      me.handle,
+                      selectedThread.thread_id,
+                      apiBaseUrl,
+                    )
+                  ] ?? []
+                ).filter(
+                  (m) =>
+                    Boolean(m.sender_handle) &&
+                    m.sender_handle?.toLowerCase() ===
+                      me.handle.toLowerCase() &&
+                    (m.server_key ?? "") === apiBaseUrl,
+                )
               : []
           }
           onRetryLocalMessage={handleRetryLocalMessage}
@@ -4358,7 +5826,7 @@ export function App() {
           onJumpToPlazaPost={() => setSection("plaza")}
           onToggleWorkspaceDrawer={() => {
             if (drawer.kind === "workspace_task") {
-              setDrawer({ kind: "closed" });
+              handleCloseDrawer();
               return;
             }
             const threadTask =
@@ -4400,7 +5868,7 @@ export function App() {
             void refreshCampOverview();
           }}
           onCollectAllCampHarvests={handleCollectAllCampHarvestsFromPip}
-          onMobileBackToThreads={() => setMobileImView("threads")}
+          onMobileBackToThreads={handleMobileBackToThreads}
           onToggleThreadPrefs={(tid, patch) =>
             void handleToggleThreadPrefs(tid, patch)
           }
@@ -4415,7 +5883,10 @@ export function App() {
           me={me}
           tab={socialTab}
           onSelectTab={(nextTab) => {
+            selectedCircleIdRef.current = null;
             setSelectedCircleId(null);
+            setCircleDetail(null);
+            stripDeepLinkParamsFromUrl(["circle", "post"]);
             setSocialTab(nextTab);
           }}
           selectedTag={selectedTag}
@@ -4431,6 +5902,7 @@ export function App() {
           onClearTag={() => setSelectedTag(null)}
           onSelectTag={(tag) => setSelectedTag(tag)}
           onPublishPost={async (params) => {
+            const publishGen = sessionGenerationRef.current;
             try {
               const targetCircleId = params.circle_id?.trim() || null;
               const prevCircleSummary = targetCircleId
@@ -4449,6 +5921,14 @@ export function App() {
                 prevCircleSummary?.viewer_pairing_count ?? 0;
 
               const created = await platformApi.createPost(params);
+              if (sessionGenerationRef.current !== publishGen) return;
+              const intercepted = isStewardFilteredPost(created.post);
+              if (intercepted) {
+                ownStewardFilteredPostsRef.current.set(
+                  created.post.post_id,
+                  created.post,
+                );
+              }
               const targetChannelId = params.channel_thread_id?.trim() || null;
               if (targetChannelId) {
                 await platformApi
@@ -4456,6 +5936,7 @@ export function App() {
                     thread_id: targetChannelId,
                   })
                   .catch(() => undefined);
+                if (sessionGenerationRef.current !== publishGen) return;
               }
 
               const nextCircleDetail = targetCircleId
@@ -4466,21 +5947,38 @@ export function App() {
                     })
                     .catch(() => null)
                 : null;
-              if (nextCircleDetail && selectedCircleId === targetCircleId) {
+              if (sessionGenerationRef.current !== publishGen) return;
+              if (
+                nextCircleDetail &&
+                selectedCircleIdRef.current === targetCircleId
+              ) {
                 setCircleDetail(nextCircleDetail);
               }
 
               await Promise.all([
-                refreshFeed(),
-                refreshCircles(),
-                refreshOnboarding(),
+                refreshFeed(undefined, undefined, undefined, {
+                  expectedGen: publishGen,
+                }),
+                refreshCircles(publishGen),
+                refreshOnboarding(publishGen),
                 ...(targetChannelId
-                  ? [refreshThreads(), refreshMessages(targetChannelId)]
+                  ? [
+                      refreshThreads(publishGen),
+                      refreshMessages(targetChannelId, publishGen),
+                    ]
                   : []),
                 ...(selectedCircleId && selectedCircleId !== targetCircleId
-                  ? [refreshCircleDetail(selectedCircleId)]
+                  ? [
+                      refreshCircleDetail(
+                        selectedCircleId,
+                        undefined,
+                        undefined,
+                        publishGen,
+                      ),
+                    ]
                   : []),
               ]);
+              if (sessionGenerationRef.current !== publishGen) return;
 
               const pairingsIncreased = Boolean(
                 targetCircleId &&
@@ -4495,12 +5993,32 @@ export function App() {
                     )),
               );
 
-              if (
-                created.post.distribution?.circle_admission ===
-                "steward_filtered"
-              ) {
+              if (intercepted) {
+                setFeedPosts((prev) =>
+                  prev.some((p) => p.post_id === created.post.post_id)
+                    ? prev
+                    : [created.post, ...prev],
+                );
+                if (
+                  targetCircleId &&
+                  selectedCircleIdRef.current === targetCircleId
+                ) {
+                  setCircleDetail((prev) => {
+                    if (!prev || prev.circle.circle_id !== targetCircleId) {
+                      return prev;
+                    }
+                    return prev.stream_posts.some(
+                      (p) => p.post_id === created.post.post_id,
+                    )
+                      ? prev
+                      : {
+                          ...prev,
+                          stream_posts: [created.post, ...prev.stream_posts],
+                        };
+                  });
+                }
                 showToast(
-                  "该内容未通过圈子过滤规则（疑似低信息量或广告水帖），已被守圈助理拦截",
+                  "动态已被守圈规则拦截（仅自己可见），请根据提示调整内容",
                 );
               } else if (pairingsIncreased && targetCircleId) {
                 showToast(
@@ -4509,6 +6027,7 @@ export function App() {
                     durationMs: 7000,
                     onClick: () => {
                       setSection("plaza");
+                      selectedCircleIdRef.current = targetCircleId;
                       setSelectedCircleId(targetCircleId);
                       setOpenCirclePairingsSignal((n) => n + 1);
                     },
@@ -4524,7 +6043,11 @@ export function App() {
                 );
               }
             } catch (err) {
-              showToast(err instanceof Error ? err.message : "发布失败，请稍后重试");
+              if (sessionGenerationRef.current === publishGen) {
+                showToast(
+                  err instanceof Error ? err.message : "发布失败，请稍后重试",
+                );
+              }
               throw err;
             }
           }}
@@ -4565,23 +6088,14 @@ export function App() {
           onToggleFollow={(handle, isFollowing) =>
             void handleToggleFollow(handle, isFollowing)
           }
-          onLoadComments={async (postId) => {
-            const res = await platformApi.listComments(postId);
-            markCommentIdsSeen(
-              postId,
-              res.items.map((c) => c.comment_id),
-            );
-            setCommentsByPost((prev) => ({ ...prev, [postId]: res.items }));
-            mapPostAcrossViews(postId, (p) => ({
-              ...p,
-              comment_count: res.items.length,
-            }));
-          }}
+          onLoadComments={handleLoadPostComments}
           onCreateComment={async (postId, body, parentCommentId) => {
+            const expectedGen = sessionGenerationRef.current;
             const res = await platformApi.createComment(postId, {
               body,
               ...(parentCommentId ? { parent_comment_id: parentCommentId } : {}),
             });
+            if (sessionGenerationRef.current !== expectedGen) return;
             recordIncomingComment(postId, res.comment, true);
           }}
           onOpenForwardModal={(post) =>
@@ -4638,7 +6152,10 @@ export function App() {
           onUpdatePost={handleUpdatePost}
           onDeletePost={handleDeletePost}
           focusedPostId={focusedPlazaPostId}
-          onClearFocusedPost={() => setFocusedPlazaPostId(null)}
+          focusedPostStatus={focusedPostStatus}
+          onClearFocusedPost={handleClearFocusedPost}
+          searchQuery={plazaSearchQuery}
+          onSearchQueryChange={setPlazaSearchQuery}
           openPairingsSignal={openCirclePairingsSignal}
           onToggleCircleEssence={handleToggleCircleEssence}
           onConnectCirclePairing={handleConnectCirclePairing}
@@ -4802,7 +6319,7 @@ export function App() {
         profileLoading={profileLoading}
         groupThread={activeDrawerGroup}
         task={activeDrawerTask}
-        onClose={() => setDrawer({ kind: "closed" })}
+        onClose={handleCloseDrawer}
         onOpenProfile={(handle) => setDrawer({ kind: "profile", handle })}
         onStartDirectChat={(handle) => void handleStartDirectChat(handle)}
         onToggleFollow={(handle, f) => void handleToggleFollow(handle, f)}
@@ -4909,7 +6426,14 @@ export function App() {
         me={me}
         profiles={profiles}
         threads={threads}
-        onClose={() => setModal({ kind: "none" })}
+        onClose={() =>
+          setModal((prev) =>
+            me === null &&
+            (prev.kind === "register" || prev.kind === "password_login")
+              ? { kind: "register" }
+              : { kind: "none" },
+          )
+        }
         onRegister={handleRegisterAccount}
         onPasswordLogin={handlePasswordLogin}
         onStartDirectChat={handleStartDirectChat}
@@ -4968,10 +6492,11 @@ export function App() {
       {/* v1.6 True 3-Step First-Time Interactive Onboarding */}
       <FirstRunOnboardingModal
         open={
-          manualFirstRunOpen ||
-          (firstRunOpen &&
-            onboardingState !== null &&
-            !onboardingState.is_all_completed)
+          !isUnauthenticated &&
+          (manualFirstRunOpen ||
+            (firstRunOpen &&
+              onboardingState !== null &&
+              !onboardingState.is_all_completed))
         }
         initialStep={firstRunStep}
         hasShowcase={Boolean(
@@ -5138,5 +6663,6 @@ export function App() {
       ) : null}
     </div>
     </StudioTasksContext.Provider>
+    </StudioViewerHandleContext.Provider>
   );
 }

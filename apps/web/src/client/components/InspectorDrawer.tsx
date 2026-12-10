@@ -154,6 +154,7 @@ export function InspectorDrawer({
   const [handoffing, setHandoffing] = useState(false);
   const [selectingVariant, setSelectingVariant] = useState(false);
   const [localPreviewVariantId, setLocalPreviewVariantId] = useState<string | null>(null);
+  const [historyPreviewVariantId, setHistoryPreviewVariantId] = useState<string | null>(null);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
   const [previewRevision, setPreviewRevision] = useState<number | null>(null);
   const [rollingBackRevision, setRollingBackRevision] = useState(false);
@@ -204,6 +205,9 @@ export function InspectorDrawer({
         ...(task.variant_candidates
           ? { variant_candidates: task.variant_candidates }
           : {}),
+        ...(task.selected_variant_id !== undefined
+          ? { selected_variant_id: task.selected_variant_id }
+          : {}),
         updated_at: task.updated_at,
       });
     }
@@ -250,10 +254,12 @@ export function InspectorDrawer({
   const workbenchLatestRevision = task?.revision ?? null;
   useEffect(() => {
     setLocalPreviewVariantId(null);
+    setHistoryPreviewVariantId(null);
     setPreviewRevision(null);
     setVersionMenuOpen(false);
   }, [workbenchTaskId]);
   useEffect(() => {
+    setHistoryPreviewVariantId(null);
     setPreviewRevision(null);
     setVersionMenuOpen(false);
   }, [workbenchLatestRevision]);
@@ -961,13 +967,21 @@ export function InspectorDrawer({
       task.authority_owner_handle.toLowerCase() !== me.handle.toLowerCase(),
   );
 
-  const variants =
-    activeHistoricalSnapshot?.variant_candidates ??
-    task?.variant_candidates ??
-    [];
+  const variants = activeHistoricalSnapshot
+    ? (activeHistoricalSnapshot.variant_candidates ?? [])
+    : (task?.variant_candidates ?? []);
   const hasTwoVariants = variants.length >= 2;
+  const effectiveSelectedVariantId = activeHistoricalSnapshot
+    ? (activeHistoricalSnapshot.selected_variant_id ?? null)
+    : (task?.selected_variant_id ?? null);
+  const effectivePreviewVariantId = activeHistoricalSnapshot
+    ? historyPreviewVariantId
+    : previewVariantId;
   const activeVariantId =
-    previewVariantId ?? task?.selected_variant_id ?? variants[0]?.variant_id ?? null;
+    effectivePreviewVariantId ??
+    effectiveSelectedVariantId ??
+    variants[0]?.variant_id ??
+    null;
   const activeVariant =
     variants.find((v) => v.variant_id === activeVariantId) ?? variants[0] ?? null;
   const isActiveVariantAdopted = Boolean(
@@ -977,9 +991,11 @@ export function InspectorDrawer({
       task.selected_variant_id === activeVariant.variant_id &&
       task.status === "accepted",
   );
-  // Previewing a candidate (including synced compare_two selection) shows its draft on the paper.
+  // Previewing a candidate (isolated between historical snapshot and live task) shows its draft on the paper.
   const paperDoc =
-    hasTwoVariants && activeVariant && (previewVariantId || task?.selected_variant_id)
+    hasTwoVariants &&
+    activeVariant &&
+    (effectivePreviewVariantId || effectiveSelectedVariantId || !activeArtifact)
       ? {
           filename: activeVariant.filename,
           language: activeVariant.language,
@@ -1142,6 +1158,7 @@ export function InspectorDrawer({
                               setPreviewRevision(
                                 isLatest ? null : snap.revision,
                               );
+                              setHistoryPreviewVariantId(null);
                               setSelectedArtifactIdx(0);
                               setVersionMenuOpen(false);
                             }}
@@ -1178,28 +1195,50 @@ export function InspectorDrawer({
           {task && hasTwoVariants && activeVariant ? (
             <>
               <div className="bc-segmented bc-workbench-variants" role="tablist">
-                {variants.map((cand, idx) => (
-                  <button
-                    key={cand.variant_id}
-                    type="button"
-                    role="tab"
-                    aria-selected={cand.variant_id === activeVariant.variant_id}
-                    className={`bc-segmented-item ${
-                      cand.variant_id === activeVariant.variant_id ? "active" : ""
-                    }`}
-                    data-testid={`drawer-variant-tab-${cand.variant_id}`}
-                    title={`${cand.label} · 由 ${cand.author_display_name} 起草`}
-                    onClick={() => setPreviewVariantId(cand.variant_id)}
-                  >
-                    方案 {String.fromCharCode(65 + idx)}
-                    {task.selected_variant_id === cand.variant_id &&
-                    task.status === "accepted" ? (
-                      <Check size={11} aria-label="已采用" />
-                    ) : null}
-                  </button>
-                ))}
+                {variants.map((cand, idx) => {
+                  const isVariantAdoptedInScope = activeHistoricalSnapshot
+                    ? activeHistoricalSnapshot.selected_variant_id === cand.variant_id
+                    : task.selected_variant_id === cand.variant_id &&
+                      task.status === "accepted";
+                  return (
+                    <button
+                      key={cand.variant_id}
+                      type="button"
+                      role="tab"
+                      aria-selected={cand.variant_id === activeVariant.variant_id}
+                      className={`bc-segmented-item ${
+                        cand.variant_id === activeVariant.variant_id ? "active" : ""
+                      }`}
+                      data-testid={`drawer-variant-tab-${cand.variant_id}`}
+                      title={`${cand.label} · 由 ${cand.author_display_name} 起草`}
+                      onClick={() => {
+                        if (activeHistoricalSnapshot) {
+                          setHistoryPreviewVariantId(cand.variant_id);
+                        } else {
+                          setPreviewVariantId(cand.variant_id);
+                        }
+                      }}
+                    >
+                      方案 {String.fromCharCode(65 + idx)}
+                      {isVariantAdoptedInScope ? (
+                        <Check size={11} aria-label="已采用" />
+                      ) : null}
+                    </button>
+                  );
+                })}
               </div>
-              {onSelectTaskVariant && !isActiveVariantAdopted ? (
+              {isPreviewingHistoricalSnapshot ? (
+                <span
+                  className="bc-version-pill"
+                  data-testid="drawer-history-variant-hint"
+                  title="历史快照仅供预览，请先点击下方「⏪ 回滚恢复到此版」后再采用方案"
+                >
+                  请先「⏪ 回滚恢复到此版」
+                </span>
+              ) : onSelectTaskVariant &&
+                !isActiveVariantAdopted &&
+                task.status !== "stopped" &&
+                task.status !== "failed" ? (
                 <button
                   type="button"
                   className="bc-btn sm primary"
@@ -1299,7 +1338,10 @@ export function InspectorDrawer({
                     type="button"
                     className="bc-btn sm ghost"
                     data-testid="workbench-exit-history-preview-btn"
-                    onClick={() => setPreviewRevision(null)}
+                    onClick={() => {
+                      setHistoryPreviewVariantId(null);
+                      setPreviewRevision(null);
+                    }}
                   >
                     返回最新版 (v{String(task.revision)})
                   </button>
@@ -1333,7 +1375,7 @@ export function InspectorDrawer({
               </div>
             ) : null}
 
-            {displayedArtifacts.length > 1 && !previewVariantId ? (
+            {displayedArtifacts.length > 1 && !effectivePreviewVariantId ? (
               <div className="bc-workbench-file-tabs">
                 {displayedArtifacts.map((art, idx) => {
                   const kindSym = changeKindSymbol(art.change_kind);
@@ -1369,11 +1411,11 @@ export function InspectorDrawer({
                   previousContent={previousArtifactContent}
                   unifiedDiff={paperDoc.unifiedDiff}
                   revisionNumber={displayedRevision}
-                  readOnly={isPreviewingHistoricalSnapshot || isAcceptedLocked}
+                  readOnly={!canRevise}
                   busy={submittingRevise || task.apply_status === "applying"}
                   onSubmitAnnotations={async (annotations, summaryNote) => {
-                    if (isPreviewingHistoricalSnapshot || isAcceptedLocked) {
-                      return;
+                    if (!canRevise) {
+                      throw new Error("当前任务处于只读状态，无法提交批注修订");
                     }
                     setSubmittingRevise(true);
                     try {
@@ -1633,10 +1675,23 @@ export function InspectorDrawer({
                       type="button"
                       className="bc-btn sm ghost"
                       data-testid="drawer-publish-feed-btn"
-                      onClick={() => onPublishTaskToFeed(task.task_id)}
+                      disabled={task.status !== "accepted"}
+                      title={
+                        task.status !== "accepted"
+                          ? "请先点击「确认采用」验收后再发布"
+                          : "将已验收成果发布到动态广场"
+                      }
+                      onClick={() => {
+                        if (task.status !== "accepted") return;
+                        onPublishTaskToFeed(task.task_id);
+                      }}
                     >
                       <Megaphone size={13} />
-                      <span>发布到动态广场</span>
+                      <span>
+                        {task.status === "accepted"
+                          ? "发布到动态广场"
+                          : "请先点击「确认采用」验收后再发布"}
+                      </span>
                     </button>
                   ) : null}
                 </div>

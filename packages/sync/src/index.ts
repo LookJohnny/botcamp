@@ -1,4 +1,10 @@
-import { definePackageBoundary } from "@botcamp/contracts";
+import {
+  API_ERROR_CODES,
+  BotCampApiError,
+  definePackageBoundary,
+} from "@botcamp/contracts";
+
+export const MAX_SYNC_REPLAY_LIMIT = 500;
 
 export const SYNC_PACKAGE = definePackageBoundary({
   name: "@botcamp/sync",
@@ -105,29 +111,74 @@ export class ConversationSyncEngine {
     readonly limit?: number;
     readonly authorizeDomain: (resourceDomainId: string) => boolean;
   }): IncrementalReplayResult {
-    const stream = this.conversationStreams.get(params.conversation_id) ?? [];
-    const first = stream[0];
-    if (first && !params.authorizeDomain(first.resource_domain_id)) {
-      throw new Error(
-        `Sync replay denied for conversation "${params.conversation_id}" in domain "${first.resource_domain_id}".`,
+    if (!Number.isSafeInteger(params.after_seq) || params.after_seq < 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid sync cursor "after_seq": expected a non-negative safe integer, got ${String(params.after_seq)}.`,
       );
     }
 
-    const startIndex = Math.max(0, params.after_seq);
-    const maxBatch = params.limit ?? 500;
-    const slice = stream
-      .slice(startIndex, startIndex + maxBatch)
-      .filter((msg) => params.authorizeDomain(msg.resource_domain_id));
+    const maxBatch =
+      params.limit === undefined ? MAX_SYNC_REPLAY_LIMIT : params.limit;
+    if (
+      !Number.isSafeInteger(maxBatch) ||
+      maxBatch < 1 ||
+      maxBatch > MAX_SYNC_REPLAY_LIMIT
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid sync replay "limit": expected a safe integer in 1..${String(MAX_SYNC_REPLAY_LIMIT)}, got ${String(params.limit)}.`,
+      );
+    }
 
-    const lastMsg = slice[slice.length - 1];
-    const nextCursor = lastMsg ? lastMsg.seq : params.after_seq;
+    const stream = this.conversationStreams.get(params.conversation_id) ?? [];
+    const first = stream[0];
+    if (first && !params.authorizeDomain(first.resource_domain_id)) {
+      const checkedDomains = new Set<string>([first.resource_domain_id]);
+      let anyAuthorizedDomain = false;
+      for (const msg of stream) {
+        if (checkedDomains.has(msg.resource_domain_id)) {
+          continue;
+        }
+        checkedDomains.add(msg.resource_domain_id);
+        if (params.authorizeDomain(msg.resource_domain_id)) {
+          anyAuthorizedDomain = true;
+          break;
+        }
+      }
+      if (!anyAuthorizedDomain) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          `Sync replay denied for conversation "${params.conversation_id}" in domain "${first.resource_domain_id}".`,
+        );
+      }
+    }
+
+    const visible: SequencedConversationMessage[] = [];
+    let scanIndex = Math.min(params.after_seq, stream.length);
+    let lastScannedSeq = params.after_seq;
+
+    while (scanIndex < stream.length && visible.length < maxBatch) {
+      const msg = stream[scanIndex];
+      scanIndex += 1;
+      if (!msg) {
+        continue;
+      }
+      lastScannedSeq = msg.seq;
+      if (params.authorizeDomain(msg.resource_domain_id)) {
+        visible.push(msg);
+      }
+    }
 
     return Object.freeze({
       conversation_id: params.conversation_id,
       from_after_seq: params.after_seq,
-      next_cursor_seq: nextCursor,
-      has_more: startIndex + slice.length < stream.length,
-      messages: Object.freeze(slice),
+      next_cursor_seq: lastScannedSeq,
+      has_more: scanIndex < stream.length,
+      messages: Object.freeze(visible),
     });
   }
 
@@ -136,6 +187,13 @@ export class ConversationSyncEngine {
     conversationId: string,
     seq: number,
   ): number {
+    if (!Number.isSafeInteger(seq) || seq < 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid read cursor "seq": expected a non-negative safe integer, got ${String(seq)}.`,
+      );
+    }
     const key = `${principalId}::${conversationId}`;
     const current = this.readCursors.get(key) ?? 0;
     const updated = Math.max(current, seq);

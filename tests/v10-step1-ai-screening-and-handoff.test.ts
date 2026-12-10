@@ -132,7 +132,7 @@ async function registerHuman(
   const res = await gateway.dispatch({
     method: "POST",
     path: "/v1/platform/auth/register",
-    body: params,
+    body: { password: "TestPassword123!", ...params },
   });
   expect(res.status).toBe(201);
   const data = res.body as {

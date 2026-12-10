@@ -17,8 +17,9 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { platformApi } from "../api.js";
+import { attachModalFocusTrap } from "../ux-state.js";
 import type {
   AccountExportBundle,
   ActorView,
@@ -57,7 +58,7 @@ export interface ModalsProps {
   readonly onRegister: (params: {
     readonly handle: string;
     readonly display_name: string;
-    readonly password?: string;
+    readonly password: string;
     readonly bio?: string;
     readonly avatar_emoji?: string;
   }) => Promise<void>;
@@ -130,6 +131,7 @@ export function Modals({
   const [regHandle, setRegHandle] = useState("");
   const [regName, setRegName] = useState("");
   const [regPassword, setRegPassword] = useState("");
+  const [regPasswordError, setRegPasswordError] = useState<string | null>(null);
   const [regBio, setRegBio] = useState("");
   const [regEmoji, setRegEmoji] = useState("🦊");
 
@@ -212,21 +214,33 @@ export function Modals({
   }, [modal.kind]);
 
   const [submitting, setSubmitting] = useState(false);
+  const modalDialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (modal.kind === "none") return;
+    const isRequiredAuthGate = modal.kind === "register" && me === null;
     const onKeyDown = (ev: KeyboardEvent): void => {
       if (ev.key === "Escape") {
+        if (isRequiredAuthGate) {
+          ev.preventDefault();
+          return;
+        }
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modal.kind, onClose]);
+  }, [modal.kind, me, onClose]);
+
+  useEffect(() => {
+    if (modal.kind === "none") return undefined;
+    return attachModalFocusTrap(modalDialogRef.current);
+  }, [modal.kind, authMode]);
 
   useEffect(() => {
     if (modal.kind === "register") {
       setAuthMode(me ? "register" : "login");
+      setRegPasswordError(null);
     }
     if (modal.kind === "bind_project_dir") {
       setProjectDirInput(modal.thread.source_project_dir ?? "");
@@ -260,19 +274,30 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={me ? onClose : undefined}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="register-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-auth-modal-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              id="bc-auth-modal-heading"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+            >
               <UserPlus size={18} color="var(--accent-sky)" />
               <span>{authMode === "login" ? "登录 BotCamp 账号" : "注册全新真人账号"}</span>
             </span>
             {me ? (
-              <button type="button" className="bc-hover-btn" onClick={onClose}>
+              <button
+                type="button"
+                className="bc-hover-btn"
+                aria-label="关闭"
+                onClick={onClose}
+              >
                 <X size={18} />
               </button>
             ) : null}
@@ -283,7 +308,10 @@ export function Modals({
               type="button"
               className={`bc-btn ${authMode === "login" ? "primary" : ""}`}
               style={{ flex: 1 }}
-              onClick={() => setAuthMode("login")}
+              onClick={() => {
+                setAuthMode("login");
+                setRegPasswordError(null);
+              }}
             >
               已有账号登录
             </button>
@@ -291,7 +319,10 @@ export function Modals({
               type="button"
               className={`bc-btn ${authMode === "register" ? "primary" : ""}`}
               style={{ flex: 1 }}
-              onClick={() => setAuthMode("register")}
+              onClick={() => {
+                setAuthMode("register");
+                setRegPasswordError(null);
+              }}
             >
               注册新账号
             </button>
@@ -300,8 +331,11 @@ export function Modals({
           {authMode === "login" ? (
             <>
               <div>
-                <label className="bc-field-label">专属账号标识 @用户名</label>
+                <label className="bc-field-label" htmlFor="bc-login-handle-input">
+                  专属账号标识 @用户名
+                </label>
                 <input
+                  id="bc-login-handle-input"
                   type="text"
                   className="bc-field-input"
                   data-testid="login-handle-input"
@@ -311,8 +345,11 @@ export function Modals({
                 />
               </div>
               <div>
-                <label className="bc-field-label">密码</label>
+                <label className="bc-field-label" htmlFor="bc-login-password-input">
+                  密码
+                </label>
                 <input
+                  id="bc-login-password-input"
                   type="password"
                   className="bc-field-input"
                   data-testid="login-password-input"
@@ -357,8 +394,11 @@ export function Modals({
           ) : (
             <>
               <div>
-                <label className="bc-field-label">专属账号标识 @用户名（小写字母/数字/下划线）</label>
+                <label className="bc-field-label" htmlFor="bc-register-handle-input">
+                  专属账号标识 @用户名（小写字母/数字/下划线）
+                </label>
                 <input
+                  id="bc-register-handle-input"
                   type="text"
                   className="bc-field-input"
                   data-testid="register-handle-input"
@@ -370,8 +410,11 @@ export function Modals({
 
               <div style={{ display: "grid", gridTemplateColumns: "1fr 90px", gap: 10 }}>
                 <div>
-                  <label className="bc-field-label">昵称</label>
+                  <label className="bc-field-label" htmlFor="bc-register-name-input">
+                    昵称
+                  </label>
                   <input
+                    id="bc-register-name-input"
                     type="text"
                     className="bc-field-input"
                     data-testid="register-name-input"
@@ -381,8 +424,11 @@ export function Modals({
                   />
                 </div>
                 <div>
-                  <label className="bc-field-label">头像标识</label>
+                  <label className="bc-field-label" htmlFor="bc-register-emoji-input">
+                    头像标识
+                  </label>
                   <input
+                    id="bc-register-emoji-input"
                     type="text"
                     className="bc-field-input"
                     value={regEmoji}
@@ -392,19 +438,56 @@ export function Modals({
               </div>
 
               <div>
-                <label className="bc-field-label">密码（可选；留空可免密快速切换）</label>
+                <label className="bc-field-label" htmlFor="bc-register-password-input">
+                  设置登录密码（6–256 位字符）
+                </label>
                 <input
+                  id="bc-register-password-input"
                   type="password"
                   className="bc-field-input"
-                  placeholder="设置登录密码（可选）"
+                  data-testid="register-password-input"
+                  placeholder="设置登录密码（6–256 位字符）"
+                  required
+                  minLength={6}
+                  maxLength={256}
+                  aria-invalid={regPasswordError !== null}
                   value={regPassword}
-                  onChange={(e) => setRegPassword(e.target.value)}
+                  onChange={(e) => {
+                    const nextPassword = e.target.value;
+                    setRegPassword(nextPassword);
+                    if (nextPassword.length === 0) {
+                      setRegPasswordError(null);
+                    } else if (
+                      nextPassword.length < 6 ||
+                      nextPassword.length > 256
+                    ) {
+                      setRegPasswordError("登录密码长度需为 6–256 位字符。");
+                    } else {
+                      setRegPasswordError(null);
+                    }
+                  }}
                 />
+                {regPasswordError ? (
+                  <div
+                    data-testid="register-password-error"
+                    role="alert"
+                    style={{
+                      marginTop: 4,
+                      fontSize: "12px",
+                      color: "var(--accent-rose, #e11d48)",
+                    }}
+                  >
+                    {regPasswordError}
+                  </div>
+                ) : null}
               </div>
 
               <div>
-                <label className="bc-field-label">个人简介</label>
+                <label className="bc-field-label" htmlFor="bc-register-bio-input">
+                  个人简介
+                </label>
                 <input
+                  id="bc-register-bio-input"
                   type="text"
                   className="bc-field-input"
                   placeholder="介绍一下你的角色或兴趣领域..."
@@ -425,11 +508,16 @@ export function Modals({
                   data-testid="register-submit-btn"
                   disabled={submitting || !regHandle.trim() || !regName.trim()}
                   onClick={() => {
+                    if (regPassword.length < 6 || regPassword.length > 256) {
+                      setRegPasswordError("请输入 6–256 位登录密码。");
+                      return;
+                    }
+                    setRegPasswordError(null);
                     setSubmitting(true);
                     void onRegister({
                       handle: regHandle.trim(),
                       display_name: regName.trim(),
-                      ...(regPassword.length > 0 ? { password: regPassword } : {}),
+                      password: regPassword,
                       ...(regBio.trim() ? { bio: regBio.trim() } : {}),
                       avatar_emoji: regEmoji.trim() || "🙂",
                     })
@@ -437,8 +525,12 @@ export function Modals({
                         setRegHandle("");
                         setRegName("");
                         setRegPassword("");
+                        setRegPasswordError(null);
                         setRegBio("");
                         onClose();
+                      })
+                      .catch(() => {
+                        // Parent handler surfaces registration errors via toast
                       })
                       .finally(() => setSubmitting(false));
                   }}
@@ -457,24 +549,40 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-password-login-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span>登录 {modal.account.display_name} (@{modal.account.handle})</span>
-            <button type="button" className="bc-hover-btn" onClick={onClose}>
+            <span id="bc-password-login-heading">
+              登录 {modal.account.display_name} (@{modal.account.handle})
+            </span>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
-          <input
-            type="password"
-            className="bc-field-input"
-            placeholder="请输入账号密码..."
-            value={loginPassword}
-            onChange={(e) => setLoginPassword(e.target.value)}
-          />
+          <div>
+            <label className="bc-field-label" htmlFor="bc-account-switch-pw-input">
+              账号密码
+            </label>
+            <input
+              id="bc-account-switch-pw-input"
+              type="password"
+              className="bc-field-input"
+              placeholder="请输入账号密码..."
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+            />
+          </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="bc-btn" onClick={onClose}>
               取消
@@ -506,14 +614,22 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-new-direct-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span>💬 发起 1v1 私聊（选择真人或 Bot）</span>
-            <button type="button" className="bc-hover-btn" onClick={onClose}>
+            <span id="bc-new-direct-heading">💬 发起 1v1 私聊（选择真人或 Bot）</span>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
@@ -556,25 +672,39 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="create-group-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-create-group-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              id="bc-create-group-heading"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+            >
               <Users size={18} color="var(--accent-bot)" />
               <span>新建人机协作群</span>
             </span>
-            <button type="button" className="bc-hover-btn" onClick={onClose}>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
 
           <div>
-            <label className="bc-field-label">群名称</label>
+            <label className="bc-field-label" htmlFor="bc-group-title-input">
+              群名称
+            </label>
             <input
+              id="bc-group-title-input"
               type="text"
               className="bc-field-input"
               data-testid="group-title-input"
@@ -586,8 +716,11 @@ export function Modals({
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div>
-              <label className="bc-field-label">群简介（可选）</label>
+              <label className="bc-field-label" htmlFor="bc-group-desc-input">
+                群简介（可选）
+              </label>
               <input
+                id="bc-group-desc-input"
                 type="text"
                 className="bc-field-input"
                 placeholder="团队与多 Bot 协作目标"
@@ -596,8 +729,11 @@ export function Modals({
               />
             </div>
             <div>
-              <label className="bc-field-label">绑定工作区标识</label>
+              <label className="bc-field-label" htmlFor="bc-group-workspace-input">
+                绑定工作区标识
+              </label>
               <input
+                id="bc-group-workspace-input"
                 type="text"
                 className="bc-field-input"
                 value={groupWorkspace}
@@ -683,25 +819,38 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="create-channel-modal"
           role="dialog"
           aria-modal="true"
-          aria-label="创建公开广播频道"
+          aria-labelledby="bc-create-channel-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              id="bc-create-channel-heading"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+            >
               <Megaphone size={18} color="var(--accent-green)" />
               <span>创建公开广播频道</span>
             </span>
-            <button type="button" className="bc-hover-btn" onClick={onClose}>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
           <div>
-            <label className="bc-field-label">频道名称</label>
+            <label className="bc-field-label" htmlFor="bc-channel-title-input">
+              频道名称
+            </label>
             <input
+              id="bc-channel-title-input"
               type="text"
               className="bc-field-input"
               placeholder="例如 全栈架构前线"
@@ -710,8 +859,11 @@ export function Modals({
             />
           </div>
           <div>
-            <label className="bc-field-label">频道句柄 @handle</label>
+            <label className="bc-field-label" htmlFor="bc-channel-handle-input">
+              频道句柄 @handle
+            </label>
             <input
+              id="bc-channel-handle-input"
               type="text"
               className="bc-field-input"
               placeholder="例如 fullstack_radar"
@@ -720,8 +872,11 @@ export function Modals({
             />
           </div>
           <div>
-            <label className="bc-field-label">频道简介</label>
+            <label className="bc-field-label" htmlFor="bc-channel-desc-input">
+              频道简介
+            </label>
             <textarea
+              id="bc-channel-desc-input"
               className="bc-field-textarea"
               rows={2}
               value={channelDesc}
@@ -772,14 +927,24 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-invite-members-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span>➕ 拉新队友或 Bot 进入「{targetThread?.title ?? "群聊"}」</span>
-            <button type="button" className="bc-hover-btn" onClick={onClose}>
+            <span id="bc-invite-members-heading">
+              ➕ 拉新队友或 Bot 进入「{targetThread?.title ?? "群聊"}」
+            </span>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
@@ -853,18 +1018,29 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="bind-project-dir-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-bind-project-dir-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              id="bc-bind-project-dir-heading"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+            >
               <FolderGit2 size={18} color="var(--accent-sky)" />
               <span>绑定本机项目目录</span>
             </span>
-            <button type="button" className="bc-hover-btn" onClick={onClose}>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
@@ -875,8 +1051,11 @@ export function Modals({
           </div>
 
           <div>
-            <label className="bc-field-label">本机工程绝对路径</label>
+            <label className="bc-field-label" htmlFor="bc-bind-project-dir-input">
+              本机工程绝对路径
+            </label>
             <input
+              id="bc-bind-project-dir-input"
               type="text"
               className="bc-field-input"
               data-testid="bind-project-dir-input"
@@ -984,18 +1163,29 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal bc-runner-modal"
           data-testid="runner-control-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-runner-control-heading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              id="bc-runner-control-heading"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+            >
               <Cpu size={18} color="var(--accent-sky)" />
               <span>本机 Runner 控制与运行时诊断中心</span>
             </span>
-            <button type="button" className="bc-hover-btn" onClick={onClose}>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
@@ -1275,15 +1465,21 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal bc-runner-modal"
           data-testid="governance-export-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-governance-export-heading"
           onClick={(e) => e.stopPropagation()}
           style={{ maxWidth: 640, maxHeight: "86vh", overflowY: "auto" }}
         >
           <div className="bc-modal-header">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              id="bc-governance-export-heading"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+            >
               <Database size={18} color="var(--accent-sky)" />
               <span>套餐配额 · 能力矩阵 · 个人数据导出</span>
             </span>
@@ -1625,15 +1821,21 @@ export function Modals({
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
         <div
+          ref={modalDialogRef}
+          tabIndex={-1}
           className="bc-modal"
           data-testid="account-security-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="bc-account-security-heading"
           onClick={(e) => e.stopPropagation()}
           style={{ maxWidth: 460 }}
         >
           <div className="bc-modal-header">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              id="bc-account-security-heading"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+            >
               <KeyRound size={18} color="var(--accent-sky)" />
               <span>
                 账号安全{me ? ` · @${me.handle}` : ""}
@@ -1820,18 +2022,29 @@ export function Modals({
   return (
     <div className="bc-modal-backdrop" onClick={onClose}>
       <div
+        ref={modalDialogRef}
+        tabIndex={-1}
         className="bc-modal"
         data-testid="forward-modal"
         role="dialog"
         aria-modal="true"
+        aria-labelledby="bc-forward-modal-heading"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="bc-modal-header">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <span
+            id="bc-forward-modal-heading"
+            style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+          >
             <Forward size={18} color="var(--accent-sky)" />
             <span>转发到会话并协同跟进</span>
           </span>
-          <button type="button" className="bc-hover-btn" onClick={onClose}>
+          <button
+            type="button"
+            className="bc-hover-btn"
+            aria-label="关闭"
+            onClick={onClose}
+          >
             <X size={18} />
           </button>
         </div>
@@ -1847,8 +2060,11 @@ export function Modals({
         </div>
 
         <div>
-          <label className="bc-field-label">选择目标私聊或群聊</label>
+          <label className="bc-field-label" htmlFor="bc-forward-target-select">
+            选择目标私聊或群聊
+          </label>
           <select
+            id="bc-forward-target-select"
             className="bc-field-select"
             data-testid="forward-target-select"
             value={effectiveTargetId}
@@ -1864,7 +2080,7 @@ export function Modals({
         </div>
 
         <div>
-          <label className="bc-field-label">快捷附言（点击填入）</label>
+          <div className="bc-field-label">快捷附言（点击填入）</div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             {quickNotes.map((note, idx) => (
               <button
@@ -1887,8 +2103,11 @@ export function Modals({
         </div>
 
         <div>
-          <label className="bc-field-label">附言与跟进要求</label>
+          <label className="bc-field-label" htmlFor="bc-forward-comment-input">
+            附言与跟进要求
+          </label>
           <textarea
+            id="bc-forward-comment-input"
             className="bc-field-textarea"
             data-testid="forward-comment-input"
             rows={2}

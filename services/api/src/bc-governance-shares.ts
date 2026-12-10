@@ -531,6 +531,13 @@ export interface GovernanceAndSharingHostCallbacks {
   readonly isAgentOnline?: ((actorId: string) => boolean) | undefined;
   readonly isSpaceMember?: ((spaceId: string, actorId: string) => boolean) | undefined;
   readonly isAdminOrModerator?: ((actorId: string) => boolean) | undefined;
+  readonly onModerationAction?:
+    | ((params: {
+        readonly target_kind: ModerationTargetKind;
+        readonly target_id: string;
+        readonly action: ModerationActionKind;
+      }) => void)
+    | undefined;
 }
 
 export interface GovernanceAndSharingOptions {
@@ -3939,6 +3946,12 @@ export class GovernanceAndSharingService {
           )
           .run(nowIso, params.target_kind, targetId);
       }
+
+      this.host.onModerationAction?.({
+        target_kind: params.target_kind,
+        target_id: targetId,
+        action: params.action,
+      });
 
       const row = this.db
         .prepare("SELECT * FROM bc_moderation_actions WHERE action_id = ?")

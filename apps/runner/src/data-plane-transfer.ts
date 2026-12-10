@@ -169,6 +169,19 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
+function isParentTraversalRelPath(rel: string): boolean {
+  if (rel === "..") {
+    return true;
+  }
+  if (rel.startsWith(`..${path.sep}`)) {
+    return true;
+  }
+  if (path.sep !== "/" && rel.startsWith("../")) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Walks every path segment from `rootRealPath` to `safeRelPosix` using `lstatSync`
  * + `realpathSync` (catching both live and dangling symlinks!) and rejects any
@@ -180,7 +193,7 @@ function assertNoSymlinkOrRootEscape(
 ): string {
   const destAbs = path.resolve(rootRealPath, ...safeRelPosix.split("/"));
   const relCheck = path.relative(rootRealPath, destAbs);
-  if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+  if (isParentTraversalRelPath(relCheck) || path.isAbsolute(relCheck)) {
     throw new BotCampApiError(
       API_ERROR_CODES.POLICY_VIOLATION,
       403,
@@ -652,8 +665,116 @@ export class RunnerDataPlaneTransfer {
     let filteredSensitiveCount = 0;
     let totalBytes = 0;
 
+    const READ_CHUNK_BYTES = 64 * 1024;
+    const SENSITIVE_PROBE_BYTES = 16 * 1024;
+
     for (const candidate of candidates) {
-      const buf = fs.readFileSync(candidate.abs_path);
+      // 1. Filename-only sensitive filter BEFORE opening or allocating any bytes
+      const nameClassification = classifySensitiveSecretFile(
+        candidate.relative_path,
+      );
+      if (
+        nameClassification.sensitive &&
+        nameClassification.reason_code !== null
+      ) {
+        filteredSensitiveCount += 1;
+        securityWarnings.push(
+          Object.freeze({
+            relative_path: candidate.relative_path,
+            reason_code: nameClassification.reason_code,
+            message: `Blocked sensitive file "${candidate.relative_path}" from output upload (${nameClassification.reason_code}).`,
+          }),
+        );
+        continue;
+      }
+
+      // 2. Open fd and check `fstatSync` size BEFORE reading into memory (`r07_b` #4)
+      const fd = fs.openSync(candidate.abs_path, "r");
+      let buf: Buffer;
+      let contentSha256: string;
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) {
+          continue;
+        }
+        if (st.size > maxSingleFileBytes) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            413,
+            `Output file "${candidate.relative_path}" (${String(st.size)} bytes) exceeds max_single_file_bytes (${String(maxSingleFileBytes)}).`,
+          );
+        }
+
+        if (totalBytes + st.size > maxTotalBytes) {
+          // Probe only a tiny bounded prefix to see if this file would be filtered as sensitive;
+          // otherwise fail immediately with 413 without allocating the rest of the file!
+          const probeLen = Math.min(st.size, SENSITIVE_PROBE_BYTES);
+          const probeBuf = Buffer.allocUnsafe(probeLen);
+          let probeRead = 0;
+          while (probeRead < probeLen) {
+            const n = fs.readSync(fd, probeBuf, probeRead, probeLen - probeRead, probeRead);
+            if (n <= 0) {
+              break;
+            }
+            probeRead += n;
+          }
+          const probeClassification = classifySensitiveSecretFile(
+            candidate.relative_path,
+            probeBuf.subarray(0, probeRead),
+          );
+          if (
+            probeClassification.sensitive &&
+            probeClassification.reason_code !== null
+          ) {
+            filteredSensitiveCount += 1;
+            securityWarnings.push(
+              Object.freeze({
+                relative_path: candidate.relative_path,
+                reason_code: probeClassification.reason_code,
+                message: `Blocked sensitive file "${candidate.relative_path}" from output upload (${probeClassification.reason_code}).`,
+              }),
+            );
+            continue;
+          }
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            413,
+            `Total collected output size (${String(totalBytes + st.size)} bytes) exceeds max_total_bytes (${String(maxTotalBytes)}).`,
+          );
+        }
+
+        // Bounded streaming read enforcing hard single-file ceiling even if file grows mid-read
+        const hasher = createHash("sha256");
+        const chunks: Buffer[] = [];
+        let bytesReadTotal = 0;
+        const chunkBuf = Buffer.allocUnsafe(
+          Math.min(READ_CHUNK_BYTES, Math.max(1, maxSingleFileBytes)),
+        );
+        for (;;) {
+          const remainingAllowance = maxSingleFileBytes - bytesReadTotal;
+          const toRead = Math.min(chunkBuf.length, remainingAllowance + 1);
+          const n = fs.readSync(fd, chunkBuf, 0, toRead, bytesReadTotal);
+          if (n <= 0) {
+            break;
+          }
+          bytesReadTotal += n;
+          if (bytesReadTotal > maxSingleFileBytes) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.POLICY_VIOLATION,
+              413,
+              `Output file "${candidate.relative_path}" (${String(bytesReadTotal)} bytes) exceeds max_single_file_bytes (${String(maxSingleFileBytes)}).`,
+            );
+          }
+          const slice = Buffer.from(chunkBuf.subarray(0, n));
+          hasher.update(slice);
+          chunks.push(slice);
+        }
+        buf = Buffer.concat(chunks, bytesReadTotal);
+        contentSha256 = hasher.digest("hex");
+      } finally {
+        fs.closeSync(fd);
+      }
+
       const classification = classifySensitiveSecretFile(
         candidate.relative_path,
         buf,
@@ -672,14 +793,6 @@ export class RunnerDataPlaneTransfer {
         continue;
       }
 
-      if (buf.length > maxSingleFileBytes) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.POLICY_VIOLATION,
-          413,
-          `Output file "${candidate.relative_path}" (${String(buf.length)} bytes) exceeds max_single_file_bytes (${String(maxSingleFileBytes)}).`,
-        );
-      }
-
       totalBytes += buf.length;
       if (totalBytes > maxTotalBytes) {
         throw new BotCampApiError(
@@ -689,7 +802,6 @@ export class RunnerDataPlaneTransfer {
         );
       }
 
-      const contentSha256 = sha256Buffer(buf);
       collectedFiles.push(
         Object.freeze({
           relative_path: candidate.relative_path,

@@ -53,6 +53,7 @@ export interface ClaimedRunnerBotJob {
   readonly input_file_manifests?: readonly RunnerInputFileManifestItem[];
   readonly delegation_depth?: number;
   readonly review_id?: string | null;
+  readonly lease_epoch?: number;
 }
 
 export interface RunnerArtifactPayload {
@@ -65,6 +66,10 @@ export interface RunnerArtifactPayload {
   readonly base_sha256?: string | null;
   readonly next_sha256?: string | null;
   readonly base_content?: string | null;
+  readonly content_base64?: string | null;
+  readonly base_content_base64?: string | null;
+  readonly base_mode?: number | null;
+  readonly next_mode?: number | null;
 }
 
 export type RunnerControlDirective =
@@ -197,6 +202,74 @@ const DEFAULT_POLL_INTERVAL_MS = 800;
 const DEFAULT_TURN_TIMEOUT_MS = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const MAX_UPLOAD_ARTIFACT_TEXT_BYTES = 512 * 1024;
+const SENSITIVE_CONTENT_PROBE_BYTES = 16 * 1024;
+const COMPLETE_RECEIPT_RETRY_BACKOFFS_MS = [100, 250] as const;
+
+function hasParentTraversalSegment(relPath: string): boolean {
+  return relPath.split("/").some((segment) => segment === "..");
+}
+
+function readFileBoundedWithStat(
+  absPath: string,
+  maxBytes: number,
+): {
+  readonly exists: boolean;
+  readonly size: number;
+  readonly bytes: Buffer | null;
+  readonly probe: Buffer | undefined;
+} {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(absPath);
+  } catch {
+    return { exists: false, size: 0, bytes: null, probe: undefined };
+  }
+  if (!st.isFile() || st.isSymbolicLink()) {
+    return { exists: false, size: 0, bytes: null, probe: undefined };
+  }
+  const fd = fs.openSync(absPath, "r");
+  try {
+    const fdStat = fs.fstatSync(fd);
+    const size = fdStat.size;
+    if (size <= maxBytes) {
+      const buf = Buffer.allocUnsafe(size);
+      let offset = 0;
+      while (offset < size) {
+        const n = fs.readSync(fd, buf, offset, size - offset, offset);
+        if (n <= 0) {
+          break;
+        }
+        offset += n;
+      }
+      const exact = offset === size ? buf : buf.subarray(0, offset);
+      return { exists: true, size: exact.length, bytes: exact, probe: exact };
+    }
+    const probeLen = Math.min(size, SENSITIVE_CONTENT_PROBE_BYTES);
+    const probeBuf = Buffer.allocUnsafe(probeLen);
+    let offset = 0;
+    while (offset < probeLen) {
+      const n = fs.readSync(fd, probeBuf, offset, probeLen - offset, offset);
+      if (n <= 0) {
+        break;
+      }
+      offset += n;
+    }
+    return {
+      exists: true,
+      size,
+      bytes: null,
+      probe: probeBuf.subarray(0, offset),
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 const EXTENSION_LANGUAGES: Readonly<Record<string, string>> = Object.freeze({
   ".ts": "typescript",
@@ -392,7 +465,7 @@ function extractFencedArtifactBlocks(
     const safeName = rawName.replace(/\\/g, "/").replace(/^\/+/, "");
     if (
       safeName.length === 0 ||
-      safeName.includes("..") ||
+      hasParentTraversalSegment(safeName) ||
       safeName.includes("\0") ||
       seen.has(safeName)
     ) {
@@ -445,6 +518,7 @@ export class LocalBotJobWorker {
     | null;
   private readonly workspaceEngine: ManagedWorkspaceEngine;
   private readonly activeJobControllers = new Map<string, AbortController>();
+  private readonly activeJobLeases = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private busy = false;
@@ -486,6 +560,79 @@ export class LocalBotJobWorker {
       }
     }
     return aborted;
+  }
+
+  getActiveJobLeases(): readonly {
+    readonly job_id: string;
+    readonly lease_epoch: number;
+  }[] {
+    return Object.freeze(
+      [...this.activeJobLeases.entries()].map(([job_id, lease_epoch]) =>
+        Object.freeze({ job_id, lease_epoch }),
+      ),
+    );
+  }
+
+  private buildJobLeaseHeaders(
+    job: ClaimedRunnerBotJob,
+    includeTaskGrant = false,
+  ): Record<string, string> | undefined {
+    const out: Record<string, string> = {};
+    if (typeof job.lease_epoch === "number" && Number.isFinite(job.lease_epoch)) {
+      out["x-runner-lease-epoch"] = String(job.lease_epoch);
+    }
+    if (includeTaskGrant && job.task_grant_token) {
+      out["x-task-grant-token"] = job.task_grant_token;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  private async postCompleteReceiptWithRetry(
+    job: ClaimedRunnerBotJob,
+    payload: Readonly<Record<string, unknown>>,
+  ): Promise<{ readonly ok: boolean; readonly status: number; readonly errorMessage?: string }> {
+    const fullPayload = {
+      ...payload,
+      ...(typeof job.lease_epoch === "number" && Number.isFinite(job.lease_epoch)
+        ? { lease_epoch: job.lease_epoch }
+        : {}),
+    };
+    const extraHeaders = this.buildJobLeaseHeaders(job, true);
+    const maxAttempts = COMPLETE_RECEIPT_RETRY_BACKOFFS_MS.length + 1;
+    let lastStatus = 0;
+    let lastError = "Failed to deliver runner job completion receipt.";
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const res = await this.postRunnerControlJson(
+          `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/complete`,
+          fullPayload,
+          extraHeaders,
+        );
+        if (res.ok) {
+          return { ok: true, status: res.status };
+        }
+        lastStatus = res.status;
+        lastError = `Failed to complete runner job (HTTP ${String(res.status)}).`;
+        const retryableStatus =
+          res.status === 408 || res.status === 429 || res.status >= 500;
+        if (!retryableStatus || attempt >= COMPLETE_RECEIPT_RETRY_BACKOFFS_MS.length) {
+          break;
+        }
+      } catch (err) {
+        lastStatus = 0;
+        lastError = redactSensitiveDiagnostics(
+          err instanceof Error ? err.message : String(err),
+        );
+        if (attempt >= COMPLETE_RECEIPT_RETRY_BACKOFFS_MS.length) {
+          break;
+        }
+      }
+      const backoffMs = COMPLETE_RECEIPT_RETRY_BACKOFFS_MS[attempt] ?? 100;
+      await delayMs(backoffMs);
+    }
+
+    return { ok: false, status: lastStatus, errorMessage: lastError };
   }
 
   private async applyControlDirectives(
@@ -623,7 +770,7 @@ export class LocalBotJobWorker {
         .replace(/^\/+/, "");
       if (
         normalized.length === 0 ||
-        normalized.includes("..") ||
+        hasParentTraversalSegment(normalized) ||
         normalized.includes("\0") ||
         seenPaths.has(normalized) ||
         isSensitiveSecretFile(normalized)
@@ -817,6 +964,20 @@ export class LocalBotJobWorker {
             content: typeof obj["content"] === "string" ? obj["content"] : "",
             base_content:
               typeof obj["base_content"] === "string" ? obj["base_content"] : null,
+            ...(typeof obj["content_base64"] === "string"
+              ? { content_base64: obj["content_base64"] }
+              : {}),
+            ...(typeof obj["base_content_base64"] === "string"
+              ? { base_content_base64: obj["base_content_base64"] }
+              : {}),
+            ...(typeof obj["base_mode"] === "number" &&
+            Number.isInteger(obj["base_mode"])
+              ? { base_mode: obj["base_mode"] }
+              : {}),
+            ...(typeof obj["next_mode"] === "number" &&
+            Number.isInteger(obj["next_mode"])
+              ? { next_mode: obj["next_mode"] }
+              : {}),
           }),
         );
       }
@@ -858,7 +1019,7 @@ export class LocalBotJobWorker {
         const normalized = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
         if (
           normalized.length === 0 ||
-          normalized.includes("..") ||
+          hasParentTraversalSegment(normalized) ||
           normalized.includes("\0") ||
           seenPaths.has(normalized) ||
           isSensitiveSecretFile(normalized)
@@ -890,6 +1051,9 @@ export class LocalBotJobWorker {
   private async executeApplyChangesJob(
     job: ClaimedRunnerBotJob,
   ): Promise<BotJobPollOutcome> {
+    this.activeJobLeases.set(job.job_id, job.lease_epoch ?? 0);
+    let appliedPaths: readonly string[];
+    let appliedAt: string;
     try {
       const sourceDir = job.source_project_dir?.trim() ?? "";
       if (sourceDir.length === 0) {
@@ -906,7 +1070,9 @@ export class LocalBotJobWorker {
         const contentBuf =
           entry.change_kind === "deleted"
             ? undefined
-            : Buffer.from(entry.content, "utf8");
+            : typeof entry.content_base64 === "string"
+              ? Buffer.from(entry.content_base64, "base64")
+              : Buffer.from(entry.content, "utf8");
         if (isSensitiveSecretFile(entry.relative_path, contentBuf)) {
           throw new Error(
             `Blocked writing sensitive secret file "${entry.relative_path}" to source directory.`,
@@ -915,8 +1081,6 @@ export class LocalBotJobWorker {
       }
 
       const targetAttemptId = job.target_attempt_id ?? null;
-      let appliedPaths: readonly string[];
-      let appliedAt: string;
 
       if (
         targetAttemptId &&
@@ -925,28 +1089,36 @@ export class LocalBotJobWorker {
         const targetLayout =
           this.workspaceEngine.getAttemptWorkspace(targetAttemptId);
         const liveDiff = this.workspaceEngine.computeWorkspaceDiff(targetAttemptId);
-        const safeLiveChanges = liveDiff.changes.filter((c) => {
+        // Apply the EXACT SAME executable-entry filter as preview/digest generation (`r07_a` #14)
+        const executableLiveChanges = liveDiff.changes.filter((c) => {
+          if (c.is_binary) {
+            return false;
+          }
           let contentBuf: Buffer | undefined;
           if (c.change_kind === "deleted") {
-            const baseText = this.workspaceEngine.getBaselineTextContent(
+            const baseBytes = this.workspaceEngine.getBaselineRawBytes(
               targetAttemptId,
               c.relative_path,
               MAX_UPLOAD_ARTIFACT_TEXT_BYTES,
             );
-            contentBuf =
-              baseText !== null ? Buffer.from(baseText, "utf8") : undefined;
+            contentBuf = baseBytes ?? undefined;
           } else {
             const absPath = path.join(targetLayout.workspace_dir, c.relative_path);
-            if (fs.existsSync(absPath)) {
-              contentBuf = fs.readFileSync(absPath);
+            const bounded = readFileBoundedWithStat(
+              absPath,
+              MAX_UPLOAD_ARTIFACT_TEXT_BYTES,
+            );
+            if (!bounded.exists || bounded.bytes === null) {
+              return false;
             }
+            contentBuf = bounded.bytes;
           }
           return !isSensitiveSecretFile(c.relative_path, contentBuf);
         });
         const safeLiveDigest = createHash("sha256")
           .update(
             JSON.stringify(
-              safeLiveChanges.map((c) => ({
+              executableLiveChanges.map((c) => ({
                 relative_path: c.relative_path,
                 change_kind: c.change_kind,
                 base_sha256: c.base_sha256,
@@ -964,12 +1136,12 @@ export class LocalBotJobWorker {
             `Workspace diff drifted since approval (expected=${job.expected_diff_sha256}, live=${safeLiveDigest}).`,
           );
         }
-        const noFilteredSensitiveFiles =
-          safeLiveChanges.length === liveDiff.changes.length;
+        const noFilteredChanges =
+          executableLiveChanges.length === liveDiff.changes.length;
         const writeBack = this.workspaceEngine.applyApprovedChangesToSource({
           attempt_id: targetAttemptId,
           selected_paths: manifest.map((e) => e.relative_path),
-          ...(noFilteredSensitiveFiles && job.expected_diff_sha256
+          ...(noFilteredChanges && job.expected_diff_sha256
             ? { expected_diff_sha256: job.expected_diff_sha256 }
             : {}),
         });
@@ -990,30 +1162,8 @@ export class LocalBotJobWorker {
         appliedPaths = writeBack.applied_paths;
         appliedAt = writeBack.applied_at;
       }
-
-      const completeRes = await this.postRunnerControlJson(
-        `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/complete`,
-        {
-          assistant_text: "",
-          applied_paths: appliedPaths,
-          applied_at: appliedAt,
-        },
-        job.task_grant_token
-          ? { "x-task-grant-token": job.task_grant_token }
-          : undefined,
-      );
-      if (!completeRes.ok) {
-        throw new Error(
-          `Failed to complete apply_changes job (HTTP ${String(completeRes.status)}).`,
-        );
-      }
-
-      return Object.freeze({
-        claimed: true,
-        jobId: job.job_id,
-        status: "completed",
-      });
     } catch (error) {
+      this.activeJobLeases.delete(job.job_id);
       const safeError = redactSensitiveDiagnostics(
         error instanceof Error ? error.message : String(error),
       );
@@ -1027,7 +1177,11 @@ export class LocalBotJobWorker {
           {
             error_message: safeError,
             ...(conflictPaths.length > 0 ? { conflict_paths: conflictPaths } : {}),
+            ...(typeof job.lease_epoch === "number"
+              ? { lease_epoch: job.lease_epoch }
+              : {}),
           },
+          this.buildJobLeaseHeaders(job, false),
         );
       } catch {
         // Ignore report failure if API went offline
@@ -1039,11 +1193,40 @@ export class LocalBotJobWorker {
         errorMessage: safeError,
       });
     }
+
+    // Local disk apply SUCCEEDED: retry `/complete` idempotently; NEVER invert into `/fail` (`r07_a` #2)!
+    try {
+      const receipt = await this.postCompleteReceiptWithRetry(job, {
+        assistant_text: "",
+        applied_paths: appliedPaths,
+        applied_at: appliedAt,
+      });
+      if (!receipt.ok) {
+        return Object.freeze({
+          claimed: true,
+          jobId: job.job_id,
+          status: "failed",
+          errorMessage:
+            receipt.errorMessage ??
+            `Failed to deliver apply_changes completion receipt (HTTP ${String(receipt.status)}).`,
+        });
+      }
+      return Object.freeze({
+        claimed: true,
+        jobId: job.job_id,
+        status: "completed",
+      });
+    } finally {
+      this.activeJobLeases.delete(job.job_id);
+    }
   }
 
   private async executeRollbackChangesJob(
     job: ClaimedRunnerBotJob,
   ): Promise<BotJobPollOutcome> {
+    this.activeJobLeases.set(job.job_id, job.lease_epoch ?? 0);
+    let rolledBackPaths: readonly string[];
+    let rolledBackAt: string;
     try {
       const sourceDir = job.source_project_dir?.trim() ?? "";
       if (sourceDir.length === 0) {
@@ -1062,30 +1245,10 @@ export class LocalBotJobWorker {
         source_project_dir: validatedSourceDir,
         entries: manifest,
       });
-
-      const completeRes = await this.postRunnerControlJson(
-        `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/complete`,
-        {
-          assistant_text: "",
-          applied_paths: result.rolled_back_paths,
-          applied_at: result.rolled_back_at,
-        },
-        job.task_grant_token
-          ? { "x-task-grant-token": job.task_grant_token }
-          : undefined,
-      );
-      if (!completeRes.ok) {
-        throw new Error(
-          `Failed to complete rollback_changes job (HTTP ${String(completeRes.status)}).`,
-        );
-      }
-
-      return Object.freeze({
-        claimed: true,
-        jobId: job.job_id,
-        status: "completed",
-      });
+      rolledBackPaths = result.rolled_back_paths;
+      rolledBackAt = result.rolled_back_at;
     } catch (error) {
+      this.activeJobLeases.delete(job.job_id);
       const safeError = redactSensitiveDiagnostics(
         error instanceof Error ? error.message : String(error),
       );
@@ -1099,7 +1262,11 @@ export class LocalBotJobWorker {
           {
             error_message: safeError,
             ...(conflictPaths.length > 0 ? { conflict_paths: conflictPaths } : {}),
+            ...(typeof job.lease_epoch === "number"
+              ? { lease_epoch: job.lease_epoch }
+              : {}),
           },
+          this.buildJobLeaseHeaders(job, false),
         );
       } catch {
         // Ignore report failure
@@ -1110,6 +1277,32 @@ export class LocalBotJobWorker {
         status: "failed",
         errorMessage: safeError,
       });
+    }
+
+    // Local disk rollback SUCCEEDED: retry `/complete` idempotently; NEVER invert into `/fail` (`r07_a` #2)!
+    try {
+      const receipt = await this.postCompleteReceiptWithRetry(job, {
+        assistant_text: "",
+        applied_paths: rolledBackPaths,
+        applied_at: rolledBackAt,
+      });
+      if (!receipt.ok) {
+        return Object.freeze({
+          claimed: true,
+          jobId: job.job_id,
+          status: "failed",
+          errorMessage:
+            receipt.errorMessage ??
+            `Failed to deliver rollback_changes completion receipt (HTTP ${String(receipt.status)}).`,
+        });
+      }
+      return Object.freeze({
+        claimed: true,
+        jobId: job.job_id,
+        status: "completed",
+      });
+    } finally {
+      this.activeJobLeases.delete(job.job_id);
     }
   }
 
@@ -1133,6 +1326,7 @@ export class LocalBotJobWorker {
       isReviewJob ? "read_only_probe" : job.permission_profile;
     const abortController = new AbortController();
     this.activeJobControllers.set(job.job_id, abortController);
+    this.activeJobLeases.set(job.job_id, job.lease_epoch ?? 0);
     let latestPartialText = "";
     let stopWatcher: ReturnType<typeof setInterval> | null = null;
 
@@ -1146,10 +1340,17 @@ export class LocalBotJobWorker {
       try {
         const res = await this.postRunnerControlJson<{
           readonly stop_requested?: boolean;
-        }>(`/v1/runner/jobs/${encodeURIComponent(job.job_id)}/progress`, {
-          summary,
-          ...(partialText !== undefined ? { partial_text: partialText } : {}),
-        });
+        }>(
+          `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/progress`,
+          {
+            summary,
+            ...(partialText !== undefined ? { partial_text: partialText } : {}),
+            ...(typeof job.lease_epoch === "number"
+              ? { lease_epoch: job.lease_epoch }
+              : {}),
+          },
+          this.buildJobLeaseHeaders(job, false),
+        );
         if (res.body?.stop_requested === true && !abortController.signal.aborted) {
           abortController.abort();
         }
@@ -1300,23 +1501,22 @@ export class LocalBotJobWorker {
       // Single-hop depth=1 review jobs run strictly read-only and NEVER upload file diffs/artifacts
       if (isReviewJob) {
         keepWorkspaceForReview = false;
-        const completeRes = await this.postRunnerControlJson(
-          `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/complete`,
-          {
-            assistant_text: turnResult.assistantText,
-            artifacts: [],
-            unified_diff: null,
-            diff_sha256: null,
-            has_source_changes: false,
-          },
-          job.task_grant_token
-            ? { "x-task-grant-token": job.task_grant_token }
-            : undefined,
-        );
-        if (!completeRes.ok) {
-          throw new Error(
-            `Failed to complete review job (HTTP ${String(completeRes.status)}).`,
-          );
+        const receipt = await this.postCompleteReceiptWithRetry(job, {
+          assistant_text: turnResult.assistantText,
+          artifacts: [],
+          unified_diff: null,
+          diff_sha256: null,
+          has_source_changes: false,
+        });
+        if (!receipt.ok) {
+          return Object.freeze({
+            claimed: true,
+            jobId: job.job_id,
+            status: "failed",
+            errorMessage:
+              receipt.errorMessage ??
+              `Failed to complete review job (HTTP ${String(receipt.status)}).`,
+          });
         }
         if (this.onRuntimeTurnSucceeded) {
           try {
@@ -1332,7 +1532,8 @@ export class LocalBotJobWorker {
         });
       }
 
-      // Scan isolated workspace changes + outputs/ (filtering sensitive secret files!)
+      // Scan isolated workspace changes + outputs/ using ONE unified executable-entry filter
+      // so preview diff, diff_sha256, and patch manifest match identically pre/post restart (`r07_a` #14).
       const diffReport = this.workspaceEngine.computeWorkspaceDiff(job.job_id);
       const artifacts: RunnerArtifactPayload[] = [];
       const seenFilenames = new Set<string>();
@@ -1345,6 +1546,17 @@ export class LocalBotJobWorker {
       }[] = [];
 
       for (const change of diffReport.changes) {
+        if (change.is_binary) {
+          continue;
+        }
+        const baseRawBytes =
+          change.change_kind === "added"
+            ? null
+            : this.workspaceEngine.getBaselineRawBytes(
+                job.job_id,
+                change.relative_path,
+                MAX_UPLOAD_ARTIFACT_TEXT_BYTES,
+              );
         const baseContent =
           change.change_kind === "added"
             ? null
@@ -1356,18 +1568,23 @@ export class LocalBotJobWorker {
 
         let changeBuf: Buffer | undefined;
         if (change.change_kind === "deleted") {
-          changeBuf =
-            baseContent !== null ? Buffer.from(baseContent, "utf8") : undefined;
+          changeBuf = baseRawBytes ?? undefined;
         } else {
           const absFile = path.join(layout.workspace_dir, change.relative_path);
-          if (fs.existsSync(absFile)) {
-            changeBuf = fs.readFileSync(absFile);
+          const bounded = readFileBoundedWithStat(
+            absFile,
+            MAX_UPLOAD_ARTIFACT_TEXT_BYTES,
+          );
+          if (!bounded.exists || bounded.bytes === null) {
+            continue;
           }
+          changeBuf = bounded.bytes;
         }
 
         if (isSensitiveSecretFile(change.relative_path, changeBuf)) {
           continue;
         }
+
         safeDiffChunks.push(change.unified_diff);
         safeDigestEntries.push({
           relative_path: change.relative_path,
@@ -1376,10 +1593,8 @@ export class LocalBotJobWorker {
           next_sha256: change.next_sha256,
         });
 
-        if (change.is_binary) {
-          continue;
-        }
-
+        const baseContentBase64 =
+          baseRawBytes !== null ? baseRawBytes.toString("base64") : null;
         if (change.change_kind === "deleted") {
           seenFilenames.add(change.relative_path);
           artifacts.push(
@@ -1393,24 +1608,37 @@ export class LocalBotJobWorker {
               base_sha256: change.base_sha256,
               next_sha256: null,
               base_content: baseContent,
+              ...(baseContentBase64 !== null
+                ? { base_content_base64: baseContentBase64 }
+                : {}),
+              ...(typeof change.base_mode === "number"
+                ? { base_mode: change.base_mode }
+                : {}),
             }),
           );
-        } else if (
-          changeBuf !== undefined &&
-          changeBuf.length <= MAX_UPLOAD_ARTIFACT_TEXT_BYTES
-        ) {
+        } else if (changeBuf !== undefined) {
           seenFilenames.add(change.relative_path);
           artifacts.push(
             Object.freeze({
               filename: change.relative_path,
               language: inferLanguage(change.relative_path),
               content: changeBuf.toString("utf8"),
+              content_base64: changeBuf.toString("base64"),
               unified_diff: change.unified_diff,
               summary: `隔离工作区变更（${change.change_kind}）：${change.relative_path}`,
               change_kind: change.change_kind,
               base_sha256: change.base_sha256,
               next_sha256: change.next_sha256,
               base_content: baseContent,
+              ...(baseContentBase64 !== null
+                ? { base_content_base64: baseContentBase64 }
+                : {}),
+              ...(typeof change.base_mode === "number"
+                ? { base_mode: change.base_mode }
+                : {}),
+              ...(typeof change.next_mode === "number"
+                ? { next_mode: change.next_mode }
+                : {}),
             }),
           );
         }
@@ -1424,23 +1652,24 @@ export class LocalBotJobWorker {
           continue;
         }
         const absOut = path.join(layout.outputs_dir, outputEntry.relative_path);
-        if (fs.existsSync(absOut)) {
-          const buf = fs.readFileSync(absOut);
-          if (isSensitiveSecretFile(outputEntry.relative_path, buf)) {
+        const boundedOut = readFileBoundedWithStat(
+          absOut,
+          MAX_UPLOAD_ARTIFACT_TEXT_BYTES,
+        );
+        if (boundedOut.exists && boundedOut.bytes !== null) {
+          if (isSensitiveSecretFile(outputEntry.relative_path, boundedOut.bytes)) {
             continue;
           }
-          if (buf.length <= MAX_UPLOAD_ARTIFACT_TEXT_BYTES) {
-            seenFilenames.add(outputEntry.relative_path);
-            artifacts.push(
-              Object.freeze({
-                filename: outputEntry.relative_path,
-                language: inferLanguage(outputEntry.relative_path),
-                content: buf.toString("utf8"),
-                unified_diff: null,
-                summary: `受控输出目录产物：${outputEntry.relative_path}`,
-              }),
-            );
-          }
+          seenFilenames.add(outputEntry.relative_path);
+          artifacts.push(
+            Object.freeze({
+              filename: outputEntry.relative_path,
+              language: inferLanguage(outputEntry.relative_path),
+              content: boundedOut.bytes.toString("utf8"),
+              unified_diff: null,
+              summary: `受控输出目录产物：${outputEntry.relative_path}`,
+            }),
+          );
         }
       }
 
@@ -1461,23 +1690,23 @@ export class LocalBotJobWorker {
         : null;
       keepWorkspaceForReview = hasSourceChanges && validSourceDir !== undefined;
 
-      const completeRes = await this.postRunnerControlJson(
-        `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/complete`,
-        {
-          assistant_text: turnResult.assistantText,
-          artifacts,
-          unified_diff: combinedSafeDiff.length > 0 ? combinedSafeDiff : null,
-          diff_sha256: safeDiffSha256,
-          has_source_changes: hasSourceChanges,
-        },
-        job.task_grant_token
-          ? { "x-task-grant-token": job.task_grant_token }
-          : undefined,
-      );
-      if (!completeRes.ok) {
-        throw new Error(
-          `Failed to complete runner job (HTTP ${String(completeRes.status)}).`,
-        );
+      const receipt = await this.postCompleteReceiptWithRetry(job, {
+        assistant_text: turnResult.assistantText,
+        artifacts,
+        unified_diff: combinedSafeDiff.length > 0 ? combinedSafeDiff : null,
+        diff_sha256: safeDiffSha256,
+        has_source_changes: hasSourceChanges,
+      });
+      if (!receipt.ok) {
+        // NEVER convert a locally succeeded execution into `/fail` if receipt delivery failed (`r07_a` #2)!
+        return Object.freeze({
+          claimed: true,
+          jobId: job.job_id,
+          status: "failed",
+          errorMessage:
+            receipt.errorMessage ??
+            `Failed to complete runner job (HTTP ${String(receipt.status)}).`,
+        });
       }
 
       if (this.onRuntimeTurnSucceeded) {
@@ -1509,7 +1738,11 @@ export class LocalBotJobWorker {
             {
               partial_text: partial,
               summary: "已手动停止本地执行。",
+              ...(typeof job.lease_epoch === "number"
+                ? { lease_epoch: job.lease_epoch }
+                : {}),
             },
+            this.buildJobLeaseHeaders(job, false),
           );
         } catch {
           // Ignore report failure if API went offline
@@ -1527,7 +1760,13 @@ export class LocalBotJobWorker {
       try {
         await this.postRunnerControlJson(
           `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/fail`,
-          { error_message: safeError },
+          {
+            error_message: safeError,
+            ...(typeof job.lease_epoch === "number"
+              ? { lease_epoch: job.lease_epoch }
+              : {}),
+          },
+          this.buildJobLeaseHeaders(job, false),
         );
       } catch {
         // Ignore report failure if API went offline mid-turn
@@ -1540,6 +1779,7 @@ export class LocalBotJobWorker {
       });
     } finally {
       this.activeJobControllers.delete(job.job_id);
+      this.activeJobLeases.delete(job.job_id);
       if (stopWatcher !== null) {
         clearInterval(stopWatcher);
       }

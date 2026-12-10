@@ -268,6 +268,17 @@ describe("v1.1 5-Agent User Evaluation Fixes & Scale Upgrades", () => {
     const taskId = ownerTasks.body.items[0]?.task_id ?? "";
     expect(taskId.length).toBeGreaterThan(0);
 
+    const acceptPriv = await reqJson(
+      server,
+      "POST",
+      `/v1/platform/workspace/tasks/${taskId}/accept`,
+      {
+        token: owner.token,
+        body: {},
+      },
+    );
+    expect(acceptPriv.status).toBe(200);
+
     const pubPriv = await reqJson(
       server,
       "POST",

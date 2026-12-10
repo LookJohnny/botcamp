@@ -8,7 +8,139 @@ const DEFAULT_LOCAL_DEV_DEVICE_CREDENTIAL = "bcc_dev_local_runner_v07";
 const DEFAULT_LOCAL_DEV_DEVICE_ID = "dev_local_runner_01";
 const DEFAULT_DEMO_PRINCIPAL_ID = "pr_alice";
 
-if (process.argv.includes("--help") || process.argv.includes("-h")) {
+interface ParsedCliArgs {
+  readonly help: boolean;
+  readonly backupDir: string | null;
+  readonly verifyBackupDir: string | null;
+}
+
+function parseAllCliArgs(argv: readonly string[]): ParsedCliArgs {
+  let help = false;
+  let backupDir: string | null = null;
+  let verifyBackupDir: string | null = null;
+  let sawBackupDir = false;
+  let sawVerifyBackupDir = false;
+
+  for (let i = 2; i < argv.length; i += 1) {
+    const arg = argv[i] ?? "";
+    if (arg === "--help" || arg === "-h") {
+      if (help) {
+        throw new Error(`Duplicate option "${arg}".`);
+      }
+      help = true;
+      continue;
+    }
+    if (arg === "--backup-dir" || arg.startsWith("--backup-dir=")) {
+      if (sawBackupDir) {
+        throw new Error("Duplicate option --backup-dir.");
+      }
+      sawBackupDir = true;
+      if (arg === "--backup-dir") {
+        const next = argv[i + 1];
+        if (!next || next.trim().length === 0 || next.startsWith("-")) {
+          throw new Error(
+            "Option --backup-dir requires a non-empty target directory path.",
+          );
+        }
+        backupDir = next.trim();
+        i += 1;
+      } else {
+        const val = arg.slice("--backup-dir=".length).trim();
+        if (val.length === 0) {
+          throw new Error(
+            "Option --backup-dir requires a non-empty target directory path.",
+          );
+        }
+        backupDir = val;
+      }
+      continue;
+    }
+    if (arg === "--verify-backup-dir" || arg.startsWith("--verify-backup-dir=")) {
+      if (sawVerifyBackupDir) {
+        throw new Error("Duplicate option --verify-backup-dir.");
+      }
+      sawVerifyBackupDir = true;
+      if (arg === "--verify-backup-dir") {
+        const next = argv[i + 1];
+        if (!next || next.trim().length === 0 || next.startsWith("-")) {
+          throw new Error(
+            "Option --verify-backup-dir requires a non-empty bundle directory path.",
+          );
+        }
+        verifyBackupDir = next.trim();
+        i += 1;
+      } else {
+        const val = arg.slice("--verify-backup-dir=".length).trim();
+        if (val.length === 0) {
+          throw new Error(
+            "Option --verify-backup-dir requires a non-empty bundle directory path.",
+          );
+        }
+        verifyBackupDir = val;
+      }
+      continue;
+    }
+    throw new Error(`Unknown CLI argument: "${arg}". Use --help for usage.`);
+  }
+
+  if (sawBackupDir && sawVerifyBackupDir) {
+    throw new Error(
+      "Options --backup-dir and --verify-backup-dir are mutually exclusive.",
+    );
+  }
+  if (help && (sawBackupDir || sawVerifyBackupDir)) {
+    throw new Error(
+      "Option --help cannot be combined with --backup-dir or --verify-backup-dir.",
+    );
+  }
+
+  return { help, backupDir, verifyBackupDir };
+}
+
+function parseStrictPort(
+  rawPortEnv: string | undefined,
+  rawBotcampPortEnv: string | undefined,
+  fallback: number,
+): number {
+  const raw =
+    rawPortEnv !== undefined && rawPortEnv.length > 0
+      ? rawPortEnv
+      : rawBotcampPortEnv !== undefined && rawBotcampPortEnv.length > 0
+        ? rawBotcampPortEnv
+        : undefined;
+  if (raw === undefined) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid PORT value "${raw}": expected a decimal integer between 0 and 65535.`,
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(
+      `Invalid PORT value "${raw}": port must be between 0 and 65535.`,
+    );
+  }
+  return parsed;
+}
+
+let parsedCli: ParsedCliArgs;
+try {
+  parsedCli = parseAllCliArgs(process.argv);
+} catch (err) {
+  console.error(
+    JSON.stringify({
+      ok: false,
+      event: "botcamp_cli_invalid_args",
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+  process.exit(1);
+}
+
+if (parsedCli.help) {
   console.log(
     [
       "BotCamp API Server",
@@ -26,6 +158,7 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
       "  BOTCAMP_DEPLOYMENT_MODE            saas | private (default: saas)",
       "  BOTCAMP_PLATFORM_DB_PATH           SQLite path (default: .botcamp-data/platform.sqlite)",
       "  BOTCAMP_BACKUP_DIR                 Optional root directory for POST /v1/platform/admin/backup",
+      "  BOTCAMP_BACKUP_COOLDOWN_MS         Optional cooldown ms for POST /v1/platform/admin/backup (default: 5000)",
       "  BOTCAMP_METRICS_TOKEN              Optional Bearer token gating GET /metrics",
       "  BOTCAMP_DISABLE_DEMO_SEED          true to boot unseeded with fail-closed auth",
       "  BOTCAMP_ENABLE_DEMO_SEED           true to opt into legacy demo use-case seed (default local boot uses a clean empty workspace)",
@@ -38,78 +171,16 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
   process.exit(0);
 }
 
-function parseCliOptionValue(
-  argv: readonly string[],
-  flag: string,
-): { readonly present: boolean; readonly value: string | null } {
-  const prefix = `${flag}=`;
-  for (let i = 2; i < argv.length; i += 1) {
-    const arg = argv[i] ?? "";
-    if (arg === flag) {
-      const next = argv[i + 1];
-      if (!next || next.trim().length === 0 || next.startsWith("--")) {
-        return { present: true, value: null };
-      }
-      return { present: true, value: next.trim() };
-    }
-    if (arg.startsWith(prefix)) {
-      const val = arg.slice(prefix.length).trim();
-      return { present: true, value: val.length > 0 ? val : null };
-    }
-  }
-  return { present: false, value: null };
-}
-
-function parsePort(rawValue: string | undefined, fallback: number): number {
-  if (!rawValue) {
-    return fallback;
-  }
-  const parsed = Number.parseInt(rawValue.trim(), 10);
-  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-    return fallback;
-  }
-  return parsed;
-}
-
-const host = (process.env["HOST"] ?? DEFAULT_HOST).trim() || DEFAULT_HOST;
-const port = parsePort(
-  process.env["PORT"] ?? process.env["BOTCAMP_API_PORT"],
-  DEFAULT_PORT,
-);
-const deploymentMode: "saas" | "private" =
-  process.env["BOTCAMP_DEPLOYMENT_MODE"] === "private" ? "private" : "saas";
-const isProduction = process.env["NODE_ENV"] === "production";
-const explicitEnableDemoSeed =
-  process.env["BOTCAMP_ENABLE_DEMO_SEED"] === "true";
-const explicitDisableDemoSeed =
-  process.env["BOTCAMP_DISABLE_DEMO_SEED"] === "true";
-const disableDemoSeed =
-  explicitDisableDemoSeed || (isProduction && !explicitEnableDemoSeed);
-const enableLegacyDemoSeed = !disableDemoSeed && explicitEnableDemoSeed;
-const cleanWorkspaceBootstrap = !disableDemoSeed && !explicitEnableDemoSeed;
 const platformDbPath =
   (process.env["BOTCAMP_PLATFORM_DB_PATH"] ?? "").trim() ||
   path.resolve(process.cwd(), ".botcamp-data", "platform.sqlite");
 
-const backupDirFlag = parseCliOptionValue(process.argv, "--backup-dir");
-if (backupDirFlag.present) {
-  if (!backupDirFlag.value) {
-    console.error(
-      JSON.stringify({
-        ok: false,
-        event: "botcamp_backup_failed",
-        error: "Option --backup-dir requires a non-empty target directory path.",
-      }),
-    );
-    process.exit(1);
-  }
-  let backupStore: PlatformStore | null = null;
+if (parsedCli.backupDir !== null) {
   try {
-    backupStore = new PlatformStore({
-      dbPath: platformDbPath,
-      autoSeed: false,
-    });
-    const manifest = backupStore.backupBundleToDir(backupDirFlag.value);
+    const manifest = PlatformStore.backupExistingDbFileToDir(
+      platformDbPath,
+      parsedCli.backupDir,
+    );
     console.log(
       JSON.stringify({
         ok: true,
@@ -118,14 +189,8 @@ if (backupDirFlag.present) {
         manifest,
       }),
     );
-    backupStore.close();
     process.exit(0);
   } catch (err) {
-    try {
-      backupStore?.close();
-    } catch {
-      // Ignore cleanup error
-    }
     console.error(
       JSON.stringify({
         ok: false,
@@ -137,23 +202,9 @@ if (backupDirFlag.present) {
   }
 }
 
-const verifyBackupDirFlag = parseCliOptionValue(
-  process.argv,
-  "--verify-backup-dir",
-);
-if (verifyBackupDirFlag.present) {
-  if (!verifyBackupDirFlag.value) {
-    console.error(
-      JSON.stringify({
-        ok: false,
-        event: "botcamp_backup_verify_failed",
-        error: "Option --verify-backup-dir requires a non-empty bundle directory path.",
-      }),
-    );
-    process.exit(1);
-  }
+if (parsedCli.verifyBackupDir !== null) {
   const verification = PlatformStore.verifyBackupBundleDir(
-    verifyBackupDirFlag.value,
+    parsedCli.verifyBackupDir,
   );
   if (verification.ok) {
     console.log(
@@ -173,6 +224,36 @@ if (verifyBackupDirFlag.present) {
     process.exit(1);
   }
 }
+
+const host = (process.env["HOST"] ?? DEFAULT_HOST).trim() || DEFAULT_HOST;
+let port: number;
+try {
+  port = parseStrictPort(
+    process.env["PORT"],
+    process.env["BOTCAMP_API_PORT"],
+    DEFAULT_PORT,
+  );
+} catch (err) {
+  console.error(
+    JSON.stringify({
+      ok: false,
+      event: "botcamp_api_config_error",
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+  process.exit(1);
+}
+const deploymentMode: "saas" | "private" =
+  process.env["BOTCAMP_DEPLOYMENT_MODE"] === "private" ? "private" : "saas";
+const isProduction = process.env["NODE_ENV"] === "production";
+const explicitEnableDemoSeed =
+  process.env["BOTCAMP_ENABLE_DEMO_SEED"] === "true";
+const explicitDisableDemoSeed =
+  process.env["BOTCAMP_DISABLE_DEMO_SEED"] === "true";
+const disableDemoSeed =
+  explicitDisableDemoSeed || (isProduction && !explicitEnableDemoSeed);
+const enableLegacyDemoSeed = !disableDemoSeed && explicitEnableDemoSeed;
+const cleanWorkspaceBootstrap = !disableDemoSeed && !explicitEnableDemoSeed;
 const billingWebhookSecret =
   (process.env["BOTCAMP_BILLING_WEBHOOK_SECRET"] ?? "").trim() || undefined;
 

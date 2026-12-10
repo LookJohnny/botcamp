@@ -4,7 +4,7 @@
 # - Dedicated unbuffered SSE reverse proxy (`flush_interval -1`) for `/v1/platform/events`
 
 {
-	email {$CADDY_EMAIL}
+	email "{$CADDY_EMAIL}"
 }
 
 {$BOTCAMP_DOMAIN::80} {

@@ -22,7 +22,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { platformApi } from "../api.js";
 import type {
   ActiveTyper,
@@ -49,6 +49,7 @@ import { Avatar } from "./Avatar.js";
 export interface ContextSidebarProps {
   readonly section: RailSection;
   readonly me: ActorView | null;
+  readonly sessionScopeKey?: string;
   // IM props
   readonly threads: readonly ThreadSummary[];
   readonly selectedThreadId: string | null;
@@ -266,6 +267,7 @@ function cleanPreviewText(raw: string): string {
 export function ContextSidebar({
   section,
   me,
+  sessionScopeKey,
   threads,
   selectedThreadId,
   imFolder,
@@ -324,6 +326,21 @@ export function ContextSidebar({
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [needsActionOnly, setNeedsActionOnly] = useState(false);
   const [savedOnlyMode, setSavedOnlyMode] = useState(false);
+  const searchGenerationRef = useRef(0);
+  const identityScopeKey = `${sessionScopeKey ?? ""}::${me?.actor_id ?? ""}::${me?.handle ?? ""}`;
+  const prevIdentityScopeRef = useRef(identityScopeKey);
+
+  useEffect(() => {
+    if (prevIdentityScopeRef.current === identityScopeKey) return;
+    prevIdentityScopeRef.current = identityScopeKey;
+    searchGenerationRef.current += 1;
+    setSearchQuery("");
+    setSearchResults(null);
+    setSearchLoading(false);
+    setNewMenuOpen(false);
+    setNeedsActionOnly(false);
+    setSavedOnlyMode(false);
+  }, [identityScopeKey]);
 
   useEffect(() => {
     if (!newMenuOpen) return;
@@ -340,28 +357,29 @@ export function ContextSidebar({
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
-    if (section !== "im" || trimmed.length === 0) {
+    if (!me || section !== "im" || trimmed.length === 0) {
       setSearchResults(null);
       setSearchLoading(false);
       return;
     }
     let cancelled = false;
+    const reqGen = ++searchGenerationRef.current;
     setSearchLoading(true);
     const timer = window.setTimeout(() => {
       void platformApi
         .searchPlatform({ q: trimmed, limit: 15 })
         .then((res) => {
-          if (!cancelled) {
+          if (!cancelled && searchGenerationRef.current === reqGen) {
             setSearchResults(res);
           }
         })
         .catch(() => {
-          if (!cancelled) {
+          if (!cancelled && searchGenerationRef.current === reqGen) {
             setSearchResults(null);
           }
         })
         .finally(() => {
-          if (!cancelled) {
+          if (!cancelled && searchGenerationRef.current === reqGen) {
             setSearchLoading(false);
           }
         });
@@ -370,7 +388,7 @@ export function ContextSidebar({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, section]);
+  }, [searchQuery, section, me, identityScopeKey]);
 
   if (section === "im") {
     const q = searchQuery.trim().toLowerCase();

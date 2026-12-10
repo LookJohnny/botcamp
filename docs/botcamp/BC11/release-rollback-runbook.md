@@ -33,7 +33,7 @@ Stage 3: 扩大发布（仅在 BC12/BC13 真实证据与明确发布授权到位
    - 接口协议保持向后兼容：旧版 Runner（v0.8/v0.9）不传 `lease_epoch` 或 `bc_*` 字段时仍可正常心跳、领取、上报进度与完结；同时新版租约过期后严格按 `409 STALE_ATTEMPT_LEASE` 拦截僵尸回写。
 2. **阶段 B — 读写迁移与共存观察（Migrate & Coexist）**：
    - 先部署兼容旧负载的新服务端，持续核验新旧客户端/Runner 共存无回归。
-   - 发布前必须执行一次原子在线备份（SQLite：`PlatformStore.backupToFile(path)` / `VACUUM INTO`；PostgreSQL：`pg_dump --format=custom`）。
+   - 发布前必须执行一次原子在线完整备份包（SQLite + 附件 `.blobs`：推荐使用 CLI `node services/api/dist/cli.js --backup-dir <dir>` 与 `--verify-backup-dir <dir>`，或管理接口 `POST /v1/platform/admin/backup` / `PlatformStore.backupBundleToDir(dir)`；仅在确认无附件文件时才可使用单文件快照 `backupToFile(path)`；PostgreSQL：`pg_dump --format=custom`）。
 3. **阶段 C — 另行清理旧结构（Contract）**：
    - 仅在确认所有旧版 Runner 与旧事件消费者下线、且已过安全回退观察期后，才在**独立变更**中移除废弃列或旧协议字段。
 
@@ -55,16 +55,21 @@ Stage 3: 扩大发布（仅在 BC12/BC13 真实证据与明确发布授权到位
 
 > **铁律**：所有恢复演练必须在 `os.tmpdir()` 或独立演练目录执行，**严禁覆盖或直接修改 `.botcamp-data/platform.sqlite` 等真实用户数据文件！**
 
-1. **发布前原子热备（不中断服务）**：
-   - API 层调用 `platformStore.backupToFile("/path/to/backups/platform-<timestamp>.sqlite")`（底层执行 SQLite `VACUUM INTO`，自动合并 WAL 并输出一致性独立快照）。
-   - 记录快照字节数、SHA-256 校验和及时间戳。
+1. **发布前原子热备（不中断服务，包含 SQLite 与上传附件）**：
+   - **标准生产/含附件基线（必须使用完整 Bundle）**：
+     - CLI 离线/热备：`BOTCAMP_PLATFORM_DB_PATH=/path/to/platform.sqlite node services/api/dist/cli.js --backup-dir /path/to/backups/bundle-<timestamp>`（导出一致性 `botcamp.sqlite`、全部 `fs_sha256` 上传附件 `botcamp.sqlite.blobs/...` 与带 SHA-256 校验和的 `backup-manifest.json`）。
+     - 管理接口热备：管理员调用 `POST /v1/platform/admin/backup`（或代码层调用 `platformStore.backupBundleToDir(dir)`）。
+     - 立即执行完整性验收：`node services/api/dist/cli.js --verify-backup-dir /path/to/backups/bundle-<timestamp>`（核验清单、SQLite `PRAGMA integrity_check`、每份 `.blob` 字节数与 SHA-256，且不含悬空/越界软链接或孤立文件）。
+   - **纯数据库单文件检查点（仅适用于确认无上传附件的场景）**：`platformStore.backupToFile("/path/to/backups/platform-<timestamp>.sqlite")`（仅包含 SQLite 快照，不包含 `.blobs` 目录，**严禁将其用于含用户上传附件的灾备恢复**）。
+   - 记录备份包路径、清单字节数、`db_sha256`、`blob_count` 及时间戳。
 2. **隔离恢复校验清单**：
-   - 将备份文件复制到隔离恢复目录（`restored.sqlite`），禁止原地覆盖原库。
-   - 使用新进程挂载 `restored.sqlite`（`autoSeedPlatform: false`），依次验证：
+   - 将整个备份包内的 `botcamp.sqlite` **与同级 `botcamp.sqlite.blobs/` 目录一并**复制到隔离恢复目录（禁止原地覆盖原库或与原库共享硬链接），并确认 `--verify-backup-dir` 返回 `ok: true`。
+   - 使用新进程挂载隔离目录内的 `botcamp.sqlite`（`autoSeedPlatform: false`），依次验证：
      1. 历史消息序列（`im_messages`）无缺口、无乱码；
      2. 既有任务与产物（`workspace_tasks`、`workspace_artifacts`）完整可打开；
-     3. BC05 账本（`bc_ledger_tasks`）、BC09 分享（`bc_controlled_shares`）、BC10 沙盒订阅（`bc_sandbox_subscriptions`）状态一致；
-     4. Runner 重连心跳恢复 `runner_online: true` 且个人 JSON 导出（`GET /v1/platform/account/export`）返回 `200 OK`。
+     3. 已上传附件可通过 `GET /v1/platform/uploads/:uploadId/raw` 实际读回完整正文（返回 `200 OK` 且内容字节与 SHA-256 一致，杜绝 `NOT_FOUND`）；
+     4. BC05 账本（`bc_ledger_tasks`）、BC09 分享（`bc_controlled_shares`）、BC10 沙盒订阅（`bc_sandbox_subscriptions`）状态一致；
+     5. Runner 重连心跳恢复 `runner_online: true` 且个人 JSON 导出（`GET /v1/platform/account/export`）返回 `200 OK`。
 
 ---
 

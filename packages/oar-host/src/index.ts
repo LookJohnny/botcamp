@@ -1,4 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   API_ERROR_CODES,
   BotCampApiError,
@@ -517,7 +521,13 @@ export function createControlledScriptedRuntime(
 }
 
 /**
- * Thrown by `runLiveOarTurn` when the caller's `AbortSignal` fires mid-turn.
+ * Maximum permitted output payload per live OAR turn (8 MiB), bounding both
+ * single-line subprocess stdout frames and accumulated multi-frame turn text/events.
+ */
+export const MAX_LIVE_OAR_TURN_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Thrown by `runLiveOarTurn` when the caller's `AbortSignal` fires before or during a turn.
  */
 export class OarTurnAbortedError extends Error {
   readonly runtimeId: string;
@@ -527,6 +537,50 @@ export class OarTurnAbortedError extends Error {
     super(`OAR turn for runtime "${runtimeId}" was aborted by caller signal.`);
     this.name = "OarTurnAbortedError";
     this.runtimeId = runtimeId;
+    this.partialText = partialText;
+  }
+}
+
+/**
+ * Thrown by `runLiveOarTurn` when the unified end-to-end turn deadline (`timeoutMs`) expires
+ * during installation probing, session startup, or prompt execution.
+ */
+export class OarTurnTimeoutError extends Error {
+  readonly runtimeId: string;
+  readonly timeoutMs: number;
+  readonly partialText: string;
+
+  constructor(runtimeId: string, timeoutMs: number, partialText = "") {
+    super(
+      `OAR turn for runtime "${runtimeId}" exceeded timeout of ${String(timeoutMs)}ms.`,
+    );
+    this.name = "OarTurnTimeoutError";
+    this.runtimeId = runtimeId;
+    this.timeoutMs = timeoutMs;
+    this.partialText = partialText;
+  }
+}
+
+/**
+ * Thrown by `runLiveOarTurn` when a single stdout frame or accumulated turn output
+ * exceeds `MAX_LIVE_OAR_TURN_OUTPUT_BYTES` (8 MiB).
+ */
+export class OarTurnOutputLimitError extends Error {
+  readonly runtimeId: string;
+  readonly maxBytes: number;
+  readonly partialText: string;
+
+  constructor(
+    runtimeId: string,
+    maxBytes = MAX_LIVE_OAR_TURN_OUTPUT_BYTES,
+    partialText = "",
+  ) {
+    super(
+      `OAR turn for runtime "${runtimeId}" exceeded maximum output limit (${String(maxBytes)} bytes).`,
+    );
+    this.name = "OarTurnOutputLimitError";
+    this.runtimeId = runtimeId;
+    this.maxBytes = maxBytes;
     this.partialText = partialText;
   }
 }
@@ -565,13 +619,401 @@ export interface LiveOarTurnResult {
 
 const DEFAULT_LIVE_OAR_TURN_TIMEOUT_MS = 60_000;
 
+interface BoundedStdoutExecutableShim {
+  readonly commandPath: string;
+  readonly hasExceededLimit: () => boolean;
+  readonly killProcessGroupBounded: (graceMs: number) => Promise<void>;
+  readonly cleanup: () => void;
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
+}
+
+function isPosixGroupOrPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1) {
+    return false;
+  }
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch {
+      // Fall through to direct PID check
+    }
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function signalPosixGroupAndPid(
+  pid: number,
+  signal: NodeJS.Signals,
+): void {
+  if (!Number.isSafeInteger(pid) || pid <= 1) {
+    return;
+  }
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      // Group may already have exited
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Process may already have exited
+  }
+}
+
+let cachedGuardCoreExecutablePath: string | null = null;
+
+function ensureBoundedStdoutGuardCoreExecutable(): string {
+  if (
+    cachedGuardCoreExecutablePath !== null &&
+    fs.existsSync(cachedGuardCoreExecutablePath)
+  ) {
+    return cachedGuardCoreExecutablePath;
+  }
+
+  const guardBody = `"use strict";
+if (process.argv[2] === "--bc-oar-guard-warmup") {
+  process.exit(0);
+}
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+const shimDir = process.env.BOTCAMP_OAR_SHIM_DIR || path.dirname(process.argv[1]);
+delete process.env.BOTCAMP_OAR_SHIM_DIR;
+const configPath = path.join(shimDir, "config.json");
+const pgidPath = path.join(shimDir, "pgid");
+const limitMarkerPath = path.join(shimDir, "frame_limit_exceeded");
+
+try {
+  fs.writeFileSync(pgidPath, String(process.pid), { mode: 0o600 });
+} catch {}
+
+let cfg;
+try {
+  cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+} catch (err) {
+  try {
+    fs.writeSync(2, "Failed to read OAR guard config: " + String(err) + "\\n");
+  } catch {}
+  process.exit(126);
+}
+
+const TARGET_COMMAND = cfg.targetCommand;
+const MAX_FRAME_BYTES = cfg.maxFrameBytes;
+
+const child = spawn(TARGET_COMMAND, process.argv.slice(2), {
+  stdio: ["inherit", "pipe", "inherit"],
+  detached: false,
+});
+
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+  process.on(sig, () => {
+    try {
+      child.kill(sig);
+    } catch {}
+  });
+}
+
+child.on("error", (err) => {
+  try {
+    fs.writeSync(2, String(err && err.message ? err.message : err) + "\\n");
+  } catch {}
+  process.exit(127);
+});
+
+process.stdout.on("error", () => {
+  try {
+    child.kill("SIGKILL");
+  } catch {}
+  process.exit(1);
+});
+
+let currentLineBytes = 0;
+let limitTriggered = false;
+
+child.stdout.on("data", (chunk) => {
+  if (limitTriggered) {
+    return;
+  }
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+  let offset = 0;
+  while (offset < buf.length) {
+    const nl = buf.indexOf(0x0a, offset);
+    if (nl === -1) {
+      currentLineBytes += buf.length - offset;
+      if (currentLineBytes > MAX_FRAME_BYTES) {
+        limitTriggered = true;
+        break;
+      }
+      offset = buf.length;
+    } else {
+      currentLineBytes += nl - offset;
+      if (currentLineBytes > MAX_FRAME_BYTES) {
+        limitTriggered = true;
+        break;
+      }
+      currentLineBytes = 0;
+      offset = nl + 1;
+    }
+  }
+  if (limitTriggered) {
+    try {
+      fs.writeFileSync(limitMarkerPath, String(currentLineBytes), { mode: 0o600 });
+    } catch {}
+    try {
+      fs.writeSync(
+        2,
+        "OAR stdout frame exceeded maximum allowed size (" +
+          String(MAX_FRAME_BYTES) +
+          " bytes); terminating session.\\n",
+      );
+    } catch {}
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+    try {
+      process.kill(-process.pid, "SIGKILL");
+    } catch {}
+    process.exit(137);
+    return;
+  }
+  if (!process.stdout.write(buf)) {
+    child.stdout.pause();
+    process.stdout.once("drain", () => {
+      child.stdout.resume();
+    });
+  }
+});
+
+child.on("close", (code, signal) => {
+  if (signal) {
+    const sigNum =
+      (os.constants && os.constants.signals && os.constants.signals[signal]) || 1;
+    process.exit(128 + sigNum);
+  }
+  process.exit(code === null || code === undefined ? 0 : code);
+});
+`;
+
+  const hasWhitespaceInNode = /\s/.test(process.execPath);
+  const hash = createHash("sha256")
+    .update(process.execPath)
+    .update("\0")
+    .update(guardBody)
+    .digest("hex")
+    .slice(0, 16);
+
+  const coreDir = path.join(os.tmpdir(), `bc-oar-guard-core-${hash}`);
+  fs.mkdirSync(coreDir, { recursive: true, mode: 0o700 });
+  const coreCjsPath = path.join(coreDir, "guard-core.cjs");
+
+  let executablePath = coreCjsPath;
+  if (hasWhitespaceInNode) {
+    if (!fs.existsSync(coreCjsPath)) {
+      fs.writeFileSync(coreCjsPath, guardBody, { mode: 0o600 });
+    }
+    const launcherShPath = path.join(coreDir, "guard-core.sh");
+    if (!fs.existsSync(launcherShPath)) {
+      const esc = (p: string): string => p.replace(/(["\\$`])/g, "\\$1");
+      fs.writeFileSync(
+        launcherShPath,
+        [
+          "#!/bin/sh",
+          'if [ -z "${BOTCAMP_OAR_SHIM_DIR:-}" ]; then',
+          '  case "$0" in',
+          '    */*) BOTCAMP_OAR_SHIM_DIR="${0%/*}" ;;',
+          '    *) BOTCAMP_OAR_SHIM_DIR="." ;;',
+          "  esac",
+          "  export BOTCAMP_OAR_SHIM_DIR",
+          "fi",
+          `exec "${esc(process.execPath)}" "${esc(coreCjsPath)}" "$@"`,
+          "",
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      spawnSync(launcherShPath, ["--bc-oar-guard-warmup"], { timeout: 2_000 });
+    }
+    executablePath = launcherShPath;
+  } else {
+    if (!fs.existsSync(coreCjsPath)) {
+      fs.writeFileSync(coreCjsPath, `#!${process.execPath}\n${guardBody}`, {
+        mode: 0o700,
+      });
+      spawnSync(coreCjsPath, ["--bc-oar-guard-warmup"], { timeout: 2_000 });
+    }
+  }
+
+  cachedGuardCoreExecutablePath = executablePath;
+  return executablePath;
+}
+
+function createBoundedStdoutExecutableShim(
+  targetCommand: string,
+  maxFrameBytes: number,
+): BoundedStdoutExecutableShim | null {
+  if (process.platform === "win32") {
+    return null;
+  }
+  const coreExecutable = ensureBoundedStdoutGuardCoreExecutable();
+  const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "bc-oar-shim-"));
+  fs.chmodSync(shimDir, 0o700);
+  const pgidPath = path.join(shimDir, "pgid");
+  const limitMarkerPath = path.join(shimDir, "frame_limit_exceeded");
+  const configPath = path.join(shimDir, "config.json");
+  const commandPath = path.join(
+    shimDir,
+    coreExecutable.endsWith(".cjs") ? "launch.cjs" : "launch.sh",
+  );
+
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ targetCommand, maxFrameBytes }),
+    { mode: 0o600 },
+  );
+  fs.symlinkSync(coreExecutable, commandPath);
+
+  let cleaned = false;
+  const readSpawnedPgid = (): number | null => {
+    try {
+      if (!fs.existsSync(pgidPath)) {
+        return null;
+      }
+      const parsed = Number.parseInt(fs.readFileSync(pgidPath, "utf8").trim(), 10);
+      return Number.isSafeInteger(parsed) && parsed > 1 ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  return {
+    commandPath,
+    hasExceededLimit: () => {
+      try {
+        return fs.existsSync(limitMarkerPath);
+      } catch {
+        return false;
+      }
+    },
+    killProcessGroupBounded: async (graceMs: number): Promise<void> => {
+      let pgid = readSpawnedPgid();
+      if (pgid === null) {
+        // Brief 5ms poll in case spawn is completing concurrently
+        await delayMs(5);
+        pgid = readSpawnedPgid();
+      }
+      if (pgid === null || !isPosixGroupOrPidAlive(pgid)) {
+        return;
+      }
+      if (graceMs > 0) {
+        signalPosixGroupAndPid(pgid, "SIGTERM");
+        const deadline = Date.now() + graceMs;
+        while (Date.now() < deadline) {
+          if (!isPosixGroupOrPidAlive(pgid)) {
+            return;
+          }
+          await delayMs(5);
+        }
+      }
+      if (isPosixGroupOrPidAlive(pgid)) {
+        signalPosixGroupAndPid(pgid, "SIGKILL");
+        const killWaitDeadline = Date.now() + 25;
+        while (Date.now() < killWaitDeadline && isPosixGroupOrPidAlive(pgid)) {
+          await delayMs(5);
+        }
+      }
+    },
+    cleanup: () => {
+      if (cleaned) {
+        return;
+      }
+      cleaned = true;
+      try {
+        fs.rmSync(shimDir, { recursive: true, force: true });
+      } catch {
+        // Ignore temp dir cleanup errors
+      }
+    },
+  };
+}
+
+function estimateStringBytesBounded(
+  value: unknown,
+  budgetBytes: number,
+  depth = 0,
+  seen?: WeakSet<object>,
+): number {
+  if (budgetBytes <= 0 || depth > 7 || value === null || value === undefined) {
+    return 0;
+  }
+  if (typeof value === "string") {
+    return Buffer.byteLength(value, "utf8");
+  }
+  if (typeof value !== "object") {
+    return 0;
+  }
+  const tracker = seen ?? new WeakSet<object>();
+  if (tracker.has(value)) {
+    return 0;
+  }
+  tracker.add(value);
+
+  let total = 0;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      total += estimateStringBytesBounded(
+        item,
+        budgetBytes - total,
+        depth + 1,
+        tracker,
+      );
+      if (total > budgetBytes) {
+        return total;
+      }
+    }
+    return total;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    total += Buffer.byteLength(k, "utf8");
+    if (total > budgetBytes) {
+      return total;
+    }
+    total += estimateStringBytesBounded(
+      v,
+      budgetBytes - total,
+      depth + 1,
+      tracker,
+    );
+    if (total > budgetBytes) {
+      return total;
+    }
+  }
+  return total;
+}
+
 /**
  * Runs a single real controlled OAR session turn (`TASK-V08-STEP2`, `TASK-V09-STEP1`):
  * 1. Enforces `assertSafeOarLaunchConfig` before touching any runtime binary.
- * 2. Resolves installation via `runtime.installation(...)` and rejects unavailable runtimes.
+ * 2. Wraps installation probing, `session()` creation, and `prompt()` execution inside
+ *    a unified end-to-end deadline (`timeoutMs`) + `AbortSignal` race, disposing any
+ *    late-resolving session and bounding subprocess tree termination.
  * 3. Respects `runtime.refusedSessionOptions` (including `env` / `nativePermissions` / `launchArgs`).
- * 4. Streams record progress & partial text via `onProgress`, supports immediate `AbortSignal`
- *    cancellation via `OarTurnAbortedError`, and ALWAYS disposes the session in `finally`.
+ * 4. Caps both single-line subprocess stdout frames and accumulated turn text/events
+ *    at `MAX_LIVE_OAR_TURN_OUTPUT_BYTES` (8 MiB) so runaway output cannot exhaust host RAM.
  */
 export async function runLiveOarTurn(
   input: LiveOarTurnInput,
@@ -597,98 +1039,234 @@ export async function runLiveOarTurn(
     );
   }
 
-  const installation = await runtime.installation?.(
-    effectiveLaunchConfig.env ? { env: effectiveLaunchConfig.env } : undefined,
-  );
-  if (!installation || installation.kind !== "available") {
-    const detail =
-      installation && "reason" in installation && typeof installation.reason === "string"
-        ? redactSensitiveDiagnostics(installation.reason)
-        : installation?.kind ?? "unavailable";
-    throw new BotCampApiError(
-      API_ERROR_CODES.CONNECTOR_NOT_VERIFIED,
-      409,
-      `OAR runtime "${runtime.id}" is not available on this host (${detail}).`,
-    );
-  }
-
-  if (input.signal?.aborted) {
-    throw new OarTurnAbortedError(runtime.id, "");
-  }
-
-  const staticRefused = runtime.refusedSessionOptions ?? {};
-  const dynamicRefused =
-    runtime.sessionCapabilities?.(installation).refusedSessionOptions ?? {};
-  const refusedEnv = Boolean(staticRefused.env || dynamicRefused.env);
-  const refusedNativePermissions = Boolean(
-    staticRefused.nativePermissions || dynamicRefused.nativePermissions,
-  );
-  const refusedLaunchArgs = Boolean(
-    staticRefused.launchArgs || dynamicRefused.launchArgs,
-  );
-
-  const HOST_CREDENTIAL_UNSET_KEYS = [
-    "BOTCAMP_DEVICE_CREDENTIAL",
-    "BOTCAMP_DEV_DEVICE_CREDENTIAL",
-    "BOTCAMP_TASK_GRANT_TOKEN",
-    "BOTCAMP_RUNNER_LOCAL_TOKEN",
-    "BOTCAMP_SESSION_TOKEN",
-  ] as const;
-
-  let effectiveSessionEnv: Record<string, string | null> | undefined;
-  if (!refusedEnv) {
-    const merged: Record<string, string | null> = {};
-    if (effectiveLaunchConfig.env) {
-      for (const [key, value] of Object.entries(effectiveLaunchConfig.env)) {
-        merged[key] = value;
-      }
-    }
-    // Explicitly unset host Runner/BotCamp credentials from inherited process.env
-    for (const secretKey of HOST_CREDENTIAL_UNSET_KEYS) {
-      if (!(secretKey in merged)) {
-        merged[secretKey] = null;
-      }
-    }
-    if (Object.keys(merged).length > 0) {
-      effectiveSessionEnv = merged;
+  if (process.platform !== "win32" && input.customRuntime === undefined) {
+    try {
+      ensureBoundedStdoutGuardCoreExecutable();
+    } catch {
+      // Fallback gracefully if tmpdir is read-only
     }
   }
 
-  const sessionOptions: SessionOptions = {
-    cwd: effectiveLaunchConfig.cwd,
-    ...(effectiveSessionEnv !== undefined ? { env: effectiveSessionEnv } : {}),
-    ...(effectiveLaunchConfig.nativePermissions && !refusedNativePermissions
-      ? { nativePermissions: effectiveLaunchConfig.nativePermissions }
-      : {}),
-    ...(effectiveLaunchConfig.launchArgs &&
-    effectiveLaunchConfig.launchArgs.length > 0 &&
-    !refusedLaunchArgs
-      ? { launchArgs: effectiveLaunchConfig.launchArgs }
-      : {}),
-  };
+  const effectiveTimeoutMs = Math.max(
+    1,
+    input.timeoutMs ?? DEFAULT_LIVE_OAR_TURN_TIMEOUT_MS,
+  );
+  const deadlineMs = Date.now() + effectiveTimeoutMs;
 
-  const session = await runtime.session(installation, sessionOptions);
+  let activeSession: Awaited<ReturnType<Runtime["session"]>> | null = null;
   let sessionDisposed = false;
-  const disposeOnce = async (): Promise<void> => {
-    if (sessionDisposed) {
+  let sessionSettled = true;
+  let shim: BoundedStdoutExecutableShim | null = null;
+  let accumulatedPartialText = "";
+  let accumulatedTextBytes = 0;
+  let accumulatedEventBytes = 0;
+  let terminationError: Error | null = null;
+  let rejectControlRace: ((err: Error) => void) | null = null;
+
+  const disposeActiveSessionOnce = async (): Promise<void> => {
+    if (sessionDisposed || activeSession === null) {
       return;
     }
     sessionDisposed = true;
+    const sessionToDispose = activeSession;
     try {
-      await session.dispose();
+      await sessionToDispose.dispose();
     } catch {
       // Ignore disposal errors on already-exited sessions
     }
   };
 
+  const controlRace = new Promise<never>((_resolve, reject) => {
+    rejectControlRace = reject;
+  });
+  // Prevent unhandled rejection when normal turn flow settles before controlRace
+  controlRace.catch(() => undefined);
+
+  const triggerTermination = (
+    kind: "abort" | "timeout" | "output_limit",
+  ): void => {
+    if (terminationError !== null) {
+      return;
+    }
+    const redactedPartial = redactSensitiveDiagnostics(accumulatedPartialText);
+    const err =
+      kind === "abort"
+        ? new OarTurnAbortedError(runtime.id, redactedPartial)
+        : kind === "output_limit"
+          ? new OarTurnOutputLimitError(
+              runtime.id,
+              MAX_LIVE_OAR_TURN_OUTPUT_BYTES,
+              redactedPartial,
+            )
+          : new OarTurnTimeoutError(
+              runtime.id,
+              effectiveTimeoutMs,
+              redactedPartial,
+            );
+    terminationError = err;
+
+    void (async () => {
+      if (activeSession !== null) {
+        void activeSession.abort().catch(() => undefined);
+      }
+      if (shim !== null) {
+        await shim.killProcessGroupBounded(kind === "output_limit" ? 0 : 20);
+      }
+      if (activeSession !== null) {
+        await Promise.race([disposeActiveSessionOnce(), delayMs(35)]);
+      }
+      rejectControlRace?.(err);
+    })();
+  };
+
+  const deadlineTimer = setTimeout(() => {
+    triggerTermination("timeout");
+  }, effectiveTimeoutMs);
+  deadlineTimer.unref();
+
+  const onSignalAbort = (): void => {
+    triggerTermination("abort");
+  };
+  if (input.signal) {
+    if (input.signal.aborted) {
+      clearTimeout(deadlineTimer);
+      throw new OarTurnAbortedError(runtime.id, "");
+    }
+    input.signal.addEventListener("abort", onSignalAbort, { once: true });
+  }
+
+  let unsubscribeRawEvents: (() => void) | null = null;
+
   try {
+    const installationPromise = runtime.installation
+      ? runtime.installation(
+          effectiveLaunchConfig.env
+            ? { env: effectiveLaunchConfig.env }
+            : undefined,
+        )
+      : Promise.resolve(undefined);
+    void installationPromise.catch(() => undefined);
+
+    const installation = await Promise.race([installationPromise, controlRace]);
+    if (!installation || installation.kind !== "available") {
+      const detail =
+        installation &&
+        "reason" in installation &&
+        typeof installation.reason === "string"
+          ? redactSensitiveDiagnostics(installation.reason)
+          : (installation?.kind ?? "unavailable");
+      throw new BotCampApiError(
+        API_ERROR_CODES.CONNECTOR_NOT_VERIFIED,
+        409,
+        `OAR runtime "${runtime.id}" is not available on this host (${detail}).`,
+      );
+    }
+
+    if (terminationError !== null) {
+      throw terminationError;
+    }
+    if (input.signal?.aborted) {
+      throw new OarTurnAbortedError(runtime.id, "");
+    }
+
+    const staticRefused = runtime.refusedSessionOptions ?? {};
+    const dynamicRefused =
+      runtime.sessionCapabilities?.(installation).refusedSessionOptions ?? {};
+    const refusedEnv = Boolean(staticRefused.env || dynamicRefused.env);
+    const refusedNativePermissions = Boolean(
+      staticRefused.nativePermissions || dynamicRefused.nativePermissions,
+    );
+    const refusedLaunchArgs = Boolean(
+      staticRefused.launchArgs || dynamicRefused.launchArgs,
+    );
+
+    const HOST_CREDENTIAL_UNSET_KEYS = [
+      "BOTCAMP_DEVICE_CREDENTIAL",
+      "BOTCAMP_DEV_DEVICE_CREDENTIAL",
+      "BOTCAMP_TASK_GRANT_TOKEN",
+      "BOTCAMP_RUNNER_LOCAL_TOKEN",
+      "BOTCAMP_SESSION_TOKEN",
+    ] as const;
+
+    let effectiveSessionEnv: Record<string, string | null> | undefined;
+    if (!refusedEnv) {
+      const merged: Record<string, string | null> = {};
+      if (effectiveLaunchConfig.env) {
+        for (const [key, value] of Object.entries(effectiveLaunchConfig.env)) {
+          merged[key] = value;
+        }
+      }
+      // Explicitly unset host Runner/BotCamp credentials from inherited process.env
+      for (const secretKey of HOST_CREDENTIAL_UNSET_KEYS) {
+        if (!(secretKey in merged)) {
+          merged[secretKey] = null;
+        }
+      }
+      if (Object.keys(merged).length > 0) {
+        effectiveSessionEnv = merged;
+      }
+    }
+
+    const sessionOptions: SessionOptions = {
+      cwd: effectiveLaunchConfig.cwd,
+      ...(effectiveSessionEnv !== undefined ? { env: effectiveSessionEnv } : {}),
+      ...(effectiveLaunchConfig.nativePermissions && !refusedNativePermissions
+        ? { nativePermissions: effectiveLaunchConfig.nativePermissions }
+        : {}),
+      ...(effectiveLaunchConfig.launchArgs &&
+      effectiveLaunchConfig.launchArgs.length > 0 &&
+      !refusedLaunchArgs
+        ? { launchArgs: effectiveLaunchConfig.launchArgs }
+        : {}),
+    };
+
+    let guardedInstallation: InstallationSnapshot = installation;
+    if (installation.via === "executable") {
+      shim = createBoundedStdoutExecutableShim(
+        installation.command,
+        MAX_LIVE_OAR_TURN_OUTPUT_BYTES,
+      );
+      if (shim !== null) {
+        guardedInstallation = {
+          ...installation,
+          command: shim.commandPath,
+        };
+      }
+    }
+
+    sessionSettled = false;
+    const sessionPromise = runtime.session(guardedInstallation, sessionOptions);
+    void sessionPromise
+      .then(async (lateSession) => {
+        if (terminationError !== null && lateSession && !sessionDisposed) {
+          sessionDisposed = true;
+          try {
+            await lateSession.dispose();
+          } catch {
+            // Ignore late-session disposal failures
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        sessionSettled = true;
+        if (terminationError !== null) {
+          shim?.cleanup();
+        }
+      });
+
+    const session = await Promise.race([sessionPromise, controlRace]);
+    activeSession = session;
+
+    if (terminationError !== null) {
+      throw terminationError;
+    }
     if (input.signal?.aborted) {
       throw new OarTurnAbortedError(runtime.id, "");
     }
 
     let observedRecordCount = 0;
     let lastProgressReportMs = 0;
-    let accumulatedPartialText = "";
 
     input.onProgress?.({
       kind: "started",
@@ -696,17 +1274,63 @@ export async function runLiveOarTurn(
       observedRecordCount: 0,
     });
 
-    const unsubscribe = session.rawEvents((record) => {
+    unsubscribeRawEvents = session.rawEvents((record) => {
+      if (terminationError !== null) {
+        return;
+      }
       observedRecordCount += 1;
       let textUpdated = false;
+      const remainingEventBudget =
+        MAX_LIVE_OAR_TURN_OUTPUT_BYTES - accumulatedEventBytes + 1;
+
       if (record.kind === "frame") {
+        let eventsDeltaBytes = 0;
         for (const evt of record.body.events) {
           if (evt.kind === "text_delta" && evt.text.length > 0) {
+            const chunkBytes = Buffer.byteLength(evt.text, "utf8");
+            accumulatedTextBytes += chunkBytes;
+            eventsDeltaBytes += chunkBytes;
+            if (accumulatedTextBytes > MAX_LIVE_OAR_TURN_OUTPUT_BYTES) {
+              triggerTermination("output_limit");
+              return;
+            }
             accumulatedPartialText += evt.text;
             textUpdated = true;
+          } else {
+            eventsDeltaBytes += estimateStringBytesBounded(
+              evt,
+              Math.max(1, remainingEventBudget - eventsDeltaBytes),
+            );
+          }
+          if (
+            accumulatedEventBytes + eventsDeltaBytes >
+            MAX_LIVE_OAR_TURN_OUTPUT_BYTES
+          ) {
+            accumulatedEventBytes += eventsDeltaBytes;
+            triggerTermination("output_limit");
+            return;
           }
         }
+        const nativeBytes =
+          "native" in record.body
+            ? estimateStringBytesBounded(
+                record.body.native,
+                remainingEventBudget,
+              )
+            : 0;
+        accumulatedEventBytes += Math.max(eventsDeltaBytes, nativeBytes);
+      } else {
+        accumulatedEventBytes += estimateStringBytesBounded(
+          record.body,
+          remainingEventBudget,
+        );
       }
+
+      if (accumulatedEventBytes > MAX_LIVE_OAR_TURN_OUTPUT_BYTES) {
+        triggerTermination("output_limit");
+        return;
+      }
+
       const nowMs = Date.now();
       if (
         observedRecordCount === 1 ||
@@ -725,87 +1349,109 @@ export async function runLiveOarTurn(
       }
     });
 
-    let abortTimer: ReturnType<typeof setTimeout> | null = null;
-    let triggerAbortRef: (() => void) | null = null;
-    const abortRace = new Promise<never>((_resolve, reject) => {
-      const triggerAbort = (): void => {
-        void session.abort().catch(() => {
-          // Fallback to forced session disposal below
-        });
-        abortTimer = setTimeout(() => {
-          void disposeOnce();
-          reject(
-            new OarTurnAbortedError(
-              runtime.id,
-              redactSensitiveDiagnostics(accumulatedPartialText),
-            ),
-          );
-        }, 250);
-        abortTimer.unref();
-      };
-      triggerAbortRef = triggerAbort;
-      if (input.signal) {
-        if (input.signal.aborted) {
-          triggerAbort();
-        } else {
-          input.signal.addEventListener("abort", triggerAbort, { once: true });
-        }
-      }
+    const remainingTimeoutMs = Math.max(1, deadlineMs - Date.now());
+    const promptPromise = promptAndWait(session, input.prompt, {
+      timeoutMs: remainingTimeoutMs,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
-    // Prevent unhandled rejection if promptAndWait settles before abortRace
-    abortRace.catch(() => undefined);
+    void promptPromise.catch(() => undefined);
 
-    try {
-      const run = await Promise.race([
-        promptAndWait(session, input.prompt, {
-          timeoutMs: input.timeoutMs ?? DEFAULT_LIVE_OAR_TURN_TIMEOUT_MS,
-          ...(input.signal !== undefined ? { signal: input.signal } : {}),
-        }),
-        abortRace,
-      ]);
+    const run = await Promise.race([promptPromise, controlRace]);
 
-      if (
-        input.signal?.aborted ||
-        (run.kind === "interrupted" && run.by === "signal")
-      ) {
-        const partial =
-          accumulatedPartialText.length > 0
-            ? accumulatedPartialText
-            : run.kind === "interrupted"
-              ? run.text
-              : "";
-        throw new OarTurnAbortedError(
-          runtime.id,
-          redactSensitiveDiagnostics(partial),
-        );
-      }
-
-      const rawAssistantText =
-        run.kind === "ended" || run.kind === "interrupted"
-          ? run.text
-          : run.kind === "rejected"
-            ? `运行时拒绝了本次请求：${run.reason}`
-            : "";
-
-      return Object.freeze({
-        runtimeId: runtime.id,
-        turnKind: run.kind,
-        assistantText: redactSensitiveDiagnostics(rawAssistantText),
-        observedRecordCount,
-        effectiveCwd: effectiveLaunchConfig.cwd,
-        permissionProfile: effectiveLaunchConfig.permissionProfile ?? null,
-      });
-    } finally {
-      if (abortTimer !== null) {
-        clearTimeout(abortTimer);
-      }
-      if (input.signal && triggerAbortRef) {
-        input.signal.removeEventListener("abort", triggerAbortRef);
-      }
-      unsubscribe();
+    if (shim?.hasExceededLimit()) {
+      throw new OarTurnOutputLimitError(
+        runtime.id,
+        MAX_LIVE_OAR_TURN_OUTPUT_BYTES,
+        redactSensitiveDiagnostics(accumulatedPartialText),
+      );
     }
+    if (terminationError !== null) {
+      throw terminationError;
+    }
+
+    if (
+      input.signal?.aborted ||
+      (run.kind === "interrupted" && run.by === "signal")
+    ) {
+      const partial =
+        accumulatedPartialText.length > 0
+          ? accumulatedPartialText
+          : run.kind === "interrupted"
+            ? run.text
+            : "";
+      throw new OarTurnAbortedError(
+        runtime.id,
+        redactSensitiveDiagnostics(partial),
+      );
+    }
+
+    if (run.kind === "interrupted" && run.by === "timeout") {
+      const partial =
+        accumulatedPartialText.length > 0 ? accumulatedPartialText : run.text;
+      throw new OarTurnTimeoutError(
+        runtime.id,
+        effectiveTimeoutMs,
+        redactSensitiveDiagnostics(partial),
+      );
+    }
+
+    const rawAssistantText =
+      run.kind === "ended" || run.kind === "interrupted"
+        ? run.text
+        : run.kind === "rejected"
+          ? `运行时拒绝了本次请求：${run.reason}`
+          : "";
+
+    if (
+      Buffer.byteLength(rawAssistantText, "utf8") >
+      MAX_LIVE_OAR_TURN_OUTPUT_BYTES
+    ) {
+      throw new OarTurnOutputLimitError(
+        runtime.id,
+        MAX_LIVE_OAR_TURN_OUTPUT_BYTES,
+        redactSensitiveDiagnostics(accumulatedPartialText),
+      );
+    }
+
+    return Object.freeze({
+      runtimeId: runtime.id,
+      turnKind: run.kind,
+      assistantText: redactSensitiveDiagnostics(rawAssistantText),
+      observedRecordCount,
+      effectiveCwd: effectiveLaunchConfig.cwd,
+      permissionProfile: effectiveLaunchConfig.permissionProfile ?? null,
+    });
+  } catch (err) {
+    if (shim?.hasExceededLimit()) {
+      throw new OarTurnOutputLimitError(
+        runtime.id,
+        MAX_LIVE_OAR_TURN_OUTPUT_BYTES,
+        redactSensitiveDiagnostics(accumulatedPartialText),
+      );
+    }
+    if (terminationError !== null) {
+      throw terminationError;
+    }
+    throw err;
   } finally {
-    await disposeOnce();
+    clearTimeout(deadlineTimer);
+    if (input.signal) {
+      input.signal.removeEventListener("abort", onSignalAbort);
+    }
+    unsubscribeRawEvents?.();
+    if (terminationError !== null) {
+      if (shim !== null) {
+        await shim.killProcessGroupBounded(15);
+      }
+      if (activeSession !== null) {
+        await Promise.race([disposeActiveSessionOnce(), delayMs(50)]);
+      }
+    } else if (activeSession !== null) {
+      await disposeActiveSessionOnce();
+    }
+    if (sessionSettled) {
+      shim?.cleanup();
+    }
   }
 }
 

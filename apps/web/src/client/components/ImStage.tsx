@@ -267,6 +267,7 @@ export interface ImStageProps {
   readonly onOpenSavedMessages?: (() => void) | undefined;
   readonly previewVariantByTask?: Readonly<Record<string, string>> | undefined;
   readonly onPreviewTaskVariant?: ((taskId: string, variantId: string) => void) | undefined;
+  readonly onReopenTask?: ((taskId: string) => Promise<void> | void) | undefined;
 }
 
 /** v1.6 Step 3 interactive spotlight guide state (driven by App.tsx). */
@@ -425,6 +426,7 @@ export function ImStage({
   onOpenSavedMessages,
   previewVariantByTask: externalPreviewVariantByTask,
   onPreviewTaskVariant,
+  onReopenTask,
 }: ImStageProps) {
   const [replyTarget, setReplyTarget] = useState<MessageView | null>(null);
   const [sending, setSending] = useState(false);
@@ -873,8 +875,14 @@ export function ImStage({
         task.status === "accepted",
     );
     const canSelectActiveVariant = Boolean(
-      hasTwoVariants && activeVariant && onSelectTaskVariant && !isAdoptedActiveVariant,
+      hasTwoVariants &&
+        activeVariant &&
+        onSelectTaskVariant &&
+        !isAdoptedActiveVariant &&
+        (task.status === "waiting_approval" || task.status === "delivered"),
     );
+    const canReviseInChat =
+      task.status === "waiting_approval" || task.status === "delivered";
     const canPromoteOrSchedule =
       (task.status === "delivered" || task.status === "accepted") &&
       Boolean(onOpenPromoteTaskModal || onOpenScheduleFromTaskModal);
@@ -1087,7 +1095,7 @@ export function ImStage({
               </button>
             ) : null}
 
-            {!isRunningTask ? (
+            {canReviseInChat ? (
               <button
                 type="button"
                 className={`bc-btn sm ghost ${isReviseOpen ? "active" : ""}`}
@@ -1105,6 +1113,25 @@ export function ImStage({
               >
                 <Pencil size={12} />
                 <span>继续修改</span>
+              </button>
+            ) : task.status === "accepted" ? (
+              <button
+                type="button"
+                className="bc-btn sm ghost"
+                data-testid="chat-reopen-task-btn"
+                title="已验收成果处于只读保护状态，点击基于此版开启新一轮修订"
+                onClick={() => {
+                  if (onReopenTask) {
+                    void Promise.resolve(onReopenTask(task.task_id)).then(() => {
+                      setReviseTaskId(task.task_id);
+                      setReviseFeedback("");
+                    });
+                  } else {
+                    onOpenTaskInspector(task.task_id, task.artifacts[0]?.filename);
+                  }
+                }}
+              >
+                <span>🔓 基于此版开启新修订</span>
               </button>
             ) : null}
           </div>
@@ -1124,7 +1151,7 @@ export function ImStage({
           </button>
         </div>
 
-        {isReviseOpen ? (
+        {canReviseInChat && isReviseOpen ? (
           <div className="bc-revise-box">
             <textarea
               className="bc-field-textarea"
@@ -1151,6 +1178,7 @@ export function ImStage({
                 data-testid="submit-revise-btn"
                 disabled={submittingRevise || reviseFeedback.trim().length === 0}
                 onClick={() => {
+                  if (!canReviseInChat) return;
                   const trimmedFeedback = reviseFeedback.trim();
                   if (!trimmedFeedback || submittingRevise) return;
                   setSubmittingRevise(true);

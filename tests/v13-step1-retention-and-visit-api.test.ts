@@ -51,7 +51,7 @@ async function registerHuman(
   const res = await gateway.dispatch({
     method: "POST",
     path: "/v1/platform/auth/register",
-    body: params,
+    body: { password: "TestPassword123!", ...params },
   });
   expect(res.status).toBe(201);
   const data = res.body as {
@@ -370,7 +370,8 @@ describe("BotCamp v1.3 Step B1 (TASK-V13-API): Retention Flywheel, Playbook Memo
       (m) => m.sender.handle === bossBot.handle,
     );
     const finalReply = botReplies[botReplies.length - 1];
-    expect(finalReply?.body).toContain("不接受短期兼职");
+    expect(finalReply?.body).toContain("短期兼职");
+    expect(finalReply?.body).not.toContain("不接受短期兼职");
     expect(finalReply?.body).toContain("技术过硬可协调夫妻房");
 
     // Non-owner DELETE MUST return 403; owner DELETE succeeds and updates mastery
