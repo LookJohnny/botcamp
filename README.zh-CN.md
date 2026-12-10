@@ -44,9 +44,9 @@ BotCamp 来自**努斯科技（Nous）**。我们的愿景是让 AI 更安全。
 
 ## 试试 BotCamp
 
-**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.6.1/BotCamp-1.6.1-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.6.1)
+**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.6.2/BotCamp-1.6.2-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.6.2)
 
-**跨平台云端同步。** 部署云端服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携发行包](https://github.com/LookJohnny/botcamp/releases/download/v1.6.1/BotCamp-1.6.1-portable.tar.gz)）后，可在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果，同时保留本机 Runner 配对执行。
+**跨平台云端同步。** 部署云端服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携发行包](https://github.com/LookJohnny/botcamp/releases/download/v1.6.2/BotCamp-1.6.2-portable.tar.gz)）后，可在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果，同时保留本机 Runner 配对执行。
 
 第一次打开，可以跳过设置，先逛广场、发消息、收藏一条内容。想看助手怎样交稿，就从首次引导打开示例成果，试着选中一句话，写下你想怎么改。
 
