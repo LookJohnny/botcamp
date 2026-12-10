@@ -270,6 +270,355 @@ function sanitizeText(raw: string, maxLen: number): string {
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
 }
 
+const CLI_PREFIX_SRC =
+  "(?:(?:Antigravity|Codex(?:\\s+CLI)?|Claude(?:\\s+Code)?|Gemini(?:\\s+CLI)?|Cursor|OpenCode|Qwen(?:\\s+Code)?|Kimi(?:\\s+CLI)?|Copilot(?:\\s+CLI)?|Cline|Goose|Aider|CodeBuddy|Qoder|Factory|Grok|Devin|本机\\s*CLI)\\s*)?";
+const SESSION_NOUN_SRC =
+  "(?:历史|近期|最近|本机)?(?:记忆)?(?:会话|对话|聊天|记录|session|conversation|thread)";
+const STRICT_UUID_OR_HEX_SRC =
+  "`?(?<![0-9a-zA-Z_/#:-])#?(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{7,8}(?:-[0-9a-fA-F]{4}){1,4}(?:-[0-9a-fA-F]{4,12})?(?:-(?:\\.\\.\\.|…))?|(?=[0-9a-fA-F]*\\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,32}(?:\\.\\.\\.|…)?)(?![0-9a-zA-Z_-])`?";
+const SESSION_ID_SRC =
+  "`?#?(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{7,8}(?:-[0-9a-fA-F]{4}){1,4}(?:-[0-9a-fA-F]{4,12})?(?:-(?:\\.\\.\\.|…))?|(?=[0-9a-fA-F]*\\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,32}(?:\\.\\.\\.|…)?|[0-9a-fA-F]{8,32}(?:\\.\\.\\.|…)?)(?![0-9a-zA-Z])`?";
+const DATE_PAREN_SRC =
+  "[（(]\\s*(?:20\\d{2}[-/.年])?(\\d{1,2})[-/.月](\\d{1,2})日?(?:[^）)]{0,16})?\\s*[）)]";
+const DATE_PAREN_NC_SRC =
+  "[（(]\\s*(?:20\\d{2}[-/.年])?\\d{1,2}[-/.月]\\d{1,2}日?(?:[^）)]{0,16})?\\s*[）)]";
+
+const MULTI_SESSION_WITH_USER_RE = new RegExp(
+  `(?:来自\\s*)?${CLI_PREFIX_SRC}${SESSION_NOUN_SRC}\\s*${SESSION_ID_SRC}(?:\\s*${DATE_PAREN_NC_SRC})?(?:\\s*(?:与|和|、|，|,|及|\\/)\\s*(?:${SESSION_NOUN_SRC}\\s*)?${SESSION_ID_SRC}(?:\\s*${DATE_PAREN_NC_SRC})?)+(?:\\s*[中里内])?\\s*(?:[:：，,]\\s*)?(?:该?用户)\\s*(指出)?`,
+  "gi",
+);
+const MULTI_SESSION_NO_USER_RE = new RegExp(
+  `(来自\\s*)?${CLI_PREFIX_SRC}${SESSION_NOUN_SRC}\\s*${SESSION_ID_SRC}(?:\\s*${DATE_PAREN_NC_SRC})?(?:\\s*(?:与|和|、|，|,|及|\\/)\\s*(?:${SESSION_NOUN_SRC}\\s*)?${SESSION_ID_SRC}(?:\\s*${DATE_PAREN_NC_SRC})?)+(\\s*[中里内])?`,
+  "gi",
+);
+const SINGLE_DATED_SESSION_WITH_USER_RE = new RegExp(
+  `(?:来自\\s*)?${CLI_PREFIX_SRC}${SESSION_NOUN_SRC}\\s*${SESSION_ID_SRC}\\s*${DATE_PAREN_SRC}(?:\\s*[中里内])?\\s*(?:[:：，,]\\s*)?(?:该?用户)\\s*(指出)?`,
+  "gi",
+);
+const PAREN_SESSION_CITATION_RE = new RegExp(
+  `[（(]\\s*(?:(?:来自|见|出自|参考|对应)\\s*)?${CLI_PREFIX_SRC}(?:(?:${SESSION_NOUN_SRC}|ID|id|UUID|uuid)\\s*[#：:=]?\\s*${SESSION_ID_SRC}|${STRICT_UUID_OR_HEX_SRC})(?:\\s*[，,·\\s]\\s*(?:20\\d{2}[-/.年])?\\d{1,2}[-/.月]\\d{1,2}日?)?\\s*[）)]`,
+  "gi",
+);
+const SINGLE_DATED_SESSION_NO_USER_RE = new RegExp(
+  `(来自\\s*)?${CLI_PREFIX_SRC}${SESSION_NOUN_SRC}\\s*${SESSION_ID_SRC}\\s*${DATE_PAREN_SRC}(\\s*[中里内])?`,
+  "gi",
+);
+const SINGLE_UNDATED_SESSION_WITH_USER_RE = new RegExp(
+  `(?:来自\\s*)?${CLI_PREFIX_SRC}${SESSION_NOUN_SRC}\\s*${SESSION_ID_SRC}(?:\\s*[中里内])?\\s*(?:[:：，,]\\s*)?(?:该?用户)\\s*(指出)?`,
+  "gi",
+);
+const TITLE_SESSION_REF_RE = new RegExp(
+  `(?:来自\\s*)?${CLI_PREFIX_SRC}${SESSION_NOUN_SRC}\\s*${SESSION_ID_SRC}(?:\\s*(?:中|里|内|的))?`,
+  "gi",
+);
+const SINGLE_UNDATED_SESSION_NO_USER_RE = new RegExp(
+  `(来自\\s*)?${CLI_PREFIX_SRC}${SESSION_NOUN_SRC}\\s*${SESSION_ID_SRC}(\\s*[中里内])?`,
+  "gi",
+);
+const CLI_MEMORY_DEEP_PATH_RE =
+  /`?(?:~|\/Users\/[^/\s`"'）)】，。；、]+|\/home\/[^/\s`"'）)】，。；、]+|[A-Za-z]:\\Users\\[^\\\s`"'）)】，。；、]+)[\\/]\.(?:gemini|codex|claude|cursor|config|local|qwen|kimi|copilot|cline|codebuddy|qoder|factory|grok|dsh|devin|antigravity)[\\/](?:[^\s`"'）)】，。；、]*[\\/])?(?:brain|sessions|session-state|history-session-state|chats|todos|plans|history|projects|storage|tasks|tmp)[\\/][^\s`"'）)】，。；、]+`?/gi;
+const RELATIVE_UUID_SESSION_PATH_RE = new RegExp(
+  `\`?(?:brain|sessions|conversations)[\\\\/]${SESSION_ID_SRC}(?:[\\\\/][^\\s\`"'）)】，。；、]+)*\`?`,
+  "gi",
+);
+const ABSOLUTE_OS_PATH_RE =
+  /`?(?:\/(?:Users|home|private|var|tmp|opt)\/[^\s`"'）)】，。；、]+|[A-Za-z]:\\(?:Users|Program Files|Windows)\\[^\s`"'）)】，。；、]+)`?/g;
+const MULTI_STANDALONE_UUID_LOCATIVE_RE = new RegExp(
+  `${STRICT_UUID_OR_HEX_SRC}(?:\\s*(?:与|和|、|，|,|及|\\/)\\s*${STRICT_UUID_OR_HEX_SRC})+\\s*([中里内])`,
+  "gi",
+);
+const MULTI_STANDALONE_UUID_RE = new RegExp(
+  `${STRICT_UUID_OR_HEX_SRC}(?:\\s*(?:与|和|、|，|,|及|\\/)\\s*${STRICT_UUID_OR_HEX_SRC})+`,
+  "gi",
+);
+const SINGLE_STANDALONE_UUID_LOCATIVE_RE = new RegExp(
+  `${STRICT_UUID_OR_HEX_SRC}\\s*([中里内])`,
+  "gi",
+);
+const STANDALONE_UUID_RE =
+  /`?(?:(?:ID|id|UUID|uuid|hash|哈希)\s*[:：=]?\s*)?(?<![0-9a-zA-Z_-])[0-9a-fA-F]{7,8}(?:-[0-9a-fA-F]{4}){1,4}(?:-[0-9a-fA-F]{4,12})?(?:-(?:\.\.\.|…))?(?![0-9a-zA-Z])`?/g;
+const STANDALONE_HEX_HASH_RE =
+  /`?(?:(?:ID|id|UUID|uuid|hash|哈希)\s*[:：=]?\s*)?(?<![0-9a-zA-Z_/#:-])(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,32}(?:\.\.\.|…)?(?![0-9a-zA-Z_-])`?/g;
+const IN_SESSION_USER_RE =
+  /((?:近期|最近|上次|历史|本地|本机|多次)?(?:会话|对话|记忆|记录)[中里内]\s*)该?用户(指出)?/g;
+const CLAUSE_USER_POINTED_OUT_RE = /(^|[。！？；，,：:\n]\s*)该?用户指出/g;
+const CLAUSE_USER_SUBJECT_RE =
+  /(^|[。！？；，,：:\n]\s*)该?用户(?=提到|表示|明确|希望|想要|想|需要|要求|强调|提出|确认|反馈(?![面表页模系列数记入渠功机收中])|计划|打算|准备|决定|正在|近期|最近|上次|之前|此前|多次|反复|连续|已经|已|尚未|还没|还未|在|对|把|将|为|给|向|从|于|曾|刚|手动|亲自|自行|目前|当前|主要|一直|经常|每周|每天|询问|问过|排查|修复|完成|补充|提交|整理|推进|核查|替换|部署|上线|维护|开发|搭建|重构)/g;
+
+const READABLE_BASENAME_RE = /^[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}$/;
+const MACHINE_LOG_BASENAME_RE =
+  /^(?:transcript(?:_full)?\.jsonl|rollout-[^/\\]+|history\.jsonl)$/i;
+const PRESERVED_CLI_DOC_BASENAME_RE =
+  /^(?:AGENTS\.md|CLAUDE\.md|GEMINI\.md|QWEN\.md|GROK\.md|CODEBUDDY\.md|BOTCAMP_MEMORY\.md)$/i;
+
+function condenseDeepCliMemoryPath(rawMatch: string): string {
+  const unquoted = rawMatch.replace(/^`|`$/g, "");
+  const segments = unquoted.split(/[\\/]+/).filter((s) => s.length > 0);
+  const last = segments[segments.length - 1] ?? "";
+  if (PRESERVED_CLI_DOC_BASENAME_RE.test(last)) {
+    return last;
+  }
+  return "近期会话记录";
+}
+
+function condenseAbsoluteOsPath(rawMatch: string): string {
+  const unquoted = rawMatch.replace(/^`|`$/g, "");
+  const segments = unquoted.split(/[\\/]+/).filter((s) => s.length > 0);
+  const last = segments[segments.length - 1] ?? "";
+  if (
+    READABLE_BASENAME_RE.test(last) &&
+    !MACHINE_LOG_BASENAME_RE.test(last) &&
+    !/[0-9a-fA-F]{7,8}-[0-9a-fA-F]{4}/.test(last) &&
+    !/(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{8,}/.test(last)
+  ) {
+    return last;
+  }
+  return "本机工作文件";
+}
+
+function humanizeIntentFieldText(
+  raw: string,
+  field: "title" | "summary" | "evidence_note",
+): string {
+  const trimmed = raw.replace(/\r\n?/g, "\n").trim();
+  if (trimmed.length === 0) {
+    return "";
+  }
+
+  let text = trimmed;
+
+  if (field === "title") {
+    text = text
+      .replace(/^[-*•]\s+/, "")
+      .replace(/^\[(?:新发现|已定时|已完成|跟进中|显性|潜在)\]\s*/, "")
+      .replace(/^\*\*([^*]+)\*\*$/, "$1")
+      .replace(/\s*\n\s*/g, " ");
+  } else {
+    text = text.replace(/\s*\n\s*/g, " ");
+  }
+
+  // 1. Multi-session UUID phrases (e.g. "会话 d0b32e2c（2026-12-10）与 5178d47e（2026-12-09）中用户连续...")
+  text = text.replace(
+    MULTI_SESSION_WITH_USER_RE,
+    (_m, pointedOut: string | undefined) =>
+      pointedOut ? "你近期在会话中提到" : "你近期在会话中",
+  );
+  text = text.replace(
+    MULTI_SESSION_NO_USER_RE,
+    (
+      _m,
+      fromPrefix: string | undefined,
+      inSuffix: string | undefined,
+    ) => {
+      if (inSuffix) {
+        return "近期会话中";
+      }
+      return fromPrefix ? "来自近期会话" : "近期会话";
+    },
+  );
+
+  // 2. Single dated session + user (e.g. "Antigravity 会话 233fa177（2026-12-10）用户指出...")
+  text = text.replace(
+    SINGLE_DATED_SESSION_WITH_USER_RE,
+    (_m, month: string, day: string, pointedOut: string | undefined) => {
+      const md = `${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+      return pointedOut ? `你在 ${md} 提到` : `你在 ${md} `;
+    },
+  );
+
+  // 3. Inline parenthesized session / UUID citations (e.g. "（会话 233fa177）", "(d0b32e2c-1234-...)")
+  text = text.replace(PAREN_SESSION_CITATION_RE, "");
+
+  // 4. Single dated session without user subject
+  text = text.replace(
+    SINGLE_DATED_SESSION_NO_USER_RE,
+    (
+      _m,
+      fromPrefix: string | undefined,
+      month: string,
+      day: string,
+      inSuffix: string | undefined,
+    ) => {
+      const md = `${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+      if (inSuffix) {
+        return `你在 ${md} 的会话中`;
+      }
+      return fromPrefix ? `来自你 ${md} 的会话记录` : `你在 ${md} 的会话`;
+    },
+  );
+
+  // 5. Single undated session + UUID
+  text = text.replace(
+    SINGLE_UNDATED_SESSION_WITH_USER_RE,
+    (_m, pointedOut: string | undefined) =>
+      pointedOut ? "你在近期会话中提到" : "你在近期会话中",
+  );
+  if (field === "title") {
+    text = text.replace(TITLE_SESSION_REF_RE, "");
+  } else {
+    text = text.replace(
+      SINGLE_UNDATED_SESSION_NO_USER_RE,
+      (
+        _m,
+        fromPrefix: string | undefined,
+        inSuffix: string | undefined,
+      ) => {
+        if (inSuffix) {
+          return "近期会话中";
+        }
+        return fromPrefix ? "来自近期会话" : "近期会话";
+      },
+    );
+  }
+
+  // 6. Long absolute paths & deep internal CLI brain/session paths
+  text = text.replace(CLI_MEMORY_DEEP_PATH_RE, condenseDeepCliMemoryPath);
+  text = text.replace(RELATIVE_UUID_SESSION_PATH_RE, "近期会话记录");
+  text = text.replace(ABSOLUTE_OS_PATH_RE, condenseAbsoluteOsPath);
+
+  // 7. Any remaining raw UUIDs or standalone mixed hex hashes
+  if (field !== "title") {
+    text = text.replace(
+      MULTI_STANDALONE_UUID_LOCATIVE_RE,
+      (_m, loc: string) => `近期会话${loc}`,
+    );
+    text = text.replace(
+      SINGLE_STANDALONE_UUID_LOCATIVE_RE,
+      (_m, loc: string) => `近期会话${loc}`,
+    );
+  }
+  text = text.replace(MULTI_STANDALONE_UUID_RE, "");
+  text = text.replace(STANDALONE_UUID_RE, "");
+  text = text.replace(STANDALONE_HEX_HASH_RE, "");
+
+  // 8. Third-person "用户" narration -> warm second-person "你" at clause starts (preserves domain nouns)
+  if (field !== "title") {
+    text = text.replace(
+      IN_SESSION_USER_RE,
+      (_m, prefix: string, pointedOut: string | undefined) =>
+        `${prefix}你${pointedOut ? "提到" : ""}`,
+    );
+    text = text.replace(CLAUSE_USER_POINTED_OUT_RE, "$1你提到");
+    text = text.replace(CLAUSE_USER_SUBJECT_RE, "$1你");
+  }
+
+  // 9. Clean up dangling punctuation, empty parens, duplicate connectors, and Han spacing
+  text = text
+    .replace(/\(\s*\)|（\s*）|\[\s*\]|【\s*】|`\s*`/g, "")
+    .replace(/近期会话记录(?:\s*(?:与|和|、|及)\s*近期会话记录)+/g, "近期会话记录")
+    .replace(/近期会话(?:\s*(?:与|和|、|及)\s*近期会话)+/g, "近期会话")
+    .replace(/来自\s*来自/g, "来自")
+    .replace(/你在\s+你在/g, "你在")
+    .replace(/\s+([，。、；：！？）】])/g, "$1")
+    .replace(/([（【])\s+/g, "$1")
+    .replace(/(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, "")
+    .replace(/([，,、；;：:])\1+/g, "$1")
+    .replace(/^[，,、；;：:\-—·\s]+/, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+
+  if (text.length === 0) {
+    if (field === "title") {
+      return "近期会话待办事项";
+    }
+    if (field === "evidence_note") {
+      return "来自你近期的本机 CLI 会话记录";
+    }
+    return "来自你近期会话中记录的待跟进事项。";
+  }
+
+  return text;
+}
+
+export interface CliIntentCopyFields {
+  readonly title?: string;
+  readonly summary?: string;
+  readonly evidence_note?: string;
+}
+
+/**
+ * Pure, idempotent, non-destructive readability sanitizer for CLI-discovered intent copy.
+ * Strips raw session UUIDs / hex hashes and verbose local absolute paths, and converts
+ * robotic third-person session logs ("Antigravity 会话 233fa177（2026-12-10）用户指出...")
+ * into warm, direct second-person Chinese ("你在 12-10 提到...") without mangling valid
+ * domain vocabulary (e.g. "用户体验", "用户第一次打招呼").
+ */
+export function humanizeCliIntentCopy(
+  input: CliDiscoveredIntent,
+): CliDiscoveredIntent;
+export function humanizeCliIntentCopy(input: {
+  readonly title: string;
+  readonly summary: string;
+  readonly evidence_note: string;
+}): {
+  readonly title: string;
+  readonly summary: string;
+  readonly evidence_note: string;
+};
+export function humanizeCliIntentCopy(
+  input: CliIntentCopyFields,
+): CliIntentCopyFields;
+export function humanizeCliIntentCopy(
+  input: CliDiscoveredIntent | CliIntentCopyFields,
+): CliDiscoveredIntent | CliIntentCopyFields {
+  const nextTitle =
+    input.title !== undefined
+      ? humanizeIntentFieldText(input.title, "title")
+      : undefined;
+  const nextSummary =
+    input.summary !== undefined
+      ? humanizeIntentFieldText(input.summary, "summary")
+      : undefined;
+  const nextEvidenceNote =
+    input.evidence_note !== undefined
+      ? humanizeIntentFieldText(input.evidence_note, "evidence_note")
+      : undefined;
+
+  if (
+    nextTitle === input.title &&
+    nextSummary === input.summary &&
+    nextEvidenceNote === input.evidence_note
+  ) {
+    return input;
+  }
+
+  return Object.freeze({
+    ...input,
+    ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+    ...(nextSummary !== undefined ? { summary: nextSummary } : {}),
+    ...(nextEvidenceNote !== undefined
+      ? { evidence_note: nextEvidenceNote }
+      : {}),
+  });
+}
+
+export function formatCliMemoryPulseCallbackBody(params: {
+  readonly pulseMode: CliMemoryPulseMode;
+  readonly sourceCliFamily: string;
+  readonly explicitCount: number;
+  readonly latentCount: number;
+}): string {
+  const explicitCount = Math.max(0, Math.trunc(params.explicitCount));
+  const latentCount = Math.max(0, Math.trunc(params.latentCount));
+  const total = explicitCount + latentCount;
+  const sourceCli = params.sourceCliFamily.trim() || "CLI";
+
+  let firstLine: string;
+  if (params.pulseMode === "feedback") {
+    firstLine =
+      total > 0
+        ? `已根据你的反馈更新本机 ${sourceCli} 记忆，整理出 ${String(total)} 张意图卡片（${String(explicitCount)} 项显性需求 · ${String(latentCount)} 项潜在需求）。`
+        : `已根据你的反馈更新本机 ${sourceCli} 记忆（0 项显性需求 · 0 项潜在需求）。`;
+  } else {
+    firstLine =
+      total > 0
+        ? `已从本机 ${sourceCli} 记忆整理出 ${String(total)} 张意图卡片（${String(explicitCount)} 项显性需求 · ${String(latentCount)} 项潜在需求）。`
+        : `已完成本机 ${sourceCli} 记忆扫描，暂未发现新的待跟进事项（0 项显性需求 · 0 项潜在需求）。`;
+  }
+
+  return `${firstLine}\n点选任意卡片即可直接委托推进，或设定由你决定的定时触发时间。`;
+}
+
 function deterministicIntentId(kind: CliIntentKind, title: string): string {
   const hash = createHash("sha256")
     .update(`${kind}:${title.trim().toLowerCase()}`)
@@ -295,21 +644,29 @@ function normalizeIntentInput(
   const rawKind = obj["kind"];
   const kind: CliIntentKind = rawKind === "latent" ? "latent" : "explicit";
 
+  const rawSummary =
+    typeof obj["summary"] === "string"
+      ? sanitizeText(obj["summary"], 800)
+      : rawTitle;
+  const rawEvidenceNote =
+    typeof obj["evidence_note"] === "string"
+      ? sanitizeText(obj["evidence_note"], 400)
+      : "";
+  const humanized = humanizeCliIntentCopy({
+    title: rawTitle,
+    summary: rawSummary,
+    evidence_note: rawEvidenceNote,
+  });
+
   const rawId =
     typeof obj["intent_id"] === "string" ? obj["intent_id"].trim() : "";
   const intentId =
     rawId.length > 0 && rawId.length <= 80 && /^[a-zA-Z0-9._-]+$/.test(rawId)
       ? rawId
-      : deterministicIntentId(kind, rawTitle);
+      : deterministicIntentId(kind, humanized.title);
 
-  const summary =
-    typeof obj["summary"] === "string"
-      ? sanitizeText(obj["summary"], 800)
-      : rawTitle;
-  const evidenceNote =
-    typeof obj["evidence_note"] === "string"
-      ? sanitizeText(obj["evidence_note"], 400)
-      : "";
+  const summary = humanized.summary;
+  const evidenceNote = humanized.evidence_note;
   const rawFamily =
     typeof obj["source_cli_family"] === "string" &&
     obj["source_cli_family"].trim().length > 0
@@ -323,7 +680,7 @@ function normalizeIntentInput(
     typeof obj["suggested_prompt"] === "string" &&
     obj["suggested_prompt"].trim().length > 0
       ? sanitizeText(obj["suggested_prompt"], 2000)
-      : summary || rawTitle;
+      : summary || humanized.title;
 
   const rawRecCadence = obj["recommended_cadence"];
   const recommendedCadence: CliIntentRecommendedCadence =
@@ -378,7 +735,7 @@ function normalizeIntentInput(
   return Object.freeze({
     intent_id: intentId,
     kind,
-    title: rawTitle,
+    title: humanized.title,
     summary,
     evidence_note: evidenceNote,
     source_cli_family: sourceCliFamily,
@@ -443,14 +800,21 @@ function extractHeuristicIntentsFromMarkdown(
     const boldTitleMatch = /^\*\*([^*]+)\*\*\s*(?:[:：\-—]\s*(.*))?$/.exec(
       rawItem,
     );
-    const title = sanitizeText(
+    const rawTitle = sanitizeText(
       boldTitleMatch?.[1]?.trim() || rawItem.slice(0, 80),
       160,
     );
-    const summary = sanitizeText(
+    const rawSummary = sanitizeText(
       boldTitleMatch?.[2]?.trim() || rawItem,
       800,
     );
+    const humanized = humanizeCliIntentCopy({
+      title: rawTitle,
+      summary: rawSummary,
+      evidence_note: "来自你近期的本机记忆清单",
+    });
+    const title = humanized.title;
+    const summary = humanized.summary;
     const key = `${currentKind}:${title.toLowerCase()}`;
     if (title.length === 0 || seen.has(key)) {
       continue;
@@ -462,7 +826,7 @@ function extractHeuristicIntentsFromMarkdown(
         kind: currentKind,
         title,
         summary,
-        evidence_note: "解析自 BOTCAMP_MEMORY.md Markdown 列表",
+        evidence_note: humanized.evidence_note,
         source_cli_family: fallbackCliFamily,
         suggested_prompt: summary || title,
         recommended_cadence: currentKind === "latent" ? "weekly" : "weekdays",
@@ -839,12 +1203,17 @@ function buildBotScheduleTimingParams(params: {
 }
 
 function mapIntentRow(row: CliMemoryIntentRow): CliDiscoveredIntent {
-  return Object.freeze({
-    intent_id: row.intent_id,
-    kind: row.kind,
+  const humanized = humanizeCliIntentCopy({
     title: row.title,
     summary: row.summary,
     evidence_note: row.evidence_note,
+  });
+  return Object.freeze({
+    intent_id: row.intent_id,
+    kind: row.kind,
+    title: humanized.title,
+    summary: humanized.summary,
+    evidence_note: humanized.evidence_note,
     source_cli_family: row.source_cli_family,
     suggested_prompt: row.suggested_prompt,
     recommended_cadence: row.recommended_cadence,
@@ -2928,6 +3297,16 @@ export class CliMemoryService {
           `${row.kind}:${row.title.trim().toLowerCase()}`,
           row,
         );
+        const humanizedRowTitle = humanizeCliIntentCopy({
+          title: row.title,
+          summary: row.summary,
+          evidence_note: row.evidence_note,
+        })
+          .title.trim()
+          .toLowerCase();
+        if (!existingByTitleKey.has(`${row.kind}:${humanizedRowTitle}`)) {
+          existingByTitleKey.set(`${row.kind}:${humanizedRowTitle}`, row);
+        }
       }
 
       const upsertStmt = this.db.prepare(
@@ -3072,28 +3451,12 @@ export class CliMemoryService {
 
     let callbackMessage: PlatformMessageView | null = null;
     if (botActor) {
-      const modeTitle =
-        extracted.pulseMode === "feedback"
-          ? "已根据你的反馈完成 CLI 记忆维护"
-          : "已完成本机 CLI 记忆检索与需求发现";
-      const summaryLines: string[] = [
-        `🧠 **${modeTitle}**（来源：\`${extracted.sourceCliFamily}\`）`,
-      ];
-      if (extracted.callbackSummaryZh.length > 0) {
-        summaryLines.push("", extracted.callbackSummaryZh);
-      }
-      summaryLines.push(
-        "",
-        `- **显性需求**：${String(activeExplicit.length)} 项${activeExplicit.length > 0 ? `（${activeExplicit.slice(0, 3).map((i) => i.title).join("、")}${activeExplicit.length > 3 ? " 等" : ""}）` : ""}`,
-        `- **潜在需求**：${String(activeLatent.length)} 项${activeLatent.length > 0 ? `（${activeLatent.slice(0, 3).map((i) => i.title).join("、")}${activeLatent.length > 3 ? " 等" : ""}）` : ""}`,
-      );
-      if (updatedState.memory_file_path) {
-        summaryLines.push(`- **记忆账本**：\`${updatedState.memory_file_path}\``);
-      }
-      summaryLines.push(
-        "",
-        `你可以直接在本会话回复补充或纠偏，我会唤醒本机 CLI 更新 \`${BOTCAMP_MEMORY_FILENAME}\`；也可在触发管理面板为任意需求设定你决定的定时触发时间。`,
-      );
+      const callbackBody = formatCliMemoryPulseCallbackBody({
+        pulseMode: extracted.pulseMode,
+        sourceCliFamily: extracted.sourceCliFamily,
+        explicitCount: activeExplicit.length,
+        latentCount: activeLatent.length,
+      });
 
       const docAttachment: PlatformMessageAttachment = Object.freeze({
         kind: "doc",
@@ -3108,7 +3471,7 @@ export class CliMemoryService {
       const inserted = this.store.createBotPlaceholderMessage({
         threadId,
         botActorId: botActor.actor_id,
-        body: summaryLines.join("\n"),
+        body: callbackBody,
         attachments: [docAttachment],
         messageKind: "text",
         streamingState: "final",
