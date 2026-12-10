@@ -1,5 +1,6 @@
 import {
   Bell,
+  BellOff,
   Bookmark,
   Bot,
   Check,
@@ -42,7 +43,7 @@ import type {
   WorkspaceSubTab,
   WorkspaceTask,
 } from "../types.js";
-import { formatShortTime } from "../utils.js";
+import { formatShortTime, stripMarkdownToPlainText } from "../utils.js";
 import { Avatar } from "./Avatar.js";
 
 export interface ContextSidebarProps {
@@ -81,6 +82,7 @@ export interface ContextSidebarProps {
   // Directory props
   readonly directoryTab: DirectoryTab;
   readonly onSelectDirectoryTab: (tab: DirectoryTab) => void;
+  readonly onOpenBotDirectory?: (() => void) | undefined;
   // Workspace / Matching Center props
   readonly workspaceSubTab?: WorkspaceSubTab;
   readonly onSelectWorkspaceSubTab?: (subTab: WorkspaceSubTab) => void;
@@ -103,6 +105,10 @@ export interface ContextSidebarProps {
   readonly onOpenSetupWizard?: () => void;
   readonly imHomeMode?: boolean;
   readonly onOpenNewTaskHome?: () => void;
+  readonly onToggleThreadPrefs?: (
+    threadId: string,
+    patch: { readonly pinned?: boolean; readonly muted?: boolean },
+  ) => Promise<void> | void;
 }
 
 /**
@@ -254,15 +260,7 @@ function cleanThreadTitle(title: string, avatarEmoji: string): string {
 }
 
 function cleanPreviewText(raw: string): string {
-  return raw
-    .replace(/```[\s\S]*?```/g, " [文档/代码片段] ")
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/^\s*[-*+]\s+/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return stripMarkdownToPlainText(raw);
 }
 
 export function ContextSidebar({
@@ -294,6 +292,7 @@ export function ContextSidebar({
   onOpenCreateCircleModal,
   directoryTab,
   onSelectDirectoryTab,
+  onOpenBotDirectory,
   workspaceSubTab = "screening",
   onSelectWorkspaceSubTab,
   screeningFilter = "all",
@@ -313,6 +312,7 @@ export function ContextSidebar({
   onOpenSetupWizard,
   imHomeMode = false,
   onOpenNewTaskHome,
+  onToggleThreadPrefs,
 }: ContextSidebarProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [archivedDemosOpen, setArchivedDemosOpen] = useState<boolean | null>(
@@ -324,6 +324,19 @@ export function ContextSidebar({
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [needsActionOnly, setNeedsActionOnly] = useState(false);
   const [savedOnlyMode, setSavedOnlyMode] = useState(false);
+
+  useEffect(() => {
+    if (!newMenuOpen) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setNewMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [newMenuOpen]);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -494,21 +507,40 @@ export function ContextSidebar({
                   ? { label: "初筛中", tone: "collecting" }
                   : null;
 
+      const handleSelectRow = (): void => {
+        if (thread.thread_id !== savedThreadId) {
+          setSavedOnlyMode(false);
+        }
+        onSelectThread(thread.thread_id);
+      };
+
+      const triggerThreadPref = (
+        patch: { readonly pinned?: boolean; readonly muted?: boolean },
+      ): void => {
+        if (onToggleThreadPrefs) {
+          void onToggleThreadPrefs(thread.thread_id, patch);
+        } else {
+          void platformApi.updateThreadPrefs(thread.thread_id, patch);
+        }
+      };
+
       return (
-        <button
+        <div
           key={thread.thread_id}
-          type="button"
+          role="button"
+          tabIndex={0}
           className={`bc-thread-row ${!imHomeMode && selectedThreadId === thread.thread_id ? "active" : ""} ${
             isGuideThread && !onboardingState?.is_all_completed
               ? "guide-highlight"
               : ""
           }`}
           data-testid={`thread-item-${thread.thread_id}`}
-          onClick={() => {
-            if (thread.thread_id !== savedThreadId) {
-              setSavedOnlyMode(false);
+          onClick={handleSelectRow}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              handleSelectRow();
             }
-            onSelectThread(thread.thread_id);
           }}
         >
           <Avatar
@@ -524,19 +556,71 @@ export function ContextSidebar({
             <div className="bc-thread-top-line">
               <span className="bc-thread-name">
                 {thread.pinned && !thread.is_saved_messages ? (
-                  <Pin size={12} color="var(--text-muted)" />
+                  <span
+                    className="bc-thread-status-badge pin"
+                    data-testid={`thread-pinned-badge-${thread.thread_id}`}
+                    title="已置顶会话"
+                    aria-label="已置顶"
+                  >
+                    📌
+                  </span>
                 ) : null}
                 <span>{cleanThreadTitle(thread.title, thread.avatar_emoji)}</span>
-              </span>
-              <span className="bc-thread-time">
-                {isMineLast ? (
-                  otherReadLast ? (
-                    <CheckCheck size={14} color="var(--accent-sky)" />
-                  ) : (
-                    <Check size={14} color="var(--text-muted)" />
-                  )
+                {thread.muted ? (
+                  <span
+                    className="bc-thread-status-badge mute"
+                    data-testid={`thread-muted-badge-${thread.thread_id}`}
+                    title="已开启消息免打扰"
+                    aria-label="已免打扰"
+                  >
+                    🔕
+                  </span>
                 ) : null}
-                <span>{formatShortTime(thread.last_message_at)}</span>
+              </span>
+              <span className="bc-thread-top-right">
+                {!thread.is_saved_messages ? (
+                  <span
+                    className="bc-thread-quick-actions"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className={`bc-thread-pref-btn ${thread.pinned ? "active" : ""}`}
+                      data-testid={`thread-pin-btn-${thread.thread_id}`}
+                      title={thread.pinned ? "取消置顶" : "置顶"}
+                      aria-label={thread.pinned ? "取消置顶" : "置顶"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        triggerThreadPref({ pinned: !thread.pinned });
+                      }}
+                    >
+                      <Pin size={11.5} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`bc-thread-pref-btn ${thread.muted ? "active" : ""}`}
+                      data-testid={`thread-mute-btn-${thread.thread_id}`}
+                      title={thread.muted ? "取消免打扰" : "免打扰"}
+                      aria-label={thread.muted ? "取消免打扰" : "免打扰"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        triggerThreadPref({ muted: !thread.muted });
+                      }}
+                    >
+                      {thread.muted ? <Bell size={11.5} /> : <BellOff size={11.5} />}
+                    </button>
+                  </span>
+                ) : null}
+                <span className="bc-thread-time">
+                  {isMineLast ? (
+                    otherReadLast ? (
+                      <CheckCheck size={14} color="var(--accent-sky)" />
+                    ) : (
+                      <Check size={14} color="var(--text-muted)" />
+                    )
+                  ) : null}
+                  <span>{formatShortTime(thread.last_message_at)}</span>
+                </span>
               </span>
             </div>
             <div className="bc-thread-bottom-line">
@@ -579,14 +663,14 @@ export function ContextSidebar({
                   </span>
                 ) : null}
                 {thread.unread_count > 0 ? (
-                  <span className="bc-unread-pill">
+                  <span className={`bc-unread-pill ${thread.muted ? "muted" : ""}`}>
                     {String(thread.unread_count)}
                   </span>
                 ) : null}
               </span>
             </div>
           </div>
-        </button>
+        </div>
       );
     };
 
@@ -647,6 +731,22 @@ export function ContextSidebar({
                     <span>连接电脑上的助手</span>
                   </button>
                 ) : null}
+                <button
+                  type="button"
+                  className="bc-dropdown-item"
+                  data-testid="sidebar-discover-bots-btn"
+                  onClick={() => {
+                    setNewMenuOpen(false);
+                    if (onOpenBotDirectory) {
+                      onOpenBotDirectory();
+                    } else {
+                      onSelectDirectoryTab("bots");
+                    }
+                  }}
+                >
+                  <Bot size={15} strokeWidth={1.75} />
+                  <span>🤖 发现与领养助手</span>
+                </button>
                 <button
                   type="button"
                   className="bc-dropdown-item"
@@ -796,7 +896,7 @@ export function ContextSidebar({
 
             {!searchLoading && searchResults && searchResults.counts.total === 0 ? (
               <div className="bc-search-empty">
-                未找到与「{searchQuery.trim()}」匹配的消息、广场动态、产物或联系人。
+                未找到与「{searchQuery.trim()}」匹配的消息、广场动态、圈子、产物或联系人。
               </div>
             ) : null}
 
@@ -826,7 +926,8 @@ export function ContextSidebar({
                       </span>
                     </div>
                     <div className="bc-search-hit-snippet">
-                      <strong>{hit.sender_display_name}:</strong> {hit.snippet}
+                      <strong>{hit.sender_display_name}:</strong>{" "}
+                      {cleanPreviewText(hit.snippet)}
                     </div>
                   </button>
                 ))}
@@ -858,7 +959,52 @@ export function ContextSidebar({
                         {formatShortTime(hit.created_at)}
                       </span>
                     </div>
-                    <div className="bc-search-hit-snippet">{hit.snippet}</div>
+                    <div className="bc-search-hit-snippet">
+                      {cleanPreviewText(hit.snippet)}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            {searchResults && (searchResults.circles?.length ?? 0) > 0 ? (
+              <div className="bc-search-group">
+                <div className="bc-search-group-title">
+                  <Compass size={12} />
+                  <span>
+                    圈子 (
+                    {String(
+                      searchResults.counts.circles ??
+                        searchResults.circles?.length ??
+                        0,
+                    )}
+                    )
+                  </span>
+                </div>
+                {(searchResults.circles ?? []).map((hit) => (
+                  <button
+                    key={hit.circle_id}
+                    type="button"
+                    className="bc-search-hit-item"
+                    data-testid={`search-hit-circle-${hit.circle_id}`}
+                    onClick={() => {
+                      onSelectCircle?.(hit.circle_id);
+                      setSearchQuery("");
+                      setSearchResults(null);
+                    }}
+                  >
+                    <div className="bc-search-hit-top">
+                      <span className="bc-search-hit-title">
+                        # {hit.title}
+                      </span>
+                      <span className="bc-search-hit-time">
+                        {hit.geo_city ? `${hit.geo_city} · ` : ""}
+                        {String(hit.member_count)} 成员
+                      </span>
+                    </div>
+                    <div className="bc-search-hit-snippet">
+                      {hit.snippet || hit.manifesto}
+                    </div>
                   </button>
                 ))}
               </div>
@@ -885,7 +1031,9 @@ export function ContextSidebar({
                       <span className="bc-search-hit-title">{hit.filename}</span>
                       <span className="bc-search-hit-time">{hit.language}</span>
                     </div>
-                    <div className="bc-search-hit-snippet">{hit.snippet}</div>
+                    <div className="bc-search-hit-snippet">
+                      {cleanPreviewText(hit.snippet)}
+                    </div>
                   </button>
                 ))}
               </div>
@@ -914,7 +1062,9 @@ export function ContextSidebar({
                       </span>
                       <span className="bc-search-hit-time">@{hit.actor.handle}</span>
                     </div>
-                    <div className="bc-search-hit-snippet">{hit.snippet}</div>
+                    <div className="bc-search-hit-snippet">
+                      {cleanPreviewText(hit.snippet)}
+                    </div>
                   </button>
                 ))}
               </div>
@@ -1066,6 +1216,10 @@ export function ContextSidebar({
               <div className="bc-circles-dock-list">
                 {joinedCircles.map((circle) => {
                   const isSelected = selectedCircleId === circle.circle_id;
+                  const pairingCount =
+                    circle.viewer_pairing_count > 0
+                      ? circle.viewer_pairing_count
+                      : circle.active_pairing_count;
                   return (
                     <button
                       key={circle.circle_id}
@@ -1078,9 +1232,17 @@ export function ContextSidebar({
                         {circle.monogram || circle.title.slice(0, 1)}
                       </span>
                       <span className="bc-circle-row-title">{circle.title}</span>
-                      {circle.viewer_pairing_count > 0 ? (
-                        <span className="bc-circle-row-count">
-                          {String(circle.viewer_pairing_count)}
+                      {pairingCount > 0 ? (
+                        <span
+                          className="bc-circle-row-count"
+                          data-testid={`sidebar-circle-pairings-${circle.circle_id}`}
+                          title={
+                            circle.viewer_pairing_count > 0
+                              ? `与你相关的供需撮合 ${String(circle.viewer_pairing_count)} 条`
+                              : `圈内活跃供需撮合 ${String(circle.active_pairing_count)} 条`
+                          }
+                        >
+                          {String(pairingCount)}
                         </span>
                       ) : null}
                     </button>
@@ -1099,6 +1261,10 @@ export function ContextSidebar({
               <div className="bc-circles-discover-list">
                 {discoverCircles.map((circle) => {
                   const isSelected = selectedCircleId === circle.circle_id;
+                  const discoverPairingCount =
+                    circle.viewer_pairing_count > 0
+                      ? circle.viewer_pairing_count
+                      : circle.active_pairing_count;
                   return (
                     <div
                       key={circle.circle_id}
@@ -1114,6 +1280,14 @@ export function ContextSidebar({
                           {circle.monogram || circle.title.slice(0, 1)}
                         </span>
                         <span className="bc-circle-row-title">{circle.title}</span>
+                        {discoverPairingCount > 0 ? (
+                          <span
+                            className="bc-circle-row-count"
+                            title={`圈内活跃供需撮合 ${String(discoverPairingCount)} 条`}
+                          >
+                            {String(discoverPairingCount)}
+                          </span>
+                        ) : null}
                       </button>
                       {onJoinCircle ? (
                         <button
@@ -1366,7 +1540,9 @@ export function ContextSidebar({
                   />
                   <div className="bc-thread-meta">
                     <div className="bc-thread-top-line">
-                      <span className="bc-thread-name">{task.title}</span>
+                      <span className="bc-thread-name">
+                        {cleanPreviewText(task.title) || task.title}
+                      </span>
                       <span className="bc-version-pill">v{String(task.revision)}</span>
                     </div>
                     <div className="bc-thread-bottom-line">

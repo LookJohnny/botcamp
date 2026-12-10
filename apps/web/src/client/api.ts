@@ -83,6 +83,7 @@ import type {
   TemplateInstantiateResponse,
   TemplatePreviewResponse,
   ThreadSummary,
+  UpdateCirclePatchInput,
   VillagerAvatarSpec,
   WorkspaceTask,
   WorkspaceTaskReview,
@@ -287,6 +288,44 @@ export const platformApi = {
     return apiRequest("/v1/platform/auth/me");
   },
 
+  async issueSseTicket(): Promise<{ readonly ticket: string } | null> {
+    try {
+      return await apiRequest<{ readonly ticket: string }>(
+        "/v1/platform/auth/sse-ticket",
+        { method: "POST", body: {} },
+      );
+    } catch {
+      return null;
+    }
+  },
+
+  changePassword(params: {
+    readonly current_password?: string;
+    readonly new_password: string;
+  }): Promise<{ readonly ok?: boolean; readonly revoked_sessions?: number }> {
+    return apiRequest("/v1/platform/auth/password", {
+      method: "POST",
+      body: params,
+    });
+  },
+
+  logout(): Promise<{ readonly ok?: boolean }> {
+    return apiRequest("/v1/platform/auth/logout", {
+      method: "POST",
+      body: {},
+    });
+  },
+
+  logoutAllDevices(): Promise<{
+    readonly ok: boolean;
+    readonly revoked_count?: number;
+  }> {
+    return apiRequest("/v1/platform/auth/logout-all", {
+      method: "POST",
+      body: {},
+    });
+  },
+
   updateMe(patch: {
     readonly display_name?: string;
     readonly bio?: string;
@@ -334,6 +373,50 @@ export const platformApi = {
       `/v1/platform/profiles/${encodeURIComponent(handle)}/unfollow`,
       { method: "POST", body: {} },
     );
+  },
+
+  blockActor(
+    handle: string,
+    reason?: string,
+  ): Promise<{
+    readonly block: {
+      readonly blocker_actor_id: string;
+      readonly blocked_actor_id: string;
+      readonly created_at?: string;
+    };
+  }> {
+    return apiRequest("/v1/platform/moderation/block", {
+      method: "POST",
+      body: {
+        blocked_handle: handle,
+        ...(reason ? { reason } : {}),
+      },
+    });
+  },
+
+  unblockActor(handle: string): Promise<{
+    readonly ok: boolean;
+    readonly removed: boolean;
+    readonly blocked_actor_id: string;
+  }> {
+    return apiRequest(
+      `/v1/platform/moderation/block/${encodeURIComponent(handle)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  async listBlocks(): Promise<{
+    readonly items: readonly {
+      readonly blocked_actor_id?: string;
+      readonly blocked_handle?: string;
+      readonly handle?: string;
+    }[];
+  }> {
+    try {
+      return await apiRequest("/v1/platform/blocks");
+    } catch {
+      return { items: [] };
+    }
   },
 
   // ─── IM Threads & Messages ───────────────────────────────────────────────
@@ -446,6 +529,25 @@ export const platformApi = {
       `/v1/platform/im/threads/${encodeURIComponent(threadId)}/members`,
       { method: "POST", body: { handles } },
     );
+  },
+
+  async joinThread(
+    threadId: string,
+  ): Promise<{ readonly thread: ThreadSummary; readonly subscribed?: boolean }> {
+    try {
+      return await apiRequest(
+        `/v1/platform/im/threads/${encodeURIComponent(threadId)}/join`,
+        { method: "POST", body: {} },
+      );
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 404) {
+        return apiRequest(
+          `/v1/platform/im/threads/${encodeURIComponent(threadId)}/subscribe`,
+          { method: "POST", body: {} },
+        );
+      }
+      throw err;
+    }
   },
 
   listMessages(threadId: string): Promise<{
@@ -646,6 +748,30 @@ export const platformApi = {
     });
   },
 
+  updatePost(
+    postId: string,
+    patch: {
+      readonly title?: string;
+      readonly body?: string;
+      readonly tags?: readonly string[];
+    },
+  ): Promise<{ readonly post: SocialPostView }> {
+    return apiRequest(`/v1/platform/social/posts/${encodeURIComponent(postId)}`, {
+      method: "PATCH",
+      body: patch,
+    });
+  },
+
+  deletePost(postId: string): Promise<{
+    readonly ok?: boolean;
+    readonly deleted?: boolean;
+    readonly post_id?: string;
+  }> {
+    return apiRequest(`/v1/platform/social/posts/${encodeURIComponent(postId)}`, {
+      method: "DELETE",
+    });
+  },
+
   recordPostFeedback(
     postId: string,
     params: { readonly kind: DistributionFeedbackKind },
@@ -716,6 +842,16 @@ export const platformApi = {
       `/v1/platform/circles/${encodeURIComponent(circleId)}/leave`,
       { method: "POST", body: {} },
     );
+  },
+
+  updateCircle(
+    circleId: string,
+    patch: UpdateCirclePatchInput,
+  ): Promise<{ readonly circle: CircleSummaryView }> {
+    return apiRequest(`/v1/platform/circles/${encodeURIComponent(circleId)}`, {
+      method: "PATCH",
+      body: patch,
+    });
   },
 
   updateCircleSteward(
@@ -959,13 +1095,22 @@ export const platformApi = {
     );
   },
 
-  rollbackTask(taskId: string): Promise<{
+  rollbackTask(
+    taskId: string,
+    targetRevision?: number,
+  ): Promise<{
     readonly task: WorkspaceTask;
     readonly rollback_job_id?: string | null;
   }> {
     return apiRequest(
       `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/rollback`,
-      { method: "POST", body: {} },
+      {
+        method: "POST",
+        body:
+          targetRevision !== undefined
+            ? { target_revision: targetRevision }
+            : {},
+      },
     );
   },
 
@@ -1025,6 +1170,13 @@ export const platformApi = {
     return apiRequest(
       `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/accept`,
       { method: "POST", body: options ?? {} },
+    );
+  },
+
+  reopenTask(taskId: string): Promise<{ readonly task: WorkspaceTask }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/reopen`,
+      { method: "POST", body: {} },
     );
   },
 
@@ -1170,6 +1322,16 @@ export const platformApi = {
     readonly villager?: Partial<VillagerAvatarSpec>;
   }): Promise<{ readonly bot: ActorView }> {
     return apiRequest("/v1/platform/bots", { method: "POST", body: params });
+  },
+
+  deleteBot(handle: string): Promise<{
+    readonly ok?: boolean;
+    readonly deleted?: boolean;
+    readonly handle?: string;
+  }> {
+    return apiRequest(`/v1/platform/bots/${encodeURIComponent(handle)}`, {
+      method: "DELETE",
+    });
   },
 
   // ─── Step C2: Cozy Camp Village Island, Villager Customizer & Harvests ───
@@ -1419,20 +1581,33 @@ export const platformApi = {
     scheduleId: string,
     patch: {
       readonly status?: BotScheduleStatus;
+      readonly enabled?: boolean;
       readonly cadence_kind?: BotScheduleCadenceKind;
       readonly run_time_local?: string;
       readonly timezone?: string;
       readonly weekday?: number | null;
       readonly interval_hours?: number | null;
+      readonly interval_minutes?: number | null;
+      readonly cron_expr?: string | null;
       readonly precheck_mode?: BotSchedulePrecheckMode;
       readonly quiet_when_empty?: boolean;
       readonly title?: string;
       readonly instruction?: string;
+      readonly prompt?: string;
     },
   ): Promise<{ readonly schedule: BotScheduleView }> {
     return apiRequest(
       `/v1/platform/schedules/${encodeURIComponent(scheduleId)}`,
       { method: "PATCH", body: patch },
+    );
+  },
+
+  deleteSchedule(
+    scheduleId: string,
+  ): Promise<{ readonly deleted: boolean; readonly schedule_id?: string }> {
+    return apiRequest(
+      `/v1/platform/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: "DELETE" },
     );
   },
 

@@ -159,3 +159,31 @@ export function readFileAsBase64(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+export function stripMarkdownToPlainText(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(/```[\s\S]*?```/g, " [文档/代码片段] ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) =>
+      alt.trim() ? alt.trim() : "[图片]",
+    )
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/gm, " ")
+    .replace(/(^|[\r\n]|:\s+)#{1,6}\s+/g, "$1")
+    .replace(/(^|[\r\n])\s*#{2,6}(?=\S)/g, "$1")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/^\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*\*/g, "")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/`/g, "")
+    .replace(/(^|[\s(（])\*([^*\n]+)\*(?=$|[\s)），。,.!！?？:：;；])/g, "$1$2")
+    .replace(/\s*\|\s*/g, " · ")
+    .replace(/(?:\s*·\s*){2,}/g, " · ")
+    .replace(/^(?:\s*·\s*)+|(?:\s*·\s*)+$/g, "")
+    .replace(/:\s*·\s+/g, ": ")
+    .replace(/\s+/g, " ")
+    .trim();
+}

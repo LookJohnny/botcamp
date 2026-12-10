@@ -15,6 +15,7 @@ import {
 } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
+import { extractFts5Tokens, tokenizeForFts5 } from "@botcamp/content";
 import {
   API_ERROR_CODES,
   BotCampApiError,
@@ -600,6 +601,29 @@ export interface BotScheduleRunView {
   readonly created_at: string;
 }
 
+export interface PlatformBackupManifest {
+  readonly schema_version: 1;
+  readonly created_at: string;
+  readonly db_filename: "botcamp.sqlite";
+  readonly db_bytes: number;
+  readonly db_sha256: string;
+  readonly blob_count: number;
+  readonly blob_total_bytes: number;
+  readonly complete: true;
+  readonly bundle_dir?: string;
+}
+
+export interface PlatformBackupVerificationResult {
+  readonly ok: boolean;
+  readonly valid: boolean;
+  readonly bundle_dir: string;
+  readonly manifest: PlatformBackupManifest | null;
+  readonly integrity_check: string | null;
+  readonly verified_blob_count: number;
+  readonly verified_blob_bytes: number;
+  readonly errors: readonly string[];
+}
+
 export interface BotScheduleView {
   readonly schedule_id: string;
   readonly owner_actor_id: string;
@@ -610,14 +634,19 @@ export interface BotScheduleView {
   readonly target_thread_title: string | null;
   readonly title: string;
   readonly instruction: string;
+  readonly prompt: string;
   readonly cadence_kind: BotScheduleCadenceKind;
   readonly run_time_local: string;
   readonly timezone: string;
   readonly weekday: number | null;
   readonly interval_hours: number | null;
+  readonly interval_minutes: number | null;
+  readonly cron_expr: string | null;
   readonly precheck_mode: BotSchedulePrecheckMode;
   readonly quiet_when_empty: boolean;
   readonly status: BotScheduleStatus;
+  readonly enabled: boolean;
+  readonly next_run_at: string | null;
   readonly dry_run_passed: boolean;
   readonly last_fingerprint: string | null;
   readonly last_run_at: string | null;
@@ -867,9 +896,24 @@ export interface BotRuntimeStatusView {
 
 export interface SocialProfileDetailView extends ProfileListItemView {
   readonly direct_thread_id: string | null;
+  readonly blocked_by_me: boolean;
+  readonly is_blocked_by_me: boolean;
+  readonly blocked_by_viewer: boolean;
+  readonly blocked_either_way: boolean;
   readonly gatekeeper: ActorGatekeeperView | null;
   readonly recent_posts: readonly PlatformSocialPostView[];
   readonly bot_runtime_status: BotRuntimeStatusView | null;
+}
+
+export interface PlatformBlockedActorView {
+  readonly blocked_actor_id: string;
+  readonly handle: string;
+  readonly display_name: string;
+  readonly avatar_emoji: string;
+  readonly avatar_hue: number;
+  readonly reason: string;
+  readonly created_at: string;
+  readonly actor: PublicActorView;
 }
 
 export interface PlatformThreadMemberView extends PublicActorView {
@@ -1186,6 +1230,14 @@ export interface DeliverableVariantCandidate {
   readonly content: string;
 }
 
+export interface WorkspaceTaskRevisionSnapshot {
+  readonly revision: number;
+  readonly summary: string;
+  readonly artifacts: readonly WorkspaceArtifactView[];
+  readonly variant_candidates?: readonly DeliverableVariantCandidate[];
+  readonly updated_at: string;
+}
+
 export interface WorkspaceTaskView {
   readonly task_id: string;
   readonly thread_id: string | null;
@@ -1215,6 +1267,7 @@ export interface WorkspaceTaskView {
   readonly logs: readonly WorkspaceTaskLogEntry[];
   readonly artifacts: readonly WorkspaceArtifactView[];
   readonly previous_artifacts: readonly WorkspaceArtifactView[];
+  readonly revision_history?: readonly WorkspaceTaskRevisionSnapshot[];
   readonly last_annotations: readonly ArtifactAnnotationItem[];
   readonly authority_owner_handle: string;
   readonly shared_bot_policy: SharedBotPolicyKind;
@@ -1236,6 +1289,7 @@ export interface PlatformMessageView {
   readonly sender: PublicActorView;
   readonly reply_to: PlatformReplyPreview | null;
   readonly forwarded_post: PlatformForwardedPostPreview | null;
+  readonly forwarded_post_deleted?: boolean;
   readonly forwarded_message: PlatformForwardedMessagePreview | null;
   readonly mentions: readonly string[];
   readonly commands: readonly ParsedSlashCommand[];
@@ -1298,6 +1352,7 @@ export interface PlatformSocialPostView {
   readonly bookmarked_by_me: boolean;
   readonly is_following_author: boolean;
   readonly recent_comments: readonly PlatformSocialCommentView[];
+  readonly edited_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -1452,6 +1507,10 @@ export interface PlatformStoreOptions {
   readonly billingWebhookSecret?: string | null;
   readonly allowLoopbackSync?: boolean;
   readonly cloudSyncFetch?: typeof fetch;
+  readonly onSyncApplied?: (
+    actorId: string,
+    summary: { readonly pulled: number; readonly pushed: number },
+  ) => void;
 }
 
 interface ActorRow {
@@ -1660,7 +1719,7 @@ interface MessageRow {
   readonly updated_at: string;
 }
 
-interface PlatformUploadRow {
+interface PlatformUploadMetadataRow {
   readonly upload_id: string;
   readonly uploader_actor_id: string;
   readonly thread_id: string | null;
@@ -1669,10 +1728,18 @@ interface PlatformUploadRow {
   readonly byte_length: number;
   readonly sha256: string;
   readonly is_image: number;
-  readonly data_base64: string;
   readonly text_excerpt: string | null;
+  readonly storage_mode?: string;
+  readonly blob_relpath?: string | null;
   readonly created_at: string;
 }
+
+interface PlatformUploadRow extends PlatformUploadMetadataRow {
+  readonly data_base64: string;
+}
+
+const UPLOAD_METADATA_COLUMNS =
+  "upload_id, uploader_actor_id, thread_id, filename, mime_type, byte_length, sha256, is_image, text_excerpt, storage_mode, blob_relpath, created_at";
 
 interface PostRow {
   readonly post_id: string;
@@ -1691,6 +1758,7 @@ interface PostRow {
   readonly screening_questions?: string;
   readonly screening_reject_rules?: string;
   readonly sanitized_template_id?: string | null;
+  readonly edited_at?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -1765,6 +1833,7 @@ interface StoredDeliverableMeta {
   readonly collab_execution_mode?: CollabExecutionMode;
   readonly variant_candidates?: readonly DeliverableVariantCandidate[];
   readonly selected_variant_id?: string | null;
+  readonly revision_history?: readonly WorkspaceTaskRevisionSnapshot[];
 }
 
 interface WorkspaceArtifactRow {
@@ -2063,9 +2132,257 @@ export async function verifyPasswordAsync(
 
 const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const SESSION_LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000; // 5 minutes
-const SESSION_CACHE_TTL_MS = 15 * 1000; // 15 seconds
+const SESSION_CACHE_TTL_MS = 60 * 1000; // 60 seconds
+const MAX_SESSION_CACHE = 25_000;
+const MAX_SESSION_LAST_TOUCH_CACHE = 30_000;
 const SOCIAL_POST_BURST_WINDOW_MS = 30 * 1000; // 30 seconds
 const SOCIAL_POST_BURST_MAX = 20;
+
+interface ZonedDateTimeParts {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly second: number;
+  readonly weekday: number;
+}
+
+const WEEKDAY_SHORT_TO_INDEX: Readonly<Record<string, number>> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function isValidIanaTimeZone(timeZone: string): boolean {
+  const trimmed = timeZone.trim();
+  if (trimmed.length === 0 || trimmed.length > 80) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).format(new Date(0));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getZonedDateTimeParts(
+  utcMs: number,
+  timeZone: string,
+): ZonedDateTimeParts {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  let year = 1970;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  let weekday = 0;
+  for (const part of fmt.formatToParts(new Date(utcMs))) {
+    if (part.type === "year") {
+      year = Number.parseInt(part.value, 10);
+    } else if (part.type === "month") {
+      month = Number.parseInt(part.value, 10);
+    } else if (part.type === "day") {
+      day = Number.parseInt(part.value, 10);
+    } else if (part.type === "hour") {
+      const h = Number.parseInt(part.value, 10);
+      hour = h === 24 ? 0 : h;
+    } else if (part.type === "minute") {
+      minute = Number.parseInt(part.value, 10);
+    } else if (part.type === "second") {
+      second = Number.parseInt(part.value, 10);
+    } else if (part.type === "weekday") {
+      weekday = WEEKDAY_SHORT_TO_INDEX[part.value] ?? 0;
+    }
+  }
+  return { year, month, day, hour, minute, second, weekday };
+}
+
+function zonedWallClockToUtcMs(params: {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly timeZone: string;
+}): number {
+  const targetAsUtc = Date.UTC(
+    params.year,
+    params.month - 1,
+    params.day,
+    params.hour,
+    params.minute,
+    0,
+    0,
+  );
+  let guess = targetAsUtc;
+  for (let iter = 0; iter < 3; iter += 1) {
+    const zoned = getZonedDateTimeParts(guess, params.timeZone);
+    const zonedAsUtc = Date.UTC(
+      zoned.year,
+      zoned.month - 1,
+      zoned.day,
+      zoned.hour,
+      zoned.minute,
+      zoned.second,
+      0,
+    );
+    const diff = targetAsUtc - zonedAsUtc;
+    if (diff === 0) {
+      break;
+    }
+    guess += diff;
+  }
+  return guess;
+}
+
+function computeNextZonedWallClockIso(params: {
+  readonly nowMs: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly timeZone: string;
+  readonly targetDow: number | null;
+  readonly weekdaysOnly: boolean;
+}): string {
+  const nowParts = getZonedDateTimeParts(params.nowMs, params.timeZone);
+  for (let dayOffset = 0; dayOffset <= 14; dayOffset += 1) {
+    const cal = new Date(
+      Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + dayOffset),
+    );
+    const candidateMs = zonedWallClockToUtcMs({
+      year: cal.getUTCFullYear(),
+      month: cal.getUTCMonth() + 1,
+      day: cal.getUTCDate(),
+      hour: params.hour,
+      minute: params.minute,
+      timeZone: params.timeZone,
+    });
+    if (candidateMs <= params.nowMs) {
+      continue;
+    }
+    const candParts = getZonedDateTimeParts(candidateMs, params.timeZone);
+    if (params.weekdaysOnly && (candParts.weekday === 0 || candParts.weekday === 6)) {
+      continue;
+    }
+    if (params.targetDow !== null && candParts.weekday !== params.targetDow) {
+      continue;
+    }
+    return new Date(candidateMs).toISOString();
+  }
+  return new Date(params.nowMs + 24 * 3600_000).toISOString();
+}
+
+function computeNextScheduleRunAt(params: {
+  readonly status: BotScheduleStatus;
+  readonly cadenceKind: BotScheduleCadenceKind;
+  readonly runTimeLocal: string;
+  readonly timezone?: string | null;
+  readonly weekday: number | null;
+  readonly intervalHours: number | null;
+  readonly intervalMinutes: number | null;
+  readonly cronExpr: string | null;
+  readonly fromMs?: number;
+}): string | null {
+  if (params.status !== "active") {
+    return null;
+  }
+  const nowMs = params.fromMs ?? Date.now();
+  const effectiveTimeZone =
+    params.timezone && isValidIanaTimeZone(params.timezone)
+      ? params.timezone.trim()
+      : "Asia/Shanghai";
+
+  if (
+    params.intervalMinutes !== null &&
+    Number.isFinite(params.intervalMinutes) &&
+    params.intervalMinutes >= 1
+  ) {
+    return new Date(nowMs + params.intervalMinutes * 60_000).toISOString();
+  }
+
+  if (params.cronExpr && params.cronExpr.trim().length > 0) {
+    const parts = params.cronExpr.trim().split(/\s+/);
+    if (parts.length === 5) {
+      const [minPart, hourPart, , , dowPart] = parts;
+      const stepMinMatch = /^\*\/(\d+)$/.exec(minPart ?? "");
+      if (stepMinMatch?.[1] && hourPart === "*") {
+        const step = Math.max(1, Number.parseInt(stepMinMatch[1], 10));
+        return new Date(nowMs + step * 60_000).toISOString();
+      }
+      const stepHourMatch = /^\*\/(\d+)$/.exec(hourPart ?? "");
+      if (stepHourMatch?.[1]) {
+        const stepH = Math.max(1, Number.parseInt(stepHourMatch[1], 10));
+        return new Date(nowMs + stepH * 3600_000).toISOString();
+      }
+      const parsedMin = /^\d+$/.test(minPart ?? "")
+        ? Number.parseInt(minPart ?? "0", 10)
+        : 0;
+      const parsedHour = /^\d+$/.test(hourPart ?? "")
+        ? Number.parseInt(hourPart ?? "9", 10)
+        : 9;
+      if (parsedMin >= 0 && parsedMin <= 59 && parsedHour >= 0 && parsedHour <= 23) {
+        const targetDow =
+          dowPart && /^\d+$/.test(dowPart)
+            ? Number.parseInt(dowPart, 10) % 7
+            : null;
+        return computeNextZonedWallClockIso({
+          nowMs,
+          hour: parsedHour,
+          minute: parsedMin,
+          timeZone: effectiveTimeZone,
+          targetDow,
+          weekdaysOnly: false,
+        });
+      }
+    }
+  }
+
+  if (
+    params.cadenceKind === "interval_hours" &&
+    params.intervalHours !== null &&
+    params.intervalHours >= 1
+  ) {
+    return new Date(nowMs + params.intervalHours * 3600_000).toISOString();
+  }
+
+  const timeMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(
+    params.runTimeLocal.trim(),
+  );
+  const targetHour = timeMatch?.[1] ? Number.parseInt(timeMatch[1], 10) : 9;
+  const targetMinute = timeMatch?.[2] ? Number.parseInt(timeMatch[2], 10) : 0;
+  const targetDow =
+    params.cadenceKind === "weekly" &&
+    params.weekday !== null &&
+    params.weekday >= 0 &&
+    params.weekday <= 6
+      ? params.weekday
+      : null;
+
+  return computeNextZonedWallClockIso({
+    nowMs,
+    hour: targetHour,
+    minute: targetMinute,
+    timeZone: effectiveTimeZone,
+    targetDow,
+    weekdaysOnly: params.cadenceKind === "weekdays",
+  });
+}
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw || raw.trim().length === 0) {
@@ -2822,6 +3139,7 @@ function sanitizePostArtifact(raw: unknown): PlatformPostArtifact | null {
  */
 export class PlatformStore {
   readonly dbPath: string;
+  readonly blobStoreDir: string | null;
   readonly deploymentMode: "saas" | "private";
   readonly cleanWorkspaceBootstrap: boolean;
   readonly ledger: BcTaskLedger;
@@ -2843,7 +3161,13 @@ export class PlatformStore {
     }
   >();
   private readonly sessionLastTouchMs = new Map<string, number>();
+  private readonly sseTickets = new Map<
+    string,
+    { readonly actorId: string; readonly expiresAtMs: number }
+  >();
   private readonly recentPostTimestampsByActor = new Map<string, number[]>();
+  private lastBackupSuccessTimestampSec = 0;
+  private needsFtsUnigramV14Migration = false;
   private closed = false;
   private inTransaction = false;
 
@@ -2855,8 +3179,10 @@ export class PlatformStore {
       const resolved = path.resolve(requestedPath);
       fs.mkdirSync(path.dirname(resolved), { recursive: true });
       this.dbPath = resolved;
+      this.blobStoreDir = `${resolved}.blobs`;
     } else {
       this.dbPath = ":memory:";
+      this.blobStoreDir = null;
     }
 
     this.db = new DatabaseSync(this.dbPath);
@@ -2923,7 +3249,7 @@ export class PlatformStore {
         canViewerAccessChannel: (channelThreadId, viewerActorId) =>
           this.canViewerAccessSocialPostChannel(channelThreadId, viewerActorId),
         isActorBlocked: (viewerActorId, authorActorId) =>
-          this.governance.isActorBlockedBy(viewerActorId, authorActorId),
+          this.isBlockedEitherDirection(viewerActorId, authorActorId),
         isPostModeratedRemoved: (postId) =>
           this.governance.isTargetModeratedRemoved("post", postId),
         createStewardBotActor: (botParams) =>
@@ -2994,6 +3320,14 @@ export class PlatformStore {
       ...(options?.cloudSyncFetch !== undefined
         ? { fetchImpl: options.cloudSyncFetch }
         : {}),
+      onSyncApplied: (actorId, summary) => {
+        try {
+          this.syncMissingFtsAfterCloudSync(actorId);
+        } catch {
+          // Best-effort FTS sync after cloud replication
+        }
+        options?.onSyncApplied?.(actorId, summary);
+      },
     });
 
     // Always seed immutable built-in provider templates (even when autoSeed=false in prod)
@@ -3014,31 +3348,522 @@ export class PlatformStore {
       this.ensureDistributionCirclesShowcase();
     }
 
-    // Always backfill missing enrichments for any existing posts (safe when autoSeed=false too)
+    // Always backfill missing enrichments and actor FTS rows (safe when autoSeed=false too)
     this.distribution.backfillMissingPostEnrichments();
+    this.syncMissingActorsFts();
+    this.migrateFtsUnigramV14IfNeeded();
+  }
+
+  getLastBackupSuccessTimestampSeconds(): number {
+    return this.lastBackupSuccessTimestampSec;
   }
 
   /**
    * Performs an atomic online SQLite backup (`VACUUM INTO`) into an isolated file path.
-   * Never mutates the live database; target file must not already exist.
+   * Rejects `:memory:`, refuses to overwrite any existing file (especially the live DB),
+   * and writes via a sibling `.tmp` file before atomic rename.
    */
   backupToFile(targetPath: string): {
     readonly backup_path: string;
     readonly bytes: number;
     readonly created_at: string;
   } {
-    const resolved = path.resolve(targetPath);
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    if (fs.existsSync(resolved)) {
-      fs.unlinkSync(resolved);
+    if (this.dbPath === ":memory:") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "In-memory SQLite database cannot be backed up to a file via backupToFile.",
+      );
     }
-    const escapedPath = resolved.replace(/'/g, "''");
-    this.db.exec(`VACUUM INTO '${escapedPath}'`);
+    const trimmed = targetPath.trim();
+    if (trimmed.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "Backup target path must be non-empty.",
+      );
+    }
+    const resolved = path.resolve(trimmed);
+    const parentDir = path.dirname(resolved);
+    fs.mkdirSync(parentDir, { recursive: true });
+
+    let liveRealPath: string;
+    let liveStat: fs.Stats | null = null;
+    try {
+      liveRealPath = fs.realpathSync(this.dbPath);
+      liveStat = fs.statSync(liveRealPath);
+    } catch {
+      liveRealPath = this.dbPath;
+    }
+
+    let resolvedTargetRealPath: string;
+    try {
+      resolvedTargetRealPath = path.join(
+        fs.realpathSync(parentDir),
+        path.basename(resolved),
+      );
+    } catch {
+      resolvedTargetRealPath = resolved;
+    }
+
+    if (
+      resolved === this.dbPath ||
+      resolvedTargetRealPath === liveRealPath ||
+      resolvedTargetRealPath === `${liveRealPath}-wal` ||
+      resolvedTargetRealPath === `${liveRealPath}-shm`
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "Backup target path must not match the live SQLite database path.",
+      );
+    }
+
+    if (fs.existsSync(resolved)) {
+      let sameFile = false;
+      try {
+        const targetStat = fs.statSync(resolved);
+        if (
+          liveStat !== null &&
+          targetStat.ino === liveStat.ino &&
+          targetStat.dev === liveStat.dev
+        ) {
+          sameFile = true;
+        }
+      } catch {
+        // Ignore stat error and reject as existing file
+      }
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        sameFile
+          ? "Backup target resolves to the live SQLite database; refusing to overwrite."
+          : `Backup target "${resolved}" already exists; refusing to overwrite.`,
+      );
+    }
+
+    const tmpPath = `${resolved}.${String(process.pid)}.${randomUUID().slice(0, 8)}.tmp`;
+    try {
+      const escapedTmp = tmpPath.replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${escapedTmp}'`);
+      if (fs.existsSync(resolved)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Backup target "${resolved}" already exists; refusing to overwrite.`,
+        );
+      }
+      fs.renameSync(tmpPath, resolved);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // Best-effort temp cleanup
+      }
+      throw err;
+    }
     const stat = fs.statSync(resolved);
+    const createdAt = new Date().toISOString();
+    this.lastBackupSuccessTimestampSec = Math.floor(Date.now() / 1000);
     return Object.freeze({
       backup_path: resolved,
       bytes: stat.size,
-      created_at: new Date().toISOString(),
+      created_at: createdAt,
+    });
+  }
+
+  /**
+   * Creates an atomic, manifest-verified backup bundle containing both the consistent
+   * SQLite snapshot (`botcamp.sqlite`) and every referenced content-addressed `.blob`
+   * file (`botcamp.sqlite.blobs/...`) plus `backup-manifest.json`.
+   */
+  backupBundleToDir(
+    targetDir: string,
+    options?: { readonly verifyBlobSha256?: boolean },
+  ): PlatformBackupManifest {
+    if (this.dbPath === ":memory:") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "In-memory SQLite database cannot be backed up via backupBundleToDir.",
+      );
+    }
+    const trimmed = targetDir.trim();
+    if (trimmed.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "Backup bundle target directory must be non-empty.",
+      );
+    }
+    const resolved = path.resolve(trimmed);
+    if (
+      resolved === this.dbPath ||
+      (this.blobStoreDir !== null && resolved === path.resolve(this.blobStoreDir))
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "Backup bundle directory must not collide with the live database or blob store.",
+      );
+    }
+    if (fs.existsSync(resolved)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Backup bundle directory "${resolved}" already exists; refusing to overwrite.`,
+      );
+    }
+
+    const parentDir = path.dirname(resolved);
+    fs.mkdirSync(parentDir, { recursive: true });
+    const stagingDir = `${resolved}.staging-${randomUUID().slice(0, 8)}`;
+    fs.mkdirSync(stagingDir, { recursive: true });
+
+    try {
+      const snapshotDbPath = path.join(stagingDir, "botcamp.sqlite");
+      const escapedDb = snapshotDbPath.replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${escapedDb}'`);
+
+      const dbBuf = fs.readFileSync(snapshotDbPath);
+      const dbBytes = dbBuf.byteLength;
+      const dbSha256 = createHash("sha256").update(dbBuf).digest("hex");
+
+      let blobCount = 0;
+      let blobTotalBytes = 0;
+      const snapshotDb = new DatabaseSync(snapshotDbPath, { readOnly: true });
+      let blobRows: {
+        readonly sha256: string;
+        readonly blob_relpath: string;
+        readonly byte_length: number;
+      }[] = [];
+      try {
+        blobRows = snapshotDb
+          .prepare(
+            `SELECT DISTINCT sha256, blob_relpath, byte_length
+             FROM platform_uploads
+             WHERE storage_mode = 'fs_sha256' AND blob_relpath IS NOT NULL`,
+          )
+          .all() as {
+          readonly sha256: string;
+          readonly blob_relpath: string;
+          readonly byte_length: number;
+        }[];
+      } finally {
+        snapshotDb.close();
+      }
+
+      const stagingBlobsRoot = path.resolve(stagingDir, "botcamp.sqlite.blobs");
+      const copiedRelPaths = new Set<string>();
+      const verifySha256 = options?.verifyBlobSha256 === true;
+      for (const row of blobRows) {
+        if (copiedRelPaths.has(row.blob_relpath)) {
+          continue;
+        }
+        const srcAbs = this.resolveSafeBlobAbsolutePath(row.blob_relpath);
+        if (!srcAbs) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.NOT_FOUND,
+            404,
+            `Backup aborted: referenced blob "${row.blob_relpath}" is missing on disk.`,
+          );
+        }
+        let srcStat: fs.Stats;
+        try {
+          srcStat = fs.statSync(srcAbs);
+        } catch {
+          throw new BotCampApiError(
+            API_ERROR_CODES.NOT_FOUND,
+            404,
+            `Backup aborted: referenced blob "${row.blob_relpath}" is missing on disk.`,
+          );
+        }
+        if (
+          !srcStat.isFile() ||
+          (Number.isFinite(row.byte_length) &&
+            row.byte_length >= 0 &&
+            srcStat.size !== row.byte_length)
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            500,
+            `Backup aborted: blob integrity mismatch for "${row.blob_relpath}".`,
+          );
+        }
+        if (verifySha256) {
+          const blobBuf = fs.readFileSync(srcAbs);
+          const actualSha = createHash("sha256").update(blobBuf).digest("hex");
+          if (actualSha !== row.sha256) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.POLICY_VIOLATION,
+              500,
+              `Backup aborted: blob integrity mismatch for "${row.blob_relpath}".`,
+            );
+          }
+        }
+        const dstAbs = path.resolve(stagingBlobsRoot, row.blob_relpath);
+        if (!dstAbs.startsWith(`${stagingBlobsRoot}${path.sep}`)) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Backup aborted: unsafe blob relative path "${row.blob_relpath}".`,
+          );
+        }
+        fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+        try {
+          // Content-addressed SHA-256 blobs are immutable: hardlink in O(1) when on the same filesystem.
+          fs.linkSync(srcAbs, dstAbs);
+        } catch (linkErr) {
+          const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
+          if (
+            code === "EXDEV" ||
+            code === "EPERM" ||
+            code === "ENOTSUP" ||
+            code === "EMLINK" ||
+            code === "ENOSYS"
+          ) {
+            fs.copyFileSync(srcAbs, dstAbs);
+          } else {
+            throw linkErr;
+          }
+        }
+        copiedRelPaths.add(row.blob_relpath);
+        blobCount += 1;
+        blobTotalBytes += srcStat.size;
+      }
+
+      const createdAt = new Date().toISOString();
+      const manifestData: PlatformBackupManifest = Object.freeze({
+        schema_version: 1,
+        created_at: createdAt,
+        db_filename: "botcamp.sqlite",
+        db_bytes: dbBytes,
+        db_sha256: dbSha256,
+        blob_count: blobCount,
+        blob_total_bytes: blobTotalBytes,
+        complete: true,
+      });
+
+      fs.writeFileSync(
+        path.join(stagingDir, "backup-manifest.json"),
+        `${JSON.stringify(manifestData, null, 2)}\n`,
+        "utf8",
+      );
+
+      if (fs.existsSync(resolved)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Backup bundle directory "${resolved}" already exists; refusing to overwrite.`,
+        );
+      }
+      fs.renameSync(stagingDir, resolved);
+      this.lastBackupSuccessTimestampSec = Math.floor(Date.now() / 1000);
+      return Object.freeze({
+        ...manifestData,
+        bundle_dir: resolved,
+      });
+    } catch (err) {
+      try {
+        if (fs.existsSync(stagingDir)) {
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Best-effort staging cleanup
+      }
+      throw err;
+    }
+  }
+
+  verifyBackupBundleDir(bundleDir: string): PlatformBackupVerificationResult {
+    return PlatformStore.verifyBackupBundleDir(bundleDir);
+  }
+
+  static verifyBackupBundleDir(
+    bundleDir: string,
+  ): PlatformBackupVerificationResult {
+    const resolved = path.resolve(bundleDir);
+    const errors: string[] = [];
+    let manifest: PlatformBackupManifest | null = null;
+    let integrityCheck: string | null = null;
+    let verifiedBlobCount = 0;
+    let verifiedBlobBytes = 0;
+
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      errors.push(`Backup bundle directory "${resolved}" does not exist.`);
+      return Object.freeze({
+        ok: false,
+        valid: false,
+        bundle_dir: resolved,
+        manifest: null,
+        integrity_check: null,
+        verified_blob_count: 0,
+        verified_blob_bytes: 0,
+        errors: Object.freeze(errors),
+      });
+    }
+
+    const manifestPath = path.join(resolved, "backup-manifest.json");
+    if (!fs.existsSync(manifestPath)) {
+      errors.push("Missing backup-manifest.json.");
+    } else {
+      try {
+        const parsed = JSON.parse(
+          fs.readFileSync(manifestPath, "utf8"),
+        ) as Partial<PlatformBackupManifest>;
+        if (
+          parsed.schema_version !== 1 ||
+          parsed.complete !== true ||
+          parsed.db_filename !== "botcamp.sqlite" ||
+          typeof parsed.db_bytes !== "number" ||
+          typeof parsed.db_sha256 !== "string" ||
+          typeof parsed.blob_count !== "number" ||
+          typeof parsed.blob_total_bytes !== "number" ||
+          typeof parsed.created_at !== "string"
+        ) {
+          errors.push("Invalid or incomplete backup-manifest.json.");
+        } else {
+          manifest = Object.freeze({
+            schema_version: 1,
+            created_at: parsed.created_at,
+            db_filename: "botcamp.sqlite",
+            db_bytes: parsed.db_bytes,
+            db_sha256: parsed.db_sha256,
+            blob_count: parsed.blob_count,
+            blob_total_bytes: parsed.blob_total_bytes,
+            complete: true,
+          });
+        }
+      } catch (err) {
+        errors.push(
+          `Failed to parse backup-manifest.json: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const dbFile = path.join(resolved, manifest?.db_filename ?? "botcamp.sqlite");
+    if (!fs.existsSync(dbFile)) {
+      errors.push(`Missing SQLite snapshot "${dbFile}".`);
+    } else {
+      const dbBuf = fs.readFileSync(dbFile);
+      const actualDbSha = createHash("sha256").update(dbBuf).digest("hex");
+      if (manifest) {
+        if (dbBuf.byteLength !== manifest.db_bytes) {
+          errors.push(
+            `DB size mismatch: expected ${String(manifest.db_bytes)}, got ${String(dbBuf.byteLength)}.`,
+          );
+        }
+        if (actualDbSha !== manifest.db_sha256) {
+          errors.push(
+            `DB SHA-256 mismatch: expected ${manifest.db_sha256}, got ${actualDbSha}.`,
+          );
+        }
+      }
+
+      let checkDb: DatabaseSync | null = null;
+      try {
+        checkDb = new DatabaseSync(dbFile, { readOnly: true });
+        const icRow = checkDb
+          .prepare("PRAGMA integrity_check")
+          .get() as { readonly integrity_check?: string } | undefined;
+        integrityCheck = icRow?.integrity_check ?? null;
+        if (integrityCheck !== "ok") {
+          errors.push(
+            `SQLite PRAGMA integrity_check failed: ${String(integrityCheck)}.`,
+          );
+        }
+
+        const blobRows = checkDb
+          .prepare(
+            `SELECT DISTINCT sha256, blob_relpath, byte_length
+             FROM platform_uploads
+             WHERE storage_mode = 'fs_sha256' AND blob_relpath IS NOT NULL`,
+          )
+          .all() as {
+          readonly sha256: string;
+          readonly blob_relpath: string;
+          readonly byte_length: number;
+        }[];
+
+        const blobsRoot = path.resolve(resolved, "botcamp.sqlite.blobs");
+        const checkedRelPaths = new Set<string>();
+        for (const row of blobRows) {
+          if (checkedRelPaths.has(row.blob_relpath)) {
+            continue;
+          }
+          checkedRelPaths.add(row.blob_relpath);
+          const blobPath = path.resolve(blobsRoot, row.blob_relpath);
+          if (!blobPath.startsWith(`${blobsRoot}${path.sep}`)) {
+            errors.push(`Unsafe blob path in snapshot: ${row.blob_relpath}`);
+            continue;
+          }
+          if (!fs.existsSync(blobPath)) {
+            errors.push(`Missing referenced blob: ${row.blob_relpath}`);
+            continue;
+          }
+          const blobBuf = fs.readFileSync(blobPath);
+          const actualBlobSha = createHash("sha256")
+            .update(blobBuf)
+            .digest("hex");
+          if (actualBlobSha !== row.sha256) {
+            errors.push(
+              `Blob SHA-256 mismatch for "${row.blob_relpath}": expected ${row.sha256}, got ${actualBlobSha}.`,
+            );
+            continue;
+          }
+          if (
+            Number.isFinite(row.byte_length) &&
+            row.byte_length >= 0 &&
+            blobBuf.byteLength !== row.byte_length
+          ) {
+            errors.push(
+              `Blob size mismatch for "${row.blob_relpath}": expected ${String(row.byte_length)}, got ${String(blobBuf.byteLength)}.`,
+            );
+            continue;
+          }
+          verifiedBlobCount += 1;
+          verifiedBlobBytes += blobBuf.byteLength;
+        }
+      } catch (err) {
+        errors.push(
+          `Failed to inspect snapshot SQLite DB: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        if (checkDb) {
+          try {
+            checkDb.close();
+          } catch {
+            // Ignore close error
+          }
+        }
+      }
+    }
+
+    if (manifest) {
+      if (verifiedBlobCount !== manifest.blob_count) {
+        errors.push(
+          `Blob count mismatch: manifest=${String(manifest.blob_count)}, verified=${String(verifiedBlobCount)}.`,
+        );
+      }
+      if (verifiedBlobBytes !== manifest.blob_total_bytes) {
+        errors.push(
+          `Blob byte total mismatch: manifest=${String(manifest.blob_total_bytes)}, verified=${String(verifiedBlobBytes)}.`,
+        );
+      }
+    }
+
+    const ok = errors.length === 0;
+    return Object.freeze({
+      ok,
+      valid: ok,
+      bundle_dir: resolved,
+      manifest,
+      integrity_check: integrityCheck,
+      verified_blob_count: verifiedBlobCount,
+      verified_blob_bytes: verifiedBlobBytes,
+      errors: Object.freeze(errors),
     });
   }
 
@@ -3050,6 +3875,7 @@ export class PlatformStore {
     this.stmtCache.clear();
     this.sessionCache.clear();
     this.sessionLastTouchMs.clear();
+    this.sseTickets.clear();
     this.recentPostTimestampsByActor.clear();
     try {
       this.cloudSync.close();
@@ -3072,8 +3898,136 @@ export class PlatformStore {
     for (const [token, entry] of this.sessionCache.entries()) {
       if (entry.actorId === actorId) {
         this.sessionCache.delete(token);
+        this.sessionLastTouchMs.delete(token);
       }
     }
+  }
+
+  private invalidateSseTicketsForActor(actorId: string): void {
+    for (const [ticket, entry] of this.sseTickets.entries()) {
+      if (entry.actorId === actorId) {
+        this.sseTickets.delete(ticket);
+      }
+    }
+  }
+
+  issueSseTicket(actorId: string): {
+    readonly ticket: string;
+    readonly expires_in_seconds: 60;
+    readonly expires_at: string;
+  } {
+    this.requireActorRowById(actorId);
+    const nowMs = Date.now();
+    if (this.sseTickets.size >= 500) {
+      for (const [k, v] of this.sseTickets.entries()) {
+        if (v.expiresAtMs <= nowMs) {
+          this.sseTickets.delete(k);
+        }
+      }
+      if (this.sseTickets.size >= 4_000) {
+        const oldest = this.sseTickets.keys().next().value;
+        if (oldest !== undefined) {
+          this.sseTickets.delete(oldest);
+        }
+      }
+    }
+    const ticket = `st_${randomBytes(24).toString("base64url")}`;
+    const expiresAtMs = nowMs + 60_000;
+    this.sseTickets.set(ticket, { actorId, expiresAtMs });
+    return Object.freeze({
+      ticket,
+      expires_in_seconds: 60 as const,
+      expires_at: new Date(expiresAtMs).toISOString(),
+    });
+  }
+
+  consumeSseTicket(rawTicket: string): PublicActorView | null {
+    const trimmed = rawTicket.trim();
+    if (!trimmed.startsWith("st_")) {
+      return null;
+    }
+    const entry = this.sseTickets.get(trimmed);
+    if (!entry) {
+      return null;
+    }
+    // Strictly single-use: delete immediately on first attempt
+    this.sseTickets.delete(trimmed);
+    if (entry.expiresAtMs <= Date.now()) {
+      return null;
+    }
+    const actorRow = this.getActorRowById(entry.actorId);
+    return actorRow ? this.mapActorRow(actorRow) : null;
+  }
+
+  isBlockedEitherDirection(actorAId: string, actorBId: string): boolean {
+    if (actorAId === actorBId) {
+      return false;
+    }
+    return (
+      this.governance.isActorBlockedBy(actorAId, actorBId) ||
+      this.governance.isActorBlockedBy(actorBId, actorAId)
+    );
+  }
+
+  private assertNotBlockedEitherDirection(
+    actorAId: string,
+    actorBId: string,
+  ): void {
+    if (this.isBlockedEitherDirection(actorAId, actorBId)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "双方存在拉黑屏蔽关系，无法执行此操作",
+      );
+    }
+  }
+
+  filterNonBlockedTargetActorIds(
+    senderActorId: string,
+    candidateActorIds: readonly string[] | null,
+  ): readonly string[] | null {
+    if (candidateActorIds === null) {
+      return null;
+    }
+    const filtered = candidateActorIds.filter(
+      (targetId) =>
+        targetId === senderActorId ||
+        !this.isBlockedEitherDirection(senderActorId, targetId),
+    );
+    return Object.freeze(filtered);
+  }
+
+  listBlockedActorsForActor(
+    actorId: string,
+  ): readonly PlatformBlockedActorView[] {
+    this.requireActorRowById(actorId);
+    const rows = this.db
+      .prepare(
+        `SELECT b.blocked_actor_id, b.reason, b.created_at AS blocked_at, a.*
+         FROM bc_actor_blocks b
+         JOIN platform_actors a ON a.actor_id = b.blocked_actor_id
+         WHERE b.blocker_actor_id = ?
+         ORDER BY b.created_at DESC, a.handle ASC`,
+      )
+      .all(actorId) as unknown as (ActorRow & {
+      readonly blocked_actor_id: string;
+      readonly reason: string;
+      readonly blocked_at: string;
+    })[];
+    return Object.freeze(
+      rows.map((r) =>
+        Object.freeze({
+          blocked_actor_id: r.blocked_actor_id,
+          handle: r.handle,
+          display_name: r.display_name,
+          avatar_emoji: r.avatar_emoji,
+          avatar_hue: r.avatar_hue,
+          reason: r.reason,
+          created_at: r.blocked_at,
+          actor: this.mapActorRow(r),
+        }),
+      ),
+    );
   }
 
   pingDatabase(): boolean {
@@ -3545,6 +4499,12 @@ export class PlatformStore {
       CREATE INDEX IF NOT EXISTS idx_bot_memories_bot ON platform_bot_memories(bot_actor_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bot_memories_owner ON platform_bot_memories(owner_actor_id, created_at DESC);
 
+      CREATE TABLE IF NOT EXISTS platform_meta (
+        meta_key TEXT PRIMARY KEY,
+        meta_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS platform_camp_escalations (
         escalation_id TEXT PRIMARY KEY,
         owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
@@ -3599,6 +4559,7 @@ export class PlatformStore {
       { name: "screening_questions", definition: "TEXT NOT NULL DEFAULT ''" },
       { name: "screening_reject_rules", definition: "TEXT NOT NULL DEFAULT ''" },
       { name: "sanitized_template_id", definition: "TEXT DEFAULT NULL" },
+      { name: "edited_at", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureColumns("im_threads", [
       { name: "bot_mode", definition: "TEXT NOT NULL DEFAULT 'smart'" },
@@ -3800,6 +4761,10 @@ export class PlatformStore {
       }
     }
 
+    ensureColumns("platform_uploads", [
+      { name: "storage_mode", definition: "TEXT NOT NULL DEFAULT 'inline_base64'" },
+      { name: "blob_relpath", definition: "TEXT DEFAULT NULL" },
+    ]);
     ensureColumns("platform_sessions", [
       { name: "expires_at", definition: "TEXT DEFAULT NULL" },
     ]);
@@ -3813,6 +4778,11 @@ export class PlatformStore {
       { name: "target_device_id", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureGoldenPathsSchema(this.db);
+    ensureColumns("platform_bot_schedules", [
+      { name: "cron_expr", definition: "TEXT DEFAULT NULL" },
+      { name: "interval_minutes", definition: "INTEGER DEFAULT NULL" },
+      { name: "next_run_at", definition: "TEXT DEFAULT NULL" },
+    ]);
 
     // 10k-50k single-node composite indexes covering hot EXPLAIN QUERY PLAN paths
     this.db.exec(`
@@ -3827,6 +4797,63 @@ export class PlatformStore {
       CREATE INDEX IF NOT EXISTS idx_runner_jobs_task_status ON runner_bot_jobs(task_id, status);
       CREATE INDEX IF NOT EXISTS idx_runner_jobs_owner_status ON runner_bot_jobs(owner_actor_id, status);
       CREATE INDEX IF NOT EXISTS idx_runner_jobs_msg_status ON runner_bot_jobs(bot_message_id, status);
+      CREATE INDEX IF NOT EXISTS idx_platform_uploads_sha256 ON platform_uploads(sha256);
+      CREATE INDEX IF NOT EXISTS idx_bot_schedules_due ON platform_bot_schedules(status, next_run_at);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS im_messages_fts USING fts5(
+        message_id UNINDEXED,
+        thread_id,
+        body_tok,
+        attachment_tok,
+        tokenize = "unicode61 tokenchars '_-'"
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS social_comments_fts USING fts5(
+        comment_id UNINDEXED,
+        post_id UNINDEXED,
+        body_tok,
+        tokenize = "unicode61 tokenchars '_-'"
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS actors_fts USING fts5(
+        actor_id UNINDEXED,
+        handle_tok,
+        display_name_tok,
+        role_title_tok,
+        bio_tok,
+        tokenize = "unicode61 tokenchars '_-'"
+      );
+
+      -- Drop raw untokenized insert/update triggers so syncMessageFtsIndex / syncCommentFtsIndex
+      -- do not incur double FTS write amplification on every message/comment write.
+      DROP TRIGGER IF EXISTS trg_im_messages_fts_ai;
+      DROP TRIGGER IF EXISTS trg_im_messages_fts_au_body;
+      DROP TRIGGER IF EXISTS trg_social_comments_fts_ai;
+
+      CREATE TRIGGER IF NOT EXISTS trg_im_messages_fts_au_retract
+      AFTER UPDATE OF retracted_at ON im_messages
+      WHEN NEW.retracted_at IS NOT NULL
+      BEGIN
+        DELETE FROM im_messages_fts WHERE message_id = OLD.message_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_im_messages_fts_ad
+      AFTER DELETE ON im_messages
+      BEGIN
+        DELETE FROM im_messages_fts WHERE message_id = OLD.message_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_social_comments_fts_ad
+      AFTER DELETE ON social_comments
+      BEGIN
+        DELETE FROM social_comments_fts WHERE comment_id = OLD.comment_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_actors_fts_ad
+      AFTER DELETE ON platform_actors
+      BEGIN
+        DELETE FROM actors_fts WHERE actor_id = OLD.actor_id;
+      END;
     `);
 
     // Migrate shared system bots owned by `act_alice` in upgraded workspaces so they stay unowned (`owner_actor_id = NULL`)
@@ -3838,6 +4865,606 @@ export class PlatformStore {
         AND owner_actor_id = 'act_alice';
     `);
     this.stmtCache.clear();
+    const unigramMigrated = this.db
+      .prepare(
+        "SELECT meta_value FROM platform_meta WHERE meta_key = 'fts_unigram_v14_migrated'",
+      )
+      .get() as { readonly meta_value: string } | undefined;
+    if (unigramMigrated?.meta_value !== "1") {
+      const hasExistingRows =
+        this.db.prepare("SELECT 1 FROM im_messages LIMIT 1").get() !==
+          undefined ||
+        this.db.prepare("SELECT 1 FROM social_posts LIMIT 1").get() !==
+          undefined ||
+        this.db.prepare("SELECT 1 FROM social_comments LIMIT 1").get() !==
+          undefined ||
+        this.db.prepare("SELECT 1 FROM platform_actors LIMIT 1").get() !==
+          undefined;
+      if (!hasExistingRows) {
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO platform_meta (meta_key, meta_value, updated_at)
+             VALUES ('fts_unigram_v14_migrated', '1', ?)`,
+          )
+          .run(new Date().toISOString());
+        this.needsFtsUnigramV14Migration = false;
+      } else {
+        this.needsFtsUnigramV14Migration = true;
+      }
+    } else {
+      this.needsFtsUnigramV14Migration = false;
+    }
+
+    if (!this.needsFtsUnigramV14Migration) {
+      this.backfillFtsIndexesIfEmpty();
+    }
+  }
+
+  private tokenizeForIndexedFts(text: string): string {
+    if (!text || text.trim().length === 0) {
+      return "";
+    }
+    const base = tokenizeForFts5(text);
+    const normalized = text.normalize("NFKC").toLowerCase();
+    const rawIdents = normalized.match(/[a-z0-9]+(?:[_-][a-z0-9]+)+/g);
+    if (!rawIdents || rawIdents.length === 0) {
+      return base;
+    }
+    const extra = Array.from(new Set(rawIdents)).join(" ");
+    return base.length > 0 ? `${base} ${extra}` : extra;
+  }
+
+  private buildMessageAttachmentSearchText(
+    attachmentsJson: string,
+    uploadExcerptMap?: ReadonlyMap<
+      string,
+      { readonly filename: string; readonly text_excerpt: string | null }
+    >,
+  ): string {
+    if (!attachmentsJson || attachmentsJson === "[]") {
+      return "";
+    }
+    const atts = safeJsonParse<PlatformMessageAttachment[]>(attachmentsJson, []);
+    if (atts.length === 0) {
+      return "";
+    }
+    const parts: string[] = [];
+    for (const att of atts) {
+      if (att.title) parts.push(att.title);
+      if (att.filename) parts.push(att.filename);
+      if (att.content) parts.push(att.content);
+      if (att.bot_handle) parts.push(att.bot_handle);
+      if (att.bot_display_name) parts.push(att.bot_display_name);
+      if (att.bot_role_title) parts.push(att.bot_role_title);
+      if (att.upload_id) {
+        const up = uploadExcerptMap
+          ? uploadExcerptMap.get(att.upload_id)
+          : (this.prepareStmt(
+              "SELECT filename, text_excerpt FROM platform_uploads WHERE upload_id = ?",
+            ).get(att.upload_id) as
+              | { readonly filename: string; readonly text_excerpt: string | null }
+              | undefined);
+        if (up) {
+          if (up.filename) parts.push(up.filename);
+          if (up.text_excerpt) parts.push(up.text_excerpt);
+        }
+      }
+    }
+    return parts.join(" ");
+  }
+
+  private syncMessageFtsIndex(params: {
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly body: string;
+    readonly attachmentsJson: string;
+    readonly retractedAt?: string | null;
+    readonly streamingState?: PlatformStreamingState;
+  }): void {
+    this.prepareStmt("DELETE FROM im_messages_fts WHERE message_id = ?").run(
+      params.messageId,
+    );
+    if (params.retractedAt || params.streamingState === "streaming") {
+      return;
+    }
+    const bodyTok = this.tokenizeForIndexedFts(params.body);
+    const attachmentText = this.buildMessageAttachmentSearchText(
+      params.attachmentsJson,
+    );
+    const attachmentTok = this.tokenizeForIndexedFts(attachmentText);
+    this.prepareStmt(
+      `INSERT INTO im_messages_fts (message_id, thread_id, body_tok, attachment_tok)
+       VALUES (?, ?, ?, ?)`,
+    ).run(params.messageId, params.threadId, bodyTok, attachmentTok);
+  }
+
+  private deleteMessageFtsIndex(messageId: string): void {
+    this.prepareStmt("DELETE FROM im_messages_fts WHERE message_id = ?").run(
+      messageId,
+    );
+  }
+
+  private syncCommentFtsIndex(params: {
+    readonly commentId: string;
+    readonly postId: string;
+    readonly body: string;
+  }): void {
+    this.prepareStmt("DELETE FROM social_comments_fts WHERE comment_id = ?").run(
+      params.commentId,
+    );
+    this.prepareStmt(
+      `INSERT INTO social_comments_fts (comment_id, post_id, body_tok)
+       VALUES (?, ?, ?)`,
+    ).run(params.commentId, params.postId, this.tokenizeForIndexedFts(params.body));
+  }
+
+  private syncActorFtsIndex(params: {
+    readonly actorId: string;
+    readonly handle: string;
+    readonly displayName: string;
+    readonly roleTitle: string;
+    readonly bio: string;
+  }): void {
+    this.prepareStmt("DELETE FROM actors_fts WHERE actor_id = ?").run(
+      params.actorId,
+    );
+    this.prepareStmt(
+      `INSERT INTO actors_fts (actor_id, handle_tok, display_name_tok, role_title_tok, bio_tok)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      params.actorId,
+      this.tokenizeForIndexedFts(params.handle),
+      this.tokenizeForIndexedFts(params.displayName),
+      this.tokenizeForIndexedFts(params.roleTitle),
+      this.tokenizeForIndexedFts(params.bio),
+    );
+  }
+
+  private syncActorFtsIndexById(actorId: string): void {
+    const row = this.prepareStmt(
+      `SELECT actor_id, handle, display_name, role_title, bio
+       FROM platform_actors
+       WHERE actor_id = ?`,
+    ).get(actorId) as
+      | {
+          readonly actor_id: string;
+          readonly handle: string;
+          readonly display_name: string;
+          readonly role_title: string;
+          readonly bio: string;
+        }
+      | undefined;
+    if (!row) {
+      this.prepareStmt("DELETE FROM actors_fts WHERE actor_id = ?").run(actorId);
+      return;
+    }
+    this.syncActorFtsIndex({
+      actorId: row.actor_id,
+      handle: row.handle,
+      displayName: row.display_name,
+      roleTitle: row.role_title,
+      bio: row.bio,
+    });
+  }
+
+  private syncMissingActorsFts(): void {
+    const actorCountRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM platform_actors")
+      .get() as { readonly cnt: number };
+    const ftsCountRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM actors_fts")
+      .get() as { readonly cnt: number };
+    if (actorCountRow.cnt === 0) {
+      return;
+    }
+    if (ftsCountRow.cnt === actorCountRow.cnt && ftsCountRow.cnt > 0) {
+      return;
+    }
+    const existingIds = new Set<string>(
+      (
+        this.db.prepare("SELECT actor_id FROM actors_fts").all() as {
+          readonly actor_id: string;
+        }[]
+      ).map((r) => r.actor_id),
+    );
+    const allActors = this.db
+      .prepare(
+        "SELECT actor_id, handle, display_name, role_title, bio FROM platform_actors",
+      )
+      .all() as {
+      readonly actor_id: string;
+      readonly handle: string;
+      readonly display_name: string;
+      readonly role_title: string;
+      readonly bio: string;
+    }[];
+    const missing = allActors.filter((a) => !existingIds.has(a.actor_id));
+    if (missing.length === 0) {
+      return;
+    }
+    this.runInTransaction(() => {
+      const insertStmt = this.db.prepare(
+        `INSERT INTO actors_fts (actor_id, handle_tok, display_name_tok, role_title_tok, bio_tok)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const a of missing) {
+        insertStmt.run(
+          a.actor_id,
+          this.tokenizeForIndexedFts(a.handle),
+          this.tokenizeForIndexedFts(a.display_name),
+          this.tokenizeForIndexedFts(a.role_title),
+          this.tokenizeForIndexedFts(a.bio),
+        );
+      }
+    });
+  }
+
+  private syncMissingFtsAfterCloudSync(actorId: string): void {
+    // Re-sync this actor & any custom bots owned by this actor into actors_fts
+    const actorRows = this.db
+      .prepare(
+        `SELECT actor_id, handle, display_name, role_title, bio
+         FROM platform_actors
+         WHERE actor_id = ? OR owner_actor_id = ?`,
+      )
+      .all(actorId, actorId) as {
+      readonly actor_id: string;
+      readonly handle: string;
+      readonly display_name: string;
+      readonly role_title: string;
+      readonly bio: string;
+    }[];
+    for (const a of actorRows) {
+      this.syncActorFtsIndex({
+        actorId: a.actor_id,
+        handle: a.handle,
+        displayName: a.display_name,
+        roleTitle: a.role_title,
+        bio: a.bio,
+      });
+    }
+
+    // Re-sync saved messages thread into im_messages_fts (cloud-sync inserts saved notes directly)
+    const savedThread = this.db
+      .prepare(
+        `SELECT t.thread_id
+         FROM im_threads t
+         JOIN im_members m ON m.thread_id = t.thread_id
+         WHERE t.is_saved_messages = 1 AND m.actor_id = ?
+         LIMIT 1`,
+      )
+      .get(actorId) as { readonly thread_id: string } | undefined;
+    if (savedThread) {
+      const msgs = this.db
+        .prepare(
+          `SELECT message_id, thread_id, body, attachments_json, retracted_at, streaming_state
+           FROM im_messages
+           WHERE thread_id = ?`,
+        )
+        .all(savedThread.thread_id) as {
+        readonly message_id: string;
+        readonly thread_id: string;
+        readonly body: string;
+        readonly attachments_json: string;
+        readonly retracted_at: string | null;
+        readonly streaming_state: PlatformStreamingState;
+      }[];
+      for (const m of msgs) {
+        this.syncMessageFtsIndex({
+          messageId: m.message_id,
+          threadId: m.thread_id,
+          body: m.body,
+          attachmentsJson: m.attachments_json,
+          retractedAt: m.retracted_at,
+          streamingState: m.streaming_state,
+        });
+      }
+    }
+  }
+
+  private backfillFtsIndexesIfEmpty(): void {
+    const ftsMsgAny = this.db
+      .prepare("SELECT 1 FROM im_messages_fts LIMIT 1")
+      .get();
+    if (!ftsMsgAny) {
+      const msgAny = this.db
+        .prepare("SELECT 1 FROM im_messages WHERE retracted_at IS NULL LIMIT 1")
+        .get();
+      if (msgAny) {
+        const uploadRows = this.db
+          .prepare(
+            "SELECT upload_id, filename, text_excerpt FROM platform_uploads WHERE text_excerpt IS NOT NULL OR filename != ''",
+          )
+          .all() as {
+          readonly upload_id: string;
+          readonly filename: string;
+          readonly text_excerpt: string | null;
+        }[];
+        const uploadMap = new Map<
+          string,
+          { readonly filename: string; readonly text_excerpt: string | null }
+        >();
+        for (const u of uploadRows) {
+          uploadMap.set(u.upload_id, u);
+        }
+        const rows = this.db
+          .prepare(
+            `SELECT message_id, thread_id, body, attachments_json
+             FROM im_messages
+             WHERE retracted_at IS NULL AND streaming_state != 'streaming'`,
+          )
+          .all() as {
+          readonly message_id: string;
+          readonly thread_id: string;
+          readonly body: string;
+          readonly attachments_json: string;
+        }[];
+        if (rows.length > 0) {
+          this.runInTransaction(() => {
+            const insertStmt = this.db.prepare(
+              `INSERT INTO im_messages_fts (message_id, thread_id, body_tok, attachment_tok)
+               VALUES (?, ?, ?, ?)`,
+            );
+            for (const r of rows) {
+              const bodyTok = this.tokenizeForIndexedFts(r.body);
+              const attText = this.buildMessageAttachmentSearchText(
+                r.attachments_json,
+                uploadMap,
+              );
+              const attTok = this.tokenizeForIndexedFts(attText);
+              insertStmt.run(r.message_id, r.thread_id, bodyTok, attTok);
+            }
+          });
+        }
+      }
+    }
+
+    const ftsCommentAny = this.db
+      .prepare("SELECT 1 FROM social_comments_fts LIMIT 1")
+      .get();
+    if (!ftsCommentAny) {
+      const commentAny = this.db
+        .prepare("SELECT 1 FROM social_comments LIMIT 1")
+        .get();
+      if (commentAny) {
+        const rows = this.db
+          .prepare("SELECT comment_id, post_id, body FROM social_comments")
+          .all() as {
+          readonly comment_id: string;
+          readonly post_id: string;
+          readonly body: string;
+        }[];
+        if (rows.length > 0) {
+          this.runInTransaction(() => {
+            const insertStmt = this.db.prepare(
+              `INSERT INTO social_comments_fts (comment_id, post_id, body_tok)
+               VALUES (?, ?, ?)`,
+            );
+            for (const r of rows) {
+              insertStmt.run(
+                r.comment_id,
+                r.post_id,
+                this.tokenizeForIndexedFts(r.body),
+              );
+            }
+          });
+        }
+      }
+    }
+  }
+
+  private migrateFtsUnigramV14IfNeeded(): void {
+    if (!this.needsFtsUnigramV14Migration) {
+      const migrated = this.db
+        .prepare(
+          "SELECT meta_value FROM platform_meta WHERE meta_key = 'fts_unigram_v14_migrated'",
+        )
+        .get() as { readonly meta_value: string } | undefined;
+      if (migrated?.meta_value === "1") {
+        return;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const uploadRows = this.db
+      .prepare(
+        "SELECT upload_id, filename, text_excerpt FROM platform_uploads WHERE text_excerpt IS NOT NULL OR filename != ''",
+      )
+      .all() as {
+      readonly upload_id: string;
+      readonly filename: string;
+      readonly text_excerpt: string | null;
+    }[];
+    const uploadMap = new Map<
+      string,
+      { readonly filename: string; readonly text_excerpt: string | null }
+    >();
+    for (const u of uploadRows) {
+      uploadMap.set(u.upload_id, u);
+    }
+
+    const hasDistPostsFts =
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dist_posts_fts'",
+        )
+        .get() !== undefined;
+
+    this.runInTransaction(() => {
+      // 1. Rebuild im_messages_fts with CJK unigrams + bigrams
+      this.db.exec("DELETE FROM im_messages_fts;");
+      const msgRows = this.db
+        .prepare(
+          `SELECT message_id, thread_id, body, attachments_json
+           FROM im_messages
+           WHERE retracted_at IS NULL AND streaming_state != 'streaming'`,
+        )
+        .all() as {
+        readonly message_id: string;
+        readonly thread_id: string;
+        readonly body: string;
+        readonly attachments_json: string;
+      }[];
+      if (msgRows.length > 0) {
+        const insertMsgFts = this.db.prepare(
+          `INSERT INTO im_messages_fts (message_id, thread_id, body_tok, attachment_tok)
+           VALUES (?, ?, ?, ?)`,
+        );
+        for (const r of msgRows) {
+          const bodyTok = this.tokenizeForIndexedFts(r.body);
+          const attTok =
+            r.attachments_json && r.attachments_json !== "[]"
+              ? this.tokenizeForIndexedFts(
+                  this.buildMessageAttachmentSearchText(
+                    r.attachments_json,
+                    uploadMap,
+                  ),
+                )
+              : "";
+          insertMsgFts.run(r.message_id, r.thread_id, bodyTok, attTok);
+        }
+      }
+
+      // 2. Rebuild social_comments_fts with CJK unigrams + bigrams
+      this.db.exec("DELETE FROM social_comments_fts;");
+      const commentRows = this.db
+        .prepare("SELECT comment_id, post_id, body FROM social_comments")
+        .all() as {
+        readonly comment_id: string;
+        readonly post_id: string;
+        readonly body: string;
+      }[];
+      if (commentRows.length > 0) {
+        const insertCommentFts = this.db.prepare(
+          `INSERT INTO social_comments_fts (comment_id, post_id, body_tok)
+           VALUES (?, ?, ?)`,
+        );
+        for (const r of commentRows) {
+          insertCommentFts.run(
+            r.comment_id,
+            r.post_id,
+            this.tokenizeForIndexedFts(r.body),
+          );
+        }
+      }
+
+      // 3. Rebuild actors_fts with CJK unigrams + bigrams
+      this.db.exec("DELETE FROM actors_fts;");
+      const actorRows = this.db
+        .prepare(
+          "SELECT actor_id, handle, display_name, role_title, bio FROM platform_actors",
+        )
+        .all() as {
+        readonly actor_id: string;
+        readonly handle: string;
+        readonly display_name: string;
+        readonly role_title: string;
+        readonly bio: string;
+      }[];
+      if (actorRows.length > 0) {
+        const insertActorFts = this.db.prepare(
+          `INSERT INTO actors_fts (actor_id, handle_tok, display_name_tok, role_title_tok, bio_tok)
+           VALUES (?, ?, ?, ?, ?)`,
+        );
+        for (const a of actorRows) {
+          insertActorFts.run(
+            a.actor_id,
+            this.tokenizeForIndexedFts(a.handle),
+            this.tokenizeForIndexedFts(a.display_name),
+            this.tokenizeForIndexedFts(a.role_title),
+            this.tokenizeForIndexedFts(a.bio),
+          );
+        }
+      }
+
+      // 4. Rebuild dist_posts_fts with CJK unigrams + bigrams
+      if (hasDistPostsFts) {
+        this.db.exec("DELETE FROM dist_posts_fts;");
+        const postRows = this.db
+          .prepare(
+            `SELECT p.post_id, p.title, p.body, p.tags_json, p.artifact_json,
+                    a.handle AS author_handle, a.display_name AS author_display_name,
+                    e.keywords_json, e.geo_city, e.geo_district,
+                    c.title AS circle_title, c.slug AS circle_slug
+             FROM social_posts p
+             LEFT JOIN platform_actors a ON a.actor_id = p.author_actor_id
+             LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
+             LEFT JOIN dist_circles c ON c.circle_id = e.primary_circle_id`,
+          )
+          .all() as {
+          readonly post_id: string;
+          readonly title: string;
+          readonly body: string;
+          readonly tags_json: string;
+          readonly artifact_json: string | null;
+          readonly author_handle: string | null;
+          readonly author_display_name: string | null;
+          readonly keywords_json: string | null;
+          readonly geo_city: string | null;
+          readonly geo_district: string | null;
+          readonly circle_title: string | null;
+          readonly circle_slug: string | null;
+        }[];
+        if (postRows.length > 0) {
+          const insertPostFts = this.db.prepare(
+            `INSERT INTO dist_posts_fts (
+               post_id, title_tok, body_tok, keywords_tok, circle_tok, geo_tok
+             ) VALUES (?, ?, ?, ?, ?, ?)`,
+          );
+          for (const p of postRows) {
+            const tags =
+              p.tags_json && p.tags_json !== "[]"
+                ? safeJsonParse<string[]>(p.tags_json, [])
+                : [];
+            const keywords =
+              p.keywords_json && p.keywords_json !== "[]"
+                ? safeJsonParse<string[]>(p.keywords_json, [])
+                : [];
+            const artifact = p.artifact_json
+              ? safeJsonParse<PlatformPostArtifact | null>(p.artifact_json, null)
+              : null;
+            const keywordParts: string[] = [];
+            if (keywords.length > 0) keywordParts.push(...keywords);
+            if (tags.length > 0) keywordParts.push(...tags);
+            if (p.author_handle) keywordParts.push(p.author_handle);
+            if (p.author_display_name) keywordParts.push(p.author_display_name);
+            if (artifact) {
+              if (artifact.title) keywordParts.push(artifact.title);
+              if (artifact.filename) keywordParts.push(artifact.filename);
+              if (artifact.content) {
+                keywordParts.push(artifact.content.slice(0, 1200));
+              }
+            }
+            const circleText =
+              p.circle_title || p.circle_slug
+                ? `${p.circle_title ?? ""} ${p.circle_slug ?? ""}`.trim()
+                : "";
+            const geoText =
+              p.geo_city || p.geo_district
+                ? `${p.geo_city ?? ""} ${p.geo_district ?? ""}`.trim()
+                : "";
+            insertPostFts.run(
+              p.post_id,
+              tokenizeForFts5(p.title),
+              tokenizeForFts5(p.body),
+              keywordParts.length > 0
+                ? tokenizeForFts5(keywordParts.join(" "))
+                : "",
+              circleText.length > 0 ? tokenizeForFts5(circleText) : "",
+              geoText.length > 0 ? tokenizeForFts5(geoText) : "",
+            );
+          }
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO platform_meta (meta_key, meta_value, updated_at)
+           VALUES ('fts_unigram_v14_migrated', '1', ?)`,
+        )
+        .run(nowIso);
+    });
+    this.needsFtsUnigramV14Migration = false;
   }
 
   // ─── Internal Row Helpers ────────────────────────────────────────────────
@@ -3889,7 +5516,9 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
-    return this.requireActorRowByHandle("guide");
+    const createdGuide = this.requireActorRowByHandle("guide");
+    this.syncActorFtsIndexById(createdGuide.actor_id);
+    return createdGuide;
   }
 
   private ensureDefaultScreeningBotRow(): ActorRow {
@@ -3921,7 +5550,9 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
-    return this.requireActorRowByHandle("screening_helper");
+    const createdHelper = this.requireActorRowByHandle("screening_helper");
+    this.syncActorFtsIndexById(createdHelper.actor_id);
+    return createdHelper;
   }
 
   private resolveScreeningBotForOwner(
@@ -4090,8 +5721,20 @@ export class PlatformStore {
       `INSERT INTO platform_sessions (session_token, actor_id, created_at, last_seen_at, revoked_at, expires_at)
        VALUES (?, ?, ?, ?, NULL, ?)`,
     ).run(token, actorId, ts, ts, expiresAt);
-    this.sessionLastTouchMs.set(token, Date.now());
+    this.setSessionLastTouchLru(token, Date.now());
     return token;
+  }
+
+  private setSessionLastTouchLru(token: string, tsMs: number): void {
+    if (this.sessionLastTouchMs.has(token)) {
+      this.sessionLastTouchMs.delete(token);
+    } else if (this.sessionLastTouchMs.size >= MAX_SESSION_LAST_TOUCH_CACHE) {
+      const oldest = this.sessionLastTouchMs.keys().next().value;
+      if (oldest !== undefined) {
+        this.sessionLastTouchMs.delete(oldest);
+      }
+    }
+    this.sessionLastTouchMs.set(token, tsMs);
   }
 
   // ─── Auth & Multi-Account Operations ─────────────────────────────────────
@@ -4110,6 +5753,9 @@ export class PlatformStore {
         return null;
       }
       if (nowMs - cached.cachedAtMs < SESSION_CACHE_TTL_MS) {
+        // True LRU promotion on hit
+        this.sessionCache.delete(trimmed);
+        this.sessionCache.set(trimmed, cached);
         this.maybeTouchSessionLastSeen(trimmed, nowMs);
         return cached.actor;
       }
@@ -4148,7 +5794,7 @@ export class PlatformStore {
 
     if (!this.sessionLastTouchMs.has(trimmed)) {
       const dbLastSeenMs = Date.parse(row.session_last_seen_at);
-      this.sessionLastTouchMs.set(
+      this.setSessionLastTouchLru(
         trimmed,
         Number.isFinite(dbLastSeenMs) ? dbLastSeenMs : 0,
       );
@@ -4156,7 +5802,9 @@ export class PlatformStore {
     this.maybeTouchSessionLastSeen(trimmed, nowMs);
 
     const actor = this.mapActorRow(row);
-    if (this.sessionCache.size >= 4_000 && !this.sessionCache.has(trimmed)) {
+    if (this.sessionCache.has(trimmed)) {
+      this.sessionCache.delete(trimmed);
+    } else if (this.sessionCache.size >= MAX_SESSION_CACHE) {
       const oldestKey = this.sessionCache.keys().next().value;
       if (oldestKey !== undefined) {
         this.sessionCache.delete(oldestKey);
@@ -4175,17 +5823,14 @@ export class PlatformStore {
   }
 
   private maybeTouchSessionLastSeen(token: string, nowMs: number): void {
-    const lastTouch = this.sessionLastTouchMs.get(token) ?? 0;
-    if (nowMs - lastTouch < SESSION_LAST_SEEN_THROTTLE_MS) {
+    const lastTouch = this.sessionLastTouchMs.get(token);
+    if (lastTouch !== undefined && nowMs - lastTouch < SESSION_LAST_SEEN_THROTTLE_MS) {
+      // Promote entry in LRU map without writing to SQLite
+      this.sessionLastTouchMs.delete(token);
+      this.sessionLastTouchMs.set(token, lastTouch);
       return;
     }
-    this.sessionLastTouchMs.set(token, nowMs);
-    if (this.sessionLastTouchMs.size > 8_000) {
-      const oldest = this.sessionLastTouchMs.keys().next().value;
-      if (oldest !== undefined) {
-        this.sessionLastTouchMs.delete(oldest);
-      }
-    }
+    this.setSessionLastTouchLru(token, nowMs);
     this.prepareStmt(
       "UPDATE platform_sessions SET last_seen_at = ? WHERE session_token = ?",
     ).run(new Date(nowMs).toISOString(), token);
@@ -4205,6 +5850,95 @@ export class PlatformStore {
        WHERE session_token = ?`,
     ).run(nowIso, trimmed);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  revokeAllSessionsForActor(actorId: string): {
+    readonly ok: true;
+    readonly revoked_count: number;
+  } {
+    this.requireActorRowById(actorId);
+    const nowIso = new Date().toISOString();
+    const res = this.prepareStmt(
+      `UPDATE platform_sessions
+       SET revoked_at = COALESCE(revoked_at, ?)
+       WHERE actor_id = ? AND revoked_at IS NULL`,
+    ).run(nowIso, actorId);
+    this.invalidateSessionCacheForActor(actorId);
+    this.invalidateSseTicketsForActor(actorId);
+    return Object.freeze({
+      ok: true as const,
+      revoked_count: Number(res.changes ?? 0),
+    });
+  }
+
+  async changePasswordAsync(params: {
+    readonly actorId: string;
+    readonly currentPassword?: string;
+    readonly newPassword: string;
+    readonly currentSessionToken?: string | null;
+  }): Promise<{
+    readonly ok: true;
+    readonly revoked_other_sessions: number;
+  }> {
+    const actor = this.requireActorRowById(params.actorId);
+    if (actor.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "只有人类账号支持修改登录密码。",
+      );
+    }
+    if (params.newPassword.length < 6 || params.newPassword.length > 256) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "新密码长度需要在 6 到 256 位之间。",
+      );
+    }
+    if (actor.password_hash !== null) {
+      const candidate = params.currentPassword ?? "";
+      if (
+        candidate.length === 0 ||
+        !(await verifyPasswordAsync(candidate, actor.password_hash))
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.UNAUTHORIZED,
+          401,
+          "当前密码不正确。",
+        );
+      }
+    }
+
+    const nextHash = await hashPasswordAsync(params.newPassword);
+    const nowIso = new Date().toISOString();
+    const keepToken = params.currentSessionToken?.trim() || null;
+
+    const revokedOthers = this.runInTransaction(() => {
+      this.prepareStmt(
+        "UPDATE platform_actors SET password_hash = ?, updated_at = ? WHERE actor_id = ?",
+      ).run(nextHash, nowIso, actor.actor_id);
+
+      const res = keepToken
+        ? this.prepareStmt(
+            `UPDATE platform_sessions
+             SET revoked_at = COALESCE(revoked_at, ?)
+             WHERE actor_id = ? AND revoked_at IS NULL AND session_token != ?`,
+          ).run(nowIso, actor.actor_id, keepToken)
+        : this.prepareStmt(
+            `UPDATE platform_sessions
+             SET revoked_at = COALESCE(revoked_at, ?)
+             WHERE actor_id = ? AND revoked_at IS NULL`,
+          ).run(nowIso, actor.actor_id);
+      return Number(res.changes ?? 0);
+    });
+
+    this.invalidateSessionCacheForActor(actor.actor_id);
+    this.invalidateSseTicketsForActor(actor.actor_id);
+
+    return Object.freeze({
+      ok: true as const,
+      revoked_other_sessions: revokedOthers,
+    });
   }
 
   resolveActorByHandle(rawHandle: string): PublicActorView | null {
@@ -4270,6 +6004,13 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
+      this.syncActorFtsIndex({
+        actorId,
+        handle: params.handle,
+        displayName: params.displayName,
+        roleTitle,
+        bio,
+      });
 
       // Subscribe newly registered user to public channels so their inbox is immediately alive
       const publicChannels = this.prepareStmt(
@@ -4619,6 +6360,13 @@ export class PlatformStore {
       this.markOnboardingStep(actorId, { step3PostPublished: true });
     }
 
+    this.syncActorFtsIndex({
+      actorId,
+      handle: current.handle,
+      displayName,
+      roleTitle,
+      bio,
+    });
     this.invalidateSessionCacheForActor(actorId);
     return this.mapActorRow(this.requireActorRowById(actorId));
   }
@@ -4815,10 +6563,17 @@ export class PlatformStore {
   }): SocialProfileDetailView {
     const target = this.requireActorRowByHandle(params.handle);
     const publicActor = this.mapActorRow(target);
+    const isSelf = target.actor_id === params.viewerActorId;
+    const blockedByMe =
+      !isSelf &&
+      this.governance.isActorBlockedBy(params.viewerActorId, target.actor_id);
+    const blockedEitherWay =
+      !isSelf &&
+      this.isBlockedEitherDirection(params.viewerActorId, target.actor_id);
     const stats = this.getFollowStats(target.actor_id, params.viewerActorId);
 
     let directThreadId: string | null = null;
-    if (target.actor_id !== params.viewerActorId) {
+    if (!isSelf && !blockedEitherWay) {
       const pairKey = buildDirectPairKey(params.viewerActorId, target.actor_id);
       const dm = this.prepareStmt(
         "SELECT thread_id FROM im_threads WHERE direct_pair_key = ?",
@@ -4826,35 +6581,36 @@ export class PlatformStore {
       directThreadId = dm?.thread_id ?? null;
     }
 
-    const postRows = this.prepareStmt(
-      `SELECT p.* FROM social_posts p
-       LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id
-       LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
-       WHERE p.author_actor_id = ?
-         AND (
-           p.channel_thread_id IS NULL
-           OR ch.thread_id IS NULL
-           OR ch.is_public = 1
-           OR EXISTS (
-             SELECT 1 FROM im_members m
-             WHERE m.thread_id = p.channel_thread_id AND m.actor_id = ?
-           )
-         )
-         AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
-         AND COALESCE((
-           SELECT ma.action FROM bc_moderation_actions ma
-           WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
-           ORDER BY ma.rowid DESC LIMIT 1
-         ), '') != 'admin_remove'
-       ORDER BY p.created_at DESC
-       LIMIT 12`,
-    ).all(target.actor_id, params.viewerActorId) as unknown as PostRow[];
-    const recentPosts = postRows.map((row) =>
-      this.hydratePostRow(row, params.viewerActorId),
-    );
+    const recentPosts: PlatformSocialPostView[] = blockedEitherWay
+      ? []
+      : (
+          this.prepareStmt(
+            `SELECT p.* FROM social_posts p
+             LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id
+             LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
+             WHERE p.author_actor_id = ?
+               AND (
+                 p.channel_thread_id IS NULL
+                 OR ch.thread_id IS NULL
+                 OR ch.is_public = 1
+                 OR EXISTS (
+                   SELECT 1 FROM im_members m
+                   WHERE m.thread_id = p.channel_thread_id AND m.actor_id = ?
+                 )
+               )
+               AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
+               AND COALESCE((
+                 SELECT ma.action FROM bc_moderation_actions ma
+                 WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
+                 ORDER BY ma.rowid DESC LIMIT 1
+               ), '') != 'admin_remove'
+             ORDER BY p.created_at DESC
+             LIMIT 12`,
+          ).all(target.actor_id, params.viewerActorId) as unknown as PostRow[]
+        ).map((row) => this.hydratePostRow(row, params.viewerActorId));
 
     const botRuntimeStatus =
-      publicActor.kind === "bot"
+      !blockedEitherWay && publicActor.kind === "bot"
         ? (params.botRuntimeStatusResolver?.(publicActor) ??
           Object.freeze({
             engine: publicActor.bot_engine ?? "builtin",
@@ -4871,11 +6627,29 @@ export class PlatformStore {
           }))
         : null;
 
+    const visibleActor: PublicActorView = blockedEitherWay
+      ? Object.freeze({
+          ...publicActor,
+          gatekeeper: null,
+        })
+      : publicActor;
+
     return Object.freeze({
-      actor: publicActor,
+      actor: visibleActor,
       ...stats,
+      ...(blockedEitherWay
+        ? {
+            posts_count: 0,
+            is_following: false,
+            is_followed_by: false,
+          }
+        : {}),
       direct_thread_id: directThreadId,
-      gatekeeper: publicActor.gatekeeper,
+      blocked_by_me: blockedByMe,
+      is_blocked_by_me: blockedByMe,
+      blocked_by_viewer: blockedByMe,
+      blocked_either_way: blockedEitherWay,
+      gatekeeper: blockedEitherWay ? null : publicActor.gatekeeper,
       recent_posts: Object.freeze(recentPosts),
       bot_runtime_status: botRuntimeStatus,
     });
@@ -4945,243 +6719,569 @@ export class PlatformStore {
     thread: ThreadRow,
     viewerActorId: string,
   ): PlatformThreadSummary {
-    const memberRows = this.db
-      .prepare(
-        `SELECT m.role, m.pinned, m.muted, m.last_read_seq, m.joined_at, a.*
-         FROM im_members m
-         JOIN platform_actors a ON a.actor_id = m.actor_id
-         WHERE m.thread_id = ?
-         ORDER BY
-           CASE m.role
-             WHEN 'owner' THEN 0
-             WHEN 'admin' THEN 1
-             WHEN 'bot' THEN 2
-             ELSE 3
-           END,
-           m.joined_at ASC`,
-      )
-      .all(thread.thread_id) as unknown as (ActorRow & {
+    const batch = this.hydrateThreadSummariesBatch([thread], viewerActorId);
+    const first = batch[0];
+    if (!first) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Thread "${thread.thread_id}" could not be hydrated.`,
+      );
+    }
+    return first;
+  }
+
+  private hydrateThreadSummariesBatch(
+    threads: readonly (ThreadRow & {
+      readonly my_role?: PlatformThreadMemberRole;
+      readonly my_pinned?: number;
+      readonly my_muted?: number;
+      readonly my_last_read_seq?: number;
+    })[],
+    viewerActorId: string,
+  ): readonly PlatformThreadSummary[] {
+    if (threads.length === 0) {
+      return Object.freeze([]);
+    }
+
+    type BatchMemberRow = ActorRow & {
+      readonly thread_id: string;
       readonly role: PlatformThreadMemberRole;
       readonly pinned: number;
       readonly muted: number;
       readonly last_read_seq: number;
       readonly joined_at: string;
-    })[];
+      readonly _gatekeeper_bot_handle: string | null;
+      readonly _owner_handle: string | null;
+    };
 
-    const members: PlatformThreadMemberView[] = memberRows.map((mr) =>
-      Object.freeze({
-        ...this.mapActorRow(mr),
-        role: mr.role,
-        last_read_seq: mr.last_read_seq,
-        joined_at: mr.joined_at,
-      }),
-    );
-
-    const myMembership = memberRows.find((m) => m.actor_id === viewerActorId);
-    const myLastReadSeq = myMembership?.last_read_seq ?? 0;
-    const viewerActor = this.getActorRowById(viewerActorId);
-    const viewerHandle = viewerActor?.handle ?? "";
-
-    // Peer calculation for direct threads
-    let peerActor: PublicActorView | null = null;
-    let displayTitle = thread.title;
-    let displaySubtitle = thread.description;
-    let displayHandle: string | null = thread.handle;
-    let avatarHue = thread.avatar_hue;
-    let avatarEmoji = thread.avatar_emoji;
-
-    const isSavedMessages = thread.is_saved_messages === 1;
-    const isScreeningThread = thread.is_screening_thread === 1;
-    const screeningSession: ScreeningSessionView | null =
-      isScreeningThread && thread.screening_session_id
-        ? this.getScreeningSessionByIdInternal(thread.screening_session_id)
-        : isScreeningThread
-          ? this.getScreeningSessionByThreadIdInternal(thread.thread_id)
-          : null;
-
-    if (isSavedMessages) {
-      peerActor = null;
-      displayTitle = thread.title.trim().length > 0 ? thread.title : "我的收藏";
-      displayHandle = null;
-      displaySubtitle = "个人私密收藏夹 · 仅自己可见";
-      avatarHue = 45;
-      avatarEmoji = "⭐";
-    } else if (thread.thread_kind === "direct") {
-      const peerRow =
-        memberRows.find((m) => m.actor_id !== viewerActorId) ?? memberRows[0];
-      if (peerRow) {
-        peerActor = this.mapActorRow(peerRow);
-        displayTitle = peerActor.display_name;
-        displayHandle = peerActor.handle;
-        displaySubtitle =
-          peerActor.role_title.length > 0
-            ? peerActor.role_title
-            : `@${peerActor.handle}`;
-        avatarHue = peerActor.avatar_hue;
-        avatarEmoji = peerActor.avatar_emoji;
+    const CHUNK_SIZE = 400;
+    const membersByThread = new Map<string, BatchMemberRow[]>();
+    const unreadByThread = new Map<
+      string,
+      { readonly unread_count: number; readonly unread_mention_count: number }
+    >();
+    const pendingDecisionByThread = new Map<string, number>();
+    const lastMsgByThread = new Map<
+      string,
+      {
+        readonly message_id: string;
+        readonly seq: number;
+        readonly message_kind: PlatformMessageKind;
+        readonly body: string;
+        readonly retracted_at: string | null;
+        readonly created_at: string;
+        readonly sender_handle: string;
+        readonly sender_display_name: string;
+        readonly sender_kind: ActorKind;
       }
-    } else if (isScreeningThread && screeningSession) {
-      displaySubtitle = `${screeningSession.status_label_zh} · ${screeningSession.host.display_name} / ${screeningSession.applicant.display_name}`;
-    } else if (
-      (thread.thread_id === "thr_v15_product_showcase" ||
-        thread.thread_id === "thr_v20_weekly_digest") &&
-      thread.description.trim().length > 0
-    ) {
-      displaySubtitle = thread.description;
-    } else if (thread.thread_kind === "group") {
-      const botCount = members.filter((m) => m.kind === "bot").length;
-      displaySubtitle =
-        botCount > 0
-          ? `${String(members.length)} 位成员 · ${String(botCount)} 位 Bot`
-          : `${String(members.length)} 位成员`;
-    } else {
-      displaySubtitle = thread.handle
-        ? `@${thread.handle} · ${String(members.length)} 人订阅`
-        : `${String(members.length)} 人订阅`;
-    }
+    >();
+    const pinnedMsgByKey = new Map<
+      string,
+      {
+        readonly thread_id: string;
+        readonly message_id: string;
+        readonly seq: number;
+        readonly body: string;
+        readonly sender_handle: string;
+        readonly sender_display_name: string;
+      }
+    >();
+    const screeningBySessionId = new Map<string, ScreeningSessionView>();
+    const screeningByThreadId = new Map<string, ScreeningSessionView>();
 
-    // Unread counts (exclude messages sent by viewer)
-    const unreadRows = this.db
-      .prepare(
-        `SELECT mentions_json
-         FROM im_messages
-         WHERE thread_id = ? AND seq > ? AND sender_actor_id != ?`,
-      )
-      .all(thread.thread_id, myLastReadSeq, viewerActorId) as {
-      readonly mentions_json: string;
-    }[];
+    let resolvedViewerHandle: string | null = null;
 
-    let unreadMentionCount = 0;
-    if (viewerHandle.length > 0) {
-      for (const ur of unreadRows) {
-        const mentions = safeJsonParse<string[]>(ur.mentions_json, []);
-        if (mentions.includes(viewerHandle)) {
-          unreadMentionCount += 1;
+    for (let offset = 0; offset < threads.length; offset += CHUNK_SIZE) {
+      const chunkThreads = threads.slice(offset, offset + CHUNK_SIZE);
+      const chunkIds = chunkThreads.map((t) => t.thread_id);
+      const placeholders = chunkIds.map(() => "?").join(", ");
+
+      // Q2: Batched members + actors + owner/gatekeeper handles (zero N+1 actor lookups)
+      const memberRows = this.db
+        .prepare(
+          `SELECT m.thread_id, m.role, m.pinned, m.muted, m.last_read_seq, m.joined_at,
+                  a.*,
+                  gk.handle AS _gatekeeper_bot_handle,
+                  ow.handle AS _owner_handle
+           FROM im_members m
+           JOIN platform_actors a ON a.actor_id = m.actor_id
+           LEFT JOIN platform_actors gk ON gk.actor_id = a.gatekeeper_bot_actor_id AND gk.kind = 'bot'
+           LEFT JOIN platform_actors ow ON ow.actor_id = a.owner_actor_id
+           WHERE m.thread_id IN (${placeholders})
+           ORDER BY
+             m.thread_id ASC,
+             CASE m.role
+               WHEN 'owner' THEN 0
+               WHEN 'admin' THEN 1
+               WHEN 'bot' THEN 2
+               ELSE 3
+             END,
+             m.joined_at ASC`,
+        )
+        .all(...chunkIds) as unknown as BatchMemberRow[];
+
+      for (const mr of memberRows) {
+        let list = membersByThread.get(mr.thread_id);
+        if (!list) {
+          list = [];
+          membersByThread.set(mr.thread_id, list);
+        }
+        list.push(mr);
+        if (resolvedViewerHandle === null && mr.actor_id === viewerActorId) {
+          resolvedViewerHandle = mr.handle;
         }
       }
-    }
 
-    // Pending workspace decisions in this thread
-    const pendingDecisionCount = (
-      this.db
+      if (resolvedViewerHandle === null) {
+        resolvedViewerHandle = this.getActorRowById(viewerActorId)?.handle ?? "";
+      }
+      const viewerMentionNeedle =
+        resolvedViewerHandle.length > 0
+          ? JSON.stringify(resolvedViewerHandle)
+          : "";
+
+      // Q3: Batched unread & mention counts grouped by thread_id (excluding retracted and bilaterally blocked senders)
+      const unreadAggRows = this.db
         .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM workspace_tasks
-           WHERE thread_id = ? AND needs_user_decision = 1`,
+          `SELECT msg.thread_id,
+                  COUNT(*) AS unread_count,
+                  SUM(CASE WHEN ? != '' AND INSTR(msg.mentions_json, ?) > 0 THEN 1 ELSE 0 END) AS unread_mention_count
+           FROM im_messages msg
+           LEFT JOIN im_members mym ON mym.thread_id = msg.thread_id AND mym.actor_id = ?
+           WHERE msg.thread_id IN (${placeholders})
+             AND msg.seq > COALESCE(mym.last_read_seq, 0)
+             AND msg.sender_actor_id != ?
+             AND msg.retracted_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM bc_actor_blocks blk
+               WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = msg.sender_actor_id)
+                  OR (blk.blocker_actor_id = msg.sender_actor_id AND blk.blocked_actor_id = ?)
+             )
+           GROUP BY msg.thread_id`,
         )
-        .get(thread.thread_id) as { readonly cnt: number }
-    ).cnt;
-
-    // Last message preview
-    const lastMsgRow = this.db
-      .prepare(
-        `SELECT m.message_id, m.seq, m.message_kind, m.body, m.retracted_at, m.created_at,
-                a.handle AS sender_handle, a.display_name AS sender_display_name,
-                a.kind AS sender_kind
-         FROM im_messages m
-         JOIN platform_actors a ON a.actor_id = m.sender_actor_id
-         WHERE m.thread_id = ?
-         ORDER BY m.seq DESC
-         LIMIT 1`,
-      )
-      .get(thread.thread_id) as
-      | {
-          readonly message_id: string;
-          readonly seq: number;
-          readonly message_kind: PlatformMessageKind;
-          readonly body: string;
-          readonly retracted_at: string | null;
-          readonly created_at: string;
-          readonly sender_handle: string;
-          readonly sender_display_name: string;
-          readonly sender_kind: ActorKind;
-        }
-      | undefined;
-
-    const lastMessage: PlatformLastMessagePreview | null = lastMsgRow
-      ? Object.freeze({
-          message_id: lastMsgRow.message_id,
-          seq: lastMsgRow.seq,
-          sender_handle: lastMsgRow.sender_handle,
-          sender_display_name: lastMsgRow.sender_display_name,
-          sender_kind: lastMsgRow.sender_kind,
-          message_kind: lastMsgRow.message_kind,
-          body: lastMsgRow.retracted_at
-            ? "一条消息已撤回"
-            : truncatePreview(lastMsgRow.body, 120),
-          created_at: lastMsgRow.created_at,
-        })
-      : null;
-
-    // Pinned message preview (only when message exists in thread and is not retracted)
-    let pinnedMessage: PlatformReplyPreview | null = null;
-    if (thread.pinned_message_id) {
-      const pinnedRow = this.db
-        .prepare(
-          `SELECT m.message_id, m.seq, m.body, a.handle AS sender_handle, a.display_name AS sender_display_name
-           FROM im_messages m
-           JOIN platform_actors a ON a.actor_id = m.sender_actor_id
-           WHERE m.message_id = ? AND m.thread_id = ? AND m.retracted_at IS NULL`,
-        )
-        .get(thread.pinned_message_id, thread.thread_id) as
-        | {
-            readonly message_id: string;
-            readonly seq: number;
-            readonly body: string;
-            readonly sender_handle: string;
-            readonly sender_display_name: string;
-          }
-        | undefined;
-      if (pinnedRow) {
-        pinnedMessage = Object.freeze({
-          message_id: pinnedRow.message_id,
-          seq: pinnedRow.seq,
-          sender_handle: pinnedRow.sender_handle,
-          sender_display_name: pinnedRow.sender_display_name,
-          body_preview: truncatePreview(pinnedRow.body, 120),
+        .all(
+          resolvedViewerHandle,
+          viewerMentionNeedle,
+          viewerActorId,
+          ...chunkIds,
+          viewerActorId,
+          viewerActorId,
+          viewerActorId,
+        ) as {
+        readonly thread_id: string;
+        readonly unread_count: number;
+        readonly unread_mention_count: number | null;
+      }[];
+      for (const ur of unreadAggRows) {
+        unreadByThread.set(ur.thread_id, {
+          unread_count: Number(ur.unread_count ?? 0),
+          unread_mention_count: Number(ur.unread_mention_count ?? 0),
         });
       }
+
+      // Q4: Batched pending workspace task decision counts grouped by thread_id
+      const decisionRows = this.db
+        .prepare(
+          `SELECT thread_id, COUNT(*) AS cnt
+           FROM workspace_tasks
+           WHERE thread_id IN (${placeholders}) AND needs_user_decision = 1
+           GROUP BY thread_id`,
+        )
+        .all(...chunkIds) as {
+        readonly thread_id: string;
+        readonly cnt: number;
+      }[];
+      for (const dr of decisionRows) {
+        pendingDecisionByThread.set(dr.thread_id, Number(dr.cnt ?? 0));
+      }
+
+      // Q5: Batched latest message per thread via covering (thread_id, seq) MAX index join (excluding bilaterally blocked senders)
+      const lastRows = this.db
+        .prepare(
+          `SELECT m.thread_id, m.message_id, m.seq, m.message_kind, m.body,
+                  m.retracted_at, m.created_at,
+                  a.handle AS sender_handle, a.display_name AS sender_display_name,
+                  a.kind AS sender_kind
+           FROM (
+             SELECT thread_id, MAX(seq) AS max_seq
+             FROM im_messages
+             WHERE thread_id IN (${placeholders})
+               AND NOT EXISTS (
+                 SELECT 1 FROM bc_actor_blocks blk
+                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = im_messages.sender_actor_id)
+                    OR (blk.blocker_actor_id = im_messages.sender_actor_id AND blk.blocked_actor_id = ?)
+               )
+             GROUP BY thread_id
+           ) lm
+           JOIN im_messages m ON m.thread_id = lm.thread_id AND m.seq = lm.max_seq
+           JOIN platform_actors a ON a.actor_id = m.sender_actor_id`,
+        )
+        .all(...chunkIds, viewerActorId, viewerActorId) as {
+        readonly thread_id: string;
+        readonly message_id: string;
+        readonly seq: number;
+        readonly message_kind: PlatformMessageKind;
+        readonly body: string;
+        readonly retracted_at: string | null;
+        readonly created_at: string;
+        readonly sender_handle: string;
+        readonly sender_display_name: string;
+        readonly sender_kind: ActorKind;
+      }[];
+      for (const lr of lastRows) {
+        lastMsgByThread.set(lr.thread_id, lr);
+      }
+
+      // Q6a (conditional): Batched pinned messages only when at least one thread has a pinned message
+      const pinnedIds = Array.from(
+        new Set(
+          chunkThreads
+            .map((t) => t.pinned_message_id)
+            .filter((id): id is string => typeof id === "string" && id.length > 0),
+        ),
+      );
+      if (pinnedIds.length > 0) {
+        const pinnedPh = pinnedIds.map(() => "?").join(", ");
+        const pinnedRows = this.db
+          .prepare(
+            `SELECT m.thread_id, m.message_id, m.seq, m.body,
+                    a.handle AS sender_handle, a.display_name AS sender_display_name
+             FROM im_messages m
+             JOIN platform_actors a ON a.actor_id = m.sender_actor_id
+             WHERE m.message_id IN (${pinnedPh})
+               AND m.retracted_at IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM bc_actor_blocks blk
+                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = m.sender_actor_id)
+                    OR (blk.blocker_actor_id = m.sender_actor_id AND blk.blocked_actor_id = ?)
+               )`,
+          )
+          .all(...pinnedIds, viewerActorId, viewerActorId) as {
+          readonly thread_id: string;
+          readonly message_id: string;
+          readonly seq: number;
+          readonly body: string;
+          readonly sender_handle: string;
+          readonly sender_display_name: string;
+        }[];
+        for (const pr of pinnedRows) {
+          pinnedMsgByKey.set(`${pr.thread_id}::${pr.message_id}`, pr);
+        }
+      }
+
+      // Q6b (conditional): Batched screening sessions only when at least one screening thread is present
+      const screeningThreads = chunkThreads.filter(
+        (t) => t.is_screening_thread === 1,
+      );
+      if (screeningThreads.length > 0) {
+        const scrSessionIds = Array.from(
+          new Set(
+            screeningThreads
+              .map((t) => t.screening_session_id)
+              .filter((id): id is string => typeof id === "string" && id.length > 0),
+          ),
+        );
+        const scrThreadIds = screeningThreads
+          .filter((t) => !t.screening_session_id)
+          .map((t) => t.thread_id);
+        const scrRows: ScreeningSessionRow[] = [];
+        if (scrSessionIds.length > 0) {
+          const ph = scrSessionIds.map(() => "?").join(", ");
+          scrRows.push(
+            ...(this.db
+              .prepare(
+                `SELECT * FROM screening_sessions WHERE session_id IN (${ph})`,
+              )
+              .all(...scrSessionIds) as unknown as ScreeningSessionRow[]),
+          );
+        }
+        if (scrThreadIds.length > 0) {
+          const ph = scrThreadIds.map(() => "?").join(", ");
+          scrRows.push(
+            ...(this.db
+              .prepare(
+                `SELECT * FROM screening_sessions
+                 WHERE thread_id IN (${ph})
+                 ORDER BY created_at DESC`,
+              )
+              .all(...scrThreadIds) as unknown as ScreeningSessionRow[]),
+          );
+        }
+        if (scrRows.length > 0) {
+          const neededActorIds = new Set<string>();
+          const neededPostIds = new Set<string>();
+          for (const sr of scrRows) {
+            neededActorIds.add(sr.host_actor_id);
+            neededActorIds.add(sr.applicant_actor_id);
+            neededActorIds.add(sr.assistant_bot_actor_id);
+            if (sr.source_post_id) {
+              neededPostIds.add(sr.source_post_id);
+            }
+          }
+          const actorViewMap = new Map<string, PublicActorView>();
+          if (neededActorIds.size > 0) {
+            const aIds = Array.from(neededActorIds);
+            const aPh = aIds.map(() => "?").join(", ");
+            const aRows = this.db
+              .prepare(
+                `SELECT a.*,
+                        gk.handle AS _gatekeeper_bot_handle,
+                        ow.handle AS _owner_handle
+                 FROM platform_actors a
+                 LEFT JOIN platform_actors gk ON gk.actor_id = a.gatekeeper_bot_actor_id AND gk.kind = 'bot'
+                 LEFT JOIN platform_actors ow ON ow.actor_id = a.owner_actor_id
+                 WHERE a.actor_id IN (${aPh})`,
+              )
+              .all(...aIds) as unknown as (ActorRow & {
+              readonly _gatekeeper_bot_handle: string | null;
+              readonly _owner_handle: string | null;
+            })[];
+            for (const ar of aRows) {
+              actorViewMap.set(
+                ar.actor_id,
+                mapActorRowToPublic(
+                  ar,
+                  ar._gatekeeper_bot_handle ?? null,
+                  ar._owner_handle ?? null,
+                ),
+              );
+            }
+          }
+          const postTitleMap = new Map<string, string>();
+          if (neededPostIds.size > 0) {
+            const pIds = Array.from(neededPostIds);
+            const pPh = pIds.map(() => "?").join(", ");
+            const pRows = this.db
+              .prepare(
+                `SELECT post_id, title, body FROM social_posts WHERE post_id IN (${pPh})`,
+              )
+              .all(...pIds) as {
+              readonly post_id: string;
+              readonly title: string;
+              readonly body: string;
+            }[];
+            for (const pr of pRows) {
+              postTitleMap.set(
+                pr.post_id,
+                pr.title.trim().length > 0
+                  ? pr.title.trim()
+                  : truncatePreview(pr.body, 60),
+              );
+            }
+          }
+          for (const sr of scrRows) {
+            const host = actorViewMap.get(sr.host_actor_id);
+            const applicant = actorViewMap.get(sr.applicant_actor_id);
+            const assistantBot = actorViewMap.get(sr.assistant_bot_actor_id);
+            if (!host || !applicant || !assistantBot) {
+              continue;
+            }
+            const highlights = safeJsonParse<string[]>(
+              sr.qa_highlights_json,
+              [],
+            ).filter(
+              (item): item is string =>
+                typeof item === "string" && item.trim().length > 0,
+            );
+            const view: ScreeningSessionView = Object.freeze({
+              session_id: sr.session_id,
+              source_kind: sr.source_kind,
+              source_post_id: sr.source_post_id,
+              source_post_title: sr.source_post_id
+                ? (postTitleMap.get(sr.source_post_id) ?? null)
+                : null,
+              thread_id: sr.thread_id,
+              host,
+              applicant,
+              assistant_bot: assistantBot,
+              title: sr.title,
+              criteria_summary: sr.criteria_summary,
+              reject_rules: sr.reject_rules,
+              questions_to_ask: sr.questions_to_ask,
+              status: sr.status,
+              status_label_zh:
+                sr.status_label_zh || SCREENING_STATUS_LABELS[sr.status],
+              match_score: sr.match_score,
+              applicant_summary: sr.applicant_summary,
+              reason_summary: sr.reason_summary,
+              qa_highlights: Object.freeze(highlights),
+              handed_off_at: sr.handed_off_at,
+              created_at: sr.created_at,
+              updated_at: sr.updated_at,
+            });
+            screeningBySessionId.set(sr.session_id, view);
+            if (!screeningByThreadId.has(sr.thread_id)) {
+              screeningByThreadId.set(sr.thread_id, view);
+            }
+          }
+        }
+      }
     }
 
-    const groupOwnerHandle =
-      thread.thread_kind === "group"
-        ? (members.find((m) => m.role === "owner")?.handle ?? null)
+    const out: PlatformThreadSummary[] = [];
+    for (const thread of threads) {
+      const memberRows = membersByThread.get(thread.thread_id) ?? [];
+      const members: PlatformThreadMemberView[] = memberRows.map((mr) =>
+        Object.freeze({
+          ...mapActorRowToPublic(
+            mr,
+            mr._gatekeeper_bot_handle ?? null,
+            mr._owner_handle ?? null,
+          ),
+          role: mr.role,
+          last_read_seq: mr.last_read_seq,
+          joined_at: mr.joined_at,
+        }),
+      );
+
+      const myMembership = memberRows.find((m) => m.actor_id === viewerActorId);
+      const myPinned = thread.my_pinned ?? myMembership?.pinned ?? 0;
+      const myMuted = thread.my_muted ?? myMembership?.muted ?? 0;
+
+      let peerActor: PublicActorView | null = null;
+      let displayTitle = thread.title;
+      let displaySubtitle = thread.description;
+      let displayHandle: string | null = thread.handle;
+      let avatarHue = thread.avatar_hue;
+      let avatarEmoji = thread.avatar_emoji;
+
+      const isSavedMessages = thread.is_saved_messages === 1;
+      const isScreeningThread = thread.is_screening_thread === 1;
+      const screeningSession: ScreeningSessionView | null =
+        isScreeningThread && thread.screening_session_id
+          ? (screeningBySessionId.get(thread.screening_session_id) ?? null)
+          : isScreeningThread
+            ? (screeningByThreadId.get(thread.thread_id) ?? null)
+            : null;
+
+      if (isSavedMessages) {
+        peerActor = null;
+        displayTitle =
+          thread.title.trim().length > 0 ? thread.title : "我的收藏";
+        displayHandle = null;
+        displaySubtitle = "个人私密收藏夹 · 仅自己可见";
+        avatarHue = 45;
+        avatarEmoji = "⭐";
+      } else if (thread.thread_kind === "direct") {
+        const peerRow =
+          memberRows.find((m) => m.actor_id !== viewerActorId) ?? memberRows[0];
+        if (peerRow) {
+          peerActor = mapActorRowToPublic(
+            peerRow,
+            peerRow._gatekeeper_bot_handle ?? null,
+            peerRow._owner_handle ?? null,
+          );
+          displayTitle = peerActor.display_name;
+          displayHandle = peerActor.handle;
+          displaySubtitle =
+            peerActor.role_title.length > 0
+              ? peerActor.role_title
+              : `@${peerActor.handle}`;
+          avatarHue = peerActor.avatar_hue;
+          avatarEmoji = peerActor.avatar_emoji;
+        }
+      } else if (isScreeningThread && screeningSession) {
+        displaySubtitle = `${screeningSession.status_label_zh} · ${screeningSession.host.display_name} / ${screeningSession.applicant.display_name}`;
+      } else if (
+        (thread.thread_id === "thr_v15_product_showcase" ||
+          thread.thread_id === "thr_v20_weekly_digest") &&
+        thread.description.trim().length > 0
+      ) {
+        displaySubtitle = thread.description;
+      } else if (thread.thread_kind === "group") {
+        const botCount = members.filter((m) => m.kind === "bot").length;
+        displaySubtitle =
+          botCount > 0
+            ? `${String(members.length)} 位成员 · ${String(botCount)} 位 Bot`
+            : `${String(members.length)} 位成员`;
+      } else {
+        displaySubtitle = thread.handle
+          ? `@${thread.handle} · ${String(members.length)} 人订阅`
+          : `${String(members.length)} 人订阅`;
+      }
+
+      const unreadStats = unreadByThread.get(thread.thread_id);
+      const pendingDecisionCount =
+        pendingDecisionByThread.get(thread.thread_id) ?? 0;
+
+      const lastMsgRow = lastMsgByThread.get(thread.thread_id);
+      const lastMessage: PlatformLastMessagePreview | null = lastMsgRow
+        ? Object.freeze({
+            message_id: lastMsgRow.message_id,
+            seq: lastMsgRow.seq,
+            sender_handle: lastMsgRow.sender_handle,
+            sender_display_name: lastMsgRow.sender_display_name,
+            sender_kind: lastMsgRow.sender_kind,
+            message_kind: lastMsgRow.message_kind,
+            body: lastMsgRow.retracted_at
+              ? "一条消息已撤回"
+              : truncatePreview(lastMsgRow.body, 120),
+            created_at: lastMsgRow.created_at,
+          })
         : null;
 
-    return Object.freeze({
-      thread_id: thread.thread_id,
-      thread_kind: thread.thread_kind,
-      handle: displayHandle,
-      title: displayTitle,
-      subtitle: displaySubtitle,
-      description: thread.description,
-      avatar_hue: avatarHue,
-      avatar_emoji: avatarEmoji,
-      workspace_label: thread.workspace_label,
-      source_project_dir: thread.source_project_dir ?? null,
-      is_public: thread.is_public === 1,
-      is_saved_messages: isSavedMessages,
-      is_screening_thread: isScreeningThread,
-      screening_session: screeningSession,
-      pinned_message: pinnedMessage,
-      authority_owner_handle: groupOwnerHandle,
-      shared_bot_policy:
-        thread.thread_kind === "group" ? "group_draft_owner_approve" : null,
-      bot_mode: thread.bot_mode === "mention_only" ? "mention_only" : "smart",
-      collab_mode: thread.collab_mode === "auto_review" ? "auto_review" : "off",
-      reviewer_bot_handle: thread.reviewer_bot_handle ?? null,
-      peer_actor: peerActor,
-      member_count: members.length,
-      members: Object.freeze(members),
-      unread_count: unreadRows.length,
-      unread_mention_count: unreadMentionCount,
-      pinned: (myMembership?.pinned ?? 0) === 1,
-      muted: (myMembership?.muted ?? 0) === 1,
-      pending_decision_count: pendingDecisionCount,
-      last_message: lastMessage,
-      last_message_at: thread.last_message_at,
-      created_at: thread.created_at,
-    });
+      let pinnedMessage: PlatformReplyPreview | null = null;
+      if (thread.pinned_message_id) {
+        const pinnedRow = pinnedMsgByKey.get(
+          `${thread.thread_id}::${thread.pinned_message_id}`,
+        );
+        if (pinnedRow) {
+          pinnedMessage = Object.freeze({
+            message_id: pinnedRow.message_id,
+            seq: pinnedRow.seq,
+            sender_handle: pinnedRow.sender_handle,
+            sender_display_name: pinnedRow.sender_display_name,
+            body_preview: truncatePreview(pinnedRow.body, 120),
+          });
+        }
+      }
+
+      const groupOwnerHandle =
+        thread.thread_kind === "group"
+          ? (members.find((m) => m.role === "owner")?.handle ?? null)
+          : null;
+
+      out.push(
+        Object.freeze({
+          thread_id: thread.thread_id,
+          thread_kind: thread.thread_kind,
+          handle: displayHandle,
+          title: displayTitle,
+          subtitle: displaySubtitle,
+          description: thread.description,
+          avatar_hue: avatarHue,
+          avatar_emoji: avatarEmoji,
+          workspace_label: thread.workspace_label,
+          source_project_dir: thread.source_project_dir ?? null,
+          is_public: thread.is_public === 1,
+          is_saved_messages: isSavedMessages,
+          is_screening_thread: isScreeningThread,
+          screening_session: screeningSession,
+          pinned_message: pinnedMessage,
+          authority_owner_handle: groupOwnerHandle,
+          shared_bot_policy:
+            thread.thread_kind === "group" ? "group_draft_owner_approve" : null,
+          bot_mode: thread.bot_mode === "mention_only" ? "mention_only" : "smart",
+          collab_mode:
+            thread.collab_mode === "auto_review" ? "auto_review" : "off",
+          reviewer_bot_handle: thread.reviewer_bot_handle ?? null,
+          peer_actor: peerActor,
+          member_count: members.length,
+          members: Object.freeze(members),
+          unread_count: unreadStats?.unread_count ?? 0,
+          unread_mention_count: unreadStats?.unread_mention_count ?? 0,
+          pinned: myPinned === 1,
+          muted: myMuted === 1,
+          pending_decision_count: pendingDecisionCount,
+          last_message: lastMessage,
+          last_message_at: thread.last_message_at,
+          created_at: thread.created_at,
+        }),
+      );
+    }
+
+    return Object.freeze(out);
   }
 
   ensureSavedMessagesThread(actorId: string): PlatformThreadSummary {
@@ -5528,27 +7628,55 @@ export class PlatformStore {
     });
   }
 
+  private ensureSavedAndGuideThreadsExistLightweight(actorId: string): void {
+    const savedPairKey = `saved::${actorId}`;
+    if (this.cleanWorkspaceBootstrap) {
+      const exists = this.prepareStmt(
+        "SELECT 1 FROM im_threads WHERE direct_pair_key = ?",
+      ).get(savedPairKey);
+      if (!exists) {
+        this.ensureSavedMessagesThread(actorId);
+      }
+      return;
+    }
+
+    const guideBot = this.ensureGuideBotRow();
+    const guidePairKey = buildDirectPairKey(actorId, guideBot.actor_id);
+    const existingRows = this.prepareStmt(
+      "SELECT direct_pair_key FROM im_threads WHERE direct_pair_key IN (?, ?)",
+    ).all(savedPairKey, guidePairKey) as { readonly direct_pair_key: string }[];
+    const existingKeys = new Set(existingRows.map((r) => r.direct_pair_key));
+    if (!existingKeys.has(savedPairKey)) {
+      this.ensureSavedMessagesThread(actorId);
+    }
+    if (!existingKeys.has(guidePairKey)) {
+      this.ensureGuideOnboardingThread(actorId);
+    }
+  }
+
   listThreadsForActor(actorId: string): readonly PlatformThreadSummary[] {
     const actor = this.getActorRowById(actorId);
     if (actor && actor.kind === "human") {
-      this.ensureSavedMessagesThread(actor.actor_id);
-      if (!this.cleanWorkspaceBootstrap) {
-        this.ensureGuideOnboardingThread(actor.actor_id);
-      }
+      this.ensureSavedAndGuideThreadsExistLightweight(actor.actor_id);
     }
-    const rows = this.db
-      .prepare(
-        `SELECT t.*
-         FROM im_threads t
-         JOIN im_members m ON m.thread_id = t.thread_id
-         WHERE m.actor_id = ?
-         ORDER BY m.pinned DESC, t.last_message_at DESC, t.thread_id ASC`,
-      )
-      .all(actorId) as unknown as ThreadRow[];
+    const rows = this.prepareStmt(
+      `SELECT t.*,
+              m.role AS my_role,
+              m.pinned AS my_pinned,
+              m.muted AS my_muted,
+              m.last_read_seq AS my_last_read_seq
+       FROM im_threads t
+       JOIN im_members m ON m.thread_id = t.thread_id
+       WHERE m.actor_id = ?
+       ORDER BY m.pinned DESC, t.last_message_at DESC, t.thread_id ASC`,
+    ).all(actorId) as unknown as (ThreadRow & {
+      readonly my_role: PlatformThreadMemberRole;
+      readonly my_pinned: number;
+      readonly my_muted: number;
+      readonly my_last_read_seq: number;
+    })[];
 
-    return Object.freeze(
-      rows.map((row) => this.hydrateThreadSummary(row, actorId)),
-    );
+    return this.hydrateThreadSummariesBatch(rows, actorId);
   }
 
   getThreadSummaryForActor(
@@ -5576,6 +7704,7 @@ export class PlatformStore {
         "Cannot create a 1v1 direct chat with yourself.",
       );
     }
+    this.assertNotBlockedEitherDirection(initiator.actor_id, target.actor_id);
 
     const pairKey = buildDirectPairKey(initiator.actor_id, target.actor_id);
     const existing = this.db
@@ -6305,10 +8434,11 @@ export class PlatformStore {
     }
 
     let forwardedPost: PlatformForwardedPostPreview | null = null;
+    let forwardedPostDeleted = false;
     if (row.forwarded_post_id) {
       const post = this.db
         .prepare(
-          `SELECT p.post_id, p.title, p.body, p.tags_json, p.artifact_json,
+          `SELECT p.post_id, p.author_actor_id, p.channel_thread_id, p.title, p.body, p.tags_json, p.artifact_json,
                   p.sanitized_template_id,
                   a.handle AS author_handle, a.display_name AS author_display_name,
                   a.kind AS author_kind, t.title AS channel_title
@@ -6320,6 +8450,8 @@ export class PlatformStore {
         .get(row.forwarded_post_id) as
         | {
             readonly post_id: string;
+            readonly author_actor_id: string;
+            readonly channel_thread_id: string | null;
             readonly title: string;
             readonly body: string;
             readonly tags_json: string;
@@ -6331,36 +8463,62 @@ export class PlatformStore {
             readonly channel_title: string | null;
           }
         | undefined;
-      if (post) {
-        const reusableTemplate = post.sanitized_template_id
-          ? this.getPublicReusableTemplateSummaryOrNull(
-              post.sanitized_template_id,
-            )
-          : null;
-        forwardedPost = Object.freeze({
-          post_id: post.post_id,
-          title: post.title,
-          body_preview: truncatePreview(post.body, 220),
-          author_handle: post.author_handle,
-          author_display_name: post.author_display_name,
-          author_kind: post.author_kind,
-          channel_title: post.channel_title,
-          tags: Object.freeze(safeJsonParse<string[]>(post.tags_json, [])),
-          artifact: safeJsonParse<PlatformPostArtifact | null>(
-            post.artifact_json,
-            null,
-          ),
-          reusable_template: reusableTemplate,
-        });
+      if (
+        !post ||
+        this.governance.isTargetModeratedRemoved("post", post.post_id)
+      ) {
+        forwardedPostDeleted = true;
+      } else {
+        const viewerAllowedPost =
+          !viewerActorId ||
+          (!this.isBlockedEitherDirection(viewerActorId, post.author_actor_id) &&
+            this.canViewerAccessSocialPostChannel(
+              post.channel_thread_id,
+              viewerActorId,
+            ) &&
+            !this.distribution.isPostStewardFilteredForViewer(
+              post.post_id,
+              post.author_actor_id,
+              viewerActorId,
+            ));
+        if (viewerAllowedPost) {
+          const reusableTemplate = post.sanitized_template_id
+            ? this.getPublicReusableTemplateSummaryOrNull(
+                post.sanitized_template_id,
+              )
+            : null;
+          forwardedPost = Object.freeze({
+            post_id: post.post_id,
+            title: post.title,
+            body_preview: truncatePreview(post.body, 220),
+            author_handle: post.author_handle,
+            author_display_name: post.author_display_name,
+            author_kind: post.author_kind,
+            channel_title: post.channel_title,
+            tags: Object.freeze(safeJsonParse<string[]>(post.tags_json, [])),
+            artifact: safeJsonParse<PlatformPostArtifact | null>(
+              post.artifact_json,
+              null,
+            ),
+            reusable_template: reusableTemplate,
+          });
+        }
       }
+    } else if (
+      row.message_kind === "forward" &&
+      !row.forwarded_message_id &&
+      !row.retracted_at
+    ) {
+      forwardedPostDeleted = true;
     }
 
     let forwardedMessage: PlatformForwardedMessagePreview | null = null;
     if (row.forwarded_message_id) {
       const srcMsg = this.db
         .prepare(
-          `SELECT m.message_id, m.body, m.retracted_at, a.handle AS sender_handle, a.display_name AS sender_display_name,
-                  t.title AS thread_title
+          `SELECT m.message_id, m.thread_id, m.sender_actor_id, m.body, m.retracted_at,
+                  a.handle AS sender_handle, a.display_name AS sender_display_name,
+                  t.title AS thread_title, t.thread_kind, t.is_public
            FROM im_messages m
            JOIN platform_actors a ON a.actor_id = m.sender_actor_id
            JOIN im_threads t ON t.thread_id = m.thread_id
@@ -6369,23 +8527,38 @@ export class PlatformStore {
         .get(row.forwarded_message_id) as
         | {
             readonly message_id: string;
+            readonly thread_id: string;
+            readonly sender_actor_id: string;
             readonly body: string;
             readonly retracted_at: string | null;
             readonly sender_handle: string;
             readonly sender_display_name: string;
             readonly thread_title: string;
+            readonly thread_kind: PlatformThreadKind;
+            readonly is_public: number;
           }
         | undefined;
       if (srcMsg) {
-        forwardedMessage = Object.freeze({
-          message_id: srcMsg.message_id,
-          sender_handle: srcMsg.sender_handle,
-          sender_display_name: srcMsg.sender_display_name,
-          body_preview: srcMsg.retracted_at
-            ? "一条消息已撤回"
-            : truncatePreview(srcMsg.body, 140),
-          thread_title: srcMsg.thread_title || "私聊会话",
-        });
+        const viewerAllowedSrcMsg =
+          !viewerActorId ||
+          (!this.isBlockedEitherDirection(
+            viewerActorId,
+            srcMsg.sender_actor_id,
+          ) &&
+            (srcMsg.thread_id === row.thread_id ||
+              (srcMsg.thread_kind === "channel" && srcMsg.is_public === 1) ||
+              this.getMemberRow(srcMsg.thread_id, viewerActorId) !== null));
+        if (viewerAllowedSrcMsg) {
+          forwardedMessage = Object.freeze({
+            message_id: srcMsg.message_id,
+            sender_handle: srcMsg.sender_handle,
+            sender_display_name: srcMsg.sender_display_name,
+            body_preview: srcMsg.retracted_at
+              ? "一条消息已撤回"
+              : truncatePreview(srcMsg.body, 140),
+            thread_title: srcMsg.thread_title || "私聊会话",
+          });
+        }
       }
     }
 
@@ -6400,7 +8573,16 @@ export class PlatformStore {
       readonly handle: string;
     }[];
 
-    const taskCard = row.task_id ? this.getWorkspaceTaskOrNull(row.task_id) : null;
+    let taskCard = row.task_id ? this.getWorkspaceTaskOrNull(row.task_id) : null;
+    if (
+      taskCard &&
+      viewerActorId &&
+      taskCard.requested_by.actor_id !== viewerActorId &&
+      taskCard.assigned_bot.actor_id !== viewerActorId &&
+      this.getMemberRow(row.thread_id, viewerActorId) === null
+    ) {
+      taskCard = this.redactTaskForPublicChannelViewer(taskCard);
+    }
 
     return Object.freeze({
       message_id: row.message_id,
@@ -6412,6 +8594,7 @@ export class PlatformStore {
       sender,
       reply_to: replyTo,
       forwarded_post: forwardedPost,
+      ...(forwardedPostDeleted ? { forwarded_post_deleted: true } : {}),
       forwarded_message: forwardedMessage,
       mentions: Object.freeze(safeJsonParse<string[]>(row.mentions_json, [])),
       commands: Object.freeze(
@@ -6511,20 +8694,28 @@ export class PlatformStore {
         nowIso,
       );
 
-    this.db
-      .prepare(
-        "UPDATE im_threads SET last_message_at = ?, updated_at = ? WHERE thread_id = ?",
-      )
-      .run(nowIso, nowIso, params.threadId);
+    this.prepareStmt(
+      "UPDATE im_threads SET last_message_at = ?, updated_at = ? WHERE thread_id = ?",
+    ).run(nowIso, nowIso, params.threadId);
 
     // Sender has implicitly read up to their own sent message
-    this.db
-      .prepare(
-        `UPDATE im_members
-         SET last_read_seq = CASE WHEN last_read_seq < ? THEN ? ELSE last_read_seq END
-         WHERE thread_id = ? AND actor_id = ?`,
-      )
-      .run(nextSeq, nextSeq, params.threadId, params.senderActorId);
+    this.prepareStmt(
+      `UPDATE im_members
+       SET last_read_seq = CASE WHEN last_read_seq < ? THEN ? ELSE last_read_seq END
+       WHERE thread_id = ? AND actor_id = ?`,
+    ).run(nextSeq, nextSeq, params.threadId, params.senderActorId);
+
+    const effectiveStreamingState: PlatformStreamingState =
+      params.streamingState ?? "final";
+    if (effectiveStreamingState === "final") {
+      this.syncMessageFtsIndex({
+        messageId,
+        threadId: params.threadId,
+        body: params.body,
+        attachmentsJson: JSON.stringify(attachments),
+        streamingState: effectiveStreamingState,
+      });
+    }
 
     const insertedRow = this.db
       .prepare("SELECT * FROM im_messages WHERE message_id = ?")
@@ -6546,6 +8737,7 @@ export class PlatformStore {
     readonly thread: PlatformThreadSummary;
     readonly messages: readonly PlatformMessageView[];
     readonly tasks: readonly WorkspaceTaskView[];
+    readonly has_older: boolean;
   } {
     const { thread } = this.requireThreadMembership(
       params.threadId,
@@ -6554,8 +8746,19 @@ export class PlatformStore {
     );
 
     const limit = Math.min(Math.max(params.limit ?? 120, 1), 300);
-    const clauses: string[] = ["thread_id = ?"];
-    const args: SQLInputValue[] = [params.threadId];
+    const clauses: string[] = [
+      "thread_id = ?",
+      `NOT EXISTS (
+        SELECT 1 FROM bc_actor_blocks blk
+        WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = sender_actor_id)
+           OR (blk.blocker_actor_id = sender_actor_id AND blk.blocked_actor_id = ?)
+      )`,
+    ];
+    const args: SQLInputValue[] = [
+      params.threadId,
+      params.viewerActorId,
+      params.viewerActorId,
+    ];
 
     if (params.afterSeq !== undefined) {
       clauses.push("seq > ?");
@@ -6566,27 +8769,85 @@ export class PlatformStore {
       args.push(params.beforeSeq);
     }
 
-    const useBackwardScrollPage =
-      params.beforeSeq !== undefined && params.afterSeq === undefined;
+    // Default (no afterSeq & no beforeSeq) AND backward scroll (beforeSeq only) fetch the newest `limit` messages
+    const useLatestOrBackwardPage = params.afterSeq === undefined;
+    const fetchLimit = useLatestOrBackwardPage ? limit + 1 : limit;
     const rawRows = this.db
       .prepare(
         `SELECT * FROM im_messages
          WHERE ${clauses.join(" AND ")}
-         ORDER BY seq ${useBackwardScrollPage ? "DESC" : "ASC"}
+         ORDER BY seq ${useLatestOrBackwardPage ? "DESC" : "ASC"}
          LIMIT ?`,
       )
-      .all(...args, limit) as unknown as MessageRow[];
-    const rows = useBackwardScrollPage ? [...rawRows].reverse() : rawRows;
+      .all(...args, fetchLimit) as unknown as MessageRow[];
+
+    let hasOlder = false;
+    let rows: MessageRow[];
+    if (useLatestOrBackwardPage) {
+      hasOlder = rawRows.length > limit;
+      rows = rawRows.slice(0, limit).reverse();
+    } else {
+      rows = rawRows;
+      const firstSeq = rows[0]?.seq;
+      if (firstSeq !== undefined) {
+        hasOlder =
+          this.prepareStmt(
+            `SELECT 1 FROM im_messages
+             WHERE thread_id = ? AND seq < ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM bc_actor_blocks blk
+                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = sender_actor_id)
+                    OR (blk.blocker_actor_id = sender_actor_id AND blk.blocked_actor_id = ?)
+               )
+             LIMIT 1`,
+          ).get(
+            params.threadId,
+            firstSeq,
+            params.viewerActorId,
+            params.viewerActorId,
+          ) !== undefined;
+      } else if (params.afterSeq !== undefined && params.afterSeq > 0) {
+        hasOlder =
+          this.prepareStmt(
+            `SELECT 1 FROM im_messages
+             WHERE thread_id = ? AND seq <= ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM bc_actor_blocks blk
+                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = sender_actor_id)
+                    OR (blk.blocker_actor_id = sender_actor_id AND blk.blocked_actor_id = ?)
+               )
+             LIMIT 1`,
+          ).get(
+            params.threadId,
+            params.afterSeq,
+            params.viewerActorId,
+            params.viewerActorId,
+          ) !== undefined;
+      }
+    }
 
     const messages = rows.map((row) =>
       this.hydrateMessageRow(row, params.viewerActorId),
     );
-    const tasks = this.listWorkspaceTasks({ threadId: params.threadId });
+    const isThreadMember =
+      this.getMemberRow(params.threadId, params.viewerActorId) !== null;
+    const rawTasks = this.listWorkspaceTasks({ threadId: params.threadId });
+    const tasks = isThreadMember
+      ? rawTasks
+      : Object.freeze(
+          rawTasks.map((t) =>
+            t.requested_by.actor_id === params.viewerActorId ||
+            t.assigned_bot.actor_id === params.viewerActorId
+              ? t
+              : this.redactTaskForPublicChannelViewer(t),
+          ),
+        );
 
     return Object.freeze({
       thread: this.hydrateThreadSummary(thread, params.viewerActorId),
       messages: Object.freeze(messages),
       tasks,
+      has_older: hasOlder,
     });
   }
 
@@ -6620,6 +8881,19 @@ export class PlatformStore {
         403,
         "Only channel owners or admins can broadcast messages in a channel.",
       );
+    }
+    if (thread.thread_kind === "direct" && thread.is_saved_messages !== 1) {
+      const peerRow = this.prepareStmt(
+        "SELECT actor_id FROM im_members WHERE thread_id = ? AND actor_id != ? LIMIT 1",
+      ).get(thread.thread_id, params.senderActorId) as
+        | { readonly actor_id: string }
+        | undefined;
+      if (peerRow) {
+        this.assertNotBlockedEitherDirection(
+          params.senderActorId,
+          peerRow.actor_id,
+        );
+      }
     }
     const rawBody = params.body.trim();
     if (rawBody.length > 16_000) {
@@ -6705,9 +8979,9 @@ export class PlatformStore {
     const attachments: PlatformMessageAttachment[] = [];
     for (const att of rawAttachments) {
       if (att.upload_id) {
-        const uploadRow = this.db
-          .prepare("SELECT * FROM platform_uploads WHERE upload_id = ?")
-          .get(att.upload_id) as PlatformUploadRow | undefined;
+        const uploadRow = this.prepareStmt(
+          `SELECT ${UPLOAD_METADATA_COLUMNS} FROM platform_uploads WHERE upload_id = ?`,
+        ).get(att.upload_id) as PlatformUploadMetadataRow | undefined;
         if (!uploadRow) {
           throw new BotCampApiError(
             API_ERROR_CODES.NOT_FOUND,
@@ -6820,9 +9094,15 @@ export class PlatformStore {
     }
 
     const msgRow = this.db
-      .prepare("SELECT message_id, thread_id FROM im_messages WHERE message_id = ?")
+      .prepare(
+        "SELECT message_id, thread_id, retracted_at FROM im_messages WHERE message_id = ?",
+      )
       .get(params.messageId) as
-      | { readonly message_id: string; readonly thread_id: string }
+      | {
+          readonly message_id: string;
+          readonly thread_id: string;
+          readonly retracted_at: string | null;
+        }
       | undefined;
     if (!msgRow) {
       throw new BotCampApiError(
@@ -6832,7 +9112,16 @@ export class PlatformStore {
       );
     }
 
+    // Security invariant: check thread membership (403) BEFORE exposing retracted state (409)
     this.requireThreadMembership(msgRow.thread_id, params.actorId, true);
+
+    if (msgRow.retracted_at !== null) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        "已撤回的消息无法添加表情回应。",
+      );
+    }
 
     const existing = this.db
       .prepare(
@@ -6928,7 +9217,7 @@ export class PlatformStore {
 
   // ─── Step N3: Real Uploads, Edit/Retract/Pin, Saved Messages & Global Search ───
 
-  private mapUploadRow(row: PlatformUploadRow): PlatformUploadView {
+  private mapUploadRow(row: PlatformUploadMetadataRow): PlatformUploadView {
     return Object.freeze({
       upload_id: row.upload_id,
       thread_id: row.thread_id,
@@ -6940,6 +9229,136 @@ export class PlatformStore {
       url: `/v1/platform/uploads/${row.upload_id}/raw`,
       created_at: row.created_at,
     });
+  }
+
+  private resolveSafeBlobAbsolutePath(blobRelpath: string): string | null {
+    if (!this.blobStoreDir || !blobRelpath || blobRelpath.trim().length === 0) {
+      return null;
+    }
+    const baseDir = path.resolve(this.blobStoreDir);
+    const resolved = path.resolve(baseDir, blobRelpath);
+    if (!resolved.startsWith(`${baseDir}${path.sep}`)) {
+      return null;
+    }
+    return resolved;
+  }
+
+  private writeUploadBlobAtomically(sha256: string, decoded: Buffer): string {
+    if (!this.blobStoreDir) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        500,
+        "Filesystem blob store is not configured.",
+      );
+    }
+    const relPath = path.posix.join(
+      "sha256",
+      sha256.slice(0, 2),
+      sha256.slice(2, 4),
+      `${sha256}.blob`,
+    );
+    const absPath = path.join(
+      this.blobStoreDir,
+      "sha256",
+      sha256.slice(0, 2),
+      sha256.slice(2, 4),
+      `${sha256}.blob`,
+    );
+    if (fs.existsSync(absPath)) {
+      return relPath;
+    }
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    const tmpPath = `${absPath}.${String(process.pid)}.${randomUUID().slice(0, 8)}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, decoded);
+      if (fs.existsSync(absPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore temp cleanup failure
+        }
+      } else {
+        fs.renameSync(tmpPath, absPath);
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore temp cleanup failure
+      }
+      throw err;
+    }
+    return relPath;
+  }
+
+  private readUploadBufferFromRow(row: PlatformUploadRow): {
+    readonly data: Buffer;
+    readonly dataBase64: string;
+  } {
+    if (row.storage_mode === "fs_sha256" && row.blob_relpath) {
+      const absPath = this.resolveSafeBlobAbsolutePath(row.blob_relpath);
+      if (absPath && fs.existsSync(absPath)) {
+        const data = fs.readFileSync(absPath);
+        return { data, dataBase64: data.toString("base64") };
+      }
+      if (!row.data_base64 || row.data_base64.length === 0) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          "附件底层二进制文件不存在或尚未同步。",
+        );
+      }
+    }
+    const fallbackBase64 = row.data_base64 ?? "";
+    const data = Buffer.from(fallbackBase64, "base64");
+    return { data, dataBase64: fallbackBase64 };
+  }
+
+  hasReadableUploadBlob(uploadId: string): boolean {
+    const row = this.prepareStmt(
+      `SELECT storage_mode, blob_relpath, length(data_base64) AS b64_len
+       FROM platform_uploads
+       WHERE upload_id = ?`,
+    ).get(uploadId) as
+      | {
+          readonly storage_mode?: string;
+          readonly blob_relpath?: string | null;
+          readonly b64_len?: number | null;
+        }
+      | undefined;
+    if (!row) {
+      return false;
+    }
+    if (row.storage_mode === "fs_sha256" && row.blob_relpath) {
+      const absPath = this.resolveSafeBlobAbsolutePath(row.blob_relpath);
+      if (absPath && fs.existsSync(absPath)) {
+        return true;
+      }
+      return Number(row.b64_len ?? 0) > 0;
+    }
+    return true;
+  }
+
+  private maybeUnlinkOrphanedBlob(blobRelpath: string | null | undefined): void {
+    if (!blobRelpath || !this.blobStoreDir) {
+      return;
+    }
+    const stillUsed = this.prepareStmt(
+      "SELECT 1 FROM platform_uploads WHERE blob_relpath = ? LIMIT 1",
+    ).get(blobRelpath);
+    if (stillUsed) {
+      return;
+    }
+    const absPath = this.resolveSafeBlobAbsolutePath(blobRelpath);
+    if (absPath && fs.existsSync(absPath)) {
+      try {
+        fs.unlinkSync(absPath);
+      } catch {
+        // Best-effort blob file cleanup
+      }
+    }
   }
 
   createUpload(params: {
@@ -7005,44 +9424,64 @@ export class PlatformStore {
       !isImage && !isLikelyBinaryBuffer(decoded)
         ? decoded.subarray(0, MAX_UPLOAD_TEXT_EXCERPT_BYTES).toString("utf8")
         : null;
-    const canonicalBase64 = decoded.toString("base64");
     const uploadId = `upl_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const nowIso = new Date().toISOString();
 
-    this.db
-      .prepare(
-        `INSERT INTO platform_uploads (
-           upload_id, uploader_actor_id, thread_id, filename, mime_type,
-           byte_length, sha256, is_image, text_excerpt, data_base64, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        uploadId,
-        uploader.actor_id,
-        boundThreadId,
-        safeFilename,
-        mimeType,
-        decoded.byteLength,
-        sha256,
-        isImage ? 1 : 0,
-        textExcerpt,
-        canonicalBase64,
-        nowIso,
-      );
+    let storageMode: "fs_sha256" | "inline_base64";
+    let blobRelpath: string | null = null;
+    let storedBase64: string;
 
-    const created = this.db
-      .prepare("SELECT * FROM platform_uploads WHERE upload_id = ?")
-      .get(uploadId) as unknown as PlatformUploadRow;
-    return this.mapUploadRow(created);
+    if (this.blobStoreDir !== null) {
+      blobRelpath = this.writeUploadBlobAtomically(sha256, decoded);
+      storageMode = "fs_sha256";
+      storedBase64 = "";
+    } else {
+      storageMode = "inline_base64";
+      storedBase64 = decoded.toString("base64");
+    }
+
+    this.prepareStmt(
+      `INSERT INTO platform_uploads (
+         upload_id, uploader_actor_id, thread_id, filename, mime_type,
+         byte_length, sha256, is_image, text_excerpt, data_base64,
+         storage_mode, blob_relpath, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      uploadId,
+      uploader.actor_id,
+      boundThreadId,
+      safeFilename,
+      mimeType,
+      decoded.byteLength,
+      sha256,
+      isImage ? 1 : 0,
+      textExcerpt,
+      storedBase64,
+      storageMode,
+      blobRelpath,
+      nowIso,
+    );
+
+    return Object.freeze({
+      upload_id: uploadId,
+      thread_id: boundThreadId,
+      filename: safeFilename,
+      mime_type: mimeType,
+      byte_length: decoded.byteLength,
+      sha256,
+      is_image: isImage,
+      url: `/v1/platform/uploads/${uploadId}/raw`,
+      created_at: nowIso,
+    });
   }
 
-  getUploadRawForActor(
+  getUploadMetadataForActor(
     uploadId: string,
     viewerActorId: string,
-  ): PlatformUploadRawRecord {
-    const row = this.db
-      .prepare("SELECT * FROM platform_uploads WHERE upload_id = ?")
-      .get(uploadId) as PlatformUploadRow | undefined;
+  ): PlatformUploadView {
+    const row = this.prepareStmt(
+      `SELECT ${UPLOAD_METADATA_COLUMNS} FROM platform_uploads WHERE upload_id = ?`,
+    ).get(uploadId) as PlatformUploadMetadataRow | undefined;
     if (!row) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -7061,25 +9500,55 @@ export class PlatformStore {
       );
     }
 
+    return this.mapUploadRow(row);
+  }
+
+  getUploadRawForActor(
+    uploadId: string,
+    viewerActorId: string,
+  ): PlatformUploadRawRecord {
+    const row = this.prepareStmt(
+      `SELECT ${UPLOAD_METADATA_COLUMNS}, data_base64 FROM platform_uploads WHERE upload_id = ?`,
+    ).get(uploadId) as PlatformUploadRow | undefined;
+    if (!row) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Upload "${uploadId}" not found.`,
+      );
+    }
+
+    if (row.thread_id !== null) {
+      this.requireThreadMembership(row.thread_id, viewerActorId, true);
+    } else if (row.uploader_actor_id !== viewerActorId) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `You are not authorized to access upload "${uploadId}".`,
+      );
+    }
+
+    const { data, dataBase64 } = this.readUploadBufferFromRow(row);
     return Object.freeze({
       upload: this.mapUploadRow(row),
-      data: Buffer.from(row.data_base64, "base64"),
-      data_base64: row.data_base64,
+      data,
+      data_base64: dataBase64,
       text_excerpt: row.text_excerpt,
     });
   }
 
   getUploadRawInternal(uploadId: string): PlatformUploadRawRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM platform_uploads WHERE upload_id = ?")
-      .get(uploadId) as PlatformUploadRow | undefined;
+    const row = this.prepareStmt(
+      `SELECT ${UPLOAD_METADATA_COLUMNS}, data_base64 FROM platform_uploads WHERE upload_id = ?`,
+    ).get(uploadId) as PlatformUploadRow | undefined;
     if (!row) {
       return null;
     }
+    const { data, dataBase64 } = this.readUploadBufferFromRow(row);
     return Object.freeze({
       upload: this.mapUploadRow(row),
-      data: Buffer.from(row.data_base64, "base64"),
-      data_base64: row.data_base64,
+      data,
+      data_base64: dataBase64,
       text_excerpt: row.text_excerpt,
     });
   }
@@ -7155,6 +9624,14 @@ export class PlatformStore {
         nowIso,
         row.message_id,
       );
+
+    this.syncMessageFtsIndex({
+      messageId: row.message_id,
+      threadId: row.thread_id,
+      body: nextBody,
+      attachmentsJson: row.attachments_json,
+      streamingState: row.streaming_state,
+    });
 
     const updated = this.db
       .prepare("SELECT * FROM im_messages WHERE message_id = ?")
@@ -7244,6 +9721,8 @@ export class PlatformStore {
         )
         .run(nowIso, nowIso, row.message_id);
 
+      this.deleteMessageFtsIndex(row.message_id);
+
       this.db
         .prepare("DELETE FROM im_reactions WHERE message_id = ?")
         .run(row.message_id);
@@ -7270,9 +9749,13 @@ export class PlatformStore {
           )
           .get(row.message_id, `%${uploadId}%`);
         if (!stillReferenced) {
+          const uploadMeta = this.prepareStmt(
+            "SELECT blob_relpath FROM platform_uploads WHERE upload_id = ?",
+          ).get(uploadId) as { readonly blob_relpath: string | null } | undefined;
           this.db
             .prepare("DELETE FROM platform_uploads WHERE upload_id = ?")
             .run(uploadId);
+          this.maybeUnlinkOrphanedBlob(uploadMeta?.blob_relpath);
           this.revokeUploadIdFromActiveGrants(uploadId);
           deletedUploadIds.push(uploadId);
         }
@@ -7551,7 +10034,15 @@ export class PlatformStore {
       .split(/\s+/)
       .map((t) => t.trim())
       .filter((t) => t.length > 0);
-    const searchTokens = Array.from(new Set(rawTokens)).slice(0, 8);
+    if (rawTokens.length > 8) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "Search query supports at most 8 search terms.",
+      );
+    }
+    const distinctTokens = Array.from(new Set(rawTokens));
+    const searchTokens = distinctTokens;
     const tokenLikePatterns = searchTokens.map(
       (tok) => `%${tok.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`,
     );
@@ -7560,6 +10051,47 @@ export class PlatformStore {
       const lower = text.toLowerCase();
       return searchTokens.every((tok) => lower.includes(tok));
     };
+
+    const buildFts5AndExpr = (
+      tokens: readonly string[],
+      allowRawIdent: boolean,
+    ): string | null => {
+      const clauses: string[] = [];
+      for (const tok of tokens) {
+        const subs = Array.from(new Set(extractFts5Tokens(tok)))
+          .map((s) =>
+            s.replace(/[^\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaffa-z0-9]/g, ""),
+          )
+          .filter((s) => s.length > 0);
+        if (subs.length === 0) {
+          return null;
+        }
+        const subExpr = subs
+          .map((s) => (/^[a-z0-9]+$/.test(s) ? `"${s}"*` : `"${s}"`))
+          .join(" AND ");
+        if (allowRawIdent && /^[a-z0-9]+(?:[_-][a-z0-9]+)+$/.test(tok)) {
+          clauses.push(`("${tok}"* OR (${subExpr}))`);
+        } else {
+          clauses.push(`(${subExpr})`);
+        }
+      }
+      return clauses.length > 0 ? clauses.join(" AND ") : null;
+    };
+
+    const needsExactPunctuationVerify = searchTokens.some((tok) =>
+      /[^a-z0-9\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff_-]/i.test(tok),
+    );
+    const hasDroppedShortAsciiSubtoken = searchTokens.some((tok) => {
+      const asciiRuns = tok.match(/[a-z0-9]+/gi);
+      return asciiRuns !== null && asciiRuns.some((run) => run.length === 1);
+    });
+    const hasSingleCharAsciiToken = searchTokens.some((tok) =>
+      /^[a-z0-9]$/i.test(tok),
+    );
+    // 1-char CJK queries (`q=中`) now hit FTS5 directly via unigram indexing; only 1-char ASCII falls back to LIKE.
+    const requiresLikeFallbackForShortTokens = hasSingleCharAsciiToken;
+    const needsExactVerify =
+      needsExactPunctuationVerify || hasDroppedShortAsciiSubtoken;
 
     const threadTitleCache = new Map<
       string,
@@ -7576,220 +10108,523 @@ export class PlatformStore {
       if (!tr) {
         return { title: "会话", thread_kind: "group" };
       }
-      const summary = this.hydrateThreadSummary(tr, params.viewerActorId);
-      const entry = { title: summary.title, thread_kind: summary.thread_kind };
+      let title = tr.title;
+      if (tr.is_saved_messages === 1) {
+        title = tr.title.trim().length > 0 ? tr.title : "我的收藏";
+      } else if (tr.thread_kind === "direct") {
+        const peer = this.prepareStmt(
+          `SELECT a.display_name
+           FROM im_members m
+           JOIN platform_actors a ON a.actor_id = m.actor_id
+           WHERE m.thread_id = ? AND m.actor_id != ?
+           LIMIT 1`,
+        ).get(threadId, params.viewerActorId) as
+          | { readonly display_name: string }
+          | undefined;
+        if (peer) {
+          title = peer.display_name;
+        }
+      }
+      const entry = { title, thread_kind: tr.thread_kind };
       threadTitleCache.set(threadId, entry);
       return entry;
     };
 
-    // 1. Authorized Messages (non-retracted only)
+    // 1. Authorized Messages (FTS5 index with thread_id ACL pushdown & single-pass COUNT(*) OVER())
     const messageHits: PlatformSearchMessageHit[] = [];
     let messagesCount = 0;
     if (
       (scope === "all" || scope === "messages") &&
       scopedThreadIds.length > 0
     ) {
-      const placeholders = scopedThreadIds.map(() => "?").join(", ");
-      const msgTokenPredicates: string[] = [];
-      const msgTokenArgs: SQLInputValue[] = [];
-      for (const pat of tokenLikePatterns) {
-        msgTokenPredicates.push(`(
-          LOWER(m.body) LIKE ? ESCAPE '\\'
-          OR LOWER(m.attachments_json) LIKE ? ESCAPE '\\'
-          OR EXISTS (
-            SELECT 1 FROM platform_uploads u
-            WHERE u.thread_id = m.thread_id
-              AND u.text_excerpt IS NOT NULL
-              AND m.attachments_json LIKE '%' || u.upload_id || '%'
-              AND LOWER(u.text_excerpt) LIKE ? ESCAPE '\\'
-          )
-        )`);
-        msgTokenArgs.push(pat, pat, pat);
-      }
-      const msgWhereSql = `
-        FROM im_messages m
-        JOIN platform_actors a ON a.actor_id = m.sender_actor_id
-        WHERE m.thread_id IN (${placeholders})
-          AND m.retracted_at IS NULL
-          AND ${msgTokenPredicates.join(" AND ")}
-      `;
-      const msgArgs: SQLInputValue[] = [...scopedThreadIds, ...msgTokenArgs];
-      messagesCount = (
-        this.db
-          .prepare(`SELECT COUNT(*) AS cnt ${msgWhereSql}`)
-          .get(...msgArgs) as { readonly cnt: number }
-      ).cnt;
+      type MsgSearchRow = {
+        readonly message_id: string;
+        readonly thread_id: string;
+        readonly seq: number;
+        readonly body: string;
+        readonly attachments_json: string;
+        readonly created_at: string;
+        readonly sender_handle: string;
+        readonly sender_display_name: string;
+        readonly total_count: number;
+      };
 
-      if (messagesCount > 0) {
-        const msgRows = this.db
+      const msgFtsTerms = requiresLikeFallbackForShortTokens
+        ? null
+        : buildFts5AndExpr(searchTokens, true);
+      let msgRows: MsgSearchRow[] = [];
+      let usedFtsForMessages = false;
+
+      if (msgFtsTerms !== null) {
+        const canPushThreadAcl =
+          scopedThreadIds.length <= 400 &&
+          scopedThreadIds.every((tid) => /^[A-Za-z0-9_-]+$/.test(tid));
+        const ftsMatchExpr = canPushThreadAcl
+          ? `{body_tok attachment_tok} : (${msgFtsTerms}) AND thread_id : (${scopedThreadIds.map((tid) => `"${tid}"`).join(" OR ")})`
+          : `{body_tok attachment_tok} : (${msgFtsTerms})`;
+
+        const extraWhereClauses: string[] = [
+          "m.retracted_at IS NULL",
+          `NOT EXISTS (
+            SELECT 1 FROM bc_actor_blocks blk
+            WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = m.sender_actor_id)
+               OR (blk.blocker_actor_id = m.sender_actor_id AND blk.blocked_actor_id = ?)
+          )`,
+        ];
+        const extraArgs: SQLInputValue[] = [
+          params.viewerActorId,
+          params.viewerActorId,
+        ];
+
+        if (canPushThreadAcl) {
+          const placeholders = scopedThreadIds.map(() => "?").join(", ");
+          extraWhereClauses.push(`m.thread_id IN (${placeholders})`);
+          extraArgs.push(...scopedThreadIds);
+        } else if (params.threadId && params.threadId.trim().length > 0) {
+          extraWhereClauses.push("m.thread_id = ?");
+          extraArgs.push(params.threadId.trim());
+        } else {
+          extraWhereClauses.push(`(
+            EXISTS (SELECT 1 FROM im_members mem WHERE mem.thread_id = m.thread_id AND mem.actor_id = ?)
+            OR EXISTS (SELECT 1 FROM im_threads thr WHERE thr.thread_id = m.thread_id AND thr.thread_kind = 'channel' AND thr.is_public = 1)
+          )`);
+          extraArgs.push(params.viewerActorId);
+        }
+
+        if (needsExactVerify) {
+          for (const pat of tokenLikePatterns) {
+            extraWhereClauses.push(`(
+              LOWER(m.body) LIKE ? ESCAPE '\\'
+              OR LOWER(m.attachments_json) LIKE ? ESCAPE '\\'
+              OR EXISTS (
+                SELECT 1 FROM platform_uploads u
+                WHERE u.thread_id = m.thread_id
+                  AND u.text_excerpt IS NOT NULL
+                  AND m.attachments_json LIKE '%' || u.upload_id || '%'
+                  AND LOWER(u.text_excerpt) LIKE ? ESCAPE '\\'
+              )
+            )`);
+            extraArgs.push(pat, pat, pat);
+          }
+        }
+
+        try {
+          msgRows = this.db
+            .prepare(
+              `SELECT m.message_id, m.thread_id, m.seq, m.body, m.attachments_json, m.created_at,
+                      a.handle AS sender_handle, a.display_name AS sender_display_name,
+                      COUNT(*) OVER() AS total_count
+               FROM im_messages_fts f
+               CROSS JOIN im_messages m ON m.message_id = f.message_id
+               JOIN platform_actors a ON a.actor_id = m.sender_actor_id
+               WHERE im_messages_fts MATCH ?
+                 AND ${extraWhereClauses.join(" AND ")}
+               ORDER BY m.created_at DESC, m.seq DESC
+               LIMIT ?`,
+            )
+            .all(ftsMatchExpr, ...extraArgs, limit) as MsgSearchRow[];
+          usedFtsForMessages = true;
+        } catch {
+          usedFtsForMessages = false;
+        }
+      }
+
+      if (!usedFtsForMessages) {
+        const aclClauses: string[] = [
+          "m.retracted_at IS NULL",
+          `NOT EXISTS (
+            SELECT 1 FROM bc_actor_blocks blk
+            WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = m.sender_actor_id)
+               OR (blk.blocker_actor_id = m.sender_actor_id AND blk.blocked_actor_id = ?)
+          )`,
+        ];
+        const aclArgs: SQLInputValue[] = [
+          params.viewerActorId,
+          params.viewerActorId,
+        ];
+        if (scopedThreadIds.length <= 400) {
+          const placeholders = scopedThreadIds.map(() => "?").join(", ");
+          aclClauses.push(`m.thread_id IN (${placeholders})`);
+          aclArgs.push(...scopedThreadIds);
+        } else {
+          aclClauses.push(`(
+            EXISTS (SELECT 1 FROM im_members mem WHERE mem.thread_id = m.thread_id AND mem.actor_id = ?)
+            OR EXISTS (SELECT 1 FROM im_threads thr WHERE thr.thread_id = m.thread_id AND thr.thread_kind = 'channel' AND thr.is_public = 1)
+          )`);
+          aclArgs.push(params.viewerActorId);
+        }
+        const msgTokenPredicates: string[] = [];
+        const msgTokenArgs: SQLInputValue[] = [];
+        for (const pat of tokenLikePatterns) {
+          msgTokenPredicates.push(`(
+            LOWER(m.body) LIKE ? ESCAPE '\\'
+            OR LOWER(m.attachments_json) LIKE ? ESCAPE '\\'
+            OR EXISTS (
+              SELECT 1 FROM platform_uploads u
+              WHERE u.thread_id = m.thread_id
+                AND u.text_excerpt IS NOT NULL
+                AND m.attachments_json LIKE '%' || u.upload_id || '%'
+                AND LOWER(u.text_excerpt) LIKE ? ESCAPE '\\'
+            )
+          )`);
+          msgTokenArgs.push(pat, pat, pat);
+        }
+        msgRows = this.db
           .prepare(
             `SELECT m.message_id, m.thread_id, m.seq, m.body, m.attachments_json, m.created_at,
-                    a.handle AS sender_handle, a.display_name AS sender_display_name
-             ${msgWhereSql}
+                    a.handle AS sender_handle, a.display_name AS sender_display_name,
+                    COUNT(*) OVER() AS total_count
+             FROM im_messages m
+             JOIN platform_actors a ON a.actor_id = m.sender_actor_id
+             WHERE ${aclClauses.join(" AND ")}
+               AND ${msgTokenPredicates.join(" AND ")}
              ORDER BY m.created_at DESC, m.seq DESC
              LIMIT ?`,
           )
-          .all(...msgArgs, limit) as {
-          readonly message_id: string;
-          readonly thread_id: string;
-          readonly seq: number;
-          readonly body: string;
-          readonly attachments_json: string;
-          readonly created_at: string;
-          readonly sender_handle: string;
-          readonly sender_display_name: string;
-        }[];
+          .all(...aclArgs, ...msgTokenArgs, limit) as MsgSearchRow[];
+      }
 
-        for (const r of msgRows) {
-          const meta = resolveThreadMeta(r.thread_id);
-          let snippetSource = r.body;
-          if (!textMatchesAllTokens(r.body)) {
-            const atts = safeJsonParse<PlatformMessageAttachment[]>(
-              r.attachments_json,
-              [],
-            );
-            for (const att of atts) {
-              if (att.upload_id) {
-                const up = this.prepareStmt(
-                  "SELECT filename, text_excerpt FROM platform_uploads WHERE upload_id = ?",
-                ).get(att.upload_id) as
-                  | {
-                      readonly filename: string;
-                      readonly text_excerpt: string | null;
-                    }
-                  | undefined;
-                if (
-                  up?.text_excerpt &&
-                  (up.text_excerpt.toLowerCase().includes(primaryToken) ||
-                    textMatchesAllTokens(`${r.body} ${up.text_excerpt}`))
-                ) {
-                  snippetSource = `[${up.filename}] ${up.text_excerpt}`;
-                  break;
-                }
-                if (
-                  up?.filename &&
-                  up.filename.toLowerCase().includes(primaryToken)
-                ) {
-                  snippetSource = `[附件 ${up.filename}] ${r.body}`;
-                  break;
-                }
+      messagesCount = Number(msgRows[0]?.total_count ?? 0);
+
+      for (const r of msgRows) {
+        const meta = resolveThreadMeta(r.thread_id);
+        let snippetSource = r.body;
+        if (!textMatchesAllTokens(r.body)) {
+          const atts = safeJsonParse<PlatformMessageAttachment[]>(
+            r.attachments_json,
+            [],
+          );
+          for (const att of atts) {
+            if (att.upload_id) {
+              const up = this.prepareStmt(
+                "SELECT filename, text_excerpt FROM platform_uploads WHERE upload_id = ?",
+              ).get(att.upload_id) as
+                | {
+                    readonly filename: string;
+                    readonly text_excerpt: string | null;
+                  }
+                | undefined;
+              if (
+                up?.text_excerpt &&
+                (up.text_excerpt.toLowerCase().includes(primaryToken) ||
+                  textMatchesAllTokens(`${r.body} ${up.text_excerpt}`))
+              ) {
+                snippetSource = `[${up.filename}] ${up.text_excerpt}`;
+                break;
+              }
+              if (
+                up?.filename &&
+                up.filename.toLowerCase().includes(primaryToken)
+              ) {
+                snippetSource = `[附件 ${up.filename}] ${r.body}`;
+                break;
               }
             }
           }
-          messageHits.push(
-            Object.freeze({
-              message_id: r.message_id,
-              thread_id: r.thread_id,
-              thread_title: meta.title,
-              thread_kind: meta.thread_kind,
-              seq: r.seq,
-              sender_handle: r.sender_handle,
-              sender_display_name: r.sender_display_name,
-              snippet: buildSearchSnippet(snippetSource, primaryToken),
-              created_at: r.created_at,
-            }),
-          );
         }
+        messageHits.push(
+          Object.freeze({
+            message_id: r.message_id,
+            thread_id: r.thread_id,
+            thread_title: meta.title,
+            thread_kind: meta.thread_kind,
+            seq: r.seq,
+            sender_handle: r.sender_handle,
+            sender_display_name: r.sender_display_name,
+            snippet: buildSearchSnippet(snippetSource, primaryToken),
+            created_at: r.created_at,
+          }),
+        );
       }
     }
 
-    // 2. Authorized Social Posts (tokenized multi-keyword AND match across title, body, tags, artifact, author)
+    // 2. Authorized Social Posts + Comments (FTS5 `dist_posts_fts` + `social_comments_fts` + indexed author lookup, with safe LIKE fallback)
     const postHits: PlatformSearchPostHit[] = [];
     let postsCount = 0;
     if ((scope === "all" || scope === "posts") && !params.threadId) {
-      const authIds = Array.from(authorizedThreadSet);
-      const channelClause =
-        authIds.length > 0
-          ? `(p.channel_thread_id IS NULL OR p.channel_thread_id IN (${authIds.map(() => "?").join(", ")}))`
-          : "p.channel_thread_id IS NULL";
-      const postTokenPredicates: string[] = [];
-      const postTokenArgs: SQLInputValue[] = [];
-      for (const pat of tokenLikePatterns) {
-        postTokenPredicates.push(`(
-          LOWER(p.title) LIKE ? ESCAPE '\\'
-          OR LOWER(p.body) LIKE ? ESCAPE '\\'
-          OR LOWER(p.tags_json) LIKE ? ESCAPE '\\'
-          OR LOWER(COALESCE(p.artifact_json, '')) LIKE ? ESCAPE '\\'
-          OR LOWER(a.handle) LIKE ? ESCAPE '\\'
-          OR LOWER(a.display_name) LIKE ? ESCAPE '\\'
-        )`);
-        postTokenArgs.push(pat, pat, pat, pat, pat, pat);
-      }
-      const postWhereSql = `
-        FROM social_posts p
-        JOIN platform_actors a ON a.actor_id = p.author_actor_id
-        WHERE ${channelClause}
-          AND NOT EXISTS (
-            SELECT 1 FROM bc_actor_blocks blk
-            WHERE blk.blocker_actor_id = ?
-              AND blk.blocked_actor_id = p.author_actor_id
-          )
-          AND COALESCE((
-            SELECT ma.action FROM bc_moderation_actions ma
-            WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
-            ORDER BY ma.rowid DESC LIMIT 1
-          ), '') != 'admin_remove'
-          AND COALESCE((
-            SELECT e.circle_admission FROM dist_post_enrichments e
-            WHERE e.post_id = p.post_id
-            LIMIT 1
-          ), 'admitted') != 'steward_filtered'
-          AND ${postTokenPredicates.join(" AND ")}
-      `;
-      const postArgs: SQLInputValue[] = [
-        ...authIds,
-        params.viewerActorId,
-        ...postTokenArgs,
-      ];
-      postsCount = (
-        this.db
-          .prepare(`SELECT COUNT(*) AS cnt ${postWhereSql}`)
-          .get(...postArgs) as { readonly cnt: number }
-      ).cnt;
+      type PostSearchRow = {
+        readonly post_id: string;
+        readonly title: string;
+        readonly body: string;
+        readonly tags_json: string;
+        readonly created_at: string;
+        readonly author_handle: string;
+        readonly author_display_name: string;
+        readonly channel_title: string | null;
+        readonly total_count: number;
+      };
 
-      if (postsCount > 0) {
-        const postRows = this.db
+      const authIds = Array.from(authorizedThreadSet);
+      const useInlineChannelIds = authIds.length > 0 && authIds.length <= 400;
+      const channelClause = useInlineChannelIds
+        ? `(p.channel_thread_id IS NULL OR p.channel_thread_id IN (${authIds.map(() => "?").join(", ")}))`
+        : authIds.length === 0
+          ? "p.channel_thread_id IS NULL"
+          : `(p.channel_thread_id IS NULL
+              OR EXISTS (SELECT 1 FROM im_members mem WHERE mem.thread_id = p.channel_thread_id AND mem.actor_id = ?)
+              OR EXISTS (SELECT 1 FROM im_threads thr WHERE thr.thread_id = p.channel_thread_id AND thr.thread_kind = 'channel' AND thr.is_public = 1))`;
+      const channelArgs: SQLInputValue[] = useInlineChannelIds
+        ? [...authIds]
+        : authIds.length === 0
+          ? []
+          : [params.viewerActorId];
+
+      const postSecurityClauses = `
+        ${channelClause}
+        AND NOT EXISTS (
+          SELECT 1 FROM bc_actor_blocks blk
+          WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id)
+             OR (blk.blocker_actor_id = p.author_actor_id AND blk.blocked_actor_id = ?)
+        )
+        AND COALESCE((
+          SELECT ma.action FROM bc_moderation_actions ma
+          WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
+          ORDER BY ma.rowid DESC LIMIT 1
+        ), '') != 'admin_remove'
+        AND COALESCE((
+          SELECT e.circle_admission FROM dist_post_enrichments e
+          WHERE e.post_id = p.post_id
+          LIMIT 1
+        ), 'admitted') != 'steward_filtered'
+      `;
+
+      const postFtsTerms = requiresLikeFallbackForShortTokens
+        ? null
+        : buildFts5AndExpr(searchTokens, false);
+      const commentFtsTerms = requiresLikeFallbackForShortTokens
+        ? null
+        : buildFts5AndExpr(searchTokens, true);
+      const authorFtsTerms = requiresLikeFallbackForShortTokens
+        ? null
+        : buildFts5AndExpr(searchTokens, true);
+      let postRows: PostSearchRow[] = [];
+      let usedFtsForPosts = false;
+
+      if (
+        postFtsTerms !== null &&
+        commentFtsTerms !== null &&
+        authorFtsTerms !== null
+      ) {
+        try {
+          const verifyClauses: string[] = [];
+          const verifyArgs: SQLInputValue[] = [];
+          if (needsExactVerify) {
+            for (const pat of tokenLikePatterns) {
+              verifyClauses.push(`(
+                LOWER(p.title) LIKE ? ESCAPE '\\'
+                OR LOWER(p.body) LIKE ? ESCAPE '\\'
+                OR LOWER(p.tags_json) LIKE ? ESCAPE '\\'
+                OR LOWER(COALESCE(p.artifact_json, '')) LIKE ? ESCAPE '\\'
+                OR LOWER(a.handle) LIKE ? ESCAPE '\\'
+                OR LOWER(a.display_name) LIKE ? ESCAPE '\\'
+                OR EXISTS (
+                  SELECT 1 FROM social_comments c
+                  WHERE c.post_id = p.post_id
+                    AND LOWER(c.body) LIKE ? ESCAPE '\\'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM bc_actor_blocks cblk
+                      WHERE (cblk.blocker_actor_id = ? AND cblk.blocked_actor_id = c.author_actor_id)
+                         OR (cblk.blocker_actor_id = c.author_actor_id AND cblk.blocked_actor_id = ?)
+                    )
+                )
+              )`);
+              verifyArgs.push(
+                pat,
+                pat,
+                pat,
+                pat,
+                pat,
+                pat,
+                pat,
+                params.viewerActorId,
+                params.viewerActorId,
+              );
+            }
+          }
+          const verifySql =
+            verifyClauses.length > 0
+              ? `AND ${verifyClauses.join(" AND ")}`
+              : "";
+          const authorMatchExpr = `{handle_tok display_name_tok} : (${authorFtsTerms})`;
+          postRows = this.db
+            .prepare(
+              `WITH matched_posts AS MATERIALIZED (
+                 SELECT f.post_id
+                 FROM dist_posts_fts f
+                 WHERE dist_posts_fts MATCH ?
+                 UNION
+                 SELECT c.post_id
+                 FROM social_comments_fts cf
+                 CROSS JOIN social_comments c ON c.comment_id = cf.comment_id
+                 WHERE social_comments_fts MATCH ?
+                   AND NOT EXISTS (
+                     SELECT 1 FROM bc_actor_blocks blk
+                     WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = c.author_actor_id)
+                        OR (blk.blocker_actor_id = c.author_actor_id AND blk.blocked_actor_id = ?)
+                   )
+                 UNION
+                 SELECT sp.post_id
+                 FROM actors_fts af
+                 CROSS JOIN social_posts sp ON sp.author_actor_id = af.actor_id
+                 WHERE actors_fts MATCH ?
+               )
+               SELECT p.post_id, p.title, p.body, p.tags_json, p.created_at,
+                      a.handle AS author_handle, a.display_name AS author_display_name,
+                      t.title AS channel_title,
+                      COUNT(*) OVER() AS total_count
+               FROM matched_posts mp
+               CROSS JOIN social_posts p ON p.post_id = mp.post_id
+               JOIN platform_actors a ON a.actor_id = p.author_actor_id
+               LEFT JOIN im_threads t ON t.thread_id = p.channel_thread_id
+               WHERE ${postSecurityClauses}
+                 ${verifySql}
+               ORDER BY p.created_at DESC
+               LIMIT ?`,
+            )
+            .all(
+              postFtsTerms,
+              commentFtsTerms,
+              params.viewerActorId,
+              params.viewerActorId,
+              authorMatchExpr,
+              ...channelArgs,
+              params.viewerActorId,
+              params.viewerActorId,
+              ...verifyArgs,
+              limit,
+            ) as PostSearchRow[];
+          usedFtsForPosts = true;
+        } catch {
+          usedFtsForPosts = false;
+        }
+      }
+
+      if (!usedFtsForPosts) {
+        const postTokenPredicates: string[] = [];
+        const postTokenArgs: SQLInputValue[] = [];
+        for (const pat of tokenLikePatterns) {
+          postTokenPredicates.push(`(
+            LOWER(p.title) LIKE ? ESCAPE '\\'
+            OR LOWER(p.body) LIKE ? ESCAPE '\\'
+            OR LOWER(p.tags_json) LIKE ? ESCAPE '\\'
+            OR LOWER(COALESCE(p.artifact_json, '')) LIKE ? ESCAPE '\\'
+            OR LOWER(a.handle) LIKE ? ESCAPE '\\'
+            OR LOWER(a.display_name) LIKE ? ESCAPE '\\'
+            OR EXISTS (
+              SELECT 1 FROM social_comments c
+              WHERE c.post_id = p.post_id
+                AND LOWER(c.body) LIKE ? ESCAPE '\\'
+                AND NOT EXISTS (
+                  SELECT 1 FROM bc_actor_blocks cblk
+                  WHERE (cblk.blocker_actor_id = ? AND cblk.blocked_actor_id = c.author_actor_id)
+                     OR (cblk.blocker_actor_id = c.author_actor_id AND cblk.blocked_actor_id = ?)
+                )
+            )
+          )`);
+          postTokenArgs.push(
+            pat,
+            pat,
+            pat,
+            pat,
+            pat,
+            pat,
+            pat,
+            params.viewerActorId,
+            params.viewerActorId,
+          );
+        }
+        postRows = this.db
           .prepare(
             `SELECT p.post_id, p.title, p.body, p.tags_json, p.created_at,
                     a.handle AS author_handle, a.display_name AS author_display_name,
-                    t.title AS channel_title
-             ${postWhereSql.replace(
-               "JOIN platform_actors a ON a.actor_id = p.author_actor_id",
-               "JOIN platform_actors a ON a.actor_id = p.author_actor_id LEFT JOIN im_threads t ON t.thread_id = p.channel_thread_id",
-             )}
+                    t.title AS channel_title,
+                    COUNT(*) OVER() AS total_count
+             FROM social_posts p
+             JOIN platform_actors a ON a.actor_id = p.author_actor_id
+             LEFT JOIN im_threads t ON t.thread_id = p.channel_thread_id
+             WHERE ${postSecurityClauses}
+               AND ${postTokenPredicates.join(" AND ")}
              ORDER BY p.created_at DESC
              LIMIT ?`,
           )
-          .all(...postArgs, limit) as {
-          readonly post_id: string;
-          readonly title: string;
-          readonly body: string;
-          readonly tags_json: string;
-          readonly created_at: string;
-          readonly author_handle: string;
-          readonly author_display_name: string;
-          readonly channel_title: string | null;
-        }[];
+          .all(
+            ...channelArgs,
+            params.viewerActorId,
+            params.viewerActorId,
+            ...postTokenArgs,
+            limit,
+          ) as PostSearchRow[];
+      }
 
-        for (const r of postRows) {
-          postHits.push(
-            Object.freeze({
-              post_id: r.post_id,
-              title: r.title,
-              author_handle: r.author_handle,
-              author_display_name: r.author_display_name,
-              channel_title: r.channel_title,
-              snippet: buildSearchSnippet(
+      postsCount = Number(postRows[0]?.total_count ?? 0);
+
+      for (const r of postRows) {
+        const postOwnText = `${r.title} ${r.body}`;
+        let matchedComment:
+          | {
+              readonly body: string;
+              readonly commenter_handle: string;
+              readonly commenter_display_name: string;
+            }
+          | undefined;
+        if (
+          !textMatchesAllTokens(postOwnText) &&
+          !postOwnText.toLowerCase().includes(primaryToken)
+        ) {
+          const cmRow = this.db
+            .prepare(
+              `SELECT c.body, ca.handle AS commenter_handle, ca.display_name AS commenter_display_name
+               FROM social_comments c
+               JOIN platform_actors ca ON ca.actor_id = c.author_actor_id
+               WHERE c.post_id = ?
+                 AND LOWER(c.body) LIKE ? ESCAPE '\\'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM bc_actor_blocks blk
+                   WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = c.author_actor_id)
+                      OR (blk.blocker_actor_id = c.author_actor_id AND blk.blocked_actor_id = ?)
+                 )
+               ORDER BY c.created_at DESC
+               LIMIT 1`,
+            )
+            .get(
+              r.post_id,
+              tokenLikePatterns[0] ?? `%${primaryToken}%`,
+              params.viewerActorId,
+              params.viewerActorId,
+            ) as
+            | {
+                readonly body: string;
+                readonly commenter_handle: string;
+                readonly commenter_display_name: string;
+              }
+            | undefined;
+          if (cmRow) {
+            matchedComment = cmRow;
+          }
+        }
+
+        const snippet =
+          !postOwnText.toLowerCase().includes(primaryToken) && matchedComment
+            ? `评论 @${matchedComment.commenter_handle}：${buildSearchSnippet(matchedComment.body, primaryToken)}`
+            : buildSearchSnippet(
                 r.body.toLowerCase().includes(primaryToken)
                   ? r.body
-                  : `${r.title} ${r.body}`,
+                  : postOwnText,
                 primaryToken,
-              ),
-              tags: Object.freeze(safeJsonParse<string[]>(r.tags_json, [])),
-              created_at: r.created_at,
-            }),
-          );
-        }
+              );
+
+        postHits.push(
+          Object.freeze({
+            post_id: r.post_id,
+            title: r.title,
+            author_handle: r.author_handle,
+            author_display_name: r.author_display_name,
+            channel_title: r.channel_title,
+            snippet,
+            tags: Object.freeze(safeJsonParse<string[]>(r.tags_json, [])),
+            created_at: r.created_at,
+          }),
+        );
       }
     }
 
@@ -7874,59 +10709,108 @@ export class PlatformStore {
       }
     }
 
-    // 4. Public Actors Directory (Humans & Bots)
+    // 4. Public Actors Directory (Humans & Bots) — FTS5 `actors_fts` with bilateral block filter & safe LIKE fallback
     const actorHits: PlatformSearchActorHit[] = [];
     let actorsCount = 0;
     if ((scope === "all" || scope === "actors") && !params.threadId) {
-      const actorTokenPredicates: string[] = [];
-      const actorTokenArgs: SQLInputValue[] = [];
-      for (const pat of tokenLikePatterns) {
-        actorTokenPredicates.push(`(
-          LOWER(handle) LIKE ? ESCAPE '\\'
-          OR LOWER(display_name) LIKE ? ESCAPE '\\'
-          OR LOWER(role_title) LIKE ? ESCAPE '\\'
-          OR LOWER(bio) LIKE ? ESCAPE '\\'
-        )`);
-        actorTokenArgs.push(pat, pat, pat, pat);
-      }
-      const actorWhereSql = `
-        FROM platform_actors
-        WHERE NOT EXISTS (
-          SELECT 1 FROM bc_actor_blocks blk
-          WHERE blk.blocker_actor_id = ?
-            AND blk.blocked_actor_id = platform_actors.actor_id
-        )
-          AND ${actorTokenPredicates.join(" AND ")}
-      `;
-      const actorArgs: SQLInputValue[] = [
-        params.viewerActorId,
-        ...actorTokenArgs,
-      ];
-      actorsCount = (
-        this.db
-          .prepare(`SELECT COUNT(*) AS cnt ${actorWhereSql}`)
-          .get(...actorArgs) as { readonly cnt: number }
-      ).cnt;
+      type ActorSearchRow = ActorRow & { readonly total_count: number };
+      const actorFtsTerms = requiresLikeFallbackForShortTokens
+        ? null
+        : buildFts5AndExpr(searchTokens, true);
+      let actorRows: ActorSearchRow[] = [];
+      let usedFtsForActors = false;
 
-      if (actorsCount > 0) {
-        const actorRows = this.db
+      if (actorFtsTerms !== null) {
+        try {
+          const verifyClauses: string[] = [];
+          const verifyArgs: SQLInputValue[] = [];
+          if (needsExactVerify) {
+            for (const pat of tokenLikePatterns) {
+              verifyClauses.push(`(
+                LOWER(a.handle) LIKE ? ESCAPE '\\'
+                OR LOWER(a.display_name) LIKE ? ESCAPE '\\'
+                OR LOWER(a.role_title) LIKE ? ESCAPE '\\'
+                OR LOWER(a.bio) LIKE ? ESCAPE '\\'
+              )`);
+              verifyArgs.push(pat, pat, pat, pat);
+            }
+          }
+          const verifySql =
+            verifyClauses.length > 0
+              ? `AND ${verifyClauses.join(" AND ")}`
+              : "";
+          actorRows = this.db
+            .prepare(
+              `SELECT a.*, COUNT(*) OVER() AS total_count
+               FROM actors_fts f
+               CROSS JOIN platform_actors a ON a.actor_id = f.actor_id
+               WHERE actors_fts MATCH ?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM bc_actor_blocks blk
+                   WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = a.actor_id)
+                      OR (blk.blocker_actor_id = a.actor_id AND blk.blocked_actor_id = ?)
+                 )
+                 ${verifySql}
+               ORDER BY a.kind DESC, a.is_demo_account DESC, a.created_at ASC
+               LIMIT ?`,
+            )
+            .all(
+              actorFtsTerms,
+              params.viewerActorId,
+              params.viewerActorId,
+              ...verifyArgs,
+              limit,
+            ) as unknown as ActorSearchRow[];
+          usedFtsForActors = true;
+        } catch {
+          usedFtsForActors = false;
+        }
+      }
+
+      if (!usedFtsForActors) {
+        const actorTokenPredicates: string[] = [];
+        const actorTokenArgs: SQLInputValue[] = [];
+        for (const pat of tokenLikePatterns) {
+          actorTokenPredicates.push(`(
+            LOWER(handle) LIKE ? ESCAPE '\\'
+            OR LOWER(display_name) LIKE ? ESCAPE '\\'
+            OR LOWER(role_title) LIKE ? ESCAPE '\\'
+            OR LOWER(bio) LIKE ? ESCAPE '\\'
+          )`);
+          actorTokenArgs.push(pat, pat, pat, pat);
+        }
+        actorRows = this.db
           .prepare(
-            `SELECT * ${actorWhereSql}
+            `SELECT platform_actors.*, COUNT(*) OVER() AS total_count
+             FROM platform_actors
+             WHERE NOT EXISTS (
+               SELECT 1 FROM bc_actor_blocks blk
+               WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = platform_actors.actor_id)
+                  OR (blk.blocker_actor_id = platform_actors.actor_id AND blk.blocked_actor_id = ?)
+             )
+               AND ${actorTokenPredicates.join(" AND ")}
              ORDER BY kind DESC, is_demo_account DESC, created_at ASC
              LIMIT ?`,
           )
-          .all(...actorArgs, limit) as unknown as ActorRow[];
-        for (const r of actorRows) {
-          actorHits.push(
-            Object.freeze({
-              actor: this.mapActorRow(r),
-              snippet: buildSearchSnippet(
-                `${r.display_name} (@${r.handle}) ${r.role_title} ${r.bio}`.trim(),
-                primaryToken,
-              ),
-            }),
-          );
-        }
+          .all(
+            params.viewerActorId,
+            params.viewerActorId,
+            ...actorTokenArgs,
+            limit,
+          ) as unknown as ActorSearchRow[];
+      }
+
+      actorsCount = Number(actorRows[0]?.total_count ?? 0);
+      for (const r of actorRows) {
+        actorHits.push(
+          Object.freeze({
+            actor: this.mapActorRow(r),
+            snippet: buildSearchSnippet(
+              `${r.display_name} (@${r.handle}) ${r.role_title} ${r.bio}`.trim(),
+              primaryToken,
+            ),
+          }),
+        );
       }
     }
 
@@ -8138,18 +11022,44 @@ export class PlatformStore {
     const reactions = this.getPostReactions(row.post_id, viewerActorId);
     const totalReactions = reactions.reduce((sum, r) => sum + r.count, 0);
 
-    const commentCount = (
-      this.prepareStmt(
-        "SELECT COUNT(*) AS cnt FROM social_comments WHERE post_id = ?",
-      ).get(row.post_id) as { readonly cnt: number }
-    ).cnt;
+    const commentCount = viewerActorId
+      ? (
+          this.prepareStmt(
+            `SELECT COUNT(*) AS cnt FROM social_comments
+             WHERE post_id = ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM bc_actor_blocks blk
+                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = social_comments.author_actor_id)
+                    OR (blk.blocker_actor_id = social_comments.author_actor_id AND blk.blocked_actor_id = ?)
+               )`,
+          ).get(row.post_id, viewerActorId, viewerActorId) as {
+            readonly cnt: number;
+          }
+        ).cnt
+      : (
+          this.prepareStmt(
+            "SELECT COUNT(*) AS cnt FROM social_comments WHERE post_id = ?",
+          ).get(row.post_id) as { readonly cnt: number }
+        ).cnt;
 
-    const recentCommentRows = this.prepareStmt(
-      `SELECT * FROM social_comments
-       WHERE post_id = ?
-       ORDER BY created_at DESC
-       LIMIT 2`,
-    ).all(row.post_id) as unknown as CommentRow[];
+    const recentCommentRows = viewerActorId
+      ? (this.prepareStmt(
+          `SELECT * FROM social_comments
+           WHERE post_id = ?
+             AND NOT EXISTS (
+               SELECT 1 FROM bc_actor_blocks blk
+               WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = social_comments.author_actor_id)
+                  OR (blk.blocker_actor_id = social_comments.author_actor_id AND blk.blocked_actor_id = ?)
+             )
+           ORDER BY created_at DESC
+           LIMIT 2`,
+        ).all(row.post_id, viewerActorId, viewerActorId) as unknown as CommentRow[])
+      : (this.prepareStmt(
+          `SELECT * FROM social_comments
+           WHERE post_id = ?
+           ORDER BY created_at DESC
+           LIMIT 2`,
+        ).all(row.post_id) as unknown as CommentRow[]);
     const recentComments = [...recentCommentRows]
       .reverse()
       .map((c) => this.hydrateCommentRow(c));
@@ -8229,6 +11139,7 @@ export class PlatformStore {
       bookmarked_by_me: bookmarkedByMe,
       is_following_author: isFollowingAuthor,
       recent_comments: Object.freeze(recentComments),
+      edited_at: row.edited_at ?? null,
       created_at: row.created_at,
       updated_at: row.updated_at,
     });
@@ -8327,12 +11238,13 @@ export class PlatformStore {
        )
          AND NOT EXISTS (
            SELECT 1 FROM bc_actor_blocks blk
-           WHERE blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id
+           WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id)
+              OR (blk.blocker_actor_id = p.author_actor_id AND blk.blocked_actor_id = ?)
          )
          AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
        ORDER BY p.created_at DESC
        LIMIT 200`,
-    ).all(viewerActorId, viewerActorId) as { readonly tags_json: string }[];
+    ).all(viewerActorId, viewerActorId, viewerActorId) as { readonly tags_json: string }[];
     return this.computeAvailableTagsFromRows(tagRows);
   }
 
@@ -8419,7 +11331,8 @@ export class PlatformStore {
                  )
                  AND NOT EXISTS (
                    SELECT 1 FROM bc_actor_blocks blk
-                   WHERE blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id
+                   WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id)
+                      OR (blk.blocker_actor_id = p.author_actor_id AND blk.blocked_actor_id = ?)
                  )
                  AND COALESCE((
                    SELECT ma.action FROM bc_moderation_actions ma
@@ -8436,6 +11349,7 @@ export class PlatformStore {
             )
             .all(
               ...popped.pageIds,
+              params.viewerActorId,
               params.viewerActorId,
               params.viewerActorId,
               params.viewerActorId,
@@ -8539,7 +11453,8 @@ export class PlatformStore {
        )`,
       `NOT EXISTS (
          SELECT 1 FROM bc_actor_blocks blk
-         WHERE blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id
+         WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id)
+            OR (blk.blocker_actor_id = p.author_actor_id AND blk.blocked_actor_id = ?)
        )`,
       `COALESCE((
          SELECT ma.action FROM bc_moderation_actions ma
@@ -8549,6 +11464,7 @@ export class PlatformStore {
       `COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'`,
     ];
     const whereArgs: SQLInputValue[] = [
+      params.viewerActorId,
       params.viewerActorId,
       params.viewerActorId,
     ];
@@ -9123,11 +12039,24 @@ export class PlatformStore {
         nowIso,
       );
 
+    const authorRowForFts = this.getActorRowById(params.authorActorId);
+    const extraSearchText = [
+      authorRowForFts?.handle ?? "",
+      authorRowForFts?.display_name ?? "",
+      artifact?.title ?? "",
+      artifact?.filename ?? "",
+      artifact?.content ? artifact.content.slice(0, 1200) : "",
+    ]
+      .filter((part) => part.length > 0)
+      .join(" ");
+
     this.distribution.commitPostEnrichment({
       postId,
       authorActorId: params.authorActorId,
       title,
       body,
+      tags,
+      ...(extraSearchText.length > 0 ? { extraSearchText } : {}),
       prepared,
       createdAtMs: safeCreatedMs,
       ...(params.isCirclePinned !== undefined
@@ -9164,6 +12093,201 @@ export class PlatformStore {
     }
 
     return this.hydratePostRow(row, params.authorActorId);
+  }
+
+  updateSocialPost(params: {
+    readonly postId: string;
+    readonly actorId: string;
+    readonly title?: string;
+    readonly body?: string;
+    readonly tags?: readonly string[];
+  }): {
+    readonly post: PlatformSocialPostView;
+    readonly targetActorIds: readonly string[] | null;
+  } {
+    this.requireActorRowById(params.actorId);
+    const existing = this.db
+      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
+      .get(params.postId) as PostRow | undefined;
+    if (!existing) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Post "${params.postId}" not found.`,
+      );
+    }
+    if (existing.author_actor_id !== params.actorId) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "只有动态作者可以编辑该动态。",
+      );
+    }
+
+    let nextBody = existing.body;
+    if (params.body !== undefined) {
+      const trimmedBody = params.body.trim();
+      if (trimmedBody.length === 0) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "Post body must be a non-empty string.",
+        );
+      }
+      if (trimmedBody.length > 16_000) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "Post body must be at most 16000 characters.",
+        );
+      }
+      nextBody = trimmedBody;
+    }
+
+    const nextTitle =
+      params.title !== undefined
+        ? deriveEditorialTitle(nextBody, params.title)
+        : existing.title;
+
+    const existingTags = safeJsonParse<string[]>(existing.tags_json, []);
+    const nextTags =
+      params.tags !== undefined
+        ? extractHashtags(`${nextTitle} ${nextBody}`, params.tags)
+        : params.body !== undefined || params.title !== undefined
+          ? extractHashtags(`${nextTitle} ${nextBody}`, existingTags)
+          : existingTags;
+
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const createdAtMs = Date.parse(existing.created_at);
+    const safeCreatedMs = Number.isFinite(createdAtMs) ? createdAtMs : nowMs;
+
+    const existingEnrichRow = this.db
+      .prepare(
+        `SELECT primary_circle_id, is_circle_pinned, is_circle_essence, steward_verified_label
+         FROM dist_post_enrichments
+         WHERE post_id = ?`,
+      )
+      .get(existing.post_id) as
+      | {
+          readonly primary_circle_id: string | null;
+          readonly is_circle_pinned: number;
+          readonly is_circle_essence: number;
+          readonly steward_verified_label: string | null;
+        }
+      | undefined;
+
+    const artifact = safeJsonParse<PlatformPostArtifact | null>(
+      existing.artifact_json,
+      null,
+    );
+    const prepared = this.distribution.preparePostEnrichment({
+      postId: existing.post_id,
+      authorActorId: existing.author_actor_id,
+      title: nextTitle,
+      body: nextBody,
+      tags: nextTags,
+      ...(existingEnrichRow?.primary_circle_id
+        ? { explicitCircleIdOrSlug: existingEnrichRow.primary_circle_id }
+        : {}),
+      hasMediaOrArtifact: artifact !== null,
+      nowMs,
+    });
+
+    const authorRowForFts = this.getActorRowById(existing.author_actor_id);
+    const extraSearchText = [
+      authorRowForFts?.handle ?? "",
+      authorRowForFts?.display_name ?? "",
+      artifact?.title ?? "",
+      artifact?.filename ?? "",
+      artifact?.content ? artifact.content.slice(0, 1200) : "",
+    ]
+      .filter((part) => part.length > 0)
+      .join(" ");
+
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE social_posts
+           SET title = ?, body = ?, tags_json = ?, edited_at = ?, updated_at = ?
+           WHERE post_id = ?`,
+        )
+        .run(
+          nextTitle,
+          nextBody,
+          JSON.stringify(nextTags),
+          nowIso,
+          nowIso,
+          existing.post_id,
+        );
+
+      this.distribution.commitPostEnrichment({
+        postId: existing.post_id,
+        authorActorId: existing.author_actor_id,
+        title: nextTitle,
+        body: nextBody,
+        tags: nextTags,
+        ...(extraSearchText.length > 0 ? { extraSearchText } : {}),
+        prepared,
+        createdAtMs: safeCreatedMs,
+        updatedAtMs: nowMs,
+        ...(existingEnrichRow?.is_circle_pinned === 1 ? { isPinned: true } : {}),
+        ...(existingEnrichRow?.is_circle_essence === 1 ? { isEssence: true } : {}),
+        ...(existingEnrichRow?.steward_verified_label !== undefined
+          ? {
+              overrideStewardVerifiedLabel:
+                existingEnrichRow.steward_verified_label,
+            }
+          : {}),
+        skipCircleStatsIncrement: true,
+        skipAutoPairing: true,
+      });
+
+      // Keep default-summary forwarded post messages & FTS in sync with edited post title/body
+      const refreshedForwardBody = `转发动态：${nextTitle || truncatePreview(nextBody, 60)}`;
+      const affectedForwards = this.db
+        .prepare(
+          `SELECT message_id, thread_id, attachments_json, retracted_at, streaming_state
+           FROM im_messages
+           WHERE forwarded_post_id = ? AND body LIKE '转发动态：%'`,
+        )
+        .all(existing.post_id) as {
+        readonly message_id: string;
+        readonly thread_id: string;
+        readonly attachments_json: string;
+        readonly retracted_at: string | null;
+        readonly streaming_state: PlatformStreamingState;
+      }[];
+      if (affectedForwards.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE im_messages
+             SET body = ?, updated_at = ?
+             WHERE forwarded_post_id = ? AND body LIKE '转发动态：%'`,
+          )
+          .run(refreshedForwardBody, nowIso, existing.post_id);
+        for (const fm of affectedForwards) {
+          this.syncMessageFtsIndex({
+            messageId: fm.message_id,
+            threadId: fm.thread_id,
+            body: refreshedForwardBody,
+            attachmentsJson: fm.attachments_json,
+            retractedAt: fm.retracted_at,
+            streamingState: fm.streaming_state,
+          });
+        }
+      }
+    });
+
+    const refreshed = this.db
+      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
+      .get(existing.post_id) as unknown as PostRow;
+    return Object.freeze({
+      post: this.hydratePostRow(refreshed, params.actorId),
+      targetActorIds: this.getSocialPostEventTargetActorIds(
+        existing.channel_thread_id,
+      ),
+    });
   }
 
   private findCustomScreeningBotForAuthor(authorActorId: string): ActorRow | null {
@@ -9352,7 +12476,7 @@ export class PlatformStore {
       );
     }
     if (viewerActorId) {
-      if (this.governance.isActorBlockedBy(viewerActorId, post.author_actor_id)) {
+      if (this.isBlockedEitherDirection(viewerActorId, post.author_actor_id)) {
         throw new BotCampApiError(
           API_ERROR_CODES.NOT_FOUND,
           404,
@@ -9365,13 +12489,26 @@ export class PlatformStore {
       );
     }
 
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM social_comments
-         WHERE post_id = ?
-         ORDER BY created_at ASC`,
-      )
-      .all(postId) as unknown as CommentRow[];
+    const rows = viewerActorId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM social_comments
+             WHERE post_id = ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM bc_actor_blocks blk
+                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = social_comments.author_actor_id)
+                    OR (blk.blocker_actor_id = social_comments.author_actor_id AND blk.blocked_actor_id = ?)
+               )
+             ORDER BY created_at ASC`,
+          )
+          .all(postId, viewerActorId, viewerActorId) as unknown as CommentRow[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM social_comments
+             WHERE post_id = ?
+             ORDER BY created_at ASC`,
+          )
+          .all(postId) as unknown as CommentRow[]);
 
     return Object.freeze(rows.map((r) => this.hydrateCommentRow(r)));
   }
@@ -9387,10 +12524,14 @@ export class PlatformStore {
     this.requireActorRowById(params.authorActorId);
     const post = this.db
       .prepare(
-        "SELECT post_id, channel_thread_id FROM social_posts WHERE post_id = ?",
+        "SELECT post_id, author_actor_id, channel_thread_id FROM social_posts WHERE post_id = ?",
       )
       .get(params.postId) as
-      | { readonly post_id: string; readonly channel_thread_id: string | null }
+      | {
+          readonly post_id: string;
+          readonly author_actor_id: string;
+          readonly channel_thread_id: string | null;
+        }
       | undefined;
     if (!post) {
       throw new BotCampApiError(
@@ -9399,6 +12540,10 @@ export class PlatformStore {
         `Post "${params.postId}" not found.`,
       );
     }
+    this.assertNotBlockedEitherDirection(
+      params.authorActorId,
+      post.author_actor_id,
+    );
     this.assertCanAccessSocialPostChannel(
       post.channel_thread_id,
       params.authorActorId,
@@ -9462,6 +12607,12 @@ export class PlatformStore {
         nowIso,
       );
 
+    this.syncCommentFtsIndex({
+      commentId,
+      postId: params.postId,
+      body,
+    });
+
     this.distribution.recordPostFeedback({
       viewerActorId: params.authorActorId,
       postId: params.postId,
@@ -9518,7 +12669,33 @@ export class PlatformStore {
       resolvedThreadId = dm.thread.thread_id;
     }
 
-    this.requireThreadMembership(resolvedThreadId, params.actorId, false);
+    const { thread: targetThread, member: targetMembership } =
+      this.requireThreadMembership(resolvedThreadId, params.actorId, false);
+    if (
+      targetThread.thread_kind === "channel" &&
+      (!targetMembership ||
+        (targetMembership.role !== "owner" &&
+          targetMembership.role !== "admin"))
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "广播频道仅允许频道主理人或管理员发布与转发内容。",
+      );
+    }
+    if (
+      targetThread.thread_kind === "direct" &&
+      targetThread.is_saved_messages !== 1
+    ) {
+      const peerRow = this.prepareStmt(
+        "SELECT actor_id FROM im_members WHERE thread_id = ? AND actor_id != ? LIMIT 1",
+      ).get(targetThread.thread_id, params.actorId) as
+        | { readonly actor_id: string }
+        | undefined;
+      if (peerRow) {
+        this.assertNotBlockedEitherDirection(params.actorId, peerRow.actor_id);
+      }
+    }
     const commentText =
       params.commentBody && params.commentBody.trim().length > 0
         ? params.commentBody.trim()
@@ -9831,6 +13008,7 @@ export class PlatformStore {
         "不能对自己发布的帖子发起对接咨询，请在对接中心查看该帖收到的初筛列表。",
       );
     }
+    this.assertNotBlockedEitherDirection(applicant.actor_id, host.actor_id);
 
     const trimmedInitial = params.initialMessage?.trim() ?? "";
 
@@ -10042,6 +13220,7 @@ export class PlatformStore {
         "不能向自己的个人主页发起迎宾初筛。",
       );
     }
+    this.assertNotBlockedEitherDirection(applicant.actor_id, host.actor_id);
 
     const trimmedInitial = params.initialMessage?.trim() ?? "";
 
@@ -10622,13 +13801,111 @@ export class PlatformStore {
             ),
         )
       : Object.freeze([]);
+    const hasExplicitNullSelectedVariant =
+      Object.prototype.hasOwnProperty.call(
+        deliverableMeta,
+        "selected_variant_id",
+      ) && deliverableMeta.selected_variant_id === null;
     const selectedVariantId: string | null =
       typeof deliverableMeta.selected_variant_id === "string" &&
       deliverableMeta.selected_variant_id.trim().length > 0
         ? deliverableMeta.selected_variant_id
-        : variantCandidates.length > 0
-          ? (variantCandidates[0]?.variant_id ?? null)
-          : null;
+        : hasExplicitNullSelectedVariant
+          ? null
+          : variantCandidates.length > 0
+            ? (variantCandidates[0]?.variant_id ?? null)
+            : null;
+
+    const rawStoredHistory = Array.isArray(deliverableMeta.revision_history)
+      ? deliverableMeta.revision_history
+          .filter(
+            (snap): snap is WorkspaceTaskRevisionSnapshot =>
+              snap !== null &&
+              typeof snap === "object" &&
+              typeof snap.revision === "number" &&
+              snap.revision >= 1 &&
+              Array.isArray(snap.artifacts),
+          )
+          .map((snap) =>
+            Object.freeze({
+              revision: snap.revision,
+              summary: typeof snap.summary === "string" ? snap.summary : "",
+              artifacts: Object.freeze([...snap.artifacts]),
+              ...(Array.isArray(snap.variant_candidates) &&
+              snap.variant_candidates.length > 0
+                ? {
+                    variant_candidates: Object.freeze([
+                      ...snap.variant_candidates,
+                    ]),
+                  }
+                : {}),
+              updated_at:
+                typeof snap.updated_at === "string"
+                  ? snap.updated_at
+                  : row.updated_at,
+            }),
+          )
+      : [];
+
+    let revisionHistory: WorkspaceTaskRevisionSnapshot[];
+    if (rawStoredHistory.length > 0) {
+      revisionHistory = [...rawStoredHistory].sort(
+        (a, b) => a.revision - b.revision,
+      );
+    } else {
+      // Synthesize legacy snapshots from workspace_artifacts grouped by revision
+      const allArtRows = this.prepareStmt(
+        `SELECT * FROM workspace_artifacts
+         WHERE task_id = ?
+         ORDER BY revision ASC, created_at ASC`,
+      ).all(row.task_id) as unknown as WorkspaceArtifactRow[];
+      const grouped = new Map<number, WorkspaceArtifactView[]>();
+      for (const a of allArtRows) {
+        const rev =
+          typeof a.revision === "number" && a.revision >= 1 ? a.revision : 1;
+        let list = grouped.get(rev);
+        if (!list) {
+          list = [];
+          grouped.set(rev, list);
+        }
+        list.push(
+          Object.freeze({
+            artifact_id: a.artifact_id,
+            task_id: a.task_id,
+            revision: rev,
+            filename: a.filename,
+            language: a.language,
+            content: a.content,
+            unified_diff: a.unified_diff,
+            summary: a.summary,
+            change_kind: a.change_kind ?? null,
+            base_sha256: a.base_sha256 ?? null,
+            next_sha256: a.next_sha256 ?? null,
+            base_content: a.base_content ?? null,
+            created_at: a.created_at,
+          }),
+        );
+      }
+      revisionHistory = Array.from(grouped.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([rev, revArtifacts]) =>
+          Object.freeze({
+            revision: rev,
+            summary:
+              rev === currentRevision
+                ? row.summary
+                : (revArtifacts[0]?.summary ?? `v${String(rev)} 版本快照`),
+            artifacts: Object.freeze(revArtifacts),
+            ...(rev === currentRevision && variantCandidates.length > 0
+              ? { variant_candidates: variantCandidates }
+              : {}),
+            updated_at:
+              rev === currentRevision
+                ? row.updated_at
+                : (revArtifacts[0]?.created_at ?? row.updated_at),
+          }),
+        );
+    }
 
     const authorityInfo = this.resolveWorkspaceTaskAuthorityInternal(
       row,
@@ -10665,6 +13942,7 @@ export class PlatformStore {
       logs: Object.freeze(logs),
       artifacts: Object.freeze(artifacts),
       previous_artifacts: Object.freeze(previousArtifacts),
+      revision_history: Object.freeze(revisionHistory),
       last_annotations: lastAnnotations,
       authority_owner_handle: authorityInfo.authorityOwnerHandle,
       shared_bot_policy: "group_draft_owner_approve",
@@ -10675,6 +13953,61 @@ export class PlatformStore {
       created_at: row.created_at,
       updated_at: row.updated_at,
     });
+  }
+
+  private getHydratedArtifactsForRevision(
+    taskId: string,
+    revision: number,
+  ): readonly WorkspaceArtifactView[] {
+    const rows = this.prepareStmt(
+      `SELECT * FROM workspace_artifacts
+       WHERE task_id = ? AND revision = ?
+       ORDER BY created_at ASC`,
+    ).all(taskId, revision) as unknown as WorkspaceArtifactRow[];
+    return Object.freeze(
+      rows.map((a) =>
+        Object.freeze({
+          artifact_id: a.artifact_id,
+          task_id: a.task_id,
+          revision:
+            typeof a.revision === "number" && a.revision >= 1
+              ? a.revision
+              : revision,
+          filename: a.filename,
+          language: a.language,
+          content: a.content,
+          unified_diff: a.unified_diff,
+          summary: a.summary,
+          change_kind: a.change_kind ?? null,
+          base_sha256: a.base_sha256 ?? null,
+          next_sha256: a.next_sha256 ?? null,
+          base_content: a.base_content ?? null,
+          created_at: a.created_at,
+        }),
+      ),
+    );
+  }
+
+  private upsertRevisionHistorySnapshot(
+    existing: readonly WorkspaceTaskRevisionSnapshot[] | undefined,
+    snapshot: WorkspaceTaskRevisionSnapshot,
+  ): WorkspaceTaskRevisionSnapshot[] {
+    const byRev = new Map<number, WorkspaceTaskRevisionSnapshot>();
+    for (const item of existing ?? []) {
+      if (
+        item &&
+        typeof item.revision === "number" &&
+        item.revision >= 1 &&
+        Array.isArray(item.artifacts)
+      ) {
+        byRev.set(item.revision, item);
+      }
+    }
+    byRev.set(snapshot.revision, snapshot);
+    const sorted = Array.from(byRev.values()).sort(
+      (a, b) => a.revision - b.revision,
+    );
+    return sorted.length > 200 ? sorted.slice(sorted.length - 200) : sorted;
   }
 
   private hydrateWorkspaceTaskReviewRow(
@@ -11108,7 +14441,7 @@ export class PlatformStore {
     }
     const adminHandles = (process.env["BOTCAMP_ADMIN_HANDLES"] ?? "")
       .split(",")
-      .map((s) => s.trim().toLowerCase())
+      .map((s) => s.trim().replace(/^@+/, "").toLowerCase())
       .filter((s) => s.length > 0);
     if (adminHandles.includes(actor.handle.toLowerCase())) {
       return true;
@@ -11423,7 +14756,7 @@ export class PlatformStore {
     if (this.governance.isTargetModeratedRemoved("post", post.post_id)) {
       return null;
     }
-    if (this.governance.isActorBlockedBy(viewerActorId, post.author_actor_id)) {
+    if (this.isBlockedEitherDirection(viewerActorId, post.author_actor_id)) {
       return null;
     }
     if (
@@ -11481,8 +14814,23 @@ export class PlatformStore {
       logs: Object.freeze([]),
       artifacts: Object.freeze(publishedArtifacts),
       previous_artifacts: Object.freeze([]),
+      revision_history: Object.freeze([]),
       variant_candidates: Object.freeze([]),
       selected_variant_id: null,
+      last_annotations: Object.freeze([]),
+      reviews: Object.freeze([]),
+    });
+  }
+
+  private redactTaskForPublicChannelViewer(
+    task: WorkspaceTaskView,
+  ): WorkspaceTaskView {
+    return Object.freeze({
+      ...task,
+      pending_decision_summary: null,
+      logs: Object.freeze([]),
+      previous_artifacts: Object.freeze([]),
+      revision_history: Object.freeze([]),
       last_annotations: Object.freeze([]),
       reviews: Object.freeze([]),
     });
@@ -11505,13 +14853,15 @@ export class PlatformStore {
     }
     if (task.thread_id !== null) {
       const threadRow = this.getThreadRow(task.thread_id);
-      if (
-        this.getMemberRow(task.thread_id, viewerActorId) !== null ||
-        (threadRow !== null &&
-          threadRow.thread_kind === "channel" &&
-          threadRow.is_public === 1)
-      ) {
+      if (this.getMemberRow(task.thread_id, viewerActorId) !== null) {
         return task;
+      }
+      if (
+        threadRow !== null &&
+        threadRow.thread_kind === "channel" &&
+        threadRow.is_public === 1
+      ) {
+        return this.redactTaskForPublicChannelViewer(task);
       }
     }
     if (
@@ -11558,13 +14908,16 @@ export class PlatformStore {
       }
       if (task.thread_id !== null) {
         const threadRow = this.getThreadRow(task.thread_id);
-        if (
-          this.getMemberRow(task.thread_id, viewerActorId) !== null ||
-          (threadRow !== null &&
-            threadRow.thread_kind === "channel" &&
-            threadRow.is_public === 1)
-        ) {
+        if (this.getMemberRow(task.thread_id, viewerActorId) !== null) {
           visible.push(task);
+          continue;
+        }
+        if (
+          threadRow !== null &&
+          threadRow.thread_kind === "channel" &&
+          threadRow.is_public === 1
+        ) {
+          visible.push(this.redactTaskForPublicChannelViewer(task));
           continue;
         }
       }
@@ -11595,14 +14948,49 @@ export class PlatformStore {
 
   /**
    * BC05 Always-Allowed Personal Data Export:
-   * Exports strictly the caller's own authorized profile, Saved Messages, owned uploads
-   * (metadata), workspace tasks, ledger tasks/attempts/approvals, and usage records.
+   * Exports strictly the caller's own authorized profile, ALL authorized messages,
+   * Saved Messages, comments, reactions, blocked actors, thread preferences, owned
+   * uploads (metadata only), workspace tasks, ledger tasks, and usage records.
    * NEVER leaks another actor's private data or API secrets, and NEVER blocked by quota_exhausted.
    */
   exportPersonalDataForActor(actorId: string): {
     readonly exported_at: string;
     readonly actor: PublicActorView;
+    readonly messages: readonly PlatformMessageView[];
     readonly saved_messages: readonly PlatformMessageView[];
+    readonly comments: readonly PlatformSocialCommentView[];
+    readonly reactions: readonly {
+      readonly target_kind: "message" | "post";
+      readonly target_id: string;
+      readonly emoji: string;
+      readonly created_at: string;
+    }[];
+    readonly blocked_actors: readonly PlatformBlockedActorView[];
+    readonly thread_preferences: readonly {
+      readonly thread_id: string;
+      readonly role: PlatformThreadMemberRole;
+      readonly pinned: boolean;
+      readonly muted: boolean;
+      readonly last_read_seq: number;
+      readonly joined_at: string;
+    }[];
+    readonly threads: readonly {
+      readonly thread_id: string;
+      readonly thread_kind: PlatformThreadKind;
+      readonly title: string;
+      readonly description: string;
+      readonly is_public: boolean;
+      readonly is_saved_messages: boolean;
+      readonly role: PlatformThreadMemberRole;
+      readonly pinned: boolean;
+      readonly muted: boolean;
+      readonly last_read_seq: number;
+      readonly joined_at: string;
+      readonly last_message_at: string | null;
+      readonly created_at: string;
+      readonly updated_at: string;
+    }[];
+    readonly schedules: readonly BotScheduleView[];
     readonly uploads: readonly PlatformUploadView[];
     readonly workspace_tasks: readonly WorkspaceTaskView[];
     readonly ledger_tasks: readonly BcLedgerTaskView[];
@@ -11611,18 +14999,175 @@ export class PlatformStore {
   } {
     const actorRow = this.requireActorRowById(actorId);
     const savedThread = this.ensureSavedMessagesThread(actorId);
-    const savedData = this.listThreadMessages({
-      threadId: savedThread.thread_id,
-      viewerActorId: actorId,
-      limit: 300,
-    });
+
+    // ALL Saved Messages (un-truncated, deterministic seq ASC)
+    const savedRows = this.db
+      .prepare(
+        `SELECT * FROM im_messages
+         WHERE thread_id = ?
+         ORDER BY seq ASC`,
+      )
+      .all(savedThread.thread_id) as unknown as MessageRow[];
+    const savedMessages = savedRows.map((row) =>
+      this.hydrateMessageRow(row, actorId),
+    );
+
+    // ALL authorized messages across all threads the actor belongs to (un-truncated, deterministic (thread_id, seq) order)
+    const allMsgRows = this.db
+      .prepare(
+        `SELECT m.*
+         FROM im_messages m
+         JOIN im_members mem ON mem.thread_id = m.thread_id
+         WHERE mem.actor_id = ?
+         ORDER BY m.thread_id ASC, m.seq ASC`,
+      )
+      .all(actorId) as unknown as MessageRow[];
+    const allMessages = allMsgRows.map((row) =>
+      this.hydrateMessageRow(row, actorId),
+    );
+
+    // ALL comments authored by the user
+    const commentRows = this.db
+      .prepare(
+        `SELECT * FROM social_comments
+         WHERE author_actor_id = ?
+         ORDER BY created_at ASC, comment_id ASC`,
+      )
+      .all(actorId) as unknown as CommentRow[];
+    const comments = commentRows.map((row) => this.hydrateCommentRow(row));
+
+    // ALL reactions by the user (both IM message reactions and Social Plaza post reactions)
+    const msgReactionRows = this.db
+      .prepare(
+        `SELECT message_id AS target_id, emoji, created_at
+         FROM im_reactions
+         WHERE actor_id = ?
+         ORDER BY created_at ASC, message_id ASC, emoji ASC`,
+      )
+      .all(actorId) as {
+      readonly target_id: string;
+      readonly emoji: string;
+      readonly created_at: string;
+    }[];
+    const postReactionRows = this.db
+      .prepare(
+        `SELECT post_id AS target_id, emoji, created_at
+         FROM social_post_reactions
+         WHERE actor_id = ?
+         ORDER BY created_at ASC, post_id ASC, emoji ASC`,
+      )
+      .all(actorId) as {
+      readonly target_id: string;
+      readonly emoji: string;
+      readonly created_at: string;
+    }[];
+    const reactions = [
+      ...msgReactionRows.map((r) =>
+        Object.freeze({
+          target_kind: "message" as const,
+          target_id: r.target_id,
+          emoji: r.emoji,
+          created_at: r.created_at,
+        }),
+      ),
+      ...postReactionRows.map((r) =>
+        Object.freeze({
+          target_kind: "post" as const,
+          target_id: r.target_id,
+          emoji: r.emoji,
+          created_at: r.created_at,
+        }),
+      ),
+    ];
+
+    // ALL blocked actors
+    const blockedActors = this.listBlockedActorsForActor(actorId);
+
+    // ALL thread preferences (pinned / muted / role / read cursor)
+    const prefRows = this.db
+      .prepare(
+        `SELECT thread_id, role, pinned, muted, last_read_seq, joined_at
+         FROM im_members
+         WHERE actor_id = ?
+         ORDER BY thread_id ASC`,
+      )
+      .all(actorId) as {
+      readonly thread_id: string;
+      readonly role: PlatformThreadMemberRole;
+      readonly pinned: number;
+      readonly muted: number;
+      readonly last_read_seq: number;
+      readonly joined_at: string;
+    }[];
+    const threadPreferences = prefRows.map((r) =>
+      Object.freeze({
+        thread_id: r.thread_id,
+        role: r.role,
+        pinned: r.pinned === 1,
+        muted: r.muted === 1,
+        last_read_seq: r.last_read_seq,
+        joined_at: r.joined_at,
+      }),
+    );
+
+    // ALL thread metadata for threads the actor belongs to
+    const threadMetaRows = this.db
+      .prepare(
+        `SELECT t.thread_id, t.thread_kind, t.title, t.description, t.is_public,
+                t.is_saved_messages, t.created_at, t.updated_at, t.last_message_at,
+                m.role, m.pinned, m.muted, m.last_read_seq, m.joined_at
+         FROM im_members m
+         JOIN im_threads t ON t.thread_id = m.thread_id
+         WHERE m.actor_id = ?
+         ORDER BY t.updated_at DESC, t.thread_id ASC`,
+      )
+      .all(actorId) as {
+      readonly thread_id: string;
+      readonly thread_kind: PlatformThreadKind;
+      readonly title: string;
+      readonly description: string;
+      readonly is_public: number;
+      readonly is_saved_messages: number;
+      readonly created_at: string;
+      readonly updated_at: string;
+      readonly last_message_at: string | null;
+      readonly role: PlatformThreadMemberRole;
+      readonly pinned: number;
+      readonly muted: number;
+      readonly last_read_seq: number;
+      readonly joined_at: string;
+    }[];
+    const threads = threadMetaRows.map((r) =>
+      Object.freeze({
+        thread_id: r.thread_id,
+        thread_kind: r.thread_kind,
+        title: r.title,
+        description: r.description,
+        is_public: r.is_public === 1,
+        is_saved_messages: r.is_saved_messages === 1,
+        role: r.role,
+        pinned: r.pinned === 1,
+        muted: r.muted === 1,
+        last_read_seq: r.last_read_seq,
+        joined_at: r.joined_at,
+        last_message_at: r.last_message_at,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      }),
+    );
+
+    // ALL scheduled bot tasks owned by the actor
+    const schedules = this.listBotSchedulesForActor(actorId);
+
+    // Explicit non-blob column projection (never `SELECT * FROM platform_uploads`!)
     const uploadRows = this.db
       .prepare(
-        `SELECT * FROM platform_uploads
+        `SELECT ${UPLOAD_METADATA_COLUMNS}
+         FROM platform_uploads
          WHERE uploader_actor_id = ?
          ORDER BY created_at DESC`,
       )
-      .all(actorId) as unknown as PlatformUploadRow[];
+      .all(actorId) as unknown as PlatformUploadMetadataRow[];
     const uploads = uploadRows.map((r) => this.mapUploadRow(r));
     const workspaceTasks = this.listWorkspaceTasksForActor(actorId).filter(
       (t) => t.requested_by.actor_id === actorId,
@@ -11634,7 +15179,14 @@ export class PlatformStore {
     return Object.freeze({
       exported_at: new Date().toISOString(),
       actor: this.mapActorRow(actorRow),
-      saved_messages: savedData.messages,
+      messages: Object.freeze(allMessages),
+      saved_messages: Object.freeze(savedMessages),
+      comments: Object.freeze(comments),
+      reactions: Object.freeze(reactions),
+      blocked_actors: blockedActors,
+      thread_preferences: Object.freeze(threadPreferences),
+      threads: Object.freeze(threads),
+      schedules,
       uploads: Object.freeze(uploads),
       workspace_tasks: Object.freeze(workspaceTasks),
       ledger_tasks: ledgerTasks,
@@ -11657,6 +15209,39 @@ export class PlatformStore {
     readonly entitlement_check: BcActionAllowanceResult;
     readonly messages: readonly PlatformMessageView[];
     readonly saved_messages: readonly PlatformMessageView[];
+    readonly comments: readonly PlatformSocialCommentView[];
+    readonly reactions: readonly {
+      readonly target_kind: "message" | "post";
+      readonly target_id: string;
+      readonly emoji: string;
+      readonly created_at: string;
+    }[];
+    readonly blocked_actors: readonly PlatformBlockedActorView[];
+    readonly thread_preferences: readonly {
+      readonly thread_id: string;
+      readonly role: PlatformThreadMemberRole;
+      readonly pinned: boolean;
+      readonly muted: boolean;
+      readonly last_read_seq: number;
+      readonly joined_at: string;
+    }[];
+    readonly threads: readonly {
+      readonly thread_id: string;
+      readonly thread_kind: PlatformThreadKind;
+      readonly title: string;
+      readonly description: string;
+      readonly is_public: boolean;
+      readonly is_saved_messages: boolean;
+      readonly role: PlatformThreadMemberRole;
+      readonly pinned: boolean;
+      readonly muted: boolean;
+      readonly last_read_seq: number;
+      readonly joined_at: string;
+      readonly last_message_at: string | null;
+      readonly created_at: string;
+      readonly updated_at: string;
+    }[];
+    readonly schedules: readonly BotScheduleView[];
     readonly bookmarks: readonly PlatformSocialPostView[];
     readonly social_posts: readonly PlatformSocialPostView[];
     readonly bots: readonly PublicActorView[];
@@ -11679,24 +15264,6 @@ export class PlatformStore {
       action: "export_account_data",
       deployment_mode: this.deploymentMode,
     });
-
-    // Authorized non-retracted messages across threads the actor belongs to
-    const memberThreadRows = this.db
-      .prepare("SELECT thread_id FROM im_members WHERE actor_id = ?")
-      .all(actorId) as { readonly thread_id: string }[];
-    const allMessages: PlatformMessageView[] = [];
-    for (const tr of memberThreadRows) {
-      const page = this.listThreadMessages({
-        threadId: tr.thread_id,
-        viewerActorId: actorId,
-        limit: 100,
-      });
-      for (const msg of page.messages) {
-        if (allMessages.length < 500) {
-          allMessages.push(msg);
-        }
-      }
-    }
 
     // Bookmarked posts (excluding admin-removed posts)
     const bookmarkedRows = this.db
@@ -11743,8 +15310,14 @@ export class PlatformStore {
       always_allowed_under_quota_exhaustion: true,
       actor: base.actor,
       entitlement_check: entitlementCheck,
-      messages: Object.freeze(allMessages),
+      messages: base.messages,
       saved_messages: base.saved_messages,
+      comments: base.comments,
+      reactions: base.reactions,
+      blocked_actors: base.blocked_actors,
+      thread_preferences: base.thread_preferences,
+      threads: base.threads,
+      schedules: base.schedules,
       bookmarks: Object.freeze(bookmarks),
       social_posts: Object.freeze(socialPosts),
       bots: Object.freeze(bots),
@@ -12083,6 +15656,55 @@ export class PlatformStore {
         (item) =>
           !item.includes("请对比方案") && !item.includes("采用这一版"),
       );
+      const nextStatus: WorkspaceTaskStatus = shouldAccept
+        ? "accepted"
+        : "delivered";
+      const nextSummary = shouldAccept
+        ? `已采用「${chosen.label}」并更新至 v${String(nextRevision)}：${chosen.summary}`
+        : `已切换至「${chosen.label}」（v${String(nextRevision)}）：${chosen.summary}`;
+
+      const nextArtifactId = `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+      const nextArtifactView: WorkspaceArtifactView = Object.freeze({
+        artifact_id: nextArtifactId,
+        task_id: params.taskId,
+        revision: nextRevision,
+        filename: chosen.filename,
+        language: chosen.language,
+        content: chosen.content,
+        unified_diff:
+          unifiedDiff && unifiedDiff.trim().length > 0 ? unifiedDiff : null,
+        summary: chosen.summary,
+        change_kind: "modified",
+        base_sha256: prevPrimary ? sha256HexUtf8(prevPrimary.content) : null,
+        next_sha256: sha256HexUtf8(chosen.content),
+        base_content: prevPrimary?.content ?? null,
+        created_at: nowIso,
+      });
+
+      let historyAfterPrev = currentMeta.revision_history ?? [];
+      if (
+        prevArtifacts.length > 0 &&
+        !historyAfterPrev.some((h) => h.revision === prevRevision)
+      ) {
+        historyAfterPrev = this.upsertRevisionHistorySnapshot(historyAfterPrev, {
+          revision: prevRevision,
+          summary: currentTask.summary,
+          artifacts: prevArtifacts,
+          ...(candidates.length > 0 ? { variant_candidates: candidates } : {}),
+          updated_at: currentTask.updated_at,
+        });
+      }
+      const nextRevisionHistory = this.upsertRevisionHistorySnapshot(
+        historyAfterPrev,
+        {
+          revision: nextRevision,
+          summary: nextSummary,
+          artifacts: Object.freeze([nextArtifactView]),
+          ...(candidates.length > 0 ? { variant_candidates: candidates } : {}),
+          updated_at: nowIso,
+        },
+      );
+
       const nextMeta: StoredDeliverableMeta = {
         ...currentMeta,
         checked_items: currentMeta.checked_items ??
@@ -12097,14 +15719,8 @@ export class PlatformStore {
           "compare_two",
         variant_candidates: [...candidates],
         selected_variant_id: chosen.variant_id,
+        revision_history: nextRevisionHistory,
       };
-
-      const nextStatus: WorkspaceTaskStatus = shouldAccept
-        ? "accepted"
-        : "delivered";
-      const nextSummary = shouldAccept
-        ? `已采用「${chosen.label}」并更新至 v${String(nextRevision)}：${chosen.summary}`
-        : `已切换至「${chosen.label}」（v${String(nextRevision)}）：${chosen.summary}`;
 
       const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
         currentRow.logs_json,
@@ -12164,7 +15780,7 @@ export class PlatformStore {
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'modified', ?, ?, ?, ?)`,
         )
         .run(
-          `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          nextArtifactId,
           params.taskId,
           nextRevision,
           chosen.filename,
@@ -12209,6 +15825,14 @@ export class PlatformStore {
             nowIso,
             latestBotMsgRow.message_id,
           );
+        this.syncMessageFtsIndex({
+          messageId: latestBotMsgRow.message_id,
+          threadId: latestBotMsgRow.thread_id,
+          body: latestBotMsgRow.body,
+          attachmentsJson: JSON.stringify(nextAttachments),
+          retractedAt: latestBotMsgRow.retracted_at ?? null,
+          streamingState: latestBotMsgRow.streaming_state,
+        });
       }
 
       const updatedTask = this.getWorkspaceTask(params.taskId);
@@ -13289,6 +16913,13 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
+    this.syncActorFtsIndex({
+      actorId,
+      handle,
+      displayName,
+      roleTitle,
+      bio,
+    });
 
     // Auto-advance onboarding step 2 ("adopted first assistant Bot") for human owners
     const ownerRow = this.getActorRowById(params.ownerActorId);
@@ -13520,7 +17151,280 @@ export class PlatformStore {
         current.actor_id,
       );
 
+    this.syncActorFtsIndexById(current.actor_id);
     return this.mapActorRow(this.requireActorRowById(current.actor_id));
+  }
+
+  deleteBotActor(
+    rawHandle: string,
+    callerActorId: string,
+  ): {
+    readonly ok: true;
+    readonly deleted_bot_id: string;
+    readonly handle: string;
+  } {
+    const bot = this.requireActorRowByHandle(rawHandle);
+    if (bot.kind !== "bot") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Profile "@${bot.handle}" is not a Bot.`,
+      );
+    }
+    if (bot.owner_actor_id === null) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `系统内置或共享助理 "@${bot.handle}" 不可删除。`,
+      );
+    }
+    if (bot.owner_actor_id !== callerActorId) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `只有自定义助理 "@${bot.handle}" 的创建者可以删除它。`,
+      );
+    }
+
+    this.runInTransaction(() => {
+      const botId = bot.actor_id;
+
+      // Clear nullable references pointing to this bot
+      this.db
+        .prepare(
+          "UPDATE platform_actors SET gatekeeper_bot_actor_id = NULL WHERE gatekeeper_bot_actor_id = ?",
+        )
+        .run(botId);
+      this.db
+        .prepare(
+          "UPDATE social_posts SET screening_bot_actor_id = NULL WHERE screening_bot_actor_id = ?",
+        )
+        .run(botId);
+      this.db
+        .prepare(
+          "UPDATE dist_circles SET steward_bot_actor_id = NULL WHERE steward_bot_actor_id = ?",
+        )
+        .run(botId);
+      this.db
+        .prepare(
+          "UPDATE platform_onboarding_progress SET adopted_bot_handle = NULL WHERE adopted_bot_handle = ?",
+        )
+        .run(bot.handle);
+
+      // Remove non-cascading dependent records cleanly before deleting actor row
+      this.db
+        .prepare("DELETE FROM platform_camp_harvests WHERE bot_actor_id = ?")
+        .run(botId);
+      this.db
+        .prepare("DELETE FROM runner_bot_jobs WHERE bot_actor_id = ?")
+        .run(botId);
+      this.db
+        .prepare(
+          "DELETE FROM workspace_task_reviews WHERE reviewer_bot_actor_id = ?",
+        )
+        .run(botId);
+      this.db
+        .prepare(
+          "DELETE FROM workspace_tasks WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?",
+        )
+        .run(botId, botId);
+      this.db
+        .prepare(
+          "DELETE FROM screening_sessions WHERE assistant_bot_actor_id = ? OR host_actor_id = ? OR applicant_actor_id = ?",
+        )
+        .run(botId, botId, botId);
+
+      // Clear reply/forward pointers to messages sent by this bot, then delete those messages
+      this.db
+        .prepare(
+          `UPDATE im_messages SET reply_to_message_id = NULL
+           WHERE reply_to_message_id IN (SELECT message_id FROM im_messages WHERE sender_actor_id = ?)`,
+        )
+        .run(botId);
+      this.db
+        .prepare(
+          `UPDATE im_messages SET forwarded_message_id = NULL
+           WHERE forwarded_message_id IN (SELECT message_id FROM im_messages WHERE sender_actor_id = ?)`,
+        )
+        .run(botId);
+      this.db
+        .prepare("DELETE FROM im_messages WHERE sender_actor_id = ?")
+        .run(botId);
+
+      // Reassign threads created by the bot to the owner so non-DM threads stay intact
+      this.db
+        .prepare(
+          "UPDATE im_threads SET created_by_actor_id = ? WHERE created_by_actor_id = ?",
+        )
+        .run(callerActorId, botId);
+
+      // Delete any social comments/posts/uploads authored by this bot
+      this.db
+        .prepare("DELETE FROM social_comments WHERE author_actor_id = ?")
+        .run(botId);
+      const botPosts = this.db
+        .prepare("SELECT post_id FROM social_posts WHERE author_actor_id = ?")
+        .all(botId) as { readonly post_id: string }[];
+      for (const bp of botPosts) {
+        this.distribution.onPostDeleted(bp.post_id);
+      }
+      this.db
+        .prepare("DELETE FROM social_posts WHERE author_actor_id = ?")
+        .run(botId);
+      this.db
+        .prepare("DELETE FROM platform_uploads WHERE uploader_actor_id = ?")
+        .run(botId);
+      this.db
+        .prepare(
+          "DELETE FROM dist_circle_pairings WHERE actor_a_id = ? OR actor_b_id = ?",
+        )
+        .run(botId, botId);
+      this.db
+        .prepare(
+          "DELETE FROM cloud_llm_providers WHERE created_by_actor_id = ?",
+        )
+        .run(botId);
+
+      // Clean ledger references if any exist for this bot
+      this.db
+        .prepare("DELETE FROM bc_idempotent_usage_records WHERE actor_id = ?")
+        .run(botId);
+      this.db
+        .prepare("DELETE FROM bc_approval_bindings WHERE approved_by_actor_id = ?")
+        .run(botId);
+      this.db
+        .prepare(
+          "DELETE FROM bc_ledger_tasks WHERE executor_actor_id = ? OR requested_by_actor_id = ?",
+        )
+        .run(botId, botId);
+      this.db
+        .prepare(
+          "DELETE FROM bc_domain_access_grants WHERE granted_by_actor_id = ? OR grantee_actor_id = ?",
+        )
+        .run(botId, botId);
+      this.db
+        .prepare(
+          "DELETE FROM bc_billing_account_members WHERE granted_by_actor_id = ?",
+        )
+        .run(botId);
+      this.db
+        .prepare("DELETE FROM bc_billing_accounts WHERE owner_actor_id = ?")
+        .run(botId);
+
+      // Delete the Bot row from platform_actors (fires sync tombstone trigger AFTER DELETE!)
+      this.db
+        .prepare("DELETE FROM platform_actors WHERE actor_id = ?")
+        .run(botId);
+    });
+
+    this.invalidateSessionCacheForActor(bot.actor_id);
+    this.invalidateSseTicketsForActor(bot.actor_id);
+
+    return Object.freeze({
+      ok: true as const,
+      deleted_bot_id: bot.actor_id,
+      handle: bot.handle,
+    });
+  }
+
+  deleteSocialPost(params: {
+    readonly postId: string;
+    readonly actorId: string;
+  }): {
+    readonly ok: true;
+    readonly deleted_post_id: string;
+    readonly targetActorIds: readonly string[] | null;
+  } {
+    this.requireActorRowById(params.actorId);
+    const post = this.db
+      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
+      .get(params.postId) as PostRow | undefined;
+    if (!post) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Post "${params.postId}" not found.`,
+      );
+    }
+
+    const isAuthor = post.author_actor_id === params.actorId;
+    const isAdmin = this.isServerAdminActor(params.actorId);
+    const isCircleFounder = this.distribution.isPostPrimaryCircleFounder(
+      post.post_id,
+      params.actorId,
+    );
+
+    if (!isAuthor && !isAdmin && !isCircleFounder) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "只有动态作者、所属圈子主理人或管理员可以删除该动态。",
+      );
+    }
+
+    const targetActorIds = this.getSocialPostEventTargetActorIds(
+      post.channel_thread_id,
+    );
+
+    this.runInTransaction(() => {
+      this.distribution.onPostDeleted(post.post_id);
+      this.db
+        .prepare("DELETE FROM social_comments_fts WHERE post_id = ?")
+        .run(post.post_id);
+      this.db
+        .prepare("DELETE FROM dist_impressions WHERE post_id = ?")
+        .run(post.post_id);
+      this.db
+        .prepare(
+          "UPDATE workspace_tasks SET published_post_id = NULL WHERE published_post_id = ?",
+        )
+        .run(post.post_id);
+      // Keep im_messages.forwarded_post_id intact so hydrateMessageRow renders a deleted-post card (`forwarded_post_deleted: true`),
+      // and scrub default "转发动态：..." summary bodies + re-sync im_messages_fts so deleted post summaries cannot be searched via scope=messages.
+      const deletedForwardBody = "转发动态：（该动态已被作者删除）";
+      const affectedForwards = this.db
+        .prepare(
+          `SELECT message_id, thread_id, attachments_json, retracted_at, streaming_state
+           FROM im_messages
+           WHERE forwarded_post_id = ? AND body LIKE '转发动态：%'`,
+        )
+        .all(post.post_id) as {
+        readonly message_id: string;
+        readonly thread_id: string;
+        readonly attachments_json: string;
+        readonly retracted_at: string | null;
+        readonly streaming_state: PlatformStreamingState;
+      }[];
+      if (affectedForwards.length > 0) {
+        const deletedAtIso = new Date().toISOString();
+        this.db
+          .prepare(
+            `UPDATE im_messages
+             SET body = ?, updated_at = ?
+             WHERE forwarded_post_id = ? AND body LIKE '转发动态：%'`,
+          )
+          .run(deletedForwardBody, deletedAtIso, post.post_id);
+        for (const fm of affectedForwards) {
+          this.syncMessageFtsIndex({
+            messageId: fm.message_id,
+            threadId: fm.thread_id,
+            body: deletedForwardBody,
+            attachmentsJson: fm.attachments_json,
+            retractedAt: fm.retracted_at,
+            streamingState: fm.streaming_state,
+          });
+        }
+      }
+      this.db
+        .prepare("DELETE FROM social_posts WHERE post_id = ?")
+        .run(post.post_id);
+    });
+
+    return Object.freeze({
+      ok: true as const,
+      deleted_post_id: post.post_id,
+      targetActorIds,
+    });
   }
 
   updateBotVillager(
@@ -13660,7 +17564,7 @@ export class PlatformStore {
       return null;
     }
     if (viewerActorId !== null) {
-      if (this.governance.isActorBlockedBy(viewerActorId, row.author_actor_id)) {
+      if (this.isBlockedEitherDirection(viewerActorId, row.author_actor_id)) {
         return null;
       }
       this.assertCanAccessSocialPostChannel(
@@ -13759,6 +17663,17 @@ export class PlatformStore {
         "UPDATE im_threads SET last_message_at = ?, updated_at = ? WHERE thread_id = ?",
       )
       .run(nowIso, nowIso, existing.thread_id);
+
+    if (params.streamingState === "final") {
+      this.syncMessageFtsIndex({
+        messageId: params.messageId,
+        threadId: existing.thread_id,
+        body: params.body,
+        attachmentsJson,
+        retractedAt: existing.retracted_at ?? null,
+        streamingState: params.streamingState,
+      });
+    }
 
     const updated = this.db
       .prepare("SELECT * FROM im_messages WHERE message_id = ?")
@@ -13953,6 +17868,27 @@ export class PlatformStore {
         current.deliverable_meta_json,
         {},
       );
+      const deliveredRevisionArtifacts = this.getHydratedArtifactsForRevision(
+        params.taskId,
+        currentRevision,
+      );
+      const effectiveVariants =
+        params.variantCandidates !== undefined
+          ? [...params.variantCandidates]
+          : existingMeta.variant_candidates;
+      const nextRevisionHistory =
+        deliveredRevisionArtifacts.length > 0
+          ? this.upsertRevisionHistorySnapshot(existingMeta.revision_history, {
+              revision: currentRevision,
+              summary: params.summary,
+              artifacts: deliveredRevisionArtifacts,
+              ...(effectiveVariants && effectiveVariants.length > 0
+                ? { variant_candidates: effectiveVariants }
+                : {}),
+              updated_at: nowIso,
+            })
+          : existingMeta.revision_history;
+
       const nextMeta: StoredDeliverableMeta = {
         ...existingMeta,
         checked_items:
@@ -13978,6 +17914,9 @@ export class PlatformStore {
           : {}),
         ...(params.selectedVariantId !== undefined
           ? { selected_variant_id: params.selectedVariantId }
+          : {}),
+        ...(nextRevisionHistory !== undefined
+          ? { revision_history: nextRevisionHistory }
           : {}),
       };
 
@@ -14321,12 +18260,497 @@ export class PlatformStore {
     });
   }
 
+  rollbackWorkspaceTaskToRevision(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+    readonly targetRevision?: number;
+  }): {
+    readonly task: WorkspaceTaskView;
+    readonly target_revision: number;
+    readonly refreshedMessage: PlatformMessageView | null;
+    readonly memberActorIds: readonly string[] | null;
+  } {
+    const actor = this.requireActorRowById(params.actorId);
+    this.assertCanControlWorkspaceTask(params.taskId, params.actorId);
+    const current = this.db
+      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+      .get(params.taskId) as WorkspaceTaskRow | undefined;
+    if (!current) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Workspace task "${params.taskId}" not found.`,
+      );
+    }
+    if (
+      current.status === "queued" ||
+      current.status === "running" ||
+      current.status === "stop_requested" ||
+      current.apply_status === "applying"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `Task "${params.taskId}" is currently in status "${current.status}" and cannot be rolled back.`,
+      );
+    }
+
+    const currentTask = this.hydrateWorkspaceTaskRow(current);
+    const currentRevision = currentTask.revision;
+    const requestedTarget =
+      params.targetRevision !== undefined
+        ? Math.floor(params.targetRevision)
+        : currentRevision - 1;
+    if (
+      !Number.isInteger(requestedTarget) ||
+      requestedTarget < 1 ||
+      requestedTarget >= currentRevision
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `目标回滚版本 v${String(requestedTarget)} 无效，当前版本为 v${String(currentRevision)}。`,
+      );
+    }
+
+    const historyList = currentTask.revision_history ?? [];
+    let targetSnapshot = historyList.find(
+      (s) => s.revision === requestedTarget,
+    );
+    if (!targetSnapshot || targetSnapshot.artifacts.length === 0) {
+      const dbArtifacts = this.getHydratedArtifactsForRevision(
+        params.taskId,
+        requestedTarget,
+      );
+      if (dbArtifacts.length > 0) {
+        targetSnapshot = {
+          revision: requestedTarget,
+          summary: dbArtifacts[0]?.summary ?? `v${String(requestedTarget)} 快照`,
+          artifacts: dbArtifacts,
+          updated_at: dbArtifacts[0]?.created_at ?? current.updated_at,
+        };
+      }
+    }
+    if (!targetSnapshot || targetSnapshot.artifacts.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `未找到任务 "${params.taskId}" 的 v${String(requestedTarget)} 版本快照。`,
+      );
+    }
+
+    const resolvedSnapshot = targetSnapshot;
+    const nextRevision = currentRevision + 1;
+    const nowIso = new Date().toISOString();
+    const rollbackSummary = `已回滚恢复至 v${String(requestedTarget)} 版本快照`;
+
+    return this.runInTransaction(() => {
+      const currentMeta = safeJsonParse<StoredDeliverableMeta>(
+        current.deliverable_meta_json,
+        {},
+      );
+      let nextHistory = currentMeta.revision_history ?? historyList;
+      if (
+        currentTask.artifacts.length > 0 &&
+        !nextHistory.some((h) => h.revision === currentRevision)
+      ) {
+        nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+          revision: currentRevision,
+          summary: currentTask.summary,
+          artifacts: currentTask.artifacts,
+          ...(currentTask.variant_candidates &&
+          currentTask.variant_candidates.length > 0
+            ? { variant_candidates: currentTask.variant_candidates }
+            : {}),
+          updated_at: currentTask.updated_at,
+        });
+      }
+
+      const prevPrimaryByName = new Map<string, WorkspaceArtifactView>();
+      for (const a of currentTask.artifacts) {
+        prevPrimaryByName.set(a.filename, a);
+      }
+
+      const restoredArtifactViews: WorkspaceArtifactView[] = [];
+      const insertArt = this.db.prepare(
+        `INSERT INTO workspace_artifacts (
+           artifact_id, task_id, revision, filename, language, content, unified_diff,
+           summary, change_kind, base_sha256, next_sha256, base_content, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const srcArt of resolvedSnapshot.artifacts) {
+        const prevMatch =
+          prevPrimaryByName.get(srcArt.filename) ?? currentTask.artifacts[0];
+        const diff = buildSimpleUnifiedDiff(
+          srcArt.filename,
+          prevMatch?.content ?? "",
+          srcArt.content,
+        );
+        const artId = `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+        const unifiedDiff = diff && diff.trim().length > 0 ? diff : null;
+        const baseSha = prevMatch ? sha256HexUtf8(prevMatch.content) : null;
+        const nextSha = sha256HexUtf8(srcArt.content);
+        insertArt.run(
+          artId,
+          params.taskId,
+          nextRevision,
+          srcArt.filename,
+          srcArt.language,
+          srcArt.content,
+          unifiedDiff,
+          rollbackSummary,
+          "modified",
+          baseSha,
+          nextSha,
+          prevMatch?.content ?? null,
+          nowIso,
+        );
+        restoredArtifactViews.push(
+          Object.freeze({
+            artifact_id: artId,
+            task_id: params.taskId,
+            revision: nextRevision,
+            filename: srcArt.filename,
+            language: srcArt.language,
+            content: srcArt.content,
+            unified_diff: unifiedDiff,
+            summary: rollbackSummary,
+            change_kind: "modified",
+            base_sha256: baseSha,
+            next_sha256: nextSha,
+            base_content: prevMatch?.content ?? null,
+            created_at: nowIso,
+          }),
+        );
+      }
+
+      const restoredVariants =
+        resolvedSnapshot.variant_candidates !== undefined
+          ? [...resolvedSnapshot.variant_candidates]
+          : currentMeta.variant_candidates;
+
+      nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+        revision: nextRevision,
+        summary: rollbackSummary,
+        artifacts: Object.freeze(restoredArtifactViews),
+        ...(restoredVariants && restoredVariants.length > 0
+          ? { variant_candidates: restoredVariants }
+          : {}),
+        updated_at: nowIso,
+      });
+
+      const nextMeta: StoredDeliverableMeta = {
+        ...currentMeta,
+        ...(restoredVariants !== undefined
+          ? { variant_candidates: restoredVariants }
+          : {}),
+        revision_history: nextHistory,
+      };
+
+      const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(current.logs_json, []);
+      const nextLogs: WorkspaceTaskLogEntry[] = [
+        ...logs,
+        {
+          timestamp: nowIso,
+          level: "success",
+          message: `${actor.display_name} (@${actor.handle}) ${rollbackSummary}（从 v${String(currentRevision)} 生成 v${String(nextRevision)}）。`,
+        },
+      ];
+
+      this.db
+        .prepare(
+          `UPDATE workspace_tasks
+           SET revision = ?,
+               status = 'delivered',
+               status_label_zh = ?,
+               summary = ?,
+               needs_user_decision = 0,
+               pending_decision_summary = NULL,
+               previous_artifacts_json = ?,
+               deliverable_meta_json = ?,
+               logs_json = ?,
+               updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(
+          nextRevision,
+          WORKSPACE_TASK_STATUS_LABELS.delivered,
+          rollbackSummary,
+          JSON.stringify(currentTask.artifacts),
+          JSON.stringify(nextMeta),
+          JSON.stringify(nextLogs),
+          nowIso,
+          params.taskId,
+        );
+
+      this.ledger.invalidateActiveApprovalsForTask({
+        taskId: params.taskId,
+        reason: `workspace_task_rolled_back_v${String(currentRevision)}_to_v${String(requestedTarget)}_as_v${String(nextRevision)}`,
+      });
+
+      const latestBotMsgRow = this.db
+        .prepare(
+          `SELECT * FROM im_messages
+           WHERE task_id = ?
+           ORDER BY seq DESC
+           LIMIT 1`,
+        )
+        .get(params.taskId) as MessageRow | undefined;
+
+      if (latestBotMsgRow && restoredArtifactViews.length > 0) {
+        const nextAttachments: PlatformMessageAttachment[] =
+          restoredArtifactViews.map((a) => ({
+            kind:
+              a.language === "markdown" || a.language === "text"
+                ? "doc"
+                : "code",
+            title: a.summary || a.filename,
+            filename: a.filename,
+            language: a.language,
+            content: a.content,
+            ...(a.unified_diff ? { unified_diff: a.unified_diff } : {}),
+          }));
+        const nextAttachmentsJson = JSON.stringify(nextAttachments);
+        this.db
+          .prepare(
+            "UPDATE im_messages SET attachments_json = ?, updated_at = ? WHERE message_id = ?",
+          )
+          .run(nextAttachmentsJson, nowIso, latestBotMsgRow.message_id);
+        this.syncMessageFtsIndex({
+          messageId: latestBotMsgRow.message_id,
+          threadId: latestBotMsgRow.thread_id,
+          body: latestBotMsgRow.body,
+          attachmentsJson: nextAttachmentsJson,
+          retractedAt: latestBotMsgRow.retracted_at ?? null,
+          streamingState: latestBotMsgRow.streaming_state,
+        });
+      }
+
+      const updatedTask = this.getWorkspaceTask(params.taskId);
+      const refreshedMessage = this.findLatestBotMessageForTask(params.taskId);
+      const memberActorIds = this.getTaskEventTargetActorIds(updatedTask);
+      return Object.freeze({
+        task: updatedTask,
+        target_revision: requestedTarget,
+        refreshedMessage,
+        memberActorIds,
+      });
+    });
+  }
+
+  private assertCanReopenAcceptedWorkspaceTask(
+    current: WorkspaceTaskRow,
+    actor: ActorRow,
+  ): void {
+    if (current.requested_by_actor_id === actor.actor_id) {
+      return;
+    }
+    const requestedBy = this.mapActorRow(
+      this.requireActorRowById(current.requested_by_actor_id),
+    );
+    const assignedBot = this.mapActorRow(
+      this.requireActorRowById(current.assigned_bot_actor_id),
+    );
+    const authority = this.resolveWorkspaceTaskAuthorityInternal(
+      current,
+      requestedBy,
+      assignedBot,
+    );
+    if (
+      authority.authorityOwnerActorId === actor.actor_id ||
+      authority.authorityOwnerHandle.toLowerCase() === actor.handle.toLowerCase()
+    ) {
+      return;
+    }
+    if (current.thread_id !== null) {
+      const member = this.getMemberRow(current.thread_id, actor.actor_id);
+      if (member !== null && (member.role === "owner" || member.role === "admin")) {
+        return;
+      }
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+      403,
+      `仅任务发起人、负责人 @${authority.authorityOwnerHandle} 或群主/管理员可重新开启已验收的交付版本。`,
+    );
+  }
+
+  reopenWorkspaceTask(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+    readonly reason?: string;
+  }): {
+    readonly task: WorkspaceTaskView;
+    readonly memberActorIds: readonly string[] | null;
+  } {
+    const actor = this.requireActorRowById(params.actorId);
+    this.assertCanControlWorkspaceTask(params.taskId, params.actorId);
+    const current = this.db
+      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+      .get(params.taskId) as WorkspaceTaskRow | undefined;
+    if (!current) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Workspace task "${params.taskId}" not found.`,
+      );
+    }
+    if (current.status !== "accepted") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `Task "${params.taskId}" is in status "${current.status}" and can only be reopened from "accepted".`,
+      );
+    }
+    this.assertCanReopenAcceptedWorkspaceTask(current, actor);
+
+    const prevTask = this.hydrateWorkspaceTaskRow(current);
+    const prevRevision = prevTask.revision;
+    const nextRevision = prevRevision + 1;
+    const nowIso = new Date().toISOString();
+    const reopenAudit =
+      params.reason && params.reason.trim().length > 0
+        ? `已基于已验收版本开启新一轮修订：${truncatePreview(params.reason.trim(), 160)}`
+        : "已基于已验收版本开启新一轮修订";
+
+    return this.runInTransaction(() => {
+      const currentMeta = safeJsonParse<StoredDeliverableMeta>(
+        current.deliverable_meta_json,
+        {},
+      );
+      let nextHistory = currentMeta.revision_history ?? prevTask.revision_history ?? [];
+      if (
+        prevTask.artifacts.length > 0 &&
+        !nextHistory.some((h) => h.revision === prevRevision)
+      ) {
+        nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+          revision: prevRevision,
+          summary: prevTask.summary,
+          artifacts: prevTask.artifacts,
+          ...(prevTask.variant_candidates &&
+          prevTask.variant_candidates.length > 0
+            ? { variant_candidates: prevTask.variant_candidates }
+            : {}),
+          updated_at: prevTask.updated_at,
+        });
+      }
+
+      const clonedArtifactViews: WorkspaceArtifactView[] = [];
+      const insertArt = this.db.prepare(
+        `INSERT INTO workspace_artifacts (
+           artifact_id, task_id, revision, filename, language, content, unified_diff,
+           summary, change_kind, base_sha256, next_sha256, base_content, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const srcArt of prevTask.artifacts) {
+        const artId = `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+        const contentSha = sha256HexUtf8(srcArt.content);
+        insertArt.run(
+          artId,
+          params.taskId,
+          nextRevision,
+          srcArt.filename,
+          srcArt.language,
+          srcArt.content,
+          null,
+          reopenAudit,
+          "modified",
+          contentSha,
+          contentSha,
+          srcArt.content,
+          nowIso,
+        );
+        clonedArtifactViews.push(
+          Object.freeze({
+            artifact_id: artId,
+            task_id: params.taskId,
+            revision: nextRevision,
+            filename: srcArt.filename,
+            language: srcArt.language,
+            content: srcArt.content,
+            unified_diff: null,
+            summary: reopenAudit,
+            change_kind: "modified",
+            base_sha256: contentSha,
+            next_sha256: contentSha,
+            base_content: srcArt.content,
+            created_at: nowIso,
+          }),
+        );
+      }
+
+      nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+        revision: nextRevision,
+        summary: reopenAudit,
+        artifacts: Object.freeze(clonedArtifactViews),
+        ...(prevTask.variant_candidates &&
+        prevTask.variant_candidates.length > 0
+          ? { variant_candidates: prevTask.variant_candidates }
+          : {}),
+        updated_at: nowIso,
+      });
+
+      const nextMeta: StoredDeliverableMeta = {
+        ...currentMeta,
+        revision_history: nextHistory,
+      };
+      const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(current.logs_json, []);
+      const nextLogs: WorkspaceTaskLogEntry[] = [
+        ...logs,
+        {
+          timestamp: nowIso,
+          level: "info",
+          message: `${actor.display_name} (@${actor.handle}) ${reopenAudit}（v${String(prevRevision)} → v${String(nextRevision)}）。`,
+        },
+      ];
+
+      this.db
+        .prepare(
+          `UPDATE workspace_tasks
+           SET revision = ?,
+               status = 'delivered',
+               status_label_zh = ?,
+               summary = ?,
+               needs_user_decision = 0,
+               pending_decision_summary = NULL,
+               previous_artifacts_json = ?,
+               deliverable_meta_json = ?,
+               logs_json = ?,
+               updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(
+          nextRevision,
+          WORKSPACE_TASK_STATUS_LABELS.delivered,
+          reopenAudit,
+          JSON.stringify(prevTask.artifacts),
+          JSON.stringify(nextMeta),
+          JSON.stringify(nextLogs),
+          nowIso,
+          params.taskId,
+        );
+
+      this.ledger.invalidateActiveApprovalsForTask({
+        taskId: params.taskId,
+        reason: `workspace_task_reopened_v${String(prevRevision)}_to_v${String(nextRevision)}`,
+      });
+
+      const updatedTask = this.getWorkspaceTask(params.taskId);
+      const memberActorIds = this.getTaskEventTargetActorIds(updatedTask);
+      return Object.freeze({
+        task: updatedTask,
+        memberActorIds,
+      });
+    });
+  }
+
   beginWorkspaceTaskRevision(params: {
     readonly taskId: string;
     readonly actorId: string;
     readonly feedback: string;
     readonly annotations?: readonly ArtifactAnnotationItem[];
     readonly skipInsertingUserMessage?: boolean;
+    readonly reopenAccepted?: boolean;
   }): {
     readonly task: WorkspaceTaskView;
     readonly revisionMessage: PlatformMessageView | null;
@@ -14366,11 +18790,16 @@ export class PlatformStore {
         `Workspace task "${params.taskId}" not found.`,
       );
     }
+    const reopenedFromAccepted =
+      current.status === "accepted" && params.reopenAccepted === true;
+    if (reopenedFromAccepted) {
+      this.assertCanReopenAcceptedWorkspaceTask(current, actor);
+    }
     if (
       current.status === "queued" ||
       current.status === "running" ||
       current.status === "stop_requested" ||
-      current.status === "accepted" ||
+      (current.status === "accepted" && !reopenedFromAccepted) ||
       current.apply_status === "applying"
     ) {
       throw new BotCampApiError(
@@ -14397,12 +18826,51 @@ export class PlatformStore {
       const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(current.logs_json, []);
       const nextLogs: WorkspaceTaskLogEntry[] = [
         ...logs,
+        ...(reopenedFromAccepted
+          ? [
+              {
+                timestamp: nowIso,
+                level: "info" as const,
+                message: `${actor.display_name} (@${actor.handle}) 已基于已验收版本开启新一轮修订（v${String(prevRevision)} → v${String(nextRevision)}）。`,
+              },
+            ]
+          : []),
         {
           timestamp: nowIso,
           level: "info",
           message: `${actor.display_name} (@${actor.handle}) 针对 v${String(prevRevision)} 提出返工修订意见，进入 v${String(nextRevision)}：${truncatePreview(cleanFeedback, 160)}`,
         },
       ];
+
+      const existingMetaForRev = safeJsonParse<StoredDeliverableMeta>(
+        current.deliverable_meta_json,
+        {},
+      );
+      const preservedHistory =
+        prevArtifacts.length > 0 &&
+        !(existingMetaForRev.revision_history ?? []).some(
+          (h) => h.revision === prevRevision,
+        )
+          ? this.upsertRevisionHistorySnapshot(
+              existingMetaForRev.revision_history,
+              {
+                revision: prevRevision,
+                summary: prevTask.summary,
+                artifacts: prevArtifacts,
+                ...(prevTask.variant_candidates &&
+                prevTask.variant_candidates.length > 0
+                  ? { variant_candidates: prevTask.variant_candidates }
+                  : {}),
+                updated_at: prevTask.updated_at,
+              },
+            )
+          : existingMetaForRev.revision_history;
+      const metaWithPrevHistory: StoredDeliverableMeta = {
+        ...existingMetaForRev,
+        ...(preservedHistory !== undefined
+          ? { revision_history: preservedHistory }
+          : {}),
+      };
 
       this.db
         .prepare(
@@ -14420,6 +18888,7 @@ export class PlatformStore {
                applied_at = NULL,
                previous_artifacts_json = ?,
                last_annotations_json = ?,
+               deliverable_meta_json = ?,
                logs_json = ?,
                updated_at = ?
            WHERE task_id = ?`,
@@ -14431,6 +18900,7 @@ export class PlatformStore {
           `正在根据修订意见生成 v${String(nextRevision)} 产物与变更 Diff...`,
           JSON.stringify(prevArtifacts),
           JSON.stringify(normalizedAnnotations),
+          JSON.stringify(metaWithPrevHistory),
           JSON.stringify(nextLogs),
           nowIso,
           params.taskId,
@@ -18993,7 +23463,7 @@ export class PlatformStore {
     }
     if (
       viewerActorId &&
-      this.governance.isActorBlockedBy(viewerActorId, post.author_actor_id)
+      this.isBlockedEitherDirection(viewerActorId, post.author_actor_id)
     ) {
       return false;
     }
@@ -20547,15 +25017,17 @@ export class PlatformStore {
   verifyPairedDeviceCredential(
     rawToken: string | null | undefined,
   ): PairedDeviceCredentialLookup | null {
-    if (!rawToken || rawToken.trim().length === 0) {
+    if (!rawToken) {
       return null;
     }
-    const digest = sha256HexUtf8(rawToken.trim());
-    const row = this.db
-      .prepare(
-        "SELECT device_id, owner_actor_id, device_label FROM platform_paired_device_credentials WHERE credential_sha256 = ?",
-      )
-      .get(digest) as PairedDeviceCredentialLookup | undefined;
+    const trimmed = rawToken.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("bcs_")) {
+      return null;
+    }
+    const digest = sha256HexUtf8(trimmed);
+    const row = this.prepareStmt(
+      "SELECT device_id, owner_actor_id, device_label FROM platform_paired_device_credentials WHERE credential_sha256 = ?",
+    ).get(digest) as PairedDeviceCredentialLookup | undefined;
     return row ? Object.freeze({ ...row }) : null;
   }
 
@@ -21143,6 +25615,9 @@ export class PlatformStore {
     readonly timezone: string;
     readonly weekday: number | null;
     readonly interval_hours: number | null;
+    readonly interval_minutes?: number | null;
+    readonly cron_expr?: string | null;
+    readonly next_run_at?: string | null;
     readonly precheck_mode: BotSchedulePrecheckMode;
     readonly quiet_when_empty: number;
     readonly status: BotScheduleStatus;
@@ -21165,6 +25640,29 @@ export class PlatformStore {
       | Parameters<PlatformStore["hydrateBotScheduleRunRow"]>[0]
       | undefined;
 
+    const intervalMinutes =
+      typeof row.interval_minutes === "number" && Number.isFinite(row.interval_minutes)
+        ? row.interval_minutes
+        : null;
+    const cronExpr =
+      typeof row.cron_expr === "string" && row.cron_expr.trim().length > 0
+        ? row.cron_expr.trim()
+        : null;
+    const computedNextRunAt =
+      row.status === "active"
+        ? (row.next_run_at ??
+          computeNextScheduleRunAt({
+            status: row.status,
+            cadenceKind: row.cadence_kind,
+            runTimeLocal: row.run_time_local,
+            timezone: row.timezone,
+            weekday: row.weekday,
+            intervalHours: row.interval_hours,
+            intervalMinutes,
+            cronExpr,
+          }))
+        : null;
+
     return Object.freeze({
       schedule_id: row.schedule_id,
       owner_actor_id: row.owner_actor_id,
@@ -21178,14 +25676,19 @@ export class PlatformStore {
           : `与 @${bot.handle} 的会话`,
       title: row.title,
       instruction: row.instruction,
+      prompt: row.instruction,
       cadence_kind: row.cadence_kind,
       run_time_local: row.run_time_local,
       timezone: row.timezone,
       weekday: row.weekday,
       interval_hours: row.interval_hours,
+      interval_minutes: intervalMinutes,
+      cron_expr: cronExpr,
       precheck_mode: row.precheck_mode,
       quiet_when_empty: row.quiet_when_empty === 1,
       status: row.status,
+      enabled: row.status === "active",
+      next_run_at: computedNextRunAt,
       dry_run_passed: row.dry_run_passed === 1,
       last_fingerprint: row.last_fingerprint,
       last_run_at: row.last_run_at,
@@ -21218,14 +25721,18 @@ export class PlatformStore {
     readonly targetThreadId?: string | null;
     readonly title?: string;
     readonly instruction?: string;
+    readonly prompt?: string;
     readonly cadenceKind?: BotScheduleCadenceKind;
     readonly runTimeLocal?: string;
     readonly timezone?: string;
     readonly weekday?: number | null;
     readonly intervalHours?: number | null;
+    readonly intervalMinutes?: number | null;
+    readonly cronExpr?: string | null;
     readonly precheckMode?: BotSchedulePrecheckMode;
     readonly quietWhenEmpty?: boolean;
     readonly activateImmediately?: boolean;
+    readonly enabled?: boolean;
   }): BotScheduleView {
     const owner = this.requireActorRowById(params.ownerActorId);
     const sourceTask =
@@ -21268,6 +25775,7 @@ export class PlatformStore {
     const title = (params.title?.trim() || sourceTask?.title || "").slice(0, 120);
     const instruction = (
       params.instruction?.trim() ||
+      params.prompt?.trim() ||
       sourceTask?.goal ||
       title
     ).slice(0, 2000);
@@ -21302,6 +25810,13 @@ export class PlatformStore {
       runTimeLocal = candidateTime;
     }
     const timezone = params.timezone?.trim() || "Asia/Shanghai";
+    if (!isValidIanaTimeZone(timezone)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid IANA timezone "${params.timezone ?? timezone}".`,
+      );
+    }
     let weekday: number | null = null;
     if (params.weekday !== undefined && params.weekday !== null) {
       if (
@@ -21334,11 +25849,51 @@ export class PlatformStore {
       }
       intervalHours = params.intervalHours;
     }
+    let intervalMinutes: number | null = null;
+    if (params.intervalMinutes !== undefined && params.intervalMinutes !== null) {
+      if (
+        typeof params.intervalMinutes !== "number" ||
+        !Number.isInteger(params.intervalMinutes) ||
+        params.intervalMinutes < 1 ||
+        params.intervalMinutes > 525_600
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid interval_minutes "${String(params.intervalMinutes)}": expected an integer between 1 and 525600.`,
+        );
+      }
+      intervalMinutes = params.intervalMinutes;
+    }
+    let cronExpr: string | null = null;
+    if (params.cronExpr !== undefined && params.cronExpr !== null) {
+      const cleanedCron = params.cronExpr.trim();
+      if (cleanedCron.length > 120) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "cron_expr must be at most 120 characters.",
+        );
+      }
+      cronExpr = cleanedCron.length > 0 ? cleanedCron : null;
+    }
     const precheckMode: BotSchedulePrecheckMode =
       params.precheckMode === "always_run" ? "always_run" : "skip_if_unchanged";
     const quietWhenEmpty = params.quietWhenEmpty !== false ? 1 : 0;
     const status: BotScheduleStatus =
-      params.activateImmediately === true ? "active" : "paused";
+      params.activateImmediately === true || params.enabled === true
+        ? "active"
+        : "paused";
+    const nextRunAt = computeNextScheduleRunAt({
+      status,
+      cadenceKind,
+      runTimeLocal,
+      timezone,
+      weekday,
+      intervalHours,
+      intervalMinutes,
+      cronExpr,
+    });
 
     const scheduleId = randomIdWithPrefix("sched", 14);
     const nowIso = new Date().toISOString();
@@ -21348,9 +25903,10 @@ export class PlatformStore {
         `INSERT INTO platform_bot_schedules (
            schedule_id, owner_actor_id, source_task_id, bot_actor_id, bot_handle,
            target_thread_id, title, instruction, cadence_kind, run_time_local,
-           timezone, weekday, interval_hours, precheck_mode, quiet_when_empty,
+           timezone, weekday, interval_hours, interval_minutes, cron_expr, next_run_at,
+           precheck_mode, quiet_when_empty,
            status, dry_run_passed, last_fingerprint, last_run_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
       )
       .run(
         scheduleId,
@@ -21366,6 +25922,9 @@ export class PlatformStore {
         timezone,
         weekday,
         intervalHours,
+        intervalMinutes,
+        cronExpr,
+        nextRunAt,
         precheckMode,
         quietWhenEmpty,
         status,
@@ -21385,15 +25944,19 @@ export class PlatformStore {
     readonly scheduleId: string;
     readonly ownerActorId: string;
     readonly status?: BotScheduleStatus;
+    readonly enabled?: boolean;
     readonly cadenceKind?: BotScheduleCadenceKind;
     readonly runTimeLocal?: string;
     readonly timezone?: string;
     readonly weekday?: number | null;
     readonly intervalHours?: number | null;
+    readonly intervalMinutes?: number | null;
+    readonly cronExpr?: string | null;
     readonly precheckMode?: BotSchedulePrecheckMode;
     readonly quietWhenEmpty?: boolean;
     readonly title?: string;
     readonly instruction?: string;
+    readonly prompt?: string;
   }): BotScheduleView {
     // BC10 Invariant: Pausing/stopping a schedule is ALWAYS allowed even when quota is exhausted!
     const existing = this.db
@@ -21419,7 +25982,11 @@ export class PlatformStore {
     const nextStatus: BotScheduleStatus =
       params.status === "active" || params.status === "paused"
         ? params.status
-        : existing.status;
+        : params.enabled !== undefined
+          ? params.enabled
+            ? "active"
+            : "paused"
+          : existing.status;
     const validCadences = new Set<BotScheduleCadenceKind>([
       "daily",
       "weekdays",
@@ -21443,6 +26010,13 @@ export class PlatformStore {
       nextRunTime = candidateTime;
     }
     const nextTimezone = params.timezone?.trim() || existing.timezone;
+    if (params.timezone !== undefined && !isValidIanaTimeZone(nextTimezone)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid IANA timezone "${params.timezone}".`,
+      );
+    }
     let nextWeekday: number | null = existing.weekday;
     if (params.weekday !== undefined) {
       if (params.weekday === null) {
@@ -21481,6 +26055,42 @@ export class PlatformStore {
         nextInterval = params.intervalHours;
       }
     }
+    let nextIntervalMinutes: number | null =
+      existing.interval_minutes ?? null;
+    if (params.intervalMinutes !== undefined) {
+      if (params.intervalMinutes === null) {
+        nextIntervalMinutes = null;
+      } else if (
+        typeof params.intervalMinutes !== "number" ||
+        !Number.isInteger(params.intervalMinutes) ||
+        params.intervalMinutes < 1 ||
+        params.intervalMinutes > 525_600
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid interval_minutes "${String(params.intervalMinutes)}": expected an integer between 1 and 525600.`,
+        );
+      } else {
+        nextIntervalMinutes = params.intervalMinutes;
+      }
+    }
+    let nextCronExpr: string | null = existing.cron_expr ?? null;
+    if (params.cronExpr !== undefined) {
+      if (params.cronExpr === null) {
+        nextCronExpr = null;
+      } else {
+        const cleanedCron = params.cronExpr.trim();
+        if (cleanedCron.length > 120) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "cron_expr must be at most 120 characters.",
+          );
+        }
+        nextCronExpr = cleanedCron.length > 0 ? cleanedCron : null;
+      }
+    }
     const nextPrecheck: BotSchedulePrecheckMode =
       params.precheckMode === "always_run" ||
       params.precheckMode === "skip_if_unchanged"
@@ -21496,17 +26106,30 @@ export class PlatformStore {
       params.title && params.title.trim().length > 0
         ? params.title.trim().slice(0, 120)
         : existing.title;
+    const rawNextInstruction = params.instruction ?? params.prompt;
     const nextInstruction =
-      params.instruction && params.instruction.trim().length > 0
-        ? params.instruction.trim().slice(0, 2000)
+      rawNextInstruction && rawNextInstruction.trim().length > 0
+        ? rawNextInstruction.trim().slice(0, 2000)
         : existing.instruction;
+
+    const nextRunAt = computeNextScheduleRunAt({
+      status: nextStatus,
+      cadenceKind: nextCadence,
+      runTimeLocal: nextRunTime,
+      timezone: nextTimezone,
+      weekday: nextWeekday,
+      intervalHours: nextInterval,
+      intervalMinutes: nextIntervalMinutes,
+      cronExpr: nextCronExpr,
+    });
 
     const nowIso = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE platform_bot_schedules
          SET status = ?, cadence_kind = ?, run_time_local = ?, timezone = ?,
-             weekday = ?, interval_hours = ?, precheck_mode = ?, quiet_when_empty = ?,
+             weekday = ?, interval_hours = ?, interval_minutes = ?, cron_expr = ?,
+             next_run_at = ?, precheck_mode = ?, quiet_when_empty = ?,
              title = ?, instruction = ?, updated_at = ?
          WHERE schedule_id = ?`,
       )
@@ -21517,6 +26140,9 @@ export class PlatformStore {
         nextTimezone,
         nextWeekday,
         nextInterval,
+        nextIntervalMinutes,
+        nextCronExpr,
+        nextRunAt,
         nextPrecheck,
         nextQuiet,
         nextTitle,
@@ -21531,6 +26157,43 @@ export class PlatformStore {
       PlatformStore["hydrateBotScheduleRow"]
     >[0];
     return this.hydrateBotScheduleRow(refreshed);
+  }
+
+  deleteBotSchedule(params: {
+    readonly scheduleId: string;
+    readonly ownerActorId: string;
+  }): {
+    readonly deleted: true;
+    readonly schedule_id: string;
+  } {
+    const existing = this.db
+      .prepare(
+        "SELECT schedule_id, owner_actor_id FROM platform_bot_schedules WHERE schedule_id = ?",
+      )
+      .get(params.scheduleId.trim()) as
+      | { readonly schedule_id: string; readonly owner_actor_id: string }
+      | undefined;
+    if (!existing) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Schedule "${params.scheduleId}" not found.`,
+      );
+    }
+    if (existing.owner_actor_id !== params.ownerActorId) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "无权删除他人的定时任务。",
+      );
+    }
+    this.db
+      .prepare("DELETE FROM platform_bot_schedules WHERE schedule_id = ?")
+      .run(existing.schedule_id);
+    return Object.freeze({
+      deleted: true as const,
+      schedule_id: existing.schedule_id,
+    });
   }
 
   private computeThreadPrecheckFingerprint(threadId: string): string {
@@ -21724,6 +26387,269 @@ export class PlatformStore {
         member_actor_ids: botMsg.memberActorIds,
       });
     });
+  }
+
+  /**
+   * Executes all enabled (`status = 'active'`) schedules whose `next_run_at <= now`.
+   * Safely advances `next_run_at` inside a transaction and respects `skip_if_unchanged`
+   * zero-token precheck so scheduled triggers never spin or double-fire.
+   */
+  runDueBotSchedules(nowMs = Date.now()): readonly BotScheduleTestRunResultView[] {
+    if (this.closed) {
+      return Object.freeze([]);
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const dueRows = this.prepareStmt(
+      `SELECT * FROM platform_bot_schedules
+       WHERE status = 'active'
+         AND next_run_at IS NOT NULL
+         AND next_run_at <= ?
+       ORDER BY next_run_at ASC
+       LIMIT 25`,
+    ).all(nowIso) as unknown as Parameters<
+      PlatformStore["hydrateBotScheduleRow"]
+    >[0][];
+
+    if (dueRows.length === 0) {
+      return Object.freeze([]);
+    }
+
+    const results: BotScheduleTestRunResultView[] = [];
+    for (const candidate of dueRows) {
+      try {
+        const res = this.runInTransaction(() => {
+          const existing = this.db
+            .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
+            .get(candidate.schedule_id) as
+            | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
+            | undefined;
+          if (
+            !existing ||
+            existing.status !== "active" ||
+            !existing.next_run_at ||
+            existing.next_run_at > nowIso
+          ) {
+            return null;
+          }
+
+          const nextRunAt = computeNextScheduleRunAt({
+            status: existing.status,
+            cadenceKind: existing.cadence_kind,
+            runTimeLocal: existing.run_time_local,
+            timezone: existing.timezone,
+            weekday: existing.weekday,
+            intervalHours: existing.interval_hours,
+            intervalMinutes: existing.interval_minutes ?? null,
+            cronExpr: existing.cron_expr ?? null,
+            fromMs: nowMs,
+          });
+
+          const fingerprintBefore = this.computeThreadPrecheckFingerprint(
+            existing.target_thread_id,
+          );
+          const shouldSkipZeroToken =
+            existing.precheck_mode === "skip_if_unchanged" &&
+            existing.last_fingerprint !== null &&
+            existing.last_fingerprint === fingerprintBefore;
+          const runId = randomIdWithPrefix("srun", 14);
+
+          if (shouldSkipZeroToken) {
+            this.db
+              .prepare(
+                `INSERT INTO platform_bot_schedule_runs (
+                   run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
+                   fingerprint_before, fingerprint_after, tokens_used,
+                   created_task_id, created_message_id, summary_zh, created_at
+                 ) VALUES (?, ?, ?, 'scheduled', 'skipped_zero_token_precheck', ?, ?, 0, NULL, NULL, ?, ?)`,
+              )
+              .run(
+                runId,
+                existing.schedule_id,
+                existing.owner_actor_id,
+                fingerprintBefore,
+                fingerprintBefore,
+                "零 Token 预检命中：目标会话自上次定时执行以来无新消息变动，已静默跳过本次调用（消耗 0 Token）。",
+                nowIso,
+              );
+
+            this.db
+              .prepare(
+                `UPDATE platform_bot_schedules
+                 SET last_run_at = ?, next_run_at = ?, updated_at = ?
+                 WHERE schedule_id = ?`,
+              )
+              .run(nowIso, nextRunAt, nowIso, existing.schedule_id);
+
+            const refreshedSched = this.db
+              .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
+              .get(existing.schedule_id) as unknown as Parameters<
+              PlatformStore["hydrateBotScheduleRow"]
+            >[0];
+            const runRow = this.db
+              .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
+              .get(runId) as unknown as Parameters<
+              PlatformStore["hydrateBotScheduleRunRow"]
+            >[0];
+
+            return Object.freeze({
+              schedule: this.hydrateBotScheduleRow(refreshedSched),
+              run: this.hydrateBotScheduleRunRow(runRow),
+              task: null,
+              bot_message: null,
+              member_actor_ids: null,
+            });
+          }
+
+          const botRow = this.requireActorRowById(existing.bot_actor_id);
+          const createdTask = this.createWorkspaceTask({
+            threadId: existing.target_thread_id,
+            title: `⏰ 定时执行 · ${existing.title}`.slice(0, 120),
+            goal: existing.instruction,
+            requestedByActorId: existing.owner_actor_id,
+            assignedBotActorId: botRow.actor_id,
+            permissionProfile: "read_only_probe",
+            status: "running",
+          });
+
+          const deliverable = buildBuiltinDeliverableForPrompt({
+            title: existing.title,
+            goal: existing.instruction,
+            botDisplayName: botRow.display_name,
+          });
+
+          const delivery = this.completeWorkspaceTaskDelivery({
+            taskId: createdTask.task_id,
+            summary: `定时任务「${existing.title}」已按计划自动执行并产出简报交付物。`,
+            artifacts: [
+              {
+                filename: deliverable.filename,
+                language: deliverable.language,
+                content: deliverable.content,
+                summary: deliverable.summary,
+              },
+            ],
+          });
+
+          const botMsg = this.createBotPlaceholderMessage({
+            threadId: existing.target_thread_id,
+            botActorId: botRow.actor_id,
+            body: `⏰ 定时任务「${existing.title}」已自动执行完成，最新交付卡片已送达。`,
+            taskId: delivery.task.task_id,
+            attachments: delivery.attachments,
+            streamingState: "final",
+            messageKind: "text",
+          });
+
+          const fingerprintAfter = this.computeThreadPrecheckFingerprint(
+            existing.target_thread_id,
+          );
+          const tokensUsed = 128;
+
+          this.db
+            .prepare(
+              `INSERT INTO platform_bot_schedule_runs (
+                 run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
+                 fingerprint_before, fingerprint_after, tokens_used,
+                 created_task_id, created_message_id, summary_zh, created_at
+               ) VALUES (?, ?, ?, 'scheduled', 'executed_succeeded', ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              runId,
+              existing.schedule_id,
+              existing.owner_actor_id,
+              fingerprintBefore,
+              fingerprintAfter,
+              tokensUsed,
+              delivery.task.task_id,
+              botMsg.message.message_id,
+              `定时自动执行成功：已在目标会话产出《${deliverable.filename}》。`,
+              nowIso,
+            );
+
+          this.db
+            .prepare(
+              `UPDATE platform_bot_schedules
+               SET last_fingerprint = ?,
+                   last_run_at = ?,
+                   next_run_at = ?,
+                   updated_at = ?
+               WHERE schedule_id = ?`,
+            )
+            .run(
+              fingerprintAfter,
+              nowIso,
+              nextRunAt,
+              nowIso,
+              existing.schedule_id,
+            );
+
+          const refreshedSched = this.db
+            .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
+            .get(existing.schedule_id) as unknown as Parameters<
+            PlatformStore["hydrateBotScheduleRow"]
+          >[0];
+          const runRow = this.db
+            .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
+            .get(runId) as unknown as Parameters<
+            PlatformStore["hydrateBotScheduleRunRow"]
+          >[0];
+
+          return Object.freeze({
+            schedule: this.hydrateBotScheduleRow(refreshedSched),
+            run: this.hydrateBotScheduleRunRow(runRow),
+            task: this.getWorkspaceTask(delivery.task.task_id),
+            bot_message: botMsg.message,
+            member_actor_ids: botMsg.memberActorIds,
+          });
+        });
+        if (res !== null) {
+          results.push(res);
+        }
+      } catch (err) {
+        try {
+          const fallbackNextRunAt = computeNextScheduleRunAt({
+            status: candidate.status,
+            cadenceKind: candidate.cadence_kind,
+            runTimeLocal: candidate.run_time_local,
+            timezone: candidate.timezone,
+            weekday: candidate.weekday,
+            intervalHours: candidate.interval_hours,
+            intervalMinutes: candidate.interval_minutes ?? null,
+            cronExpr: candidate.cron_expr ?? null,
+            fromMs: nowMs,
+          });
+          const runId = randomIdWithPrefix("srun", 14);
+          this.db
+            .prepare(
+              `INSERT INTO platform_bot_schedule_runs (
+                 run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
+                 fingerprint_before, fingerprint_after, tokens_used,
+                 created_task_id, created_message_id, summary_zh, created_at
+               ) VALUES (?, ?, ?, 'scheduled', 'failed', NULL, NULL, 0, NULL, NULL, ?, ?)`,
+            )
+            .run(
+              runId,
+              candidate.schedule_id,
+              candidate.owner_actor_id,
+              `定时执行失败：${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                300,
+              ),
+              nowIso,
+            );
+          this.db
+            .prepare(
+              `UPDATE platform_bot_schedules
+               SET last_run_at = ?, next_run_at = ?, updated_at = ?
+               WHERE schedule_id = ?`,
+            )
+            .run(nowIso, fallbackNextRunAt, nowIso, candidate.schedule_id);
+        } catch {
+          // Best-effort failure bookkeeping so one bad schedule cannot stall others
+        }
+      }
+    }
+    return Object.freeze(results);
   }
 
   /**
@@ -22277,6 +27203,13 @@ export class PlatformStore {
         ts,
         ts,
       );
+    this.syncActorFtsIndex({
+      actorId,
+      handle,
+      displayName: item.display_name,
+      roleTitle: item.role_title,
+      bio: item.bio,
+    });
     return actorId;
   }
 
@@ -22373,6 +27306,7 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
+    this.syncActorFtsIndexById(actorId);
 
     return {
       actor_id: actorId,
@@ -22415,6 +27349,7 @@ export class PlatformStore {
         new Date().toISOString(),
         params.botActorId,
       );
+    this.syncActorFtsIndexById(params.botActorId);
   }
 
   recordPostFeedback(params: {
@@ -22500,6 +27435,44 @@ export class PlatformStore {
   }): { readonly circle: CircleSummaryView; readonly joined: boolean } {
     this.requireActorRowById(params.actorId);
     return this.distribution.leaveCircle(params.circleIdOrSlug, params.actorId);
+  }
+
+  updateCircle(params: {
+    readonly circleIdOrSlug: string;
+    readonly actorId: string;
+    readonly title?: string;
+    readonly manifesto?: string;
+    readonly geo_city?: string | null;
+    readonly domain_tags?: readonly string[];
+    readonly mineral_tone?: CircleMineralTone;
+    readonly steward_rules_zh?: string;
+    readonly steward_blacklist?: readonly string[];
+  }): { readonly circle: CircleSummaryView } {
+    this.requireActorRowById(params.actorId);
+    const circle = this.distribution.updateCircle(
+      params.circleIdOrSlug,
+      params.actorId,
+      {
+        ...(params.title !== undefined ? { title: params.title } : {}),
+        ...(params.manifesto !== undefined
+          ? { manifesto: params.manifesto }
+          : {}),
+        ...(params.geo_city !== undefined ? { geo_city: params.geo_city } : {}),
+        ...(params.domain_tags !== undefined
+          ? { domain_tags: params.domain_tags }
+          : {}),
+        ...(params.mineral_tone !== undefined
+          ? { mineral_tone: params.mineral_tone }
+          : {}),
+        ...(params.steward_rules_zh !== undefined
+          ? { steward_rules_zh: params.steward_rules_zh }
+          : {}),
+        ...(params.steward_blacklist !== undefined
+          ? { steward_blacklist: params.steward_blacklist }
+          : {}),
+      },
+    );
+    return Object.freeze({ circle });
   }
 
   updateCircleSteward(params: {
@@ -23059,3 +28032,5 @@ export class PlatformStore {
     }
   }
 }
+
+export { PlatformStore as BotCampPlatformStore };

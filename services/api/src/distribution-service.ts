@@ -871,6 +871,8 @@ export class DistributionService {
     readonly authorActorId: string;
     readonly title: string;
     readonly body: string;
+    readonly tags?: readonly string[];
+    readonly extraSearchText?: string;
     readonly prepared: PreparedPostEnrichment;
     readonly createdAtMs: number;
     readonly updatedAtMs?: number;
@@ -1021,7 +1023,15 @@ export class DistributionService {
           params.postId,
           tokenizeForFts5(params.title),
           tokenizeForFts5(params.body),
-          tokenizeForFts5(fastResult.keywords.join(" ")),
+          tokenizeForFts5(
+            [
+              ...fastResult.keywords,
+              ...(params.tags ?? []),
+              params.extraSearchText ?? "",
+            ]
+              .join(" ")
+              .trim(),
+          ),
           tokenizeForFts5(primaryCircle ? `${primaryCircle.title} ${primaryCircle.slug}` : ""),
           tokenizeForFts5(
             `${fastResult.geo_city ?? ""} ${fastResult.geo_district ?? ""}`.trim(),
@@ -1109,6 +1119,7 @@ export class DistributionService {
         authorActorId: snap.author_actor_id,
         title: snap.title,
         body: snap.body,
+        tags: snap.tags,
         prepared,
         createdAtMs: safeCreatedMs,
         skipCircleStatsIncrement: true,
@@ -1853,6 +1864,183 @@ export class DistributionService {
         circle: this.hydrateCircleSummary(updated, actorId),
         joined: false,
       });
+    });
+  }
+
+  private assertIsCircleFounder(circle: DistCircleRow, actorId: string): void {
+    if (circle.creator_actor_id === actorId) {
+      return;
+    }
+    const member = this.getCircleMemberRow(circle.circle_id, actorId);
+    if (member && member.role === "founder") {
+      return;
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+      403,
+      "只有圈子主理人可以编辑圈子基础信息与设置。",
+    );
+  }
+
+  isPostPrimaryCircleFounder(postId: string, actorId: string): boolean {
+    const row = this.prepareStmt(
+      `SELECT c.circle_id, c.creator_actor_id
+       FROM dist_post_enrichments e
+       JOIN dist_circles c ON c.circle_id = e.primary_circle_id
+       WHERE e.post_id = ?
+       LIMIT 1`,
+    ).get(postId) as
+      | { readonly circle_id: string; readonly creator_actor_id: string }
+      | undefined;
+    if (!row) {
+      return false;
+    }
+    if (row.creator_actor_id === actorId) {
+      return true;
+    }
+    const member = this.getCircleMemberRow(row.circle_id, actorId);
+    return member !== null && member.role === "founder";
+  }
+
+  onPostDeleted(postId: string): void {
+    this.embeddingCache.delete(postId);
+    this.prepareStmt("DELETE FROM dist_posts_fts WHERE post_id = ?").run(
+      postId,
+    );
+  }
+
+  updateCircle(
+    circleIdOrSlug: string,
+    actorId: string,
+    patch: {
+      readonly title?: string;
+      readonly manifesto?: string;
+      readonly geo_city?: string | null;
+      readonly domain_tags?: readonly string[];
+      readonly mineral_tone?: CircleMineralTone;
+      readonly steward_rules_zh?: string;
+      readonly steward_blacklist?: readonly string[];
+    },
+  ): CircleSummaryView {
+    const circle = this.requireCircleRow(circleIdOrSlug);
+    this.assertIsCircleFounder(circle, actorId);
+
+    const nextTitle =
+      patch.title !== undefined ? patch.title.trim() : circle.title;
+    if (nextTitle.length < 2 || nextTitle.length > 48) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "圈子名称需要 2 到 48 个字符。",
+      );
+    }
+
+    const nextManifesto =
+      patch.manifesto !== undefined
+        ? patch.manifesto.trim()
+        : circle.manifesto;
+    if (nextManifesto.length < 2 || nextManifesto.length > 300) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "圈子主张（Manifesto）需要 2 到 300 个字符。",
+      );
+    }
+
+    const nextGeoCity =
+      patch.geo_city !== undefined
+        ? patch.geo_city !== null && patch.geo_city.trim().length > 0
+          ? patch.geo_city.trim().slice(0, 32)
+          : null
+        : circle.geo_city;
+
+    let nextDomainTags: readonly string[];
+    if (patch.domain_tags !== undefined) {
+      const cleanedTags: string[] = [];
+      const seen = new Set<string>();
+      for (const rawTag of patch.domain_tags) {
+        const cleaned = rawTag.trim().replace(/^#+/, "");
+        if (cleaned.length > 0 && cleaned.length <= 24 && !seen.has(cleaned)) {
+          seen.add(cleaned);
+          cleanedTags.push(cleaned);
+          if (cleanedTags.length >= 8) {
+            break;
+          }
+        }
+      }
+      nextDomainTags = cleanedTags;
+    } else {
+      nextDomainTags = safeJsonParse<string[]>(circle.domain_tags_json, []);
+    }
+
+    const nextRules =
+      patch.steward_rules_zh !== undefined
+        ? patch.steward_rules_zh.trim().slice(0, 600)
+        : circle.steward_rules_zh;
+    if (nextRules.length < 2) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "守圈规则不能为空。",
+      );
+    }
+
+    const nextTone =
+      patch.mineral_tone !== undefined
+        ? normalizeMineralTone(patch.mineral_tone)
+        : normalizeMineralTone(circle.mineral_tone);
+    const nextBlacklist =
+      patch.steward_blacklist !== undefined
+        ? patch.steward_blacklist
+        : patch.steward_rules_zh !== undefined
+          ? extractBlacklistFromRules(nextRules)
+          : safeJsonParse<string[]>(circle.steward_blacklist_json, []);
+    const nextMonogram =
+      patch.title !== undefined && nextTitle !== circle.title
+        ? deriveCircleMonogram(nextTitle)
+        : circle.monogram;
+
+    const nowIso = new Date().toISOString();
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE dist_circles
+           SET title = ?,
+               monogram = ?,
+               manifesto = ?,
+               geo_city = ?,
+               domain_tags_json = ?,
+               mineral_tone = ?,
+               steward_rules_zh = ?,
+               steward_blacklist_json = ?,
+               updated_at = ?
+           WHERE circle_id = ?`,
+        )
+        .run(
+          nextTitle,
+          nextMonogram,
+          nextManifesto,
+          nextGeoCity,
+          JSON.stringify(nextDomainTags),
+          nextTone,
+          nextRules,
+          JSON.stringify(nextBlacklist),
+          nowIso,
+          circle.circle_id,
+        );
+
+      if (circle.steward_bot_actor_id) {
+        this.host.syncStewardBotPrompt({
+          botActorId: circle.steward_bot_actor_id,
+          circleTitle: nextTitle,
+          manifesto: nextManifesto,
+          stewardRulesZh: nextRules,
+        });
+      }
+
+      const updated = this.requireCircleRow(circle.circle_id);
+      return this.hydrateCircleSummary(updated, actorId);
     });
   }
 

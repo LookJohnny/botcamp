@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import type http from "node:http";
@@ -15,6 +16,7 @@ import type {
 } from "../packages/contracts/src/index.js";
 import {
   BotCampApiGateway,
+  assertSafeSyncUpstreamUrl,
   type AuthSessionResult,
   type BotPlaybookView,
   type PlatformMessageView,
@@ -22,6 +24,7 @@ import {
   type PublicActorView,
   type WorkspaceTaskView,
 } from "../services/api/src/index.js";
+import { parseSyncPullSinceParam } from "../services/api/src/cloud-sync-service.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -241,6 +244,7 @@ afterEach(async () => {
     }
   }
   delete process.env["BOTCAMP_CORS_ORIGINS"];
+  delete process.env["BOTCAMP_SYNC_ALLOW_PRIVATE_NET"];
 });
 
 describe("v4.2 client-server architecture, multi-platform cloud sync & deployment stack", () => {
@@ -2041,7 +2045,7 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
     );
     expect(badDeletedAtRes.status).toBe(400);
 
-    // 2. Same-batch LWW `[NEWEST@2029, OLDER@2028]` MUST keep `NEWEST@2029` (both fresh & existing!)
+    // 2. Same-batch LWW `[NEWEST@2025-03, OLDER@2025-02]` MUST keep `NEWEST` (both fresh & existing!)
     const seedExistingRes = await testFetch(
       `${cloudBaseUrl}/v1/platform/sync/push`,
       {
@@ -2055,9 +2059,9 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
             saved_notes: [
               {
                 client_sync_id: "sync_note_same_batch_existing",
-                body: "BASELINE@2026",
-                created_at: "2026-01-01T00:00:00.000Z",
-                updated_at: "2026-01-01T00:00:00.000Z",
+                body: "BASELINE@2025",
+                created_at: "2025-01-01T00:00:00.000Z",
+                updated_at: "2025-01-01T00:00:00.000Z",
               },
             ],
             custom_bots: [],
@@ -2083,29 +2087,29 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
             saved_notes: [
               {
                 client_sync_id: "sync_note_same_batch_existing",
-                body: "NEWEST@2029",
-                created_at: "2026-01-01T00:00:00.000Z",
-                updated_at: "2029-01-01T00:00:00.000Z",
+                body: "NEWEST@2025-03",
+                created_at: "2025-01-01T00:00:00.000Z",
+                updated_at: "2025-03-01T00:00:00.000Z",
               },
               {
                 client_sync_id: "sync_note_same_batch_existing",
-                body: "OLDER@2028",
-                created_at: "2026-01-01T00:00:00.000Z",
-                updated_at: "2028-01-01T00:00:00.000Z",
+                body: "OLDER@2025-02",
+                created_at: "2025-01-01T00:00:00.000Z",
+                updated_at: "2025-02-01T00:00:00.000Z",
               },
               // Also verify numeric epoch-ms comparison across timezone offsets:
-              // 2029-05-31T23:00:00Z > 2029-06-01T00:30:00+02:00 (which is 2029-05-31T22:30:00Z)
+              // 2025-05-31T23:00:00Z > 2025-06-01T00:30:00+02:00 (which is 2025-05-31T22:30:00Z)
               {
                 client_sync_id: "sync_note_tz_lww",
                 body: "NEWER_UTC_2300",
-                created_at: "2029-05-31T22:00:00.000Z",
-                updated_at: "2029-05-31T23:00:00.000Z",
+                created_at: "2025-05-31T22:00:00.000Z",
+                updated_at: "2025-05-31T23:00:00.000Z",
               },
               {
                 client_sync_id: "sync_note_tz_lww",
                 body: "OLDER_OFFSET_2230",
-                created_at: "2029-05-31T22:00:00.000Z",
-                updated_at: "2029-06-01T00:30:00+02:00",
+                created_at: "2025-05-31T22:00:00.000Z",
+                updated_at: "2025-06-01T00:30:00+02:00",
               },
             ],
             custom_bots: [],
@@ -2127,7 +2131,7 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
       pullLww.bundle.saved_notes.find(
         (n) => n.client_sync_id === "sync_note_same_batch_existing",
       )?.body,
-    ).toBe("NEWEST@2029");
+    ).toBe("NEWEST@2025-03");
     expect(
       pullLww.bundle.saved_notes.find(
         (n) => n.client_sync_id === "sync_note_tz_lww",
@@ -2530,6 +2534,2552 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
     ).json()) as SyncStatusView;
     expect(statusAfterSelfLoop.upstream.last_error).toContain(
       "不能将当前服务器自身绑定为上游云端服务器",
+    );
+  });
+
+  it("v1.2 fix #1 & #2: preserves compare_two collab_execution_mode, explicit []/null variant clear, assigned_bot_handle, and Circle domain_tags-only updates", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    // Create two custom bots on Desktop so we can verify assigned_bot_handle preservation & update
+    for (const botSpec of [
+      {
+        handle: "bot_alpha_sync",
+        display_name: "Alpha 方案师",
+        bio: "主方案策划",
+      },
+      {
+        handle: "bot_beta_sync",
+        display_name: "Beta 评审官",
+        bio: "双方案对比评审",
+      },
+    ]) {
+      const res = await testFetch(`${desktopBaseUrl}/v1/platform/bots`, {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({ ...botSpec, bot_engine: "builtin" }),
+      });
+      expect(res.status).toBe(201);
+    }
+
+    const localAlice = desktopGateway.platformStore.resolveActorByHandle("alice");
+    const botAlpha =
+      desktopGateway.platformStore.resolveActorByHandle("bot_alpha_sync");
+    if (!localAlice || !botAlpha) {
+      throw new Error("Expected local alice and bot_alpha_sync");
+    }
+
+    // Create a compare_two task with 2 variant candidates & selected_variant_id = "var_b"
+    const taskId = "wt_v12_compare_two_01";
+    desktopGateway.platformStore.createWorkspaceTask({
+      explicitTaskId: taskId,
+      threadId: null,
+      title: "双方案架构对比任务",
+      goal: "对比方案 A 与方案 B 的落地成本",
+      requestedByActorId: localAlice.actor_id,
+      assignedBotActorId: botAlpha.actor_id,
+      status: "delivered",
+      revision: 1,
+      summary: "已产出两套候选方案",
+      collabExecutionMode: "compare_two",
+      artifacts: [
+        {
+          filename: "plan.md",
+          language: "markdown",
+          content: "# Plan v1\n",
+          summary: "主产物",
+        },
+      ],
+      variantCandidates: [
+        {
+          variant_id: "var_a",
+          label: "方案 A",
+          author_bot_handle: "bot_alpha_sync",
+          author_display_name: "Alpha 方案师",
+          summary: "稳健版",
+          filename: "plan.md",
+          language: "markdown",
+          content: "# Plan A\n",
+        },
+        {
+          variant_id: "var_b",
+          label: "方案 B",
+          author_bot_handle: "bot_beta_sync",
+          author_display_name: "Beta 评审官",
+          summary: "极速版",
+          filename: "plan.md",
+          language: "markdown",
+          content: "# Plan B\n",
+        },
+      ],
+      selectedVariantId: "var_b",
+    });
+
+    // Also create a Circle with domain_tags on Desktop
+    const circleRes = await testFetch(`${desktopBaseUrl}/v1/platform/circles`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        slug: "v12-tags-sync-circle",
+        title: "标签同步验证圈",
+        manifesto: "验证仅编辑 domain_tags 时能否产生增量并同步",
+        steward_rules_zh: "保持真实分享",
+        mineral_tone: "moss",
+        geo_city: "深圳",
+        domain_tags: ["AI", "Rust"],
+      }),
+    });
+    expect(circleRes.status).toBe(201);
+
+    // Replicate Desktop -> Cloud
+    const rep1Res = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep1Res.status).toBe(200);
+
+    // Verify Cloud received compare_two (NEVER degraded to single!), variants, selected_variant_id, assigned_bot
+    const cloudTasks1 = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/workspace/tasks`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly items: readonly WorkspaceTaskView[] }
+    ).items;
+    const syncedTask1 = cloudTasks1.find((t) => t.task_id === taskId);
+    expect(syncedTask1?.collab_execution_mode).toBe("compare_two");
+    expect(syncedTask1?.assigned_bot.handle).toBe("bot_alpha_sync");
+    expect(syncedTask1?.variant_candidates).toHaveLength(2);
+    expect(syncedTask1?.selected_variant_id).toBe("var_b");
+
+    // Push revision 2 OMITTING variant_candidates, selected_variant_id & collab_execution_mode -> preserves existing!
+    const tRev2 = new Date(Date.now() - 5000).toISOString();
+    const omitUpdateRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_v12_task",
+          idempotency_key: "idem_v12_task_omit_preserve",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [
+              {
+                task_id: taskId,
+                title: "双方案架构对比任务",
+                goal: "对比方案 A 与方案 B 的落地成本",
+                status: "delivered",
+                revision: 2,
+                summary: "仅更新摘要（未携带变体字段，必须保留现有字段）",
+                artifacts: [],
+                updated_at: tRev2,
+              },
+            ],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(omitUpdateRes.status).toBe(200);
+
+    const cloudTasks2 = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/workspace/tasks`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly items: readonly WorkspaceTaskView[] }
+    ).items;
+    const syncedTask2 = cloudTasks2.find((t) => t.task_id === taskId);
+    expect(syncedTask2?.revision).toBe(2);
+    expect(syncedTask2?.collab_execution_mode).toBe("compare_two");
+    expect(syncedTask2?.variant_candidates).toHaveLength(2);
+    expect(syncedTask2?.selected_variant_id).toBe("var_b");
+    expect(syncedTask2?.assigned_bot.handle).toBe("bot_alpha_sync");
+
+    // Push revision 3 EXPLICITLY setting variant_candidates: [], selected_variant_id: null, and switching assigned_bot_handle
+    const tRev3 = new Date(Date.now() - 2000).toISOString();
+    const clearUpdateRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_v12_task",
+          idempotency_key: "idem_v12_task_explicit_clear",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [
+              {
+                task_id: taskId,
+                title: "双方案架构对比任务",
+                goal: "对比方案 A 与方案 B 的落地成本",
+                status: "accepted",
+                revision: 3,
+                summary: "已合并定稿并清空旧候选变体",
+                assigned_bot_handle: "bot_beta_sync",
+                collab_execution_mode: "compare_two",
+                artifacts: [],
+                variant_candidates: [],
+                selected_variant_id: null,
+                updated_at: tRev3,
+              },
+            ],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(clearUpdateRes.status).toBe(200);
+
+    const cloudTasks3 = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/workspace/tasks`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly items: readonly WorkspaceTaskView[] }
+    ).items;
+    const syncedTask3 = cloudTasks3.find((t) => t.task_id === taskId);
+    expect(syncedTask3?.revision).toBe(3);
+    expect(syncedTask3?.collab_execution_mode).toBe("compare_two");
+    expect(syncedTask3?.variant_candidates).toEqual([]);
+    expect(syncedTask3?.selected_variant_id).toBeNull();
+    expect(syncedTask3?.assigned_bot.handle).toBe("bot_beta_sync");
+
+    // Verify Circle tags-only update produces a sync delta and updates Cloud!
+    // (Note: createCircle auto-appends geo_city "深圳" to initial domain_tags)
+    const cloudCirclesBefore = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/circles`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly joined: readonly CircleSummaryView[] }
+    ).joined;
+    expect(
+      cloudCirclesBefore.find((c) => c.slug === "v12-tags-sync-circle")
+        ?.domain_tags,
+    ).toEqual(["AI", "Rust", "深圳"]);
+
+    await new Promise((r) => setTimeout(r, 15));
+    const desktopDb = (
+      desktopGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => { run: (...args: unknown[]) => void };
+        };
+      }
+    ).db;
+    desktopDb
+      .prepare(
+        "UPDATE dist_circles SET domain_tags_json = ?, updated_at = ? WHERE slug = ?",
+      )
+      .run(
+        JSON.stringify(["AI", "Rust", "Tailscale"]),
+        new Date().toISOString(),
+        "v12-tags-sync-circle",
+      );
+
+    const repTagsRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repTagsRes.status).toBe(200);
+    const repTags = (await repTagsRes.json()) as SyncReplicateResult;
+    expect(repTags.pushed_items).toBeGreaterThanOrEqual(1);
+
+    const cloudCirclesAfter = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/circles`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly joined: readonly CircleSummaryView[] }
+    ).joined;
+    expect(
+      cloudCirclesAfter.find((c) => c.slug === "v12-tags-sync-circle")
+        ?.domain_tags,
+    ).toEqual(["AI", "Rust", "Tailscale"]);
+
+    // Verify Cloud pull also carries collab_execution_mode and updated domain_tags
+    const cloudPull = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const pulledTask = cloudPull.bundle.tasks.find((t) => t.task_id === taskId);
+    expect(pulledTask?.collab_execution_mode).toBe("compare_two");
+    expect(pulledTask?.variant_candidates).toEqual([]);
+    expect(pulledTask?.selected_variant_id).toBeNull();
+    expect(pulledTask?.assigned_bot_handle).toBe("bot_beta_sync");
+    const pulledCircle = cloudPull.bundle.circles.find(
+      (c) => c.slug === "v12-tags-sync-circle",
+    );
+    expect(pulledCircle?.domain_tags).toEqual(["AI", "Rust", "Tailscale"]);
+    // Ensure cloudGateway reference is live
+    expect(cloudGateway.platformStore.cloudSync.getServerInstanceId()).toMatch(
+      /^srv_/,
+    );
+  });
+
+  it("v1.2 fix #3: stops Playbook memory_rules resurrection on delete, syncs /nomad slash_commands & Bot deletion tombstones, and rejects >10m future timestamps", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    // 1. Create a custom bot on Desktop with `/nomad` slash_commands and template_id
+    const botCreateRes = await testFetch(`${desktopBaseUrl}/v1/platform/bots`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        handle: "nomad_guide_v12",
+        display_name: "数字游民向导",
+        bio: "专注全球旅居路线与远程协作指南",
+        role_title: "旅居顾问",
+        avatar_emoji: "🌍",
+        avatar_hue: 150,
+        bot_engine: "builtin",
+        slash_commands: [
+          { cmd: "/nomad", desc: "生成旅居城市清单与签证预算表" },
+          { cmd: "/cowork", desc: "推荐当地共享办公空间" },
+        ],
+      }),
+    });
+    expect(botCreateRes.status).toBe(201);
+
+    // Add 2 Playbook memory rules to the bot
+    const ruleKeepRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/nomad_guide_v12/playbook/rules`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          rule_kind: "must_ask",
+          rule_text: "必须先确认停留周期与每月预算上限",
+        }),
+      },
+    );
+    expect(ruleKeepRes.status).toBe(201);
+
+    const ruleDeleteRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/nomad_guide_v12/playbook/rules`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          rule_kind: "pitfall_avoid",
+          rule_text: "临时测试避坑规则（稍后将被删除）",
+        }),
+      },
+    );
+    expect(ruleDeleteRes.status).toBe(201);
+    const createdRuleToDelete = (
+      (await ruleDeleteRes.json()) as {
+        readonly rule: { readonly memory_id: string };
+      }
+    ).rule;
+
+    // Replicate Desktop -> Cloud
+    const rep1Res = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep1Res.status).toBe(200);
+
+    // Verify Cloud has `/nomad` slash_commands and BOTH rules
+    const cloudBots1 = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/bots`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly items: readonly PublicActorView[] }
+    ).items;
+    const syncedBot = cloudBots1.find((b) => b.handle === "nomad_guide_v12");
+    expect(syncedBot).toBeDefined();
+    expect(syncedBot?.slash_commands.map((c) => c.cmd)).toContain("/nomad");
+    expect(syncedBot?.slash_commands.map((c) => c.cmd)).toContain("/cowork");
+
+    const cloudPlaybook1 = (await (
+      await testFetch(
+        `${cloudBaseUrl}/v1/platform/bots/nomad_guide_v12/playbook`,
+        { headers: cloudHeaders },
+      )
+    ).json()) as BotPlaybookView;
+    expect(cloudPlaybook1.memories).toHaveLength(2);
+
+    // Snapshot stale pre-delete bundle from Cloud before deleting the Playbook rule
+    const preRuleDeletePull = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const staleBotWithTwoRules = preRuleDeletePull.bundle.custom_bots.find(
+      (b) => b.handle === "nomad_guide_v12",
+    );
+    expect(staleBotWithTwoRules?.memory_rules).toHaveLength(2);
+
+    // 2. Delete the second Playbook rule on Desktop -> trigger bumps bot updated_at -> replicate to Cloud
+    await new Promise((r) => setTimeout(r, 15));
+    const delRuleRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/nomad_guide_v12/playbook/rules/${createdRuleToDelete.memory_id}`,
+      { method: "DELETE", headers: desktopHeaders },
+    );
+    expect(delRuleRes.status).toBe(200);
+
+    const repAfterRuleDelRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repAfterRuleDelRes.status).toBe(200);
+
+    // Cloud MUST now have ONLY 1 rule (deleted rule did NOT resurrect!)
+    const cloudPlaybookAfterDel = (await (
+      await testFetch(
+        `${cloudBaseUrl}/v1/platform/bots/nomad_guide_v12/playbook`,
+        { headers: cloudHeaders },
+      )
+    ).json()) as BotPlaybookView;
+    expect(cloudPlaybookAfterDel.memories).toHaveLength(1);
+    expect(cloudPlaybookAfterDel.memories[0]?.rule_text).toBe(
+      "必须先确认停留周期与每月预算上限",
+    );
+
+    // Push stale 2-rule bundle back to Cloud -> MUST NOT resurrect deleted rule!
+    const staleRulePushRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "stale_playbook_device",
+          idempotency_key: "idem_stale_playbook_resurrect",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: staleBotWithTwoRules ? [staleBotWithTwoRules] : [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(staleRulePushRes.status).toBe(200);
+    expect(
+      ((await staleRulePushRes.json()) as SyncPushResponse).applied_count,
+    ).toBe(0);
+
+    const cloudPlaybookStillOne = (await (
+      await testFetch(
+        `${cloudBaseUrl}/v1/platform/bots/nomad_guide_v12/playbook`,
+        { headers: cloudHeaders },
+      )
+    ).json()) as BotPlaybookView;
+    expect(cloudPlaybookStillOne.memories).toHaveLength(1);
+
+    // 3. Delete the custom Bot on Desktop -> AFTER DELETE trigger writes tombstone -> replicate deletes on Cloud!
+    const preBotDeletePull = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const staleLiveBot = preBotDeletePull.bundle.custom_bots.find(
+      (b) => b.handle === "nomad_guide_v12",
+    );
+    expect(staleLiveBot).toBeDefined();
+
+    await new Promise((r) => setTimeout(r, 15));
+    const localBotRow =
+      desktopGateway.platformStore.resolveActorByHandle("nomad_guide_v12");
+    expect(localBotRow).toBeDefined();
+    if (!localBotRow) {
+      throw new Error("Expected local nomad_guide_v12 actor");
+    }
+    const desktopDb = (
+      desktopGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => { run: (...args: unknown[]) => void };
+        };
+      }
+    ).db;
+    desktopDb
+      .prepare("DELETE FROM platform_actors WHERE actor_id = ?")
+      .run(localBotRow.actor_id);
+
+    // Desktop pull exposes custom_bot tombstone (`deleted: true`)
+    const desktopPullBotTomb = (await (
+      await testFetch(`${desktopBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: desktopHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const botTomb = desktopPullBotTomb.bundle.custom_bots.find(
+      (b) => b.handle === "nomad_guide_v12",
+    );
+    expect(botTomb?.deleted).toBe(true);
+    expect(typeof botTomb?.deleted_at).toBe("string");
+
+    // Replicate Bot deletion Desktop -> Cloud
+    const repBotDelRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repBotDelRes.status).toBe(200);
+
+    const cloudBotsAfterDel = (
+      (await (
+        await testFetch(`${cloudBaseUrl}/v1/platform/bots`, {
+          headers: cloudHeaders,
+        })
+      ).json()) as { readonly items: readonly PublicActorView[] }
+    ).items;
+    expect(
+      cloudBotsAfterDel.some((b) => b.handle === "nomad_guide_v12"),
+    ).toBe(false);
+
+    // Pushing stale pre-delete Bot bundle MUST NOT resurrect deleted Bot!
+    const staleBotPushRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "stale_bot_device",
+          idempotency_key: "idem_stale_bot_resurrect",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: staleLiveBot ? [staleLiveBot] : [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(staleBotPushRes.status).toBe(200);
+    expect(
+      ((await staleBotPushRes.json()) as SyncPushResponse).applied_count,
+    ).toBe(0);
+    expect(
+      cloudGateway.platformStore.resolveActorByHandle("nomad_guide_v12"),
+    ).toBeNull();
+
+    // 4. Reject incoming future timestamps > 10 minutes ahead (e.g. 2035) with 400 VALIDATION_FAILED
+    for (const futureTs of [
+      "2035-01-01T00:00:00.000Z",
+      new Date(Date.now() + 15 * 60_000).toISOString(),
+    ]) {
+      const futureRes = await testFetch(
+        `${cloudBaseUrl}/v1/platform/sync/push`,
+        {
+          method: "POST",
+          headers: cloudHeaders,
+          body: JSON.stringify({
+            client_device_id: "dev_clock_skew",
+            idempotency_key: `idem_future_${futureTs}`,
+            bundle: {
+              preferences: null,
+              saved_notes: [
+                {
+                  client_sync_id: "sync_note_future_lock",
+                  body: "Poisonous 2035 lock attempt",
+                  created_at: new Date().toISOString(),
+                  updated_at: futureTs,
+                },
+              ],
+              custom_bots: [],
+              tasks: [],
+              circles: [],
+              read_cursors: [],
+            },
+          }),
+        },
+      );
+      expect(futureRes.status).toBe(400);
+      const errBody = (await futureRes.json()) as {
+        readonly error: { readonly code: string };
+      };
+      expect(errBody.error.code).toBe("VALIDATION_FAILED");
+    }
+
+    // Small clock skew (+2 minutes, within 10-minute cap) is accepted cleanly
+    const slightFutureTs = new Date(Date.now() + 2 * 60_000).toISOString();
+    const slightSkewRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_clock_skew",
+          idempotency_key: "idem_slight_skew_ok",
+          bundle: {
+            preferences: null,
+            saved_notes: [
+              {
+                client_sync_id: "sync_note_slight_skew_ok",
+                body: "Allowed +2m clock skew note",
+                created_at: slightFutureTs,
+                updated_at: slightFutureTs,
+              },
+            ],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(slightSkewRes.status).toBe(200);
+  });
+
+  it("v1.2 fix #4 & #5: materializes deferred missing-post bookmarks on post insert, resets cursors on remote server_instance_id change, runs atomic push receipt + onSyncApplied, and honors BOTCAMP_SYNC_ALLOW_PRIVATE_NET", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      cloudSession,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    // 1. Register onSyncApplied callbacks on both servers
+    const cloudSyncEvents: {
+      readonly actorId: string;
+      readonly pulled: number;
+      readonly pushed: number;
+    }[] = [];
+    cloudGateway.platformStore.cloudSync.setOnSyncApplied((actorId, summary) => {
+      cloudSyncEvents.push({ actorId, ...summary });
+    });
+
+    const desktopSyncEvents: {
+      readonly actorId: string;
+      readonly pulled: number;
+      readonly pushed: number;
+    }[] = [];
+    desktopGateway.platformStore.cloudSync.setOnSyncApplied(
+      (actorId, summary) => {
+        desktopSyncEvents.push({ actorId, ...summary });
+      },
+    );
+
+    // 2. Push bookmarks for posts that DO NOT EXIST YET on Cloud -> stored in platform_sync_deferred_bookmarks!
+    const tDeferred = new Date(Date.now() - 10_000).toISOString();
+    const deferPushRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_deferred_bm",
+          idempotency_key: "idem_deferred_bm_1",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            bookmarks: [
+              {
+                post_id: "post_deferred_materialize_01",
+                created_at: tDeferred,
+                updated_at: tDeferred,
+              },
+              {
+                post_id: "post_deferred_suppressed_02",
+                created_at: tDeferred,
+                updated_at: tDeferred,
+              },
+            ],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(deferPushRes.status).toBe(200);
+    const deferPush = (await deferPushRes.json()) as SyncPushResponse;
+    expect(deferPush.applied_count).toBe(2);
+    expect(cloudSyncEvents.some((e) => e.pulled === 2)).toBe(true);
+
+    // Cancel the second deferred bookmark with a newer tombstone BEFORE the post arrives
+    const tCancel = new Date(Date.now() - 5_000).toISOString();
+    const cancelDeferredRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_deferred_bm",
+          idempotency_key: "idem_deferred_bm_cancel",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            bookmarks: [
+              {
+                post_id: "post_deferred_suppressed_02",
+                updated_at: tCancel,
+                deleted: true,
+                deleted_at: tCancel,
+              },
+            ],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(cancelDeferredRes.status).toBe(200);
+    expect(
+      ((await cancelDeferredRes.json()) as SyncPushResponse).applied_count,
+    ).toBe(1);
+
+    // Running GET /sync/status & /sync/pull MUST NOT falsely tombstone post_deferred_materialize_01!
+    const preMatPull = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const deferredLiveBm = preMatPull.bundle.bookmarks?.find(
+      (b) => b.post_id === "post_deferred_materialize_01",
+    );
+    expect(deferredLiveBm).toBeDefined();
+    expect(deferredLiveBm?.deleted).toBeUndefined();
+
+    // Now insert BOTH posts into Cloud's `social_posts` -> SQLite AFTER INSERT trigger materializes ONLY post_deferred_materialize_01!
+    const cloudDb = (
+      cloudGateway.platformStore as unknown as {
+        readonly db: {
+          exec: (sql: string) => void;
+          prepare: (sql: string) => {
+            run: (...args: unknown[]) => void;
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+          };
+        };
+      }
+    ).db;
+    const nowIso = new Date().toISOString();
+    for (const pid of [
+      "post_deferred_materialize_01",
+      "post_deferred_suppressed_02",
+    ]) {
+      cloudDb
+        .prepare(
+          `INSERT INTO social_posts (
+             post_id, author_actor_id, post_category, title, body, tags_json,
+             forward_count, screening_enabled, created_at, updated_at
+           ) VALUES (?, ?, 'general', ?, ?, '[]', 0, 0, ?, ?)`,
+        )
+        .run(pid, cloudSession.actor.actor_id, `Post ${pid}`, `Body ${pid}`, nowIso, nowIso);
+    }
+
+    const matBm1 = cloudDb
+      .prepare(
+        "SELECT post_id, created_at FROM social_bookmarks WHERE actor_id = ? AND post_id = ?",
+      )
+      .get(cloudSession.actor.actor_id, "post_deferred_materialize_01");
+    expect(matBm1).toBeDefined();
+    expect(matBm1?.["created_at"]).toBe(tDeferred);
+
+    const matBm2 = cloudDb
+      .prepare(
+        "SELECT post_id FROM social_bookmarks WHERE actor_id = ? AND post_id = ?",
+      )
+      .get(cloudSession.actor.actor_id, "post_deferred_suppressed_02");
+    expect(matBm2).toBeUndefined();
+
+    const remainingDeferred = cloudDb
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM platform_sync_deferred_bookmarks WHERE actor_id = ?",
+      )
+      .get(cloudSession.actor.actor_id);
+    expect(remainingDeferred?.["cnt"]).toBe(0);
+
+    // 3. Verify atomic pushDelta executes ONLY ONE BEGIN IMMEDIATE transaction wrapping mutations + idempotency receipt!
+    const origCloudExec = cloudDb.exec.bind(cloudDb);
+    let pushTxCount = 0;
+    cloudDb.exec = (sql: string) => {
+      if (/BEGIN\s+IMMEDIATE/i.test(sql)) {
+        pushTxCount += 1;
+      }
+      return origCloudExec(sql);
+    };
+    try {
+      const atomicPushRes = await testFetch(
+        `${cloudBaseUrl}/v1/platform/sync/push`,
+        {
+          method: "POST",
+          headers: cloudHeaders,
+          body: JSON.stringify({
+            client_device_id: "dev_atomic",
+            idempotency_key: "idem_atomic_single_tx",
+            bundle: {
+              preferences: null,
+              saved_notes: [
+                {
+                  client_sync_id: "sync_note_atomic_tx",
+                  body: "Atomic push + receipt note",
+                  created_at: nowIso,
+                  updated_at: nowIso,
+                },
+              ],
+              custom_bots: [],
+              tasks: [],
+              circles: [],
+              read_cursors: [],
+            },
+          }),
+        },
+      );
+      expect(atomicPushRes.status).toBe(200);
+      expect(pushTxCount).toBe(1);
+    } finally {
+      cloudDb.exec = origCloudExec;
+    }
+
+    // 4. Verify remote server_instance_id change automatically resets last_pulled_seq & last_pushed_seq!
+    // Create a local Desktop note & replicate with Cloud #1 first
+    const desktopSaved = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/im/saved`, {
+          headers: desktopHeaders,
+        })
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    const desktopNoteRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/im/threads/${desktopSaved.thread_id}/messages`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          body: "Desktop note surviving remote cloud DB reset!",
+        }),
+      },
+    );
+    expect(desktopNoteRes.status).toBe(201);
+
+    const repBeforeResetRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repBeforeResetRes.status).toBe(200);
+    const repBeforeReset =
+      (await repBeforeResetRes.json()) as SyncReplicateResult;
+    expect(repBeforeReset.status.upstream.remote_server_instance_id).toBe(
+      cloudGateway.platformStore.cloudSync.getServerInstanceId(),
+    );
+    expect(repBeforeReset.status.upstream.last_pulled_seq).toBeGreaterThan(0);
+    expect(repBeforeReset.status.upstream.last_pushed_seq).toBeGreaterThan(0);
+    expect(desktopSyncEvents.length).toBeGreaterThanOrEqual(1);
+
+    // Spin up a brand-new Cloud #2 (fresh SQLite DB, DIFFERENT server_instance_id) and swap it behind the same upstream URL!
+    const cloud2Dir = makeTempDir("botcamp-v12-cloud2-");
+    const cloud2Gateway = new BotCampApiGateway({
+      deploymentMode: "saas",
+      platformDbPath: path.join(cloud2Dir, "cloud2.sqlite"),
+      autoSeedPlatform: false,
+      cleanWorkspaceBootstrap: false,
+      allowDevImpersonation: false,
+      defaultBrowserPrincipalId: null,
+    });
+    activeGateways.push(cloud2Gateway);
+    const cloud2Server = cloud2Gateway.createNodeHttpServer();
+    activeServers.push(cloud2Server);
+
+    // Register same user on Cloud #2 and reuse the same session token so Desktop's stored upstream token authenticates!
+    const reg2Res = await invokeNodeHttpServerAsFetch(
+      cloud2Server,
+      new URL(`${cloudBaseUrl}/v1/platform/auth/register`),
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          handle: "alice_v11",
+          display_name: "Alice Cloud Reset",
+          password: "strong-v11-password-2026",
+        }),
+      },
+    );
+    expect(reg2Res.status).toBe(201);
+    const cloud2Session = (await reg2Res.json()) as AuthSessionResult;
+    const cloud2Headers = {
+      "content-type": "application/json",
+      Authorization: `Bearer ${cloud2Session.session_token}`,
+    };
+
+    // Create a brand-new note on Cloud #2 (at a low sync_seq < Desktop's old last_pulled_seq!)
+    const cloud2Saved = (
+      (await (
+        await invokeNodeHttpServerAsFetch(
+          cloud2Server,
+          new URL(`${cloudBaseUrl}/v1/platform/im/saved`),
+          { headers: cloud2Headers },
+        )
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    const cloud2NoteRes = await invokeNodeHttpServerAsFetch(
+      cloud2Server,
+      new URL(
+        `${cloudBaseUrl}/v1/platform/im/threads/${cloud2Saved.thread_id}/messages`,
+      ),
+      {
+        method: "POST",
+        headers: cloud2Headers,
+        body: JSON.stringify({ body: "Brand new note on rebuilt Cloud #2" }),
+      },
+    );
+    expect(cloud2NoteRes.status).toBe(201);
+
+    // Point Desktop's CloudSyncService fetchImpl at Cloud #2 (simulating cloud DB wipe behind the same URL)
+    // and update Desktop's stored remote_token to cloud2Session.session_token while keeping old cursors & old remote_server_instance_id!
+    const desktopDb = (
+      desktopGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => { run: (...args: unknown[]) => void };
+        };
+      }
+    ).db;
+    desktopDb
+      .prepare("UPDATE platform_sync_upstreams SET remote_token = ?")
+      .run(cloud2Session.session_token);
+    (
+      desktopGateway.platformStore.cloudSync as unknown as {
+        fetchImpl: typeof fetch;
+      }
+    ).fetchImpl = (input, init) => {
+      const urlStr =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      return invokeNodeHttpServerAsFetch(cloud2Server, new URL(urlStr), init);
+    };
+
+    const repAfterResetRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repAfterResetRes.status).toBe(200);
+    const repAfterReset =
+      (await repAfterResetRes.json()) as SyncReplicateResult;
+    expect(repAfterReset.status.upstream.remote_server_instance_id).toBe(
+      cloud2Gateway.platformStore.cloudSync.getServerInstanceId(),
+    );
+    expect(repAfterReset.pulled_items).toBeGreaterThanOrEqual(1);
+    expect(repAfterReset.pushed_items).toBeGreaterThanOrEqual(1);
+
+    // Desktop now has Cloud #2's note AND Cloud #2 received Desktop's note!
+    const desktopMsgsAfterReset = (
+      (await (
+        await testFetch(
+          `${desktopBaseUrl}/v1/platform/im/threads/${desktopSaved.thread_id}/messages`,
+          { headers: desktopHeaders },
+        )
+      ).json()) as { readonly messages: readonly PlatformMessageView[] }
+    ).messages;
+    expect(desktopMsgsAfterReset.map((m) => m.body)).toContain(
+      "Brand new note on rebuilt Cloud #2",
+    );
+
+    const cloud2MsgsAfterReset = (
+      (await (
+        await invokeNodeHttpServerAsFetch(
+          cloud2Server,
+          new URL(
+            `${cloudBaseUrl}/v1/platform/im/threads/${cloud2Saved.thread_id}/messages`,
+          ),
+          { headers: cloud2Headers },
+        )
+      ).json()) as { readonly messages: readonly PlatformMessageView[] }
+    ).messages;
+    expect(cloud2MsgsAfterReset.map((m) => m.body)).toContain(
+      "Desktop note surviving remote cloud DB reset!",
+    );
+
+    // 5. Verify BOTCAMP_SYNC_ALLOW_PRIVATE_NET=true & `?since=` alias (both helper and live HTTP route)
+    expect(
+      parseSyncPullSinceParam(new URLSearchParams("since_seq=42")),
+    ).toBe(42);
+    expect(parseSyncPullSinceParam(new URLSearchParams("since=19"))).toBe(19);
+    expect(
+      parseSyncPullSinceParam(new URLSearchParams("since_seq=42&since=19")),
+    ).toBe(42);
+
+    const cloudStatusNow = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/status`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncStatusView;
+    const sinceAliasPullRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/pull?since=${String(cloudStatusNow.latest_sync_seq)}`,
+      { headers: cloudHeaders },
+    );
+    expect(sinceAliasPullRes.status).toBe(200);
+    const sinceAliasPull = (await sinceAliasPullRes.json()) as SyncPullResponse;
+    expect(sinceAliasPull.from_seq).toBe(cloudStatusNow.latest_sync_seq);
+    expect(sinceAliasPull.bundle.saved_notes).toHaveLength(0);
+
+    delete process.env["BOTCAMP_SYNC_ALLOW_PRIVATE_NET"];
+    expect(() =>
+      assertSafeSyncUpstreamUrl("http://100.64.1.5:4020"),
+    ).toThrow();
+    expect(() =>
+      assertSafeSyncUpstreamUrl("http://192.168.1.50:4020"),
+    ).toThrow();
+
+    process.env["BOTCAMP_SYNC_ALLOW_PRIVATE_NET"] = "true";
+    expect(assertSafeSyncUpstreamUrl("http://100.64.1.5:4020")).toBe(
+      "http://100.64.1.5:4020",
+    );
+    expect(assertSafeSyncUpstreamUrl("http://192.168.1.50:4020")).toBe(
+      "http://192.168.1.50:4020",
+    );
+    expect(assertSafeSyncUpstreamUrl("http://10.0.0.12:4020")).toBe(
+      "http://10.0.0.12:4020",
+    );
+    expect(assertSafeSyncUpstreamUrl("http://[fd7a:115c:a1e0::1]:4020")).toBe(
+      "http://[fd7a:115c:a1e0::1]:4020",
+    );
+    // Cloud metadata endpoints and plain-HTTP public hosts MUST REMAIN BLOCKED even when BOTCAMP_SYNC_ALLOW_PRIVATE_NET=true!
+    for (const stillBlocked of [
+      "http://169.254.169.254/latest/meta-data",
+      "http://100.100.100.200/latest/meta-data",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "http://public.botcamp.example",
+    ]) {
+      expect(
+        () => assertSafeSyncUpstreamUrl(stillBlocked),
+        `Expected ${stillBlocked} to remain blocked`,
+      ).toThrow();
+    }
+  });
+
+  it("v1.2 fix #6: hardens scripts/install-cloud-or-cli.sh with atomic staging swap, option validation, CRLF .env guard, and consistent cloud --dir staging", () => {
+    const installScript = path.join(
+      REPO_ROOT,
+      "scripts",
+      "install-cloud-or-cli.sh",
+    );
+
+    // 1. Reject missing option values starting with `--`
+    const missingVal = spawnSync(
+      "bash",
+      [installScript, "--mode", "--dir", "/tmp/ignored"],
+      { encoding: "utf8" },
+    );
+    expect(missingVal.status).not.toBe(0);
+    expect(missingVal.stderr).toContain("requires a non-empty value");
+
+    // 2. Reject CR/LF injection in `.env` values
+    const crlfAttempt = spawnSync(
+      "bash",
+      [
+        installScript,
+        "--mode",
+        "cloud",
+        "--dry-run",
+        "--domain",
+        "cloud.example.com\nBOTCAMP_CORS_ORIGINS=*",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(crlfAttempt.status).not.toBe(0);
+    expect(crlfAttempt.stderr).toContain("CR or LF");
+
+    // 3. `--mode cloud --dir <dir> --dry-run` copies BOTH docker-compose.cloud.yml & Caddyfile + .env into <dir>
+    const cloudStageDir = makeTempDir("botcamp-v12-cloud-stage-");
+    const cloudDryRun = spawnSync(
+      "bash",
+      [
+        installScript,
+        "--mode",
+        "cloud",
+        "--dry-run",
+        "--dir",
+        cloudStageDir,
+        "--domain",
+        "sync.example.com",
+        "--email",
+        "ops@example.com",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(cloudDryRun.status, cloudDryRun.stderr).toBe(0);
+    expect(fs.existsSync(path.join(cloudStageDir, ".env"))).toBe(true);
+    expect(fs.existsSync(path.join(cloudStageDir, "Caddyfile"))).toBe(true);
+    expect(
+      fs.existsSync(path.join(cloudStageDir, "docker-compose.cloud.yml")),
+    ).toBe(true);
+    const stagedEnv = fs.readFileSync(path.join(cloudStageDir, ".env"), "utf8");
+    expect(stagedEnv).toContain("BOTCAMP_DOMAIN=sync.example.com");
+    expect(stagedEnv).toContain("CADDY_EMAIL=ops@example.com");
+
+    // 4. `--mode cli` NEVER destroys existing $INSTALL_DIR on a corrupt/invalid tarball, and swaps atomically on a valid tarball!
+    const cliWorkDir = makeTempDir("botcamp-v12-cli-install-");
+    const installDir = path.join(cliWorkDir, "runtime");
+    const binDir = path.join(cliWorkDir, "bin");
+    fs.mkdirSync(path.join(installDir, "bin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(installDir, "bin", "botcamp"),
+      "#!/usr/bin/env bash\necho 'botcamp 1.1.0-existing'\n",
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(path.join(installDir, "SENTINEL.txt"), "keep-me-safe");
+
+    // 4a. Broken tarball missing `bin/botcamp` -> fails AND preserves existing runtime!
+    const badPkgSrc = path.join(cliWorkDir, "bad-pkg");
+    fs.mkdirSync(path.join(badPkgSrc, "BotCamp-bad"), { recursive: true });
+    fs.writeFileSync(
+      path.join(badPkgSrc, "BotCamp-bad", "README.txt"),
+      "missing bin/botcamp",
+    );
+    const badTarball = path.join(cliWorkDir, "BotCamp-bad.tar.gz");
+    expect(
+      spawnSync("tar", ["-czf", badTarball, "-C", badPkgSrc, "BotCamp-bad"])
+        .status,
+    ).toBe(0);
+
+    const badInstall = spawnSync(
+      "bash",
+      [
+        installScript,
+        "--mode",
+        "cli",
+        "--tarball",
+        badTarball,
+        "--install-dir",
+        installDir,
+        "--bin-dir",
+        binDir,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(badInstall.status).not.toBe(0);
+    expect(fs.readFileSync(path.join(installDir, "SENTINEL.txt"), "utf8")).toBe(
+      "keep-me-safe",
+    );
+
+    // 4b. Valid tarball whose `bin/botcamp --version` succeeds -> atomically replaces $INSTALL_DIR!
+    const goodPkgSrc = path.join(cliWorkDir, "good-pkg");
+    fs.mkdirSync(path.join(goodPkgSrc, "BotCamp-1.2.0", "bin"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(goodPkgSrc, "BotCamp-1.2.0", "bin", "botcamp"),
+      "#!/usr/bin/env bash\nif [[ \"${1-}\" == \"--version\" ]]; then echo '1.2.0'; exit 0; fi\nexit 1\n",
+      { mode: 0o755 },
+    );
+    const goodTarball = path.join(cliWorkDir, "BotCamp-1.2.0.tar.gz");
+    expect(
+      spawnSync("tar", ["-czf", goodTarball, "-C", goodPkgSrc, "BotCamp-1.2.0"])
+        .status,
+    ).toBe(0);
+
+    const goodInstall = spawnSync(
+      "bash",
+      [
+        installScript,
+        "--mode",
+        "cli",
+        "--tarball",
+        goodTarball,
+        "--install-dir",
+        installDir,
+        "--bin-dir",
+        binDir,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(goodInstall.status, goodInstall.stderr).toBe(0);
+    expect(fs.existsSync(path.join(installDir, "SENTINEL.txt"))).toBe(false);
+    const verCheck = spawnSync(path.join(binDir, "botcamp"), ["--version"], {
+      encoding: "utf8",
+    });
+    expect(verCheck.status).toBe(0);
+    expect(verCheck.stdout.trim()).toBe("1.2.0");
+  });
+
+  it("v1.3 R2-01/R2-04/R2-10/R2-14: syncs >30 revision_history snapshots, last_annotations, explicit selected_variant_id: null, deduplicates mismatched art.revision, and respects explicit artifacts: [] clear", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    const localAlice = desktopGateway.platformStore.resolveActorByHandle("alice");
+    expect(localAlice).toBeTruthy();
+    if (!localAlice) throw new Error("Expected local alice");
+
+    const botRes = await testFetch(`${desktopBaseUrl}/v1/platform/bots`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        handle: "r2_hist_bot",
+        display_name: "历史版本架构师",
+        bio: "多版本迭代专家",
+        bot_engine: "builtin",
+      }),
+    });
+    expect(botRes.status).toBe(201);
+    const localBot =
+      desktopGateway.platformStore.resolveActorByHandle("r2_hist_bot");
+    if (!localBot) throw new Error("Expected local r2_hist_bot");
+
+    const taskId = "wt_r2_full_history_35";
+    const baseMs = Date.now() - 120_000;
+    const revHistory35 = Array.from({ length: 35 }, (_, idx) => {
+      const rev = idx + 1;
+      const ts = new Date(baseMs + rev * 1000).toISOString();
+      return {
+        revision: rev,
+        summary: `Revision v${String(rev)} summary`,
+        artifacts: [
+          {
+            filename: "spec.md",
+            language: "markdown",
+            content: `# Spec v${String(rev)}\n`,
+            unified_diff: null,
+            summary: `Spec snapshot v${String(rev)}`,
+            revision: rev,
+          },
+        ],
+        updated_at: ts,
+      };
+    });
+    const lastAnnotations = [
+      {
+        annotation_id: "ann_r2_1",
+        artifact_filename: "spec.md",
+        anchor_kind: "text_quote",
+        excerpt: "# Spec v35",
+        instruction: "补充并发冲突收敛章节",
+      },
+      {
+        annotation_id: "ann_r2_2",
+        artifact_filename: "spec.md",
+        anchor_kind: "line_range",
+        line_start: 1,
+        line_end: 2,
+        excerpt: "Spec",
+        instruction: "保留中英文术语一致",
+      },
+    ];
+
+    desktopGateway.platformStore.createWorkspaceTask({
+      explicitTaskId: taskId,
+      threadId: null,
+      title: "35版本历史与批注同步任务",
+      goal: "验证完整 revision_history 与 last_annotations 同步",
+      requestedByActorId: localAlice.actor_id,
+      assignedBotActorId: localBot.actor_id,
+      status: "delivered",
+      revision: 35,
+      summary: "Revision v35 summary",
+      collabExecutionMode: "compare_two",
+      artifacts: [
+        {
+          filename: "spec.md",
+          language: "markdown",
+          content: "# Spec v35\n",
+          summary: "Spec snapshot v35",
+          revision: 35,
+        },
+      ],
+      variantCandidates: [
+        {
+          variant_id: "var_1",
+          label: "方案一",
+          author_bot_handle: "r2_hist_bot",
+          author_display_name: "历史版本架构师",
+          summary: "方案一摘要",
+          filename: "spec.md",
+          language: "markdown",
+          content: "# Variant 1\n",
+        },
+        {
+          variant_id: "var_2",
+          label: "方案二",
+          author_bot_handle: "r2_hist_bot",
+          author_display_name: "历史版本架构师",
+          summary: "方案二摘要",
+          filename: "spec.md",
+          language: "markdown",
+          content: "# Variant 2\n",
+        },
+      ],
+      selectedVariantId: null,
+    });
+
+    // Inject full 35-item revision_history + last_annotations_json on Desktop
+    const desktopDb = (
+      desktopGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            run: (...args: unknown[]) => void;
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+            all: (...args: unknown[]) => Record<string, unknown>[];
+          };
+        };
+      }
+    ).db;
+    const rawDesktopMeta = desktopDb
+      .prepare("SELECT deliverable_meta_json FROM workspace_tasks WHERE task_id = ?")
+      .get(taskId)?.["deliverable_meta_json"] as string;
+    const parsedDesktopMeta = JSON.parse(rawDesktopMeta) as Record<string, unknown>;
+    parsedDesktopMeta["revision_history"] = revHistory35;
+    parsedDesktopMeta["selected_variant_id"] = null;
+    desktopDb
+      .prepare(
+        "UPDATE workspace_tasks SET deliverable_meta_json = ?, last_annotations_json = ? WHERE task_id = ?",
+      )
+      .run(
+        JSON.stringify(parsedDesktopMeta),
+        JSON.stringify(lastAnnotations),
+        taskId,
+      );
+
+    // Also create a legacy task WITHOUT revision_history in deliverable_meta_json, only multi-revision rows in workspace_artifacts
+    const legacyTaskId = "wt_r2_legacy_grouped";
+    desktopGateway.platformStore.createWorkspaceTask({
+      explicitTaskId: legacyTaskId,
+      threadId: null,
+      title: "历史表分组回退任务",
+      goal: "验证缺失 revision_history 时按 workspace_artifacts.revision 分组导出",
+      requestedByActorId: localAlice.actor_id,
+      assignedBotActorId: localBot.actor_id,
+      status: "delivered",
+      revision: 3,
+      summary: "Legacy v3",
+      artifacts: [
+        {
+          filename: "legacy.md",
+          language: "markdown",
+          content: "v3 content",
+          summary: "v3",
+          revision: 3,
+        },
+      ],
+    });
+    for (const oldRev of [1, 2]) {
+      desktopDb
+        .prepare(
+          `INSERT INTO workspace_artifacts (
+             artifact_id, task_id, revision, filename, language, content, unified_diff,
+             summary, change_kind, base_sha256, next_sha256, base_content, created_at
+           ) VALUES (?, ?, ?, 'legacy.md', 'markdown', ?, NULL, ?, NULL, NULL, NULL, NULL, ?)`,
+        )
+        .run(
+          `art_legacy_rev_${String(oldRev)}`,
+          legacyTaskId,
+          oldRev,
+          `v${String(oldRev)} content`,
+          `v${String(oldRev)}`,
+          new Date(baseMs + oldRev * 1000).toISOString(),
+        );
+    }
+
+    // Replicate Desktop -> Cloud
+    const repRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repRes.status).toBe(200);
+
+    // Pull from Cloud and verify full 35-item revision_history (NOT truncated at 30!),
+    // last_annotations, explicit selected_variant_id: null, and legacy grouped history!
+    const cloudPull = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+
+    const syncedFullTask = cloudPull.bundle.tasks.find(
+      (t) => t.task_id === taskId,
+    );
+    expect(syncedFullTask).toBeDefined();
+    expect(syncedFullTask?.revision_history).toHaveLength(35);
+    expect(syncedFullTask?.revision_history?.[0]?.revision).toBe(1);
+    expect(syncedFullTask?.revision_history?.[34]?.revision).toBe(35);
+    expect(syncedFullTask?.last_annotations).toHaveLength(2);
+    expect(syncedFullTask?.selected_variant_id).toBeNull();
+    expect(syncedFullTask?.variant_candidates).toHaveLength(2);
+
+    const syncedLegacyTask = cloudPull.bundle.tasks.find(
+      (t) => t.task_id === legacyTaskId,
+    );
+    expect(syncedLegacyTask?.revision_history?.map((s) => s.revision)).toEqual([
+      1, 2, 3,
+    ]);
+
+    // Verify Cloud DB deliverable_meta_json explicitly stores `selected_variant_id: null` (key present!)
+    // and workspace_tasks.last_annotations_json & Cloud WorkspaceTaskView preserve annotations & null selection!
+    const cloudDb = (
+      cloudGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+            all: (...args: unknown[]) => Record<string, unknown>[];
+          };
+        };
+      }
+    ).db;
+    const cloudRawMeta = JSON.parse(
+      cloudDb
+        .prepare("SELECT deliverable_meta_json FROM workspace_tasks WHERE task_id = ?")
+        .get(taskId)?.["deliverable_meta_json"] as string,
+    ) as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(cloudRawMeta, "selected_variant_id")).toBe(
+      true,
+    );
+    expect(cloudRawMeta["selected_variant_id"]).toBeNull();
+    expect(Array.isArray(cloudRawMeta["last_annotations"])).toBe(true);
+    expect(cloudRawMeta["last_annotations"]).toHaveLength(2);
+
+    const cloudTaskView = cloudGateway.platformStore.getWorkspaceTask(taskId);
+    expect(cloudTaskView.revision_history).toHaveLength(35);
+    expect(cloudTaskView.last_annotations).toHaveLength(2);
+    expect(cloudTaskView.selected_variant_id).toBeNull();
+
+    // Verify artifact deduplication when pushing `task.revision = 5` carrying `art.revision = 4` repeatedly!
+    const dedupTaskId = "wt_r2_art_dedup";
+    const tDedup1 = new Date(Date.now() - 8000).toISOString();
+    const tDedup2 = new Date(Date.now() - 6000).toISOString();
+    const tClear = new Date(Date.now() - 4000).toISOString();
+
+    for (const [idx, ts] of [
+      [1, tDedup1],
+      [2, tDedup2],
+    ] as const) {
+      const pushDedupRes = await testFetch(
+        `${cloudBaseUrl}/v1/platform/sync/push`,
+        {
+          method: "POST",
+          headers: cloudHeaders,
+          body: JSON.stringify({
+            client_device_id: "dev_r2_dedup",
+            idempotency_key: `idem_r2_dedup_${String(idx)}`,
+            bundle: {
+              preferences: null,
+              saved_notes: [],
+              custom_bots: [],
+              tasks: [
+                {
+                  task_id: dedupTaskId,
+                  title: "Artifact Dedup Task",
+                  goal: "No duplicate rows when task.revision=5 carries art.revision=4",
+                  status: "delivered",
+                  revision: 5,
+                  summary: `Push #${String(idx)}`,
+                  artifacts: [
+                    {
+                      filename: "design.md",
+                      language: "markdown",
+                      content: `# Design v4 pass ${String(idx)}`,
+                      unified_diff: null,
+                      summary: "v4 artifact",
+                      revision: 4,
+                    },
+                    {
+                      filename: "design.md",
+                      language: "markdown",
+                      content: `# Design v4 pass ${String(idx)} final`,
+                      unified_diff: null,
+                      summary: "v4 artifact deduped",
+                      revision: 4,
+                    },
+                  ],
+                  updated_at: ts,
+                },
+              ],
+              circles: [],
+              read_cursors: [],
+            },
+          }),
+        },
+      );
+      expect(pushDedupRes.status).toBe(200);
+    }
+
+    const rev4ArtRows = cloudDb
+      .prepare(
+        "SELECT filename, content, revision FROM workspace_artifacts WHERE task_id = ? AND revision = 4",
+      )
+      .all(dedupTaskId);
+    expect(rev4ArtRows).toHaveLength(1);
+    expect(rev4ArtRows[0]?.["content"]).toBe("# Design v4 pass 2 final");
+
+    // Now push `task.revision = 6` with explicit `artifacts: []` -> MUST delete rev 6 artifacts
+    // and record empty-artifacts marker so subsequent export returns `artifacts: []` (NOT rev 4)!
+    const clearArtsRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_r2_dedup",
+          idempotency_key: "idem_r2_clear_artifacts_rev6",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [
+              {
+                task_id: dedupTaskId,
+                title: "Artifact Dedup Task",
+                goal: "Explicitly cleared current revision artifacts",
+                status: "delivered",
+                revision: 6,
+                summary: "Cleared current artifacts at rev 6",
+                artifacts: [],
+                updated_at: tClear,
+              },
+            ],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(clearArtsRes.status).toBe(200);
+
+    const pullAfterClear = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const exportedClearedTask = pullAfterClear.bundle.tasks.find(
+      (t) => t.task_id === dedupTaskId,
+    );
+    expect(exportedClearedTask?.revision).toBe(6);
+    expect(exportedClearedTask?.artifacts).toEqual([]);
+  });
+
+  it("v1.3 R2-02: resolves equal (revision, updated_at) task conflicts with a deterministic hash tie-breaker independent of push order", async () => {
+    const sharedTs = new Date(Date.now() - 10_000).toISOString();
+    const taskA = {
+      task_id: "wt_r2_tie_breaker",
+      title: "Tie-Breaker Convergence Task",
+      goal: "Converge identically regardless of A->B vs B->A push order",
+      status: "delivered" as const,
+      revision: 2,
+      summary: "Peer A competing summary at identical timestamp",
+      assigned_bot_handle: null,
+      collab_execution_mode: "single" as const,
+      artifacts: [
+        {
+          filename: "report.md",
+          language: "markdown",
+          content: "# Report from Peer A\n",
+          unified_diff: null,
+          summary: "Peer A artifact",
+          revision: 2,
+        },
+      ],
+      variant_candidates: [],
+      selected_variant_id: null,
+      created_at: sharedTs,
+      updated_at: sharedTs,
+    };
+    const taskB = {
+      ...taskA,
+      summary: "Peer B competing summary at identical timestamp",
+      artifacts: [
+        {
+          filename: "report.md",
+          language: "markdown",
+          content: "# Report from Peer B\n",
+          unified_diff: null,
+          summary: "Peer B artifact",
+          revision: 2,
+        },
+      ],
+    };
+
+    const runOrder = async (order: "AB" | "BA") => {
+      const pair = await spinUpCloudAndDesktopPair();
+      const first = order === "AB" ? taskA : taskB;
+      const second = order === "AB" ? taskB : taskA;
+
+      const push1 = await pair.testFetch(
+        `${pair.cloudBaseUrl}/v1/platform/sync/push`,
+        {
+          method: "POST",
+          headers: pair.cloudHeaders,
+          body: JSON.stringify({
+            client_device_id: `dev_${order}_1`,
+            idempotency_key: `idem_${order}_1`,
+            bundle: {
+              preferences: null,
+              saved_notes: [],
+              custom_bots: [],
+              tasks: [first],
+              circles: [],
+              read_cursors: [],
+            },
+          }),
+        },
+      );
+      expect(push1.status).toBe(200);
+
+      const push2 = await pair.testFetch(
+        `${pair.cloudBaseUrl}/v1/platform/sync/push`,
+        {
+          method: "POST",
+          headers: pair.cloudHeaders,
+          body: JSON.stringify({
+            client_device_id: `dev_${order}_2`,
+            idempotency_key: `idem_${order}_2`,
+            bundle: {
+              preferences: null,
+              saved_notes: [],
+              custom_bots: [],
+              tasks: [second],
+              circles: [],
+              read_cursors: [],
+            },
+          }),
+        },
+      );
+      expect(push2.status).toBe(200);
+
+      const pull = (await (
+        await pair.testFetch(
+          `${pair.cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`,
+          { headers: pair.cloudHeaders },
+        )
+      ).json()) as SyncPullResponse;
+      const winner = pull.bundle.tasks.find(
+        (t) => t.task_id === "wt_r2_tie_breaker",
+      );
+      expect(winner).toBeDefined();
+
+      // Re-pushing winner must be a strict 0-op
+      const replay = await pair.testFetch(
+        `${pair.cloudBaseUrl}/v1/platform/sync/push`,
+        {
+          method: "POST",
+          headers: pair.cloudHeaders,
+          body: JSON.stringify({
+            client_device_id: `dev_${order}_replay`,
+            idempotency_key: `idem_${order}_replay`,
+            bundle: {
+              preferences: null,
+              saved_notes: [],
+              custom_bots: [],
+              tasks: winner ? [winner] : [],
+              circles: [],
+              read_cursors: [],
+            },
+          }),
+        },
+      );
+      expect(replay.status).toBe(200);
+      expect(((await replay.json()) as SyncPushResponse).applied_count).toBe(0);
+
+      return {
+        summary: winner?.summary,
+        content: winner?.artifacts[0]?.content,
+      };
+    };
+
+    const resultAB = await runOrder("AB");
+    const resultBA = await runOrder("BA");
+    expect(resultAB).toEqual(resultBA);
+    expect([taskA.summary, taskB.summary]).toContain(resultAB.summary);
+  });
+
+  it("v1.3 R2-03: propagates workspace_task deletion tombstones via AFTER DELETE trigger, blocks pre-delete resurrection, and deletes bot tasks cleanly on custom_bot delete", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    const localAlice = desktopGateway.platformStore.resolveActorByHandle("alice");
+    if (!localAlice) throw new Error("Expected local alice");
+
+    for (const handle of ["r2_keep_bot", "r2_delete_bot", "r2_direct_del_bot"]) {
+      const res = await testFetch(`${desktopBaseUrl}/v1/platform/bots`, {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          handle,
+          display_name: `Bot ${handle}`,
+          bot_engine: "builtin",
+        }),
+      });
+      expect(res.status).toBe(201);
+    }
+
+    const keepBot = desktopGateway.platformStore.resolveActorByHandle("r2_keep_bot");
+    const deleteBot = desktopGateway.platformStore.resolveActorByHandle("r2_delete_bot");
+    const directDelBot = desktopGateway.platformStore.resolveActorByHandle("r2_direct_del_bot");
+    if (!keepBot || !deleteBot || !directDelBot) {
+      throw new Error("Expected test bots");
+    }
+
+    // Create 3 tasks: one standalone task to delete directly, two assigned to bots that will be deleted
+    desktopGateway.platformStore.createWorkspaceTask({
+      explicitTaskId: "wt_r2_standalone_del",
+      threadId: null,
+      title: "Standalone Task To Delete",
+      goal: "Verify workspace_task deletion tombstone propagation",
+      requestedByActorId: localAlice.actor_id,
+      assignedBotActorId: keepBot.actor_id,
+      status: "delivered",
+      revision: 1,
+      summary: "Delivered v1",
+      artifacts: [
+        {
+          filename: "temp.md",
+          language: "markdown",
+          content: "to be deleted",
+          summary: "temp",
+        },
+      ],
+    });
+    desktopGateway.platformStore.createWorkspaceTask({
+      explicitTaskId: "wt_r2_bot_deleted_task",
+      threadId: null,
+      title: "Bot Owned Task",
+      goal: "Deleted cleanly when bot is deleted",
+      requestedByActorId: localAlice.actor_id,
+      assignedBotActorId: deleteBot.actor_id,
+      status: "delivered",
+      revision: 1,
+      summary: "Bot task",
+      artifacts: [
+        {
+          filename: "bot-out.md",
+          language: "markdown",
+          content: "bot output",
+          summary: "bot out",
+        },
+      ],
+    });
+    desktopGateway.platformStore.createWorkspaceTask({
+      explicitTaskId: "wt_r2_direct_bot_tomb_task",
+      threadId: null,
+      title: "Direct Bot Tombstone Task",
+      goal: "Must be deleted on Cloud when custom_bot tombstone arrives directly (never reassigned to human!)",
+      requestedByActorId: localAlice.actor_id,
+      assignedBotActorId: directDelBot.actor_id,
+      status: "delivered",
+      revision: 1,
+      summary: "Direct bot task",
+      artifacts: [],
+    });
+
+    // Replicate initial state Desktop -> Cloud
+    const rep1 = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep1.status).toBe(200);
+
+    // Snapshot pre-delete task from Cloud for non-resurrection test
+    const preDelPull = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const staleStandaloneTask = preDelPull.bundle.tasks.find(
+      (t) => t.task_id === "wt_r2_standalone_del",
+    );
+    expect(staleStandaloneTask).toBeDefined();
+
+    // 1. Delete standalone task directly on Desktop -> AFTER DELETE trigger writes workspace_task tombstone!
+    await new Promise((r) => setTimeout(r, 15));
+    const desktopDb = (
+      desktopGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            run: (...args: unknown[]) => void;
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+          };
+        };
+      }
+    ).db;
+    desktopDb
+      .prepare("DELETE FROM workspace_tasks WHERE task_id = ?")
+      .run("wt_r2_standalone_del");
+
+    const tombRow = desktopDb
+      .prepare(
+        "SELECT entity_kind, entity_key, deleted_at FROM platform_sync_tombstones WHERE actor_id = ? AND entity_kind = 'workspace_task' AND entity_key = ?",
+      )
+      .get(localAlice.actor_id, "wt_r2_standalone_del");
+    expect(tombRow).toBeDefined();
+    expect(typeof tombRow?.["deleted_at"]).toBe("string");
+
+    // Desktop pull exposes task tombstone with deleted_at
+    const desktopPullTomb = (await (
+      await testFetch(`${desktopBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: desktopHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const emittedTaskTomb = desktopPullTomb.bundle.tasks.find(
+      (t) => t.task_id === "wt_r2_standalone_del",
+    );
+    expect(emittedTaskTomb?.deleted_at).toBeTruthy();
+
+    // 2. Delete r2_delete_bot via HTTP DELETE on Desktop -> deletes bot + its task
+    const delBotRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/r2_delete_bot`,
+      { method: "DELETE", headers: desktopHeaders },
+    );
+    expect(delBotRes.status).toBe(200);
+
+    // Replicate deletions Desktop -> Cloud
+    const repDel = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repDel.status).toBe(200);
+
+    const cloudDb = (
+      cloudGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+          };
+        };
+      }
+    ).db;
+    expect(
+      cloudDb
+        .prepare("SELECT 1 FROM workspace_tasks WHERE task_id = ?")
+        .get("wt_r2_standalone_del"),
+    ).toBeUndefined();
+    expect(
+      cloudDb
+        .prepare("SELECT 1 FROM workspace_artifacts WHERE task_id = ?")
+        .get("wt_r2_standalone_del"),
+    ).toBeUndefined();
+    expect(
+      cloudDb
+        .prepare("SELECT 1 FROM workspace_tasks WHERE task_id = ?")
+        .get("wt_r2_bot_deleted_task"),
+    ).toBeUndefined();
+    expect(
+      cloudGateway.platformStore.resolveActorByHandle("r2_delete_bot"),
+    ).toBeNull();
+
+    // 3. Stale pre-delete task push MUST NOT resurrect deleted task!
+    const staleTaskPush = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "stale_task_device",
+          idempotency_key: "idem_stale_task_resurrect",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: staleStandaloneTask ? [staleStandaloneTask] : [],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(staleTaskPush.status).toBe(200);
+    expect(((await staleTaskPush.json()) as SyncPushResponse).applied_count).toBe(
+      0,
+    );
+    expect(
+      cloudDb
+        .prepare("SELECT 1 FROM workspace_tasks WHERE task_id = ?")
+        .get("wt_r2_standalone_del"),
+    ).toBeUndefined();
+
+    // 4. Direct custom_bot tombstone push (without task tombstone) MUST delete the bot's tasks
+    //    via deleteCustomBotActorSafely instead of setting assigned_bot_actor_id = ownerActorId!
+    await new Promise((r) => setTimeout(r, 15));
+    const directBotTombTs = new Date().toISOString();
+    const directBotTombPush = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_bot_tomb_only",
+          idempotency_key: "idem_direct_bot_tomb_deletes_tasks",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [
+              {
+                handle: "r2_direct_del_bot",
+                display_name: "Bot r2_direct_del_bot",
+                bio: "",
+                role_title: "",
+                avatar_emoji: "🤖",
+                avatar_hue: 210,
+                system_prompt: "",
+                ask_questions: "",
+                reject_rules: "",
+                memory_rules: [],
+                updated_at: directBotTombTs,
+                deleted: true,
+                deleted_at: directBotTombTs,
+              },
+            ],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+          },
+        }),
+      },
+    );
+    expect(directBotTombPush.status).toBe(200);
+    expect(
+      cloudGateway.platformStore.resolveActorByHandle("r2_direct_del_bot"),
+    ).toBeNull();
+    expect(
+      cloudDb
+        .prepare("SELECT 1 FROM workspace_tasks WHERE task_id = ?")
+        .get("wt_r2_direct_bot_tomb_task"),
+    ).toBeUndefined();
+  });
+
+  it("v1.3 R2-08: preserves per-rule tombstones so an offline bio edit at T3 > T2 wins bio WITHOUT resurrecting a rule deleted at T2 > T1, while re-adding at T4 > T2 succeeds", async () => {
+    const {
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    // T1: Create bot + 2 playbook rules on Desktop and replicate to Cloud
+    const createBotRes = await testFetch(`${desktopBaseUrl}/v1/platform/bots`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        handle: "r2_playbook_crdt",
+        display_name: "Playbook CRDT Bot",
+        bio: "Initial bio T1",
+        bot_engine: "builtin",
+      }),
+    });
+    expect(createBotRes.status).toBe(201);
+
+    const rKeepRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/r2_playbook_crdt/playbook/rules`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          rule_kind: "must_ask",
+          rule_text: "保留规则：确认交付截止日期",
+        }),
+      },
+    );
+    expect(rKeepRes.status).toBe(201);
+
+    const rDelRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/r2_playbook_crdt/playbook/rules`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          rule_kind: "pitfall_avoid",
+          rule_text: "待删规则：禁止无来源引用",
+        }),
+      },
+    );
+    expect(rDelRes.status).toBe(201);
+
+    const rep1 = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep1.status).toBe(200);
+
+    // T2 > T1: Delete `rDel` on Cloud (fires AFTER DELETE trigger into platform_sync_rule_tombstones)
+    await new Promise((r) => setTimeout(r, 20));
+    const cloudPlaybookBefore = (await (
+      await testFetch(
+        `${cloudBaseUrl}/v1/platform/bots/r2_playbook_crdt/playbook`,
+        { headers: cloudHeaders },
+      )
+    ).json()) as BotPlaybookView;
+    const cloudRuleToDel = cloudPlaybookBefore.memories.find((m) =>
+      m.rule_text.includes("待删规则"),
+    );
+    expect(cloudRuleToDel).toBeDefined();
+    if (!cloudRuleToDel) {
+      throw new Error("Expected cloudRuleToDel to be defined");
+    }
+
+    const cloudDelRuleRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/bots/r2_playbook_crdt/playbook/rules/${cloudRuleToDel.memory_id}`,
+      { method: "DELETE", headers: cloudHeaders },
+    );
+    expect(cloudDelRuleRes.status).toBe(200);
+
+    // Verify Cloud pull exposes `deleted_memory_rules`
+    const cloudPullAfterDel = (await (
+      await testFetch(`${cloudBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+        headers: cloudHeaders,
+      })
+    ).json()) as SyncPullResponse;
+    const cloudBotSnap = cloudPullAfterDel.bundle.custom_bots.find(
+      (b) => b.handle === "r2_playbook_crdt",
+    );
+    expect(
+      cloudBotSnap?.deleted_memory_rules?.some((r) =>
+        r.rule_text.includes("待删规则"),
+      ),
+    ).toBe(true);
+
+    // T3 > T2: Offline Desktop (still holding BOTH rules!) edits `bio` to a newer value!
+    await new Promise((r) => setTimeout(r, 20));
+    const patchBioRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/r2_playbook_crdt`,
+      {
+        method: "PATCH",
+        headers: desktopHeaders,
+        body: JSON.stringify({ bio: "Offline Desktop bio T3" }),
+      },
+    );
+    expect(patchBioRes.status).toBe(200);
+
+    // Replicate Desktop <-> Cloud:
+    // - Desktop pulls Cloud's T2 deletion tombstone while keeping its T3 bio
+    // - Desktop pushes its converged T3 bio + T2 rule tombstone back to Cloud
+    const rep2 = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep2.status).toBe(200);
+
+    // Verify BOTH Desktop and Cloud have `bio === "Offline Desktop bio T3"` AND ONLY 1 rule (NO resurrection!)
+    for (const [baseUrl, hdrs] of [
+      [desktopBaseUrl, desktopHeaders],
+      [cloudBaseUrl, cloudHeaders],
+    ] as const) {
+      const bots = (
+        (await (
+          await testFetch(`${baseUrl}/v1/platform/bots`, { headers: hdrs })
+        ).json()) as { readonly items: readonly PublicActorView[] }
+      ).items;
+      const bot = bots.find((b) => b.handle === "r2_playbook_crdt");
+      expect(bot?.bio).toBe("Offline Desktop bio T3");
+
+      const pb = (await (
+        await testFetch(
+          `${baseUrl}/v1/platform/bots/r2_playbook_crdt/playbook`,
+          { headers: hdrs },
+        )
+      ).json()) as BotPlaybookView;
+      expect(pb.memories).toHaveLength(1);
+      expect(pb.memories[0]?.rule_text).toBe("保留规则：确认交付截止日期");
+    }
+
+    // T4 > T3 > T2: Re-adding the previously deleted rule MUST succeed and sync to BOTH peers!
+    await new Promise((r) => setTimeout(r, 20));
+    const reAddRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/bots/r2_playbook_crdt/playbook/rules`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          rule_kind: "pitfall_avoid",
+          rule_text: "待删规则：禁止无来源引用",
+        }),
+      },
+    );
+    expect(reAddRes.status).toBe(201);
+
+    const rep3 = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep3.status).toBe(200);
+
+    const cloudPbAfterReAdd = (await (
+      await testFetch(
+        `${cloudBaseUrl}/v1/platform/bots/r2_playbook_crdt/playbook`,
+        { headers: cloudHeaders },
+      )
+    ).json()) as BotPlaybookView;
+    expect(cloudPbAfterReAdd.memories).toHaveLength(2);
+    expect(
+      cloudPbAfterReAdd.memories.some((m) => m.rule_text.includes("待删规则")),
+    ).toBe(true);
+  });
+
+  it("v1.3 R2-12: syncs content-addressed binary uploads (SHA-256 & 2 MiB verified, atomic blob write, safe thread_id mapping) and hydrates bookmarked own posts immediately", async () => {
+    const {
+      cloudGateway,
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      cloudHeaders,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    // 1. Upload a real binary payload on Desktop attached to Desktop's Saved Messages thread
+    const desktopSaved = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/im/saved`, {
+          headers: desktopHeaders,
+        })
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    const rawBinaryBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03,
+      0xde, 0xad, 0xbe, 0xef, 0x42, 0x4f, 0x54, 0x43, 0x41, 0x4d, 0x50,
+    ]);
+    const expectedSha = createHash("sha256").update(rawBinaryBytes).digest("hex");
+
+    const uploadRes = await testFetch(`${desktopBaseUrl}/v1/platform/uploads`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        filename: "diagram-v13.png",
+        mime_type: "image/png",
+        content_base64: rawBinaryBytes.toString("base64"),
+        thread_id: desktopSaved.thread_id,
+      }),
+    });
+    expect(uploadRes.status).toBe(201);
+    const createdUpload = (
+      (await uploadRes.json()) as {
+        readonly upload: {
+          readonly upload_id: string;
+          readonly sha256: string;
+        };
+      }
+    ).upload;
+    expect(createdUpload.sha256).toBe(expectedSha);
+
+    // 2. Create a social post on Desktop authored by `alice` and bookmark it!
+    const postRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/social/posts`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          title: "多端收藏同步测试帖",
+          body: "验证书签帖子在 Peer B 上立即可读，不再滞留 deferred bookmarks。",
+          tags: ["CloudSync", "v13"],
+        }),
+      },
+    );
+    expect(postRes.status).toBe(201);
+    const createdPost = (
+      (await postRes.json()) as {
+        readonly post: { readonly post_id: string };
+      }
+    ).post;
+
+    const bmRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/social/posts/${createdPost.post_id}/bookmark`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(bmRes.status).toBe(200);
+
+    // 3. Replicate Desktop -> Cloud
+    const repRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repRes.status).toBe(200);
+
+    // 3a. Verify binary upload arrived on Cloud, blob exists on disk, thread_id safely mapped to NULL,
+    //     and GET /v1/platform/uploads/:id/raw serves exact byte-for-byte binary content!
+    const cloudUploadRawRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/uploads/${createdUpload.upload_id}/raw`,
+      { headers: cloudHeaders },
+    );
+    expect(cloudUploadRawRes.status).toBe(200);
+    const fetchedBytes = Buffer.from(await cloudUploadRawRes.arrayBuffer());
+    expect(fetchedBytes.equals(rawBinaryBytes)).toBe(true);
+
+    const cloudDb = (
+      cloudGateway.platformStore as unknown as {
+        readonly db: {
+          prepare: (sql: string) => {
+            get: (...args: unknown[]) => Record<string, unknown> | undefined;
+          };
+        };
+        readonly blobStoreDir: string | null;
+      }
+    );
+    const cloudUploadRow = cloudDb.db
+      .prepare(
+        "SELECT thread_id, storage_mode, blob_relpath, sha256 FROM platform_uploads WHERE upload_id = ?",
+      )
+      .get(createdUpload.upload_id);
+    expect(cloudUploadRow?.["thread_id"]).toBeNull();
+    expect(cloudUploadRow?.["storage_mode"]).toBe("fs_sha256");
+    expect(cloudUploadRow?.["sha256"]).toBe(expectedSha);
+    expect(cloudDb.blobStoreDir).toBeTruthy();
+    if (!cloudDb.blobStoreDir) {
+      throw new Error("Expected cloud blobStoreDir");
+    }
+    const expectedBlobAbs = path.join(
+      cloudDb.blobStoreDir,
+      "sha256",
+      expectedSha.slice(0, 2),
+      expectedSha.slice(2, 4),
+      `${expectedSha}.blob`,
+    );
+    expect(fs.existsSync(expectedBlobAbs)).toBe(true);
+
+    // 3b. Verify bookmarked own post materialized IMMEDIATELY on Cloud (0 deferred bookmarks!)
+    const cloudDeferredCount = cloudDb.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM platform_sync_deferred_bookmarks WHERE post_id = ?",
+      )
+      .get(createdPost.post_id);
+    expect(cloudDeferredCount?.["cnt"]).toBe(0);
+
+    const cloudBookmarkedPostsRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/social/feed?bookmarked=true`,
+      { headers: cloudHeaders },
+    );
+    expect(cloudBookmarkedPostsRes.status).toBe(200);
+    const cloudBookmarkedPosts = (
+      (await cloudBookmarkedPostsRes.json()) as {
+        readonly items: readonly {
+          readonly post_id: string;
+          readonly title: string;
+          readonly bookmarked_by_me: boolean;
+        }[];
+      }
+    ).items;
+    const hydratedPost = cloudBookmarkedPosts.find(
+      (p) => p.post_id === createdPost.post_id,
+    );
+    expect(hydratedPost).toBeDefined();
+    expect(hydratedPost?.title).toBe("多端收藏同步测试帖");
+    expect(hydratedPost?.bookmarked_by_me).toBe(true);
+
+    // 3c. Idempotent re-sync produces 0 pulled & 0 pushed
+    const repAgainRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(repAgainRes.status).toBe(200);
+    const repAgain = (await repAgainRes.json()) as SyncReplicateResult;
+    expect(repAgain.pulled_items).toBe(0);
+    expect(repAgain.pushed_items).toBe(0);
+
+    // 4. Reject tampered SHA-256 and oversized (> 2 MiB) uploads with 400 VALIDATION_FAILED
+    const badShaRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_tamper_test",
+          idempotency_key: "idem_bad_sha",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+            uploads: [
+              {
+                upload_id: "upl_tampered_01",
+                filename: "bad.bin",
+                mime_type: "application/octet-stream",
+                byte_size: rawBinaryBytes.byteLength,
+                sha256: "0".repeat(64),
+                content_base64: rawBinaryBytes.toString("base64"),
+                created_at: new Date().toISOString(),
+              },
+            ],
+          },
+        }),
+      },
+    );
+    expect(badShaRes.status).toBe(400);
+
+    const oversizedRes = await testFetch(
+      `${cloudBaseUrl}/v1/platform/sync/push`,
+      {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "dev_tamper_test",
+          idempotency_key: "idem_oversized_upload",
+          bundle: {
+            preferences: null,
+            saved_notes: [],
+            custom_bots: [],
+            tasks: [],
+            circles: [],
+            read_cursors: [],
+            uploads: [
+              {
+                upload_id: "upl_too_big_01",
+                filename: "huge.bin",
+                mime_type: "application/octet-stream",
+                byte_size: 2 * 1024 * 1024 + 1,
+                sha256: "a".repeat(64),
+                content_base64: Buffer.from("tiny").toString("base64"),
+                created_at: new Date().toISOString(),
+              },
+            ],
+          },
+        }),
+      },
+    );
+    expect(oversizedRes.status).toBe(400);
+
+    // 5. Missing on-disk blob on Desktop is skipped gracefully during pull (never crashes)
+    const desktopBlobDir = (
+      desktopGateway.platformStore as unknown as {
+        readonly blobStoreDir: string | null;
+      }
+    ).blobStoreDir;
+    if (desktopBlobDir) {
+      const desktopBlobAbs = path.join(
+        desktopBlobDir,
+        "sha256",
+        expectedSha.slice(0, 2),
+        expectedSha.slice(2, 4),
+        `${expectedSha}.blob`,
+      );
+      if (fs.existsSync(desktopBlobAbs)) {
+        fs.unlinkSync(desktopBlobAbs);
+      }
+      const pullAfterMissingBlob = (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/sync/pull?since_seq=0`, {
+          headers: desktopHeaders,
+        })
+      ).json()) as SyncPullResponse;
+      expect(
+        pullAfterMissingBlob.bundle.uploads?.some(
+          (u) => u.upload_id === createdUpload.upload_id,
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("v1.3 R2-11: records clear 401 re-auth last_error on remote DB reset and resets cursors on re-bind so full state re-replicates cleanly", async () => {
+    const {
+      desktopGateway,
+      cloudBaseUrl,
+      desktopBaseUrl,
+      desktopHeaders,
+      testFetch,
+    } = await spinUpCloudAndDesktopPair();
+
+    // 1. Create a Desktop note & replicate to Cloud #1
+    const desktopSaved = (
+      (await (
+        await testFetch(`${desktopBaseUrl}/v1/platform/im/saved`, {
+          headers: desktopHeaders,
+        })
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    const note1Res = await testFetch(
+      `${desktopBaseUrl}/v1/platform/im/threads/${desktopSaved.thread_id}/messages`,
+      {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          body: "Local note before Cloud DB wipe & 401 re-auth",
+        }),
+      },
+    );
+    expect(note1Res.status).toBe(201);
+
+    const rep1Res = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep1Res.status).toBe(200);
+    const rep1 = (await rep1Res.json()) as SyncReplicateResult;
+    expect(rep1.status.upstream.last_pulled_seq).toBeGreaterThan(0);
+    expect(rep1.status.upstream.last_pushed_seq).toBeGreaterThan(0);
+    expect(rep1.status.upstream.last_error).toBeNull();
+
+    // 2. Replace Cloud #1 with a brand-new Cloud #2 (wiped DB -> old session token returns 401!)
+    const cloud2Dir = makeTempDir("botcamp-r2-11-cloud2-");
+    const cloud2Gateway = new BotCampApiGateway({
+      deploymentMode: "saas",
+      platformDbPath: path.join(cloud2Dir, "cloud2.sqlite"),
+      autoSeedPlatform: false,
+      cleanWorkspaceBootstrap: false,
+      allowDevImpersonation: false,
+      defaultBrowserPrincipalId: null,
+    });
+    activeGateways.push(cloud2Gateway);
+    const cloud2Server = cloud2Gateway.createNodeHttpServer();
+    activeServers.push(cloud2Server);
+
+    (
+      desktopGateway.platformStore.cloudSync as unknown as {
+        fetchImpl: typeof fetch;
+      }
+    ).fetchImpl = (input, init) => {
+      const urlStr =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      return invokeNodeHttpServerAsFetch(cloud2Server, new URL(urlStr), init);
+    };
+
+    // Replicating with the invalidated token MUST fail with 401 and persist clear Chinese re-auth last_error!
+    const failedRepRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(failedRepRes.status).toBe(401);
+
+    const statusAfter401 = (await (
+      await testFetch(`${desktopBaseUrl}/v1/platform/sync/status`, {
+        headers: desktopHeaders,
+      })
+    ).json()) as SyncStatusView;
+    expect(statusAfter401.upstream.last_error).toBe(
+      "远端凭证已失效（可能远端节点已重置），请重新登录绑定",
+    );
+
+    // 3. Re-register user on Cloud #2, add a new note on Cloud #2, and re-bind Desktop via PUT /sync/upstream!
+    const reg2Res = await invokeNodeHttpServerAsFetch(
+      cloud2Server,
+      new URL(`${cloudBaseUrl}/v1/platform/auth/register`),
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          handle: "alice_v11",
+          display_name: "Alice Rebuilt Cloud",
+          password: "strong-v11-password-2026",
+        }),
+      },
+    );
+    expect(reg2Res.status).toBe(201);
+    const cloud2Session = (await reg2Res.json()) as AuthSessionResult;
+    const cloud2Headers = {
+      "content-type": "application/json",
+      Authorization: `Bearer ${cloud2Session.session_token}`,
+    };
+    const cloud2Saved = (
+      (await (
+        await invokeNodeHttpServerAsFetch(
+          cloud2Server,
+          new URL(`${cloudBaseUrl}/v1/platform/im/saved`),
+          { headers: cloud2Headers },
+        )
+      ).json()) as { readonly thread: PlatformThreadSummary }
+    ).thread;
+    const cloud2NoteRes = await invokeNodeHttpServerAsFetch(
+      cloud2Server,
+      new URL(
+        `${cloudBaseUrl}/v1/platform/im/threads/${cloud2Saved.thread_id}/messages`,
+      ),
+      {
+        method: "POST",
+        headers: cloud2Headers,
+        body: JSON.stringify({ body: "Cloud #2 note after DB reset" }),
+      },
+    );
+    expect(cloud2NoteRes.status).toBe(201);
+
+    // Re-login/re-bind via configureUpstream -> MUST reset last_pulled_seq = 0, last_pushed_seq = 0, last_error = null!
+    const rebindRes = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/upstream`,
+      {
+        method: "PUT",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          upstream_url: cloudBaseUrl,
+          remote_handle: "alice_v11",
+          password: "strong-v11-password-2026",
+          auto_sync: false,
+        }),
+      },
+    );
+    expect(rebindRes.status).toBe(200);
+    const rebindStatus = (await rebindRes.json()) as SyncStatusView;
+    expect(rebindStatus.upstream.last_pulled_seq).toBe(0);
+    expect(rebindStatus.upstream.last_pushed_seq).toBe(0);
+    expect(rebindStatus.upstream.last_error).toBeNull();
+    expect(rebindStatus.upstream.remote_server_instance_id).toBe(
+      cloud2Gateway.platformStore.cloudSync.getServerInstanceId(),
+    );
+
+    // 4. Replicate again -> full state re-replicates cleanly in BOTH directions!
+    const rep2Res = await testFetch(
+      `${desktopBaseUrl}/v1/platform/sync/replicate-now`,
+      { method: "POST", headers: desktopHeaders },
+    );
+    expect(rep2Res.status).toBe(200);
+    const rep2 = (await rep2Res.json()) as SyncReplicateResult;
+    expect(rep2.pulled_items).toBeGreaterThanOrEqual(1);
+    expect(rep2.pushed_items).toBeGreaterThanOrEqual(1);
+    expect(rep2.status.upstream.last_error).toBeNull();
+
+    const cloud2Msgs = (
+      (await (
+        await invokeNodeHttpServerAsFetch(
+          cloud2Server,
+          new URL(
+            `${cloudBaseUrl}/v1/platform/im/threads/${cloud2Saved.thread_id}/messages`,
+          ),
+          { headers: cloud2Headers },
+        )
+      ).json()) as { readonly messages: readonly PlatformMessageView[] }
+    ).messages;
+    expect(cloud2Msgs.map((m) => m.body)).toContain(
+      "Local note before Cloud DB wipe & 401 re-auth",
+    );
+
+    const desktopMsgs = (
+      (await (
+        await testFetch(
+          `${desktopBaseUrl}/v1/platform/im/threads/${desktopSaved.thread_id}/messages`,
+          { headers: desktopHeaders },
+        )
+      ).json()) as { readonly messages: readonly PlatformMessageView[] }
+    ).messages;
+    expect(desktopMsgs.map((m) => m.body)).toContain(
+      "Cloud #2 note after DB reset",
     );
   });
 });

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import {
   createServer,
@@ -7,6 +7,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import path from "node:path";
+import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { gzipSync } from "node:zlib";
 import {
   AgentProfileRegistry,
@@ -59,9 +60,13 @@ import {
   type CloudLlmStreamResult,
 } from "./cloud-llm-driver.js";
 import {
+  InMemorySharedEventBus,
   PlatformEventHub,
   formatSseFrame,
   type ActiveTyperView,
+  type ExternalEventBusAdapter,
+  type ExternalEventEnvelope,
+  type PlatformEventHubOptions,
   type PlatformEventType,
   type PlatformRealtimeEvent,
 } from "./platform-events.js";
@@ -210,6 +215,7 @@ import {
   type TelemetrySpaceDomain,
   BOT_SCENARIO_TEMPLATES,
   BUILTIN_VILLAGER_PRESETS,
+  BotCampPlatformStore,
   CAMP_VILLAGER_CUSTOMIZATION_CATALOG,
   CAMP_ZONES,
   CAMP_ZONE_LABELS,
@@ -283,7 +289,10 @@ import {
   type ParsedScreeningEval,
   type ParsedSlashCommand,
   type PatchManifestEntry,
+  type PlatformBackupManifest,
+  type PlatformBackupVerificationResult,
   type PlatformChannelBadge,
+  type PlatformBlockedActorView,
   type PlatformCommentParentPreview,
   type PlatformForwardedMessagePreview,
   type PlatformForwardedPostPreview,
@@ -381,6 +390,7 @@ import {
   type WorkspaceTaskReviewVerdict,
   type WorkspaceTaskReviewView,
   type WorkspaceTaskStatus,
+  type WorkspaceTaskRevisionSnapshot,
   type WorkspaceTaskView,
   type CollabExecutionMode,
   type DeliverableVariantCandidate,
@@ -543,6 +553,7 @@ export {
   type TelemetrySpaceDomain,
   BOT_SCENARIO_TEMPLATES,
   BUILTIN_VILLAGER_PRESETS,
+  BotCampPlatformStore,
   BotOrchestrator,
   CAMP_VILLAGER_CUSTOMIZATION_CATALOG,
   CAMP_ZONES,
@@ -551,6 +562,7 @@ export {
   CloudLlmAbortedError,
   CloudLlmDriver,
   DEFAULT_PLATFORM_TASK_GRANT_TTL_MS,
+  InMemorySharedEventBus,
   PLATFORM_TASK_GRANT_TOKEN_PREFIX,
   PlatformEventHub,
   PlatformStore,
@@ -622,6 +634,8 @@ export {
   type CloudLlmStreamRequest,
   type CloudLlmStreamResult,
   type CloudProviderTestResult,
+  type ExternalEventBusAdapter,
+  type ExternalEventEnvelope,
   type LiveRunnerStatusSnapshot,
   type OarRuntimeFamily,
   type OnboardingActionKind,
@@ -631,8 +645,12 @@ export {
   type ParsedScreeningEval,
   type ParsedSlashCommand,
   type PatchManifestEntry,
+  type PlatformBackupManifest,
+  type PlatformBackupVerificationResult,
   type PlatformChannelBadge,
+  type PlatformBlockedActorView,
   type PlatformCommentParentPreview,
+  type PlatformEventHubOptions,
   type PlatformEventType,
   type PlatformForwardedMessagePreview,
   type PlatformForwardedPostPreview,
@@ -735,6 +753,7 @@ export {
   type WorkspaceTaskReviewVerdict,
   type WorkspaceTaskReviewView,
   type WorkspaceTaskStatus,
+  type WorkspaceTaskRevisionSnapshot,
   type WorkspaceTaskView,
   type CollabExecutionMode,
   type DeliverableVariantCandidate,
@@ -906,6 +925,39 @@ export interface ApiGatewayRequest {
   readonly headers?: Readonly<Record<string, string | undefined>>;
   readonly body?: unknown;
   readonly rawBody?: string;
+  readonly remoteAddress?: string | null;
+}
+
+export interface BotCampApiGatewayOptions {
+  readonly deploymentMode?: "saas" | "private";
+  readonly policy?: PolicyEngine;
+  readonly searchEngine?: TwoStageSearchEngine;
+  readonly dataPlane?: ScopedDataPlaneAuthorizer;
+  readonly sync?: ConversationSyncEngine;
+  readonly content?: ContentPlatformEngine;
+  readonly taskCore?: TaskCoreEngine;
+  readonly agentProfiles?: AgentProfileRegistry;
+  readonly idempotency?: IdempotencyCoordinator;
+  readonly defaultBrowserPrincipalId?: string | null;
+  readonly allowDevImpersonation?: boolean;
+  readonly allowUnsignedSandboxWebhooks?: boolean;
+  readonly billingWebhookSecret?: string | null;
+  readonly webPublicDir?: string;
+  readonly webClientDir?: string;
+  readonly devBootstrapDeviceCredential?: DevBootstrapDeviceCredentialConfig;
+  readonly platformDbPath?: string;
+  readonly platformStore?: PlatformStore;
+  readonly platformEvents?: PlatformEventHub;
+  readonly externalEventBus?: ExternalEventBusAdapter;
+  readonly nodeId?: string;
+  readonly autoSeedPlatform?: boolean;
+  readonly cleanWorkspaceBootstrap?: boolean;
+  readonly cloudLlmFetch?: typeof fetch;
+  readonly cloudLlmDriver?: CloudLlmDriver;
+  readonly defaultSourceProjectDir?: string;
+  readonly allowLoopbackSync?: boolean;
+  readonly cloudSyncFetch?: typeof fetch;
+  readonly corsAllowedOrigins?: readonly string[];
 }
 
 export interface ApiGatewayResponse {
@@ -1049,6 +1101,10 @@ const STATIC_ASSET_ALLOWLIST: Readonly<
     filename: "manifest.webmanifest",
     contentType: "application/manifest+json; charset=utf-8",
   },
+  "/sw.js": {
+    filename: "sw.js",
+    contentType: "application/javascript; charset=utf-8",
+  },
 });
 
 const STATUS_LABELS_ZH: Readonly<Record<AuthoritativeTaskState, string>> =
@@ -1106,9 +1162,173 @@ const GZIP_COMPRESSIBLE_ASSET_EXTS = new Set<string>([".js", ".mjs", ".css"]);
 
 const ALLOWED_HTTP_METHODS = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS";
 const CORS_ALLOWED_HEADERS =
-  "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-Correlation-Id, X-Actor-Handle";
+  "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-Correlation-Id, X-Actor-Handle, If-None-Match";
 const CORS_EXPOSED_HEADERS =
-  "Content-Type, Authorization, Last-Event-ID, Content-Disposition";
+  "Content-Type, Authorization, Last-Event-ID, Content-Disposition, ETag";
+
+type MetricRouteGroup =
+  | "auth"
+  | "im"
+  | "social"
+  | "circles"
+  | "workspace"
+  | "screening"
+  | "sync"
+  | "uploads"
+  | "static"
+  | "other";
+
+type MetricStatusClass = "2xx" | "3xx" | "4xx" | "5xx";
+
+function isLoopbackIpString(rawIp: string): boolean {
+  const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    cleaned === "127.0.0.1" ||
+    cleaned === "::1" ||
+    cleaned === "::ffff:127.0.0.1" ||
+    cleaned === "localhost"
+  );
+}
+
+function isLoopbackGatewayRequest(
+  remoteAddress: string | null | undefined,
+  headers: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const xff = headers["x-forwarded-for"]?.trim();
+  if (xff && xff.length > 0) {
+    const firstHop = xff.split(",")[0]?.trim() ?? "";
+    if (!isLoopbackIpString(firstHop)) {
+      return false;
+    }
+  }
+  const realIp = headers["x-real-ip"]?.trim();
+  if (realIp && realIp.length > 0 && !isLoopbackIpString(realIp)) {
+    return false;
+  }
+  if (remoteAddress !== undefined && remoteAddress !== null && remoteAddress.trim().length > 0) {
+    return isLoopbackIpString(remoteAddress);
+  }
+  return true;
+}
+
+function constantTimeTokenMatch(expected: string, actual: string): boolean {
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const actualBuf = Buffer.from(actual, "utf8");
+  if (expectedBuf.byteLength !== actualBuf.byteLength) {
+    return false;
+  }
+  return timingSafeEqual(expectedBuf, actualBuf);
+}
+
+const ALLOWED_METRIC_HTTP_METHODS = new Set<string>([
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+]);
+
+function normalizeMetricHttpMethod(method: string): string {
+  const upper = method.trim().toUpperCase();
+  return ALLOWED_METRIC_HTTP_METHODS.has(upper) ? upper : "OTHER";
+}
+
+function normalizeMetricRouteGroup(pathname: string): MetricRouteGroup {
+  if (pathname === "/v1/platform/auth" || pathname.startsWith("/v1/platform/auth/")) {
+    return "auth";
+  }
+  if (pathname === "/v1/platform/im" || pathname.startsWith("/v1/platform/im/")) {
+    return "im";
+  }
+  if (pathname === "/v1/platform/social" || pathname.startsWith("/v1/platform/social/")) {
+    return "social";
+  }
+  if (pathname === "/v1/platform/circles" || pathname.startsWith("/v1/platform/circles/")) {
+    return "circles";
+  }
+  if (pathname === "/v1/platform/workspace" || pathname.startsWith("/v1/platform/workspace/")) {
+    return "workspace";
+  }
+  if (pathname === "/v1/platform/screening" || pathname.startsWith("/v1/platform/screening/")) {
+    return "screening";
+  }
+  if (pathname === "/v1/platform/sync" || pathname.startsWith("/v1/platform/sync/")) {
+    return "sync";
+  }
+  if (pathname === "/v1/platform/uploads" || pathname.startsWith("/v1/platform/uploads/")) {
+    return "uploads";
+  }
+  if (
+    !pathname.startsWith("/v1/") &&
+    pathname !== "/v1" &&
+    pathname !== "/metrics" &&
+    pathname !== "/healthz" &&
+    pathname !== "/readyz"
+  ) {
+    return "static";
+  }
+  return "other";
+}
+
+function normalizeMetricStatusClass(status: number): MetricStatusClass {
+  if (status >= 200 && status < 300) return "2xx";
+  if (status >= 300 && status < 400) return "3xx";
+  if (status >= 400 && status < 500) return "4xx";
+  return "5xx";
+}
+
+function computeStaticEtag(content: Buffer | string, encodingTag?: string): string {
+  const hash = createHash("sha256").update(content).digest("hex").slice(0, 24);
+  return encodingTag ? `"s-${hash}-${encodingTag}"` : `"s-${hash}"`;
+}
+
+function matchesIfNoneMatch(
+  ifNoneMatch: string | undefined,
+  etag: string,
+): boolean {
+  const raw = ifNoneMatch?.trim() ?? "";
+  if (raw.length === 0) {
+    return false;
+  }
+  const normalizedTarget = etag.trim().replace(/^W\//i, "");
+  const candidates = raw
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//i, ""));
+  return candidates.includes("*") || candidates.includes(normalizedTarget);
+}
+
+function computeDirTotalBytes(dirPath: string): number {
+  if (!fs.existsSync(dirPath)) {
+    return 0;
+  }
+  let total = 0;
+  const stack: string[] = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile()) {
+        try {
+          total += fs.statSync(fullPath).size;
+        } catch {
+          // Ignore transient vanished file
+        }
+      }
+    }
+  }
+  return total;
+}
 
 const SECURITY_RESPONSE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   "x-content-type-options": "nosniff",
@@ -1393,9 +1613,19 @@ export class BotCampApiGateway {
       readonly mtimeMs: number;
       readonly size: number;
       readonly raw: Buffer;
+      readonly rawEtag: string;
       readonly gzip: Buffer | null;
+      readonly gzipEtag: string | null;
     }
   >();
+  private readonly httpRequestsTotal = new Map<string, number>();
+  private readonly httpDurationMsSum = new Map<string, number>();
+  private readonly httpDurationMsCount = new Map<string, number>();
+  private eventLoopHistogram: ReturnType<typeof monitorEventLoopDelay> | null =
+    null;
+  private blobBytesCache: { measuredAtMs: number; bytes: number } | null = null;
+  private lastBackupSuccessTimestampSec = 0;
+  private scheduleRunnerTimer: ReturnType<typeof setInterval> | null = null;
   private readonly tasks = new Map<string, CreatedTaskRecord>();
   private readonly interactiveTasks = new Map<string, InteractiveTaskCardRecord>();
   private readonly conversations = new Map<string, InteractiveConversationRecord>();
@@ -1419,35 +1649,7 @@ export class BotCampApiGateway {
   private nextTaskSerial = 1;
   private nextAgentSerial = 1;
 
-  constructor(options?: {
-    readonly deploymentMode?: "saas" | "private";
-    readonly policy?: PolicyEngine;
-    readonly searchEngine?: TwoStageSearchEngine;
-    readonly dataPlane?: ScopedDataPlaneAuthorizer;
-    readonly sync?: ConversationSyncEngine;
-    readonly content?: ContentPlatformEngine;
-    readonly taskCore?: TaskCoreEngine;
-    readonly agentProfiles?: AgentProfileRegistry;
-    readonly idempotency?: IdempotencyCoordinator;
-    readonly defaultBrowserPrincipalId?: string | null;
-    readonly allowDevImpersonation?: boolean;
-    readonly allowUnsignedSandboxWebhooks?: boolean;
-    readonly billingWebhookSecret?: string | null;
-    readonly webPublicDir?: string;
-    readonly webClientDir?: string;
-    readonly devBootstrapDeviceCredential?: DevBootstrapDeviceCredentialConfig;
-    readonly platformDbPath?: string;
-    readonly platformStore?: PlatformStore;
-    readonly platformEvents?: PlatformEventHub;
-    readonly autoSeedPlatform?: boolean;
-    readonly cleanWorkspaceBootstrap?: boolean;
-    readonly cloudLlmFetch?: typeof fetch;
-    readonly cloudLlmDriver?: CloudLlmDriver;
-    readonly defaultSourceProjectDir?: string;
-    readonly allowLoopbackSync?: boolean;
-    readonly cloudSyncFetch?: typeof fetch;
-    readonly corsAllowedOrigins?: readonly string[];
-  }) {
+  constructor(options?: BotCampApiGatewayOptions) {
     this.deploymentMode = options?.deploymentMode ?? "saas";
     this.allowDevImpersonation = options?.allowDevImpersonation ?? true;
     this.billingWebhookSecret = options?.billingWebhookSecret?.trim() || null;
@@ -1473,7 +1675,20 @@ export class BotCampApiGateway {
     this.taskCore = options?.taskCore ?? new TaskCoreEngine();
     this.agentProfiles = options?.agentProfiles ?? new AgentProfileRegistry();
     this.idempotency = options?.idempotency ?? new IdempotencyCoordinator();
-    this.platformEvents = options?.platformEvents ?? new PlatformEventHub();
+    this.platformEvents =
+      options?.platformEvents ??
+      new PlatformEventHub({
+        ...(options?.nodeId !== undefined ? { nodeId: options.nodeId } : {}),
+        ...(options?.externalEventBus !== undefined
+          ? { externalBus: options.externalEventBus }
+          : {}),
+      });
+    try {
+      this.eventLoopHistogram = monitorEventLoopDelay({ resolution: 20 });
+      this.eventLoopHistogram.enable();
+    } catch {
+      this.eventLoopHistogram = null;
+    }
     this.campActivityTracker = new CampActivityTracker(this.platformEvents);
     this.platformStore =
       options?.platformStore ??
@@ -1497,6 +1712,17 @@ export class BotCampApiGateway {
         ...(options?.cloudSyncFetch !== undefined
           ? { cloudSyncFetch: options.cloudSyncFetch }
           : {}),
+        onSyncApplied: (actorId, summary) => {
+          this.platformEvents.publish({
+            type: "sync.applied",
+            actorHandle: null,
+            targetActorIds: Object.freeze([actorId]),
+            payload: Object.freeze({
+              pulled: summary.pulled,
+              pushed: summary.pushed,
+            }),
+          });
+        },
       });
     this.cloudLlmDriver =
       options?.cloudLlmDriver ??
@@ -1546,9 +1772,70 @@ export class BotCampApiGateway {
     } else {
       this.devBootstrapDeviceId = null;
     }
+
+    this.scheduleRunnerTimer = setInterval(() => {
+      try {
+        this.tickDueBotSchedules();
+      } catch {
+        // Isolate background schedule tick errors from HTTP gateway lifecycle
+      }
+    }, 15_000);
+    this.scheduleRunnerTimer.unref();
+  }
+
+  tickDueBotSchedules(nowMs?: number): number {
+    const executed = this.platformStore.runDueBotSchedules(nowMs);
+    for (const res of executed) {
+      if (res.bot_message && res.member_actor_ids) {
+        this.platformEvents.publish({
+          type: "im.message.created",
+          actorHandle: res.bot_message.sender.handle,
+          targetActorIds: res.member_actor_ids,
+          payload: Object.freeze({
+            thread_id: res.schedule.target_thread_id,
+            message: res.bot_message,
+          }),
+        });
+        this.platformEvents.publish({
+          type: "im.thread.updated",
+          actorHandle: res.bot_message.sender.handle,
+          targetActorIds: res.member_actor_ids,
+          payload: Object.freeze({
+            thread_id: res.schedule.target_thread_id,
+            last_message_seq: res.bot_message.seq,
+            last_message_at: res.bot_message.created_at,
+            reason: "schedule_auto_run",
+          }),
+        });
+      }
+      if (res.task) {
+        this.platformEvents.publish({
+          type: "workspace.task.updated",
+          actorHandle: res.schedule.bot_handle,
+          targetActorIds: res.member_actor_ids,
+          payload: Object.freeze({
+            action: "delivered",
+            task: res.task,
+          }),
+        });
+      }
+    }
+    return executed.length;
   }
 
   close(): void {
+    if (this.scheduleRunnerTimer !== null) {
+      clearInterval(this.scheduleRunnerTimer);
+      this.scheduleRunnerTimer = null;
+    }
+    if (this.eventLoopHistogram !== null) {
+      try {
+        this.eventLoopHistogram.disable();
+      } catch {
+        // Ignore histogram cleanup error
+      }
+      this.eventLoopHistogram = null;
+    }
     this.campActivityTracker.close();
     this.platformEvents.close();
     try {
@@ -1871,7 +2158,163 @@ export class BotCampApiGateway {
       getRunnerStatus: (ownerActorId?: string) =>
         this.getPlatformRunnerStatus(ownerActorId),
       controlRunner: (params) => this.controlPlatformRunner(params),
+      onBackupSuccess: (timestampSec) => {
+        if (timestampSec > this.lastBackupSuccessTimestampSec) {
+          this.lastBackupSuccessTimestampSec = timestampSec;
+        }
+      },
     };
+  }
+
+  private recordHttpMetric(
+    method: string,
+    pathname: string,
+    status: number,
+    durationMs: number,
+  ): void {
+    const safeMethod = normalizeMetricHttpMethod(method);
+    const routeGroup = normalizeMetricRouteGroup(pathname);
+    const statusClass = normalizeMetricStatusClass(status);
+    const reqKey = `${safeMethod}|${routeGroup}|${statusClass}`;
+    this.httpRequestsTotal.set(reqKey, (this.httpRequestsTotal.get(reqKey) ?? 0) + 1);
+    const safeDuration = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0;
+    this.httpDurationMsSum.set(
+      routeGroup,
+      (this.httpDurationMsSum.get(routeGroup) ?? 0) + safeDuration,
+    );
+    this.httpDurationMsCount.set(
+      routeGroup,
+      (this.httpDurationMsCount.get(routeGroup) ?? 0) + 1,
+    );
+  }
+
+  private getBlobStoreBytesCached(): number {
+    const blobDir = this.platformStore.blobStoreDir;
+    if (!blobDir) {
+      return 0;
+    }
+    const nowMs = Date.now();
+    if (this.blobBytesCache && nowMs - this.blobBytesCache.measuredAtMs < 5_000) {
+      return this.blobBytesCache.bytes;
+    }
+    const bytes = computeDirTotalBytes(blobDir);
+    this.blobBytesCache = { measuredAtMs: nowMs, bytes };
+    return bytes;
+  }
+
+  private renderPrometheusMetrics(): string {
+    const lines: string[] = [];
+
+    lines.push(
+      "# HELP botcamp_http_requests_total Total HTTP requests handled by BotCamp API grouped by method, route_group, and status_class.",
+    );
+    lines.push("# TYPE botcamp_http_requests_total counter");
+    for (const [key, count] of [...this.httpRequestsTotal.entries()].sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
+      const [method, routeGroup, statusClass] = key.split("|");
+      lines.push(
+        `botcamp_http_requests_total{method="${method}",route_group="${routeGroup}",status_class="${statusClass}"} ${String(count)}`,
+      );
+    }
+
+    lines.push(
+      "# HELP botcamp_http_request_duration_ms_sum Cumulative HTTP request duration in milliseconds by route_group.",
+    );
+    lines.push("# TYPE botcamp_http_request_duration_ms_sum counter");
+    for (const [routeGroup, sumMs] of [...this.httpDurationMsSum.entries()].sort(
+      (a, b) => a[0].localeCompare(b[0]),
+    )) {
+      lines.push(
+        `botcamp_http_request_duration_ms_sum{route_group="${routeGroup}"} ${sumMs.toFixed(3)}`,
+      );
+    }
+
+    lines.push(
+      "# HELP botcamp_http_request_duration_ms_count Total HTTP request observations by route_group.",
+    );
+    lines.push("# TYPE botcamp_http_request_duration_ms_count counter");
+    for (const [routeGroup, cnt] of [...this.httpDurationMsCount.entries()].sort(
+      (a, b) => a[0].localeCompare(b[0]),
+    )) {
+      lines.push(
+        `botcamp_http_request_duration_ms_count{route_group="${routeGroup}"} ${String(cnt)}`,
+      );
+    }
+
+    lines.push(
+      "# HELP botcamp_sse_subscribers_active Active realtime SSE subscriber connections.",
+    );
+    lines.push("# TYPE botcamp_sse_subscribers_active gauge");
+    lines.push(
+      `botcamp_sse_subscribers_active ${String(this.platformEvents.getSubscriberCount())}`,
+    );
+
+    lines.push(
+      "# HELP botcamp_sse_dropped_slow_total Total SSE frames dropped due to slow consumer backpressure.",
+    );
+    lines.push("# TYPE botcamp_sse_dropped_slow_total counter");
+    lines.push(
+      `botcamp_sse_dropped_slow_total ${String(this.platformEvents.getDroppedSlowCount())}`,
+    );
+
+    let dbBytes = 0;
+    let walBytes = 0;
+    if (this.platformStore.dbPath !== ":memory:") {
+      try {
+        if (fs.existsSync(this.platformStore.dbPath)) {
+          dbBytes = fs.statSync(this.platformStore.dbPath).size;
+        }
+      } catch {
+        dbBytes = 0;
+      }
+      try {
+        const walPath = `${this.platformStore.dbPath}-wal`;
+        if (fs.existsSync(walPath)) {
+          walBytes = fs.statSync(walPath).size;
+        }
+      } catch {
+        walBytes = 0;
+      }
+    }
+
+    lines.push("# HELP botcamp_sqlite_db_bytes Primary SQLite database file size in bytes.");
+    lines.push("# TYPE botcamp_sqlite_db_bytes gauge");
+    lines.push(`botcamp_sqlite_db_bytes ${String(dbBytes)}`);
+
+    lines.push("# HELP botcamp_sqlite_wal_bytes SQLite WAL file size in bytes.");
+    lines.push("# TYPE botcamp_sqlite_wal_bytes gauge");
+    lines.push(`botcamp_sqlite_wal_bytes ${String(walBytes)}`);
+
+    lines.push(
+      "# HELP botcamp_blob_store_bytes Total bytes stored in the content-addressed filesystem blob store.",
+    );
+    lines.push("# TYPE botcamp_blob_store_bytes gauge");
+    lines.push(`botcamp_blob_store_bytes ${String(this.getBlobStoreBytesCached())}`);
+
+    lines.push("# HELP botcamp_process_rss_bytes Node.js resident set size in bytes.");
+    lines.push("# TYPE botcamp_process_rss_bytes gauge");
+    lines.push(`botcamp_process_rss_bytes ${String(process.memoryUsage().rss)}`);
+
+    const lagMs =
+      this.eventLoopHistogram !== null && Number.isFinite(this.eventLoopHistogram.mean)
+        ? Math.max(0, this.eventLoopHistogram.mean / 1_000_000)
+        : 0;
+    lines.push("# HELP botcamp_eventloop_lag_ms Mean Node.js event loop delay in milliseconds.");
+    lines.push("# TYPE botcamp_eventloop_lag_ms gauge");
+    lines.push(`botcamp_eventloop_lag_ms ${lagMs.toFixed(3)}`);
+
+    const lastBackupSec = Math.max(
+      this.lastBackupSuccessTimestampSec,
+      this.platformStore.getLastBackupSuccessTimestampSeconds(),
+    );
+    lines.push(
+      "# HELP botcamp_backup_last_success_timestamp_seconds Unix timestamp of the last successful SQLite backup.",
+    );
+    lines.push("# TYPE botcamp_backup_last_success_timestamp_seconds gauge");
+    lines.push(`botcamp_backup_last_success_timestamp_seconds ${String(lastBackupSec)}`);
+
+    return `${lines.join("\n")}\n`;
   }
 
   private verifyRunnerControlCredential(
@@ -1950,7 +2393,10 @@ export class BotCampApiGateway {
         continue;
       }
       this.dataPlane.assertNotDeviceControlCredentialForDataPlane(token);
-      if (this.platformStore.isPairedDeviceCredential(token)) {
+      if (
+        !token.startsWith("bcs_") &&
+        this.platformStore.isPairedDeviceCredential(token)
+      ) {
         throw new BotCampApiError(
           API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
           403,
@@ -2092,6 +2538,7 @@ export class BotCampApiGateway {
   private resolveStaticAsset(
     rawUrlPath: string,
     acceptEncoding?: string,
+    ifNoneMatch?: string,
   ): ApiGatewayResponse | null {
     // Reject traversal patterns explicitly before URL normalization
     const pathWithoutQuery = rawUrlPath.split("?")[0] ?? rawUrlPath;
@@ -2106,6 +2553,33 @@ export class BotCampApiGateway {
       return null;
     }
 
+    const respondStaticText = (params: {
+      readonly body: string;
+      readonly contentType: string;
+      readonly extraHeaders: Readonly<Record<string, string>>;
+    }): ApiGatewayResponse => {
+      const etag = computeStaticEtag(params.body);
+      const respHeaders = Object.freeze({
+        ...SECURITY_RESPONSE_HEADERS,
+        ...params.extraHeaders,
+        etag,
+      });
+      if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+        return {
+          status: 304,
+          contentType: params.contentType,
+          headers: respHeaders,
+          body: "",
+        };
+      }
+      return {
+        status: 200,
+        body: params.body,
+        contentType: params.contentType,
+        headers: respHeaders,
+      };
+    };
+
     // 1. Serve Vite-built React SPA index.html when present for `/` and `/index.html`
     if (pathWithoutQuery === "/" || pathWithoutQuery === "/index.html") {
       const spaIndex = path.resolve(this.webClientDir, "index.html");
@@ -2115,15 +2589,13 @@ export class BotCampApiGateway {
         !path.isAbsolute(spaRel) &&
         fs.existsSync(spaIndex)
       ) {
-        return {
-          status: 200,
+        return respondStaticText({
           body: fs.readFileSync(spaIndex, "utf8"),
           contentType: "text/html; charset=utf-8",
-          headers: Object.freeze({
-            ...SECURITY_RESPONSE_HEADERS,
+          extraHeaders: {
             "cache-control": "no-store, no-cache, must-revalidate",
-          }),
-        };
+          },
+        });
       }
     }
 
@@ -2138,16 +2610,39 @@ export class BotCampApiGateway {
         !path.isAbsolute(clientRel) &&
         fs.existsSync(clientManifest)
       ) {
-        return {
-          status: 200,
+        return respondStaticText({
           body: fs.readFileSync(clientManifest, "utf8"),
           contentType: "application/manifest+json; charset=utf-8",
-          headers: Object.freeze({
-            ...SECURITY_RESPONSE_HEADERS,
+          extraHeaders: {
             "cache-control": "no-cache",
-          }),
-        };
+          },
+        });
       }
+    }
+
+    if (pathWithoutQuery === "/sw.js") {
+      const candidates = [
+        { root: this.webClientDir, file: path.resolve(this.webClientDir, "sw.js") },
+        { root: this.webPublicDir, file: path.resolve(this.webPublicDir, "sw.js") },
+      ];
+      for (const entry of candidates) {
+        const rel = path.relative(entry.root, entry.file);
+        if (
+          !rel.startsWith("..") &&
+          !path.isAbsolute(rel) &&
+          fs.existsSync(entry.file)
+        ) {
+          return respondStaticText({
+            body: fs.readFileSync(entry.file, "utf8"),
+            contentType: "application/javascript; charset=utf-8",
+            extraHeaders: {
+              "cache-control": "no-cache",
+              "service-worker-allowed": "/",
+            },
+          });
+        }
+      }
+      return null;
     }
 
     // 2. Safely serve Vite-built static assets under `/assets/<single-filename>`
@@ -2178,41 +2673,65 @@ export class BotCampApiGateway {
         cached.size !== stat.size
       ) {
         const rawBuf = fs.readFileSync(candidate);
+        const gzipBuf = compressible ? gzipSync(rawBuf, { level: 6 }) : null;
         cached = {
           mtimeMs: stat.mtimeMs,
           size: stat.size,
           raw: rawBuf,
-          gzip: compressible ? gzipSync(rawBuf, { level: 6 }) : null,
+          rawEtag: computeStaticEtag(rawBuf),
+          gzip: gzipBuf,
+          gzipEtag: gzipBuf ? computeStaticEtag(gzipBuf, "gzip") : null,
         };
         this.staticAssetCache.set(candidate, cached);
       }
       const clientAcceptsGzip =
         compressible &&
         cached.gzip !== null &&
+        cached.gzipEtag !== null &&
         typeof acceptEncoding === "string" &&
         /\bgzip\b/i.test(acceptEncoding);
-      if (clientAcceptsGzip && cached.gzip !== null) {
+      if (clientAcceptsGzip && cached.gzip !== null && cached.gzipEtag !== null) {
+        const gzHeaders = Object.freeze({
+          ...SECURITY_RESPONSE_HEADERS,
+          "content-encoding": "gzip",
+          vary: "Accept-Encoding",
+          "cache-control": "public, max-age=31536000, immutable",
+          etag: cached.gzipEtag,
+        });
+        if (matchesIfNoneMatch(ifNoneMatch, cached.gzipEtag)) {
+          return {
+            status: 304,
+            contentType,
+            headers: gzHeaders,
+            body: "",
+          };
+        }
         return {
           status: 200,
           body: cached.gzip,
           contentType,
-          headers: Object.freeze({
-            ...SECURITY_RESPONSE_HEADERS,
-            "content-encoding": "gzip",
-            vary: "Accept-Encoding",
-            "cache-control": "public, max-age=31536000, immutable",
-          }),
+          headers: gzHeaders,
+        };
+      }
+      const rawHeaders = Object.freeze({
+        ...SECURITY_RESPONSE_HEADERS,
+        ...(compressible ? { vary: "Accept-Encoding" } : {}),
+        "cache-control": "public, max-age=31536000, immutable",
+        etag: cached.rawEtag,
+      });
+      if (matchesIfNoneMatch(ifNoneMatch, cached.rawEtag)) {
+        return {
+          status: 304,
+          contentType,
+          headers: rawHeaders,
+          body: "",
         };
       }
       return {
         status: 200,
         body: compressible ? cached.raw.toString("utf8") : cached.raw,
         contentType,
-        headers: Object.freeze({
-          ...SECURITY_RESPONSE_HEADERS,
-          ...(compressible ? { vary: "Accept-Encoding" } : {}),
-          "cache-control": "public, max-age=31536000, immutable",
-        }),
+        headers: rawHeaders,
       };
     }
 
@@ -2233,18 +2752,22 @@ export class BotCampApiGateway {
     }
 
     const content = fs.readFileSync(candidate, "utf8");
-    return {
-      status: 200,
+    return respondStaticText({
       body: content,
       contentType: mapped.contentType,
-      headers: Object.freeze({
-        ...SECURITY_RESPONSE_HEADERS,
+      extraHeaders: {
         "cache-control":
           mapped.filename === "index.html"
             ? "no-store, no-cache, must-revalidate"
-            : "no-store",
-      }),
-    };
+            : mapped.filename === "sw.js" ||
+                mapped.filename === "manifest.webmanifest"
+              ? "no-cache"
+              : "no-store",
+        ...(mapped.filename === "sw.js"
+          ? { "service-worker-allowed": "/" }
+          : {}),
+      },
+    });
   }
 
   /**
@@ -2568,6 +3091,22 @@ export class BotCampApiGateway {
   }
 
   async dispatch(req: ApiGatewayRequest): Promise<ApiGatewayResponse> {
+    const startedMs = performance.now();
+    const parsedForMetrics = safeParseGatewayUrl(req.path);
+    const metricPath = parsedForMetrics?.pathname ?? "/other";
+    const resp = await this.dispatchInternal(req);
+    this.recordHttpMetric(
+      req.method,
+      metricPath,
+      resp.status,
+      performance.now() - startedMs,
+    );
+    return resp;
+  }
+
+  private async dispatchInternal(
+    req: ApiGatewayRequest,
+  ): Promise<ApiGatewayResponse> {
     const headers = normalizeRequestHeaders(req.headers);
     const correlationId = headers["x-correlation-id"] ?? "corr_default_v1";
     const parsedUrl = safeParseGatewayUrl(req.path);
@@ -2584,6 +3123,39 @@ export class BotCampApiGateway {
     const pathname = parsedUrl.pathname;
 
     try {
+      if (req.method === "GET" && pathname === "/metrics") {
+        const configuredMetricsToken = (
+          process.env["BOTCAMP_METRICS_TOKEN"] ?? ""
+        ).trim();
+        if (configuredMetricsToken.length > 0) {
+          const bearer = extractBearerToken(headers["authorization"]);
+          if (
+            bearer === null ||
+            !constantTimeTokenMatch(configuredMetricsToken, bearer)
+          ) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.UNAUTHORIZED,
+              401,
+              "Prometheus /metrics endpoint requires a valid Bearer token.",
+            );
+          }
+        } else if (!isLoopbackGatewayRequest(req.remoteAddress, headers)) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "Prometheus /metrics endpoint is restricted to loopback requests unless BOTCAMP_METRICS_TOKEN is configured.",
+          );
+        }
+        return {
+          status: 200,
+          contentType: "text/plain; version=0.0.4; charset=utf-8",
+          headers: Object.freeze({
+            "cache-control": "no-store",
+          }),
+          body: this.renderPrometheusMetrics(),
+        };
+      }
+
       if (req.method === "GET" && pathname === "/healthz") {
         const dbOk = this.platformStore.pingDatabase();
         return {
@@ -2625,6 +3197,7 @@ export class BotCampApiGateway {
         const assetResp = this.resolveStaticAsset(
           req.path,
           headers["accept-encoding"],
+          headers["if-none-match"],
         );
         if (assetResp !== null) {
           return assetResp;
@@ -3894,6 +4467,10 @@ export class BotCampApiGateway {
             bearerToken,
             body: req.body,
             ...(req.rawBody !== undefined ? { rawBody: req.rawBody } : {}),
+            isLoopbackRequest: isLoopbackGatewayRequest(
+              req.remoteAddress,
+              headers,
+            ),
           },
           this.buildPlatformRouteContext(),
         );
@@ -4697,6 +5274,7 @@ export class BotCampApiGateway {
     readonly url: string;
     readonly headers?: Readonly<Record<string, string | undefined>>;
     readonly rawBody?: string;
+    readonly remoteAddress?: string | null;
   }): Promise<ApiGatewayResponse> {
     const normalizedHeaders = normalizeRequestHeaders(params.headers);
     const correlationId =
@@ -4782,6 +5360,9 @@ export class BotCampApiGateway {
       headers: normalizedHeaders,
       body: parsedBody,
       rawBody,
+      ...(params.remoteAddress !== undefined
+        ? { remoteAddress: params.remoteAddress }
+        : {}),
     });
     if (!allowedCorsOrigin) {
       return response;
@@ -4798,7 +5379,7 @@ export class BotCampApiGateway {
   }
 
   createNodeHttpServer(): Server {
-    return createServer((req: IncomingMessage, res: ServerResponse) => {
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       const normalizedHeaders: Record<string, string | undefined> = {};
       for (const [k, v] of Object.entries(req.headers)) {
         normalizedHeaders[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
@@ -4900,6 +5481,7 @@ export class BotCampApiGateway {
               url: req.url ?? "/",
               headers: normalizedHeaders,
               rawBody,
+              remoteAddress: req.socket?.remoteAddress ?? null,
             });
             res.statusCode = out.status;
             applySecurityResponseHeaders(res);
@@ -4908,7 +5490,7 @@ export class BotCampApiGateway {
                 res.setHeader(hk, hv);
               }
             }
-            if (out.status === 204) {
+            if (out.status === 204 || out.status === 304) {
               res.end();
               return;
             }
@@ -4943,5 +5525,8 @@ export class BotCampApiGateway {
         })();
       });
     });
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
+    return server;
   }
 }

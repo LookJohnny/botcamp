@@ -136,23 +136,464 @@ function extractExactLiteralOutputRequest(prompt: string): string | null {
   return null;
 }
 
-function cleanDeliverableHeadingTitle(rawTitle: string, rawGoal: string): string {
-  const base = (rawTitle.trim() || rawGoal.trim())
-    .replace(/^@[a-zA-Z0-9_]+\s*/gu, "")
-    .replace(/^\/[a-z]+\s*/iu, "")
-    .replace(
-      /^(?:请|麻烦|你好[，,\s]*)?(?:帮我|为我们|给我|替我)?(?:把|针对|围绕|关于)?/u,
-      "",
-    )
-    .replace(
-      /^(?:起草|整理|生成|制作|撰写|写|输出|准备|拟定|设计|做)(?:一份|一个|一篇|一套|两套|两版)?\s*/u,
-      "",
-    )
-    .replace(/[（(][^）)]{10,}[）)]/gu, "")
-    .replace(/(?:整理成|做成)(?:两套方案对比|双方案对比|分工审校版)/gu, "")
-    .replace(/[，,。！!？?；;：:\s]+$/u, "")
+function stripUrlsForStructuredParsing(rawText: string): string {
+  return rawText
+    .replace(/\[([^\]]+)\]\(\s*https?:\/\/[^\s)）\]]+\s*\)/giu, "$1")
+    .replace(/https?:\/\/[^\s)）\]】>，,；;"'<>]+/giu, " ")
+    .replace(/\bwww\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\s)）\]】>，,；;"'<>]*/giu, " ")
+    .replace(/\s{2,}/g, " ")
     .trim();
-  return (base.slice(0, 56) || rawTitle.trim().slice(0, 56) || "结构化交付方案").trim();
+}
+
+function truncateTitleAtCleanBoundary(rawText: string, maxChars = 28): string {
+  const compact = rawText
+    .replace(/\s+/g, " ")
+    .replace(/^[，,、。！!？?；;：:·/\-\s]+|[，,、。！!？?；;：:·/\-\s]+$/gu, "")
+    .trim();
+  if (compact.length === 0) {
+    return "";
+  }
+  const stripTrailingBrokenTokens = (val: string): string =>
+    val
+      .replace(/[（(【[「『“"']+$/gu, "")
+      .replace(/[，,、。！!？?；;：:·/\-\s]+$/gu, "")
+      .replace(/(?:的|与|和|及|或|并|向|对|把|将|在)$/u, "")
+      .replace(/[（(【[「『“"'，,、。！!？?；;：:·/\-\s]+$/gu, "")
+      .trim();
+
+  if (compact.length <= maxChars) {
+    return stripTrailingBrokenTokens(compact) || compact;
+  }
+
+  const minBreakIdx = Math.max(8, Math.floor(maxChars * 0.45));
+  const head = compact.slice(0, maxChars + 1);
+  let bestBreak = -1;
+  for (let i = maxChars; i >= minBreakIdx; i -= 1) {
+    const ch = head[i] ?? "";
+    if (/[，,、。！!？?；;：:·/\-\s]/u.test(ch)) {
+      bestBreak = i;
+      break;
+    }
+  }
+  if (bestBreak >= minBreakIdx) {
+    const candidate = stripTrailingBrokenTokens(compact.slice(0, bestBreak));
+    if (candidate.length >= 6) {
+      return candidate;
+    }
+  }
+
+  // Avoid chopping mid-ASCII word/identifier
+  let sliceEnd = maxChars;
+  if (
+    /[A-Za-z0-9_.-]/.test(compact[maxChars - 1] ?? "") &&
+    /[A-Za-z0-9_.-]/.test(compact[maxChars] ?? "")
+  ) {
+    let walk = maxChars - 1;
+    while (walk >= minBreakIdx && /[A-Za-z0-9_.-]/.test(compact[walk] ?? "")) {
+      walk -= 1;
+    }
+    if (walk >= minBreakIdx) {
+      sliceEnd = walk + 1;
+    }
+  }
+
+  return (
+    stripTrailingBrokenTokens(compact.slice(0, sliceEnd)) ||
+    compact.slice(0, maxChars).trim()
+  );
+}
+
+type BalancedDelimiterKind =
+  | "paren"
+  | "bracket"
+  | "quote_curly_double"
+  | "quote_curly_single"
+  | "quote_cjk_corner"
+  | "quote_cjk_white_corner"
+  | "quote_cjk_angle"
+  | "quote_ascii";
+
+interface VerifiedBalancedSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly depth: number;
+  readonly kind: BalancedDelimiterKind;
+}
+
+function classifyOpenerDelimiter(ch: string): BalancedDelimiterKind | null {
+  switch (ch) {
+    case "(":
+    case "（":
+      return "paren";
+    case "[":
+    case "【":
+      return "bracket";
+    case "“":
+      return "quote_curly_double";
+    case "‘":
+      return "quote_curly_single";
+    case "「":
+      return "quote_cjk_corner";
+    case "『":
+      return "quote_cjk_white_corner";
+    case "《":
+      return "quote_cjk_angle";
+    default:
+      return null;
+  }
+}
+
+function classifyCloserDelimiter(ch: string): BalancedDelimiterKind | null {
+  switch (ch) {
+    case ")":
+    case "）":
+      return "paren";
+    case "]":
+    case "】":
+      return "bracket";
+    case "”":
+      return "quote_curly_double";
+    case "’":
+      return "quote_curly_single";
+    case "」":
+      return "quote_cjk_corner";
+    case "』":
+      return "quote_cjk_white_corner";
+    case "》":
+      return "quote_cjk_angle";
+    default:
+      return null;
+  }
+}
+
+function matchingCloserForOpenerChar(opener: string): string {
+  switch (opener) {
+    case "(":
+      return ")";
+    case "（":
+      return "）";
+    case "[":
+      return "]";
+    case "【":
+      return "】";
+    case "“":
+      return "”";
+    case "‘":
+      return "’";
+    case "「":
+      return "」";
+    case "『":
+      return "』";
+    case "《":
+      return "》";
+    case '"':
+      return '"';
+    default:
+      return ")";
+  }
+}
+
+function computeVerifiedBalancedSpans(
+  text: string,
+): readonly VerifiedBalancedSpan[] {
+  const stack: {
+    readonly kind: BalancedDelimiterKind;
+    readonly idx: number;
+  }[] = [];
+  const spans: VerifiedBalancedSpan[] = [];
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? "";
+    if (ch === '"') {
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "quote_ascii") {
+        stack.pop();
+        spans.push({
+          start: top.idx,
+          end: i,
+          depth: stack.length,
+          kind: "quote_ascii",
+        });
+      } else if (
+        !stack.some((entry) => entry.kind === "quote_ascii") &&
+        text.indexOf('"', i + 1) !== -1
+      ) {
+        stack.push({ kind: "quote_ascii", idx: i });
+      }
+      continue;
+    }
+
+    const openKind = classifyOpenerDelimiter(ch);
+    if (openKind !== null) {
+      stack.push({ kind: openKind, idx: i });
+      continue;
+    }
+
+    const closeKind = classifyCloserDelimiter(ch);
+    if (closeKind !== null) {
+      let matchPos = -1;
+      for (let k = stack.length - 1; k >= 0; k -= 1) {
+        if (stack[k]?.kind === closeKind) {
+          matchPos = k;
+          break;
+        }
+      }
+      if (matchPos >= 0) {
+        const matched = stack[matchPos];
+        stack.length = matchPos;
+        if (matched) {
+          spans.push({
+            start: matched.idx,
+            end: i,
+            depth: matchPos,
+            kind: closeKind,
+          });
+        }
+      }
+    }
+  }
+
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  return spans;
+}
+
+export function splitOutsideBalancedDelimiters(
+  text: string,
+  separatorRegex: RegExp,
+): readonly string[] {
+  if (text.length === 0) {
+    return Object.freeze([]);
+  }
+  const spans = computeVerifiedBalancedSpans(text);
+  const flags = separatorRegex.flags.includes("g")
+    ? separatorRegex.flags
+    : `${separatorRegex.flags}g`;
+  const globalSep = new RegExp(separatorRegex.source, flags);
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const m of text.matchAll(globalSep)) {
+    const mStart = m.index;
+    if (mStart === undefined || m[0].length === 0) {
+      continue;
+    }
+    const mEnd = mStart + m[0].length;
+    const isProtected = spans.some(
+      (sp) => sp.start < mStart && mEnd <= sp.end,
+    );
+    if (!isProtected) {
+      parts.push(text.slice(cursor, mStart));
+      cursor = mEnd;
+    }
+  }
+  parts.push(text.slice(cursor));
+  return Object.freeze(parts);
+}
+
+function stripTopLevelBalancedGroups(
+  text: string,
+  minInnerLen = 4,
+): string {
+  const spans = computeVerifiedBalancedSpans(text).filter(
+    (sp) =>
+      sp.depth === 0 &&
+      (sp.kind === "paren" || sp.kind === "bracket") &&
+      sp.end - sp.start - 1 >= minInnerLen,
+  );
+  if (spans.length === 0) {
+    return text;
+  }
+  let out = "";
+  let cursor = 0;
+  for (const sp of spans) {
+    if (sp.start < cursor) {
+      continue;
+    }
+    out += `${text.slice(cursor, sp.start)} `;
+    cursor = sp.end + 1;
+  }
+  out += text.slice(cursor);
+  return out.replace(/\s{2,}/g, " ").trim();
+}
+
+function balanceOrStripFacetDelimiters(raw: string): string {
+  let current = raw.trim();
+  if (current.length === 0) {
+    return "";
+  }
+
+  // Unwrap outer matching quotes or outer full-phrase wrapping parentheses (only when index 0 matches index len - 1!)
+  for (let pass = 0; pass < 3; pass += 1) {
+    const spans = computeVerifiedBalancedSpans(current);
+    const fullWrap = spans.find(
+      (sp) => sp.start === 0 && sp.end === current.length - 1,
+    );
+    if (fullWrap) {
+      current = current.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+
+  if (current.length === 0) {
+    return "";
+  }
+
+  // Strip stray unmatched closers, strip leading unmatched openers, strip trailing empty openers,
+  // and close any mid-phrase unclosed opener (e.g. `"买断费 (CapEx"` -> `"买断费 (CapEx)"`)
+  const chars = [...current];
+  const keep = new Array<boolean>(chars.length).fill(true);
+  const openStack: {
+    readonly kind: BalancedDelimiterKind;
+    readonly charIdx: number;
+    readonly ch: string;
+  }[] = [];
+
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i] ?? "";
+    if (ch === '"') {
+      const top = openStack[openStack.length - 1];
+      if (top && top.kind === "quote_ascii") {
+        openStack.pop();
+      } else {
+        openStack.push({ kind: "quote_ascii", charIdx: i, ch });
+      }
+      continue;
+    }
+    const openKind = classifyOpenerDelimiter(ch);
+    if (openKind !== null) {
+      openStack.push({ kind: openKind, charIdx: i, ch });
+      continue;
+    }
+    const closeKind = classifyCloserDelimiter(ch);
+    if (closeKind !== null) {
+      let matchPos = -1;
+      for (let k = openStack.length - 1; k >= 0; k -= 1) {
+        if (openStack[k]?.kind === closeKind) {
+          matchPos = k;
+          break;
+        }
+      }
+      if (matchPos >= 0) {
+        // Any intervening unclosed openers above `matchPos` are stray -> drop them
+        for (let d = matchPos + 1; d < openStack.length; d += 1) {
+          const unclosed = openStack[d];
+          if (unclosed) {
+            keep[unclosed.charIdx] = false;
+          }
+        }
+        openStack.length = matchPos;
+      } else {
+        // Stray closer with no matching opener -> strip it
+        keep[i] = false;
+      }
+    }
+  }
+
+  const closersToAppend: string[] = [];
+  for (let k = openStack.length - 1; k >= 0; k -= 1) {
+    const unclosed = openStack[k];
+    if (!unclosed) continue;
+    const hasNonSpaceBefore = chars
+      .slice(0, unclosed.charIdx)
+      .some((c, idx) => keep[idx] && c.trim().length > 0);
+    const hasNonSpaceAfter = chars
+      .slice(unclosed.charIdx + 1)
+      .some((c, idx) => keep[unclosed.charIdx + 1 + idx] && c.trim().length > 0);
+
+    if (
+      hasNonSpaceBefore &&
+      hasNonSpaceAfter &&
+      (unclosed.kind === "paren" || unclosed.kind === "bracket")
+    ) {
+      // Mid-label unclosed paren/bracket with real content inside -> close it cleanly
+      closersToAppend.push(matchingCloserForOpenerChar(unclosed.ch));
+    } else {
+      // Leading unmatched opener `(买断费`, trailing empty opener `买断费 (`, or stray unclosed quote -> strip it
+      keep[unclosed.charIdx] = false;
+    }
+  }
+
+  const rebuilt =
+    chars.filter((_, idx) => keep[idx]).join("") + closersToAppend.join("");
+  return rebuilt.replace(/\s{2,}/g, " ").trim();
+}
+
+function cleanDeliverableHeadingTitle(
+  rawTitle: string,
+  rawGoal: string,
+  maxChars = 28,
+): string {
+  const sanitizeSource = (src: string): string => {
+    let cleaned = stripUrlsForStructuredParsing(src)
+      .replace(/@[a-zA-Z0-9_]+\s*/gu, "")
+      .replace(/^\/[a-z]+\s*/iu, "")
+      .replace(
+        /^(?:请|麻烦|你好[，,\s]*|您好[，,\s]*|嗨[，,\s]*)?(?:帮我们|帮我|为我们|给我们|给我|替我们|替我|辛苦)?\s*(?:把|将|针对|围绕|关于|参考|结合)?\s*/u,
+        "",
+      )
+      .replace(/^的\s*/u, "")
+      .replace(
+        /^(?:起草|整理|生成|制作|撰写|写|输出|准备|拟定|设计|梳理|做|出一份)(?:一份|一个|一篇|一套|两套|三套|两版|一张|出)?\s*/u,
+        "",
+      )
+      .replace(
+        /^(?:针对|围绕|关于|参考|结合)\s*的?\s*/u,
+        "",
+      )
+      .replace(/^的\s*/u, "")
+      .replace(/(?:整理成|做成)(?:两套方案对比|双方案对比|分工审校版)/gu, "")
+      .trim();
+
+    const withoutLongParens = stripTopLevelBalancedGroups(cleaned, 4);
+    if (withoutLongParens.length >= 4) {
+      cleaned = withoutLongParens;
+    }
+
+    // Prefer first crisp sentence/clause when already meaningful (splitting outside balanced delimiters)
+    const sentenceParts = splitOutsideBalancedDelimiters(
+      cleaned,
+      /[。！？!?\n；;]+/gu,
+    )
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (sentenceParts[0] && sentenceParts[0].length >= 4) {
+      cleaned = sentenceParts[0];
+    }
+    // Split on comma first; only split on colon when colon does not merely introduce `方案 A：...`
+    const commaOnlyParts = splitOutsideBalancedDelimiters(cleaned, /[，,]+/gu)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (commaOnlyParts[0] && commaOnlyParts[0].length >= 6) {
+      cleaned = commaOnlyParts[0];
+    }
+    const colonParts = splitOutsideBalancedDelimiters(cleaned, /[：:]+/gu)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (
+      colonParts[0] &&
+      colonParts[0].length >= 6 &&
+      !/(?:方案|选项|模式|路线)\s*[ABC123一二三甲乙丙]$/iu.test(colonParts[0])
+    ) {
+      cleaned = colonParts[0];
+    }
+
+    cleaned = cleaned.replace(/\s+在[\s\S]{2,}上(?:的[\s\S]*)?$/u, "").trim();
+
+    return balanceOrStripFacetDelimiters(
+      truncateTitleAtCleanBoundary(cleaned, maxChars),
+    );
+  };
+
+  const fromTitle = rawTitle.trim().length > 0 ? sanitizeSource(rawTitle) : "";
+  if (fromTitle.length >= 2) {
+    return fromTitle;
+  }
+  const fromGoal = rawGoal.trim().length > 0 ? sanitizeSource(rawGoal) : "";
+  if (fromGoal.length >= 2) {
+    return fromGoal;
+  }
+  return "结构化交付方案";
 }
 
 const FACET_NOISE_SET = new Set<string>([
@@ -171,23 +612,103 @@ const FACET_NOISE_SET = new Set<string>([
   "清单",
   "表格",
   "邮件",
+  "http",
+  "https",
+  "http:",
+  "https:",
+  "www",
 ]);
 
-function sanitizeFacetCandidate(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^(?:如|例如|比如|包括|包含|涵盖|涉及|重点关注|核对|确认|以及|和|与|及|\d+[.、)\s]+)/u, "")
-    .replace(/(?:等(?:事项|内容|要素|维度|方面)?|及其他|方面)$/u, "")
-    .replace(/^[「『"“'`]+|[」』"”'`。！!？?]+$/gu, "")
-    .trim();
+function isUrlOrDomainNoiseFacet(candidate: string): boolean {
+  const lower = candidate.trim().toLowerCase();
+  if (lower.length === 0) {
+    return true;
+  }
+  if (
+    lower.includes("://") ||
+    /^(?:https?:?$|ftp:?$|mailto:?$|www\.)/.test(lower) ||
+    /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/.*)?$/.test(lower)
+  ) {
+    return true;
+  }
+  return false;
 }
 
-function extractPromptDomainInsights(
+function isMetaDeliverableInstructionFacet(candidate: string): boolean {
+  return /^(?:请|麻烦|帮我|辛苦|务必|注意|不要|切勿|(?:并|同时|另外)?\s*(?:起草|整理|生成|制作|输出|撰写|汇总|做成|形成|提供)(?:一份|一个|一张|成|为)?)/u.test(
+    candidate.trim(),
+  );
+}
+
+function sanitizeFacetCandidate(raw: string): string {
+  const stripped = stripUrlsForStructuredParsing(raw)
+    .replace(
+      /^(?:如|例如|比如|包括|包含|涵盖|涉及|围绕|针对|关于|重点(?:关注|核对|确认|对比|评估|比较)?|核对|确认|以及|和|与|及|\d+[.、)\s]+|[（(]\d+[)）]\s*)/u,
+      "",
+    )
+    .replace(
+      /(?:(?:上|方面|维度|层面)的(?:差异|区别|优劣势?|优缺点|对比|比较|表现|选型|评估|情况)|等(?:核心|关键|主要)?(?:事项|内容|要素|维度|条款|指标|方面)?(?:\s*(?:进行|展开|做出|给出|提供|输出|完成)[\s\S]*)?|\s*(?:进行|展开|做出|给出|提供)(?:选型|对比|评估|比较|分析|测算|核对|建议|说明)[\s\S]*|及其他|方面)$/u,
+      "",
+    )
+    .replace(/^[，,、；;：:\s]+|[，,、；;。！!？?：:\s]+$/gu, "")
+    .trim();
+  return balanceOrStripFacetDelimiters(stripped);
+}
+
+function splitFacetListOutsideBalanced(rawList: string): readonly string[] {
+  const primaryParts = splitOutsideBalancedDelimiters(
+    rawList,
+    /[、,，；;;｜|]|\s+以及\s+|以及/gu,
+  )
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+
+  if (primaryParts.length >= 2) {
+    // Only split a final `X 和/与/及 Y` tail when the last item clearly joins two distinct >=4-char peer dimensions outside parens
+    const expanded: string[] = [];
+    primaryParts.forEach((part, idx) => {
+      if (idx === primaryParts.length - 1 && part.length >= 9) {
+        const cleanedTail = sanitizeFacetCandidate(part);
+        const sub = splitOutsideBalancedDelimiters(
+          cleanedTail,
+          /\s+(?:和|及|与)\s+|(?:和|与|及)/gu,
+        )
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
+        if (sub.length === 2 && (sub[0]?.length ?? 0) >= 4 && (sub[1]?.length ?? 0) >= 4) {
+          expanded.push(...sub);
+          return;
+        }
+      }
+      expanded.push(part);
+    });
+    return Object.freeze(expanded);
+  }
+
+  return splitOutsideBalancedDelimiters(rawList, /[、,，/｜|；;]|以及|和|与/gu)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+}
+
+const PACKAGING_OR_ECO_CERT_REGEX =
+  /(?:包装|印刷|纸盒|纸箱|包材|环保认证|环保包装|\bFSC\b|\bGRS\b)/iu;
+
+const PHYSICAL_MANUFACTURING_CONTEXT_REGEX =
+  /(?:代工|工厂|生产|大货|打样|样衣|封样|起订量|\bMOQ\b|质检|品控|\bAQL\b|器皿|服饰|面料|纸箱|纸盒|印刷|包材|包装)/iu;
+
+const EXPLICIT_OPTION_COMPARISON_REGEX =
+  /(?:对比|比较|比价|比对|选型|横评|优劣势|优缺点|\bvs\.?\b|\bversus\b|两套方案|三套方案|双方案|多方案|两种方案|三种方案|两种模式|三种模式|两套|三套|方案\s*[ABC123一二三甲乙丙](?![A-Za-z0-9])|(?:买断|私有化)[\s\S]{0,28}(?:订阅|\bSaaS\b|云端|托管)|(?:订阅|\bSaaS\b|云端|托管)[\s\S]{0,28}(?:买断|私有化)|\bCapEx\b[\s\S]{0,28}\bOpEx\b|\bOpEx\b[\s\S]{0,28}\bCapEx\b|(?:自建|自研)[\s\S]{0,24}(?:外采|采购|托管|\bSaaS\b|\bServerless\b)|(?:外采|采购|托管|\bSaaS\b|\bServerless\b)[\s\S]{0,24}(?:自建|自研))/iu;
+
+const COMMERCIAL_INCENTIVE_POLICY_REGEX =
+  /(?:续费激励|激励政策|返点政策|促销方案|折扣方案|会员权益|优惠政策)/iu;
+
+export function extractPromptDomainInsights(
   goal: string,
   rawTitle: string,
 ): PromptDomainInsights {
   const combined = `${rawTitle} ${goal}`.trim();
-  const cleanTitle = cleanDeliverableHeadingTitle(rawTitle, goal);
+  const cleanTitle = cleanDeliverableHeadingTitle(rawTitle, goal, 28);
+  const urlSafeGoal = stripUrlsForStructuredParsing(goal);
 
   // 1. Extract concrete metrics & numbers ($18k MRR, 24 家 SMB, 500 件, 99.9% SLA, etc.)
   const metrics: string[] = [];
@@ -199,7 +720,9 @@ function extractPromptDomainInsights(
     ) {
       metrics.push(clean);
     } else if (clean.length >= 2) {
-      const idx = metrics.findIndex((existing) => clean.includes(existing) && clean.length > existing.length);
+      const idx = metrics.findIndex(
+        (existing) => clean.includes(existing) && clean.length > existing.length,
+      );
       if (idx >= 0) {
         metrics[idx] = clean;
       }
@@ -220,14 +743,17 @@ function extractPromptDomainInsights(
     if (m[0]) pushMetric(m[0]);
   }
 
-  // 2. Extract domain facets from parenthetical lists, enumerations, and 顿号 sequences
+  // 2. Extract domain facets while strictly preserving balanced `(...)` / `（...）` / `[...]` / `"..."` / `“...”`
   const facets: string[] = [];
   const pushFacet = (raw: string): void => {
     const clean = sanitizeFacetCandidate(raw);
     if (
       clean.length >= 2 &&
-      clean.length <= 26 &&
+      clean.length <= 48 &&
+      !FACET_NOISE_SET.has(clean.toLowerCase()) &&
       !FACET_NOISE_SET.has(clean) &&
+      !isUrlOrDomainNoiseFacet(clean) &&
+      !isMetaDeliverableInstructionFacet(clean) &&
       !/^\d+$/.test(clean) &&
       !facets.includes(clean)
     ) {
@@ -235,47 +761,68 @@ function extractPromptDomainInsights(
     }
   };
 
-  for (const parenMatch of goal.matchAll(/[（(【[]([^）)】\]]{3,180})[）)】\]]/gu)) {
-    const inner = parenMatch[1] ?? "";
-    if (/[、,，/｜|；;]|以及|和|与/u.test(inner)) {
-      for (const part of inner.split(/[、,，/｜|；;]|以及|和|与/u)) {
-        pushFacet(part);
-      }
-    }
-  }
-
-  for (const enumMatch of goal.matchAll(
-    /(?:包括|包含|涵盖|围绕|针对|重点(?:关注|核对|确认|说明)?|要素|维度)[：:\s]*([^。！？\n]{4,140})/gu,
+  // 2a. Explicit enumerations (`包括：...`, `维度：...`, `对比表：...`, `重点对比...`) split outside balanced delimiters
+  for (const enumMatch of urlSafeGoal.matchAll(
+    /(?:包括|包含|涵盖|围绕|针对|重点(?:关注|核对|确认|说明|对比|评估|比较)?|(?:核心)?(?:要素|维度|指标|条款)|(?:清单|对比表|选型表|评估表|比价表|报价表|明细表)(?=\s*[：:]))[：:\s]*([^。！？!?\n]{4,260})/gu,
   )) {
-    const inner = enumMatch[1] ?? "";
-    if (/[、,，/｜|；;]/u.test(inner)) {
-      for (const part of inner.split(/[、,，/｜|；;]|以及|和|与/u)) {
+    const rawInner = enumMatch[1] ?? "";
+    const clauseSegments = splitOutsideBalancedDelimiters(
+      rawInner,
+      /[，,]\s*(?=(?:围绕|针对|重点(?:关注|核对|确认|对比|评估|比较)?|涵盖|包括|包含|并(?:附上|输出|提供)|同时))/gu,
+    );
+    const inner = (clauseSegments[0] ?? rawInner).trim();
+    const parts = splitFacetListOutsideBalanced(inner);
+    if (parts.length >= 2) {
+      for (const part of parts) {
         pushFacet(part);
       }
     }
   }
 
-  // Also capture explicit `、` 顿号-separated domain item runs anywhere in goal
-  for (const sentence of goal.split(/[。！？!?\n；;]+/u)) {
+  // 2b. Explicit `、` 顿号-separated domain item runs anywhere in urlSafeGoal (preserving attached `(CapEx, ...)` qualifiers!)
+  for (const sentence of splitOutsideBalancedDelimiters(
+    urlSafeGoal,
+    /[。！？!?\n；;]+/gu,
+  )) {
     if (!sentence.includes("、")) continue;
-    const stripped = sentence.replace(/[（(【[][^）)】\]]*[）)】\]]/gu, " ");
-    for (const commaSeg of stripped.split(/[，,：:]+/u)) {
-      if (!commaSeg.includes("、")) continue;
-      const rawItems = commaSeg.split("、");
+    for (const commaSeg of splitOutsideBalancedDelimiters(
+      sentence,
+      /[，,：:]+/gu,
+    )) {
+      const rawItems = splitOutsideBalancedDelimiters(commaSeg, /、/gu);
       if (rawItems.length >= 2) {
         rawItems.forEach((part, idx) => {
           let trimmedPart = part.trim();
           if (idx === 0) {
-            trimmedPart = trimmedPart.replace(
-              /^[\s\S]*?(?:核对|确认|覆盖|明确|对比|梳理|包含|包括|列明|评估|询问|了解|围绕|关于)/u,
-              "",
-            );
+            trimmedPart = trimmedPart
+              .replace(
+                /^[\s\S]*?(?:核对|确认|覆盖|明确|对比|比较|梳理|包含|包括|列明|评估|询问|了解|围绕|关于|针对)/u,
+                "",
+              )
+              .replace(/^[\s\S]*?(?:[)）]|方案|模式|订阅|买断)\s*在\s*/u, "");
           }
           if (idx === rawItems.length - 1) {
             trimmedPart = trimmedPart.replace(
-              /(?:等(?:核心|关键)?(?:要素|条款|内容|维度|事项|细节|指标)?|进行[\s\S]*|做[\s\S]*)$/u,
+              /(?:(?:上|方面|维度|层面)的(?:差异|区别|优劣势?|优缺点|对比|比较|表现|选型|评估|情况)|等(?:核心|关键)?(?:要素|条款|内容|维度|事项|细节|指标)?|进行[\s\S]*|做[\s\S]*)$/u,
               "",
             );
+            if (trimmedPart.length >= 9) {
+              const tailPair = splitOutsideBalancedDelimiters(
+                trimmedPart,
+                /\s+(?:和|及|与)\s+|(?:和|与|及)/gu,
+              )
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0);
+              if (
+                tailPair.length === 2 &&
+                (tailPair[0]?.length ?? 0) >= 4 &&
+                (tailPair[1]?.length ?? 0) >= 4
+              ) {
+                pushFacet(tailPair[0] ?? "");
+                pushFacet(tailPair[1] ?? "");
+                return;
+              }
+            }
           }
           pushFacet(trimmedPart);
         });
@@ -283,7 +830,57 @@ function extractPromptDomainInsights(
     }
   }
 
+  // 2c. Top-level balanced parenthetical/bracket facet lists (e.g. `询盘清单（起订量、打样费用、交期）`
+  //     or nested `对比表（一次性买断费 (CapEx, 含维保)、按年订阅费 (OpEx, 含算力)）`),
+  //     skipping `(CapEx, 含首年维保)` qualifier parens that already belong to an extracted facet!
+  const topLevelGroupSpans = computeVerifiedBalancedSpans(urlSafeGoal).filter(
+    (sp) =>
+      sp.depth === 0 &&
+      (sp.kind === "paren" || sp.kind === "bracket") &&
+      sp.end - sp.start - 1 >= 3 &&
+      sp.end - sp.start - 1 <= 260,
+  );
+  for (const sp of topLevelGroupSpans) {
+    const fullGroup = urlSafeGoal.slice(sp.start, sp.end + 1);
+    const inner = urlSafeGoal.slice(sp.start + 1, sp.end);
+    if (facets.some((existing) => existing.includes(fullGroup) || existing.includes(inner))) {
+      continue;
+    }
+    // If this parenthetical group is immediately followed by a list separator (`、` / `,` / `，`),
+    // it is a qualifier attached to an item in an outer list rather than a standalone facet list.
+    const afterGroup = urlSafeGoal.slice(sp.end + 1).trimStart();
+    if (/^[、,，；;]|^(?:以及|和|与)\b/u.test(afterGroup)) {
+      continue;
+    }
+    const parts = splitFacetListOutsideBalanced(inner);
+    if (parts.length >= 2) {
+      for (const part of parts) {
+        pushFacet(part);
+      }
+    }
+  }
+
   // 3. Classify task genre
+  const explicitlyAsksStrictChecklist =
+    /(?:询盘清单|核对清单|检查清单|核查清单|核查表|\bchecklist\b|回访计划)/iu.test(
+      combined,
+    );
+  const explicitlyAsksChecklist =
+    explicitlyAsksStrictChecklist || /(?:询盘|清单)/iu.test(combined);
+  const explicitlyAsksComparisonTable =
+    /(?:对比表|比价表|比价|选型表|评估表|选型对比|报价对比|方案对比|价格表|套餐对比|预算表|成本测算|\bcsv\b|表格)/iu.test(
+      combined,
+    );
+  const hasExplicitOptionComparison =
+    EXPLICIT_OPTION_COMPARISON_REGEX.test(combined);
+  const explicitlyAsksPitchDeck =
+    /(?:融资|商业方案|\bbp\b|路演|简报|一页纸|种子轮|天使轮|商业计划)/iu.test(
+      combined,
+    ) ||
+    (!hasExplicitOptionComparison &&
+      !explicitlyAsksComparisonTable &&
+      /(?:\bmrr\b|\barr\b)/iu.test(combined));
+
   let genre: DomainDeliverableGenre = "structured_doc";
   if (/(?:\bhtml\b|网页|落地页|报名页|landing\s*page)/iu.test(combined)) {
     genre = "html_page";
@@ -293,23 +890,19 @@ function extractPromptDomainInsights(
     )
   ) {
     genre = "outreach_email";
-  } else if (
-    /(?:融资|商业方案|\bbp\b|路演|简报|一页纸|\bmrr\b|\barr\b|种子轮|天使轮|商业计划)/iu.test(
-      combined,
-    )
-  ) {
+  } else if (explicitlyAsksPitchDeck) {
     genre = "pitch_brief";
   } else if (
-    /(?:询盘|核对清单|检查清单|核查表|checklist|打样|代工|工厂|采购|质检|起订量|环保包装|验厂|回访计划|清单)/iu.test(
-      combined,
-    )
+    (hasExplicitOptionComparison || explicitlyAsksComparisonTable) &&
+    !explicitlyAsksStrictChecklist
+  ) {
+    genre = "quote_comparison";
+  } else if (
+    explicitlyAsksChecklist ||
+    /(?:打样|代工|工厂|质检|起订量|环保包装|验厂)/iu.test(combined)
   ) {
     genre = "checklist";
-  } else if (
-    /(?:报价|对比表|比价|选型|预算表|成本测算|\bcsv\b|价格表|套餐对比|激励政策|续费激励|表格)/iu.test(
-      combined,
-    )
-  ) {
+  } else if (/(?:报价|选型|激励政策|续费激励)/iu.test(combined)) {
     genre = "quote_comparison";
   }
 
@@ -318,7 +911,41 @@ function extractPromptDomainInsights(
     if (genre === "checklist") {
       facets.push("规格与数量基线", "交付周期与节点", "质量验收标准", "费用与售后条款");
     } else if (genre === "quote_comparison") {
-      facets.push("适用对象与门槛", "核心权益与折扣梯度", "投入成本与ROI测算", "执行生效与风控边界");
+      if (
+        COMMERCIAL_INCENTIVE_POLICY_REGEX.test(combined) &&
+        !/(?:买断|\bCapEx\b|\bOpEx\b|私有化|部署|\bSLA\b|数据库|架构)/iu.test(
+          combined,
+        )
+      ) {
+        facets.push(
+          "适用客群与准入门槛",
+          "核心权益与折扣梯度",
+          "预算投入与 ROI 测算",
+          "系统配置与执行成本",
+          "合规风控与退出边界",
+        );
+      } else if (
+        PHYSICAL_MANUFACTURING_CONTEXT_REGEX.test(combined) &&
+        !/(?:软件|\bSaaS\b|云|私有化|\bCapEx\b|\bOpEx\b|部署|席位|算力)/iu.test(
+          combined,
+        )
+      ) {
+        facets.push(
+          "综合单价与阶梯成本",
+          "起订门槛与打样交期",
+          "品控标准与良品率保障",
+          "产能弹性与补单响应",
+          "账期结算与违约兜底",
+        );
+      } else {
+        facets.push(
+          "投入预算与 3 年 TCO",
+          "部署交付与运维投入",
+          "安全隔离与 SLA 保障",
+          "合规审计与退出机制",
+          "弹性扩容与集成演进",
+        );
+      }
     } else if (genre === "outreach_email") {
       facets.push("合作价值回顾", "本周期专属权益方案", "服务保障与响应承诺", "确认流程与时间节点");
     } else if (genre === "pitch_brief") {
@@ -339,59 +966,1174 @@ function extractPromptDomainInsights(
 function buildFacetCheckDetail(
   facet: string,
   metrics: readonly string[],
+  promptContext = "",
 ): {
   readonly checkQuestion: string;
   readonly targetStandard: string;
   readonly riskGuard: string;
 } {
-  const firstMetric = metrics[0] ?? "目标批次规模";
-  if (/(?:起订量|MOQ|首批|数量|批量)/iu.test(facet)) {
+  const primaryMetric = metrics[0] ?? null;
+  const combinedCtx = `${promptContext} ${facet}`;
+  const isPackagingOrEcoContext = PACKAGING_OR_ECO_CERT_REGEX.test(combinedCtx);
+  const isPhysicalManufacturing =
+    isPackagingOrEcoContext ||
+    PHYSICAL_MANUFACTURING_CONTEXT_REGEX.test(combinedCtx);
+
+  if (
+    /(?:起订量|MOQ|首批|最小批量)/iu.test(facet) ||
+    (isPhysicalManufacturing && /(?:数量|批量)/u.test(facet))
+  ) {
     return {
-      checkQuestion: `确认单款/单色最低起订门槛，以及按「${firstMetric}」下单的阶梯单价与排产优先级`,
-      targetStandard: `支持 ${firstMetric} 首单灵活拆分尺码/规格，明确补单返单最小批量`,
+      checkQuestion: primaryMetric
+        ? `确认单款/单色最低起订门槛，以及按「${primaryMetric}」规模下单的阶梯单价与排产优先级`
+        : "确认单款/单色最低起订门槛、不同批次规模的阶梯单价与排产优先级",
+      targetStandard: primaryMetric
+        ? `支持按 ${primaryMetric} 首单规模灵活拆分尺码/规格，并明确后续补单最小批量`
+        : "支持首单按实际试销规模灵活拆分尺码/规格，并明确后续补单最小批量",
       riskGuard: "书面约定首单不额外加收小批量附加费，补单单价锁定有效期",
     };
   }
   if (/(?:打样|样衣|样品|封样)/u.test(facet)) {
     return {
       checkQuestion: "明确头样/齐色样收费标准、打样出样天数及修改轮次上限",
-      targetStandard: `3-7 天内完成首版打样，大货满 ${firstMetric} 可全额退还或抵扣打样费`,
+      targetStandard: primaryMetric
+        ? `3–7 个工作日内完成首版打样，大货达到 ${primaryMetric} 约定批次后可全额退还或抵扣打样费`
+        : "3–7 个工作日内完成首版打样，大货达到约定起订批次后可全额抵扣打样费",
       riskGuard: "大货生产前必须双方签字确认封样单，严禁未经确认擅自替换主辅料",
     };
   }
   if (/(?:交期|工期|周期|排期|交付时间|时效)/u.test(facet)) {
+    if (isPhysicalManufacturing) {
+      return {
+        checkQuestion: "确认封样及定金到账后的标准生产天数、分批出货能力与物流衔接",
+        targetStandard: "列明原料备料、产线排产、尾检出货三阶段明确日历节点",
+        riskGuard: "约定逾期交付提前预警机制与按日阶梯赔付兜底条款",
+      };
+    }
     return {
-      checkQuestion: "确认封样及定金到账后的标准生产天数、分批出货能力与物流衔接",
-      targetStandard: "列明原料备料、产线排产、尾检出货三阶段明确日历节点",
-      riskGuard: "约定逾期交付提前预警机制与按日阶梯赔付兜底条款",
+      checkQuestion: "明确各阶段实施里程碑、关键交付节点及技术/业务响应 SLA 时效",
+      targetStandard: "列明方案准备、实施联调/上线试运行与正式交付验收三阶段日历节点",
+      riskGuard: "书面约定延期风险提前预警机制、问题响应时限与履约违约兜底条款",
     };
   }
   if (/(?:质检|质量|品控|AQL|不良率|瑕疵|验收)/iu.test(facet)) {
+    if (isPhysicalManufacturing || /(?:质检|品控|AQL|不良率|瑕疵)/iu.test(facet)) {
+      return {
+        checkQuestion: "核实产中巡检与尾期抽检标准（如 AQL 2.5）、关键物理/功能测试项及次品率上限",
+        targetStandard: "提供出厂质检报告，关键工艺/尺寸公差与色牢度/稳定性全面达标",
+        riskGuard: "明确抽检不合格免费返工重做责任与退换货赔付时限",
+      };
+    }
     return {
-      checkQuestion: "核实产中巡检与尾期抽检标准（如 AQL 2.5）、关键物理/功能测试项及次品率上限",
-      targetStandard: "提供出厂质检报告，关键工艺/尺寸公差与色牢度/稳定性全面达标",
-      riskGuard: "明确抽检不合格免费返工重做责任与退换货赔付时限",
+      checkQuestion: "核实交付成果验收标准、核心功能/服务可用性基线及问题整改闭环要求",
+      targetStandard:
+        metrics.length > 0
+          ? `关键业务与质量指标（${metrics.join(" / ")}）实测达标并出具书面验收确认记录`
+          : "关键业务指标与书面约定的 SLA 服务水准实测达标，并出具正式验收确认记录",
+      riskGuard: "明确验收未达标限期整改责任、阶段款项挂钩条件与服务保障兜底",
     };
   }
-  if (/(?:环保|包装|辅料|合规|认证)/u.test(facet)) {
+  // STRICT DOMAIN GUARD: ONLY emit FSC / GRS / packaging certification language when prompt/facet explicitly mentions packaging/printing/paper/eco certs!
+  if (
+    isPackagingOrEcoContext &&
+    /(?:环保|包装|印刷|纸盒|纸箱|包材|辅料|FSC|GRS)/iu.test(facet)
+  ) {
     return {
       checkQuestion: "核查包装袋/纸箱可降解或再生环保材质认证、标签印刷规范与抗压防潮标准",
       targetStandard: "符合目标市场环保合规认证（如 FSC / GRS / 可降解标准），外箱唛头清晰",
       riskGuard: "要求提供材质检测证明复印件，避免清关或渠道入仓合规风险",
     };
   }
-  if (/(?:价格|报价|预算|成本|费用|账期|付款|结算)/u.test(facet)) {
+  if (/(?:合规|认证|安全|隐私|等保|ISO|SOC2|审计|权限|法务|监管|数据)/iu.test(facet)) {
     return {
-      checkQuestion: "明确含税/不含税报价明细、付款比例节点（定金/尾款）与发票开具方式",
-      targetStandard: `全部隐藏杂费（制版、包装、运费）一次性列明，对齐 ${firstMetric} 预算基线`,
-      riskGuard: "尾款须待尾期验收合格后支付，保留质量保证金或账期约束",
+      checkQuestion: `核实「${facet}」对应的权威资质证明、数据安全隔离机制与审计合规边界`,
+      targetStandard: "满足行业安全与监管合规准入要求，提供有效资质证书、审计追踪与权责承诺",
+      riskGuard: "签署保密与合规保障条款（NDA / 数据安全附件），明确合规违约责任与应急响应预案",
+    };
+  }
+  if (
+    /(?:价格|报价|预算|成本|费用|服务费|买断|订阅|授权|账期|付款|结算|\bCapEx\b|\bOpEx\b|\bTCO\b|\bROI\b)/iu.test(
+      facet,
+    )
+  ) {
+    if (isPhysicalManufacturing) {
+      return {
+        checkQuestion: "明确含税/不含税报价明细、付款比例节点（定金/尾款）与发票开具方式",
+        targetStandard: primaryMetric
+          ? `全部附加杂费（制版、包材、物流税费）一次性透明列明，结合 ${primaryMetric} 采购规模核定阶梯报价`
+          : "全部附加杂费（制版、包材、物流税费）一次性透明列明，结合实际采购批次核定阶梯单价",
+        riskGuard: "尾款须待尾期验收合格后支付，保留质量保证金或账期约束",
+      };
+    }
+    return {
+      checkQuestion: `明确「${facet}」含税计费口径、包含的服务/维保范围、付款节点与发票开具方式`,
+      targetStandard: primaryMetric
+        ? `全部附加费用（实施迁移、扩容增购、次年维保与续费规则）一次性透明列明，结合 ${primaryMetric} 业务规模核定阶梯报价与 SLA 赔付上限`
+        : "全部附加费用（实施迁移、扩容增购、次年维保与续费规则）一次性透明列明，结合团队实际业务规模核定阶梯报价与 SLA 赔付上限",
+      riskGuard: "合同锁定报价有效期与续费涨幅上限，按里程碑验收节点分期结算",
     };
   }
   return {
     checkQuestion: `围绕「${facet}」核实具体执行口径、交付凭证与量化边界`,
-    targetStandard: `与本次核心指标（${metrics.length > 0 ? metrics.join(" / ") : "既定业务标准"}）逐项对齐并形成书面记录`,
+    targetStandard:
+      metrics.length > 0
+        ? `结合核心量化指标（${metrics.join(" / ")}）核定验收标准并形成书面确认记录`
+        : "结合团队实际业务规模核定量化验收标准、交付物清单与服务保障要求",
     riskGuard: `针对「${facet}」设立异常升级联系人与替代兜底预案`,
   };
+}
+
+type ComparisonOptionArchetype =
+  | "capex_buyout"
+  | "opex_subscription"
+  | "inhouse_build"
+  | "self_hosted_private"
+  | "managed_cloud_saas"
+  | "serverless_elastic"
+  | "tier_conservative_a"
+  | "tier_growth_b"
+  | "tier_agile_c";
+
+type ComparisonDimensionCategory =
+  | "budget_tco"
+  | "deployment_ops"
+  | "security_sla"
+  | "compliance_risk"
+  | "scalability_integration"
+  | "policy_eligibility"
+  | "policy_incentive"
+  | "manufacturing_moq_lead"
+  | "manufacturing_quality"
+  | "packaging_eco"
+  | "custom_domain";
+
+interface ComparedOptionSpec {
+  readonly rawLabel: string;
+  readonly columnHeader: string;
+  readonly archetype: ComparisonOptionArchetype;
+}
+
+interface SideBySideComparisonPlan {
+  readonly options: readonly ComparedOptionSpec[];
+  readonly dimensions: readonly string[];
+  readonly isPhysicalContext: boolean;
+  readonly isIncentivePolicyContext: boolean;
+}
+
+function detectSpecificOptionArchetype(
+  text: string,
+): Exclude<
+  ComparisonOptionArchetype,
+  "tier_conservative_a" | "tier_growth_b" | "tier_agile_c"
+> | null {
+  if (/(?:一次性买断|买断制|买断费|买断授权|永久授权|\bCapEx\b)/iu.test(text)) {
+    return "capex_buyout";
+  }
+  if (
+    /(?:按年订阅|按月订阅|年度订阅|订阅制|订阅费|\bOpEx\b|按席位(?:订阅|计费)|按需订阅)/iu.test(
+      text,
+    )
+  ) {
+    return "opex_subscription";
+  }
+  if (/(?:\bServerless\b|无服务(?:器)?架构|按量弹性算力)/iu.test(text)) {
+    return "serverless_elastic";
+  }
+  if (/(?:内部自研|自主研发|自研定制|自研方案|自研团队)/iu.test(text)) {
+    return "inhouse_build";
+  }
+  if (
+    /(?:私有化(?:本地)?部署|本地(?:化)?部署|专有部署|独立部署|自建集群|自建\s*[A-Za-z0-9\u4e00-\u9fa5]{2,16}|\bon-?prem(?:ise)?\b)/iu.test(
+      text,
+    )
+  ) {
+    return "self_hosted_private";
+  }
+  if (
+    /(?:公有云|云厂商托管|云端?托管|托管\s*(?:RDS|版|服务|集群)|多租户\s*SaaS|\bSaaS\b\s*(?:版|方案|模式|云端|托管)|外部采购|外采(?:商用|成熟))/iu.test(
+      text,
+    )
+  ) {
+    return "managed_cloud_saas";
+  }
+  return null;
+}
+
+function isPureEvaluationDimensionLabel(raw: string): boolean {
+  const head = stripTopLevelBalancedGroups(raw, 2).trim() || raw.trim();
+  if (head.length === 0) {
+    return true;
+  }
+  // Specific contrasting commercial/deployment archetypes (like `一次性买断费 (CapEx)` or `按年订阅费 (OpEx)`)
+  // are options unless they explicitly end with a metric/complexity/risk dimension noun.
+  const specificArch = detectSpecificOptionArchetype(raw);
+  if (specificArch !== null) {
+    return /(?:复杂度|难度|周期|工期|风险|隐患|标准|指标|门槛|流程|机制|上限|比例|满意度|对比|差异)$/u.test(
+      head,
+    );
+  }
+  return /(?:预算|总成本|拥有成本|\bTCO\b|\bROI\b|报价明细|成本结构|周期|交期|工期|排期|运维投入|运维成本|复杂度|难度|安全|隐私|\bSLA\b|可用性|稳定性|延迟|吞吐|合规|审计|风险|风控|退出|赔付|违约|门槛|适用对象|适用客群|折扣梯度|扩容|扩展性|演进能力|集成能力|质检|品控|起订量|\bMOQ\b|验收标准)/iu.test(
+    head,
+  );
+}
+
+function normalizeOptionMarkerSlot(marker: string): number {
+  const upper = marker.trim().toUpperCase();
+  if (upper === "A" || upper === "1" || upper === "一" || upper === "甲") {
+    return 0;
+  }
+  if (upper === "B" || upper === "2" || upper === "二" || upper === "乙") {
+    return 1;
+  }
+  if (upper === "C" || upper === "3" || upper === "三" || upper === "丙") {
+    return 2;
+  }
+  return -1;
+}
+
+function stripOuterSingleParenPair(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length < 2) {
+    return trimmed;
+  }
+  const spans = computeVerifiedBalancedSpans(trimmed);
+  const outer = spans.find(
+    (sp) =>
+      sp.start === 0 &&
+      sp.end === trimmed.length - 1 &&
+      (sp.kind === "paren" || sp.kind === "bracket"),
+  );
+  return outer ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
+function cleanExtractedOptionBody(raw: string): string {
+  let cleaned = stripUrlsForStructuredParsing(raw)
+    .replace(/^@[a-zA-Z0-9_]+\s*/gu, "")
+    .replace(/^\/[a-z]+\s*/iu, "")
+    .trim();
+
+  // If there is a colon introducing the option list before the first option (outside balanced parens), take after the colon unless it is `方案 A：...`
+  if (!/^(?:候选)?(?:方案|选项|模式|路线)\s*[ABC123一二三甲乙丙]/iu.test(cleaned)) {
+    const colonParts = splitOutsideBalancedDelimiters(cleaned, /[：:]/gu)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (
+      colonParts.length >= 2 &&
+      /(?:对比|比较|选型|评估|方案|模式|路线|表|如下)$/u.test(colonParts[0] ?? "")
+    ) {
+      cleaned = colonParts.slice(1).join("：").trim();
+    }
+  }
+
+  cleaned = cleaned
+    .replace(
+      /^(?:请|麻烦|你好[，,\s]*|您好[，,\s]*)?(?:帮我(?:们)?|为我们|给我|替我|辛苦)?\s*(?:起草|整理|生成|制作|输出|撰写|做|出一份|拟定)?(?:一份|一个|一张)?\s*(?:关于|针对|围绕|在)?\s*/u,
+      "",
+    )
+    .replace(
+      /^(?:重点)?(?:对比|比较|比对|评估|分析|选型|权衡|衡量)(?:一下)?\s*(?:两套|三套|两种|三种|两个|三个|不同|候选)?(?:企业|软件|系统|云|数据库|采购|部署|收费|计费|商业|技术|架构)?(?:方案|选项|模式|路线)?\s*[：:]?\s*/u,
+      "",
+    )
+    .trim();
+
+  // Strip trailing comparison-clause tails outside balanced delimiters
+  const clauseCut = splitOutsideBalancedDelimiters(
+    cleaned,
+    /[。！？!?\n；;]|\s+(?:在|围绕|针对|重点|涵盖|包括|包含|并(?:附上|输出|给出)|进行)/gu,
+  );
+  cleaned = (clauseCut[0] ?? cleaned).trim();
+
+  // Strip trailing non-option suffixes when outside balanced parens
+  const spans = computeVerifiedBalancedSpans(cleaned);
+  const endsWithBalancedParen = spans.some(
+    (sp) =>
+      sp.end === cleaned.length - 1 &&
+      (sp.kind === "paren" || sp.kind === "bracket"),
+  );
+  if (!endsWithBalancedParen) {
+    cleaned = cleaned
+      .replace(
+        /\s*(?:之间(?:的[\s\S]*)?|在[\s\S]{1,36}上(?:的[\s\S]*)?|(?:两套|三套|两种|三种|两个|三个)?(?:采购|部署|收费|计费|商业|技术|选型)?(?:方案|模式|路线)?(?:的?(?:选型对比|对比表?|评估表?|优劣势?|优缺点|差异|区别|落地成本|表现)))$/u,
+        "",
+      )
+      .trim();
+  }
+
+  cleaned = cleaned
+    .replace(/^[，,、；;：:\s]+|[，,、；;：:\s]+$/gu, "")
+    .trim();
+  return balanceOrStripFacetDelimiters(cleaned);
+}
+
+function formatComparedOptionColumnHeader(
+  rawOption: string,
+  index: number,
+): string {
+  const letter = (["A", "B", "C"] as const)[index] ?? String(index + 1);
+  const genericFallbacks = [
+    "候选方案 A（稳健落地方案）",
+    "候选方案 B（弹性扩展方案）",
+    "候选方案 C（轻量敏捷方案）",
+  ] as const;
+  const trimmed = sanitizeMarkdownTableCellText(
+    balanceOrStripFacetDelimiters(rawOption),
+  );
+  if (trimmed.length === 0) {
+    return genericFallbacks[index] ?? `候选方案 ${letter}`;
+  }
+
+  if (/^候选方案\s*[ABC]\s*（.+）$/u.test(trimmed)) {
+    return trimmed;
+  }
+
+  const prefixedMatch =
+    /^(?:候选)?(?:方案|选项|模式|路线)\s*([ABC123一二三甲乙丙])(?![A-Za-z0-9])\s*(?:[：:·\-—]\s*|\s+)?([\s\S]*)$/iu.exec(
+      trimmed,
+    );
+  if (prefixedMatch) {
+    const rawDesc = stripOuterSingleParenPair((prefixedMatch[2] ?? "").trim());
+    const cleanDesc = balanceOrStripFacetDelimiters(
+      rawDesc.length > 34
+        ? truncateTitleAtCleanBoundary(rawDesc, 34)
+        : rawDesc,
+    );
+    if (cleanDesc.length === 0) {
+      const defaultTag =
+        index === 0
+          ? "稳健落地方案"
+          : index === 1
+            ? "弹性扩展方案"
+            : "轻量敏捷方案";
+      return `方案 ${letter}（${defaultTag}）`;
+    }
+    return sanitizeMarkdownTableCellText(`方案 ${letter}：${cleanDesc}`);
+  }
+
+  const bounded = balanceOrStripFacetDelimiters(
+    trimmed.length > 34 ? truncateTitleAtCleanBoundary(trimmed, 34) : trimmed,
+  );
+  return sanitizeMarkdownTableCellText(`方案 ${letter}：${bounded}`);
+}
+
+function extractLabeledOptionsFromSegment(segment: string): readonly string[] {
+  const spans = computeVerifiedBalancedSpans(segment);
+  const markerRegex =
+    /(?:候选)?(?:方案|选项|模式|路线)\s*([ABC123一二三甲乙丙])(?![A-Za-z0-9])/giu;
+  const hits: {
+    readonly slot: number;
+    readonly start: number;
+  }[] = [];
+  for (const m of segment.matchAll(markerRegex)) {
+    const start = m.index;
+    const token = m[1];
+    if (start === undefined || !token) continue;
+    // Skip markers nested inside an inner parenthetical qualifier
+    const enclosingDepth = spans.filter(
+      (sp) => sp.start < start && start < sp.end,
+    ).length;
+    if (enclosingDepth > 0) continue;
+    const slot = normalizeOptionMarkerSlot(token);
+    if (slot >= 0 && !hits.some((h) => h.slot === slot)) {
+      hits.push({ slot, start });
+    }
+  }
+  if (hits.length < 2) {
+    return Object.freeze([]);
+  }
+  hits.sort((a, b) => a.start - b.start);
+  const topHits = hits.slice(0, 3);
+  const extracted: string[] = [];
+  for (let i = 0; i < topHits.length; i += 1) {
+    const curr = topHits[i];
+    if (!curr) continue;
+    const next = topHits[i + 1];
+    let slice = segment.slice(curr.start, next ? next.start : segment.length);
+    if (next) {
+      slice = slice
+        .replace(
+          /[，,、；;/｜|\s]*(?:与|和|及|以及|\bvs\.?\b|\bversus\b|对比|或者?)?\s*$/iu,
+          "",
+        )
+        .trim();
+    } else {
+      const cut = splitOutsideBalancedDelimiters(
+        slice,
+        /[，,；;。！？!?\n]|\s+(?:在|围绕|针对|重点|涵盖|包括|包含|进行|并)/gu,
+      );
+      slice = (cut[0] ?? slice).trim();
+      const sliceSpans = computeVerifiedBalancedSpans(slice);
+      const endsWithParen = sliceSpans.some(
+        (sp) =>
+          sp.end === slice.length - 1 &&
+          (sp.kind === "paren" || sp.kind === "bracket"),
+      );
+      if (!endsWithParen) {
+        slice = slice
+          .replace(
+            /(?:在[\s\S]*上[\s\S]*|的(?:落地成本|预算|成本|优劣[\s\S]*|差异[\s\S]*|对比[\s\S]*|选型[\s\S]*|表现[\s\S]*))$/u,
+            "",
+          )
+          .trim();
+      }
+    }
+    const balanced = balanceOrStripFacetDelimiters(slice);
+    if (balanced.length >= 2) {
+      extracted.push(balanced);
+    }
+  }
+  return extracted.length >= 2 ? Object.freeze(extracted) : Object.freeze([]);
+}
+
+function extractRawComparedOptionNames(
+  goal: string,
+  title: string,
+  facets: readonly string[],
+): readonly string[] {
+  const urlSafeGoal = stripUrlsForStructuredParsing(goal);
+  const combined = `${stripUrlsForStructuredParsing(title)} ${urlSafeGoal}`.trim();
+  const topSpans = computeVerifiedBalancedSpans(urlSafeGoal).filter(
+    (sp) =>
+      sp.depth === 0 &&
+      (sp.kind === "paren" || sp.kind === "bracket") &&
+      sp.end - sp.start - 1 >= 5,
+  );
+  const parenInners = topSpans.map((sp) =>
+    urlSafeGoal.slice(sp.start + 1, sp.end).trim(),
+  );
+
+  // 1. Explicit `方案 A ... 方案 B (... 方案 C)` markers
+  for (const candidateSeg of [...parenInners, urlSafeGoal, combined]) {
+    const labeled = extractLabeledOptionsFromSegment(candidateSeg);
+    if (labeled.length >= 2) {
+      return labeled.slice(0, 3);
+    }
+  }
+
+  // 2. Explicit `X vs Y (vs Z)` / `X versus Y` inside top-level parens or sentence clauses
+  const vsSearchSegments = [
+    ...parenInners,
+    ...splitOutsideBalancedDelimiters(urlSafeGoal, /[。！？!?\n；;]+/gu),
+    ...splitOutsideBalancedDelimiters(combined, /[。！？!?\n；;]+/gu),
+  ];
+  for (const seg of vsSearchSegments) {
+    if (!/(?:\bvs\.?\b|\bversus\b)/iu.test(seg)) continue;
+    // Narrow to the comma-clause containing `vs` when `vs` sits outside parens
+    const commaSubclauses = splitOutsideBalancedDelimiters(seg, /[，,]/gu);
+    const targetSub =
+      commaSubclauses.find((c) => /(?:\bvs\.?\b|\bversus\b)/iu.test(c)) ?? seg;
+    const vsParts = splitOutsideBalancedDelimiters(
+      targetSub,
+      /\s*(?:\bvs\.?\b|\bversus\b)\s*/iu,
+    )
+      .map((p) => cleanExtractedOptionBody(p))
+      .filter((p) => p.length >= 2 && p.length <= 44);
+    if (
+      vsParts.length >= 2 &&
+      vsParts.length <= 3 &&
+      vsParts.every((p) => !isPureEvaluationDimensionLabel(p))
+    ) {
+      return Object.freeze(vsParts);
+    }
+  }
+
+  // 3. Colon-introduced option list: `对比两套/三套方案：X、Y（、Z）`
+  const colonListMatch =
+    /(?:对比|比较|评估|选型)(?:以下)?(?:两套|三套|两种|三种|两家|三家|候选|不同)?(?:[A-Za-z0-9\u4e00-\u9fa5]{0,10})?(?:方案|选项|模式|路线|架构|供应商)[：:]\s*([^。！？!?\n]+)/iu.exec(
+      urlSafeGoal,
+    );
+  if (colonListMatch?.[1]) {
+    const firstClause =
+      splitOutsideBalancedDelimiters(
+        colonListMatch[1],
+        /[，,]\s*(?=(?:围绕|针对|重点|评估|涵盖|包括|包含|从|在))/gu,
+      )[0] ?? colonListMatch[1];
+    const items = splitOutsideBalancedDelimiters(
+      firstClause,
+      /[、/｜|，,]|\s*(?:与|和|及|以及)\s*/gu,
+    )
+      .map((p) => cleanExtractedOptionBody(p))
+      .filter((p) => p.length >= 2 && p.length <= 42);
+    if (
+      items.length >= 2 &&
+      items.length <= 3 &&
+      items.every((p) => !isPureEvaluationDimensionLabel(p))
+    ) {
+      return Object.freeze(items);
+    }
+  }
+
+  // 4. `对比/比较/在 X 与/和/及 Y (两套方案|两种模式|在...上)`
+  for (const clause of [
+    ...parenInners,
+    ...splitOutsideBalancedDelimiters(urlSafeGoal, /[。！？!?\n；;，,]+/gu),
+  ]) {
+    const pairTrigger =
+      /(?:对比|比较|比对|权衡|评估|选型|在)\s*([\s\S]{4,120})/iu.exec(clause);
+    const candidateSpan = pairTrigger?.[1] ?? (parenInners.includes(clause) ? clause : "");
+    if (!candidateSpan) continue;
+    const joinParts = splitOutsideBalancedDelimiters(
+      candidateSpan,
+      /[、/｜|]|\s*(?:与|和|及|以及)\s*/gu,
+    )
+      .map((p) => cleanExtractedOptionBody(p))
+      .filter((p) => p.length >= 2 && p.length <= 42);
+    if (
+      joinParts.length >= 2 &&
+      joinParts.length <= 3 &&
+      joinParts.every((p) => !isPureEvaluationDimensionLabel(p)) &&
+      joinParts.some(
+        (p) =>
+          detectSpecificOptionArchetype(p) !== null ||
+          /(?:版|方案|模式|集群|部署|自建|自研|托管|\bSaaS\b|\bRDS\b|云|买断|订阅)/iu.test(
+            p,
+          ),
+      )
+    ) {
+      return Object.freeze(joinParts);
+    }
+  }
+
+  // 5. Contrasting option archetypes inside extracted `facets` (e.g. `对比表（一次性买断费 (CapEx, 含维保)、按年订阅费 (OpEx, 含算力)）`)
+  const optionFacets = facets.filter(
+    (f) =>
+      detectSpecificOptionArchetype(f) !== null &&
+      !isPureEvaluationDimensionLabel(f),
+  );
+  const distinctArchetypes = new Set(
+    optionFacets.map((f) => detectSpecificOptionArchetype(f)),
+  );
+  if (
+    optionFacets.length >= 2 &&
+    optionFacets.length <= 3 &&
+    distinctArchetypes.size >= 2
+  ) {
+    return Object.freeze(optionFacets);
+  }
+
+  // 6. Implicit classic enterprise dichotomy mentioned in the prompt prose
+  if (
+    /(?:一次性买断|买断制|买断授权|买断费|\bCapEx\b)/iu.test(combined) &&
+    /(?:按年订阅|年度订阅|订阅制|订阅费|\bOpEx\b)/iu.test(combined)
+  ) {
+    return Object.freeze(["一次性买断 (CapEx)", "按年订阅 (OpEx)"]);
+  }
+  if (
+    /(?:私有化(?:本地)?部署|本地(?:化)?部署|\bon-?prem)/iu.test(combined) &&
+    /(?:公有云|\bSaaS\b|云端?托管)/iu.test(combined)
+  ) {
+    return Object.freeze(["私有化本地部署", "公有云 SaaS 订阅"]);
+  }
+  if (
+    /(?:内部自研|自主研发|自研)/iu.test(combined) &&
+    /(?:外采|外部采购|商用软件|成熟方案)/iu.test(combined)
+  ) {
+    return Object.freeze(["内部自研定制", "外部商用采购"]);
+  }
+
+  return Object.freeze([]);
+}
+
+function classifyComparisonDimension(
+  dimension: string,
+  isPackagingContext: boolean,
+  isPhysicalContext: boolean,
+): ComparisonDimensionCategory {
+  if (
+    isPackagingContext &&
+    /(?:环保|包装|印刷|纸盒|纸箱|包材|\bFSC\b|\bGRS\b)/iu.test(dimension)
+  ) {
+    return "packaging_eco";
+  }
+  if (/(?:适用客群|适用对象|准入门槛|目标客户)/u.test(dimension)) {
+    return "policy_eligibility";
+  }
+  if (/(?:权益|折扣梯度|返点|优惠力度|激励力度)/u.test(dimension)) {
+    return "policy_incentive";
+  }
+  if (
+    isPhysicalContext &&
+    /(?:起订|MOQ|打样|交期|排产|样品)/iu.test(dimension)
+  ) {
+    return "manufacturing_moq_lead";
+  }
+  if (
+    isPhysicalContext &&
+    /(?:质检|品控|良品率|AQL|次品|瑕疵)/iu.test(dimension)
+  ) {
+    return "manufacturing_quality";
+  }
+  if (
+    /(?:预算|成本|\bTCO\b|\bROI\b|价格|报价|费用|买断|订阅|账期|付款|结算|税|折扣|单价|财务|现金流)/iu.test(
+      dimension,
+    )
+  ) {
+    return "budget_tco";
+  }
+  if (
+    /(?:部署|运维|交付|实施|上线|周期|排期|工期|维护|迁移|升级窗口|驻场|配置|执行成本)/iu.test(
+      dimension,
+    )
+  ) {
+    return "deployment_ops";
+  }
+  if (
+    /(?:安全|\bSLA\b|可用性|稳定性|隔离|加密|权限|高可用|容灾|灾备|故障|响应|性能|延迟)/iu.test(
+      dimension,
+    )
+  ) {
+    return "security_sla";
+  }
+  if (
+    /(?:合规|审计|风险|风控|退出|锁定|法务|隐私|等保|\bISO\b|\bSOC2\b|监管|违约|归属|边界)/iu.test(
+      dimension,
+    )
+  ) {
+    return "compliance_risk";
+  }
+  if (
+    /(?:扩容|扩展|弹性|并发|席位|算力|集成|\bAPI\b|演进|生态|多地域|产能|补单)/iu.test(
+      dimension,
+    )
+  ) {
+    return "scalability_integration";
+  }
+  return "custom_domain";
+}
+
+function buildSideBySideComparisonPlan(params: {
+  readonly goal: string;
+  readonly title: string;
+  readonly insights: PromptDomainInsights;
+}): SideBySideComparisonPlan {
+  const combined = `${params.title} ${params.goal}`.trim();
+  const isPackagingContext = PACKAGING_OR_ECO_CERT_REGEX.test(combined);
+  const isPhysicalContext =
+    (isPackagingContext ||
+      PHYSICAL_MANUFACTURING_CONTEXT_REGEX.test(combined)) &&
+    !/(?:软件|\bSaaS\b|云|私有化|\bCapEx\b|\bOpEx\b|部署|数据库|席位|算力)/iu.test(
+      combined,
+    );
+  const isIncentivePolicyContext =
+    COMMERCIAL_INCENTIVE_POLICY_REGEX.test(combined) &&
+    !/(?:买断|\bCapEx\b|\bOpEx\b|私有化|部署|\bSLA\b|数据库|架构)/iu.test(
+      combined,
+    );
+
+  const rawOptionNames = extractRawComparedOptionNames(
+    params.goal,
+    params.title,
+    params.insights.facets,
+  );
+  const wantsThreeGeneric = /(?:三套|三种|三个方案|三家|三类方案)/u.test(
+    combined,
+  );
+  const effectiveRawOptions =
+    rawOptionNames.length >= 2
+      ? rawOptionNames.slice(0, 3)
+      : wantsThreeGeneric
+        ? [
+            "候选方案 A（稳健落地方案）",
+            "候选方案 B（弹性扩展方案）",
+            "候选方案 C（轻量敏捷方案）",
+          ]
+        : ["候选方案 A（稳健落地方案）", "候选方案 B（弹性扩展方案）"];
+
+  const positionalArchetypes: readonly ComparisonOptionArchetype[] = [
+    "tier_conservative_a",
+    "tier_growth_b",
+    "tier_agile_c",
+  ];
+  const usedArchetypes = new Set<ComparisonOptionArchetype>();
+  const options: ComparedOptionSpec[] = effectiveRawOptions.map((raw, idx) => {
+    const columnHeader = formatComparedOptionColumnHeader(raw, idx);
+    const detected = detectSpecificOptionArchetype(raw);
+    const fallbackArch =
+      positionalArchetypes[idx] ?? "tier_growth_b";
+    const archetype =
+      detected !== null && !usedArchetypes.has(detected)
+        ? detected
+        : fallbackArch;
+    usedArchetypes.add(archetype);
+    return Object.freeze({
+      rawLabel: raw,
+      columnHeader,
+      archetype,
+    });
+  });
+
+  // Filter out facets that actually name one of the compared options (or join A vs B)
+  const normOptionSet = new Set(
+    rawOptionNames.flatMap((opt) => {
+      const norm = normalizeForTableExcerptMatch(opt);
+      const stripped = normalizeForTableExcerptMatch(
+        opt.replace(/^(?:候选)?(?:方案|选项|模式|路线)\s*[ABC123一二三甲乙丙]\s*[：:·\-—]?\s*/iu, ""),
+      );
+      return [norm, stripped].filter((s) => s.length >= 2);
+    }),
+  );
+
+  const dimensions: string[] = [];
+  for (const facet of params.insights.facets) {
+    const normFacet = normalizeForTableExcerptMatch(facet);
+    if (normOptionSet.has(normFacet)) {
+      continue;
+    }
+    if (
+      /(?:\bvs\.?\b|\bversus\b)/iu.test(facet) ||
+      (/(?:方案|选项)\s*[A1一]/iu.test(facet) &&
+        /(?:方案|选项)\s*[B2二]/iu.test(facet))
+    ) {
+      continue;
+    }
+    // Zero false FSC/GRS/eco-packaging rows on non-packaging prompts
+    if (
+      !isPackagingContext &&
+      /(?:环保包装|\bFSC\b|\bGRS\b|纸箱|包材)/iu.test(facet)
+    ) {
+      continue;
+    }
+    if (!dimensions.includes(facet)) {
+      dimensions.push(facet);
+    }
+  }
+
+  const canonicalDimensions = isIncentivePolicyContext
+    ? [
+        "适用客群与准入门槛",
+        "核心权益与折扣梯度",
+        "预算投入与 ROI 测算",
+        "系统配置与执行成本",
+        "合规风控与退出边界",
+      ]
+    : isPhysicalContext
+      ? [
+          "综合单价与阶梯成本",
+          "起订门槛与打样交期",
+          "品控标准与良品率保障",
+          "产能弹性与补单响应",
+          "账期结算与违约兜底",
+        ]
+      : [
+          "投入预算与 3 年 TCO",
+          "部署交付与运维投入",
+          "安全隔离与 SLA 保障",
+          "合规审计与退出机制",
+          "弹性扩容与集成演进",
+        ];
+
+  if (dimensions.length < 4) {
+    const coveredCategories = new Set(
+      dimensions.map((d) =>
+        classifyComparisonDimension(d, isPackagingContext, isPhysicalContext),
+      ),
+    );
+    for (const candidate of canonicalDimensions) {
+      if (dimensions.length >= 5) break;
+      const cat = classifyComparisonDimension(
+        candidate,
+        isPackagingContext,
+        isPhysicalContext,
+      );
+      if (!coveredCategories.has(cat) && !dimensions.includes(candidate)) {
+        dimensions.push(candidate);
+        coveredCategories.add(cat);
+      }
+    }
+  }
+
+  return Object.freeze({
+    options: Object.freeze(options),
+    dimensions: Object.freeze(dimensions.slice(0, 8)),
+    isPhysicalContext,
+    isIncentivePolicyContext,
+  });
+}
+
+function buildComparisonOptionCellText(params: {
+  readonly dimension: string;
+  readonly category: ComparisonDimensionCategory;
+  readonly option: ComparedOptionSpec;
+  readonly optionIdx: number;
+  readonly rowIdx: number;
+  readonly isPhysicalContext: boolean;
+}): string {
+  const { dimension, category, option, optionIdx, rowIdx, isPhysicalContext } =
+    params;
+  const arch = option.archetype;
+
+  switch (category) {
+    case "budget_tco": {
+      if (isPhysicalContext) {
+        if (optionIdx === 0) {
+          return "按标准大货批次核定固定阶梯出厂价，单件制造成本更优，需预付常规比例定金锁定排产";
+        }
+        if (optionIdx === 1) {
+          return "首单总资金占用更低、支持小步试单分批结算，单件综合单价略高但库存周转风险可控";
+        }
+        return "极简轻量化起订试水，零模具/版费沉淀，适合首轮渠道测款后再切换大货阶梯价";
+      }
+      switch (arch) {
+        case "capex_buyout":
+          return "首期一次性资本支出较高，固定资产折旧清晰；次年起仅需支付约 10%–15% 年度维保费，3 年以上长期持有边际成本更低";
+        case "opex_subscription":
+          return "首年启动门槛低，按年度或实际席位/算力计入经营费用 (OpEx)；初期现金流友好，但 3–5 年累计订阅总额随扩容递增";
+        case "inhouse_build":
+          return "前期需投入专职产研人力与基础设施预算，初期建设成本较高；上线后无外部席位授权费，长期边际授权成本可控";
+        case "self_hosted_private":
+          return "需承担独立服务器/专有资源池与实施交付费用，初期投入偏高；资源长期高负载运行时单位成本趋于稳定";
+        case "managed_cloud_saas":
+          return "免除底层硬件采购，按实例规格或订阅套餐付费；首期投入可控，需关注跨区流量与存储增量计费";
+        case "serverless_elastic":
+          return "按实际请求量与算力消耗精确计费，低峰空闲时段趋近零成本；流量突增时需配合预算封顶告警";
+        case "tier_conservative_a":
+          return "采用固定总价或标准套餐核算，年度预算边界清晰透明、无隐性增购敞口，适合预算严格锁定的场景";
+        case "tier_growth_b":
+          return "采用阶梯分级投入与按需扩展计费，单位成本随业务规模扩大递减，兼顾首期投入效率与中长期 ROI";
+        case "tier_agile_c":
+          return "最小化首期试点预算，以轻量投入快速验证业务闭环，待核心指标达标后再按需平滑升配";
+      }
+      break;
+    }
+
+    case "deployment_ops": {
+      switch (arch) {
+        case "capex_buyout":
+          return "支持企业内网机房或专有云环境独立部署，交付周期约 2–6 周；需配备内部 IT/DBA 团队负责日常巡检、补丁与硬件维护";
+        case "opex_subscription":
+          return "云端环境即开即用（通常 1–5 个工作日完成开通配置），底层算力、版本升级与高可用巡检由厂商全托管，内部几乎零运维负担";
+        case "inhouse_build":
+          return "架构与业务流完全自主可控，但需求排期与联调上线周期较长，后续需内部产研团队长期承担线上值守与迭代升级";
+        case "self_hosted_private":
+          return "自主掌控网络拓扑与变更时间窗，环境初始化与异构联调周期较长，大版本升级需提前规划维护窗口";
+        case "managed_cloud_saas":
+          return "标准化开箱即用快速上线，监控告警、自动备份与安全热补丁由服务商托管执行，内部仅需轻量业务管理员";
+        case "serverless_elastic":
+          return "免服务器容量规划与集群调优，自动化部署与秒级扩缩容，大幅节省专职基础设施运维人力";
+        case "tier_conservative_a":
+          return "依托成熟标准化流程交付，实施路径稳妥、排期可预期（约 1–3 周），对现有业务流程改动成本低";
+        case "tier_growth_b":
+          return "支持分阶段灰度上线与深度工作流定制联调，前期配置培训投入略高，投产后跨部门自动化协同效率更优";
+        case "tier_agile_c":
+          return "零复杂改造快速试点投用，优先跑通高频核心场景，适合短周期敏捷验证";
+      }
+      break;
+    }
+
+    case "security_sla": {
+      switch (arch) {
+        case "capex_buyout":
+          return "核心数据物理落盘于企业内网，网络隔离级别最高；异地容灾与实际 SLA 可用性高度依赖自有基础设施与运维响应能力";
+        case "opex_subscription":
+          return "厂商提供标准商用 SLA（如 ≥99.9% 可用性）与多可用区容灾；需重点核查多租户逻辑隔离、静态/传输加密及专属密钥管理";
+        case "inhouse_build":
+          return "敏感数据全程不出内网，权限体系可深度贴合组织架构；高并发容灾演练与安全攻防加固需内部安全团队自建兜底";
+        case "self_hosted_private":
+          return "独享物理或专有虚拟隔离环境，彻底规避跨租户噪声干扰；双活灾备切换与 7×24 紧急故障恢复需软硬件协同保障";
+        case "managed_cloud_saas":
+          return "内置多活高可用架构、自动故障切换与企业级身份鉴权（SSO/RBAC），配套明确的商用 SLA 违约赔付保障";
+        case "serverless_elastic":
+          return "平台级多副本自动容错抵御流量洪峰，需重点评估冷启动尾延迟表现及单账号并发配额上限";
+        case "tier_conservative_a":
+          return "遵循成熟稳健安全基线，提供标准角色权限管控、定期数据备份与关键时段确定性技术响应承诺";
+        case "tier_growth_b":
+          return "提供企业级细粒度权限隔离、全链路操作留痕、多活高可用保障及 7×24 优先专家支持通道";
+        case "tier_agile_c":
+          return "具备基础身份认证与传输层加密，适合非核心敏感负载先行试点，规模化推广前需补齐高可用加固";
+      }
+      break;
+    }
+
+    case "compliance_risk": {
+      switch (arch) {
+        case "capex_buyout":
+          return "数据主权与内审日志完全自主掌控，易满足强监管行业与本地等保审计；需防范大版本停更或深度二开带来的资产沉淀风险";
+        case "opex_subscription":
+          return "可复用厂商现成 ISO 27001 / SOC2 / 等保三级合规背书；需重点管控长期供应商锁定、续费涨价及停用后历史数据迁出风险";
+        case "inhouse_build":
+          return "核心代码与知识产权 100% 自主归属，无外部厂商断供风险；需建立文档规范防范核心研发人员流动造成维护断层";
+        case "self_hosted_private":
+          return "满足核心数据不出域与本地监管审计要求；需在合同中锁定长期维保支持年限与厂商变更时的持续运行授权兜底";
+        case "managed_cloud_saas":
+          return "具备完善云安全合规认证体系，需重点审阅数据处理协议 (DPA)、数据驻留地域承诺及终止合作后的数据全量导出与销毁证明";
+        case "serverless_elastic":
+          return "继承云平台原生安全合规资质，但平台专有触发器与运行时耦合较深，需预留标准化抽象层降低跨云迁移成本";
+        case "tier_conservative_a":
+          return "合同权责清晰、成熟度高、落地偏差风险低；需提前约定业务体量超预期时的平滑升档与价格衔接机制";
+        case "tier_growth_b":
+          return "内置更完善的审计留痕与多级风控策略；建议采用里程碑分段验收付款，防范实施范围蔓延风险";
+        case "tier_agile_c":
+          return "合作周期灵活、退出与切换成本极低；正式转入生产主干前需补签完整数据安全与保密协议附件";
+      }
+      break;
+    }
+
+    case "scalability_integration": {
+      if (isPhysicalContext) {
+        return optionIdx === 0
+          ? "依托规模化主力产线，旺季大批量返单产能充足，需提前锁定排产档期"
+          : optionIdx === 1
+            ? "柔性快反产线响应迅速，支持多款式小批量快速追单与跨品类协同扩展"
+            : "轻量机动产能补充，适合突发临时加单与区域就近分拨交付";
+      }
+      switch (arch) {
+        case "capex_buyout":
+          return "扩容需追加采购许可证（License）并同步扩充服务器硬件容量，存在采购交付提前期；更适合人员与负载规模稳健可预测的团队";
+        case "opex_subscription":
+          return "支持按业务节奏随时在线增购席位与弹性算力包，新功能与 AI 增值能力持续自动演进；高度适配快速增长或波峰波谷明显的团队";
+        case "inhouse_build":
+          return "与内部核心系统数据打通最彻底、无第三方接口限制；但每次横向扩展或新模块研发均需挤占内部产研迭代带宽";
+        case "self_hosted_private":
+          return "内网异构系统与遗留系统私有接口集成灵活，但计算存储横向扩容受本地机房/专有资源池物理上限约束";
+        case "managed_cloud_saas":
+          return "提供成熟 OpenAPI / Webhook 与主流办公生态连接器，计算存储与席位可分钟级在线弹性扩容，轻松支撑多地域协同";
+        case "serverless_elastic":
+          return "具备极致自动弹性伸缩能力，无需预先预留峰值资源即可平稳承载十倍级突发流量，按事件驱动灵活编排";
+        case "tier_conservative_a":
+          return "满足当前核心业务规模与标准接口互通需求，系统结构简洁可靠，后续大规模扩容按阶段增购升级";
+        case "tier_growth_b":
+          return "预留高并发横向扩展架构与开放 API 集成总线，可随组织扩张与多业务线接入平滑演进，避免推倒重建";
+        case "tier_agile_c":
+          return "模块化插件按需启停，轻装上阵验证单点核心价值，验证跑通后可无缝升级至企业级完整架构";
+      }
+      break;
+    }
+
+    case "policy_eligibility":
+      return optionIdx === 0
+        ? "面向全量存量到期客户无门槛覆盖，规则直观易懂，一线销售与客户成功团队沟通成本极低"
+        : optionIdx === 1
+          ? "面向多年期签约、扩购增席或高活跃标杆客户分层准入，精准锁定高 LTV 核心客群"
+          : "面向流失预警或跨产品线交叉订阅客户定向触发，灵活唤醒潜力客群";
+
+    case "policy_incentive":
+      return optionIdx === 0
+        ? "提供统一早鸟续约折扣或赠送固定时长，单客让利幅度温和可控，有效保障基础续约盘基本面"
+        : optionIdx === 1
+          ? "设置阶梯累进折扣 + 增值模块/算力包赠送组合拳，显著拉升多年期锁单率与客单价 (NDR)"
+          : "按实际使用增量返还抵扣券或席位激励，将让利成本与客户真实活跃增长强绑定";
+
+    case "manufacturing_moq_lead":
+      return optionIdx === 0
+        ? "标准工业化排产起订门槛偏高，封样后大货交期稳定，适合主推常青款规模备货"
+        : optionIdx === 1
+          ? "支持较低首单起订量（MOQ）与多规格混批打样，快反出样与首单交付周期更短"
+          : "极小批量现货改制或快反定制，最快打样验证市场反馈，补货灵活";
+
+    case "manufacturing_quality":
+      return optionIdx === 0
+        ? "全流程标准化产中巡检与尾期 AQL 抽检体系成熟，批次一致性与良品率表现稳定"
+        : optionIdx === 1
+          ? "针对核心外观/功能指标配置专项全检与封样比对，支持精细化定制工艺把控"
+          : "聚焦出厂关键性能底线抽检，需我方提供明确封样签字件配合驻厂/第三方尾检";
+
+    case "packaging_eco":
+      return optionIdx === 0
+        ? "采用符合主流渠道准入的 FSC 认证环保纸材与标准防潮抗压结构，资质文件齐全且包材采购周期稳定"
+        : optionIdx === 1
+          ? "升级 GRS 再生环保循环包材与轻量化减碳结构设计，提升品牌环保溢价与海外高标合规表现"
+          : "采用模块化通用可降解环保包材，兼顾绿色清关合规与小批量包材备料灵活性";
+
+    case "custom_domain": {
+      const defaultPair: readonly [string, string, string] = [
+        `围绕「${dimension}」提供成熟标准化基线能力与确定性交付边界，前期导入稳妥可控`,
+        `围绕「${dimension}」支持高弹性增强配置与跨场景深度定制，充分适配业务快速扩展诉求`,
+        `围绕「${dimension}」采用轻量化敏捷切入方案，快速完成首期试点闭环验证`,
+      ];
+      const altPair: readonly [string, string, string] = [
+        `在「${dimension}」维度遵循行业通用标准实现，维护简洁、团队上手学习门槛低`,
+        `在「${dimension}」维度提供精细化策略编排与自动化协同能力，中长期运营上限更高`,
+        `在「${dimension}」维度聚焦高频核心动作快速落地，支持后续按需平滑叠加进阶模块`,
+      ];
+      const pair = rowIdx % 2 === 0 ? defaultPair : altPair;
+      return pair[optionIdx] ?? pair[1];
+    }
+  }
+  return `围绕「${dimension}」提供清晰可量化的交付基线与服务保障`;
+}
+
+function buildComparisonAdviceCellText(params: {
+  readonly dimension: string;
+  readonly category: ComparisonDimensionCategory;
+  readonly metrics: readonly string[];
+  readonly isPhysicalContext: boolean;
+}): string {
+  const { dimension, category, metrics, isPhysicalContext } = params;
+  const slaMetric =
+    metrics.find((m) => /(?:%|SLA)/iu.test(m)) ?? null;
+  const budgetOrScaleMetric =
+    metrics.find((m) => !/(?:%|SLA)/iu.test(m)) ?? metrics[0] ?? null;
+
+  switch (category) {
+    case "budget_tco":
+      if (isPhysicalContext) {
+        return budgetOrScaleMetric
+          ? `结合「${budgetOrScaleMetric}」采购规模对比含税到岸总成本，书面列明全部制版、包材与物流附加费`
+          : "结合实际采购批次对比含税到岸总单价，书面列明全部制版、包材与物流附加费用";
+      }
+      return budgetOrScaleMetric
+        ? `结合「${budgetOrScaleMetric}」业务规模测算 3 年全生命周期 TCO，锁定次年维保或续费涨幅上限（建议 ≤5%–8%）`
+        : "按 3 年全生命周期测算包含实施、算力与增购在内的真实 TCO，书面锁定次年维保或续费涨幅上限";
+
+    case "deployment_ops":
+      return "明确上线里程碑与双方运维职责边界（RACI），将实施延期预警、升级维护窗口及驻场/远程支持纳入考核";
+
+    case "security_sla":
+      return slaMetric
+        ? `以「${slaMetric}」作为硬性验收红线，在合同附件中明确 P0/P1 故障响应时限、RTO/RPO 指标与违约阶梯赔付上限`
+        : "结合团队实际业务规模核定 SLA 可用性红线（如 ≥99.9%）、P0 故障响应时限与 SLA 赔付上限";
+
+    case "compliance_risk":
+      return "签署数据安全与保密附件（NDA / DPA），强制约定标准格式全量数据导出能力与合同终止后的平滑退出过渡期";
+
+    case "scalability_integration":
+      return budgetOrScaleMetric
+        ? `围绕「${budgetOrScaleMetric}」增长预期核定阶梯扩容单价，提前完成核心 OpenAPI / SSO 与现有系统的联调验证`
+        : "结合团队实际业务规模核定阶梯扩容报价，提前开展核心 OpenAPI / SSO 与现有业务系统的兼容性压测";
+
+    case "policy_eligibility":
+      return "以历史续约队列数据做分层测算，明确销售特批权限红线，避免存量自然续约客群无谓折损毛利";
+
+    case "policy_incentive":
+      return "将阶梯激励力度与回款账期、多年期锁单条款绑定，设定单客最高综合折让红线保障净留存率 (NDR)";
+
+    case "manufacturing_moq_lead":
+      return "合同锁定首单起订门槛、封样确认节点与逾期按日阶梯赔付条款，保留旺季优先排产承诺";
+
+    case "manufacturing_quality":
+      return "以双方签字封样单与书面抽检标准（如 AQL 2.5）作为尾款结算前置条件，明确不良品免费返工时限";
+
+    case "packaging_eco":
+      return "要求提供有效期内 FSC / GRS 材质认证证书复印件与批次防潮抗压测试记录，规避入仓与清关合规风险";
+
+    case "custom_domain":
+      return `针对「${dimension}」设定可量化的 PoC 实测验收标准，并在合同附件中锁定交付边界与违约兜底责任`;
+  }
+}
+
+function buildOptionScenarioRecommendationLine(
+  option: ComparedOptionSpec,
+  optionIdx: number,
+): string {
+  switch (option.archetype) {
+    case "capex_buyout":
+      return `- **优先选择「${option.columnHeader}」的场景**：预算倾向一次性资本化投入（CapEx）、核心数据须严格驻留企业内网或专有环境，且具备基础自有运维团队、追求 3 年以上长期持有总成本最优。`;
+    case "opex_subscription":
+      return `- **优先选择「${option.columnHeader}」的场景**：希望降低首期现金流占用（OpEx）、要求快速开箱上线免底层运维，且团队席位或算力需求随业务增长弹性波动。`;
+    case "inhouse_build":
+      return `- **优先选择「${option.columnHeader}」的场景**：该领域属于企业核心差异化竞争力、对数据不出域与深度业务流定制要求极高，且内部产研与长期维护人力充裕。`;
+    case "self_hosted_private":
+      return `- **优先选择「${option.columnHeader}」的场景**：面临严格的行业监管或数据不出域红线、需深度打通内网私有系统，且负载规模长期稳健可预测。`;
+    case "managed_cloud_saas":
+      return `- **优先选择「${option.columnHeader}」的场景**：追求最快交付上线时效、希望复用成熟商用高可用 SLA 与安全合规认证，将团队精力聚焦于核心业务增长。`;
+    case "serverless_elastic":
+      return `- **优先选择「${option.columnHeader}」的场景**：业务流量波峰波谷显著或处于敏捷创新验证期，追求零基础设施运维负担与按实际用量精准付费。`;
+    case "tier_conservative_a":
+      return `- **优先选择「${option.columnHeader}」的场景**：注重年度预算确定性、实施稳妥可控与低变更风险，优先保障核心业务稳态达标。`;
+    case "tier_growth_b":
+      return `- **优先选择「${option.columnHeader}」的场景**：处于业务快速扩张或跨团队深化协同阶段，看重弹性扩展上限、高可用保障与中长期综合 ROI。`;
+    case "tier_agile_c":
+      return optionIdx >= 2
+        ? `- **优先选择「${option.columnHeader}」的场景**：适合小范围快速 PoC 试点与低成本测款验证，待关键指标跑通后再平滑升级主力方案。`
+        : `- **优先选择「${option.columnHeader}」的场景**：追求小步快跑、最小化初期试错成本并在短期内快速验证核心业务价值。`;
+  }
+}
+
+function buildComparisonChecklistItemText(
+  dimension: string,
+  category: ComparisonDimensionCategory,
+): string {
+  switch (category) {
+    case "budget_tco":
+      return `- [ ] **${dimension}**：核对书面含税总价明细、次年维保/续费涨幅封顶条款与分期付款节点`;
+    case "deployment_ops":
+      return `- [ ] **${dimension}**：确认上线交付里程碑、双方运维职责边界（RACI）与升级维护窗口`;
+    case "security_sla":
+      return `- [ ] **${dimension}**：落实书面 SLA 可用性红线、P0/P1 故障响应时限与违约阶梯赔付上限`;
+    case "compliance_risk":
+      return `- [ ] **${dimension}**：审阅数据安全与保密附件（NDA / DPA），确认全量数据导出接口与退出过渡期`;
+    case "scalability_integration":
+      return `- [ ] **${dimension}**：锁定后续增购席位/算力阶梯单价，完成核心 OpenAPI / SSO 集成联调验证`;
+    case "policy_eligibility":
+      return `- [ ] **${dimension}**：复核分层准入客群名单与销售特批审批红线`;
+    case "policy_incentive":
+      return `- [ ] **${dimension}**：锁定阶梯折让封顶比例与多年期回款绑定条件`;
+    case "manufacturing_moq_lead":
+      return `- [ ] **${dimension}**：书面锁定首单最低起订门槛、封样交期节点与逾期阶梯赔付条款`;
+    case "manufacturing_quality":
+      return `- [ ] **${dimension}**：签字确认封样单与出厂抽检标准，明确不良品免费返工重做责任`;
+    case "packaging_eco":
+      return `- [ ] **${dimension}**：收齐有效期内环保包材认证证书复印件与防潮抗压实测报告`;
+    case "custom_domain":
+      return `- [ ] **${dimension}**：完成 PoC 量化实测验收并在合同附件中明确交付与兜底边界`;
+  }
+}
+
+function renderSideBySideComparisonTableLines(params: {
+  readonly plan: SideBySideComparisonPlan;
+  readonly metrics: readonly string[];
+  readonly goal: string;
+  readonly title: string;
+}): {
+  readonly headerLine: string;
+  readonly separatorLine: string;
+  readonly rowLines: readonly string[];
+  readonly recommendationLines: readonly string[];
+  readonly checklistLines: readonly string[];
+} {
+  const { plan, metrics, goal, title } = params;
+  const isPackagingContext = PACKAGING_OR_ECO_CERT_REGEX.test(
+    `${title} ${goal}`,
+  );
+  const optionHeaders = plan.options.map((o) =>
+    sanitizeMarkdownTableCellText(o.columnHeader),
+  );
+  const headerCells = ["评估维度", ...optionHeaders, "选型与风控建议"];
+  const headerLine = `| ${headerCells.join(" | ")} |`;
+  const separatorLine = `| ${headerCells.map(() => "---").join(" | ")} |`;
+
+  const checklistLines: string[] = [];
+  const rowLines = plan.dimensions.map((dimension, rowIdx) => {
+    const category = classifyComparisonDimension(
+      dimension,
+      isPackagingContext,
+      plan.isPhysicalContext,
+    );
+    checklistLines.push(buildComparisonChecklistItemText(dimension, category));
+    const safeDim = sanitizeMarkdownTableCellText(dimension);
+    const optionCells = plan.options.map((option, optIdx) =>
+      sanitizeMarkdownTableCellText(
+        buildComparisonOptionCellText({
+          dimension,
+          category,
+          option,
+          optionIdx: optIdx,
+          rowIdx,
+          isPhysicalContext: plan.isPhysicalContext,
+        }),
+      ),
+    );
+    const adviceCell = sanitizeMarkdownTableCellText(
+      buildComparisonAdviceCellText({
+        dimension,
+        category,
+        metrics,
+        isPhysicalContext: plan.isPhysicalContext,
+      }),
+    );
+    return `| **${safeDim}** | ${optionCells.join(" | ")} | ${adviceCell} |`;
+  });
+
+  const recommendationLines = plan.options.map((opt, idx) =>
+    buildOptionScenarioRecommendationLine(opt, idx),
+  );
+
+  return Object.freeze({
+    headerLine,
+    separatorLine,
+    rowLines: Object.freeze(rowLines),
+    recommendationLines: Object.freeze(recommendationLines),
+    checklistLines: Object.freeze(checklistLines),
+  });
 }
 
 function buildDomainResponsiveBuiltinDeliverable(params: {
@@ -414,12 +2156,13 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
     };
   }
 
+  const promptContext = `${params.title} ${params.goal}`.trim();
   const insights = extractPromptDomainInsights(params.goal, params.title);
   const { cleanTitle, genre, facets, metrics } = insights;
   const metricsBanner =
     metrics.length > 0
       ? metrics.map((m) => `\`${m}\``).join(" · ")
-      : "待填入具体量化批次/预算数值";
+      : "结合实际业务规模与书面约定口径核定";
 
   if (genre === "html_page") {
     const baseHtml = buildBuiltinDeliverableForPrompt(params);
@@ -460,7 +2203,7 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
 
   if (genre === "checklist") {
     const tableRows = facets.map((facet, idx) => {
-      const detail = buildFacetCheckDetail(facet, metrics);
+      const detail = buildFacetCheckDetail(facet, metrics, promptContext);
       return `| ${String(idx + 1)}. ${facet} | ${detail.checkQuestion} | ${detail.targetStandard} | ${detail.riskGuard} |`;
     });
     const checkLines = facets.map(
@@ -496,7 +2239,7 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
 
   if (genre === "outreach_email") {
     const bulletPoints = facets.map((facet) => {
-      const detail = buildFacetCheckDetail(facet, metrics);
+      const detail = buildFacetCheckDetail(facet, metrics, promptContext);
       return `- **${facet}**：${detail.targetStandard}`;
     });
     const content = [
@@ -518,7 +2261,7 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
       "| 关注事项 | 本次方案口径 | 备注与保障说明 |",
       "| --- | --- | --- |",
       ...facets.map((facet) => {
-        const detail = buildFacetCheckDetail(facet, metrics);
+        const detail = buildFacetCheckDetail(facet, metrics, promptContext);
         return `| ${facet} | ${detail.targetStandard} | ${detail.riskGuard} |`;
       }),
       "",
@@ -560,7 +2303,7 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
       "",
       "## 三、核心业务板块与竞争壁垒",
       ...facets.map((facet, idx) => {
-        const detail = buildFacetCheckDetail(facet, metrics);
+        const detail = buildFacetCheckDetail(facet, metrics, promptContext);
         return `${String(idx + 1)}. **${facet}**：${detail.targetStandard}；同时重点落实：${detail.riskGuard}。`;
       }),
       "",
@@ -577,28 +2320,46 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
   }
 
   if (genre === "quote_comparison") {
+    const plan = buildSideBySideComparisonPlan({
+      goal: params.goal,
+      title: params.title,
+      insights,
+    });
+    const rendered = renderSideBySideComparisonTableLines({
+      plan,
+      metrics,
+      goal: params.goal,
+      title: params.title,
+    });
+    const optionSummaryLabel = plan.options
+      .map((o) => o.columnHeader)
+      .join(" vs ");
+    const backgroundQuote =
+      metrics.length > 0
+        ? `> **评估背景**：${params.goal}（核心量化基准：${metricsBanner}）`
+        : `> **评估背景**：${params.goal}`;
     const content = [
       `# ${cleanTitle}`,
       "",
-      `> **核算背景**：${params.goal}（关键基准：${metricsBanner}）`,
+      backgroundQuote,
       "",
-      "## 一、多维度方案与报价对比表",
-      "| 评估维度 | 标准基础方案 | 进阶优选方案 | 核查与风控要点 |",
-      "| --- | --- | --- | --- |",
-      ...facets.map((facet) => {
-        const detail = buildFacetCheckDetail(facet, metrics);
-        return `| **${facet}** | 满足基础合规与常规排期 | ${detail.targetStandard} | ${detail.riskGuard} |`;
-      }),
+      "## 一、多方案横向选型对比表",
+      rendered.headerLine,
+      rendered.separatorLine,
+      ...rendered.rowLines,
       "",
-      "## 二、选型建议与拍板清单",
-      ...facets.map((facet) => `- [ ] 核实「${facet}」最终书面报价与边界说明`),
+      "## 二、分场景选型决策建议",
+      ...rendered.recommendationLines,
+      "",
+      "## 三、签约前拍板核查清单",
+      ...rendered.checklistLines,
       "",
     ].join("\n");
     return {
       filename: "comparison-table.md",
       language: "markdown",
       content,
-      summary: `由 ${params.botDisplayName} 整理的多维对比评估表`,
+      summary: `由 ${params.botDisplayName} 整理的横向方案对比评估表（${optionSummaryLabel}）`,
     };
   }
 
@@ -615,7 +2376,7 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
     "| 模块事项 | 具体落地要点 | 验收标准与风险防范 |",
     "| --- | --- | --- |",
     ...facets.map((facet) => {
-      const detail = buildFacetCheckDetail(facet, metrics);
+      const detail = buildFacetCheckDetail(facet, metrics, promptContext);
       return `| **${facet}** | ${detail.checkQuestion} | ${detail.targetStandard} |`;
     }),
     "",
@@ -631,13 +2392,438 @@ function buildDomainResponsiveBuiltinDeliverable(params: {
   };
 }
 
-function hasExplicitReplacementDirective(instruction: string): boolean {
+type ParsedMarkdownEditIntent =
+  | {
+      readonly kind: "replace_exact";
+      readonly replacementText: string;
+      readonly summaryNote: string;
+    }
+  | {
+      readonly kind: "replace_from_to";
+      readonly fromPhrase: string;
+      readonly replacementText: string;
+      readonly summaryNote: string;
+    }
+  | {
+      readonly kind: "rewrite";
+      readonly replacementText: string;
+      readonly summaryNote: string;
+      readonly targetColumnHint?: string;
+    }
+  | {
+      readonly kind: "supplement";
+      readonly cleanProse: string;
+      readonly summaryNote: string;
+    };
+
+function unwrapMatchingOuterQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith("「") && trimmed.endsWith("」")) ||
+    (trimmed.startsWith("『") && trimmed.endsWith("』")) ||
+    (trimmed.startsWith("“") && trimmed.endsWith("”")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function sanitizeSummaryNoteWithoutUglyDirective(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:请|麻烦|帮我)?\s*(?:把|将)?\s*(?:这里|此处|本段|本行|这一行|该行|本句)?\s*(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成)[：:\s]*/u, "")
+    .replace(/[；;\s]*改为[：:\s]*/gu, " → ")
+    .replace(/[。；;\s]+$/u, "")
+    .trim();
+}
+
+function replaceFirstLiteral(
+  source: string,
+  target: string,
+  replacement: string,
+): string {
+  if (target.length === 0) {
+    return source;
+  }
+  const idx = source.indexOf(target);
+  if (idx === -1) {
+    return source;
+  }
+  return `${source.slice(0, idx)}${replacement}${source.slice(idx + target.length)}`;
+}
+
+function parseCleanMarkdownEditIntent(instruction: string): ParsedMarkdownEditIntent {
   const trimmed = instruction.trim();
-  return (
-    /(?:改为|改成|替换为|修改为|换成|更新为)[：:\s]*[「“"'][\s\S]+?[」”"']/u.test(
+
+  // 1. "把 X 改为 Y" / "将 X 调整为 Y" / "针对「X」改为 Y" (evaluated BEFORE quotedMatch so `把「A」改为「B」` keeps `fromPhrase: "A"`!)
+  const fromToMatch =
+    /^(?:请|麻烦|帮我)?\s*(?:把|将|针对)\s*([^，,。；;\n]{1,48}?)\s*(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成)[：:\s]*(.+)$/u.exec(
       trimmed,
-    ) || /^(?:改为|改成|替换为|修改为)[：:\s]+(\S[\s\S]*)$/u.test(trimmed)
+    );
+  if (fromToMatch?.[1] && fromToMatch[2]) {
+    const rawFrom = unwrapMatchingOuterQuotes(fromToMatch[1]);
+    const rawTo = unwrapMatchingOuterQuotes(
+      fromToMatch[2].trim().replace(/[。；;\s]+$/u, ""),
+    );
+    const isMetaTargetReference =
+      /^(?:这里|此处|本段|这一段|本行|这一行|该行|本句|这句话|该项|本条|这一条|本单元格|该单元格)(?:的.+)?$/u.test(
+        rawFrom,
+      );
+    if (isMetaTargetReference) {
+      return {
+        kind: "rewrite",
+        replacementText: rawTo,
+        summaryNote: rawTo,
+      };
+    }
+    return {
+      kind: "replace_from_to",
+      fromPhrase: rawFrom,
+      replacementText: rawTo,
+      summaryNote: `${rawFrom} → ${rawTo}`,
+    };
+  }
+
+  // 2. Quoted explicit replacement: 改为「...」 / 替换为 "..." / 更新为“...”
+  const quotedMatch =
+    /(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成|变成|replace\s+with|change\s+to)\s*[：:]?\s*[「『“"']([^」』”"']+)[」』”"']/iu.exec(
+      trimmed,
+    );
+  if (quotedMatch?.[1]) {
+    const rep = quotedMatch[1].trim();
+    return {
+      kind: "replace_exact",
+      replacementText: rep,
+      summaryNote: rep,
+    };
+  }
+
+  // 3. Direct or prefixed unquoted rewrite: "改为：Y" / "此处改为 Y" / "方案 A 调整为 Y"
+  const rewriteMatch =
+    /^(?:请|麻烦|帮我|直接|统一)?\s*(?:这里|此处|本段|这一段|本行|这一行|该行|本句|这句话|该项)?\s*([^，,。；;\n]{0,18}?)\s*(?:改为|改成|替换为|修改为|更新为|调整为|重写为|换成)[：:\s]+(\S[\s\S]*)$/u.exec(
+      trimmed,
+    );
+  if (rewriteMatch?.[2]) {
+    const rawColHint = unwrapMatchingOuterQuotes(
+      (rewriteMatch[1] ?? "").replace(/^(?:的|中|里)\s*/u, "").trim(),
+    );
+    const rep = unwrapMatchingOuterQuotes(
+      rewriteMatch[2].trim().replace(/[。；;\s]+$/u, ""),
+    );
+    return {
+      kind: "rewrite",
+      replacementText: rep,
+      summaryNote: rep,
+      ...(rawColHint.length > 0 ? { targetColumnHint: rawColHint } : {}),
+    };
+  }
+
+  // 4. Natural-language supplement / refinement (strip imperative filler so prose reads natively)
+  const cleanProse = unwrapMatchingOuterQuotes(
+    trimmed
+      .replace(
+        /^(?:请|麻烦|帮我|需要)?\s*(?:在?(?:这里|此处|本段|本行|这一行|该项))?\s*(?:补充(?:说明|一段|一条|注明)?|增加(?:一条|一段)?|加上|添加|附上|注明|明确(?:说明|写明)?|强调)[：:\s]*/u,
+        "",
+      )
+      .replace(/[。；;\s]+$/u, "")
+      .trim(),
   );
+  const effectiveProse =
+    cleanProse.length >= 2
+      ? cleanProse
+      : trimmed.replace(/[。；;\s]+$/u, "").trim();
+
+  return {
+    kind: "supplement",
+    cleanProse: effectiveProse,
+    summaryNote: sanitizeSummaryNoteWithoutUglyDirective(trimmed) || effectiveProse,
+  };
+}
+
+function normalizeForTableExcerptMatch(text: string): string {
+  return text
+    .replace(/\|/g, " ")
+    .replace(/[*_`~]/g, "")
+    .replace(/^\s*(?:[-*]\s+(?:\[[ xX]\]\s+)?|\d+[.、)]\s+|#{1,6}\s+)/u, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function matchesTableColumnHeaderCue(
+  headerCell: string,
+  colCue: string,
+): boolean {
+  const normHeader = normalizeForTableExcerptMatch(headerCell);
+  const normCue = normalizeForTableExcerptMatch(colCue);
+  if (normCue.length === 0 || normHeader.length === 0) {
+    return false;
+  }
+  if (normHeader === normCue || headerCell.includes(colCue)) {
+    return true;
+  }
+  const compactHeader = normHeader.replace(/[\s：:·\-—()（）[\]【】]/gu, "");
+  const compactCue = normCue.replace(/[\s：:·\-—()（）[\]【】]/gu, "");
+  if (
+    compactCue.length >= 2 &&
+    !/^(?:方案|候选方案|选项|模式)$/u.test(compactCue) &&
+    compactHeader.includes(compactCue)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isMarkdownTableSeparatorLine(line: string): boolean {
+  const t = line.trim();
+  return /^\|[\s\-:|]+\|$/.test(t) && t.includes("-");
+}
+
+function isMarkdownTableContentRowLine(line: string): boolean {
+  const t = line.trim();
+  return /^\|.*\|$/.test(t) && !isMarkdownTableSeparatorLine(t);
+}
+
+function parseMarkdownTableRowCells(rowLine: string): string[] | null {
+  const t = rowLine.trim();
+  if (!isMarkdownTableContentRowLine(t)) {
+    return null;
+  }
+  const inner = t.slice(1, -1);
+  return inner.split(/(?<!\\)\|/g).map((c) => c.trim());
+}
+
+function sanitizeMarkdownTableCellText(rawCell: string): string {
+  return rawCell
+    .replace(/\r?\n+/g, " ")
+    .replace(/(?<!\\)\|/g, "／")
+    .trim();
+}
+
+function isTableHeaderRowAt(lines: readonly string[], idx: number): boolean {
+  return (
+    idx >= 0 &&
+    idx + 1 < lines.length &&
+    isMarkdownTableContentRowLine(lines[idx] ?? "") &&
+    isMarkdownTableSeparatorLine(lines[idx + 1] ?? "")
+  );
+}
+
+function findEnclosingTableHeaderCells(
+  lines: readonly string[],
+  rowIdx: number,
+): readonly string[] | null {
+  for (let i = rowIdx; i >= 0; i -= 1) {
+    const line = lines[i] ?? "";
+    if (!/^\|.*\|$/.test(line.trim())) {
+      break;
+    }
+    if (isTableHeaderRowAt(lines, i)) {
+      return parseMarkdownTableRowCells(line);
+    }
+  }
+  return null;
+}
+
+function ensureCleanSentenceEnding(text: string, omitPeriod = false): string {
+  const stripped = text.trim().replace(/[。；;，,\s]+$/u, "");
+  if (stripped.length === 0) {
+    return "";
+  }
+  if (omitPeriod || /[！!？?）)】\]"`']$/u.test(stripped)) {
+    return stripped;
+  }
+  return `${stripped}。`;
+}
+
+function locateMarkdownTargetLines(
+  lines: readonly string[],
+  ann: ArtifactAnnotationItem,
+): { readonly startIdx: number; readonly endIdx: number } | null {
+  const cleanExcerpt = ann.excerpt.trim();
+  const hasMeaningfulExcerpt =
+    cleanExcerpt.length > 0 && cleanExcerpt !== ann.artifact_filename;
+  const normExcerpt = hasMeaningfulExcerpt
+    ? normalizeForTableExcerptMatch(cleanExcerpt)
+    : "";
+  const prefersTableRow =
+    ann.anchor_kind === "table_cells" ||
+    /^\|.*\|$/.test(cleanExcerpt) ||
+    cleanExcerpt.includes("\t");
+
+  const isEligibleLine = (line: string): boolean => {
+    const t = line.trim();
+    return (
+      t.length > 0 &&
+      !isMarkdownTableSeparatorLine(t) &&
+      !t.startsWith("> **v")
+    );
+  };
+
+  const lineMatchesExcerpt = (line: string): boolean => {
+    if (!isEligibleLine(line)) {
+      return false;
+    }
+    if (line.includes(cleanExcerpt)) {
+      return true;
+    }
+    return (
+      normExcerpt.length >= 3 &&
+      normalizeForTableExcerptMatch(line).includes(normExcerpt)
+    );
+  };
+
+  // 1. Explicit line_start / line_range anchor (verify excerpt nearby before falling back to full-document search)
+  if (ann.line_start !== undefined && ann.line_start >= 1 && lines.length > 0) {
+    const clampedStart = Math.max(0, Math.min(lines.length - 1, ann.line_start - 1));
+    const clampedEnd = Math.max(
+      clampedStart,
+      Math.min(lines.length - 1, (ann.line_end ?? ann.line_start) - 1),
+    );
+    if (!hasMeaningfulExcerpt) {
+      return { startIdx: clampedStart, endIdx: clampedEnd };
+    }
+    const sliceLines = lines.slice(clampedStart, clampedEnd + 1);
+    const sliceText = sliceLines.join("\n");
+    const sliceMatchesType =
+      !prefersTableRow ||
+      sliceLines.some((l) => isMarkdownTableContentRowLine(l));
+    if (
+      sliceMatchesType &&
+      (sliceText.includes(cleanExcerpt) ||
+        (normExcerpt.length >= 2 &&
+          normalizeForTableExcerptMatch(sliceText).includes(normExcerpt)))
+    ) {
+      return { startIdx: clampedStart, endIdx: clampedEnd };
+    }
+    // Search nearby (+/- 8 lines) if an earlier annotation shifted line numbers
+    for (let delta = 1; delta <= 8; delta += 1) {
+      for (const candidate of [clampedStart - delta, clampedStart + delta]) {
+        if (candidate < 0 || candidate >= lines.length) {
+          continue;
+        }
+        const candLine = lines[candidate] ?? "";
+        if (prefersTableRow && !isMarkdownTableContentRowLine(candLine)) {
+          continue;
+        }
+        if (lineMatchesExcerpt(candLine)) {
+          return { startIdx: candidate, endIdx: candidate };
+        }
+      }
+    }
+  }
+
+  if (!hasMeaningfulExcerpt) {
+    return null;
+  }
+
+  // 2. Exact full-line match (highest specificity — avoids touching unrelated substring occurrences!)
+  const exactFullLineIdx = lines.findIndex(
+    (l) =>
+      isEligibleLine(l) &&
+      (!prefersTableRow || isMarkdownTableContentRowLine(l)) &&
+      (l.trim() === cleanExcerpt ||
+        (normExcerpt.length >= 3 &&
+          normalizeForTableExcerptMatch(l) === normExcerpt)),
+  );
+  if (exactFullLineIdx >= 0) {
+    return { startIdx: exactFullLineIdx, endIdx: exactFullLineIdx };
+  }
+
+  // 3. Table-cell & table-row boundary-aware matching (preferring data rows over table header row!)
+  const findBestTableRowMatch = (requireExactCell: boolean): number => {
+    let headerFallbackIdx = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      const l = lines[i] ?? "";
+      const cells = parseMarkdownTableRowCells(l);
+      if (!cells) continue;
+      const isMatch = requireExactCell
+        ? cells.some(
+            (c) =>
+              c === cleanExcerpt ||
+              (normExcerpt.length >= 1 &&
+                normalizeForTableExcerptMatch(c) === normExcerpt),
+          )
+        : l.includes(cleanExcerpt) ||
+          (normExcerpt.length >= 2 &&
+            normalizeForTableExcerptMatch(l).includes(normExcerpt));
+      if (isMatch) {
+        if (!isTableHeaderRowAt(lines, i)) {
+          return i;
+        }
+        if (headerFallbackIdx === -1) {
+          headerFallbackIdx = i;
+        }
+      }
+    }
+    return headerFallbackIdx;
+  };
+
+  if (prefersTableRow) {
+    const exactCellRowIdx = findBestTableRowMatch(true);
+    if (exactCellRowIdx >= 0) {
+      return { startIdx: exactCellRowIdx, endIdx: exactCellRowIdx };
+    }
+    const tableSubRowIdx = findBestTableRowMatch(false);
+    if (tableSubRowIdx >= 0) {
+      return { startIdx: tableSubRowIdx, endIdx: tableSubRowIdx };
+    }
+  }
+
+  // Exact single-cell match on a table data row also takes precedence over loose prose substring matches
+  const exactDataCellIdx = findBestTableRowMatch(true);
+  if (exactDataCellIdx >= 0 && !isTableHeaderRowAt(lines, exactDataCellIdx)) {
+    return { startIdx: exactDataCellIdx, endIdx: exactDataCellIdx };
+  }
+
+  // 4. Structured table row / checklist / bullet / numbered item containing exact or normalized excerpt
+  const structuredIdx = lines.findIndex((l) => {
+    const t = l.trim();
+    return (
+      isEligibleLine(l) &&
+      (isMarkdownTableContentRowLine(t) ||
+        /^[-*]\s+/.test(t) ||
+        /^\d+[.、)]\s+/.test(t)) &&
+      l.includes(cleanExcerpt)
+    );
+  });
+  if (structuredIdx >= 0) {
+    return { startIdx: structuredIdx, endIdx: structuredIdx };
+  }
+
+  // 5. Exact single-line substring match anywhere in prose
+  const exactLineIdx = lines.findIndex(
+    (l) => isEligibleLine(l) && l.includes(cleanExcerpt),
+  );
+  if (exactLineIdx >= 0) {
+    return { startIdx: exactLineIdx, endIdx: exactLineIdx };
+  }
+
+  // 6. Normalized Markdown match (e.g. DOM selection across `**bold**` checklist/table/prose text)
+  if (normExcerpt.length >= 3) {
+    const normIdx = lines.findIndex(
+      (l) =>
+        isEligibleLine(l) &&
+        normalizeForTableExcerptMatch(l).includes(normExcerpt),
+    );
+    if (normIdx >= 0) {
+      return { startIdx: normIdx, endIdx: normIdx };
+    }
+  }
+
+  // If caller provided an explicit line range even though excerpt changed earlier, honor the explicit line anchor
+  if (ann.line_start !== undefined && ann.line_start >= 1 && lines.length > 0) {
+    const clampedStart = Math.max(0, Math.min(lines.length - 1, ann.line_start - 1));
+    const clampedEnd = Math.max(
+      clampedStart,
+      Math.min(lines.length - 1, (ann.line_end ?? ann.line_start) - 1),
+    );
+    return { startIdx: clampedStart, endIdx: clampedEnd };
+  }
+
+  return null;
 }
 
 function sha256Hex(text: string): string {
@@ -703,73 +2889,513 @@ function buildCleanUnifiedDiff(
   ].join("\n");
 }
 
-function applyCleanNaturalLanguageAnnotationToContent(
+function rewriteMarkdownTableRowInPlace(
+  rowLine: string,
+  excerpt: string,
+  intent: ParsedMarkdownEditIntent,
+  headerCells: readonly string[] | null = null,
+): string {
+  const cells = parseMarkdownTableRowCells(rowLine);
+  if (!cells || cells.length < 2) {
+    return rowLine;
+  }
+  const expectedColCount = cells.length;
+
+  // If replacementText itself is a Markdown table row, enforce identical column/pipe count!
+  if (
+    (intent.kind === "replace_exact" || intent.kind === "rewrite") &&
+    isMarkdownTableContentRowLine(intent.replacementText)
+  ) {
+    const repCells = parseMarkdownTableRowCells(intent.replacementText);
+    if (repCells && repCells.length > 0) {
+      const normalizedCells: string[] = [];
+      for (let i = 0; i < expectedColCount; i += 1) {
+        if (i === expectedColCount - 1 && repCells.length > expectedColCount) {
+          normalizedCells.push(
+            sanitizeMarkdownTableCellText(repCells.slice(i).join(" ／ ")),
+          );
+        } else {
+          normalizedCells.push(
+            sanitizeMarkdownTableCellText(repCells[i] ?? cells[i] ?? ""),
+          );
+        }
+      }
+      return `| ${normalizedCells.join(" | ")} |`;
+    }
+  }
+
+  if (intent.kind === "replace_from_to") {
+    const safeRep = sanitizeMarkdownTableCellText(intent.replacementText);
+    const exactCellIdx = cells.findIndex(
+      (c) =>
+        c === intent.fromPhrase ||
+        normalizeForTableExcerptMatch(c) ===
+          normalizeForTableExcerptMatch(intent.fromPhrase),
+    );
+    const hitCellIdx =
+      exactCellIdx >= 0
+        ? exactCellIdx
+        : cells.findIndex((c) => c.includes(intent.fromPhrase));
+    if (hitCellIdx >= 0) {
+      const prevCell = cells[hitCellIdx] ?? "";
+      cells[hitCellIdx] = prevCell.includes(intent.fromPhrase)
+        ? replaceFirstLiteral(prevCell, intent.fromPhrase, safeRep)
+        : safeRep;
+      return `| ${cells.join(" | ")} |`;
+    }
+    // Check if `fromPhrase` refers to a table column header name (e.g. "把转化率改为 6.1%", "把方案A改为 ...", or "把自然搜索的转化率改为 6.1%")
+    if (headerCells && headerCells.length === expectedColCount) {
+      const colSuffix = intent.fromPhrase.includes("的")
+        ? (intent.fromPhrase.split("的").pop()?.trim() ?? intent.fromPhrase)
+        : intent.fromPhrase;
+      if (colSuffix.trim().length >= 1) {
+        const headerColIdx = headerCells.findIndex((hc) =>
+          matchesTableColumnHeaderCue(hc, colSuffix),
+        );
+        if (headerColIdx >= 0) {
+          cells[headerColIdx] = safeRep;
+          return `| ${cells.join(" | ")} |`;
+        }
+      }
+    }
+  }
+
+  const rawTrimmedExcerpt = excerpt.trim();
+  const singlePipeWrappedCells = rawTrimmedExcerpt.includes("|")
+    ? parseMarkdownTableRowCells(rawTrimmedExcerpt)
+    : null;
+  const cleanExcerpt =
+    singlePipeWrappedCells && singlePipeWrappedCells.length === 1
+      ? (singlePipeWrappedCells[0] ?? "")
+      : rawTrimmedExcerpt;
+  const normExcerpt = normalizeForTableExcerptMatch(cleanExcerpt);
+  const exactMatchedCellIdx =
+    cleanExcerpt.length > 0 && !cleanExcerpt.includes("|")
+      ? cells.findIndex(
+          (c) =>
+            c === cleanExcerpt ||
+            (normExcerpt.length >= 1 &&
+              normalizeForTableExcerptMatch(c) === normExcerpt),
+        )
+      : -1;
+  const matchedCellIdx =
+    exactMatchedCellIdx >= 0
+      ? exactMatchedCellIdx
+      : cleanExcerpt.length > 0 && !cleanExcerpt.includes("|")
+        ? cells.findIndex(
+            (c) =>
+              c.includes(cleanExcerpt) ||
+              (normExcerpt.length >= 2 &&
+                normalizeForTableExcerptMatch(c).includes(normExcerpt)),
+          )
+        : -1;
+
+  if (
+    intent.kind === "replace_exact" ||
+    intent.kind === "rewrite" ||
+    intent.kind === "replace_from_to"
+  ) {
+    const newVal = sanitizeMarkdownTableCellText(intent.replacementText);
+    const hintedHeaderIdx =
+      intent.kind === "rewrite" &&
+      intent.targetColumnHint &&
+      headerCells &&
+      headerCells.length === expectedColCount
+        ? headerCells.findIndex((hc) =>
+            matchesTableColumnHeaderCue(hc, intent.targetColumnHint ?? ""),
+          )
+        : -1;
+    const canEditMatchedCell =
+      matchedCellIdx > 0 ||
+      (matchedCellIdx === 0 &&
+        (intent.kind === "replace_exact" || exactMatchedCellIdx === 0));
+    if (hintedHeaderIdx >= 0 && matchedCellIdx <= 0) {
+      cells[hintedHeaderIdx] = newVal;
+    } else if (canEditMatchedCell) {
+      const cellVal = cells[matchedCellIdx] ?? "";
+      cells[matchedCellIdx] =
+        cleanExcerpt.length > 0 &&
+        cellVal.includes(cleanExcerpt) &&
+        cellVal !== cleanExcerpt &&
+        (intent.kind === "replace_exact" ||
+          /^\*\*[^*]+\*\*$/.test(cellVal.trim()))
+          ? replaceFirstLiteral(cellVal, cleanExcerpt, newVal)
+          : newVal;
+    } else {
+      // Rewrite primary target/standard cell rather than splicing onto row end
+      const primaryColIdx =
+        cells.length >= 3 ? Math.min(2, cells.length - 1) : 1;
+      cells[primaryColIdx] = newVal;
+    }
+    return `| ${cells.join(" | ")} |`;
+  }
+
+  // `supplement`: choose risk-guard cell if risk/penalty-related, else matched content cell or target standard cell
+  const prose = sanitizeMarkdownTableCellText(intent.cleanProse);
+  const isRiskOrContractNote = /(?:风险|违约|赔付|兜底|合同|罚款|退换|保证金)/u.test(
+    prose,
+  );
+  const targetIdx = isRiskOrContractNote
+    ? cells.length - 1
+    : matchedCellIdx > 0
+      ? matchedCellIdx
+      : cells.length >= 3
+        ? Math.min(2, cells.length - 1)
+        : cells.length - 1;
+  const prevCell = (cells[targetIdx] ?? "").replace(/[。；;\s]+$/u, "");
+  cells[targetIdx] =
+    prevCell.length === 0 || prevCell === "待确认"
+      ? prose
+      : prevCell.includes(prose)
+        ? prevCell
+        : `${prevCell}（${prose}）`;
+  return `| ${cells.join(" | ")} |`;
+}
+
+function applyCleanMarkdownAnnotationInPlace(
   content: string,
   ann: ArtifactAnnotationItem,
   nextRevision: number,
-): string {
-  const cleanInst = ann.instruction.trim().replace(/[。；;\s]+$/u, "");
-  if (cleanInst.length === 0) {
-    return content;
+): {
+  readonly updatedContent: string;
+  readonly summaryEntry: string;
+  readonly patchedInPlace: boolean;
+} {
+  const rawInst = ann.instruction.trim();
+  if (rawInst.length === 0) {
+    return { updatedContent: content, summaryEntry: "", patchedInPlace: false };
   }
-  if (!ann.excerpt || !content.includes(ann.excerpt)) {
-    return `${content.trimEnd()}\n\n> **v${String(nextRevision)} 修订补充（针对「${ann.excerpt || "重点条款"}」）**：${cleanInst}。\n`;
+  const intent = parseCleanMarkdownEditIntent(rawInst);
+  const shortTargetLabel = truncateTitleAtCleanBoundary(
+    ann.excerpt && ann.excerpt !== ann.artifact_filename
+      ? ann.excerpt.replace(/\|/g, " ").replace(/[*#>`]/g, "")
+      : ann.line_start !== undefined
+        ? `第 ${String(ann.line_start)} 行`
+        : "重点条款",
+    18,
+  );
+  const summaryEntry = `针对「${shortTargetLabel || "重点条款"}」：${intent.summaryNote}`;
+
+  // Fast exact multi-line quote replacement when excerpt spans multiple lines
+  if (
+    ann.excerpt.includes("\n") &&
+    content.includes(ann.excerpt) &&
+    (intent.kind === "replace_exact" || intent.kind === "rewrite")
+  ) {
+    return {
+      updatedContent: replaceFirstLiteral(
+        content,
+        ann.excerpt,
+        intent.replacementText,
+      ),
+      summaryEntry,
+      patchedInPlace: true,
+    };
   }
 
   const lines = content.split("\n");
-  // Prefer structured table row / checklist / bullet line containing `ann.excerpt` over intro summary paragraph
-  let lineIdx = lines.findIndex((l) => {
-    const t = l.trim();
-    return (
-      !t.startsWith("| ---") &&
-      (/^\|.*\|$/.test(t) || /^[-*]\s+/.test(t) || /^\d+\.\s+/.test(t)) &&
-      l.includes(ann.excerpt)
-    );
-  });
-  if (lineIdx < 0) {
-    lineIdx = lines.findIndex((l) => l.includes(ann.excerpt));
-  }
-  if (lineIdx < 0) {
-    return `${content.trimEnd()}\n\n> **v${String(nextRevision)} 修订补充**：${cleanInst}。\n`;
+  const located = locateMarkdownTargetLines(lines, ann);
+  if (!located) {
+    // Clean body supplement ONLY when target excerpt is no longer present anywhere in the document
+    const bodyText =
+      intent.kind === "supplement"
+        ? intent.cleanProse
+        : intent.replacementText;
+    return {
+      updatedContent: `${content.trimEnd()}\n\n- **v${String(nextRevision)} 补充修订（${shortTargetLabel || "重点条款"}）**：${ensureCleanSentenceEnding(bodyText)}`,
+      summaryEntry,
+      patchedInPlace: false,
+    };
   }
 
-  const fullLine = lines[lineIdx] ?? "";
+  const { startIdx, endIdx } = located;
+
+  // Multi-line range (`line_range` spanning > 1 lines)
+  if (endIdx > startIdx) {
+    const sliceText = lines.slice(startIdx, endIdx + 1).join("\n");
+    let nextSlice: string;
+    if (
+      intent.kind === "replace_exact" &&
+      ann.excerpt &&
+      sliceText.includes(ann.excerpt)
+    ) {
+      nextSlice = replaceFirstLiteral(
+        sliceText,
+        ann.excerpt,
+        intent.replacementText,
+      );
+    } else if (
+      intent.kind === "replace_from_to" &&
+      sliceText.includes(intent.fromPhrase)
+    ) {
+      nextSlice = replaceFirstLiteral(
+        sliceText,
+        intent.fromPhrase,
+        intent.replacementText,
+      );
+    } else if (
+      intent.kind === "replace_exact" ||
+      intent.kind === "rewrite" ||
+      intent.kind === "replace_from_to"
+    ) {
+      nextSlice = ensureCleanSentenceEnding(intent.replacementText);
+    } else {
+      nextSlice = `${sliceText.trimEnd()}\n- ${ensureCleanSentenceEnding(intent.cleanProse)}`;
+    }
+    const updatedLines = [
+      ...lines.slice(0, startIdx),
+      ...nextSlice.split("\n"),
+      ...lines.slice(endIdx + 1),
+    ];
+    return {
+      updatedContent: updatedLines.join("\n"),
+      summaryEntry,
+      patchedInPlace: true,
+    };
+  }
+
+  const fullLine = lines[startIdx] ?? "";
   const trimmedLine = fullLine.trim();
 
-  // Case A: Markdown table row -> append clean clause inside last cell (zero mid-word splice!)
-  if (/^\|.*\|$/.test(trimmedLine) && !/^\|\s*[-:]+/.test(trimmedLine)) {
-    const cells = trimmedLine
-      .slice(1, -1)
-      .split("|")
-      .map((c) => c.trim());
-    if (cells.length >= 2) {
-      const lastIdx = cells.length - 1;
-      const prevCell = cells[lastIdx] ?? "";
-      cells[lastIdx] =
-        prevCell.length > 0 && prevCell !== "待确认"
-          ? `${prevCell}；${cleanInst}`
-          : cleanInst;
-      lines[lineIdx] = `| ${cells.join(" | ")} |`;
+  // Case A: Markdown table row -> cleanly rewrite cell/row in-place while preserving exact pipe count!
+  if (isMarkdownTableContentRowLine(trimmedLine)) {
+    const headerCells = findEnclosingTableHeaderCells(lines, startIdx);
+    lines[startIdx] = rewriteMarkdownTableRowInPlace(
+      fullLine,
+      ann.excerpt,
+      intent,
+      headerCells,
+    );
+    return {
+      updatedContent: lines.join("\n"),
+      summaryEntry,
+      patchedInPlace: true,
+    };
+  }
+
+  // Case B: Heading line -> rewrite heading title or insert clean callout beneath it
+  const headingMatch = /^(#{1,6}\s+)(.+)$/.exec(trimmedLine);
+  if (headingMatch?.[1] && headingMatch[2]) {
+    if (intent.kind === "replace_exact" || intent.kind === "rewrite") {
+      lines[startIdx] = `${headingMatch[1]}${intent.replacementText.replace(/^#{1,6}\s+/, "").trim()}`;
+    } else if (
+      intent.kind === "replace_from_to" &&
+      headingMatch[2].includes(intent.fromPhrase)
+    ) {
+      lines[startIdx] = `${headingMatch[1]}${replaceFirstLiteral(headingMatch[2], intent.fromPhrase, intent.replacementText)}`;
+    } else {
+      lines.splice(
+        startIdx + 1,
+        0,
+        "",
+        `> ${ensureCleanSentenceEnding(intent.kind === "supplement" ? intent.cleanProse : intent.replacementText)}`,
+      );
+    }
+    return {
+      updatedContent: lines.join("\n"),
+      summaryEntry,
+      patchedInPlace: true,
+    };
+  }
+
+  // Case C: Checklist / Bullet / Numbered list item -> preserve list marker & bold label, rewrite body cleanly!
+  const listMatch =
+    /^(\s*(?:[-*]\s+(?:\[[ xX]\]\s+)?|\d+[.、)]\s+))(\*\*[^*]+\*\*\s*[：:]\s*)?([\s\S]*)$/.exec(
+      fullLine,
+    );
+  if (listMatch?.[1]) {
+    const markerPrefix = listMatch[1];
+    const boldLabelPrefix = listMatch[2] ?? "";
+    const itemBody = (listMatch[3] ?? "").trim();
+    const isChecklist = /\[[ xX]\]/.test(markerPrefix);
+
+    if (
+      intent.kind === "replace_exact" &&
+      ann.excerpt &&
+      fullLine.includes(ann.excerpt)
+    ) {
+      lines[startIdx] = replaceFirstLiteral(
+        fullLine,
+        ann.excerpt,
+        intent.replacementText,
+      );
+    } else if (
+      intent.kind === "replace_from_to" &&
+      fullLine.includes(intent.fromPhrase)
+    ) {
+      lines[startIdx] = replaceFirstLiteral(
+        fullLine,
+        intent.fromPhrase,
+        intent.replacementText,
+      );
+    } else if (
+      intent.kind === "replace_exact" ||
+      intent.kind === "rewrite" ||
+      intent.kind === "replace_from_to"
+    ) {
+      lines[startIdx] =
+        `${markerPrefix}${boldLabelPrefix}${ensureCleanSentenceEnding(intent.replacementText, isChecklist)}`;
+    } else {
+      const cleanBody = itemBody.replace(/[。；;，,\s]+$/u, "");
+      const combinedBody =
+        cleanBody.length > 0
+          ? cleanBody.includes(intent.cleanProse)
+            ? cleanBody
+            : `${cleanBody}，${intent.cleanProse}`
+          : intent.cleanProse;
+      lines[startIdx] =
+        `${markerPrefix}${boldLabelPrefix}${ensureCleanSentenceEnding(combinedBody, isChecklist)}`;
+    }
+    return {
+      updatedContent: lines.join("\n"),
+      summaryEntry,
+      patchedInPlace: true,
+    };
+  }
+
+  // Case D: Regular prose paragraph line -> cleanly replace target substring or rewrite sentence in place
+  if (
+    intent.kind === "replace_exact" &&
+    ann.excerpt &&
+    fullLine.includes(ann.excerpt)
+  ) {
+    lines[startIdx] = replaceFirstLiteral(
+      fullLine,
+      ann.excerpt,
+      intent.replacementText,
+    );
+  } else if (
+    intent.kind === "replace_from_to" &&
+    fullLine.includes(intent.fromPhrase)
+  ) {
+    lines[startIdx] = replaceFirstLiteral(
+      fullLine,
+      intent.fromPhrase,
+      intent.replacementText,
+    );
+  } else if (
+    intent.kind === "replace_exact" ||
+    intent.kind === "rewrite" ||
+    intent.kind === "replace_from_to"
+  ) {
+    const leadingIndent = /^\s*/.exec(fullLine)?.[0] ?? "";
+    lines[startIdx] = `${leadingIndent}${ensureCleanSentenceEnding(intent.replacementText)}`;
+  } else {
+    const cleanParagraph = fullLine.replace(/[。；;\s]+$/u, "");
+    lines[startIdx] = cleanParagraph.includes(intent.cleanProse)
+      ? `${cleanParagraph}。`
+      : `${cleanParagraph}。${ensureCleanSentenceEnding(intent.cleanProse)}`;
+  }
+
+  return {
+    updatedContent: lines.join("\n"),
+    summaryEntry,
+    patchedInPlace: true,
+  };
+}
+
+function applyUnannotatedFeedbackToMarkdownInPlace(
+  content: string,
+  cleanFeedback: string,
+  nextRevision: number,
+): string {
+  const intent = parseCleanMarkdownEditIntent(cleanFeedback);
+  const lines = content.split("\n");
+
+  // If feedback specifies "把 X 改为 Y" and X appears in a table row, list item, or paragraph, patch it in-place with ZERO redundant duplicate appended paragraphs!
+  if (intent.kind === "replace_from_to") {
+    // Support `<行名>的<列名>` targeting on Markdown tables (e.g. "把自然搜索的转化率改为 6.1%")
+    if (intent.fromPhrase.includes("的")) {
+      const deIdx = intent.fromPhrase.indexOf("的");
+      const rowCue = unwrapMatchingOuterQuotes(
+        intent.fromPhrase.slice(0, deIdx).replace(/(?:这一行|那一行|行)$/, ""),
+      );
+      const colCue = unwrapMatchingOuterQuotes(
+        intent.fromPhrase.slice(deIdx + 1),
+      );
+      if (rowCue.length >= 2 && colCue.length >= 1) {
+        const normRowCue = normalizeForTableExcerptMatch(rowCue);
+        const rowHitIdx = lines.findIndex(
+          (l, idx) =>
+            isMarkdownTableContentRowLine(l) &&
+            !isTableHeaderRowAt(lines, idx) &&
+            (l.includes(rowCue) ||
+              normalizeForTableExcerptMatch(l).includes(normRowCue)),
+        );
+        if (rowHitIdx >= 0) {
+          const headerCells = findEnclosingTableHeaderCells(lines, rowHitIdx);
+          if (headerCells) {
+            const colHitIdx = headerCells.findIndex((hc) =>
+              matchesTableColumnHeaderCue(hc, colCue),
+            );
+            const rowCells = parseMarkdownTableRowCells(lines[rowHitIdx] ?? "");
+            if (
+              colHitIdx >= 0 &&
+              rowCells &&
+              rowCells.length === headerCells.length
+            ) {
+              rowCells[colHitIdx] = sanitizeMarkdownTableCellText(
+                intent.replacementText,
+              );
+              lines[rowHitIdx] = `| ${rowCells.join(" | ")} |`;
+              return lines.join("\n");
+            }
+          }
+        }
+      }
+    }
+
+    // Prefer matching a table data row (not table header!) or exact line first
+    const dataTableIdx = lines.findIndex(
+      (l, idx) =>
+        isMarkdownTableContentRowLine(l) &&
+        !isTableHeaderRowAt(lines, idx) &&
+        l.includes(intent.fromPhrase),
+    );
+    const nonHeaderLineIdx = lines.findIndex(
+      (l, idx) =>
+        !isMarkdownTableSeparatorLine(l) &&
+        !isTableHeaderRowAt(lines, idx) &&
+        !l.trim().startsWith("> **v") &&
+        l.includes(intent.fromPhrase),
+    );
+    const fallbackHeaderIdx = lines.findIndex(
+      (l) =>
+        !isMarkdownTableSeparatorLine(l) &&
+        !l.trim().startsWith("> **v") &&
+        l.includes(intent.fromPhrase),
+    );
+    const targetIdx =
+      dataTableIdx >= 0
+        ? dataTableIdx
+        : nonHeaderLineIdx >= 0
+          ? nonHeaderLineIdx
+          : fallbackHeaderIdx;
+
+    if (targetIdx >= 0) {
+      const targetLine = lines[targetIdx] ?? "";
+      if (isMarkdownTableContentRowLine(targetLine)) {
+        const headerCells = findEnclosingTableHeaderCells(lines, targetIdx);
+        lines[targetIdx] = rewriteMarkdownTableRowInPlace(
+          targetLine,
+          intent.fromPhrase,
+          intent,
+          headerCells,
+        );
+      } else {
+        lines[targetIdx] = replaceFirstLiteral(
+          targetLine,
+          intent.fromPhrase,
+          intent.replacementText,
+        );
+      }
       return lines.join("\n");
     }
   }
 
-  // Case B: Heading line -> keep heading intact and insert a clean callout beneath it
-  if (/^#{1,6}\s+/.test(trimmedLine)) {
-    lines.splice(
-      lineIdx + 1,
-      0,
-      "",
-      `> **v${String(nextRevision)} 修订说明**：${cleanInst}。`,
-    );
-    return lines.join("\n");
-  }
-
-  // Case C: Bullet, checklist, or paragraph line -> append clean clause at line end
-  const strippedLineEnd = fullLine.replace(/[。；;\s]+$/u, "");
-  const endPunct = /^[-*]\s+\[[ xX]\]/.test(trimmedLine) ? "" : "。";
-  lines[lineIdx] = `${strippedLineEnd}；${cleanInst}${endPunct}`;
-  return lines.join("\n");
+  const bodyText =
+    intent.kind === "supplement" ? intent.cleanProse : intent.replacementText;
+  return `${content.trimEnd()}\n\n## v${String(nextRevision)} 修订补充\n- ${ensureCleanSentenceEnding(bodyText)}\n`;
 }
 
 function applyCleanArtifactsRevision(params: {
@@ -787,7 +3413,7 @@ function applyCleanArtifactsRevision(params: {
     params.feedback.replace(/^请针对以下选中位置修改[：:]\s*/u, "").trim() ||
     params.feedback;
 
-  if (params.prevArtifacts.length === 0 || params.annotations.length === 0) {
+  if (params.prevArtifacts.length === 0) {
     return applyAnchoredAnnotationsToArtifacts({
       prevArtifacts: params.prevArtifacts,
       annotations: params.annotations,
@@ -796,10 +3422,63 @@ function applyCleanArtifactsRevision(params: {
     });
   }
 
-  // Partition annotations: delegate HTML/DOM, line_range, add-column table_cells, and explicit `改为「...」`
-  // to `applyAnchoredAnnotationsToArtifacts`, and apply natural-language block updates cleanly without mid-word splices!
+  // Unannotated feedback (`revise` or `linkedRevision` without specific selection):
+  // patch matching Markdown lines/rows cleanly for `.md` files and keep concise revision summary at bottom!
+  if (params.annotations.length === 0) {
+    const firstIsMarkdown =
+      params.prevArtifacts[0] !== undefined &&
+      params.prevArtifacts[0].filename !== "exact-output.md" &&
+      (params.prevArtifacts[0].language === "markdown" ||
+        params.prevArtifacts[0].filename.endsWith(".md"));
+    if (!firstIsMarkdown) {
+      return applyAnchoredAnnotationsToArtifacts({
+        prevArtifacts: params.prevArtifacts,
+        annotations: params.annotations,
+        feedback: cleanFeedback,
+        nextRevision: params.nextRevision,
+      });
+    }
+    const realPrev = params.prevArtifacts.filter(
+      (a) => a.filename !== "workspace.patch",
+    );
+    const baseList = realPrev.length > 0 ? realPrev : params.prevArtifacts;
+    return Object.freeze(
+      baseList.map((art, idx) => {
+        const nextContent =
+          idx === 0
+            ? applyUnannotatedFeedbackToMarkdownInPlace(
+                art.content,
+                cleanFeedback,
+                params.nextRevision,
+              )
+            : art.content;
+        return Object.freeze({
+          filename: art.filename,
+          language: art.language,
+          content: nextContent,
+          unified_diff: buildCleanUnifiedDiff(
+            art.filename,
+            art.content,
+            nextContent,
+          ),
+          summary:
+            idx === 0
+              ? `v${String(params.nextRevision)} 已按修订意见更新 ${art.filename}`
+              : art.summary,
+          change_kind: "modified" as const,
+          base_sha256: sha256Hex(art.content),
+          next_sha256: sha256Hex(nextContent),
+          base_content: art.content,
+        });
+      }),
+    );
+  }
+
+  // Partition annotations: delegate ONLY HTML/DOM and add-column table_cells (`.md`/`.csv`/`.tsv`)
+  // to `applyAnchoredAnnotationsToArtifacts`; handle ALL Markdown quote / line_range / table_row
+  // edits cleanly in-place with zero ugly `; 改为：<raw>` splices!
   const delegatedAnns: ArtifactAnnotationItem[] = [];
-  const cleanBlockAnns: ArtifactAnnotationItem[] = [];
+  const cleanMarkdownAnns: ArtifactAnnotationItem[] = [];
 
   for (const ann of params.annotations) {
     const targetArt =
@@ -810,6 +3489,11 @@ function applyCleanArtifactsRevision(params: {
       (targetArt.filename.endsWith(".html") ||
         targetArt.filename.endsWith(".htm") ||
         targetArt.language === "html");
+    const isCsvOrTsv =
+      targetArt !== undefined &&
+      (targetArt.filename.endsWith(".csv") ||
+        targetArt.filename.endsWith(".tsv") ||
+        targetArt.language === "csv");
     const wantsAddColumn =
       ann.anchor_kind === "table_cells" &&
       /(?:补上|加上|新增|添加|补充).*(?:列|同比|环比|占比|字段|变化)/u.test(
@@ -817,18 +3501,17 @@ function applyCleanArtifactsRevision(params: {
       );
     if (
       isHtml ||
+      isCsvOrTsv ||
       ann.anchor_kind === "dom_element" ||
-      ann.anchor_kind === "line_range" ||
-      wantsAddColumn ||
-      hasExplicitReplacementDirective(ann.instruction)
+      wantsAddColumn
     ) {
       delegatedAnns.push(ann);
     } else {
-      cleanBlockAnns.push(ann);
+      cleanMarkdownAnns.push(ann);
     }
   }
 
-  if (cleanBlockAnns.length === 0) {
+  if (cleanMarkdownAnns.length === 0) {
     return applyAnchoredAnnotationsToArtifacts({
       prevArtifacts: params.prevArtifacts,
       annotations: delegatedAnns,
@@ -845,21 +3528,27 @@ function applyCleanArtifactsRevision(params: {
           feedback: cleanFeedback,
           nextRevision: params.nextRevision,
         })
-      : params.prevArtifacts.map((art) => ({
-          filename: art.filename,
-          language: art.language,
-          content: art.content,
-          unified_diff: null as string | null,
-          summary: art.summary,
-          change_kind: "modified" as const,
-          base_sha256: sha256Hex(art.content),
-          next_sha256: sha256Hex(art.content),
-          base_content: art.content,
-        }));
+      : params.prevArtifacts
+          .filter(
+            (a) =>
+              a.filename !== "workspace.patch" ||
+              params.prevArtifacts.length === 1,
+          )
+          .map((art) => ({
+            filename: art.filename,
+            language: art.language,
+            content: art.content,
+            unified_diff: null as string | null,
+            summary: art.summary,
+            change_kind: "modified" as const,
+            base_sha256: sha256Hex(art.content),
+            next_sha256: sha256Hex(art.content),
+            base_content: art.content,
+          }));
 
   return Object.freeze(
     intermediate.map((art, idx) => {
-      const matchingAnns = cleanBlockAnns.filter(
+      const matchingAnns = cleanMarkdownAnns.filter(
         (ann) =>
           ann.artifact_filename === art.filename ||
           intermediate.length === 1 ||
@@ -870,13 +3559,22 @@ function applyCleanArtifactsRevision(params: {
         return Object.freeze(art);
       }
       let nextContent = art.content;
+      const summaryEntries: string[] = [];
       for (const ann of matchingAnns) {
-        nextContent = applyCleanNaturalLanguageAnnotationToContent(
+        const patched = applyCleanMarkdownAnnotationInPlace(
           nextContent,
           ann,
           params.nextRevision,
         );
+        nextContent = patched.updatedContent;
+        if (patched.summaryEntry.length > 0) {
+          summaryEntries.push(patched.summaryEntry);
+        }
       }
+      const summaryLabel =
+        summaryEntries.length > 0
+          ? `（${summaryEntries.join("；").slice(0, 96)}）`
+          : "";
       return Object.freeze({
         ...art,
         content: nextContent,
@@ -886,7 +3584,7 @@ function applyCleanArtifactsRevision(params: {
           art.base_content,
           nextContent,
         ),
-        summary: `v${String(params.nextRevision)} 已完成结构化段落/条目修订（${art.filename}）`,
+        summary: `v${String(params.nextRevision)} 已完成结构化段落/条目修订（${art.filename}）${summaryLabel}`,
       });
     }),
   );
@@ -2519,6 +5217,16 @@ export class BotOrchestrator {
       goal: params.goal,
       botDisplayName: params.primaryBot.display_name,
     });
+    const promptContext = `${params.title} ${params.goal}`.trim();
+    const isPhysicalContext =
+      PACKAGING_OR_ECO_CERT_REGEX.test(promptContext) ||
+      PHYSICAL_MANUFACTURING_CONTEXT_REGEX.test(promptContext);
+    const evidenceLabel = isPhysicalContext
+      ? "书面报价单 / 样品或检测记录"
+      : "书面报价单 / 正式方案与验收凭证";
+    const stage2Label = isPhysicalContext
+      ? "阶段 2：样品/细节验证"
+      : "阶段 2：方案/联调验证";
     const insights = extractPromptDomainInsights(params.goal, params.title);
     const { cleanTitle, genre, facets, metrics } = insights;
     const cleanGoalSummary =
@@ -2527,6 +5235,23 @@ export class BotOrchestrator {
       metrics.length > 0
         ? `- **关键量化基准**：${metrics.join(" · ")}`
         : null;
+
+    const comparisonPlan =
+      genre === "quote_comparison"
+        ? buildSideBySideComparisonPlan({
+            goal: params.goal,
+            title: params.title,
+            insights,
+          })
+        : null;
+    const comparisonRendered = comparisonPlan
+      ? renderSideBySideComparisonTableLines({
+          plan: comparisonPlan,
+          metrics,
+          goal: params.goal,
+          title: params.title,
+        })
+      : null;
 
     const varAContent =
       genre === "outreach_email"
@@ -2540,62 +5265,109 @@ export class BotOrchestrator {
             `围绕「${cleanGoalSummary}」，为您提供一页式核心要点摘要，30 秒即可完成关键确认：`,
             ...(metricsLine ? [metricsLine] : []),
             ...facets.map((facet) => {
-              const detail = buildFacetCheckDetail(facet, metrics);
+              const detail = buildFacetCheckDetail(facet, metrics, promptContext);
               return `- **${facet}**：${detail.targetStandard}`;
             }),
             "",
             "**下一步确认**：如以上要点无异议，请直接回复确认时间窗口，我们将立即为您锁定资源执行。",
           ].join("\n")
-        : [
-            `# ${cleanTitle}（方案 A · 精炼直达版）`,
+        : comparisonPlan && comparisonRendered
+          ? [
+              `# ${cleanTitle}（方案 A · 精炼直达版）`,
+              "",
+              "## 核心选型基准与直达对比",
+              `围绕「${cleanGoalSummary}」，提取核心候选方案进行一页式横向对比，便于决策层快速拍板。`,
+              ...(metricsLine ? ["", metricsLine] : []),
+              "",
+              "## 多方案横向选型对比表",
+              comparisonRendered.headerLine,
+              comparisonRendered.separatorLine,
+              ...comparisonRendered.rowLines,
+              "",
+              "## 紧凑拍板清单",
+              ...comparisonPlan.dimensions.map(
+                (dim) => `- [ ] **${dim}**：快速核对书面报价口径与 SLA 兜底条款`,
+              ),
+            ].join("\n")
+          : [
+              `# ${cleanTitle}（方案 A · 精炼直达版）`,
+              "",
+              "## 核心基准与直达结论",
+              `围绕「${cleanGoalSummary}」，将全部关键要素浓缩为紧凑执行表与速查清单，方便直接发出或 3 分钟快速拍板。`,
+              ...(metricsLine ? ["", metricsLine] : []),
+              "",
+              "## 核心条款速查表",
+              "| 核心要素 | 直达执行口径 / 目标门槛 | 确认状态 |",
+              "| --- | --- | --- |",
+              ...facets.map((facet) => {
+                const detail = buildFacetCheckDetail(facet, metrics, promptContext);
+                return `| **${facet}** | ${detail.targetStandard} | 待确认 |`;
+              }),
+              "",
+              "## 紧凑执行清单",
+              ...facets.map(
+                (facet) => `- [ ] **${facet}**：快速核对书面口径并一次性拍板`,
+              ),
+            ].join("\n");
+
+    const effectiveStageFacets = comparisonPlan
+      ? comparisonPlan.dimensions
+      : facets;
+    const varBContent =
+      comparisonPlan && comparisonRendered
+        ? [
+            `# ${cleanTitle}（方案 B · 结构详尽版）`,
             "",
-            "## 核心基准与直达结论",
-            `围绕「${cleanGoalSummary}」，将全部关键要素浓缩为紧凑执行表与速查清单，方便直接发出或 3 分钟快速拍板。`,
-            ...(metricsLine ? ["", metricsLine] : []),
+            "## 一、需求背景与候选方案范围",
+            `- **任务全貌**：${cleanGoalSummary}`,
+            `- **对比候选方案**：${comparisonPlan.options.map((o) => o.columnHeader).join(" vs ")}`,
+            `- **量化规模与指标约束**：${metrics.length > 0 ? metrics.join("、") : "结合团队实际业务规模与书面 SLA 口径核定"}`,
+            `- **横向评估维度（共 ${String(comparisonPlan.dimensions.length)} 项）**：${comparisonPlan.dimensions.join("、")}`,
             "",
-            "## 核心条款速查表",
-            "| 核心要素 | 直达执行口径 / 目标门槛 | 确认状态 |",
+            "## 二、多方案横向选型对比矩阵",
+            comparisonRendered.headerLine,
+            comparisonRendered.separatorLine,
+            ...comparisonRendered.rowLines,
+            "",
+            "## 三、分场景选型决策结论",
+            ...comparisonRendered.recommendationLines,
+            "",
+            "## 四、分阶段验证与签约里程碑",
+            "| 阶段 | 关键动作 | 验收关卡 |",
             "| --- | --- | --- |",
-            ...facets.map((facet) => {
-              const detail = buildFacetCheckDetail(facet, metrics);
-              return `| **${facet}** | ${detail.targetStandard} | 待确认 |`;
+            `| 阶段 1：准入初筛 | 核定「${effectiveStageFacets.slice(0, 2).join("、")}」等前置准入标准 | 筛除不满足核心预算或合规红线的方案 |`,
+            `| ${stage2Label} | 实测验证「${effectiveStageFacets.slice(2).join("、") || effectiveStageFacets.join("、")}」关键表现 | 获取 PoC 压测记录与书面报价凭证 |`,
+            "| 阶段 3：签约与风控归档 | 锁定次年续费/维保涨幅上限、SLA 赔付比例与数据退出条款 | 负责人终审定稿 |",
+          ].join("\n")
+        : [
+            `# ${cleanTitle}（方案 B · 结构详尽版）`,
+            "",
+            "## 一、需求背景与完整量化范围",
+            `- **任务全貌**：${cleanGoalSummary}`,
+            `- **量化规模与指标约束**：${metrics.length > 0 ? metrics.join("、") : "按分项验收门槛逐条锁定"}`,
+            `- **分项评估维度（共 ${String(facets.length)} 项）**：${facets.join("、")}`,
+            "",
+            "## 二、分项深度评估矩阵与风险兜底表",
+            "| 评估维度 | 详细核查问题 | 达标验收口径 | 需提供凭证 | 合同与风险兜底条款 |",
+            "| --- | --- | --- | --- | --- |",
+            ...facets.map((facet, idx) => {
+              const detail = buildFacetCheckDetail(facet, metrics, promptContext);
+              return `| ${String(idx + 1)}. **${facet}** | ${detail.checkQuestion} | ${detail.targetStandard} | ${evidenceLabel} | ${detail.riskGuard} |`;
             }),
             "",
-            "## 紧凑执行清单",
-            ...facets.map(
-              (facet) => `- [ ] **${facet}**：快速核对书面口径并一次性拍板`,
-            ),
+            "## 三、分阶段推进与风控里程碑",
+            "| 阶段 | 关键动作 | 验收关卡 |",
+            "| --- | --- | --- |",
+            `| 阶段 1：准入初筛 | 核定「${facets.slice(0, 2).join("、")}」等前置准入标准 | 筛除不满足核心基线的候选方 |`,
+            `| ${stage2Label} | 实测验证「${facets.slice(2).join("、") || facets.join("、")}」关键表现 | 获取书面确认凭证与实测记录 |`,
+            "| 阶段 3：签约与兜底归档 | 锁定违约赔付、验收尾款与售后响应承诺 | 负责人终审定稿 |",
+            "",
+            "## 四、风险边界与兜底条款清单",
+            ...facets.map((facet) => {
+              const detail = buildFacetCheckDetail(facet, metrics, promptContext);
+              return `- [ ] **${facet}兜底**：${detail.riskGuard}`;
+            }),
           ].join("\n");
-
-    const varBContent = [
-      `# ${cleanTitle}（方案 B · 结构详尽版）`,
-      "",
-      "## 一、需求背景与完整量化范围",
-      `- **任务全貌**：${cleanGoalSummary}`,
-      `- **量化规模与指标约束**：${metrics.length > 0 ? metrics.join("、") : "按分项验收门槛逐条锁定"}`,
-      `- **分项评估维度（共 ${String(facets.length)} 项）**：${facets.join("、")}`,
-      "",
-      "## 二、分项深度评估矩阵与风险兜底表",
-      "| 评估维度 | 详细核查问题 | 达标验收口径 | 需提供凭证 | 合同与风险兜底条款 |",
-      "| --- | --- | --- | --- | --- |",
-      ...facets.map((facet, idx) => {
-        const detail = buildFacetCheckDetail(facet, metrics);
-        return `| ${String(idx + 1)}. **${facet}** | ${detail.checkQuestion} | ${detail.targetStandard} | 书面报价单 / 样品或检测记录 | ${detail.riskGuard} |`;
-      }),
-      "",
-      "## 三、分阶段推进与风控里程碑",
-      "| 阶段 | 关键动作 | 验收关卡 |",
-      "| --- | --- | --- |",
-      `| 阶段 1：要素初筛 | 对齐 ${facets.slice(0, 2).join("、")} 等前置硬门槛 | 淘汰不符合基础指标的候选方 |`,
-      `| 阶段 2：样品/细节验证 | 实测验证 ${facets.slice(2).join("、") || facets.join("、")} | 获取书面确认凭证与实测记录 |`,
-      "| 阶段 3：签约与兜底归档 | 锁定违约赔付、验收尾款与售后响应承诺 | 负责人终审定稿 |",
-      "",
-      "## 四、风险边界与兜底条款清单",
-      ...facets.map((facet) => {
-        const detail = buildFacetCheckDetail(facet, metrics);
-        return `- [ ] **${facet}兜底**：${detail.riskGuard}`;
-      }),
-    ].join("\n");
 
     return Object.freeze([
       Object.freeze({
@@ -2924,7 +5696,8 @@ export class BotOrchestrator {
         (explicitTaskCmd?.arg.trim() || triggerMessage.body)
           .replace(/^@[a-zA-Z0-9_]+\s*/gu, "")
           .trim() || "双方案对比整理";
-      const taskTitle = cleanGoal.slice(0, 64) || "双方案对比整理";
+      const taskTitle =
+        cleanDeliverableHeadingTitle("", cleanGoal, 28) || "双方案对比整理";
       const secondaryBot =
         companionBot ??
         this.store.resolveActorByHandle(
@@ -3033,7 +5806,8 @@ export class BotOrchestrator {
         (explicitTaskCmd?.arg.trim() || triggerMessage.body)
           .replace(/^@[a-zA-Z0-9_]+\s*/gu, "")
           .trim() || "结构化交付物起草";
-      const taskTitle = cleanGoal.slice(0, 64) || "结构化交付物起草";
+      const taskTitle =
+        cleanDeliverableHeadingTitle("", cleanGoal, 28) || "结构化交付物起草";
       const isSplitRoles = collabExecutionMode === "split_roles";
       const checkedItems = isSplitRoles
         ? (["分工起草与交叉审校完成", "上下文与版本无冲突核对"] as const)
@@ -3438,6 +6212,40 @@ export class BotOrchestrator {
     return false;
   }
 
+  private resolveScreeningHostContext(
+    session: ScreeningSessionView,
+    bot: PublicActorView,
+  ): {
+    readonly hostPostBody: string;
+    readonly assistantBio: string;
+    readonly assistantSystemPrompt: string;
+    readonly hostBio: string;
+    readonly botRejectRules: string;
+  } {
+    let hostPostBody = "";
+    if (session.source_post_id) {
+      try {
+        const sourcePost = this.store.getSocialPostById(
+          session.source_post_id,
+          session.applicant.actor_id,
+        );
+        hostPostBody = sourcePost?.body ?? "";
+      } catch {
+        hostPostBody = "";
+      }
+    }
+    const assistantSystemPrompt = this.store
+      .getActorSystemPrompt(bot.actor_id)
+      .trim();
+    return Object.freeze({
+      hostPostBody,
+      assistantBio: bot.bio ?? "",
+      assistantSystemPrompt,
+      hostBio: session.host.bio ?? "",
+      botRejectRules: bot.bot_reject_rules ?? "",
+    });
+  }
+
   private async executeScreeningTurn(params: {
     readonly bot: PublicActorView;
     readonly thread: PlatformThreadSummary;
@@ -3465,7 +6273,8 @@ export class BotOrchestrator {
       ttlMs: 30_000,
       reason: "screening_active",
     });
-    const customPrompt = this.store.getActorSystemPrompt(bot.actor_id).trim();
+    const hostCtx = this.resolveScreeningHostContext(session, bot);
+    const customPrompt = hostCtx.assistantSystemPrompt;
     const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
     const systemPrompt = buildScreeningSystemPrompt({
       sourceKind: session.source_kind,
@@ -3474,6 +6283,16 @@ export class BotOrchestrator {
       applicantDisplayName: session.applicant.display_name,
       assistantDisplayName: bot.display_name,
       ...(customPrompt.length > 0 ? { assistantCustomPrompt: customPrompt } : {}),
+      ...(hostCtx.hostPostBody.length > 0
+        ? { hostPostBody: hostCtx.hostPostBody }
+        : {}),
+      ...(hostCtx.assistantBio.length > 0
+        ? { assistantBio: hostCtx.assistantBio }
+        : {}),
+      ...(hostCtx.hostBio.length > 0 ? { hostBio: hostCtx.hostBio } : {}),
+      ...(hostCtx.botRejectRules.length > 0
+        ? { botRejectRules: hostCtx.botRejectRules }
+        : {}),
       criteriaSummary: session.criteria_summary,
       questionsToAsk: session.questions_to_ask,
       rejectRules: session.reject_rules,
@@ -3814,6 +6633,7 @@ export class BotOrchestrator {
 
       const parsed = parseScreeningEvalOutput(result.fullText);
       const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
+      const hostCtx = this.resolveScreeningHostContext(session, bot);
       const fallback =
         parsed.evalData === null
           ? evaluateScreeningHeuristically({
@@ -3829,6 +6649,7 @@ export class BotOrchestrator {
                 session.applicant.actor_id,
               ),
               memories: botMemories,
+              ...hostCtx,
             })
           : null;
 
@@ -3916,6 +6737,7 @@ export class BotOrchestrator {
       }
       // Graceful consumer fallback if cloud LLM endpoint is unreachable
       const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
+      const hostCtx = this.resolveScreeningHostContext(session, bot);
       const fallback = evaluateScreeningHeuristically({
         sourceKind: session.source_kind,
         title: session.title,
@@ -3929,6 +6751,7 @@ export class BotOrchestrator {
           session.applicant.actor_id,
         ),
         memories: botMemories,
+        ...hostCtx,
       });
       if (isSilenced()) {
         discardInFlightPlaceholder();
@@ -4011,6 +6834,7 @@ export class BotOrchestrator {
       session.applicant.actor_id,
     );
     const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
+    const hostCtx = this.resolveScreeningHostContext(session, bot);
     const analyzed = evaluateScreeningHeuristically({
       sourceKind: session.source_kind,
       title: session.title,
@@ -4024,6 +6848,7 @@ export class BotOrchestrator {
           ? applicantMessages
           : [triggerMessage.body],
       memories: botMemories,
+      ...hostCtx,
     });
 
     const cleanReply = stripScreeningEvalForDisplay(analyzed.replyText);
@@ -4307,7 +7132,7 @@ export class BotOrchestrator {
       this.store.createWorkspaceTask({
         threadId: thread?.thread_id ?? null,
         messageId: triggerMessage?.message_id ?? null,
-        title: `${bot.display_name}：${(triggerMessage?.body ?? "本地工程任务").slice(0, 48)}`,
+        title: `${bot.display_name}：${cleanDeliverableHeadingTitle("", triggerMessage?.body ?? "", 22) || "本地工程任务"}`,
         goal: (triggerMessage?.body ?? "").slice(0, 280),
         requestedByActorId: requester.actor_id,
         assignedBotActorId: bot.actor_id,
@@ -4549,7 +7374,7 @@ export class BotOrchestrator {
       this.store.createWorkspaceTask({
         threadId: thread.thread_id,
         messageId: triggerMessage?.message_id ?? null,
-        title: `${bot.display_name}：${(triggerMessage?.body ?? "云端推理任务").slice(0, 48)}`,
+        title: `${bot.display_name}：${cleanDeliverableHeadingTitle("", triggerMessage?.body ?? "", 22) || "云端推理任务"}`,
         goal: (triggerMessage?.body ?? "").slice(0, 280),
         requestedByActorId: requester.actor_id,
         assignedBotActorId: bot.actor_id,

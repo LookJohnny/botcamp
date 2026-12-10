@@ -1,4 +1,6 @@
+import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import {
   redactSensitiveDiagnostics,
   type ConnectionInspection,
@@ -184,6 +186,7 @@ export interface PlatformRouteContext {
     readonly actorHandle: string;
     readonly actorId: string;
   }) => PlatformRunnerControlResult;
+  readonly onBackupSuccess?: (timestampSec: number) => void;
 }
 
 export interface PlatformRouteRequest {
@@ -194,6 +197,7 @@ export interface PlatformRouteRequest {
   readonly bearerToken: string | null;
   readonly body: unknown;
   readonly rawBody?: string;
+  readonly isLoopbackRequest?: boolean;
 }
 
 export interface PlatformRouteResponse {
@@ -253,6 +257,56 @@ function decodeSegment(raw: string | undefined): string {
       "Malformed URI path parameter.",
     );
   }
+}
+
+function matchesIfNoneMatchHeader(
+  ifNoneMatch: string | undefined,
+  etag: string,
+): boolean {
+  const raw = ifNoneMatch?.trim() ?? "";
+  if (raw.length === 0) {
+    return false;
+  }
+  const normalizedTarget = etag.trim().replace(/^W\//i, "");
+  const candidates = raw
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//i, ""));
+  return candidates.includes("*") || candidates.includes(normalizedTarget);
+}
+
+function buildConditionalJsonResponse(
+  body: unknown,
+  ifNoneMatch: string | undefined,
+  viewerActorId?: string | null,
+): PlatformRouteResponse {
+  const principalScope =
+    viewerActorId && viewerActorId.trim().length > 0
+      ? viewerActorId.trim()
+      : "anon";
+  const serialized = JSON.stringify(body);
+  const digest = createHash("sha256")
+    .update(principalScope, "utf8")
+    .update("\0", "utf8")
+    .update(serialized, "utf8")
+    .digest("hex");
+  const etag = `"j-${digest.slice(0, 24)}"`;
+  const headers = Object.freeze({
+    etag,
+    "cache-control": "private, max-age=0, must-revalidate",
+    vary: "Authorization, Cookie",
+  });
+  if (matchesIfNoneMatchHeader(ifNoneMatch, etag)) {
+    return {
+      status: 304,
+      headers,
+      body: "",
+    };
+  }
+  return {
+    status: 200,
+    headers,
+    body,
+  };
 }
 
 export const SESSION_COOKIE_NAME = "botcamp_session";
@@ -994,6 +1048,80 @@ export async function handlePlatformRoute(
     };
   }
 
+  // Non-streaming snapshot fallback if `/v1/platform/events` is invoked via dispatch()
+  // Handled before standard resolvePlatformActor so single-use `?ticket=st_*` works identically to live SSE.
+  if (method === "GET" && pathname === "/v1/platform/events") {
+    const sseTicket = searchParams.get("ticket")?.trim() || null;
+    const sseActor =
+      sseTicket !== null
+        ? (() => {
+            const consumed = ctx.store.consumeSseTicket(sseTicket);
+            if (!consumed) {
+              throw new BotCampApiError(
+                API_ERROR_CODES.UNAUTHORIZED,
+                401,
+                "Invalid, expired, or already used SSE ticket.",
+              );
+            }
+            return consumed;
+          })()
+        : resolvePlatformActor({
+            ctx,
+            headers,
+            bearerToken,
+            searchParams,
+            method,
+          });
+
+    const rawSince =
+      headers["last-event-id"] ?? searchParams.get("since_seq") ?? undefined;
+    const sinceSeq =
+      rawSince && /^\d+$/.test(rawSince.trim())
+        ? Number.parseInt(rawSince.trim(), 10)
+        : undefined;
+    const lastEpoch = searchParams.get("last_epoch")?.trim() || null;
+    const negotiation = ctx.events.computeSseNegotiation({
+      ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+      lastEpoch,
+    });
+    const missedEvents =
+      negotiation.requestedSinceSeq !== null && !negotiation.resetRequired
+        ? ctx.events.getEventsSince(
+            negotiation.requestedSinceSeq,
+            sseActor.actor_id,
+          )
+        : [];
+    const welcome: PlatformRealtimeEvent = Object.freeze({
+      id: "conn_snapshot",
+      seq: negotiation.latestSeq,
+      type: "connected",
+      timestamp: new Date().toISOString(),
+      actor_handle: sseActor.handle,
+      payload: Object.freeze({
+        handle: sseActor.handle,
+        seq: negotiation.latestSeq,
+        latest_seq: negotiation.latestSeq,
+        server_epoch: ctx.events.getServerEpoch(),
+        history_floor: negotiation.historyFloor,
+        reset_required: negotiation.resetRequired,
+      }),
+    });
+    const frames = [
+      formatSseFrame(welcome, { omitId: missedEvents.length > 0 }),
+    ];
+    for (const evt of missedEvents) {
+      frames.push(formatSseFrame(evt));
+    }
+    return {
+      status: 200,
+      contentType: "text/event-stream; charset=utf-8",
+      headers: Object.freeze({
+        "cache-control": "no-cache, no-transform",
+      }),
+      body: frames.join(""),
+    };
+  }
+
   // ─── All remaining /v1/platform/* routes require an authenticated actor ──
 
   const me = resolvePlatformActor({
@@ -1004,38 +1132,61 @@ export async function handlePlatformRoute(
     method,
   });
 
-  // Non-streaming snapshot fallback if `/v1/platform/events` is invoked via dispatch()
-  if (method === "GET" && pathname === "/v1/platform/events") {
-    const rawSince =
-      headers["last-event-id"] ?? searchParams.get("since_seq") ?? undefined;
-    const sinceSeq =
-      rawSince && /^\d+$/.test(rawSince.trim())
-        ? Number.parseInt(rawSince.trim(), 10)
-        : undefined;
-    const welcome: PlatformRealtimeEvent = Object.freeze({
-      id: "conn_snapshot",
-      seq: ctx.events.getLatestSeq(),
-      type: "connected",
-      timestamp: new Date().toISOString(),
-      actor_handle: me.handle,
-      payload: Object.freeze({
-        handle: me.handle,
-        latest_seq: ctx.events.getLatestSeq(),
-      }),
-    });
-    const frames = [formatSseFrame(welcome)];
-    if (sinceSeq !== undefined) {
-      for (const evt of ctx.events.getEventsSince(sinceSeq, me.actor_id)) {
-        frames.push(formatSseFrame(evt));
-      }
-    }
+  if (method === "POST" && pathname === "/v1/platform/auth/sse-ticket") {
     return {
       status: 200,
-      contentType: "text/event-stream; charset=utf-8",
+      body: ctx.store.issueSseTicket(me.actor_id),
+    };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/auth/password") {
+    const payload = asObject(req.body);
+    let currentPassword: string | undefined;
+    if (
+      Object.prototype.hasOwnProperty.call(payload, "current_password") &&
+      payload["current_password"] !== undefined &&
+      payload["current_password"] !== null
+    ) {
+      if (typeof payload["current_password"] !== "string") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "current_password": expected a string.',
+        );
+      }
+      currentPassword = payload["current_password"];
+    }
+    if (typeof payload["new_password"] !== "string") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "new_password": expected a string.',
+      );
+    }
+    const newPassword = payload["new_password"];
+    const queryToken = searchParams.get("token")?.trim() || null;
+    const cookieToken = isCookieAuthAllowedForRequest(method, headers)
+      ? extractSessionCookieToken(headers["cookie"])
+      : null;
+    const currentSessionToken = bearerToken ?? queryToken ?? cookieToken;
+
+    const result = await ctx.store.changePasswordAsync({
+      actorId: me.actor_id,
+      ...(currentPassword !== undefined ? { currentPassword } : {}),
+      newPassword,
+      currentSessionToken,
+    });
+    return { status: 200, body: result };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/auth/logout-all") {
+    const result = ctx.store.revokeAllSessionsForActor(me.actor_id);
+    return {
+      status: 200,
       headers: Object.freeze({
-        "cache-control": "no-cache, no-transform",
+        "set-cookie": buildClearSessionCookieHeader(headers),
       }),
-      body: frames.join(""),
+      body: result,
     };
   }
 
@@ -1146,7 +1297,11 @@ export async function handlePlatformRoute(
       ...(q !== undefined ? { q } : {}),
       ...(limit !== undefined ? { limit } : {}),
     });
-    return { status: 200, body: Object.freeze({ items }) };
+    return buildConditionalJsonResponse(
+      Object.freeze({ items }),
+      headers["if-none-match"],
+      me.actor_id,
+    );
   }
 
   const followMatch =
@@ -1666,7 +1821,7 @@ export async function handlePlatformRoute(
   }
 
   const threadSubscribeMatch =
-    /^\/v1\/platform\/im\/threads\/([^/]+)\/subscribe$/.exec(pathname);
+    /^\/v1\/platform\/im\/threads\/([^/]+)\/(?:subscribe|join)$/.exec(pathname);
   if (method === "POST" && threadSubscribeMatch) {
     const threadId = decodeSegment(threadSubscribeMatch[1]);
     const res = ctx.store.addMembersToThread({
@@ -1755,10 +1910,14 @@ export async function handlePlatformRoute(
         ctx.events.clearTypingSilently(threadId, me.actor_id);
 
         if (!res.deduplicated) {
+          const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
+            me.actor_id,
+            res.memberActorIds,
+          );
           ctx.events.publish({
             type: "im.message.created",
             actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
+            targetActorIds: deliveryTargets,
             payload: Object.freeze({
               thread_id: threadId,
               message: res.message,
@@ -1767,7 +1926,7 @@ export async function handlePlatformRoute(
           ctx.events.publish({
             type: "im.thread.updated",
             actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
+            targetActorIds: deliveryTargets,
             payload: Object.freeze({
               thread_id: threadId,
               last_message_seq: res.message.seq,
@@ -2290,12 +2449,39 @@ export async function handlePlatformRoute(
   );
   if (method === "GET" && uploadRawMatch) {
     const uploadId = decodeSegment(uploadRawMatch[1]);
+    const meta = ctx.store.getUploadMetadataForActor(uploadId, me.actor_id);
+    if (!ctx.store.hasReadableUploadBlob(uploadId)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        "附件底层二进制文件不存在或尚未同步。",
+      );
+    }
+    const etag = `"sha256-${meta.sha256}"`;
+    const ifNoneMatch = headers["if-none-match"]?.trim() ?? "";
+    if (ifNoneMatch.length > 0) {
+      const candidates = ifNoneMatch
+        .split(",")
+        .map((part) => part.trim().replace(/^W\//i, ""));
+      if (candidates.includes("*") || candidates.includes(etag)) {
+        return {
+          status: 304,
+          headers: Object.freeze({
+            etag,
+            "cache-control": "private, max-age=3600",
+            "x-content-type-options": "nosniff",
+          }),
+          body: "",
+        };
+      }
+    }
     const raw = ctx.store.getUploadRawForActor(uploadId, me.actor_id);
     const safeAsciiName = raw.upload.filename.replace(/[^\x20-\x7e]|["\\]/g, "_");
     return {
       status: 200,
       contentType: raw.upload.mime_type,
       headers: Object.freeze({
+        etag,
         "x-content-type-options": "nosniff",
         "cache-control": "private, max-age=3600",
         "content-security-policy": "sandbox",
@@ -2677,6 +2863,56 @@ export async function handlePlatformRoute(
     return { status: 200, body: Object.freeze({ post }) };
   }
 
+  if (method === "PATCH" && postDetailMatch) {
+    const postId = decodeSegment(postDetailMatch[1]);
+    const payload = asObject(req.body);
+    const title = asOptionalString(payload["title"]);
+    const body = asOptionalString(payload["body"]);
+    const tags = asStringArray(payload["tags"]);
+    const updated = ctx.store.updateSocialPost({
+      postId,
+      actorId: me.actor_id,
+      ...(title !== undefined ? { title } : {}),
+      ...(body !== undefined ? { body } : {}),
+      ...(tags !== undefined ? { tags } : {}),
+    });
+    ctx.events.publish({
+      type: "social.post.updated",
+      actorHandle: me.handle,
+      targetActorIds: updated.targetActorIds,
+      payload: Object.freeze({
+        post_id: updated.post.post_id,
+        update_kind: "edited",
+        post: updated.post,
+      }),
+    });
+    return { status: 200, body: Object.freeze({ post: updated.post }) };
+  }
+
+  if (method === "DELETE" && postDetailMatch) {
+    const postId = decodeSegment(postDetailMatch[1]);
+    const deleted = ctx.store.deleteSocialPost({
+      postId,
+      actorId: me.actor_id,
+    });
+    ctx.events.publish({
+      type: "social.post.updated",
+      actorHandle: me.handle,
+      targetActorIds: deleted.targetActorIds,
+      payload: Object.freeze({
+        post_id: deleted.deleted_post_id,
+        update_kind: "deleted",
+      }),
+    });
+    return {
+      status: 200,
+      body: Object.freeze({
+        ok: true,
+        deleted_post_id: deleted.deleted_post_id,
+      }),
+    };
+  }
+
   const postReactMatch =
     /^\/v1\/platform\/social\/posts\/([^/]+)\/react$/.exec(pathname);
   if (method === "POST" && postReactMatch) {
@@ -2775,10 +3011,14 @@ export async function handlePlatformRoute(
       ...(commentBody !== undefined ? { commentBody } : {}),
     });
 
+    const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
+      me.actor_id,
+      res.memberActorIds,
+    );
     ctx.events.publish({
       type: "im.message.created",
       actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
+      targetActorIds: deliveryTargets,
       payload: Object.freeze({
         thread_id: res.thread_id,
         message: res.message,
@@ -2787,7 +3027,7 @@ export async function handlePlatformRoute(
     ctx.events.publish({
       type: "im.thread.updated",
       actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
+      targetActorIds: deliveryTargets,
       payload: Object.freeze({
         thread_id: res.thread_id,
         last_message_seq: res.message.seq,
@@ -2855,7 +3095,11 @@ export async function handlePlatformRoute(
       ...(geoCity !== undefined ? { geoCity } : {}),
       ...(joinedOnly ? { joinedOnly } : {}),
     });
-    return { status: 200, body: res };
+    return buildConditionalJsonResponse(
+      res,
+      headers["if-none-match"],
+      me.actor_id,
+    );
   }
 
   if (method === "POST" && pathname === "/v1/platform/circles") {
@@ -3055,6 +3299,54 @@ export async function handlePlatformRoute(
   }
 
   const circleDetailMatch = /^\/v1\/platform\/circles\/([^/]+)$/.exec(pathname);
+  if (method === "PATCH" && circleDetailMatch) {
+    const circleId = decodeSegment(circleDetailMatch[1]);
+    const payload = asObject(req.body);
+    const title = asOptionalString(payload["title"]);
+    const manifesto = asOptionalString(payload["manifesto"]);
+    const geoCity =
+      payload["geo_city"] === null
+        ? null
+        : asOptionalString(payload["geo_city"]);
+    const rawDomainTags = Object.prototype.hasOwnProperty.call(
+      payload,
+      "domain_tags",
+    )
+      ? asStringArray(payload["domain_tags"])
+      : Object.prototype.hasOwnProperty.call(payload, "tags")
+        ? asStringArray(payload["tags"])
+        : undefined;
+    const stewardRulesZh = asOptionalString(payload["steward_rules_zh"]);
+    const rawTone = asOptionalString(payload["mineral_tone"])?.trim().toLowerCase();
+    if (rawTone !== undefined && !isValidCircleMineralTone(rawTone)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "mineral_tone": "${rawTone}".`,
+      );
+    }
+    const stewardBlacklist = asStringArray(payload["steward_blacklist"]);
+
+    const res = ctx.store.updateCircle({
+      circleIdOrSlug: circleId,
+      actorId: me.actor_id,
+      ...(title !== undefined ? { title } : {}),
+      ...(manifesto !== undefined ? { manifesto } : {}),
+      ...(geoCity !== undefined ? { geo_city: geoCity } : {}),
+      ...(rawDomainTags !== undefined ? { domain_tags: rawDomainTags } : {}),
+      ...(rawTone !== undefined
+        ? { mineral_tone: rawTone as CircleMineralTone }
+        : {}),
+      ...(stewardRulesZh !== undefined
+        ? { steward_rules_zh: stewardRulesZh }
+        : {}),
+      ...(stewardBlacklist !== undefined
+        ? { steward_blacklist: stewardBlacklist }
+        : {}),
+    });
+    return { status: 200, body: res };
+  }
+
   if (method === "GET" && circleDetailMatch) {
     const circleId = decodeSegment(circleDetailMatch[1]);
     const rawModality = searchParams.get("modality")?.trim().toLowerCase();
@@ -3514,7 +3806,7 @@ export async function handlePlatformRoute(
   }
 
   const wsTaskActionMatch =
-    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/(approve|accept|publish-to-feed|revise|rollback|stop|handoff|promote-to-bot|select-variant)$/.exec(
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/(approve|accept|reopen|publish-to-feed|revise|rollback|stop|handoff|promote-to-bot|select-variant)$/.exec(
       pathname,
     );
   if (method === "POST" && wsTaskActionMatch) {
@@ -3522,6 +3814,7 @@ export async function handlePlatformRoute(
     const action = wsTaskActionMatch[2] as
       | "approve"
       | "accept"
+      | "reopen"
       | "publish-to-feed"
       | "revise"
       | "rollback"
@@ -3529,6 +3822,26 @@ export async function handlePlatformRoute(
       | "handoff"
       | "promote-to-bot"
       | "select-variant";
+
+    if (action === "reopen") {
+      const payload = asObject(req.body);
+      const reason = asOptionalString(payload["reason"]);
+      const res = ctx.store.reopenWorkspaceTask({
+        taskId,
+        actorId: me.actor_id,
+        ...(reason !== undefined ? { reason } : {}),
+      });
+      ctx.events.publish({
+        type: "workspace.task.updated",
+        actorHandle: me.handle,
+        targetActorIds: res.memberActorIds,
+        payload: Object.freeze({ action: "reopened", task: res.task }),
+      });
+      return {
+        status: 200,
+        body: Object.freeze({ task: res.task }),
+      };
+    }
 
     if (action === "select-variant") {
       const payload = asObject(req.body);
@@ -3652,11 +3965,13 @@ export async function handlePlatformRoute(
       const payload = asObject(req.body);
       const feedback = asOptionalString(payload["feedback"]) ?? "";
       const annotations = parseArtifactAnnotations(payload["annotations"]);
+      const reopenAccepted = payload["reopen_accepted"] === true;
       const res = ctx.store.beginWorkspaceTaskRevision({
         taskId,
         actorId: me.actor_id,
         feedback,
         ...(annotations.length > 0 ? { annotations } : {}),
+        ...(reopenAccepted ? { reopenAccepted: true } : {}),
       });
 
       if (res.revisionMessage && res.task.thread_id) {
@@ -3710,9 +4025,53 @@ export async function handlePlatformRoute(
     }
 
     if (action === "rollback") {
-      ctx.store.assertCanControlWorkspaceTask(taskId, me.actor_id);
+      const currentTask = ctx.store.assertCanControlWorkspaceTask(
+        taskId,
+        me.actor_id,
+      );
       const payload = asObject(req.body);
       const requireDiskApply = payload["require_disk_apply"] === true;
+      const targetRevision = asOptionalNumber(payload["target_revision"]);
+
+      const useSnapshotRollback =
+        targetRevision !== undefined ||
+        (!requireDiskApply &&
+          currentTask.apply_status !== "applied" &&
+          currentTask.revision > 1);
+
+      if (useSnapshotRollback) {
+        const res = ctx.store.rollbackWorkspaceTaskToRevision({
+          taskId,
+          actorId: me.actor_id,
+          ...(targetRevision !== undefined ? { targetRevision } : {}),
+        });
+        ctx.events.publish({
+          type: "workspace.task.updated",
+          actorHandle: me.handle,
+          targetActorIds: res.memberActorIds,
+          payload: Object.freeze({ action: "rolled_back", task: res.task }),
+        });
+        if (res.refreshedMessage && res.task.thread_id) {
+          ctx.events.publish({
+            type: "im.message.updated",
+            actorHandle: me.handle,
+            targetActorIds: res.memberActorIds,
+            payload: Object.freeze({
+              thread_id: res.task.thread_id,
+              message: res.refreshedMessage,
+            }),
+          });
+        }
+        return {
+          status: 200,
+          body: Object.freeze({
+            task: res.task,
+            target_revision: res.target_revision,
+            rollback_mode: "snapshot",
+          }),
+        };
+      }
+
       const { runnerOnline } = ctx.getLiveRuntimeInspections(me.actor_id);
       if (!runnerOnline && !requireDiskApply) {
         throw new BotCampApiError(
@@ -4146,14 +4505,21 @@ export async function handlePlatformRoute(
     const targetThreadId = asOptionalString(payload["target_thread_id"]) ?? null;
     const title = asOptionalString(payload["title"]);
     const instruction = asOptionalString(payload["instruction"]);
+    const prompt = asOptionalString(payload["prompt"]);
     const runTimeLocal = asOptionalString(payload["run_time_local"]);
     const timezone = asOptionalString(payload["timezone"]);
     const weekday = asOptionalNumber(payload["weekday"]);
     const intervalHours = asOptionalNumber(payload["interval_hours"]);
+    const intervalMinutes = asOptionalNumber(payload["interval_minutes"]);
+    const cronExpr =
+      payload["cron_expr"] === null
+        ? null
+        : asOptionalString(payload["cron_expr"]);
     const quietWhenEmpty = asOptionalBoolean(payload["quiet_when_empty"]);
     const activateImmediately = asOptionalBoolean(
       payload["activate_immediately"],
     );
+    const enabled = asOptionalBoolean(payload["enabled"]);
 
     const schedule = ctx.store.createBotSchedule({
       ownerActorId: me.actor_id,
@@ -4162,14 +4528,18 @@ export async function handlePlatformRoute(
       targetThreadId,
       ...(title !== undefined ? { title } : {}),
       ...(instruction !== undefined ? { instruction } : {}),
+      ...(prompt !== undefined ? { prompt } : {}),
       ...(cadenceKind !== undefined ? { cadenceKind } : {}),
       ...(runTimeLocal !== undefined ? { runTimeLocal } : {}),
       ...(timezone !== undefined ? { timezone } : {}),
       ...(weekday !== undefined ? { weekday } : {}),
       ...(intervalHours !== undefined ? { intervalHours } : {}),
+      ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
+      ...(cronExpr !== undefined ? { cronExpr } : {}),
       ...(precheckMode !== undefined ? { precheckMode } : {}),
       ...(quietWhenEmpty !== undefined ? { quietWhenEmpty } : {}),
       ...(activateImmediately !== undefined ? { activateImmediately } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
     });
 
     return { status: 201, body: Object.freeze({ schedule }) };
@@ -4263,26 +4633,49 @@ export async function handlePlatformRoute(
       payload["interval_hours"] === null
         ? null
         : asOptionalNumber(payload["interval_hours"]);
+    const intervalMinutes =
+      payload["interval_minutes"] === null
+        ? null
+        : asOptionalNumber(payload["interval_minutes"]);
+    const cronExpr =
+      payload["cron_expr"] === null
+        ? null
+        : asOptionalString(payload["cron_expr"]);
+    const enabled = asOptionalBoolean(payload["enabled"]);
     const quietWhenEmpty = asOptionalBoolean(payload["quiet_when_empty"]);
     const title = asOptionalString(payload["title"]);
     const instruction = asOptionalString(payload["instruction"]);
+    const prompt = asOptionalString(payload["prompt"]);
 
     const schedule = ctx.store.updateBotSchedule({
       scheduleId,
       ownerActorId: me.actor_id,
       ...(status !== undefined ? { status } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
       ...(cadenceKind !== undefined ? { cadenceKind } : {}),
       ...(runTimeLocal !== undefined ? { runTimeLocal } : {}),
       ...(timezone !== undefined ? { timezone } : {}),
       ...(weekday !== undefined ? { weekday } : {}),
       ...(intervalHours !== undefined ? { intervalHours } : {}),
+      ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
+      ...(cronExpr !== undefined ? { cronExpr } : {}),
       ...(precheckMode !== undefined ? { precheckMode } : {}),
       ...(quietWhenEmpty !== undefined ? { quietWhenEmpty } : {}),
       ...(title !== undefined ? { title } : {}),
       ...(instruction !== undefined ? { instruction } : {}),
+      ...(prompt !== undefined ? { prompt } : {}),
     });
 
     return { status: 200, body: Object.freeze({ schedule }) };
+  }
+
+  if (method === "DELETE" && schedulePatchMatch) {
+    const scheduleId = decodeSegment(schedulePatchMatch[1]);
+    const deleted = ctx.store.deleteBotSchedule({
+      scheduleId,
+      ownerActorId: me.actor_id,
+    });
+    return { status: 200, body: deleted };
   }
 
   // ─── Cloud LLM Providers & Local OAR Runtimes ────────────────────────────
@@ -4535,13 +4928,14 @@ export async function handlePlatformRoute(
   }
 
   if (method === "GET" && pathname === "/v1/platform/bots/templates") {
-    return {
-      status: 200,
-      body: Object.freeze({
+    return buildConditionalJsonResponse(
+      Object.freeze({
         items: BOT_SCENARIO_TEMPLATES,
         templates: BOT_SCENARIO_TEMPLATES,
       }),
-    };
+      headers["if-none-match"],
+      me.actor_id,
+    );
   }
 
   if (method === "GET" && pathname === "/v1/platform/bots") {
@@ -5067,6 +5461,25 @@ export async function handlePlatformRoute(
   }
 
   const botPatchMatch = /^\/v1\/platform\/bots\/([^/]+)$/.exec(pathname);
+  if (method === "DELETE" && botPatchMatch) {
+    const handle = decodeSegment(botPatchMatch[1]);
+    const deleted = ctx.store.deleteBotActor(handle, me.actor_id);
+    ctx.events.publish({
+      type: "camp.updated",
+      actorHandle: me.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({
+        action: "bot_deleted",
+        deleted_bot_id: deleted.deleted_bot_id,
+        handle: deleted.handle,
+      }),
+    });
+    return {
+      status: 200,
+      body: deleted,
+    };
+  }
+
   if (method === "PATCH" && botPatchMatch) {
     const handle = decodeSegment(botPatchMatch[1]);
     const payload = asObject(req.body);
@@ -7301,7 +7714,20 @@ export async function handlePlatformRoute(
     return { status: 201, body: Object.freeze({ report }) };
   }
 
-  if (method === "POST" && pathname === "/v1/platform/moderation/block") {
+  if (
+    method === "GET" &&
+    (pathname === "/v1/platform/blocks" ||
+      pathname === "/v1/platform/moderation/blocks")
+  ) {
+    const items = ctx.store.listBlockedActorsForActor(me.actor_id);
+    return { status: 200, body: Object.freeze({ items }) };
+  }
+
+  if (
+    method === "POST" &&
+    (pathname === "/v1/platform/moderation/block" ||
+      pathname === "/v1/platform/blocks")
+  ) {
     const payload = asObject(req.body);
     let blockedActorId =
       asOptionalString(payload["blocked_actor_id"])?.trim() ?? "";
@@ -7329,7 +7755,7 @@ export async function handlePlatformRoute(
   }
 
   const moderationUnblockMatch =
-    /^\/v1\/platform\/moderation\/block\/([^/]+)$/.exec(pathname);
+    /^\/v1\/platform\/(?:moderation\/block|blocks)\/([^/]+)$/.exec(pathname);
   if (method === "DELETE" && moderationUnblockMatch) {
     const ref = decodeSegment(moderationUnblockMatch[1]);
     const target = ctx.store.resolveActorByHandle(ref);
@@ -7344,6 +7770,53 @@ export async function handlePlatformRoute(
         ok: true,
         removed: res.removed,
         blocked_actor_id: blockedActorId,
+      }),
+    };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/admin/backup") {
+    if (!ctx.store.isServerAdminActor(me.actor_id)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "仅平台管理员可执行在线数据备份。",
+      );
+    }
+    const configuredBackupDir = (process.env["BOTCAMP_BACKUP_DIR"] ?? "").trim();
+    const isLoopback = req.isLoopbackRequest === true;
+    if (!isLoopback && configuredBackupDir.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "在线备份接口仅允许本机回环请求或配置 BOTCAMP_BACKUP_DIR 根目录后调用。",
+      );
+    }
+    const backupRoot =
+      configuredBackupDir.length > 0
+        ? path.resolve(configuredBackupDir)
+        : ctx.store.dbPath !== ":memory:"
+          ? path.join(path.dirname(ctx.store.dbPath), "backups")
+          : "";
+    if (backupRoot.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "In-memory SQLite instance cannot create a disk backup bundle without a file-backed DB.",
+      );
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const bundleDir = path.join(
+      backupRoot,
+      `backup-${stamp}-${randomUUID().slice(0, 6)}`,
+    );
+    const manifest = ctx.store.backupBundleToDir(bundleDir);
+    ctx.onBackupSuccess?.(ctx.store.getLastBackupSuccessTimestampSeconds());
+    return {
+      status: 201,
+      body: Object.freeze({
+        ok: true,
+        manifest,
+        backup_dir: manifest.bundle_dir,
       }),
     };
   }
@@ -7600,7 +8073,9 @@ export async function handlePlatformRoute(
   }
 
   if (method === "GET" && pathname === "/v1/platform/sync/pull") {
-    const rawSince = searchParams.get("since_seq")?.trim();
+    const rawSince =
+      searchParams.get("since_seq")?.trim() ||
+      searchParams.get("since")?.trim();
     const sinceSeq =
       rawSince && /^\d+$/.test(rawSince) ? Number.parseInt(rawSince, 10) : 0;
     const rawLimit = searchParams.get("limit")?.trim();
@@ -7718,13 +8193,27 @@ export function handlePlatformSseHttpRequest(params: {
 
   try {
     params.assertCredentialBarriers();
-    const actor = resolvePlatformActor({
-      ctx,
-      headers: normalizedHeaders,
-      bearerToken,
-      searchParams: parsedUrl.searchParams,
-      method: "GET",
-    });
+    const sseTicket = parsedUrl.searchParams.get("ticket")?.trim() || null;
+    let actor: PublicActorView;
+    if (sseTicket !== null) {
+      const consumed = ctx.store.consumeSseTicket(sseTicket);
+      if (!consumed) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.UNAUTHORIZED,
+          401,
+          "Invalid, expired, or already used SSE ticket.",
+        );
+      }
+      actor = consumed;
+    } else {
+      actor = resolvePlatformActor({
+        ctx,
+        headers: normalizedHeaders,
+        bearerToken,
+        searchParams: parsedUrl.searchParams,
+        method: "GET",
+      });
+    }
 
     const rawSince =
       normalizedHeaders["last-event-id"] ??
@@ -7734,12 +8223,14 @@ export function handlePlatformSseHttpRequest(params: {
       rawSince && /^\d+$/.test(rawSince.trim())
         ? Number.parseInt(rawSince.trim(), 10)
         : undefined;
+    const lastEpoch = parsedUrl.searchParams.get("last_epoch")?.trim() || null;
 
     const cleanup = ctx.events.attachSseStream({
       res,
       actorId: actor.actor_id,
       actorHandle: actor.handle,
       ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+      ...(lastEpoch !== null ? { lastEpoch } : {}),
     });
 
     req.on("close", cleanup);

@@ -2,6 +2,7 @@ import {
   BookmarkPlus,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   Cpu,
@@ -10,17 +11,19 @@ import {
   FolderGit2,
   Megaphone,
   MessageCircle,
+  OctagonX,
   Palette,
   RotateCcw,
   SearchCheck,
   ShieldCheck,
   Square,
   Stethoscope,
+  Trash2,
   UserPlus,
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ActorGatekeeperPatchInput,
   ActorView,
@@ -30,6 +33,7 @@ import type {
   SocialProfileDetail,
   ThreadSummary,
   WorkspaceTask,
+  WorkspaceTaskRevisionSnapshot,
 } from "../types.js";
 import {
   applyStatusMeta,
@@ -37,6 +41,7 @@ import {
   engineLabelForBot,
   formatShortTime,
   humanizeTaskStatusLabel,
+  stripMarkdownToPlainText,
 } from "../utils.js";
 import { ArtifactAnnotatableViewer } from "./ArtifactAnnotatableViewer.js";
 import { Avatar } from "./Avatar.js";
@@ -70,7 +75,11 @@ export interface InspectorDrawerProps {
     taskId: string,
     feedbackOrPayload: ReviseTaskInput,
   ) => Promise<void>;
-  readonly onRollbackTask: (taskId: string) => void;
+  readonly onRollbackTask: (
+    taskId: string,
+    targetRevision?: number,
+  ) => Promise<void> | void;
+  readonly onReopenTask?: (taskId: string) => Promise<void> | void;
   readonly onStopTask: (taskId: string) => void;
   readonly onHandoffTask: (
     taskId: string,
@@ -87,6 +96,12 @@ export interface InspectorDrawerProps {
   readonly onInquireProfile?: (handle: string) => Promise<void>;
   readonly onOpenVillagerCustomizer?: (botHandle: string) => void;
   readonly onVisitHostCamp?: (hostHandle: string) => void;
+  readonly onOpenStudioSharePoster?: (() => void) | undefined;
+  readonly isBlockedByMe?: boolean | undefined;
+  readonly onToggleBlock?:
+    | ((handle: string, currentlyBlocked: boolean) => Promise<void> | void)
+    | undefined;
+  readonly onDeleteBot?: ((handle: string) => Promise<void> | void) | undefined;
   readonly minimalistMode?: boolean;
   readonly previewVariantId?: string | null | undefined;
   readonly onPreviewTaskVariant?: ((taskId: string, variantId: string) => void) | undefined;
@@ -111,6 +126,7 @@ export function InspectorDrawer({
   onSelectTaskVariant,
   onReviseTask,
   onRollbackTask,
+  onReopenTask,
   onStopTask,
   onHandoffTask,
   onPublishTaskToFeed,
@@ -122,6 +138,10 @@ export function InspectorDrawer({
   onInquireProfile,
   onOpenVillagerCustomizer,
   onVisitHostCamp,
+  onOpenStudioSharePoster,
+  isBlockedByMe,
+  onToggleBlock,
+  onDeleteBot,
   minimalistMode = false,
   previewVariantId: externalPreviewVariantId,
   onPreviewTaskVariant,
@@ -134,6 +154,12 @@ export function InspectorDrawer({
   const [handoffing, setHandoffing] = useState(false);
   const [selectingVariant, setSelectingVariant] = useState(false);
   const [localPreviewVariantId, setLocalPreviewVariantId] = useState<string | null>(null);
+  const [versionMenuOpen, setVersionMenuOpen] = useState(false);
+  const [previewRevision, setPreviewRevision] = useState<number | null>(null);
+  const [rollingBackRevision, setRollingBackRevision] = useState(false);
+  const [reopeningTask, setReopeningTask] = useState(false);
+  const [blockingBusy, setBlockingBusy] = useState(false);
+  const [deletingOwnBot, setDeletingOwnBot] = useState(false);
   const previewVariantId = externalPreviewVariantId ?? localPreviewVariantId;
   const setPreviewVariantId = (nextVariantId: string | null): void => {
     setLocalPreviewVariantId(nextVariantId);
@@ -150,6 +176,39 @@ export function InspectorDrawer({
   const [gkRules, setGkRules] = useState("");
   const [savingGk, setSavingGk] = useState(false);
   const [inquiringProfile, setInquiringProfile] = useState(false);
+
+  const versionSnapshots = useMemo<readonly WorkspaceTaskRevisionSnapshot[]>(() => {
+    if (!task) return [];
+    const byRev = new Map<number, WorkspaceTaskRevisionSnapshot>();
+    for (const snap of task.revision_history ?? []) {
+      byRev.set(snap.revision, snap);
+    }
+    if (
+      task.revision > 1 &&
+      !byRev.has(task.revision - 1) &&
+      task.previous_artifacts &&
+      task.previous_artifacts.length > 0
+    ) {
+      byRev.set(task.revision - 1, {
+        revision: task.revision - 1,
+        summary: "上一版本历史快照",
+        artifacts: task.previous_artifacts,
+        updated_at: task.updated_at,
+      });
+    }
+    if (!byRev.has(task.revision)) {
+      byRev.set(task.revision, {
+        revision: task.revision,
+        summary: task.summary,
+        artifacts: task.artifacts,
+        ...(task.variant_candidates
+          ? { variant_candidates: task.variant_candidates }
+          : {}),
+        updated_at: task.updated_at,
+      });
+    }
+    return [...byRev.values()].sort((a, b) => b.revision - a.revision);
+  }, [task]);
 
   useEffect(() => {
     setReviseOpen(false);
@@ -171,13 +230,33 @@ export function InspectorDrawer({
       const safeIdx = idx >= 0 ? idx : 0;
       setSelectedArtifactIdx(safeIdx);
     }
-  }, [state, task]);
+  }, [state, task, profileDetail]);
 
-  // Only reset the previewed candidate when a different task is opened (not on polling refreshes).
+  useEffect(() => {
+    if (!versionMenuOpen) return;
+    const onCaptureEscape = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setVersionMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onCaptureEscape, true);
+    return () => window.removeEventListener("keydown", onCaptureEscape, true);
+  }, [versionMenuOpen]);
+
+  // Reset previewed candidate and historical revision when switching task or when revision advances.
   const workbenchTaskId = task?.task_id ?? null;
+  const workbenchLatestRevision = task?.revision ?? null;
   useEffect(() => {
     setLocalPreviewVariantId(null);
+    setPreviewRevision(null);
+    setVersionMenuOpen(false);
   }, [workbenchTaskId]);
+  useEffect(() => {
+    setPreviewRevision(null);
+    setVersionMenuOpen(false);
+  }, [workbenchLatestRevision]);
 
   useEffect(() => {
     if (state.kind === "closed") return;
@@ -308,37 +387,56 @@ export function InspectorDrawer({
                 </div>
               </div>
 
-              {/* Visit Host Camp CTA (shown only for own profile or own bots to avoid no-op self-loop) */}
-              {!minimalistMode &&
-              onVisitHostCamp &&
-              me &&
+              {/* Visit Host Camp CTA & First-Class Studio Share Poster Entry */}
+              {me &&
               (actor.handle === me.handle ||
-                (actor.kind === "bot" && actor.owner_handle === me.handle)) ? (
-                <button
-                  type="button"
-                  className="bc-btn"
-                  data-testid="profile-visit-camp-btn"
-                  style={{
-                    width: "100%",
-                    background:
-                      "linear-gradient(135deg, #4da66d 0%, #3a8d59 100%)",
-                    borderColor: "#357f50",
-                    color: "#ffffff",
-                    boxShadow: "0 3px 10px rgba(58, 141, 89, 0.28)",
-                    padding: "9px 14px",
-                  }}
-                  onClick={() =>
-                    onVisitHostCamp(
-                      actor.kind === "bot" && actor.owner_handle
-                        ? actor.owner_handle
-                        : actor.handle,
-                    )
-                  }
-                >
-                  {actor.handle === me.handle
-                    ? "回到我的工作室"
-                    : "在我的工作室查看该助理"}
-                </button>
+                (actor.kind === "bot" && actor.owner_handle === me.handle)) &&
+              ((!minimalistMode && Boolean(onVisitHostCamp)) ||
+                Boolean(onOpenStudioSharePoster)) ? (
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {!minimalistMode && onVisitHostCamp ? (
+                    <button
+                      type="button"
+                      className="bc-btn"
+                      data-testid="profile-visit-camp-btn"
+                      style={{
+                        flex: "1 1 140px",
+                        background:
+                          "linear-gradient(135deg, #4da66d 0%, #3a8d59 100%)",
+                        borderColor: "#357f50",
+                        color: "#ffffff",
+                        boxShadow: "0 3px 10px rgba(58, 141, 89, 0.28)",
+                        padding: "9px 14px",
+                      }}
+                      onClick={() =>
+                        onVisitHostCamp(
+                          actor.kind === "bot" && actor.owner_handle
+                            ? actor.owner_handle
+                            : actor.handle,
+                        )
+                      }
+                    >
+                      {actor.handle === me.handle
+                        ? "回到我的工作室"
+                        : "在我的工作室查看该助理"}
+                    </button>
+                  ) : null}
+                  {onOpenStudioSharePoster ? (
+                    <button
+                      type="button"
+                      className="bc-btn"
+                      data-testid="open-studio-share-poster-btn"
+                      style={{
+                        flex: "1 1 120px",
+                        padding: "9px 14px",
+                        whiteSpace: "nowrap",
+                      }}
+                      onClick={onOpenStudioSharePoster}
+                    >
+                      <span>📤 分享名片</span>
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
 
               {/* Actions */}
@@ -386,6 +484,7 @@ export function InspectorDrawer({
                       type="button"
                       className="bc-btn primary"
                       style={{ flex: 1 }}
+                      disabled={Boolean(isBlockedByMe ?? profileDetail.blocked_by_me)}
                       onClick={() => onStartDirectChat(actor.handle)}
                     >
                       <MessageCircle size={15} />
@@ -402,6 +501,61 @@ export function InspectorDrawer({
                       {profileDetail.is_following ? "已关注" : "+ 关注"}
                     </button>
                   </div>
+
+                  {onToggleBlock ? (
+                    <button
+                      type="button"
+                      className={`bc-btn sm ${
+                        (isBlockedByMe ?? profileDetail.blocked_by_me)
+                          ? "amber"
+                          : "ghost"
+                      }`}
+                      data-testid="profile-block-toggle-btn"
+                      disabled={blockingBusy}
+                      style={{ width: "100%" }}
+                      onClick={() => {
+                        if (blockingBusy) return;
+                        const currentlyBlocked = Boolean(
+                          isBlockedByMe ?? profileDetail.blocked_by_me,
+                        );
+                        setBlockingBusy(true);
+                        void Promise.resolve(
+                          onToggleBlock(actor.handle, currentlyBlocked),
+                        ).finally(() => setBlockingBusy(false));
+                      }}
+                    >
+                      <OctagonX size={13} />
+                      <span>
+                        {blockingBusy
+                          ? "处理中…"
+                          : (isBlockedByMe ?? profileDetail.blocked_by_me)
+                            ? "解除拉黑"
+                            : "拉黑屏蔽"}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {actor.kind === "bot" &&
+                  actor.owner_handle === me.handle &&
+                  onDeleteBot ? (
+                    <button
+                      type="button"
+                      className="bc-btn sm danger"
+                      data-testid={`drawer-delete-bot-btn-${actor.handle}`}
+                      disabled={deletingOwnBot}
+                      style={{ width: "100%" }}
+                      onClick={() => {
+                        if (deletingOwnBot) return;
+                        setDeletingOwnBot(true);
+                        void Promise.resolve(onDeleteBot(actor.handle)).finally(
+                          () => setDeletingOwnBot(false),
+                        );
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      <span>{deletingOwnBot ? "删除中…" : "删除自定义助理"}</span>
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -632,11 +786,15 @@ export function InspectorDrawer({
                         }}
                       >
                         <div style={{ fontWeight: 700, fontSize: "13px", marginBottom: 4 }}>
-                          {p.title || "广场动态"}
+                          {stripMarkdownToPlainText(p.title) || "广场动态"}
                         </div>
                         <div style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                          {p.body.slice(0, 120)}
-                          {p.body.length > 120 ? "…" : ""}
+                          {(() => {
+                            const plain = stripMarkdownToPlainText(p.body);
+                            return plain.length > 120
+                              ? `${plain.slice(0, 120)}…`
+                              : plain;
+                          })()}
                         </div>
                       </div>
                     ))}
@@ -780,7 +938,18 @@ export function InspectorDrawer({
   }
 
   // ─── Workspace Task / Diff / Artifact Inspector Mode ────────────────────
-  const activeArtifact = task?.artifacts[selectedArtifactIdx] ?? null;
+  const activeHistoricalSnapshot =
+    task && previewRevision !== null && previewRevision !== task.revision
+      ? (versionSnapshots.find((s) => s.revision === previewRevision) ?? null)
+      : null;
+  const displayedRevision = activeHistoricalSnapshot?.revision ?? task?.revision ?? 1;
+  const canSelectVersion = Boolean(
+    task && (task.revision > 1 || versionSnapshots.length > 1),
+  );
+  const displayedArtifacts =
+    activeHistoricalSnapshot?.artifacts ?? task?.artifacts ?? [];
+  const activeArtifact =
+    displayedArtifacts[selectedArtifactIdx] ?? displayedArtifacts[0] ?? null;
   const applyMeta = task ? applyStatusMeta(task.apply_status) : null;
   const isDiskApplyApproval = Boolean(
     task?.source_project_dir &&
@@ -792,14 +961,18 @@ export function InspectorDrawer({
       task.authority_owner_handle.toLowerCase() !== me.handle.toLowerCase(),
   );
 
-  const variants = task?.variant_candidates ?? [];
+  const variants =
+    activeHistoricalSnapshot?.variant_candidates ??
+    task?.variant_candidates ??
+    [];
   const hasTwoVariants = variants.length >= 2;
   const activeVariantId =
     previewVariantId ?? task?.selected_variant_id ?? variants[0]?.variant_id ?? null;
   const activeVariant =
     variants.find((v) => v.variant_id === activeVariantId) ?? variants[0] ?? null;
   const isActiveVariantAdopted = Boolean(
-    task &&
+    !activeHistoricalSnapshot &&
+      task &&
       activeVariant &&
       task.selected_variant_id === activeVariant.variant_id &&
       task.status === "accepted",
@@ -826,7 +999,23 @@ export function InspectorDrawer({
         : null;
   const previousArtifactContent = (() => {
     if (!paperDoc || !task) return null;
-    if (task.previous_artifacts && task.previous_artifacts.length > 0) {
+    if (displayedRevision > 1) {
+      const priorSnap = versionSnapshots.find(
+        (s) => s.revision === displayedRevision - 1,
+      );
+      if (priorSnap && priorSnap.artifacts.length > 0) {
+        const matchInPrior = priorSnap.artifacts.find(
+          (a) => a.filename === paperDoc.filename,
+        );
+        if (matchInPrior) return matchInPrior.content;
+        return priorSnap.artifacts[0]?.content ?? null;
+      }
+    }
+    if (
+      !activeHistoricalSnapshot &&
+      task.previous_artifacts &&
+      task.previous_artifacts.length > 0
+    ) {
       const exactMatch = task.previous_artifacts.find(
         (a) => a.filename === paperDoc.filename,
       );
@@ -835,12 +1024,21 @@ export function InspectorDrawer({
         return task.previous_artifacts[0]?.content ?? null;
       }
     }
-    if ((task.revision ?? 1) >= 2 && activeArtifact?.base_content) {
+    if (displayedRevision >= 2 && activeArtifact?.base_content) {
       return activeArtifact.base_content;
     }
     return null;
   })();
+  const isPreviewingHistoricalSnapshot = Boolean(activeHistoricalSnapshot);
+  const isAcceptedLocked = Boolean(
+    !isPreviewingHistoricalSnapshot && task && task.status === "accepted",
+  );
   const canRevise =
+    !isPreviewingHistoricalSnapshot &&
+    task !== null &&
+    (task.status === "waiting_approval" || task.status === "delivered");
+  const canHandoffReview =
+    !isPreviewingHistoricalSnapshot &&
     task !== null &&
     (task.status === "waiting_approval" ||
       task.status === "delivered" ||
@@ -876,6 +1074,13 @@ export function InspectorDrawer({
       className="bc-drawer bc-workbench"
       data-testid="inspector-drawer"
       aria-label="📄 成果阅读与直接批注"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && versionMenuOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setVersionMenuOpen(false);
+        }
+      }}
     >
       <div className="bc-drawer-header bc-workbench-header">
         <div className="bc-workbench-title">
@@ -884,7 +1089,88 @@ export function InspectorDrawer({
             {task?.title ?? "成果阅读与直接批注"}
           </span>
           {task ? (
-            <span className="bc-version-pill">v{String(task.revision)}</span>
+            canSelectVersion ? (
+              <div className="bc-version-dropdown-wrap">
+                <button
+                  type="button"
+                  className={`bc-version-pill bc-version-pill-interactive ${
+                    activeHistoricalSnapshot ? "previewing-history" : ""
+                  }`}
+                  data-testid="workbench-version-selector-btn"
+                  aria-haspopup="listbox"
+                  aria-expanded={versionMenuOpen}
+                  title="点击切换预览历史版本快照"
+                  onClick={() => setVersionMenuOpen((prev) => !prev)}
+                >
+                  <span>v{String(displayedRevision)}</span>
+                  <ChevronDown size={11} aria-hidden="true" />
+                </button>
+                {versionMenuOpen ? (
+                  <>
+                    <div
+                      className="bc-minimal-popover-scrim"
+                      onClick={() => setVersionMenuOpen(false)}
+                    />
+                    <div
+                      className="bc-version-dropdown bc-version-dropdown-menu"
+                      data-testid="workbench-version-menu"
+                      role="listbox"
+                      aria-label="版本历史快照"
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setVersionMenuOpen(false);
+                        }
+                      }}
+                    >
+                      {versionSnapshots.map((snap) => {
+                        const isLatest = snap.revision === task.revision;
+                        const isSelectedRev =
+                          snap.revision === displayedRevision;
+                        return (
+                          <button
+                            key={snap.revision}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelectedRev}
+                            className={`bc-version-dropdown-item ${
+                              isSelectedRev ? "active" : ""
+                            }`}
+                            data-testid={`workbench-version-option-v${String(snap.revision)}`}
+                            onClick={() => {
+                              setPreviewRevision(
+                                isLatest ? null : snap.revision,
+                              );
+                              setSelectedArtifactIdx(0);
+                              setVersionMenuOpen(false);
+                            }}
+                          >
+                            <div className="bc-version-dropdown-item-top">
+                              <span className="bc-version-dropdown-rev">
+                                v{String(snap.revision)}
+                                {isLatest ? " · 当前最新" : " · 历史快照"}
+                              </span>
+                              <span className="bc-version-dropdown-time">
+                                {formatShortTime(snap.updated_at)}
+                              </span>
+                            </div>
+                            {snap.summary ? (
+                              <div className="bc-version-dropdown-summary">
+                                {snap.summary.slice(0, 56)}
+                                {snap.summary.length > 56 ? "…" : ""}
+                              </div>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            ) : (
+              <span className="bc-version-pill">v{String(task.revision)}</span>
+            )
           ) : null}
         </div>
 
@@ -996,9 +1282,60 @@ export function InspectorDrawer({
               ) : null}
             </div>
 
-            {task.artifacts.length > 1 && !previewVariantId ? (
+            {activeHistoricalSnapshot ? (
+              <div
+                className="bc-history-preview-banner"
+                data-testid="workbench-history-preview-banner"
+              >
+                <div className="bc-history-preview-text">
+                  <span>
+                    正在预览历史快照{" "}
+                    <strong>v{String(activeHistoricalSnapshot.revision)}</strong>{" "}
+                    · 当前最新为 <strong>v{String(task.revision)}</strong>
+                  </span>
+                </div>
+                <div className="bc-history-preview-actions">
+                  <button
+                    type="button"
+                    className="bc-btn sm ghost"
+                    data-testid="workbench-exit-history-preview-btn"
+                    onClick={() => setPreviewRevision(null)}
+                  >
+                    返回最新版 (v{String(task.revision)})
+                  </button>
+                  <button
+                    type="button"
+                    className="bc-btn sm primary"
+                    data-testid="workbench-restore-revision-btn"
+                    disabled={rollingBackRevision}
+                    onClick={() => {
+                      if (rollingBackRevision) return;
+                      setRollingBackRevision(true);
+                      void Promise.resolve(
+                        onRollbackTask(
+                          task.task_id,
+                          activeHistoricalSnapshot.revision,
+                        ),
+                      )
+                        .then(() => {
+                          setPreviewRevision(null);
+                        })
+                        .finally(() => setRollingBackRevision(false));
+                    }}
+                  >
+                    <span>
+                      {rollingBackRevision
+                        ? "回滚恢复中…"
+                        : "⏪ 回滚恢复到此版"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {displayedArtifacts.length > 1 && !previewVariantId ? (
               <div className="bc-workbench-file-tabs">
-                {task.artifacts.map((art, idx) => {
+                {displayedArtifacts.map((art, idx) => {
                   const kindSym = changeKindSymbol(art.change_kind);
                   return (
                     <button
@@ -1031,9 +1368,13 @@ export function InspectorDrawer({
                   content={paperDoc.content}
                   previousContent={previousArtifactContent}
                   unifiedDiff={paperDoc.unifiedDiff}
-                  revisionNumber={task.revision ?? 1}
+                  revisionNumber={displayedRevision}
+                  readOnly={isPreviewingHistoricalSnapshot || isAcceptedLocked}
                   busy={submittingRevise || task.apply_status === "applying"}
                   onSubmitAnnotations={async (annotations, summaryNote) => {
+                    if (isPreviewingHistoricalSnapshot || isAcceptedLocked) {
+                      return;
+                    }
                     setSubmittingRevise(true);
                     try {
                       await onReviseTask(task.task_id, {
@@ -1055,71 +1396,110 @@ export function InspectorDrawer({
             </div>
 
             {/* Calm decision row: one primary decision + revise, everything else folds below */}
-            <div className="bc-workbench-actions">
-              {task.status === "queued" || task.status === "running" ? (
-                <button
-                  type="button"
-                  className="bc-btn ghost"
-                  data-testid="drawer-stop-bot-btn"
-                  onClick={() => onStopTask(task.task_id)}
-                >
-                  <Square size={12} />
-                  <span>停止执行</span>
-                </button>
-              ) : null}
-
-              {task.status === "waiting_approval" ? (
-                isBlockedNonOwnerApproval ? (
-                  <div
-                    className="bc-owner-approval-badge"
-                    data-testid="owner-only-approval-badge"
-                    title={`群成员可直接起草或提出修改建议；确认落盘/对外执行需由负责人 @${task.authority_owner_handle ?? ""} 拍板`}
+            {!isPreviewingHistoricalSnapshot ? (
+              <div className="bc-workbench-actions">
+                {task.status === "queued" || task.status === "running" ? (
+                  <button
+                    type="button"
+                    className="bc-btn ghost"
+                    data-testid="drawer-stop-bot-btn"
+                    onClick={() => onStopTask(task.task_id)}
                   >
-                    <span>🔒 待 @{task.authority_owner_handle} 拍板</span>
-                  </div>
-                ) : (
+                    <Square size={12} />
+                    <span>停止执行</span>
+                  </button>
+                ) : null}
+
+                {task.status === "waiting_approval" ? (
+                  isBlockedNonOwnerApproval ? (
+                    <div
+                      className="bc-owner-approval-badge"
+                      data-testid="owner-only-approval-badge"
+                      title={`群成员可直接起草或提出修改建议；确认落盘/对外执行需由负责人 @${task.authority_owner_handle ?? ""} 拍板`}
+                    >
+                      <span>🔒 待 @{task.authority_owner_handle} 拍板</span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="bc-btn primary"
+                      data-testid="drawer-approve-task-btn"
+                      disabled={task.apply_status === "applying"}
+                      onClick={() => onApproveTask(task.task_id)}
+                    >
+                      <ShieldCheck size={14} />
+                      <span>
+                        {isDiskApplyApproval ? "批准并写入本地目录" : "批准并交付"}
+                      </span>
+                    </button>
+                  )
+                ) : null}
+
+                {task.status === "delivered" ? (
                   <button
                     type="button"
                     className="bc-btn primary"
-                    data-testid="drawer-approve-task-btn"
-                    disabled={task.apply_status === "applying"}
-                    onClick={() => onApproveTask(task.task_id)}
+                    data-testid="drawer-accept-task-btn"
+                    onClick={() => onAcceptTask(task.task_id)}
                   >
-                    <ShieldCheck size={14} />
+                    <CheckCircle2 size={14} />
+                    <span>确认采用</span>
+                  </button>
+                ) : null}
+
+                {canRevise ? (
+                  <button
+                    type="button"
+                    className={`bc-btn ghost ${reviseOpen ? "active" : ""}`}
+                    data-testid="drawer-revise-task-btn"
+                    disabled={task.apply_status === "applying"}
+                    onClick={() => setReviseOpen((prev) => !prev)}
+                  >
+                    <Wrench size={13} />
+                    <span>整体修改意见（生成 v{String(task.revision + 1)}）</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {isAcceptedLocked ? (
+              <div
+                className="bc-accepted-governance-callout"
+                data-testid="workbench-accepted-governance-callout"
+              >
+                <div className="bc-accepted-governance-copy">
+                  <div className="bc-accepted-governance-title">
+                    ✅ 当前成果已验收归档
+                  </div>
+                  <div className="bc-accepted-governance-desc">
+                    已验收版本处于只读锁定保护状态，如需继续迭代请开启新一轮修订草稿。
+                  </div>
+                </div>
+                {onReopenTask ? (
+                  <button
+                    type="button"
+                    className="bc-btn sm primary"
+                    data-testid="workbench-reopen-task-btn"
+                    disabled={reopeningTask}
+                    onClick={() => {
+                      if (reopeningTask) return;
+                      setReopeningTask(true);
+                      void Promise.resolve(onReopenTask(task.task_id))
+                        .then(() => {
+                          setReviseOpen(true);
+                        })
+                        .finally(() => setReopeningTask(false));
+                    }}
+                  >
                     <span>
-                      {isDiskApplyApproval ? "批准并写入本地目录" : "批准并交付"}
+                      {reopeningTask ? "开启中…" : "🔓 基于此版开启新修订"}
                     </span>
                   </button>
-                )
-              ) : null}
+                ) : null}
+              </div>
+            ) : null}
 
-              {task.status === "delivered" ? (
-                <button
-                  type="button"
-                  className="bc-btn primary"
-                  data-testid="drawer-accept-task-btn"
-                  onClick={() => onAcceptTask(task.task_id)}
-                >
-                  <CheckCircle2 size={14} />
-                  <span>确认采用</span>
-                </button>
-              ) : null}
-
-              {canRevise ? (
-                <button
-                  type="button"
-                  className={`bc-btn ghost ${reviseOpen ? "active" : ""}`}
-                  data-testid="drawer-revise-task-btn"
-                  disabled={task.apply_status === "applying"}
-                  onClick={() => setReviseOpen((prev) => !prev)}
-                >
-                  <Wrench size={13} />
-                  <span>整体修改意见（生成 v{String(task.revision + 1)}）</span>
-                </button>
-              ) : null}
-            </div>
-
-            {reviseOpen ? (
+            {canRevise && reviseOpen ? (
               <div className="bc-revise-box">
                 <textarea
                   className="bc-field-textarea"
@@ -1167,7 +1547,9 @@ export function InspectorDrawer({
               <summary>任务详情、权限说明与保存为长期习惯</summary>
               <div className="bc-workbench-details-body">
                 {task.summary || task.goal ? (
-                  <p className="bc-workbench-goal">{task.summary || task.goal}</p>
+                  <p className="bc-workbench-goal">
+                    {stripMarkdownToPlainText(task.summary || task.goal)}
+                  </p>
                 ) : null}
 
                 {task.source_project_dir ? (
@@ -1214,7 +1596,7 @@ export function InspectorDrawer({
                 ) : null}
 
                 <div className="bc-workbench-secondary-actions">
-                  {canRevise ? (
+                  {canHandoffReview ? (
                     <button
                       type="button"
                       className="bc-btn sm ghost"

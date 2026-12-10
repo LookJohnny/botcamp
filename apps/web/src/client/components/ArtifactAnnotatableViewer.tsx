@@ -50,6 +50,7 @@ export interface ArtifactAnnotatableViewerProps {
   readonly unifiedDiff?: string | null | undefined;
   readonly revisionNumber?: number | undefined;
   readonly busy?: boolean | undefined;
+  readonly readOnly?: boolean | undefined;
   readonly onDraftPinsChange?:
     | ((pins: readonly AnnotatableDraftPin[]) => void)
     | undefined;
@@ -263,9 +264,28 @@ function truncateSnippet(raw: string, maxChars = 84): string {
 
 // ─── Inline Markdown Formatter (Clean & Safe) ───────────────────────────────
 
-function renderFormattedInline(text: string): ReactNode[] {
+const VIEWER_SAFE_WEB_SCHEME_RE = new RegExp(
+  `^(?:${["http", "https"].join("|")})://\\S+$`,
+  "i",
+);
+const VIEWER_SAFE_MAIL_SCHEME_RE = new RegExp("^mailto:[^\\s<>]+$", "i");
+
+function sanitizeViewerLinkHref(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (
+    VIEWER_SAFE_WEB_SCHEME_RE.test(trimmed) ||
+    VIEWER_SAFE_MAIL_SCHEME_RE.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
+function renderFormattedInline(text: string, allowLinks = true): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)/g;
+  const regex =
+    /(`[^`\n]+`|\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)|\*\*(?:[^*\n]+|\*(?!\*)[^*\n]*)+\*\*|\*[^\s*](?:[^*\n]*?[^\s*])?\*)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let k = 0;
@@ -275,13 +295,7 @@ function renderFormattedInline(text: string): ReactNode[] {
     if (match.index > lastIdx) {
       nodes.push(text.slice(lastIdx, match.index));
     }
-    if (token.startsWith("**") && token.endsWith("**")) {
-      nodes.push(
-        <strong key={`b_${String(k++)}`} style={{ fontWeight: 700 }}>
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (token.startsWith("`") && token.endsWith("`")) {
+    if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(
         <code
           key={`c_${String(k++)}`}
@@ -292,13 +306,52 @@ function renderFormattedInline(text: string): ReactNode[] {
             background: "var(--bg-input)",
             border: "1px solid var(--border-subtle)",
             fontSize: "0.9em",
+            whiteSpace: "nowrap",
           }}
         >
           {token.slice(1, -1)}
         </code>,
       );
-    } else if (token.startsWith("*") && token.endsWith("*")) {
-      nodes.push(<em key={`i_${String(k++)}`}>{token.slice(1, -1)}</em>);
+    } else if (
+      token.startsWith("[") &&
+      match[2] !== undefined &&
+      match[3] !== undefined
+    ) {
+      const label = match[2];
+      const rawUrl = match[3];
+      const safeHref = allowLinks ? sanitizeViewerLinkHref(rawUrl) : null;
+      if (safeHref) {
+        nodes.push(
+          <a
+            key={`lnk_${String(k++)}`}
+            href={safeHref}
+            className="bc-md-link"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderFormattedInline(label, false)}
+          </a>,
+        );
+      } else {
+        nodes.push(
+          <span key={`ulnk_${String(k++)}`}>
+            {renderFormattedInline(label, false)}
+          </span>,
+        );
+      }
+    } else if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      nodes.push(
+        <strong key={`b_${String(k++)}`} style={{ fontWeight: 700 }}>
+          {renderFormattedInline(token.slice(2, -2), allowLinks)}
+        </strong>,
+      );
+    } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
+      nodes.push(
+        <em key={`i_${String(k++)}`}>
+          {renderFormattedInline(token.slice(1, -1), allowLinks)}
+        </em>,
+      );
     } else {
       nodes.push(token);
     }
@@ -1191,8 +1244,9 @@ function InteractiveTableGrid({
         </span>
       </div>
 
-      <div style={{ overflowX: "auto" }}>
+      <div className="bc-viewer-table-wrap" style={{ overflowX: "auto" }}>
         <table
+          className="bc-viewer-table"
           style={{
             width: "100%",
             borderCollapse: "collapse",
@@ -1233,7 +1287,10 @@ function InteractiveTableGrid({
                       padding: "8px 10px",
                       fontWeight: 700,
                       cursor: "pointer",
-                      whiteSpace: "nowrap",
+                      whiteSpace: "normal",
+                      minWidth: 96,
+                      overflowWrap: "break-word",
+                      wordBreak: "normal",
                       borderBottom: isSelected
                         ? "2px solid var(--accent-blue)"
                         : "1px solid var(--border-strong)",
@@ -1254,9 +1311,10 @@ function InteractiveTableGrid({
                         display: "inline-flex",
                         alignItems: "center",
                         gap: 5,
+                        flexWrap: "wrap",
                       }}
                     >
-                      <span>{header}</span>
+                      <span>{renderFormattedInline(header)}</span>
                       <span
                         style={{
                           fontSize: "10.5px",
@@ -1336,6 +1394,9 @@ function InteractiveTableGrid({
                           key={`td_${String(rowIdx)}_${String(colIdx)}`}
                           style={{
                             padding: "7px 10px",
+                            minWidth: 96,
+                            overflowWrap: "break-word",
+                            wordBreak: "normal",
                             borderBottom: "1px solid var(--border-subtle)",
                             borderLeft: "1px solid var(--border-subtle)",
                             background: isColActive
@@ -1344,7 +1405,7 @@ function InteractiveTableGrid({
                             color: "var(--text-primary)",
                           }}
                         >
-                          {row[colIdx] ?? ""}
+                          {renderFormattedInline(row[colIdx] ?? "")}
                         </td>
                       );
                     })}
@@ -2040,6 +2101,7 @@ export function ArtifactAnnotatableViewer({
   unifiedDiff,
   revisionNumber,
   busy = false,
+  readOnly = false,
   onDraftPinsChange,
   onSubmitAnnotations,
 }: ArtifactAnnotatableViewerProps) {
@@ -2128,6 +2190,10 @@ export function ArtifactAnnotatableViewer({
   // Listen to selection inside `viewer-mode-rich` (mouse drag, keyboard, or programmatic selectionchange)
   useEffect(() => {
     const syncTextSelection = (): void => {
+      if (readOnly) {
+        setSelectionPill(null);
+        return;
+      }
       const container = richSurfaceRef.current;
       const root = viewerRootRef.current;
       if (!container || !root) return;
@@ -2192,7 +2258,7 @@ export function ArtifactAnnotatableViewer({
     return () => {
       document.removeEventListener("selectionchange", syncTextSelection);
     };
-  }, []);
+  }, [readOnly]);
 
   // Parsed structures
   const richBlocks = useMemo(
@@ -2241,11 +2307,33 @@ export function ArtifactAnnotatableViewer({
   // ─── Actions ──────────────────────────────────────────────────────────────
 
   const openDraftPopover = (target: DraftTarget, targetKey: string): void => {
+    if (readOnly) return;
     setActiveDraftTarget(target);
     setActiveTargetKey(targetKey);
     setInstructionInput("");
     setSelectionPill(null);
   };
+
+  useEffect(() => {
+    if (!readOnly) return;
+    setActiveDraftTarget(null);
+    setActiveTargetKey(null);
+    setSelectionPill(null);
+  }, [readOnly]);
+
+  useEffect(() => {
+    if (!activeDraftTarget) return;
+    const onCaptureEscape = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setActiveDraftTarget(null);
+        setActiveTargetKey(null);
+      }
+    };
+    window.addEventListener("keydown", onCaptureEscape, true);
+    return () => window.removeEventListener("keydown", onCaptureEscape, true);
+  }, [activeDraftTarget]);
 
   const buildAnnotationObject = (
     target: DraftTarget,
@@ -2691,27 +2779,57 @@ export function ArtifactAnnotatableViewer({
                               {renderFormattedInline(block.text)}
                             </div>
                           ) : block.kind === "list_item" ? (
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "baseline",
-                                gap: 8,
-                                fontSize: "14.5px",
-                                lineHeight: 1.75,
-                                color: "var(--text-primary)",
-                              }}
-                            >
-                              <span
-                                style={{
-                                  color: "var(--text-muted)",
-                                  fontWeight: 600,
-                                  flexShrink: 0,
-                                }}
-                              >
-                                {block.marker}
-                              </span>
-                              <span>{renderFormattedInline(block.text)}</span>
-                            </div>
+                            (() => {
+                              const taskMatch = /^\[([ xX])\]\s+([\s\S]*)$/.exec(
+                                block.text,
+                              );
+                              const taskChecked =
+                                taskMatch !== null &&
+                                (taskMatch[1] ?? "").toLowerCase() === "x";
+                              const displayItemText = taskMatch
+                                ? (taskMatch[2] ?? "")
+                                : block.text;
+                              return (
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "baseline",
+                                    gap: 8,
+                                    fontSize: "14.5px",
+                                    lineHeight: 1.75,
+                                    color: "var(--text-primary)",
+                                  }}
+                                >
+                                  {taskMatch ? (
+                                    <input
+                                      type="checkbox"
+                                      className="bc-md-task-checkbox"
+                                      checked={taskChecked}
+                                      readOnly
+                                      tabIndex={-1}
+                                      style={{ flexShrink: 0 }}
+                                    />
+                                  ) : (
+                                    <span
+                                      style={{
+                                        color: "var(--text-muted)",
+                                        fontWeight: 600,
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      {block.marker}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={
+                                      taskChecked ? "bc-md-task-done" : undefined
+                                    }
+                                  >
+                                    {renderFormattedInline(displayItemText)}
+                                  </span>
+                                </div>
+                              );
+                            })()
                           ) : block.kind === "blockquote" ? (
                             <blockquote
                               style={{
@@ -2984,19 +3102,21 @@ export function ArtifactAnnotatableViewer({
           <div
             style={{
               padding: "7px 11px",
-              background: "rgba(255, 255, 255, 0.05)",
-              borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
+              background: "var(--bg-elevated)",
+              borderBottom: "1px solid var(--border-subtle)",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 8,
               flexWrap: "wrap",
               fontSize: "11.5px",
-              color: "#94a3b8",
+              color: "var(--text-secondary)",
             }}
           >
             <span>
-              点击行号可定位批注（按住 Shift 点击另一行可选中多行范围）
+              {sourceSubMode === "patch" && unifiedDiff
+                ? "红色为删减内容，绿色为本版新增修订"
+                : "点击行号可定位批注（按住 Shift 点击另一行可选中多行范围）"}
             </span>
             {unifiedDiff ? (
               <div style={{ display: "inline-flex", gap: 4 }}>
@@ -3072,6 +3192,7 @@ export function ArtifactAnnotatableViewer({
                   >
                     <button
                       type="button"
+                      className="bc-source-line-num"
                       data-testid={`source-line-btn-${String(lineNo)}`}
                       onClick={(e) => handleSourceLineClick(lineNo, e.shiftKey)}
                       title={`点击批注第 ${String(lineNo)} 行`}
@@ -3080,9 +3201,12 @@ export function ArtifactAnnotatableViewer({
                         minWidth: 44,
                         padding: "0 8px",
                         border: "none",
-                        borderRight: "1px solid rgba(255, 255, 255, 0.08)",
+                        borderRight: "1px solid var(--border-subtle)",
                         background: "transparent",
-                        color: inActiveRange ? "#60a5fa" : "#64748b",
+                        color: inActiveRange
+                          ? "var(--accent-blue)"
+                          : "var(--text-secondary)",
+                        fontWeight: inActiveRange ? 700 : 600,
                         textAlign: "right",
                         fontSize: "11px",
                         userSelect: "none",
@@ -3094,7 +3218,7 @@ export function ArtifactAnnotatableViewer({
                       style={{
                         margin: 0,
                         padding: "0 12px",
-                        color: "#e2e8f0",
+                        color: "var(--text-primary)",
                         whiteSpace: "pre",
                       }}
                     >
@@ -3115,6 +3239,8 @@ export function ArtifactAnnotatableViewer({
           data-testid="inline-annotation-popover"
           onKeyDown={(e) => {
             if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
               setActiveDraftTarget(null);
               setActiveTargetKey(null);
             }

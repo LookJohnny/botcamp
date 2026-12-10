@@ -3,14 +3,17 @@ import {
   CheckCircle2,
   Clock,
   Pause,
+  Pencil,
   Play,
-  ShieldCheck,
+  Plus,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { platformApi } from "../api.js";
 import type {
+  ActorView,
   BotScheduleCadenceKind,
   BotScheduleRunView,
   BotScheduleView,
@@ -18,6 +21,7 @@ import type {
   TaskToBotPromoteMode,
   TaskToBotPromoteResponse,
   TemplateInstantiateResponse,
+  ThreadSummary,
   WorkspaceTask,
 } from "../types.js";
 
@@ -25,6 +29,11 @@ export type GoldenPathModalState =
   | { readonly kind: "none" }
   | { readonly kind: "promote_task"; readonly task: WorkspaceTask }
   | { readonly kind: "schedule_task"; readonly task: WorkspaceTask }
+  | {
+      readonly kind: "manage_schedules";
+      readonly availableBots?: readonly ActorView[];
+      readonly threads?: readonly ThreadSummary[];
+    }
   | {
       readonly kind: "instantiate_template";
       readonly template: PublicReusableTemplateSummary;
@@ -99,8 +108,24 @@ export function GoldenPathModals({
     readonly BotScheduleView[]
   >([]);
   const [schedBusy, setSchedBusy] = useState<
-    "test_run" | "activate" | "toggle" | null
+    "test_run" | "activate" | "toggle" | "edit" | "delete" | null
   >(null);
+  const [manageCreateOpen, setManageCreateOpen] = useState(false);
+  const [manageBotHandle, setManageBotHandle] = useState("doc_helper");
+  const [manageThreadId, setManageThreadId] = useState("");
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(
+    null,
+  );
+  const [confirmDeleteScheduleId, setConfirmDeleteScheduleId] = useState<
+    string | null
+  >(null);
+  const [editSchedTitle, setEditSchedTitle] = useState("");
+  const [editSchedInstruction, setEditSchedInstruction] = useState("");
+  const [editSchedCadence, setEditSchedCadence] =
+    useState<BotScheduleCadenceKind>("weekdays");
+  const [editSchedTime, setEditSchedTime] = useState("09:00");
+  const [editSchedIntervalHours, setEditSchedIntervalHours] = useState(4);
+  const [editSchedEnabled, setEditSchedEnabled] = useState(true);
 
   // ─── Template Instantiate Modal State ───────────────────────────────────
   const [previewTemplate, setPreviewTemplate] =
@@ -132,6 +157,44 @@ export function GoldenPathModals({
       setDraftSchedule(null);
       setLastTestRun(null);
       setSchedBusy(null);
+      setEditingScheduleId(null);
+      setConfirmDeleteScheduleId(null);
+
+      let cancelled = false;
+      void platformApi
+        .listSchedules()
+        .then((res) => {
+          if (!cancelled) setExistingSchedules(res.items);
+        })
+        .catch(() => {
+          // Ignore transient schedule list error
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (state.kind === "manage_schedules") {
+      setSchedTitle("每日跟进与摘要巡检");
+      setSchedInstruction("汇总会话内最新沟通进展，按要点输出行动清单");
+      setSchedCadence("weekdays");
+      setSchedTime("09:00");
+      setSchedIntervalHours(4);
+      setSkipIfUnchanged(true);
+      setDraftSchedule(null);
+      setLastTestRun(null);
+      setSchedBusy(null);
+      setEditingScheduleId(null);
+      setConfirmDeleteScheduleId(null);
+      setManageCreateOpen(false);
+      const defaultBot =
+        state.availableBots?.find((b) => b.handle !== "guide")?.handle ??
+        "doc_helper";
+      setManageBotHandle(defaultBot);
+      const defaultThread =
+        state.threads?.find((t) => t.thread_kind !== "channel")?.thread_id ??
+        "";
+      setManageThreadId(defaultThread);
 
       let cancelled = false;
       void platformApi
@@ -396,9 +459,739 @@ export function GoldenPathModals({
                 onClick={() => void handleConfirmPromote()}
               >
                 <Sparkles size={14} />
-                <span>{promotingBusy ? "保存中..." : "确认保存 ✨"}</span>
+                <span>{promotingBusy ? "保存中..." : "确认保存"}</span>
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ─── 2B. Global Scheduled Tasks Manager Modal (`定时任务管理`) ────────────
+  if (state.kind === "manage_schedules") {
+    const botsList = (state.availableBots ?? []).filter(
+      (b) => b.kind === "bot" && b.handle !== "guide",
+    );
+    const targetThreads = (state.threads ?? []).filter(
+      (t) => t.thread_kind !== "channel",
+    );
+
+    const refreshScheduleList = async (): Promise<void> => {
+      try {
+        const res = await platformApi.listSchedules();
+        setExistingSchedules(res.items);
+      } catch {
+        // Ignore list refresh error
+      }
+    };
+
+    const beginEditSchedule = (item: BotScheduleView): void => {
+      setConfirmDeleteScheduleId(null);
+      setEditingScheduleId(item.schedule_id);
+      setEditSchedTitle(item.title);
+      setEditSchedInstruction(item.instruction || item.prompt || "");
+      setEditSchedCadence(item.cadence_kind);
+      setEditSchedTime(item.run_time_local || "09:00");
+      setEditSchedIntervalHours(item.interval_hours ?? 4);
+      setEditSchedEnabled(
+        item.enabled !== undefined ? item.enabled : item.status === "active",
+      );
+    };
+
+    const handleSaveScheduleEdit = async (
+      scheduleId: string,
+    ): Promise<void> => {
+      if (schedBusy !== null) return;
+      const cleanTitle = editSchedTitle.trim() || "定期巡检任务";
+      const cleanPrompt = editSchedInstruction.trim() || cleanTitle;
+      setSchedBusy("edit");
+      try {
+        await platformApi.updateSchedule(scheduleId, {
+          title: cleanTitle,
+          instruction: cleanPrompt,
+          prompt: cleanPrompt,
+          cadence_kind: editSchedCadence,
+          run_time_local: editSchedTime,
+          interval_hours:
+            editSchedCadence === "interval_hours"
+              ? editSchedIntervalHours
+              : null,
+          status: editSchedEnabled ? "active" : "paused",
+          enabled: editSchedEnabled,
+        });
+        setEditingScheduleId(null);
+        await Promise.all([
+          refreshScheduleList(),
+          Promise.resolve(onScheduleDataChanged()),
+        ]);
+      } catch (err) {
+        onNotifyError?.(
+          err instanceof Error ? err.message : "修改定时任务失败",
+        );
+      } finally {
+        setSchedBusy(null);
+      }
+    };
+
+    const handleDeleteScheduleItem = async (
+      item: BotScheduleView,
+    ): Promise<void> => {
+      if (schedBusy !== null) return;
+      setSchedBusy("delete");
+      try {
+        await platformApi.deleteSchedule(item.schedule_id);
+        setConfirmDeleteScheduleId((curr) =>
+          curr === item.schedule_id ? null : curr,
+        );
+        if (editingScheduleId === item.schedule_id) {
+          setEditingScheduleId(null);
+        }
+        await Promise.all([
+          refreshScheduleList(),
+          Promise.resolve(onScheduleDataChanged()),
+        ]);
+      } catch (err) {
+        onNotifyError?.(
+          err instanceof Error ? err.message : "删除定时任务失败",
+        );
+      } finally {
+        setSchedBusy(null);
+      }
+    };
+
+    const handleToggleItem = async (item: BotScheduleView): Promise<void> => {
+      if (schedBusy !== null) return;
+      setSchedBusy("toggle");
+      try {
+        const nextStatus = item.status === "active" ? "paused" : "active";
+        await platformApi.updateSchedule(item.schedule_id, {
+          status: nextStatus,
+        });
+        await refreshScheduleList();
+      } catch (err) {
+        onNotifyError?.(
+          err instanceof Error ? err.message : "切换定时状态失败",
+        );
+      } finally {
+        setSchedBusy(null);
+      }
+    };
+
+    const handleTestRunExisting = async (
+      item: BotScheduleView,
+    ): Promise<void> => {
+      if (schedBusy !== null) return;
+      setSchedBusy("test_run");
+      try {
+        const res = await platformApi.testRunSchedule(item.schedule_id);
+        setLastTestRun(res.run);
+        await Promise.all([
+          refreshScheduleList(),
+          Promise.resolve(onScheduleDataChanged()),
+        ]);
+      } catch (err) {
+        onNotifyError?.(
+          err instanceof Error ? err.message : "试跑定时任务失败",
+        );
+      } finally {
+        setSchedBusy(null);
+      }
+    };
+
+    const handleCreateNewSchedule = async (): Promise<void> => {
+      if (schedBusy !== null) return;
+      const cleanTitle = schedTitle.trim() || "定期巡检任务";
+      const cleanInstr = schedInstruction.trim() || cleanTitle;
+      setSchedBusy("activate");
+      try {
+        const created = await platformApi.createSchedule({
+          bot_handle: manageBotHandle || "doc_helper",
+          ...(manageThreadId ? { target_thread_id: manageThreadId } : {}),
+          title: cleanTitle,
+          instruction: cleanInstr,
+          cadence_kind: schedCadence,
+          run_time_local: schedTime,
+          timezone: "Asia/Shanghai",
+          ...(schedCadence === "interval_hours"
+            ? { interval_hours: schedIntervalHours }
+            : {}),
+          precheck_mode: skipIfUnchanged ? "skip_if_unchanged" : "always_run",
+          quiet_when_empty: skipIfUnchanged,
+          activate_immediately: true,
+        });
+        setManageCreateOpen(false);
+        await refreshScheduleList();
+        await Promise.resolve(onScheduleActivated(created.schedule));
+      } catch (err) {
+        onNotifyError?.(
+          err instanceof Error ? err.message : "创建定时任务失败",
+        );
+      } finally {
+        setSchedBusy(null);
+      }
+    };
+
+    return (
+      <div
+        className="bc-modal-backdrop"
+        onClick={onClose}
+        role="dialog"
+        aria-modal="true"
+        aria-label="定时任务管理"
+      >
+        <div
+          className="bc-modal"
+          data-testid="schedules-manager-modal"
+          onClick={(e) => e.stopPropagation()}
+          style={{ maxWidth: 560 }}
+        >
+          <div className="bc-modal-header">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Clock size={18} color="var(--accent-amber)" />
+              <span style={{ fontWeight: 800, fontSize: "15.5px" }}>
+                定时任务管理
+              </span>
+            </div>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="bc-btn sm"
+                data-testid="toggle-create-schedule-form-btn"
+                onClick={() => setManageCreateOpen((prev) => !prev)}
+              >
+                <Plus size={13} />
+                <span>{manageCreateOpen ? "收起新建" : "新建定时任务"}</span>
+              </button>
+              <button
+                type="button"
+                className="bc-hover-btn"
+                onClick={onClose}
+                aria-label="关闭"
+              >
+                <X size={18} />
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              marginTop: 10,
+              maxHeight: "74vh",
+              overflowY: "auto",
+            }}
+          >
+            {manageCreateOpen ? (
+              <div
+                style={{
+                  padding: "11px 12px",
+                  borderRadius: 11,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 9,
+                }}
+              >
+                <div>
+                  <label className="bc-field-label">定时任务名称</label>
+                  <input
+                    type="text"
+                    className="bc-field-input"
+                    data-testid="manage-schedule-title-input"
+                    value={schedTitle}
+                    onChange={(e) => setSchedTitle(e.target.value)}
+                  />
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <label className="bc-field-label">执行助理</label>
+                    <select
+                      className="bc-field-select"
+                      value={manageBotHandle}
+                      onChange={(e) => setManageBotHandle(e.target.value)}
+                    >
+                      {botsList.length > 0 ? (
+                        botsList.map((b) => (
+                          <option key={b.handle} value={b.handle}>
+                            {b.display_name} (@{b.handle})
+                          </option>
+                        ))
+                      ) : (
+                        <option value="doc_helper">文档助手 (@doc_helper)</option>
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="bc-field-label">投递目标会话</label>
+                    <select
+                      className="bc-field-select"
+                      value={manageThreadId}
+                      onChange={(e) => setManageThreadId(e.target.value)}
+                    >
+                      {targetThreads.map((t) => (
+                        <option key={t.thread_id} value={t.thread_id}>
+                          {t.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <label className="bc-field-label">执行频率</label>
+                    <select
+                      className="bc-field-select"
+                      value={schedCadence}
+                      onChange={(e) =>
+                        setSchedCadence(
+                          e.target.value as BotScheduleCadenceKind,
+                        )
+                      }
+                    >
+                      <option value="daily">每天</option>
+                      <option value="weekdays">每个工作日（周一至周五）</option>
+                      <option value="weekly">每周一</option>
+                      <option value="interval_hours">每隔几小时</option>
+                    </select>
+                  </div>
+                  {schedCadence === "interval_hours" ? (
+                    <div>
+                      <label className="bc-field-label">间隔小时数</label>
+                      <select
+                        className="bc-field-select"
+                        value={String(schedIntervalHours)}
+                        onChange={(e) =>
+                          setSchedIntervalHours(Number(e.target.value) || 4)
+                        }
+                      >
+                        <option value="2">每 2 小时</option>
+                        <option value="4">每 4 小时</option>
+                        <option value="6">每 6 小时</option>
+                        <option value="12">每 12 小时</option>
+                      </select>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="bc-field-label">执行时间</label>
+                      <input
+                        type="time"
+                        className="bc-field-input"
+                        value={schedTime}
+                        onChange={(e) =>
+                          setSchedTime(e.target.value || "09:00")
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <label className="bc-field-label">定时执行要求</label>
+                  <textarea
+                    className="bc-field-textarea"
+                    rows={2}
+                    value={schedInstruction}
+                    onChange={(e) => setSchedInstruction(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="bc-btn sm ghost"
+                    onClick={() => setManageCreateOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="bc-btn sm primary"
+                    data-testid="manage-create-schedule-submit-btn"
+                    disabled={schedBusy !== null || !schedTitle.trim()}
+                    onClick={() => void handleCreateNewSchedule()}
+                  >
+                    <CheckCircle2 size={13} />
+                    <span>
+                      {schedBusy === "activate" ? "创建中..." : "创建并开启"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {lastTestRun ? (
+              <div
+                data-testid="schedule-test-run-result"
+                style={{
+                  padding: "9px 11px",
+                  borderRadius: 10,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <div style={{ fontWeight: 700, marginBottom: 2 }}>
+                  {lastTestRun.outcome === "skipped_zero_token_precheck"
+                    ? "0 Token 智能省流跳过（消耗 0 Token）"
+                    : lastTestRun.outcome === "executed_succeeded"
+                      ? `试跑执行成功（消耗 ${String(lastTestRun.tokens_used)} Tokens）`
+                      : "试跑未能完成"}
+                </div>
+                <div style={{ color: "var(--text-secondary)" }}>
+                  {lastTestRun.summary_zh}
+                </div>
+              </div>
+            ) : null}
+
+            {existingSchedules.length === 0 ? (
+              <div
+                style={{
+                  padding: "24px 14px",
+                  textAlign: "center",
+                  color: "var(--text-muted)",
+                  fontSize: "13px",
+                }}
+              >
+                当前暂无定时任务。你可以在任意交付成果上点「设为定时任务」，或点击右上角「新建定时任务」。
+              </div>
+            ) : (
+              <div
+                data-testid="schedule-existing-list"
+                style={{ display: "flex", flexDirection: "column", gap: 7 }}
+              >
+                {existingSchedules.map((item) => {
+                  const isEditingThis = editingScheduleId === item.schedule_id;
+                  return (
+                    <div
+                      key={item.schedule_id}
+                      data-testid={`schedule-row-${item.schedule_id}`}
+                      style={{
+                        padding: "9px 11px",
+                        borderRadius: 10,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              flexWrap: "wrap",
+                              fontSize: "13px",
+                              fontWeight: 700,
+                            }}
+                          >
+                            <span>{item.title}</span>
+                            <span
+                              className={`bc-task-status-badge ${
+                                item.status === "active" ? "delivered" : "stopped"
+                              }`}
+                            >
+                              {item.status === "active" ? "运行中" : "已暂停"}
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              fontSize: "11.5px",
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                            }}
+                          >
+                            {cadenceLabelZh(
+                              item.cadence_kind,
+                              item.run_time_local,
+                              item.interval_hours,
+                            )}{" "}
+                            · @{item.bot_handle}
+                            {item.target_thread_title
+                              ? ` · ${item.target_thread_title}`
+                              : ""}
+                            {item.latest_run
+                              ? item.latest_run.outcome ===
+                                "skipped_zero_token_precheck"
+                                ? " · 最近：0 Token 智能省流跳过"
+                                : " · 最近：已执行"
+                              : ""}
+                          </div>
+                        </div>
+
+                        <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="bc-btn sm ghost"
+                            data-testid={`schedule-run-now-btn-${item.schedule_id}`}
+                            disabled={schedBusy !== null}
+                            onClick={() => void handleTestRunExisting(item)}
+                          >
+                            <Play size={12} />
+                            <span>试跑</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="bc-btn sm"
+                            data-testid="schedule-toggle-status-btn"
+                            disabled={schedBusy !== null}
+                            onClick={() => void handleToggleItem(item)}
+                          >
+                            {item.status === "active" ? (
+                              <>
+                                <Pause size={12} />
+                                <span>暂停</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play size={12} />
+                                <span>恢复</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="bc-btn sm ghost"
+                            data-testid={`schedule-edit-btn-${item.schedule_id}`}
+                            disabled={schedBusy !== null}
+                            onClick={() =>
+                              isEditingThis
+                                ? setEditingScheduleId(null)
+                                : beginEditSchedule(item)
+                            }
+                          >
+                            <Pencil size={12} />
+                            <span>编辑</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="bc-btn sm danger"
+                            data-testid={`schedule-delete-btn-${item.schedule_id}`}
+                            disabled={schedBusy !== null}
+                            onClick={() => {
+                              setEditingScheduleId((curr) =>
+                                curr === item.schedule_id ? null : curr,
+                              );
+                              setConfirmDeleteScheduleId((curr) =>
+                                curr === item.schedule_id
+                                  ? null
+                                  : item.schedule_id,
+                              );
+                            }}
+                          >
+                            <Trash2 size={12} />
+                            <span>删除</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {confirmDeleteScheduleId === item.schedule_id ? (
+                        <div
+                          className="bc-post-delete-confirm-bar"
+                          data-testid={`delete-schedule-confirm-bar-${item.schedule_id}`}
+                          role="alert"
+                        >
+                          <span>
+                            确定要删除定时任务「{item.title}」吗？删除后不可恢复。
+                          </span>
+                          <div className="bc-post-delete-confirm-actions">
+                            <button
+                              type="button"
+                              className="bc-btn sm ghost"
+                              data-testid={`cancel-delete-schedule-btn-${item.schedule_id}`}
+                              disabled={schedBusy !== null}
+                              onClick={() => setConfirmDeleteScheduleId(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="bc-btn sm danger"
+                              data-testid={`confirm-delete-schedule-btn-${item.schedule_id}`}
+                              disabled={schedBusy !== null}
+                              onClick={() =>
+                                void handleDeleteScheduleItem(item)
+                              }
+                            >
+                              {schedBusy === "delete" ? "删除中..." : "确认删除"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {isEditingThis ? (
+                        <div
+                          data-testid={`schedule-edit-form-${item.schedule_id}`}
+                          style={{
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--border-subtle)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div>
+                            <label className="bc-field-label">任务标题</label>
+                            <input
+                              type="text"
+                              className="bc-field-input"
+                              data-testid="schedule-edit-title-input"
+                              value={editSchedTitle}
+                              onChange={(e) => setEditSchedTitle(e.target.value)}
+                            />
+                          </div>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "1fr 1fr",
+                              gap: 8,
+                            }}
+                          >
+                            <div>
+                              <label className="bc-field-label">执行频率</label>
+                              <select
+                                className="bc-field-select"
+                                data-testid="schedule-edit-cadence-select"
+                                value={editSchedCadence}
+                                onChange={(e) =>
+                                  setEditSchedCadence(
+                                    e.target.value as BotScheduleCadenceKind,
+                                  )
+                                }
+                              >
+                                <option value="daily">每天</option>
+                                <option value="weekdays">每个工作日（周一至周五）</option>
+                                <option value="weekly">每周一</option>
+                                <option value="interval_hours">每隔几小时</option>
+                              </select>
+                            </div>
+                            {editSchedCadence === "interval_hours" ? (
+                              <div>
+                                <label className="bc-field-label">间隔小时数</label>
+                                <select
+                                  className="bc-field-select"
+                                  value={String(editSchedIntervalHours)}
+                                  onChange={(e) =>
+                                    setEditSchedIntervalHours(
+                                      Number(e.target.value) || 4,
+                                    )
+                                  }
+                                >
+                                  <option value="2">每 2 小时</option>
+                                  <option value="4">每 4 小时</option>
+                                  <option value="6">每 6 小时</option>
+                                  <option value="12">每 12 小时</option>
+                                </select>
+                              </div>
+                            ) : (
+                              <div>
+                                <label className="bc-field-label">执行时间</label>
+                                <input
+                                  type="time"
+                                  className="bc-field-input"
+                                  data-testid="schedule-edit-time-input"
+                                  value={editSchedTime}
+                                  onChange={(e) =>
+                                    setEditSchedTime(e.target.value || "09:00")
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div>
+                            <label className="bc-field-label">执行指令 / 提示词</label>
+                            <textarea
+                              className="bc-field-textarea"
+                              data-testid="schedule-edit-prompt-input"
+                              rows={2}
+                              value={editSchedInstruction}
+                              onChange={(e) =>
+                                setEditSchedInstruction(e.target.value)
+                              }
+                            />
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <label
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                fontSize: "12.5px",
+                                cursor: "pointer",
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid="schedule-edit-enabled-checkbox"
+                                checked={editSchedEnabled}
+                                onChange={(e) =>
+                                  setEditSchedEnabled(e.target.checked)
+                                }
+                              />
+                              <span>启用该定时任务</span>
+                            </label>
+                            <div style={{ display: "inline-flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                onClick={() => setEditingScheduleId(null)}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="bc-btn sm primary"
+                                data-testid="schedule-edit-save-btn"
+                                disabled={
+                                  schedBusy !== null || !editSchedTitle.trim()
+                                }
+                                onClick={() =>
+                                  void handleSaveScheduleEdit(item.schedule_id)
+                                }
+                              >
+                                {schedBusy === "edit" ? "保存中..." : "保存修改"}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -503,6 +1296,86 @@ export function GoldenPathModals({
       }
     };
 
+    const beginEditExistingSchedule = (item: BotScheduleView): void => {
+      setConfirmDeleteScheduleId(null);
+      setEditingScheduleId(item.schedule_id);
+      setEditSchedTitle(item.title);
+      setEditSchedInstruction(item.instruction || item.prompt || "");
+      setEditSchedCadence(item.cadence_kind);
+      setEditSchedTime(item.run_time_local || "09:00");
+      setEditSchedIntervalHours(item.interval_hours ?? 4);
+      setEditSchedEnabled(
+        item.enabled !== undefined ? item.enabled : item.status === "active",
+      );
+    };
+
+    const handleSaveExistingScheduleEdit = async (
+      scheduleId: string,
+    ): Promise<void> => {
+      if (schedBusy !== null) return;
+      const cleanTitle = editSchedTitle.trim() || "定期巡检任务";
+      const cleanPrompt = editSchedInstruction.trim() || cleanTitle;
+      setSchedBusy("edit");
+      try {
+        const updated = await platformApi.updateSchedule(scheduleId, {
+          title: cleanTitle,
+          instruction: cleanPrompt,
+          prompt: cleanPrompt,
+          cadence_kind: editSchedCadence,
+          run_time_local: editSchedTime,
+          interval_hours:
+            editSchedCadence === "interval_hours"
+              ? editSchedIntervalHours
+              : null,
+          status: editSchedEnabled ? "active" : "paused",
+          enabled: editSchedEnabled,
+        });
+        if (draftSchedule?.schedule_id === scheduleId) {
+          setDraftSchedule(updated.schedule);
+        }
+        setEditingScheduleId(null);
+        await Promise.all([
+          refreshScheduleList(),
+          Promise.resolve(onScheduleDataChanged()),
+        ]);
+      } catch (err) {
+        onNotifyError?.(
+          err instanceof Error ? err.message : "修改定时任务失败",
+        );
+      } finally {
+        setSchedBusy(null);
+      }
+    };
+
+    const handleDeleteExistingSchedule = async (
+      item: BotScheduleView,
+    ): Promise<void> => {
+      if (schedBusy !== null) return;
+      setSchedBusy("delete");
+      try {
+        await platformApi.deleteSchedule(item.schedule_id);
+        setConfirmDeleteScheduleId((curr) =>
+          curr === item.schedule_id ? null : curr,
+        );
+        if (draftSchedule?.schedule_id === item.schedule_id) {
+          setDraftSchedule(null);
+        }
+        if (editingScheduleId === item.schedule_id) {
+          setEditingScheduleId(null);
+        }
+        await Promise.all([
+          refreshScheduleList(),
+          Promise.resolve(onScheduleDataChanged()),
+        ]);
+      } catch (err) {
+        onNotifyError?.(
+          err instanceof Error ? err.message : "删除定时任务失败",
+        );
+      } finally {
+        setSchedBusy(null);
+      }
+    };
+
     const handleToggleExistingSchedule = async (
       item: BotScheduleView,
     ): Promise<void> => {
@@ -544,7 +1417,7 @@ export function GoldenPathModals({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Clock size={18} color="var(--accent-amber)" />
               <span style={{ fontWeight: 800, fontSize: "15.5px" }}>
-                ⏰ 设为定时任务（支持先试跑 &amp; 0 消耗静默跳过）
+                设为定时任务（支持先试跑 &amp; 0 消耗静默跳过）
               </span>
             </div>
             <button
@@ -744,7 +1617,7 @@ export function GoldenPathModals({
               >
                 <Play size={14} />
                 <span>
-                  {schedBusy === "test_run" ? "试跑中..." : "▶️ 先试跑一次"}
+                  {schedBusy === "test_run" ? "试跑中..." : "先试跑一次"}
                 </span>
               </button>
               <button
@@ -759,8 +1632,8 @@ export function GoldenPathModals({
                   {schedBusy === "activate"
                     ? "开启中..."
                     : draftSchedule?.status === "active"
-                      ? "✅ 定时已开启"
-                      : "✅ 正式开启定时"}
+                      ? "定时已开启"
+                      : "正式开启定时"}
                 </span>
               </button>
             </div>
@@ -787,84 +1660,312 @@ export function GoldenPathModals({
                 >
                   我的定时任务列表（可随时一键暂停，额度耗尽也永远允许暂停）
                 </div>
-                {existingSchedules.map((item) => (
-                  <div
-                    key={item.schedule_id}
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: 10,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
+                {existingSchedules.map((item) => {
+                  const isEditingThis = editingScheduleId === item.schedule_id;
+                  return (
+                    <div
+                      key={item.schedule_id}
+                      data-testid={`schedule-row-${item.schedule_id}`}
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 10,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
                       <div
                         style={{
                           display: "flex",
                           alignItems: "center",
-                          gap: 6,
+                          justifyContent: "space-between",
+                          gap: 8,
                           flexWrap: "wrap",
-                          fontSize: "12.5px",
-                          fontWeight: 700,
                         }}
                       >
-                        <span>{item.title}</span>
-                        <span
-                          className={`bc-task-status-badge ${
-                            item.status === "active" ? "delivered" : "stopped"
-                          }`}
-                        >
-                          {item.status === "active" ? "运行中" : "已暂停"}
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          fontSize: "11.5px",
-                          color: "var(--text-muted)",
-                          marginTop: 2,
-                        }}
-                      >
-                        {cadenceLabelZh(
-                          item.cadence_kind,
-                          item.run_time_local,
-                          item.interval_hours,
-                        )}{" "}
-                        · @{item.bot_handle}
-                        {item.latest_run
-                          ? item.latest_run.outcome ===
-                            "skipped_zero_token_precheck"
-                            ? " · 最近：0 Token 智能省流跳过"
-                            : " · 最近：已执行"
-                          : ""}
-                      </div>
-                    </div>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              flexWrap: "wrap",
+                              fontSize: "12.5px",
+                              fontWeight: 700,
+                            }}
+                          >
+                            <span>{item.title}</span>
+                            <span
+                              className={`bc-task-status-badge ${
+                                item.status === "active" ? "delivered" : "stopped"
+                              }`}
+                            >
+                              {item.status === "active" ? "运行中" : "已暂停"}
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              fontSize: "11.5px",
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                            }}
+                          >
+                            {cadenceLabelZh(
+                              item.cadence_kind,
+                              item.run_time_local,
+                              item.interval_hours,
+                            )}{" "}
+                            · @{item.bot_handle}
+                            {item.latest_run
+                              ? item.latest_run.outcome ===
+                                "skipped_zero_token_precheck"
+                                ? " · 最近：0 Token 智能省流跳过"
+                                : " · 最近：已执行"
+                              : ""}
+                          </div>
+                        </div>
 
-                    <button
-                      type="button"
-                      className="bc-btn sm"
-                      data-testid="schedule-toggle-status-btn"
-                      disabled={schedBusy !== null}
-                      onClick={() => void handleToggleExistingSchedule(item)}
-                    >
-                      {item.status === "active" ? (
-                        <>
-                          <Pause size={12} />
-                          <span>暂停</span>
-                        </>
-                      ) : (
-                        <>
-                          <Play size={12} />
-                          <span>恢复</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                ))}
+                        <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="bc-btn sm"
+                            data-testid="schedule-toggle-status-btn"
+                            disabled={schedBusy !== null}
+                            onClick={() => void handleToggleExistingSchedule(item)}
+                          >
+                            {item.status === "active" ? (
+                              <>
+                                <Pause size={12} />
+                                <span>暂停</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play size={12} />
+                                <span>恢复</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="bc-btn sm ghost"
+                            data-testid={`schedule-edit-btn-${item.schedule_id}`}
+                            disabled={schedBusy !== null}
+                            onClick={() =>
+                              isEditingThis
+                                ? setEditingScheduleId(null)
+                                : beginEditExistingSchedule(item)
+                            }
+                          >
+                            <Pencil size={12} />
+                            <span>编辑</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="bc-btn sm danger"
+                            data-testid={`schedule-delete-btn-${item.schedule_id}`}
+                            disabled={schedBusy !== null}
+                            onClick={() => {
+                              setEditingScheduleId((curr) =>
+                                curr === item.schedule_id ? null : curr,
+                              );
+                              setConfirmDeleteScheduleId((curr) =>
+                                curr === item.schedule_id
+                                  ? null
+                                  : item.schedule_id,
+                              );
+                            }}
+                          >
+                            <Trash2 size={12} />
+                            <span>删除</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {confirmDeleteScheduleId === item.schedule_id ? (
+                        <div
+                          className="bc-post-delete-confirm-bar"
+                          data-testid={`delete-schedule-confirm-bar-${item.schedule_id}`}
+                          role="alert"
+                        >
+                          <span>
+                            确定要删除定时任务「{item.title}」吗？删除后不可恢复。
+                          </span>
+                          <div className="bc-post-delete-confirm-actions">
+                            <button
+                              type="button"
+                              className="bc-btn sm ghost"
+                              data-testid={`cancel-delete-schedule-btn-${item.schedule_id}`}
+                              disabled={schedBusy !== null}
+                              onClick={() => setConfirmDeleteScheduleId(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="bc-btn sm danger"
+                              data-testid={`confirm-delete-schedule-btn-${item.schedule_id}`}
+                              disabled={schedBusy !== null}
+                              onClick={() =>
+                                void handleDeleteExistingSchedule(item)
+                              }
+                            >
+                              {schedBusy === "delete" ? "删除中..." : "确认删除"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {isEditingThis ? (
+                        <div
+                          data-testid={`schedule-edit-form-${item.schedule_id}`}
+                          style={{
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--border-subtle)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div>
+                            <label className="bc-field-label">任务标题</label>
+                            <input
+                              type="text"
+                              className="bc-field-input"
+                              data-testid="schedule-edit-title-input"
+                              value={editSchedTitle}
+                              onChange={(e) => setEditSchedTitle(e.target.value)}
+                            />
+                          </div>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "1fr 1fr",
+                              gap: 8,
+                            }}
+                          >
+                            <div>
+                              <label className="bc-field-label">执行频率</label>
+                              <select
+                                className="bc-field-select"
+                                data-testid="schedule-edit-cadence-select"
+                                value={editSchedCadence}
+                                onChange={(e) =>
+                                  setEditSchedCadence(
+                                    e.target.value as BotScheduleCadenceKind,
+                                  )
+                                }
+                              >
+                                <option value="daily">每天</option>
+                                <option value="weekdays">每个工作日（周一至周五）</option>
+                                <option value="weekly">每周一</option>
+                                <option value="interval_hours">每隔几小时</option>
+                              </select>
+                            </div>
+                            {editSchedCadence === "interval_hours" ? (
+                              <div>
+                                <label className="bc-field-label">间隔小时数</label>
+                                <select
+                                  className="bc-field-select"
+                                  value={String(editSchedIntervalHours)}
+                                  onChange={(e) =>
+                                    setEditSchedIntervalHours(
+                                      Number(e.target.value) || 4,
+                                    )
+                                  }
+                                >
+                                  <option value="2">每 2 小时</option>
+                                  <option value="4">每 4 小时</option>
+                                  <option value="6">每 6 小时</option>
+                                  <option value="12">每 12 小时</option>
+                                </select>
+                              </div>
+                            ) : (
+                              <div>
+                                <label className="bc-field-label">执行时间</label>
+                                <input
+                                  type="time"
+                                  className="bc-field-input"
+                                  data-testid="schedule-edit-time-input"
+                                  value={editSchedTime}
+                                  onChange={(e) =>
+                                    setEditSchedTime(e.target.value || "09:00")
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div>
+                            <label className="bc-field-label">执行指令 / 提示词</label>
+                            <textarea
+                              className="bc-field-textarea"
+                              data-testid="schedule-edit-prompt-input"
+                              rows={2}
+                              value={editSchedInstruction}
+                              onChange={(e) =>
+                                setEditSchedInstruction(e.target.value)
+                              }
+                            />
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <label
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                fontSize: "12.5px",
+                                cursor: "pointer",
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid="schedule-edit-enabled-checkbox"
+                                checked={editSchedEnabled}
+                                onChange={(e) =>
+                                  setEditSchedEnabled(e.target.checked)
+                                }
+                              />
+                              <span>启用该定时任务</span>
+                            </label>
+                            <div style={{ display: "inline-flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                onClick={() => setEditingScheduleId(null)}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="bc-btn sm primary"
+                                data-testid="schedule-edit-save-btn"
+                                disabled={
+                                  schedBusy !== null || !editSchedTitle.trim()
+                                }
+                                onClick={() =>
+                                  void handleSaveExistingScheduleEdit(
+                                    item.schedule_id,
+                                  )
+                                }
+                              >
+                                {schedBusy === "edit" ? "保存中..." : "保存修改"}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
               </div>
             ) : null}
           </div>
@@ -949,11 +2050,6 @@ export function GoldenPathModals({
               gap: 8,
             }}
           >
-            <ShieldCheck
-              size={16}
-              color="var(--accent-green)"
-              style={{ flexShrink: 0, marginTop: 2 }}
-            />
             <div>
               <div style={{ fontWeight: 700 }}>
                 🛡️ 已自动剥离原作者账号凭据、私密文件与目录授权 · 使用你自己的身份与额度运行

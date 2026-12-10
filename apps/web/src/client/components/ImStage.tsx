@@ -31,7 +31,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { buildUploadRawUrl } from "../api.js";
 import type {
   ActiveTyper,
@@ -56,6 +56,7 @@ import {
   basenameFromPath,
   formatByteSize,
   formatShortTime,
+  stripMarkdownToPlainText,
 } from "../utils.js";
 import {
   resolveMessageDeliveryStatus,
@@ -190,7 +191,10 @@ export interface ImStageProps {
     taskId: string,
     feedbackOrPayload: ReviseTaskInput,
   ) => Promise<void>;
-  readonly onRollbackTask: (taskId: string) => void;
+  readonly onRollbackTask: (
+    taskId: string,
+    targetRevision?: number,
+  ) => Promise<void> | void;
   readonly onStopTask: (taskId: string) => void;
   readonly onStopMessage: (messageId: string) => void;
   readonly onHandoffTask: (
@@ -249,6 +253,11 @@ export interface ImStageProps {
   readonly onDismissLocalMessage?: (localId: string) => void;
   readonly onOpenSetupWizard?: () => void;
   readonly onMobileBackToThreads?: () => void;
+  readonly onToggleThreadPrefs?: (
+    threadId: string,
+    patch: { readonly pinned?: boolean; readonly muted?: boolean },
+  ) => Promise<void> | void;
+  readonly onJoinChannel?: (threadId: string) => Promise<void> | void;
   readonly coachBarState?: OnboardingCoachState | null;
   readonly onCloseCoachBar?: () => void;
   readonly onReopenOnboarding?: () => void;
@@ -405,6 +414,8 @@ export function ImStage({
   onDismissLocalMessage,
   onOpenSetupWizard,
   onMobileBackToThreads,
+  onToggleThreadPrefs,
+  onJoinChannel,
   coachBarState = null,
   onCloseCoachBar,
   onReopenOnboarding,
@@ -421,7 +432,9 @@ export function ImStage({
   const [togglingBotMode, setTogglingBotMode] = useState(false);
   const [togglingCollabMode, setTogglingCollabMode] = useState(false);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const [headerMenuTopPx, setHeaderMenuTopPx] = useState<number | null>(null);
   const [devHeaderOpen, setDevHeaderOpen] = useState(false);
+  const [joiningChannel, setJoiningChannel] = useState(false);
   const [guideActionBusy, setGuideActionBusy] = useState<string | null>(null);
   const [screeningActionBusy, setScreeningActionBusy] = useState(false);
   const [handoffingTaskId, setHandoffingTaskId] = useState<string | null>(null);
@@ -463,6 +476,7 @@ export function ImStage({
   const [hoverMoreMsgId, setHoverMoreMsgId] = useState<string | null>(null);
   const [coachOverlayVisible, setCoachOverlayVisible] = useState(false);
 
+  const chatHeaderRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -481,6 +495,7 @@ export function ImStage({
       setReviseTaskId(null);
       setReviseFeedback("");
       setHeaderMoreOpen(false);
+      setHeaderMenuTopPx(null);
       setDevHeaderOpen(false);
       setCollabMode("single");
       setCollabMenuOpen(false);
@@ -488,6 +503,28 @@ export function ImStage({
       prevMsgCountRef.current = 0;
     }
   }, [thread?.thread_id]);
+
+  useEffect(() => {
+    if (!headerMoreOpen) return;
+    const updateMenuTop = (): void => {
+      const rect = chatHeaderRef.current?.getBoundingClientRect();
+      if (rect && rect.bottom > 0) {
+        setHeaderMenuTopPx(Math.round(rect.bottom + 6));
+      }
+    };
+    updateMenuTop();
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        setHeaderMoreOpen(false);
+      }
+    };
+    window.addEventListener("resize", updateMenuTop);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("resize", updateMenuTop);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [headerMoreOpen]);
 
   // Jump & scroll smoothly to highlighted search target message
   useEffect(() => {
@@ -1223,6 +1260,12 @@ export function ImStage({
     );
   };
 
+  const isChannelMember = thread.members.some(
+    (m) => m.handle === me?.handle,
+  );
+  const isUnsubscribedPublicChannel =
+    thread.thread_kind === "channel" && thread.is_public && !isChannelMember;
+
   const canPostInThread =
     thread.thread_kind !== "channel" ||
     thread.members.some(
@@ -1279,7 +1322,7 @@ export function ImStage({
       }}
     >
       {/* Clean 60px Telegram Thread Header (Title + Optional Camp PiP + ⋯ Menu) */}
-      <header className="bc-stage-header">
+      <header ref={chatHeaderRef} className="bc-stage-header bc-chat-header">
         {onMobileBackToThreads ? (
           <button
             type="button"
@@ -1336,7 +1379,29 @@ export function ImStage({
           />
           <div style={{ minWidth: 0 }}>
             <div className="bc-stage-title">
-              {thread.title.replace(/^[^\p{L}\p{N}#@]+/u, "").trim() || thread.title}
+              <span>
+                {thread.title.replace(/^[^\p{L}\p{N}#@]+/u, "").trim() || thread.title}
+              </span>
+              {thread.pinned && !thread.is_saved_messages ? (
+                <span
+                  className="bc-thread-status-badge pin"
+                  data-testid="active-thread-pinned-badge"
+                  title="已置顶会话"
+                  aria-label="已置顶"
+                >
+                  📌
+                </span>
+              ) : null}
+              {thread.muted ? (
+                <span
+                  className="bc-thread-status-badge mute"
+                  data-testid="active-thread-muted-badge"
+                  title="已开启消息免打扰"
+                  aria-label="已免打扰"
+                >
+                  🔕
+                </span>
+              ) : null}
             </div>
             <div
               className={`bc-stage-subtitle ${othersTyping.length > 0 ? "typing" : ""}`}
@@ -1347,6 +1412,23 @@ export function ImStage({
         </div>
 
         <div className="bc-stage-actions">
+          {isUnsubscribedPublicChannel && onJoinChannel ? (
+            <button
+              type="button"
+              className="bc-btn sm primary"
+              data-testid="header-join-channel-btn"
+              disabled={joiningChannel}
+              onClick={() => {
+                if (joiningChannel) return;
+                setJoiningChannel(true);
+                void Promise.resolve(onJoinChannel(thread.thread_id)).finally(
+                  () => setJoiningChannel(false),
+                );
+              }}
+            >
+              <span>{joiningChannel ? "订阅中…" : "+ 订阅频道"}</span>
+            </button>
+          ) : null}
           {onReopenOnboarding ? (
             <button
               type="button"
@@ -1384,9 +1466,16 @@ export function ImStage({
               type="button"
               className={`bc-header-more-btn ${headerMoreOpen ? "active" : ""}`}
               data-testid="chat-header-more-btn"
+              aria-label="会话操作与协作设置"
               aria-expanded={headerMoreOpen}
               title="会话操作与协作设置"
-              onClick={() => setHeaderMoreOpen((prev) => !prev)}
+              onClick={() => {
+                const rect = chatHeaderRef.current?.getBoundingClientRect();
+                if (rect && rect.bottom > 0) {
+                  setHeaderMenuTopPx(Math.round(rect.bottom + 6));
+                }
+                setHeaderMoreOpen((prev) => !prev);
+              }}
             >
               <MoreHorizontal size={18} />
             </button>
@@ -1394,12 +1483,20 @@ export function ImStage({
             {headerMoreOpen ? (
               <>
                 <div
-                  style={{ position: "fixed", inset: 0, zIndex: 90 }}
+                  className="bc-header-more-scrim"
+                  style={{ position: "fixed", inset: 0, zIndex: 115 }}
                   onClick={() => setHeaderMoreOpen(false)}
                 />
                 <div
-                  className="bc-header-more-popover"
+                  className="bc-header-more-popover bc-header-more-menu"
                   data-testid="chat-header-more-menu"
+                  style={
+                    headerMenuTopPx !== null
+                      ? ({
+                          "--bc-mobile-popover-top": `${String(headerMenuTopPx)}px`,
+                        } as CSSProperties)
+                      : undefined
+                  }
                 >
                   {(thread.thread_kind === "group" ||
                     (thread.thread_kind as string) === "supergroup") &&
@@ -1419,6 +1516,49 @@ export function ImStage({
                         </div>
                       ) : null}
                     </div>
+                  ) : null}
+
+                  {!thread.is_saved_messages && onToggleThreadPrefs ? (
+                    <>
+                      <button
+                        type="button"
+                        className="bc-rail-menu-item bc-touch-menu-item bc-dropdown-item"
+                        data-testid="chat-menu-pin-thread-btn"
+                        aria-label={
+                          thread.pinned ? "📌 取消置顶" : "📌 置顶会话"
+                        }
+                        style={{ minHeight: 44 }}
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          void onToggleThreadPrefs(thread.thread_id, {
+                            pinned: !thread.pinned,
+                          });
+                        }}
+                      >
+                        <span className="bc-rail-menu-label">
+                          {thread.pinned ? "📌 取消置顶" : "📌 置顶会话"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="bc-rail-menu-item bc-touch-menu-item bc-dropdown-item"
+                        data-testid="chat-menu-mute-thread-btn"
+                        aria-label={
+                          thread.muted ? "🔕 取消免打扰" : "🔕 消息免打扰"
+                        }
+                        style={{ minHeight: 44 }}
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          void onToggleThreadPrefs(thread.thread_id, {
+                            muted: !thread.muted,
+                          });
+                        }}
+                      >
+                        <span className="bc-rail-menu-label">
+                          {thread.muted ? "🔕 取消免打扰" : "🔕 消息免打扰"}
+                        </span>
+                      </button>
+                    </>
                   ) : null}
 
                   {thread.thread_kind === "group" && !screeningSession ? (
@@ -2073,7 +2213,7 @@ export function ImStage({
                           {msg.reply_to.sender_display_name} (@{msg.reply_to.sender_handle})
                         </div>
                         <div className="bc-reply-quote-body">
-                          {msg.reply_to.body_preview}
+                          {stripMarkdownToPlainText(msg.reply_to.body_preview)}
                         </div>
                       </div>
                     ) : null}
@@ -2157,6 +2297,23 @@ export function ImStage({
                           );
                         })()}
                       </div>
+                    ) : !isRetracted &&
+                      (msg.forwarded_post_deleted === true ||
+                        Boolean(msg.forwarded_post_id) ||
+                        (msg.message_kind === "forward" &&
+                          !msg.forwarded_message)) ? (
+                      <div
+                        className="bc-forwarded-card bc-forwarded-card-deleted"
+                        data-testid="deleted-forwarded-post-card"
+                      >
+                        <div className="bc-forwarded-label">
+                          <Forward size={12} />
+                          <span>转发动态</span>
+                        </div>
+                        <div className="bc-forwarded-deleted-body">
+                          该动态已被作者删除
+                        </div>
+                      </div>
                     ) : null}
 
                     {isRetracted ? (
@@ -2202,7 +2359,15 @@ export function ImStage({
                           </button>
                         </div>
                       </div>
-                    ) : collapseBodyAboveCard && !isBodyExpanded ? (
+                    ) : (!isRetracted &&
+                      !msg.forwarded_post &&
+                      (msg.forwarded_post_deleted === true ||
+                        Boolean(msg.forwarded_post_id) ||
+                        (msg.message_kind === "forward" &&
+                          !msg.forwarded_message)) &&
+                      (msg.body.startsWith("转发动态：") ||
+                        msg.body.trim().startsWith("转发动态：") ||
+                        msg.body.trim().startsWith("转发动态:"))) ? null : collapseBodyAboveCard && !isBodyExpanded ? (
                       <div className="bc-bubble-summary-collapse">
                         <p className="bc-bubble-summary-text">
                           {firstCleanParagraph(msg.body)}
@@ -2602,7 +2767,7 @@ export function ImStage({
                   正在回复 {replyTarget.sender.display_name} (@{replyTarget.sender.handle})
                 </div>
                 <div style={{ color: "var(--text-secondary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {replyTarget.body}
+                  {stripMarkdownToPlainText(replyTarget.body)}
                 </div>
               </div>
               <button
@@ -2706,197 +2871,231 @@ export function ImStage({
           ) : null}
 
           <div className="bc-composer-box">
-            <button
-              type="button"
-              className="bc-hover-btn"
-              data-testid="upload-file-btn"
-              title="拖入或选择资料文件"
-              disabled={uploadingFiles}
-              onClick={() => fileInputRef.current?.click()}
+            <div
+              className="bc-composer-toolbar"
+              data-testid="im-composer-toolbar"
             >
-              <Paperclip size={16} />
-            </button>
+              <button
+                type="button"
+                className="bc-hover-btn"
+                data-testid="upload-file-btn"
+                title="拖入或选择资料文件"
+                disabled={uploadingFiles}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Paperclip size={16} />
+              </button>
 
-            {!isSavedMessagesThread ? (
-              <div className="bc-composer-mode-wrap">
-                <button
-                  type="button"
-                  className={`bc-composer-mode-btn ${
-                    collabMode !== "single" || collabMenuOpen ? "active" : ""
-                  }`}
-                  data-testid="composer-collab-mode-btn"
-                  aria-expanded={collabMenuOpen}
-                  title="选择本次任务由一位还是多位助手配合完成"
-                  onClick={() => setCollabMenuOpen((prev) => !prev)}
-                >
-                  <span>{selectedCollabMeta?.shortLabel ?? "单助手"}</span>
-                  <ChevronDown size={13} />
-                </button>
+              {!isSavedMessagesThread ? (
+                <div className="bc-composer-mode-wrap">
+                  <button
+                    type="button"
+                    className={`bc-composer-mode-btn ${
+                      collabMode !== "single" || collabMenuOpen ? "active" : ""
+                    }`}
+                    data-testid="composer-collab-mode-btn"
+                    aria-expanded={collabMenuOpen}
+                    title="选择本次任务由一位还是多位助手配合完成"
+                    onClick={() => setCollabMenuOpen((prev) => !prev)}
+                  >
+                    <span>{selectedCollabMeta?.shortLabel ?? "单助手"}</span>
+                    <ChevronDown size={13} />
+                  </button>
 
-                {collabMenuOpen ? (
-                  <>
-                    <div
-                      style={{ position: "fixed", inset: 0, zIndex: 80 }}
-                      onClick={() => setCollabMenuOpen(false)}
-                    />
-                    <div
-                      className="bc-composer-mode-popover"
-                      data-testid="composer-collab-mode-popover"
-                    >
-                      {COLLAB_MODE_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.mode}
-                          type="button"
-                          className={`bc-composer-mode-option ${
-                            collabMode === opt.mode ? "selected" : ""
-                          }`}
-                          data-testid={`collab-option-${opt.mode}`}
-                          onClick={() => {
-                            setCollabMode(opt.mode);
-                            setCollabMenuOpen(false);
-                            textareaRef.current?.focus();
-                          }}
-                        >
-                          <div className="bc-composer-mode-opt-title">
-                            <span>{opt.shortLabel}</span>
-                            {collabMode === opt.mode ? (
-                              <Check size={14} color="var(--text-primary)" />
-                            ) : null}
-                          </div>
-                          <div className="bc-composer-mode-opt-desc">
-                            {opt.description}
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
+                  {collabMenuOpen ? (
+                    <>
+                      <div
+                        style={{ position: "fixed", inset: 0, zIndex: 80 }}
+                        onClick={() => setCollabMenuOpen(false)}
+                      />
+                      <div
+                        className="bc-composer-mode-popover"
+                        data-testid="composer-collab-mode-popover"
+                      >
+                        {COLLAB_MODE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            className={`bc-composer-mode-option ${
+                              collabMode === opt.mode ? "selected" : ""
+                            }`}
+                            data-testid={`collab-option-${opt.mode}`}
+                            onClick={() => {
+                              setCollabMode(opt.mode);
+                              setCollabMenuOpen(false);
+                              textareaRef.current?.focus();
+                            }}
+                          >
+                            <div className="bc-composer-mode-opt-title">
+                              <span>{opt.shortLabel}</span>
+                              {collabMode === opt.mode ? (
+                                <Check size={14} color="var(--text-primary)" />
+                              ) : null}
+                            </div>
+                            <div className="bc-composer-mode-opt-desc">
+                              {opt.description}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
 
-            {!isSavedMessagesThread ? (
-              <SavedNotesQuickPicker
-                savedNotes={savedNotes}
-                buttonClassName="bc-composer-mode-btn"
-                label="📚 引用我的收藏"
-                testIdPrefix="im"
-                onOpenSavedMessages={onOpenSavedMessages}
-                onInsertNote={(noteText) => {
-                  const nextDraft =
-                    draft.trim().length > 0
-                      ? `${draft.trimEnd()}\n\n${noteText}`
-                      : noteText;
-                  onChangeDraft(thread.thread_id, nextDraft);
-                  textareaRef.current?.focus();
+              {!isSavedMessagesThread ? (
+                <SavedNotesQuickPicker
+                  savedNotes={savedNotes}
+                  buttonClassName="bc-composer-mode-btn"
+                  label="📚 引用我的收藏"
+                  testIdPrefix="im"
+                  onOpenSavedMessages={onOpenSavedMessages}
+                  onInsertNote={(noteText) => {
+                    const nextDraft =
+                      draft.trim().length > 0
+                        ? `${draft.trimEnd()}\n\n${noteText}`
+                        : noteText;
+                    onChangeDraft(thread.thread_id, nextDraft);
+                    textareaRef.current?.focus();
+                  }}
+                />
+              ) : null}
+            </div>
+
+            <div className="bc-composer-input-row">
+              <textarea
+                ref={textareaRef}
+                className="bc-composer-textarea"
+                data-testid="im-composer-input"
+                rows={1}
+                placeholder={
+                  isSavedMessagesThread
+                    ? "记录一条常用资料、项目介绍或备忘（仅自己可见，发帖与派活时可一键引用）…"
+                    : isGuideDirectThread
+                      ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
+                      : screeningSession
+                        ? screeningSession.status === "handed_off"
+                          ? "已转入真人直聊，直接发消息沟通细节..."
+                          : isScreeningApplicant
+                            ? "直接回复助理的问题，介绍你的经验或需求..."
+                            : "发消息插话，或点击上方「🤝 本人一键接手直聊」..."
+                        : "拖入资料，或直接说想做什么（如：整理成客户能看懂的产品介绍）..."
+                }
+                value={draft}
+                onChange={(e) => {
+                  onChangeDraft(thread.thread_id, e.target.value);
+                  const now = Date.now();
+                  if (now - lastTypingSentAt.current > 2500) {
+                    lastTypingSentAt.current = now;
+                    onTyping(thread.thread_id);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) {
+                    return;
+                  }
+                  if (mentionTrigger) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setPopoverIdx(
+                        (i) => (i + 1) % mentionTrigger.candidates.length,
+                      );
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setPopoverIdx(
+                        (i) =>
+                          (i - 1 + mentionTrigger.candidates.length) %
+                          mentionTrigger.candidates.length,
+                      );
+                      return;
+                    }
+                    if (e.key === "Enter" || e.key === "Tab") {
+                      e.preventDefault();
+                      const picked = mentionTrigger.candidates[popoverIdx];
+                      if (picked) insertMention(picked.handle);
+                      return;
+                    }
+                  }
+                  if (slashTrigger) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setPopoverIdx((i) => (i + 1) % slashTrigger.items.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setPopoverIdx(
+                        (i) =>
+                          (i - 1 + slashTrigger.items.length) %
+                          slashTrigger.items.length,
+                      );
+                      return;
+                    }
+                    if (e.key === "Enter" || e.key === "Tab") {
+                      e.preventDefault();
+                      const picked = slashTrigger.items[popoverIdx];
+                      if (picked) insertSlashCommand(picked.cmd);
+                      return;
+                    }
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSubmit();
+                  }
                 }}
               />
-            ) : null}
-
-            <textarea
-              ref={textareaRef}
-              className="bc-composer-textarea"
-              data-testid="im-composer-input"
-              rows={1}
-              placeholder={
-                isSavedMessagesThread
-                  ? "记录一条常用资料、项目介绍或备忘（仅自己可见，发帖与派活时可一键引用）…"
-                  : isGuideDirectThread
-                    ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
-                    : screeningSession
-                      ? screeningSession.status === "handed_off"
-                        ? "已转入真人直聊，直接发消息沟通细节..."
-                        : isScreeningApplicant
-                          ? "直接回复助理的问题，介绍你的经验或需求..."
-                          : "发消息插话，或点击上方「🤝 本人一键接手直聊」..."
-                      : "拖入资料，或直接说想做什么（如：整理成客户能看懂的产品介绍）..."
-              }
-              value={draft}
-              onChange={(e) => {
-                onChangeDraft(thread.thread_id, e.target.value);
-                const now = Date.now();
-                if (now - lastTypingSentAt.current > 2500) {
-                  lastTypingSentAt.current = now;
-                  onTyping(thread.thread_id);
+              <button
+                type="button"
+                className="bc-send-btn"
+                data-testid="im-send-btn"
+                disabled={
+                  sending ||
+                  uploadingFiles ||
+                  (draft.trim().length === 0 && pendingUploads.length === 0)
                 }
-              }}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) {
-                  return;
-                }
-                if (mentionTrigger) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setPopoverIdx(
-                      (i) => (i + 1) % mentionTrigger.candidates.length,
-                    );
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setPopoverIdx(
-                      (i) =>
-                        (i - 1 + mentionTrigger.candidates.length) %
-                        mentionTrigger.candidates.length,
-                    );
-                    return;
-                  }
-                  if (e.key === "Enter" || e.key === "Tab") {
-                    e.preventDefault();
-                    const picked = mentionTrigger.candidates[popoverIdx];
-                    if (picked) insertMention(picked.handle);
-                    return;
-                  }
-                }
-                if (slashTrigger) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setPopoverIdx((i) => (i + 1) % slashTrigger.items.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setPopoverIdx(
-                      (i) =>
-                        (i - 1 + slashTrigger.items.length) %
-                        slashTrigger.items.length,
-                    );
-                    return;
-                  }
-                  if (e.key === "Enter" || e.key === "Tab") {
-                    e.preventDefault();
-                    const picked = slashTrigger.items[popoverIdx];
-                    if (picked) insertSlashCommand(picked.cmd);
-                    return;
-                  }
-                }
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSubmit();
-                }
-              }}
-            />
-            <button
-              type="button"
-              className="bc-send-btn"
-              data-testid="im-send-btn"
-              disabled={
-                sending ||
-                uploadingFiles ||
-                (draft.trim().length === 0 && pendingUploads.length === 0)
-              }
-              onClick={() => void handleSubmit()}
-              title="发送消息 (Enter)"
-            >
-              <ArrowUp size={16} strokeWidth={2.4} />
-            </button>
+                onClick={() => void handleSubmit()}
+                title="发送消息 (Enter)"
+              >
+                <ArrowUp size={16} strokeWidth={2.4} />
+              </button>
+            </div>
           </div>
         </div>
       ) : (
         <div
-          className="bc-composer-wrap"
-          style={{ textAlign: "center", fontSize: "13px", color: "var(--text-secondary)" }}
+          className="bc-composer-wrap bc-channel-subscribe-bar"
+          style={{
+            textAlign: "center",
+            fontSize: "13px",
+            color: "var(--text-secondary)",
+          }}
         >
-          这是一个公开广播频道 · 前往「发现广场」可参与评论或转发进群
+          {isUnsubscribedPublicChannel && onJoinChannel ? (
+            <div className="bc-channel-subscribe-cta">
+              <span>这是一个公开广播频道 · 订阅后将在会话列表实时接收频道更新</span>
+              <button
+                type="button"
+                className="bc-btn primary"
+                data-testid="join-channel-btn"
+                disabled={joiningChannel}
+                onClick={() => {
+                  if (joiningChannel) return;
+                  setJoiningChannel(true);
+                  void Promise.resolve(onJoinChannel(thread.thread_id)).finally(
+                    () => setJoiningChannel(false),
+                  );
+                }}
+              >
+                <span>{joiningChannel ? "订阅中…" : "+ 订阅频道"}</span>
+              </button>
+            </div>
+          ) : (
+            <span>
+              这是一个公开广播频道 · 前往「发现广场」可参与评论或转发进群
+            </span>
+          )}
         </div>
       )}
     </main>

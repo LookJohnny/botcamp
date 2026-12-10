@@ -9,7 +9,7 @@ import {
   Unlink2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getStoredApiBaseUrl,
   normalizeServerBaseUrl,
@@ -69,43 +69,67 @@ export function CloudSyncModal({
     readonly text: string;
   } | null>(null);
 
-  const refreshStatus = useCallback(async (): Promise<void> => {
-    setLoadingStatus(true);
-    try {
-      const next = await platformApi.getSyncStatus();
-      setStatus(next);
-      onStatusChange?.(next);
-      if (next.upstream.upstream_url) {
-        setUpstreamUrl(next.upstream.upstream_url);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+  const wasOpenRef = useRef(false);
+  const userEditedUpstreamRef = useRef(false);
+
+  const refreshStatus = useCallback(
+    async (seedFormIfPristine = false): Promise<void> => {
+      setLoadingStatus(true);
+      try {
+        const next = await platformApi.getSyncStatus();
+        setStatus(next);
+        onStatusChangeRef.current?.(next);
+        if (seedFormIfPristine || !userEditedUpstreamRef.current) {
+          if (next.upstream.upstream_url) {
+            setUpstreamUrl((prev) =>
+              userEditedUpstreamRef.current && prev ? prev : (next.upstream.upstream_url ?? ""),
+            );
+          }
+          if (next.upstream.remote_handle) {
+            setRemoteHandle((prev) =>
+              userEditedUpstreamRef.current && prev ? prev : (next.upstream.remote_handle ?? ""),
+            );
+          } else if (next.actor_handle) {
+            setRemoteHandle((prev) => prev || next.actor_handle);
+          }
+          if (!userEditedUpstreamRef.current) {
+            setAutoSync(next.upstream.auto_sync);
+          }
+        }
+      } catch (err) {
+        setNotice({
+          kind: "err",
+          text:
+            err instanceof Error
+              ? err.message
+              : "当前服务器尚未启用云端同步接口",
+        });
+      } finally {
+        setLoadingStatus(false);
       }
-      if (next.upstream.remote_handle) {
-        setRemoteHandle(next.upstream.remote_handle);
-      } else if (next.actor_handle) {
-        setRemoteHandle((prev) => prev || next.actor_handle);
-      }
-      setAutoSync(next.upstream.auto_sync);
-    } catch (err) {
-      setNotice({
-        kind: "err",
-        text:
-          err instanceof Error
-            ? err.message
-            : "当前服务器尚未启用云端同步接口",
-      });
-    } finally {
-      setLoadingStatus(false);
-    }
-  }, [onStatusChange]);
+    },
+    [],
+  );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) {
+      return;
+    }
+    wasOpenRef.current = true;
+    userEditedUpstreamRef.current = false;
     setNotice(null);
     setSecretValue("");
     setDirectUrlDraft(apiBaseUrl || getStoredApiBaseUrl());
     if (currentHandle) {
       setRemoteHandle((prev) => prev || currentHandle);
     }
-    void refreshStatus();
+    void refreshStatus(true);
   }, [open, apiBaseUrl, currentHandle, refreshStatus]);
 
   useEffect(() => {
@@ -135,17 +159,20 @@ export function CloudSyncModal({
         upstream_url: normalizedUrl,
         remote_handle: cleanHandle,
         auto_sync: autoSync,
-        ...(secretValue.trim().length > 0
-          ? secretMode === "token"
+        ...(secretMode === "token"
+          ? secretValue.trim().length > 0
             ? { remote_token: secretValue.trim() }
-            : { password: secretValue.trim() }
-          : {}),
+            : {}
+          : secretValue.length > 0
+            ? { password: secretValue }
+            : {}),
       };
       const next = await platformApi.configureSyncUpstream(payload);
       setStatus(next);
+      userEditedUpstreamRef.current = false;
       setUpstreamUrl(next.upstream.upstream_url ?? normalizedUrl);
       setSecretValue("");
-      onStatusChange?.(next);
+      onStatusChangeRef.current?.(next);
       setNotice({
         kind: "ok",
         text: "已绑定云端同步服务器，现在可一键执行双向同步。",
@@ -167,7 +194,7 @@ export function CloudSyncModal({
     try {
       const res = await platformApi.replicateSyncNow();
       setStatus(res.status);
-      onStatusChange?.(res.status);
+      onStatusChangeRef.current?.(res.status);
       await onSynced?.();
       setNotice({
         kind: "ok",
@@ -190,9 +217,10 @@ export function CloudSyncModal({
     try {
       const next = await platformApi.removeSyncUpstream();
       setStatus(next);
+      userEditedUpstreamRef.current = false;
       setUpstreamUrl("");
       setSecretValue("");
-      onStatusChange?.(next);
+      onStatusChangeRef.current?.(next);
       setNotice({
         kind: "ok",
         text: "已解除云端绑定，当前恢复为纯本机独立工作区。",
@@ -452,7 +480,10 @@ export function CloudSyncModal({
                   data-testid="cloud-upstream-url-input"
                   placeholder="如：cloud.botcamp.io"
                   value={upstreamUrl}
-                  onChange={(e) => setUpstreamUrl(e.target.value)}
+                  onChange={(e) => {
+                    userEditedUpstreamRef.current = true;
+                    setUpstreamUrl(e.target.value);
+                  }}
                 />
               </div>
 
@@ -468,7 +499,10 @@ export function CloudSyncModal({
                     data-testid="cloud-remote-handle-input"
                     placeholder="如：alice"
                     value={remoteHandle}
-                    onChange={(e) => setRemoteHandle(e.target.value)}
+                    onChange={(e) => {
+                      userEditedUpstreamRef.current = true;
+                      setRemoteHandle(e.target.value);
+                    }}
                   />
                 </div>
                 <div>
@@ -510,7 +544,10 @@ export function CloudSyncModal({
                         : "输入云端账号密码（免密演示可留空）"
                     }
                     value={secretValue}
-                    onChange={(e) => setSecretValue(e.target.value)}
+                    onChange={(e) => {
+                      userEditedUpstreamRef.current = true;
+                      setSecretValue(e.target.value);
+                    }}
                   />
                 </div>
               </div>
@@ -519,7 +556,10 @@ export function CloudSyncModal({
                 <input
                   type="checkbox"
                   checked={autoSync}
-                  onChange={(e) => setAutoSync(e.target.checked)}
+                  onChange={(e) => {
+                    userEditedUpstreamRef.current = true;
+                    setAutoSync(e.target.checked);
+                  }}
                 />
                 <span>开启自动增量同步（本机修改后定时与云端保持一致）</span>
               </label>

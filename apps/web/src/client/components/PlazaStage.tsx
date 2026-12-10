@@ -13,7 +13,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type {
   ActorView,
   CircleDetailView,
@@ -34,6 +34,7 @@ import type {
   SocialPostScreeningInput,
   SocialPostView,
   ThreadSummary,
+  UpdateCirclePatchInput,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
 import { Avatar } from "./Avatar.js";
@@ -95,6 +96,22 @@ function resolvePosterGuardianName(
     if (ownCustom) return ownCustom.display_name;
   }
   return post.screening?.enabled ? "默认接待小助理" : undefined;
+}
+
+function extractInlineHashtagsLower(body: string): ReadonlySet<string> {
+  const stripped = body
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]+`/g, " ");
+  const found = new Set<string>();
+  const re = /(?:^|[\s,，。；;])#([\p{L}\p{N}_-]{1,32})/gu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(stripped)) !== null) {
+    const tag = (match[1] ?? "").trim().toLowerCase();
+    if (tag) {
+      found.add(tag);
+    }
+  }
+  return found;
 }
 
 function normalizeComparableText(raw: string): string {
@@ -380,6 +397,22 @@ export interface PlazaStageProps {
       readonly mineral_tone?: CircleMineralTone;
     },
   ) => Promise<void>;
+  readonly onUpdateCircle?: (
+    circleId: string,
+    patch: UpdateCirclePatchInput,
+  ) => Promise<void>;
+  readonly onUpdatePost?: (
+    postId: string,
+    patch: {
+      readonly title?: string;
+      readonly body?: string;
+      readonly tags?: readonly string[];
+    },
+  ) => Promise<void> | void;
+  readonly onDeletePost?: (postId: string) => Promise<void> | void;
+  readonly focusedPostId?: string | null;
+  readonly onClearFocusedPost?: () => void;
+  readonly openPairingsSignal?: number;
   readonly onToggleCircleEssence?: (
     circleId: string,
     postId: string,
@@ -409,6 +442,7 @@ export function PlazaStage({
   onSelectTab,
   selectedTag,
   posts,
+  channels = [],
   availableBots = [],
   commentsByPost,
   autoOpenScreeningSignal = null,
@@ -444,6 +478,12 @@ export function PlazaStage({
   onJoinCircle,
   onLeaveCircle,
   onUpdateCircleSteward,
+  onUpdateCircle,
+  onUpdatePost,
+  onDeletePost,
+  focusedPostId = null,
+  onClearFocusedPost,
+  openPairingsSignal = 0,
   onToggleCircleEssence,
   onConnectCirclePairing,
   onRecordPostFeedback,
@@ -455,11 +495,14 @@ export function PlazaStage({
 }: PlazaStageProps) {
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const discoveryTopbarRef = useRef<HTMLElement | null>(null);
   const publishingRef = useRef(false);
   const [body, setBody] = useState("");
   const [composerCircleId, setComposerCircleId] = useState<string>(
     selectedCircleId ?? "",
   );
+  const [composerChannelThreadId, setComposerChannelThreadId] =
+    useState<string>("");
   const [screeningEnabled, setScreeningEnabled] = useState(false);
   const [screeningBotHandle, setScreeningBotHandle] = useState<string>("");
   const [screeningQuestions, setScreeningQuestions] = useState<string>("");
@@ -483,6 +526,7 @@ export function PlazaStage({
   >({});
   const [openMenuPostId, setOpenMenuPostId] = useState<string | null>(null);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const [headerMoreTopPx, setHeaderMoreTopPx] = useState<number | null>(null);
   const [posterPost, setPosterPost] = useState<SocialPostView | null>(null);
   const [localDismissedIds, setLocalDismissedIds] = useState<
     Record<string, boolean>
@@ -491,9 +535,37 @@ export function PlazaStage({
   // Circle Space local states
   const [circleTab, setCircleTab] = useState<CircleSpaceTab>("stream");
   const [stewardPopoverOpen, setStewardPopoverOpen] = useState(false);
+  const [draftCircleTitle, setDraftCircleTitle] = useState("");
   const [draftManifesto, setDraftManifesto] = useState("");
+  const [draftGeoCity, setDraftGeoCity] = useState("");
+  const [draftDomainTags, setDraftDomainTags] = useState("");
+  const [draftMineralTone, setDraftMineralTone] =
+    useState<CircleMineralTone>("slate");
   const [draftStewardRules, setDraftStewardRules] = useState("");
   const [savingSteward, setSavingSteward] = useState(false);
+  const [deletingPostId, setDeletingPostId] = useState<string | null>(null);
+  const [confirmDeletePostId, setConfirmDeletePostId] = useState<string | null>(
+    null,
+  );
+  const [editingPostId, setEditingPostId] = useState<string | null>(null);
+  const [editPostTitle, setEditPostTitle] = useState("");
+  const [editPostBody, setEditPostBody] = useState("");
+  const [editPostTags, setEditPostTags] = useState("");
+  const [savingEditPost, setSavingEditPost] = useState(false);
+
+  const manageableChannels = useMemo(
+    () =>
+      channels.filter(
+        (ch) =>
+          ch.thread_kind === "channel" &&
+          ch.members.some(
+            (m) =>
+              m.handle === me?.handle &&
+              (m.role === "owner" || m.role === "admin"),
+          ),
+      ),
+    [channels, me],
+  );
 
   const allKnownCircles = useMemo(() => {
     const byId = new Map<string, CircleSummaryView>();
@@ -526,9 +598,38 @@ export function PlazaStage({
 
   useEffect(() => {
     if (!activeCircle) return;
+    setDraftCircleTitle(activeCircle.title);
     setDraftManifesto(activeCircle.manifesto);
+    setDraftGeoCity(activeCircle.geo_city ?? "");
+    setDraftDomainTags(activeCircle.domain_tags.join(", "));
+    setDraftMineralTone(activeCircle.mineral_tone);
     setDraftStewardRules(activeCircle.steward_rules_zh);
   }, [activeCircle]);
+
+  useEffect(() => {
+    if (openPairingsSignal > 0 && selectedCircleId) {
+      setCircleTab("pairings");
+    }
+  }, [openPairingsSignal, selectedCircleId]);
+
+  useEffect(() => {
+    if (!focusedPostId) return;
+    setExpandedPostIds((prev) =>
+      prev[focusedPostId] ? prev : { ...prev, [focusedPostId]: true },
+    );
+    void onLoadComments(focusedPostId).catch(() => undefined);
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(`editorial-post-${focusedPostId}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+    const clearTimer = window.setTimeout(() => {
+      onClearFocusedPost?.();
+    }, 5000);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [focusedPostId, onLoadComments, onClearFocusedPost]);
 
   useEffect(() => {
     if (!openMenuPostId && !headerMoreOpen && !stewardPopoverOpen) return;
@@ -619,11 +720,15 @@ export function PlazaStage({
         trimmedBody,
         screeningEnabled,
       );
+      const targetChannelId =
+        composerChannelThreadId.trim().length > 0
+          ? composerChannelThreadId.trim()
+          : null;
       await onPublishPost({
         title: "",
         body: trimmedBody,
         ...(inferredCategory ? { post_category: inferredCategory } : {}),
-        channel_thread_id: null,
+        channel_thread_id: targetChannelId,
         circle_id: targetCircleId,
         allow_agent_assist: screeningEnabled,
         artifact: null,
@@ -643,6 +748,7 @@ export function PlazaStage({
           : {}),
       });
       setBody("");
+      setComposerChannelThreadId("");
       setScreeningEnabled(false);
       setScreeningQuestions("");
       setScreeningRejectRules("");
@@ -693,17 +799,47 @@ export function PlazaStage({
     Boolean(localDismissedIds[postId] || dismissedPostIds?.has(postId));
 
   const handleSaveStewardRules = async (): Promise<void> => {
-    if (!activeCircle || !onUpdateCircleSteward || savingSteward) return;
+    if (!activeCircle || savingSteward) return;
+    const isFounder =
+      activeCircle.my_role === "founder" ||
+      Boolean(me && activeCircle.creator_handle === me.handle);
+    if (!onUpdateCircle && !onUpdateCircleSteward) return;
     setSavingSteward(true);
     try {
-      await onUpdateCircleSteward(activeCircle.circle_id, {
-        manifesto: draftManifesto.trim(),
-        steward_rules_zh: draftStewardRules.trim(),
-      });
+      const parsedTags = draftDomainTags
+        .split(/[,，、\s]+/)
+        .map((t) => t.trim().replace(/^#/, ""))
+        .filter((t) => t.length > 0);
+      if (isFounder && onUpdateCircle) {
+        await onUpdateCircle(activeCircle.circle_id, {
+          ...(draftCircleTitle.trim() ? { title: draftCircleTitle.trim() } : {}),
+          manifesto: draftManifesto.trim(),
+          geo_city: draftGeoCity.trim() ? draftGeoCity.trim() : null,
+          domain_tags: parsedTags,
+          mineral_tone: draftMineralTone,
+          steward_rules_zh: draftStewardRules.trim(),
+        });
+      } else if (onUpdateCircleSteward) {
+        await onUpdateCircleSteward(activeCircle.circle_id, {
+          manifesto: draftManifesto.trim(),
+          steward_rules_zh: draftStewardRules.trim(),
+          mineral_tone: draftMineralTone,
+        });
+      }
       setStewardPopoverOpen(false);
     } finally {
       setSavingSteward(false);
     }
+  };
+
+  const resolveModalityBadge = (
+    modality: ContentModality | null | undefined,
+  ): { readonly label: string; readonly tone: string } | null => {
+    if (modality === "supply") return { label: "供给", tone: "supply" };
+    if (modality === "demand") return { label: "需求", tone: "demand" };
+    if (modality === "event") return { label: "活动", tone: "event" };
+    if (modality === "alert") return { label: "提醒", tone: "alert" };
+    return null;
   };
 
   const renderMinimalComposer = () => (
@@ -790,6 +926,24 @@ export function PlazaStage({
             ))}
           </select>
 
+          {manageableChannels.length > 0 ? (
+            <select
+              className="bc-minimal-circle-select"
+              data-testid="plaza-channel-destination-select"
+              value={composerChannelThreadId}
+              onChange={(e) => setComposerChannelThreadId(e.target.value)}
+              aria-label="同步至广播频道"
+              title="选择是否同时发布/同步至你管理的公开广播频道"
+            >
+              <option value="">仅动态流（不同步频道）</option>
+              {manageableChannels.map((ch) => (
+                <option key={ch.thread_id} value={ch.thread_id}>
+                  📢 同步频道：{ch.title}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
           <button
             type="button"
             className={`bc-minimal-assist-toggle ${screeningEnabled ? "active" : ""}`}
@@ -849,6 +1003,26 @@ export function PlazaStage({
     const loadedComments = commentsByPost[post.post_id] ?? post.recent_comments;
     const replyParent = replyingComment[post.post_id] ?? null;
     const isOwnPost = Boolean(me && post.author.handle === me.handle);
+    const isCircleFounderForPost = Boolean(
+      me &&
+        ((options.inCircleSpace &&
+          activeCircle &&
+          (activeCircle.my_role === "founder" ||
+            activeCircle.creator_handle === me.handle)) ||
+          (post.circle &&
+            allKnownCircles.some(
+              (c) =>
+                c.circle_id === post.circle?.circle_id &&
+                (c.my_role === "founder" || c.creator_handle === me.handle),
+            ))),
+    );
+    const canDeletePost = Boolean(
+      onDeletePost && (isOwnPost || isCircleFounderForPost),
+    );
+    const modalityBadge = resolveModalityBadge(
+      post.distribution?.content_modality,
+    );
+    const isFocusedDeepLink = focusedPostId === post.post_id;
     const isEssence = Boolean(post.distribution?.is_circle_essence);
     const isMenuOpen = openMenuPostId === post.post_id;
 
@@ -862,12 +1036,27 @@ export function PlazaStage({
       post.title,
       post.body,
     );
+    const inlineBodyTags = extractInlineHashtagsLower(post.body);
+    const seenExtraTags = new Set<string>();
+    const extraPostTags = post.tags
+      .map((raw) => raw.trim().replace(/^#+/, ""))
+      .filter((tag) => {
+        if (!tag) return false;
+        const lower = tag.toLowerCase();
+        if (inlineBodyTags.has(lower) || seenExtraTags.has(lower)) {
+          return false;
+        }
+        seenExtraTags.add(lower);
+        return true;
+      });
 
     return (
       <article
         key={post.post_id}
         id={`editorial-post-${post.post_id}`}
-        className="bc-minimal-post-card"
+        className={`bc-minimal-post-card ${
+          isFocusedDeepLink ? "focused-deeplink" : ""
+        }`}
         data-testid={`plaza-post-${post.post_id}`}
       >
         <header className="bc-minimal-post-header">
@@ -891,9 +1080,36 @@ export function PlazaStage({
             <span className="bc-minimal-post-time">
               {formatShortTime(post.created_at)}
             </span>
+            {post.edited_at ? (
+              <span
+                className="bc-post-edited-label"
+                data-testid={`post-edited-badge-${post.post_id}`}
+                title={`编辑于 ${formatShortTime(post.edited_at)}`}
+              >
+                已编辑
+              </span>
+            ) : null}
           </div>
 
           <div className="bc-minimal-post-header-right">
+            {post.channel ? (
+              <span
+                className="bc-minimal-circle-chip"
+                data-testid={`post-channel-badge-${post.post_id}`}
+                title={`同步自广播频道：${post.channel.title}`}
+              >
+                📢 {post.channel.title}
+              </span>
+            ) : null}
+            {modalityBadge ? (
+              <span
+                className={`bc-modality-badge ${modalityBadge.tone}`}
+                data-testid={`post-modality-badge-${post.post_id}`}
+              >
+                {modalityBadge.label}
+              </span>
+            ) : null}
+
             {!options.inCircleSpace && post.circle ? (
               <button
                 type="button"
@@ -1020,6 +1236,42 @@ export function PlazaStage({
                         不感兴趣
                       </button>
                     ) : null}
+
+                    {isOwnPost && onUpdatePost ? (
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item"
+                        data-testid={`edit-post-btn-${post.post_id}`}
+                        onClick={() => {
+                          setOpenMenuPostId(null);
+                          setConfirmDeletePostId(null);
+                          setEditingPostId(post.post_id);
+                          setEditPostTitle(post.title);
+                          setEditPostBody(post.body);
+                          setEditPostTags(post.tags.join(", "));
+                        }}
+                      >
+                        编辑动态
+                      </button>
+                    ) : null}
+
+                    {canDeletePost ? (
+                      <button
+                        type="button"
+                        className="bc-minimal-menu-item danger"
+                        data-testid={`delete-post-btn-${post.post_id}`}
+                        disabled={deletingPostId === post.post_id}
+                        onClick={() => {
+                          setOpenMenuPostId(null);
+                          setEditingPostId((curr) =>
+                            curr === post.post_id ? null : curr,
+                          );
+                          setConfirmDeletePostId(post.post_id);
+                        }}
+                      >
+                        {deletingPostId === post.post_id ? "删除中…" : "删除动态"}
+                      </button>
+                    ) : null}
                   </div>
                 </>
               ) : null}
@@ -1027,17 +1279,170 @@ export function PlazaStage({
           </div>
         </header>
 
-        {showDistinctTitle ? (
-          <h3 className="bc-minimal-post-title">{post.title}</h3>
+        {confirmDeletePostId === post.post_id && canDeletePost ? (
+          <div
+            className="bc-post-delete-confirm-bar"
+            data-testid={`delete-post-confirm-bar-${post.post_id}`}
+            role="alert"
+          >
+            <span>确定要删除这条动态吗？删除后不可恢复。</span>
+            <div className="bc-post-delete-confirm-actions">
+              <button
+                type="button"
+                className="bc-btn sm ghost"
+                data-testid={`cancel-delete-post-btn-${post.post_id}`}
+                disabled={deletingPostId === post.post_id}
+                onClick={() => setConfirmDeletePostId(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="bc-btn sm danger"
+                data-testid={`confirm-delete-post-btn-${post.post_id}`}
+                disabled={deletingPostId === post.post_id}
+                onClick={() => {
+                  if (!onDeletePost || deletingPostId) return;
+                  setDeletingPostId(post.post_id);
+                  void Promise.resolve(onDeletePost(post.post_id))
+                    .then(() => {
+                      setConfirmDeletePostId((curr) =>
+                        curr === post.post_id ? null : curr,
+                      );
+                    })
+                    .finally(() =>
+                      setDeletingPostId((curr) =>
+                        curr === post.post_id ? null : curr,
+                      ),
+                    );
+                }}
+              >
+                {deletingPostId === post.post_id ? "删除中…" : "确认删除"}
+              </button>
+            </div>
+          </div>
         ) : null}
 
-        <div className="bc-minimal-post-body">
-          <MarkdownBody
-            text={post.body}
-            onClickMention={onOpenProfile}
-            onClickTag={onSelectTag}
-          />
-        </div>
+        {editingPostId === post.post_id && isOwnPost && onUpdatePost ? (
+          <div
+            className="bc-post-inline-edit-card"
+            data-testid={`edit-post-form-${post.post_id}`}
+          >
+            <div className="bc-minimal-field">
+              <label className="bc-field-label">标题（选填）</label>
+              <input
+                type="text"
+                className="bc-field-input"
+                data-testid="edit-post-title-input"
+                placeholder="动态标题（留空则由正文自动提炼）"
+                value={editPostTitle}
+                onChange={(e) => setEditPostTitle(e.target.value)}
+              />
+            </div>
+            <div className="bc-minimal-field">
+              <label className="bc-field-label">动态正文</label>
+              <textarea
+                className="bc-field-textarea"
+                data-testid="edit-post-body-input"
+                rows={4}
+                value={editPostBody}
+                onChange={(e) => setEditPostBody(e.target.value)}
+              />
+            </div>
+            <div className="bc-minimal-field">
+              <label className="bc-field-label">标签（逗号分隔，选填）</label>
+              <input
+                type="text"
+                className="bc-field-input"
+                data-testid="edit-post-tags-input"
+                placeholder="例如：AI协作, 产品设计"
+                value={editPostTags}
+                onChange={(e) => setEditPostTags(e.target.value)}
+              />
+            </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: 8,
+                marginTop: 4,
+              }}
+            >
+              <button
+                type="button"
+                className="bc-btn sm ghost"
+                data-testid="cancel-edit-post-btn"
+                disabled={savingEditPost}
+                onClick={() => setEditingPostId(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="bc-btn sm primary"
+                data-testid="save-edit-post-btn"
+                disabled={savingEditPost || editPostBody.trim().length === 0}
+                onClick={() => {
+                  if (savingEditPost || editPostBody.trim().length === 0) return;
+                  const parsedTags = editPostTags
+                    .split(/[,，、\s]+/)
+                    .map((t) => t.trim().replace(/^#+/, ""))
+                    .filter((t) => t.length > 0);
+                  setSavingEditPost(true);
+                  void Promise.resolve(
+                    onUpdatePost(post.post_id, {
+                      title: editPostTitle.trim(),
+                      body: editPostBody.trim(),
+                      tags: parsedTags,
+                    }),
+                  )
+                    .then(() => {
+                      setEditingPostId(null);
+                    })
+                    .catch(() => {
+                      // Keep edit form open on error
+                    })
+                    .finally(() => setSavingEditPost(false));
+                }}
+              >
+                {savingEditPost ? "保存中…" : "保存修改"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {showDistinctTitle ? (
+              <h3 className="bc-minimal-post-title">{post.title}</h3>
+            ) : null}
+
+            <div className="bc-minimal-post-body">
+              <MarkdownBody
+                text={post.body}
+                onClickMention={onOpenProfile}
+                onClickTag={onSelectTag}
+              />
+            </div>
+
+            {extraPostTags.length > 0 ? (
+              <div
+                className="bc-minimal-post-tags"
+                data-testid={`post-tags-${post.post_id}`}
+              >
+                {extraPostTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className="bc-minimal-tag-pill"
+                    data-testid={`post-tag-pill-${tag}`}
+                    onClick={() => onSelectTag(tag)}
+                  >
+                    #{tag}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </>
+        )}
 
         {post.artifact ? (
           <div className="bc-minimal-artifact-box">
@@ -1329,10 +1734,14 @@ export function PlazaStage({
 
   // ─── Mode B: Minimalist Circle Page (`圈子主页`) ──────────────────────────
   if (selectedCircleId !== null) {
-    const canManageCircle = Boolean(
+    const isCircleFounder = Boolean(
       activeCircle &&
         (activeCircle.my_role === "founder" ||
-          activeCircle.my_role === "moderator"),
+          (me && activeCircle.creator_handle === me.handle)),
+    );
+    const canManageCircle = Boolean(
+      activeCircle &&
+        (isCircleFounder || activeCircle.my_role === "moderator"),
     );
 
     const rawStreamPosts = circleDetail?.stream_posts ?? [];
@@ -1389,11 +1798,25 @@ export function PlazaStage({
 
                       {canManageCircle ? (
                         <div className="bc-minimal-overflow-wrap">
+                          {isCircleFounder ? (
+                            <button
+                              type="button"
+                              className={`bc-minimal-join-pill ${
+                                stewardPopoverOpen ? "joined" : ""
+                              }`}
+                              data-testid="circle-edit-info-btn"
+                              onClick={() =>
+                                setStewardPopoverOpen((prev) => !prev)
+                              }
+                            >
+                              编辑圈子信息
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             className={`bc-minimal-icon-btn ${stewardPopoverOpen ? "active" : ""}`}
                             data-testid="circle-steward-tune-btn"
-                            title="圈子设置"
+                            title={isCircleFounder ? "编辑圈子信息与守圈规则" : "圈子设置"}
                             aria-label="圈子设置"
                             onClick={() =>
                               setStewardPopoverOpen((prev) => !prev)
@@ -1412,6 +1835,22 @@ export function PlazaStage({
                                 className="bc-minimal-steward-popover"
                                 data-testid="circle-steward-drawer"
                               >
+                                {isCircleFounder ? (
+                                  <div className="bc-minimal-field">
+                                    <label className="bc-minimal-label">
+                                      圈子名称
+                                    </label>
+                                    <input
+                                      type="text"
+                                      className="bc-field-input bc-minimal-input sm"
+                                      data-testid="edit-circle-title-input"
+                                      value={draftCircleTitle}
+                                      onChange={(e) =>
+                                        setDraftCircleTitle(e.target.value)
+                                      }
+                                    />
+                                  </div>
+                                ) : null}
                                 <div className="bc-minimal-field">
                                   <label className="bc-minimal-label">
                                     圈子简介
@@ -1419,12 +1858,69 @@ export function PlazaStage({
                                   <input
                                     type="text"
                                     className="bc-field-input bc-minimal-input sm"
+                                    data-testid="edit-circle-manifesto-input"
                                     value={draftManifesto}
                                     onChange={(e) =>
                                       setDraftManifesto(e.target.value)
                                     }
                                   />
                                 </div>
+                                {isCircleFounder ? (
+                                  <>
+                                    <div className="bc-minimal-field">
+                                      <label className="bc-minimal-label">
+                                        所在城市（选填）
+                                      </label>
+                                      <input
+                                        type="text"
+                                        className="bc-field-input bc-minimal-input sm"
+                                        data-testid="edit-circle-city-input"
+                                        placeholder="如：杭州 / 上海"
+                                        value={draftGeoCity}
+                                        onChange={(e) =>
+                                          setDraftGeoCity(e.target.value)
+                                        }
+                                      />
+                                    </div>
+                                    <div className="bc-minimal-field">
+                                      <label className="bc-minimal-label">
+                                        领域标签（逗号分隔，选填）
+                                      </label>
+                                      <input
+                                        type="text"
+                                        className="bc-field-input bc-minimal-input sm"
+                                        data-testid="edit-circle-tags-input"
+                                        placeholder="如：设计, 独立开发, 供应链"
+                                        value={draftDomainTags}
+                                        onChange={(e) =>
+                                          setDraftDomainTags(e.target.value)
+                                        }
+                                      />
+                                    </div>
+                                    <div className="bc-minimal-field">
+                                      <label className="bc-minimal-label">
+                                        主题矿物色
+                                      </label>
+                                      <select
+                                        className="bc-field-select bc-minimal-input sm"
+                                        data-testid="edit-circle-tone-select"
+                                        value={draftMineralTone}
+                                        onChange={(e) =>
+                                          setDraftMineralTone(
+                                            e.target.value as CircleMineralTone,
+                                          )
+                                        }
+                                      >
+                                        <option value="slate">黛青灰 (slate)</option>
+                                        <option value="celadon">青瓷绿 (celadon)</option>
+                                        <option value="terracotta">赤陶暖橘 (terracotta)</option>
+                                        <option value="ochre">赭石金 (ochre)</option>
+                                        <option value="plum">烟紫梅 (plum)</option>
+                                        <option value="moss">苔原绿 (moss)</option>
+                                      </select>
+                                    </div>
+                                  </>
+                                ) : null}
                                 <div className="bc-minimal-field">
                                   <label className="bc-minimal-label">
                                     AI 自动过滤规则
@@ -1432,6 +1928,7 @@ export function PlazaStage({
                                   <input
                                     type="text"
                                     className="bc-field-input bc-minimal-input sm"
+                                    data-testid="edit-circle-rules-input"
                                     value={draftStewardRules}
                                     onChange={(e) =>
                                       setDraftStewardRules(e.target.value)
@@ -1449,7 +1946,12 @@ export function PlazaStage({
                                   <button
                                     type="button"
                                     className="bc-btn sm primary"
-                                    disabled={savingSteward}
+                                    data-testid="save-circle-edit-btn"
+                                    disabled={
+                                      savingSteward ||
+                                      (isCircleFounder &&
+                                        draftCircleTitle.trim().length < 2)
+                                    }
                                     onClick={() =>
                                       void handleSaveStewardRules()
                                     }
@@ -1610,7 +2112,25 @@ export function PlazaStage({
                             <div className="bc-minimal-pairing-grid">
                               <div className="bc-minimal-pairing-side">
                                 <div className="bc-minimal-pairing-author">
-                                  {pairing.post_a.author_display_name}
+                                  <span>{pairing.post_a.author_display_name}</span>
+                                  {(() => {
+                                    const badgeA =
+                                      resolveModalityBadge(
+                                        pairing.post_a.content_modality,
+                                      ) ??
+                                      (pairing.post_b.content_modality === "demand"
+                                        ? { label: "供给", tone: "supply" }
+                                        : pairing.post_b.content_modality === "supply"
+                                          ? { label: "需求", tone: "demand" }
+                                          : null);
+                                    return badgeA ? (
+                                      <span
+                                        className={`bc-modality-badge ${badgeA.tone}`}
+                                      >
+                                        {badgeA.label}
+                                      </span>
+                                    ) : null;
+                                  })()}
                                 </div>
                                 <div className="bc-minimal-pairing-excerpt">
                                   {pairing.post_a.title ||
@@ -1624,7 +2144,25 @@ export function PlazaStage({
                               />
                               <div className="bc-minimal-pairing-side">
                                 <div className="bc-minimal-pairing-author">
-                                  {pairing.post_b.author_display_name}
+                                  <span>{pairing.post_b.author_display_name}</span>
+                                  {(() => {
+                                    const badgeB =
+                                      resolveModalityBadge(
+                                        pairing.post_b.content_modality,
+                                      ) ??
+                                      (pairing.post_a.content_modality === "supply"
+                                        ? { label: "需求", tone: "demand" }
+                                        : pairing.post_a.content_modality === "demand"
+                                          ? { label: "供给", tone: "supply" }
+                                          : null);
+                                    return badgeB ? (
+                                      <span
+                                        className={`bc-modality-badge ${badgeB.tone}`}
+                                      >
+                                        {badgeB.label}
+                                      </span>
+                                    ) : null;
+                                  })()}
                                 </div>
                                 <div className="bc-minimal-pairing-excerpt">
                                   {pairing.post_b.title ||
@@ -1706,7 +2244,10 @@ export function PlazaStage({
 
   return (
     <main className="bc-stage bc-editorial-stage">
-      <header className="bc-minimal-discovery-topbar">
+      <header
+        ref={discoveryTopbarRef}
+        className="bc-minimal-discovery-topbar"
+      >
         <div className="bc-minimal-discovery-topbar-inner">
           <div className="bc-minimal-discovery-heading">
             <h1 className="bc-minimal-discovery-title">{discoveryTitle}</h1>
@@ -1793,23 +2334,42 @@ export function PlazaStage({
             ) : null}
 
             {canReturnToPreviousThread && onReturnToPreviousThread ? (
-              <div className="bc-minimal-overflow-wrap">
+              <div className="bc-minimal-overflow-wrap bc-plaza-topbar-more-wrap">
                 <button
                   type="button"
                   className={`bc-minimal-icon-btn ${headerMoreOpen ? "active" : ""}`}
+                  data-testid="plaza-topbar-more-btn"
                   aria-label="更多视图操作"
                   aria-expanded={headerMoreOpen}
-                  onClick={() => setHeaderMoreOpen((prev) => !prev)}
+                  onClick={() => {
+                    const rect =
+                      discoveryTopbarRef.current?.getBoundingClientRect();
+                    if (rect && rect.bottom > 0) {
+                      setHeaderMoreTopPx(Math.round(rect.bottom + 6));
+                    }
+                    setHeaderMoreOpen((prev) => !prev);
+                  }}
                 >
                   <MoreHorizontal size={15} strokeWidth={1.7} />
                 </button>
                 {headerMoreOpen ? (
                   <>
                     <div
-                      className="bc-minimal-popover-scrim"
+                      className="bc-minimal-popover-scrim bc-plaza-topbar-scrim"
                       onClick={() => setHeaderMoreOpen(false)}
                     />
-                    <div className="bc-minimal-overflow-menu" role="menu">
+                    <div
+                      className="bc-minimal-overflow-menu bc-plaza-topbar-more-menu"
+                      data-testid="plaza-topbar-more-menu"
+                      role="menu"
+                      style={
+                        headerMoreTopPx !== null
+                          ? ({
+                              "--bc-mobile-popover-top": `${String(headerMoreTopPx)}px`,
+                            } as CSSProperties)
+                          : undefined
+                      }
+                    >
                       <button
                         type="button"
                         className="bc-minimal-menu-item"

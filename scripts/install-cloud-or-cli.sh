@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.1.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.4.0}"
 MODE="cli"
 TARBALL_PATH=""
 CHECKSUM_FILE=""
@@ -43,24 +43,43 @@ General Options:
 
 Examples:
   # Install portable CLI from local build output
-  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.1.0-portable.tar.gz
+  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.4.0-portable.tar.gz
 
   # Deploy 1-command public Cloud Server on a VPS
   bash scripts/install-cloud-or-cli.sh --mode cloud --domain cloud.yourdomain.com --email ops@yourdomain.com
 EOF
 }
 
+require_opt_value() {
+  local flag="$1"
+  local val="${2-}"
+  if [[ -z "$val" || "$val" == --* ]]; then
+    echo "Error: Option '${flag}' requires a non-empty value (got '${val:-<missing>}')." >&2
+    print_usage >&2
+    exit 1
+  fi
+}
+
+assert_no_crlf() {
+  local name="$1"
+  local val="$2"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    echo "Error: Value for '${name}' must not contain CR or LF characters." >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode) MODE="${2:?--mode requires cli or cloud}"; shift 2 ;;
-    --version) VERSION="${2:?--version requires a value}"; shift 2 ;;
-    --tarball) TARBALL_PATH="${2:?--tarball requires a path}"; shift 2 ;;
-    --checksums) CHECKSUM_FILE="${2:?--checksums requires a path}"; shift 2 ;;
-    --install-dir) INSTALL_DIR="${2:?--install-dir requires a path}"; shift 2 ;;
-    --bin-dir) BIN_DIR="${2:?--bin-dir requires a path}"; shift 2 ;;
-    --domain) CLOUD_DOMAIN="${2:?--domain requires a value}"; shift 2 ;;
-    --email) CADDY_EMAIL_VAL="${2:?--email requires a value}"; shift 2 ;;
-    --dir) CLOUD_DIR="${2:?--dir requires a path}"; shift 2 ;;
+    --mode) require_opt_value "$1" "${2-}"; MODE="$2"; shift 2 ;;
+    --version) require_opt_value "$1" "${2-}"; VERSION="$2"; shift 2 ;;
+    --tarball) require_opt_value "$1" "${2-}"; TARBALL_PATH="$2"; shift 2 ;;
+    --checksums) require_opt_value "$1" "${2-}"; CHECKSUM_FILE="$2"; shift 2 ;;
+    --install-dir) require_opt_value "$1" "${2-}"; INSTALL_DIR="$2"; shift 2 ;;
+    --bin-dir) require_opt_value "$1" "${2-}"; BIN_DIR="$2"; shift 2 ;;
+    --domain) require_opt_value "$1" "${2-}"; CLOUD_DOMAIN="$2"; shift 2 ;;
+    --email) require_opt_value "$1" "${2-}"; CADDY_EMAIL_VAL="$2"; shift 2 ;;
+    --dir) require_opt_value "$1" "${2-}"; CLOUD_DIR="$2"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift ;;
     -h|--help) print_usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; print_usage >&2; exit 1 ;;
@@ -82,14 +101,29 @@ compute_sha256_hex() {
 }
 
 TMP_DOWNLOAD_DIR=""
+TMP_STAGING_DIR=""
 cleanup_tmp() {
   if [[ -n "${TMP_DOWNLOAD_DIR:-}" && -d "${TMP_DOWNLOAD_DIR:-}" ]]; then
     rm -rf "$TMP_DOWNLOAD_DIR"
+  fi
+  if [[ -n "${TMP_STAGING_DIR:-}" && -d "${TMP_STAGING_DIR:-}" ]]; then
+    rm -rf "$TMP_STAGING_DIR"
   fi
 }
 trap cleanup_tmp EXIT
 
 install_cli() {
+  assert_no_crlf "VERSION" "$VERSION"
+  assert_no_crlf "INSTALL_DIR" "$INSTALL_DIR"
+  assert_no_crlf "BIN_DIR" "$BIN_DIR"
+
+  # Normalize trailing slash and refuse destructive root paths
+  INSTALL_DIR="${INSTALL_DIR%/}"
+  if [[ -z "$INSTALL_DIR" || "$INSTALL_DIR" == "/" ]]; then
+    echo "Error: Refusing invalid --install-dir '${INSTALL_DIR:-/}'." >&2
+    exit 1
+  fi
+
   if ! command -v node >/dev/null 2>&1; then
     echo "Warning: Node.js >= 24 is not currently on PATH. Install Node.js 24+ before running 'botcamp'." >&2
   else
@@ -141,11 +175,45 @@ install_cli() {
     echo "==> Verified SHA-256 checksum ($actual)"
   fi
 
-  echo "==> Installing BotCamp portable runtime into ${INSTALL_DIR}..."
-  rm -rf "$INSTALL_DIR"
-  mkdir -p "$INSTALL_DIR" "$BIN_DIR"
-  tar -xzf "$archive_file" --strip-components=1 -C "$INSTALL_DIR"
-  chmod 755 "$INSTALL_DIR/bin/botcamp"
+  local install_parent install_base
+  install_parent="$(dirname "$INSTALL_DIR")"
+  install_base="$(basename "$INSTALL_DIR")"
+  mkdir -p "$install_parent" "$BIN_DIR"
+
+  # Stage into a sibling temporary directory on the same filesystem so we NEVER
+  # wipe an existing installation before verifying the archive & binary!
+  TMP_STAGING_DIR="$(mktemp -d "${install_parent}/.${install_base}.staging.XXXXXX")"
+  echo "==> Extracting and verifying BotCamp portable runtime..."
+  tar -xzf "$archive_file" --strip-components=1 -C "$TMP_STAGING_DIR"
+
+  if [[ ! -f "$TMP_STAGING_DIR/bin/botcamp" ]]; then
+    echo "Error: Archive does not contain required executable 'bin/botcamp'." >&2
+    exit 1
+  fi
+  chmod 755 "$TMP_STAGING_DIR/bin/botcamp"
+  if ! "$TMP_STAGING_DIR/bin/botcamp" --version >/dev/null 2>&1; then
+    echo "Error: Staged binary '$TMP_STAGING_DIR/bin/botcamp --version' failed verification." >&2
+    exit 1
+  fi
+
+  echo "==> Installing verified BotCamp portable runtime into ${INSTALL_DIR}..."
+  local backup_dir=""
+  if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+    backup_dir="${install_parent}/.${install_base}.backup.$$"
+    rm -rf "$backup_dir"
+    mv "$INSTALL_DIR" "$backup_dir"
+  fi
+  if ! mv "$TMP_STAGING_DIR" "$INSTALL_DIR"; then
+    if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
+      mv "$backup_dir" "$INSTALL_DIR" || true
+    fi
+    echo "Error: Failed to atomically swap verified runtime into '${INSTALL_DIR}'." >&2
+    exit 1
+  fi
+  TMP_STAGING_DIR=""
+  if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
+    rm -rf "$backup_dir"
+  fi
   ln -sf "$INSTALL_DIR/bin/botcamp" "$BIN_DIR/botcamp"
 
   echo "==> BotCamp CLI installed successfully!"
@@ -168,6 +236,17 @@ install_cloud() {
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   repo_root="$(cd "$script_dir/.." && pwd)"
 
+  local http_port="${BOTCAMP_HTTP_PORT:-80}"
+  local https_port="${BOTCAMP_HTTPS_PORT:-443}"
+  local cors_origins="${BOTCAMP_CORS_ORIGINS:-}"
+
+  assert_no_crlf "CLOUD_DIR" "$CLOUD_DIR"
+  assert_no_crlf "BOTCAMP_DOMAIN" "$CLOUD_DOMAIN"
+  assert_no_crlf "CADDY_EMAIL" "$CADDY_EMAIL_VAL"
+  assert_no_crlf "BOTCAMP_HTTP_PORT" "$http_port"
+  assert_no_crlf "BOTCAMP_HTTPS_PORT" "$https_port"
+  assert_no_crlf "BOTCAMP_CORS_ORIGINS" "$cors_origins"
+
   if [[ "$DRY_RUN" != "1" ]]; then
     if ! command -v docker >/dev/null 2>&1; then
       echo "Error: Docker is required for --mode cloud. Install Docker Engine + Compose v2 first." >&2
@@ -179,33 +258,48 @@ install_cloud() {
     fi
   fi
 
-  mkdir -p "$CLOUD_DIR"
-  cat > "$CLOUD_DIR/.env" <<EOF
-BOTCAMP_DOMAIN=${CLOUD_DOMAIN}
-CADDY_EMAIL=${CADDY_EMAIL_VAL}
-BOTCAMP_HTTP_PORT=${BOTCAMP_HTTP_PORT:-80}
-BOTCAMP_HTTPS_PORT=${BOTCAMP_HTTPS_PORT:-443}
-BOTCAMP_CORS_ORIGINS=${BOTCAMP_CORS_ORIGINS:-}
-EOF
-
-  if [[ -f "$repo_root/deploy/docker-compose.cloud.yml" && -f "$repo_root/deploy/Caddyfile" ]]; then
-    echo "==> Staging Cloud Server configuration in ${CLOUD_DIR}..."
-    cp "$repo_root/deploy/Caddyfile" "$CLOUD_DIR/Caddyfile"
-    if [[ "$DRY_RUN" == "1" ]]; then
-      echo "==> Dry run complete. To launch from repository root:"
-      echo "    docker compose --env-file \"$CLOUD_DIR/.env\" -f \"$repo_root/deploy/docker-compose.cloud.yml\" up -d --build"
-      return 0
-    fi
-    echo "==> Launching BotCamp Cloud Server (api + worker + caddy)..."
-    docker compose --env-file "$CLOUD_DIR/.env" -f "$repo_root/deploy/docker-compose.cloud.yml" up -d --build
-    echo "==> BotCamp Cloud Server is starting! Check health:"
-    echo "    docker compose -f \"$repo_root/deploy/docker-compose.cloud.yml\" ps"
-  else
+  if [[ ! -f "$repo_root/deploy/docker-compose.cloud.yml" || ! -f "$repo_root/deploy/Caddyfile" ]]; then
     echo "Error: Could not find deploy/docker-compose.cloud.yml relative to this installer." >&2
     echo "Clone the BotCamp repository first, then run:" >&2
     echo "  BOTCAMP_DOMAIN=${CLOUD_DOMAIN} docker compose -f deploy/docker-compose.cloud.yml up -d --build" >&2
     exit 1
   fi
+
+  mkdir -p "$CLOUD_DIR"
+  local resolved_cloud_dir
+  resolved_cloud_dir="$(cd "$CLOUD_DIR" && pwd)"
+
+  cat > "$resolved_cloud_dir/.env" <<EOF
+BOTCAMP_DOMAIN=${CLOUD_DOMAIN}
+CADDY_EMAIL=${CADDY_EMAIL_VAL}
+BOTCAMP_HTTP_PORT=${http_port}
+BOTCAMP_HTTPS_PORT=${https_port}
+BOTCAMP_CORS_ORIGINS=${cors_origins}
+EOF
+
+  echo "==> Staging Cloud Server configuration in ${resolved_cloud_dir}..."
+  if [[ "$resolved_cloud_dir" != "$repo_root/deploy" ]]; then
+    cp "$repo_root/deploy/Caddyfile" "$resolved_cloud_dir/Caddyfile"
+    local yaml_repo_root="'${repo_root//\'/\'\'}'"
+    awk -v root="$yaml_repo_root" '{
+      if ($0 == "      context: ..") {
+        print "      context: " root
+      } else {
+        print $0
+      }
+    }' "$repo_root/deploy/docker-compose.cloud.yml" > "$resolved_cloud_dir/docker-compose.cloud.yml"
+  fi
+
+  local compose_file="$resolved_cloud_dir/docker-compose.cloud.yml"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "==> Dry run complete. To launch from ${resolved_cloud_dir}:"
+    echo "    docker compose --env-file \"$resolved_cloud_dir/.env\" -f \"$compose_file\" up -d --build"
+    return 0
+  fi
+  echo "==> Launching BotCamp Cloud Server (api + worker + caddy)..."
+  docker compose --env-file "$resolved_cloud_dir/.env" -f "$compose_file" up -d --build
+  echo "==> BotCamp Cloud Server is starting! Check health:"
+  echo "    docker compose --env-file \"$resolved_cloud_dir/.env\" -f \"$compose_file\" ps"
 }
 
 case "$MODE" in

@@ -174,6 +174,7 @@ export interface BotRuntimeStatus {
 
 export interface SocialProfileDetail extends ProfileListItem {
   readonly direct_thread_id: string | null;
+  readonly blocked_by_me?: boolean;
   readonly gatekeeper?: ActorGatekeeperView | null;
   readonly recent_posts: readonly SocialPostView[];
   readonly bot_runtime_status: BotRuntimeStatus | null;
@@ -400,7 +401,8 @@ export type PlatformSearchScope =
   | "messages"
   | "posts"
   | "artifacts"
-  | "actors";
+  | "actors"
+  | "circles";
 
 export interface PlatformSearchMessageHit {
   readonly message_id: string;
@@ -441,6 +443,18 @@ export interface PlatformSearchActorHit {
   readonly snippet: string;
 }
 
+export interface PlatformSearchCircleHit {
+  readonly circle_id: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly monogram: string;
+  readonly mineral_tone: CircleMineralTone;
+  readonly manifesto: string;
+  readonly geo_city: string | null;
+  readonly member_count: number;
+  readonly snippet: string;
+}
+
 export interface PlatformGlobalSearchResult {
   readonly query: string;
   readonly scope: PlatformSearchScope;
@@ -449,12 +463,14 @@ export interface PlatformGlobalSearchResult {
     readonly posts: number;
     readonly artifacts: number;
     readonly actors: number;
+    readonly circles?: number;
     readonly total: number;
   };
   readonly messages: readonly PlatformSearchMessageHit[];
   readonly posts: readonly PlatformSearchPostHit[];
   readonly artifacts: readonly PlatformSearchArtifactHit[];
   readonly actors: readonly PlatformSearchActorHit[];
+  readonly circles?: readonly PlatformSearchCircleHit[];
 }
 
 export interface WorkspaceTaskLogEntry {
@@ -495,6 +511,14 @@ export interface WorkspaceTaskReview {
   readonly updated_at: string;
 }
 
+export interface WorkspaceTaskRevisionSnapshot {
+  readonly revision: number;
+  readonly summary: string;
+  readonly artifacts: readonly WorkspaceArtifact[];
+  readonly variant_candidates?: readonly DeliverableVariantCandidate[];
+  readonly updated_at: string;
+}
+
 export interface WorkspaceTask {
   readonly task_id: string;
   readonly thread_id: string | null;
@@ -507,6 +531,7 @@ export interface WorkspaceTask {
   readonly status_label_zh: string;
   readonly summary: string;
   readonly revision: number;
+  readonly revision_history?: readonly WorkspaceTaskRevisionSnapshot[];
   readonly source_project_dir: string | null;
   readonly active_job_id: string | null;
   readonly diff_sha256: string | null;
@@ -545,6 +570,8 @@ export interface MessageView {
   readonly sender: ActorView;
   readonly reply_to: ReplyPreview | null;
   readonly forwarded_post: ForwardedPostPreview | null;
+  readonly forwarded_post_id?: string | null;
+  readonly forwarded_post_deleted?: boolean;
   readonly forwarded_message?: ForwardedMessagePreview | null;
   readonly mentions: readonly string[];
   readonly commands: readonly ParsedSlashCommand[];
@@ -605,9 +632,12 @@ export interface SocialPostView {
   readonly bookmarked_by_me: boolean;
   readonly is_following_author: boolean;
   readonly recent_comments: readonly SocialCommentView[];
+  readonly edited_at?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
+
+export type SocialPost = SocialPostView;
 
 export interface CloudProviderView {
   readonly provider_id: string;
@@ -1295,6 +1325,7 @@ export type ReviseTaskInput =
   | {
       readonly feedback?: string;
       readonly annotations?: readonly ArtifactAnnotationItem[];
+      readonly reopen_accepted?: boolean;
     };
 
 export type SharedBotPolicyKind = "group_draft_owner_approve";
@@ -1373,6 +1404,11 @@ export interface BotScheduleView {
   readonly target_thread_title: string | null;
   readonly title: string;
   readonly instruction: string;
+  readonly prompt?: string;
+  readonly cron_expr?: string | null;
+  readonly interval_minutes?: number | null;
+  readonly enabled?: boolean;
+  readonly next_run_at?: string | null;
   readonly cadence_kind: BotScheduleCadenceKind;
   readonly run_time_local: string;
   readonly timezone: string;
@@ -1551,6 +1587,16 @@ export interface CreateCircleRequest {
   readonly domain_tags?: readonly string[];
   readonly steward_rules_zh: string;
   readonly steward_display_name?: string;
+}
+
+export interface UpdateCirclePatchInput {
+  readonly title?: string;
+  readonly manifesto?: string;
+  readonly geo_city?: string | null;
+  readonly domain_tags?: readonly string[];
+  readonly tags?: readonly string[];
+  readonly mineral_tone?: CircleMineralTone;
+  readonly steward_rules_zh?: string;
 }
 
 // ─── v1.0 Multi-Platform Cloud Sync Types ────────────────────────────────────

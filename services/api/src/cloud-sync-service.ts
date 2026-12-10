@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   API_ERROR_CODES,
@@ -6,11 +8,15 @@ import {
   type CircleMineralTone,
   type CircleSummaryView,
   type ConfigureSyncUpstreamRequest,
+  type SyncBookmarkedPostItem,
   type SyncBookmarkItem,
   type SyncBotMemoryRuleItem,
   type SyncBotMemoryRuleKind,
+  type SyncBotSlashCommandItem,
   type SyncCircleItem,
+  type SyncCollabExecutionMode,
   type SyncCustomBotItem,
+  type SyncDeletedBotMemoryRuleItem,
   type SyncDeltaBundle,
   type SyncDeploymentMode,
   type SyncEntityCounts,
@@ -24,7 +30,9 @@ import {
   type SyncStatusView,
   type SyncTaskArtifactItem,
   type SyncTaskItem,
+  type SyncTaskRevisionSnapshot,
   type SyncTaskVariantCandidateItem,
+  type SyncUploadItem,
   type SyncUpstreamState,
   type SyncWorkspaceTaskStatus,
 } from "@botcamp/contracts";
@@ -43,6 +51,12 @@ const VALID_MEMORY_RULE_KINDS = new Set<SyncBotMemoryRuleKind>([
   "pitfall_avoid",
   "faq_answer",
   "praise_pattern",
+]);
+
+const VALID_COLLAB_EXECUTION_MODES = new Set<SyncCollabExecutionMode>([
+  "single",
+  "compare_two",
+  "split_roles",
 ]);
 
 const VALID_TASK_STATUSES = new Set<SyncWorkspaceTaskStatus>([
@@ -76,7 +90,14 @@ const SYNC_HTTP_TIMEOUT_MS = 15_000;
 const MAX_PULL_PAGES = 200;
 const MAX_PUSH_ARRAY_ITEMS = 500;
 const OUTBOUND_PUSH_CHUNK_SIZE = 200;
+const MAX_SYNC_UPLOAD_BYTES = 2 * 1024 * 1024;
+const MAX_OUTBOUND_CHUNK_ESTIMATED_BYTES = 3_500_000;
+const MAX_UPLOAD_TEXT_EXCERPT_BYTES = 4_000;
+const MAX_FUTURE_CLOCK_SKEW_MS = 10 * 60_000;
 const SELF_LOOP_ERROR_MESSAGE = "不能将当前服务器自身绑定为上游云端服务器";
+const REMOTE_AUTH_EXPIRED_ERROR_MESSAGE =
+  "远端凭证已失效（可能远端节点已重置），请重新登录绑定";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const ISO_8601_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -104,13 +125,24 @@ export interface CloudSyncServiceHost {
   }) => void;
 }
 
+export interface CloudSyncAppliedSummary {
+  readonly pulled: number;
+  readonly pushed: number;
+}
+
 export interface CloudSyncServiceOptions {
   readonly db: DatabaseSync;
+  readonly dbPath?: string;
   readonly runInTransaction: <T>(fn: () => T) => T;
   readonly host: CloudSyncServiceHost;
   readonly fetchImpl?: typeof fetch;
   readonly allowLoopbackSync?: boolean;
+  readonly allowPrivateNetSync?: boolean;
   readonly autoSyncIntervalMs?: number;
+  readonly onSyncApplied?: (
+    actorId: string,
+    summary: CloudSyncAppliedSummary,
+  ) => void;
 }
 
 interface SyncUpstreamRow {
@@ -118,6 +150,7 @@ interface SyncUpstreamRow {
   readonly upstream_url: string;
   readonly remote_handle: string;
   readonly remote_token: string;
+  readonly remote_server_instance_id: string | null;
   readonly auto_sync: number;
   readonly last_pulled_seq: number;
   readonly last_pushed_seq: number;
@@ -160,6 +193,13 @@ interface BookmarkSyncRow {
   readonly created_at: string;
 }
 
+interface DeferredBookmarkSyncRow {
+  readonly actor_id: string;
+  readonly post_id: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 interface ActorSyncRow {
   readonly actor_id: string;
   readonly handle: string;
@@ -171,6 +211,7 @@ interface ActorSyncRow {
   readonly role_title: string;
   readonly owner_actor_id: string | null;
   readonly system_prompt: string;
+  readonly slash_commands_json: string;
   readonly bot_template_id: string | null;
   readonly bot_ask_questions: string;
   readonly bot_reject_rules: string;
@@ -199,6 +240,15 @@ interface BotMemorySyncRow {
   readonly created_at: string;
 }
 
+interface RuleTombstoneSyncRow {
+  readonly owner_actor_id: string;
+  readonly bot_handle: string;
+  readonly rule_key: string;
+  readonly rule_kind: string;
+  readonly rule_text: string;
+  readonly deleted_at: string;
+}
+
 interface TaskSyncRow {
   readonly task_id: string;
   readonly title: string;
@@ -208,6 +258,7 @@ interface TaskSyncRow {
   readonly status: string;
   readonly revision: number;
   readonly summary: string;
+  readonly last_annotations_json?: string;
   readonly deliverable_meta_json: string;
   readonly created_at: string;
   readonly updated_at: string;
@@ -220,6 +271,36 @@ interface TaskArtifactSyncRow {
   readonly unified_diff: string | null;
   readonly summary: string;
   readonly revision: number;
+  readonly created_at?: string;
+}
+
+interface UploadSyncRow {
+  readonly upload_id: string;
+  readonly uploader_actor_id: string;
+  readonly thread_id: string | null;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly byte_length: number;
+  readonly sha256: string;
+  readonly is_image: number;
+  readonly text_excerpt: string | null;
+  readonly data_base64: string;
+  readonly storage_mode: string;
+  readonly blob_relpath: string | null;
+  readonly created_at: string;
+}
+
+interface BookmarkedPostSyncRow {
+  readonly post_id: string;
+  readonly author_actor_id: string;
+  readonly author_handle: string;
+  readonly author_display_name: string;
+  readonly circle_id: string | null;
+  readonly title: string;
+  readonly body: string;
+  readonly tags_json: string;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
 
 interface CircleSyncRow {
@@ -318,20 +399,29 @@ function parseIpv4Octets(
   return [a, b, c, d];
 }
 
-function isBlockedIpv4NonLoopback(
+function isAlwaysBlockedIpv4NonLoopback(
   octets: readonly [number, number, number, number],
 ): boolean {
-  const [a, b] = octets;
+  const [a, b, c, d] = octets;
   if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT + Alibaba 100.100.100.200)
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true; // Alibaba Cloud metadata
   if (a === 127) return true; // 127.0.0.0/8 (loopback checked explicitly before this)
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 (AWS/GCP/Azure metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
   if (a === 192 && b === 0) return true; // 192.0.0.0/24 & 192.0.2.0/24
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
   if (a >= 224) return true; // multicast + reserved + broadcast
+  return false;
+}
+
+function isPrivateLanOrTailscaleIpv4(
+  octets: readonly [number, number, number, number],
+): boolean {
+  const [a, b, c, d] = octets;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return false; // Always blocked as metadata
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (Tailscale / CGNAT)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
   return false;
 }
 
@@ -344,7 +434,7 @@ function isExplicitLoopbackHost(hostname: string): boolean {
   return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
-function isMetadataOrPrivateHost(hostname: string): boolean {
+function isAlwaysBlockedMetadataOrReservedHost(hostname: string): boolean {
   const host = hostname
     .trim()
     .toLowerCase()
@@ -359,8 +449,6 @@ function isMetadataOrPrivateHost(hostname: string): boolean {
     host === "metadata.goog" ||
     host === "metadata" ||
     host === "instance-data" ||
-    host.endsWith(".internal") ||
-    host.endsWith(".local") ||
     host.endsWith(".localhost")
   ) {
     return true;
@@ -368,7 +456,7 @@ function isMetadataOrPrivateHost(hostname: string): boolean {
 
   const ipv4 = parseIpv4Octets(host);
   if (ipv4 !== null) {
-    return isBlockedIpv4NonLoopback(ipv4);
+    return isAlwaysBlockedIpv4NonLoopback(ipv4);
   }
 
   if (host.includes(":")) {
@@ -391,13 +479,48 @@ function isMetadataOrPrivateHost(hostname: string): boolean {
     const firstHextetStr = cleanV6.split(":")[0] ?? "";
     if (/^[0-9a-f]{1,4}$/.test(firstHextetStr)) {
       const firstHextet = Number.parseInt(firstHextetStr, 16);
-      if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7
-      if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10
-      if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8
+      if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     }
   }
 
   return false;
+}
+
+function isPrivateLanOrTailscaleHost(hostname: string): boolean {
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+
+  if (host.endsWith(".internal") || host.endsWith(".local")) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4 !== null) {
+    return isPrivateLanOrTailscaleIpv4(ipv4);
+  }
+
+  if (host.includes(":")) {
+    const cleanV6 = host.split("%")[0] ?? host;
+    const firstHextetStr = cleanV6.split(":")[0] ?? "";
+    if (/^[0-9a-f]{1,4}$/.test(firstHextetStr)) {
+      const firstHextet = Number.parseInt(firstHextetStr, 16);
+      if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (e.g., Tailscale IPv6)
+    }
+  }
+
+  return false;
+}
+
+export function parseSyncPullSinceParam(searchParams: URLSearchParams): number {
+  const rawSince =
+    searchParams.get("since_seq")?.trim() ||
+    searchParams.get("since")?.trim() ||
+    "";
+  return /^\d+$/.test(rawSince) ? Number.parseInt(rawSince, 10) : 0;
 }
 
 function isLocalServerLoopbackDev(): boolean {
@@ -416,15 +539,21 @@ function isLocalServerLoopbackDev(): boolean {
 /**
  * Strictly validates a remote BotCamp Cloud Sync upstream URL against SSRF:
  * - Always blocks cloud metadata IPs (169.254.169.254, 100.100.100.200), link-local,
- *   RFC1918 private networks, IPv6 ULA/mapped addresses, and non-HTTP(S) schemes.
- * - Requires `https://` for all non-loopback hosts.
+ *   multicast/reserved ranges, IPv6 mapped/link-local addresses, and non-HTTP(S) schemes.
+ * - Blocks RFC1918 private networks, Tailscale/CGNAT (`100.64.0.0/10`), and IPv6 ULA
+ *   by default, UNLESS `BOTCAMP_SYNC_ALLOW_PRIVATE_NET === "true"` or `options.allowPrivateNet === true`
+ *   (for self-hosters syncing over Tailscale/LAN).
+ * - Requires `https://` for all public non-loopback hosts.
  * - Permits explicit loopback (`127.0.0.1`, `localhost`, `::1`) ONLY when
  *   `BOTCAMP_ALLOW_LOOPBACK_SYNC === "true"`, `options.allowLoopback === true`,
  *   or the server itself is running in local loopback dev mode.
  */
 export function assertSafeSyncUpstreamUrl(
   rawUrl: string,
-  options?: { readonly allowLoopback?: boolean },
+  options?: {
+    readonly allowLoopback?: boolean;
+    readonly allowPrivateNet?: boolean;
+  },
 ): string {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {
@@ -479,12 +608,28 @@ export function assertSafeSyncUpstreamUrl(
     return parsed.origin;
   }
 
-  if (isMetadataOrPrivateHost(parsed.hostname)) {
+  if (isAlwaysBlockedMetadataOrReservedHost(parsed.hostname)) {
     throw new BotCampApiError(
       API_ERROR_CODES.SSRF_TARGET_BLOCKED,
       400,
       `Sync upstream_url host "${parsed.hostname}" is blocked by SSRF policy.`,
     );
+  }
+
+  const isPrivateNet = isPrivateLanOrTailscaleHost(parsed.hostname);
+  const privateNetPermitted =
+    options?.allowPrivateNet === true ||
+    process.env["BOTCAMP_SYNC_ALLOW_PRIVATE_NET"] === "true";
+
+  if (isPrivateNet) {
+    if (!privateNetPermitted) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.SSRF_TARGET_BLOCKED,
+        400,
+        `Sync upstream_url host "${parsed.hostname}" is blocked by SSRF policy.`,
+      );
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
   }
 
   if (parsed.protocol !== "https:") {
@@ -564,6 +709,14 @@ function validateOptionalIsoTimestamp(
       API_ERROR_CODES.VALIDATION_FAILED,
       400,
       `Invalid ISO-8601 timestamp at "${fieldPath}": "${raw.slice(0, 64)}".`,
+    );
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (parsedMs > Date.now() + MAX_FUTURE_CLOCK_SKEW_MS) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Future timestamp at "${fieldPath}" exceeds maximum allowed clock skew (10 minutes): "${trimmed}".`,
     );
   }
   return trimmed;
@@ -650,6 +803,8 @@ function emptyBundle(): SyncDeltaBundle {
     tasks: Object.freeze([]),
     circles: Object.freeze([]),
     read_cursors: Object.freeze([]),
+    uploads: Object.freeze([]),
+    bookmarked_posts: Object.freeze([]),
   });
 }
 
@@ -661,7 +816,161 @@ function countBundleItems(bundle: SyncDeltaBundle): number {
     bundle.custom_bots.length +
     bundle.tasks.length +
     bundle.circles.length +
-    bundle.read_cursors.length
+    bundle.read_cursors.length +
+    (bundle.uploads?.length ?? 0) +
+    (bundle.bookmarked_posts?.length ?? 0)
+  );
+}
+
+function sanitizeUploadFilenameForSync(raw: string): string {
+  const base = path.basename(raw.trim().replace(/\\/g, "/")).replace(/\0/g, "");
+  const cleaned = base.replace(/[\r\n\t]+/g, " ").trim().slice(0, 200);
+  return cleaned.length > 0 ? cleaned : "attachment.bin";
+}
+
+function isLikelyBinaryBufferForSync(buf: Buffer): boolean {
+  const checkLen = Math.min(buf.byteLength, 4096);
+  for (let i = 0; i < checkLen; i += 1) {
+    if (buf[i] === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTaskTombstoneItem(item: {
+  readonly deleted?: boolean;
+  readonly deleted_at?: string | null;
+}): boolean {
+  return (
+    item.deleted === true ||
+    (typeof item.deleted_at === "string" && item.deleted_at.trim().length > 0)
+  );
+}
+
+function normalizeTaskArtifactsForSync(
+  rawArtifacts: readonly SyncTaskArtifactItem[],
+  defaultRevision: number,
+  maxRevision?: number,
+): readonly SyncTaskArtifactItem[] {
+  const byRevAndFile = new Map<string, SyncTaskArtifactItem>();
+  for (const art of rawArtifacts) {
+    const filename = art.filename.trim().slice(0, 200);
+    if (filename.length === 0) continue;
+    const rawRev = art.revision;
+    const rev =
+      typeof rawRev === "number" &&
+      Number.isInteger(rawRev) &&
+      rawRev >= 1 &&
+      (maxRevision === undefined || rawRev <= maxRevision)
+        ? rawRev
+        : defaultRevision;
+    const key = `${String(rev)}::${filename}`;
+    byRevAndFile.set(
+      key,
+      Object.freeze({
+        filename,
+        language: art.language.trim().slice(0, 40) || "text",
+        content: art.content,
+        unified_diff: art.unified_diff ?? null,
+        summary: art.summary.slice(0, 1000),
+        revision: rev,
+      }),
+    );
+  }
+  return Object.freeze(Array.from(byRevAndFile.values()));
+}
+
+function normalizeArtifactsForCanonicalHash(
+  artifacts: readonly SyncTaskArtifactItem[],
+  defaultRevision: number,
+): readonly SyncTaskArtifactItem[] {
+  return normalizeTaskArtifactsForSync(artifacts, defaultRevision)
+    .slice()
+    .sort((a, b) => {
+      const revA = a.revision ?? defaultRevision;
+      const revB = b.revision ?? defaultRevision;
+      if (revA !== revB) return revA - revB;
+      return a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0;
+    });
+}
+
+function normalizeVariantCandidatesForSync(
+  raw: readonly SyncTaskVariantCandidateItem[] | undefined,
+): readonly SyncTaskVariantCandidateItem[] {
+  if (!raw || raw.length === 0) {
+    return Object.freeze([]);
+  }
+  const out: SyncTaskVariantCandidateItem[] = [];
+  for (const v of raw) {
+    if (!v || typeof v.variant_id !== "string" || typeof v.label !== "string") {
+      continue;
+    }
+    const variantId = v.variant_id.trim().slice(0, 80);
+    const label = v.label.trim().slice(0, 120);
+    if (variantId.length === 0 || label.length === 0) continue;
+    out.push(
+      Object.freeze({
+        variant_id: variantId,
+        label,
+        author_bot_handle:
+          typeof v.author_bot_handle === "string"
+            ? v.author_bot_handle.trim().slice(0, 64)
+            : "assistant",
+        author_display_name:
+          typeof v.author_display_name === "string"
+            ? v.author_display_name.trim().slice(0, 64)
+            : "AI 助理",
+        summary: typeof v.summary === "string" ? v.summary.slice(0, 500) : "",
+        filename:
+          typeof v.filename === "string"
+            ? v.filename.trim().slice(0, 200)
+            : "deliverable.md",
+        language:
+          typeof v.language === "string"
+            ? v.language.trim().slice(0, 40)
+            : "markdown",
+        content: typeof v.content === "string" ? v.content : "",
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+function normalizeDeletedMemoryRulesForSync(
+  raw: readonly SyncDeletedBotMemoryRuleItem[] | undefined,
+): readonly SyncDeletedBotMemoryRuleItem[] {
+  if (!raw || raw.length === 0) {
+    return Object.freeze([]);
+  }
+  const byKey = new Map<string, SyncDeletedBotMemoryRuleItem>();
+  for (const entry of raw) {
+    if (
+      !entry ||
+      !VALID_MEMORY_RULE_KINDS.has(entry.rule_kind) ||
+      typeof entry.rule_text !== "string"
+    ) {
+      continue;
+    }
+    const text = entry.rule_text.trim().slice(0, 280);
+    if (text.length === 0) continue;
+    const key = `${entry.rule_kind}::${text}`;
+    const prev = byKey.get(key);
+    if (!prev || compareTimestamps(entry.deleted_at, prev.deleted_at) > 0) {
+      byKey.set(
+        key,
+        Object.freeze({
+          rule_kind: entry.rule_kind,
+          rule_text: text,
+          deleted_at: entry.deleted_at,
+        }),
+      );
+    }
+  }
+  return Object.freeze(
+    Array.from(byKey.entries())
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, val]) => val),
   );
 }
 
@@ -754,13 +1063,115 @@ function computeBookmarkEntityHash(item: SyncBookmarkItem): string {
   );
 }
 
+function normalizeDomainTags(
+  tags: readonly string[] | undefined,
+): readonly string[] {
+  if (!tags || tags.length === 0) {
+    return Object.freeze([]);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    if (typeof raw !== "string") {
+      continue;
+    }
+    const trimmed = raw.trim().slice(0, 32);
+    if (trimmed.length === 0 || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 10) {
+      break;
+    }
+  }
+  return Object.freeze(out);
+}
+
+function normalizeSlashCommands(
+  raw: readonly SyncBotSlashCommandItem[] | undefined,
+): readonly SyncBotSlashCommandItem[] {
+  if (!raw || raw.length === 0) {
+    return Object.freeze([]);
+  }
+  const seen = new Set<string>();
+  const out: SyncBotSlashCommandItem[] = [];
+  for (const entry of raw) {
+    const rawCmd = typeof entry.cmd === "string" ? entry.cmd.trim() : "";
+    if (rawCmd.length === 0) {
+      continue;
+    }
+    const cmd = (rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`).slice(0, 48);
+    const dedupKey = cmd.toLowerCase();
+    if (seen.has(dedupKey)) {
+      continue;
+    }
+    seen.add(dedupKey);
+    const desc =
+      typeof entry.desc === "string" ? entry.desc.trim().slice(0, 200) : "";
+    out.push(Object.freeze({ cmd, desc }));
+    if (out.length >= 24) {
+      break;
+    }
+  }
+  return Object.freeze(out);
+}
+
+function parseSlashCommandsJson(
+  raw: string | null | undefined,
+): readonly SyncBotSlashCommandItem[] {
+  const parsed = safeJsonParse<unknown>(raw, []);
+  if (!Array.isArray(parsed)) {
+    return Object.freeze([]);
+  }
+  const candidates: SyncBotSlashCommandItem[] = [];
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj["cmd"] !== "string") {
+      continue;
+    }
+    candidates.push({
+      cmd: obj["cmd"],
+      desc: typeof obj["desc"] === "string" ? obj["desc"] : "",
+    });
+  }
+  return normalizeSlashCommands(candidates);
+}
+
+function parseCollabExecutionModeFromMeta(
+  raw: unknown,
+): SyncCollabExecutionMode {
+  if (raw === "compare_two" || raw === "split_roles") {
+    return raw;
+  }
+  if (raw === "lead_reviewer") {
+    return "split_roles";
+  }
+  return "single";
+}
+
 function computeCustomBotEntityHash(item: SyncCustomBotItem): string {
+  if (item.deleted === true) {
+    return sha256Hex(
+      canonicalJson({
+        handle: item.handle.toLowerCase(),
+        deleted: true,
+        deleted_at: item.deleted_at ?? item.updated_at,
+      }),
+    );
+  }
   const normalizedMemoryKeys = item.memory_rules
-    .map((m) => `${m.rule_kind}::${m.rule_text.trim()}`)
+    .map((m) => `${m.rule_kind}::${m.rule_text.trim()}::${m.created_at}`)
     .sort();
+  const normalizedDeletedRuleKeys = normalizeDeletedMemoryRulesForSync(
+    item.deleted_memory_rules,
+  ).map((d) => `${d.rule_kind}::${d.rule_text.trim()}::${d.deleted_at}`);
   return sha256Hex(
     canonicalJson({
-      handle: item.handle,
+      handle: item.handle.toLowerCase(),
       display_name: item.display_name,
       bio: item.bio,
       role_title: item.role_title,
@@ -769,12 +1180,73 @@ function computeCustomBotEntityHash(item: SyncCustomBotItem): string {
       system_prompt: item.system_prompt,
       ask_questions: item.ask_questions,
       reject_rules: item.reject_rules,
+      slash_commands: normalizeSlashCommands(item.slash_commands),
+      template_id: item.template_id ?? null,
       memory_rules: normalizedMemoryKeys,
+      deleted_memory_rules: normalizedDeletedRuleKeys,
+      deleted: false,
+    }),
+  );
+}
+
+function computeTaskTieBreakerHash(proj: {
+  readonly title: string;
+  readonly goal: string;
+  readonly status: SyncWorkspaceTaskStatus;
+  readonly revision: number;
+  readonly summary: string;
+  readonly assigned_bot_handle: string | null;
+  readonly collab_execution_mode: SyncCollabExecutionMode;
+  readonly selected_variant_id: string | null;
+  readonly artifacts: readonly SyncTaskArtifactItem[];
+  readonly variant_candidates: readonly SyncTaskVariantCandidateItem[];
+}): string {
+  return sha256Hex(
+    canonicalJson({
+      title: proj.title,
+      goal: proj.goal,
+      status: proj.status,
+      revision: proj.revision,
+      summary: proj.summary,
+      assigned_bot_handle: proj.assigned_bot_handle?.toLowerCase() ?? null,
+      collab_execution_mode: proj.collab_execution_mode,
+      selected_variant_id: proj.selected_variant_id,
+      artifacts: normalizeArtifactsForCanonicalHash(
+        proj.artifacts,
+        proj.revision,
+      ),
+      variant_candidates: normalizeVariantCandidatesForSync(
+        proj.variant_candidates,
+      ),
     }),
   );
 }
 
 function computeTaskEntityHash(item: SyncTaskItem): string {
+  if (isTaskTombstoneItem(item)) {
+    return sha256Hex(
+      canonicalJson({
+        task_id: item.task_id,
+        deleted: true,
+        deleted_at: item.deleted_at ?? item.updated_at,
+      }),
+    );
+  }
+  const normalizedHistory = (item.revision_history ?? [])
+    .slice()
+    .sort((a, b) => a.revision - b.revision)
+    .map((snap) => ({
+      revision: snap.revision,
+      summary: snap.summary,
+      artifacts: normalizeArtifactsForCanonicalHash(
+        snap.artifacts,
+        snap.revision,
+      ),
+      variant_candidates: normalizeVariantCandidatesForSync(
+        snap.variant_candidates,
+      ),
+      updated_at: snap.updated_at,
+    }));
   return sha256Hex(
     canonicalJson({
       task_id: item.task_id,
@@ -783,9 +1255,55 @@ function computeTaskEntityHash(item: SyncTaskItem): string {
       status: item.status,
       revision: item.revision,
       summary: item.summary,
-      artifacts: item.artifacts,
-      variant_candidates: item.variant_candidates,
-      selected_variant_id: item.selected_variant_id,
+      assigned_bot_handle: item.assigned_bot_handle?.toLowerCase() ?? null,
+      collab_execution_mode: item.collab_execution_mode ?? "single",
+      artifacts: normalizeArtifactsForCanonicalHash(
+        item.artifacts,
+        item.revision,
+      ),
+      variant_candidates: normalizeVariantCandidatesForSync(
+        item.variant_candidates,
+      ),
+      selected_variant_id: item.selected_variant_id ?? null,
+      revision_history: normalizedHistory,
+      last_annotations: item.last_annotations ?? [],
+      deleted: false,
+    }),
+  );
+}
+
+function computeUploadEntityHash(item: {
+  readonly upload_id: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly byte_size: number;
+  readonly sha256: string;
+  readonly created_at: string;
+}): string {
+  return sha256Hex(
+    canonicalJson({
+      upload_id: item.upload_id,
+      filename: item.filename,
+      mime_type: item.mime_type,
+      byte_size: item.byte_size,
+      sha256: item.sha256.toLowerCase(),
+      created_at: item.created_at,
+    }),
+  );
+}
+
+function computeBookmarkedPostEntityHash(item: SyncBookmarkedPostItem): string {
+  return sha256Hex(
+    canonicalJson({
+      post_id: item.post_id,
+      author_handle: item.author_handle.toLowerCase(),
+      author_display_name: item.author_display_name,
+      circle_id: item.circle_id ?? null,
+      title: item.title,
+      body: item.body,
+      tags: normalizeDomainTags(item.tags),
+      created_at: item.created_at,
+      updated_at: item.updated_at,
     }),
   );
 }
@@ -809,6 +1327,7 @@ function computeCircleEntityHash(item: SyncCircleItem): string {
       steward_rules_zh: item.steward_rules_zh,
       mineral_tone: item.mineral_tone,
       geo_city: item.geo_city,
+      domain_tags: normalizeDomainTags(item.domain_tags),
       joined: true,
     }),
   );
@@ -1037,6 +1556,12 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     readonly created_at?: string;
   }
 
+  interface NormalizedDeletedMemoryRuleRaw {
+    readonly rule_kind: SyncBotMemoryRuleKind;
+    readonly rule_text: string;
+    readonly deleted_at?: string;
+  }
+
   interface NormalizedCustomBotRaw {
     readonly handle: string;
     readonly display_name: string;
@@ -1047,8 +1572,13 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     readonly system_prompt: string;
     readonly ask_questions: string;
     readonly reject_rules: string;
+    readonly slash_commands?: readonly SyncBotSlashCommandItem[];
+    readonly template_id?: string | null;
     readonly memory_rules: readonly NormalizedMemoryRuleRaw[];
+    readonly deleted_memory_rules?: readonly NormalizedDeletedMemoryRuleRaw[];
     readonly updated_at?: string;
+    readonly deleted?: boolean;
+    readonly deleted_at?: string | null;
   }
 
   const rawCustomBots = assertArrayWithinLimit(
@@ -1066,11 +1596,16 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       b["updated_at"],
       `bundle.custom_bots[${String(i)}].updated_at`,
     );
+    const botDeletedAt = validateNullableIsoTimestamp(
+      b["deleted_at"],
+      `bundle.custom_bots[${String(i)}].deleted_at`,
+    );
+    const deleted = b["deleted"] === true;
     const handle =
       typeof b["handle"] === "string"
         ? normalizeSyncHandle(b["handle"])
         : null;
-    const displayName =
+    const rawDisplayName =
       typeof b["display_name"] === "string"
         ? b["display_name"].trim().slice(0, 64)
         : "";
@@ -1111,9 +1646,94 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
         }),
       );
     }
-    if (!handle || displayName.length === 0) {
+    const hasDeletedMemoryRules =
+      Object.prototype.hasOwnProperty.call(b, "deleted_memory_rules") &&
+      b["deleted_memory_rules"] !== undefined;
+    let deletedMemoryRules:
+      | readonly NormalizedDeletedMemoryRuleRaw[]
+      | undefined;
+    if (hasDeletedMemoryRules) {
+      const rawDelRules = assertArrayWithinLimit(
+        b["deleted_memory_rules"],
+        `custom_bots[${String(i)}].deleted_memory_rules`,
+      );
+      const parsedDelRules: NormalizedDeletedMemoryRuleRaw[] = [];
+      for (let j = 0; j < rawDelRules.length; j += 1) {
+        const rawRule = rawDelRules[j];
+        if (!rawRule || typeof rawRule !== "object" || Array.isArray(rawRule)) {
+          continue;
+        }
+        const r = rawRule as Record<string, unknown>;
+        const ruleDeletedAt = validateOptionalIsoTimestamp(
+          r["deleted_at"],
+          `bundle.custom_bots[${String(i)}].deleted_memory_rules[${String(j)}].deleted_at`,
+        );
+        const kind = r["rule_kind"];
+        const text =
+          typeof r["rule_text"] === "string"
+            ? r["rule_text"].trim().slice(0, 280)
+            : "";
+        if (
+          typeof kind !== "string" ||
+          !VALID_MEMORY_RULE_KINDS.has(kind as SyncBotMemoryRuleKind) ||
+          text.length === 0
+        ) {
+          continue;
+        }
+        parsedDelRules.push(
+          Object.freeze({
+            rule_kind: kind as SyncBotMemoryRuleKind,
+            rule_text: text,
+            ...(ruleDeletedAt !== undefined
+              ? { deleted_at: ruleDeletedAt }
+              : {}),
+          }),
+        );
+      }
+      deletedMemoryRules = Object.freeze(parsedDelRules);
+    }
+    const hasSlashCommands =
+      Object.prototype.hasOwnProperty.call(b, "slash_commands") &&
+      b["slash_commands"] !== undefined;
+    let slashCommands: readonly SyncBotSlashCommandItem[] | undefined;
+    if (hasSlashCommands) {
+      const rawSlash = assertArrayWithinLimit(
+        b["slash_commands"],
+        `custom_bots[${String(i)}].slash_commands`,
+      );
+      const parsedSlash: SyncBotSlashCommandItem[] = [];
+      for (const entry of rawSlash) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          continue;
+        }
+        const s = entry as Record<string, unknown>;
+        if (typeof s["cmd"] !== "string" || s["cmd"].trim().length === 0) {
+          continue;
+        }
+        parsedSlash.push({
+          cmd: s["cmd"],
+          desc: typeof s["desc"] === "string" ? s["desc"] : "",
+        });
+      }
+      slashCommands = normalizeSlashCommands(parsedSlash);
+    }
+    const hasTemplateId =
+      Object.prototype.hasOwnProperty.call(b, "template_id") &&
+      b["template_id"] !== undefined;
+    const templateId: string | null | undefined = hasTemplateId
+      ? typeof b["template_id"] === "string" &&
+        b["template_id"].trim().length > 0
+        ? b["template_id"].trim().slice(0, 64)
+        : null
+      : undefined;
+
+    if (!handle) {
       continue;
     }
+    if (!deleted && rawDisplayName.length === 0) {
+      continue;
+    }
+    const displayName = rawDisplayName.length > 0 ? rawDisplayName : handle;
     normalizedCustomBots.push(
       Object.freeze({
         handle,
@@ -1146,10 +1766,27 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
           typeof b["reject_rules"] === "string"
             ? b["reject_rules"].trim().slice(0, 1000)
             : "",
+        ...(slashCommands !== undefined
+          ? { slash_commands: slashCommands }
+          : {}),
+        ...(templateId !== undefined ? { template_id: templateId } : {}),
         memory_rules: Object.freeze(memoryRules),
+        ...(deletedMemoryRules !== undefined
+          ? { deleted_memory_rules: deletedMemoryRules }
+          : {}),
+        ...(deleted ? { deleted: true } : {}),
+        ...(botDeletedAt !== undefined ? { deleted_at: botDeletedAt } : {}),
         ...(botUpdatedAt !== undefined ? { updated_at: botUpdatedAt } : {}),
       }),
     );
+  }
+
+  interface NormalizedTaskRevisionSnapshotRaw {
+    readonly revision: number;
+    readonly summary: string;
+    readonly artifacts: readonly SyncTaskArtifactItem[];
+    readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
+    readonly updated_at?: string;
   }
 
   interface NormalizedTaskRaw {
@@ -1159,60 +1796,26 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     readonly status: SyncWorkspaceTaskStatus;
     readonly revision: number;
     readonly summary: string;
-    readonly assigned_bot_handle: string | null;
+    readonly assigned_bot_handle?: string | null;
+    readonly collab_execution_mode?: SyncCollabExecutionMode;
     readonly artifacts: readonly SyncTaskArtifactItem[];
-    readonly variant_candidates: readonly SyncTaskVariantCandidateItem[];
-    readonly selected_variant_id: string | null;
+    readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
+    readonly selected_variant_id?: string | null;
+    readonly revision_history?: readonly NormalizedTaskRevisionSnapshotRaw[];
+    readonly last_annotations?: readonly unknown[];
     readonly created_at?: string;
     readonly updated_at?: string;
+    readonly deleted?: boolean;
+    readonly deleted_at?: string | null;
   }
 
-  const rawTasks = assertArrayWithinLimit(obj["tasks"], "tasks");
-  const normalizedTasks: NormalizedTaskRaw[] = [];
-  for (let i = 0; i < rawTasks.length; i += 1) {
-    const rawTask = rawTasks[i];
-    if (!rawTask || typeof rawTask !== "object" || Array.isArray(rawTask)) {
-      continue;
-    }
-    const t = rawTask as Record<string, unknown>;
-    const updatedAt = validateOptionalIsoTimestamp(
-      t["updated_at"],
-      `bundle.tasks[${String(i)}].updated_at`,
-    );
-    const createdAt = validateOptionalIsoTimestamp(
-      t["created_at"],
-      `bundle.tasks[${String(i)}].created_at`,
-    );
-    const taskId =
-      typeof t["task_id"] === "string"
-        ? t["task_id"].trim().slice(0, 128)
-        : "";
-    const title =
-      typeof t["title"] === "string" ? t["title"].trim().slice(0, 200) : "";
-    const goal =
-      typeof t["goal"] === "string" ? t["goal"].trim().slice(0, 4000) : "";
-    if (taskId.length === 0 || title.length === 0) {
-      continue;
-    }
-    const rawStatus =
-      typeof t["status"] === "string" ? t["status"] : "delivered";
-    const status: SyncWorkspaceTaskStatus = VALID_TASK_STATUSES.has(
-      rawStatus as SyncWorkspaceTaskStatus,
-    )
-      ? (rawStatus as SyncWorkspaceTaskStatus)
-      : "delivered";
-    const revision =
-      typeof t["revision"] === "number" &&
-      Number.isInteger(t["revision"]) &&
-      t["revision"] >= 1
-        ? t["revision"]
-        : 1;
-    const rawArtifacts = assertArrayWithinLimit(
-      t["artifacts"],
-      `tasks[${String(i)}].artifacts`,
-    );
-    const artifacts: SyncTaskArtifactItem[] = [];
-    for (const rawArt of rawArtifacts) {
+  const parseRawArtifactList = (
+    rawList: readonly unknown[],
+    defaultRevision: number,
+    maxRevision?: number,
+  ): readonly SyncTaskArtifactItem[] => {
+    const parsed: SyncTaskArtifactItem[] = [];
+    for (const rawArt of rawList) {
       if (!rawArt || typeof rawArt !== "object" || Array.isArray(rawArt)) {
         continue;
       }
@@ -1222,7 +1825,14 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
           ? a["filename"].trim().slice(0, 200)
           : "";
       if (filename.length === 0) continue;
-      artifacts.push(
+      const artRev =
+        typeof a["revision"] === "number" &&
+        Number.isInteger(a["revision"]) &&
+        a["revision"] >= 1 &&
+        (maxRevision === undefined || a["revision"] <= maxRevision)
+          ? a["revision"]
+          : defaultRevision;
+      parsed.push(
         Object.freeze({
           filename,
           language:
@@ -1237,21 +1847,18 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
             typeof a["summary"] === "string"
               ? a["summary"].slice(0, 1000)
               : "",
-          revision:
-            typeof a["revision"] === "number" &&
-            Number.isInteger(a["revision"]) &&
-            a["revision"] >= 1
-              ? a["revision"]
-              : revision,
+          revision: artRev,
         }),
       );
     }
-    const rawVariants = assertArrayWithinLimit(
-      t["variant_candidates"],
-      `tasks[${String(i)}].variant_candidates`,
-    );
+    return normalizeTaskArtifactsForSync(parsed, defaultRevision, maxRevision);
+  };
+
+  const parseRawVariantList = (
+    rawList: readonly unknown[],
+  ): readonly SyncTaskVariantCandidateItem[] => {
     const variants: SyncTaskVariantCandidateItem[] = [];
-    for (const rawVar of rawVariants) {
+    for (const rawVar of rawList) {
       if (!rawVar || typeof rawVar !== "object" || Array.isArray(rawVar)) {
         continue;
       }
@@ -1289,6 +1896,219 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
         }),
       );
     }
+    return Object.freeze(variants);
+  };
+
+  const rawTasks = assertArrayWithinLimit(obj["tasks"], "tasks");
+  const normalizedTasks: NormalizedTaskRaw[] = [];
+  for (let i = 0; i < rawTasks.length; i += 1) {
+    const rawTask = rawTasks[i];
+    if (!rawTask || typeof rawTask !== "object" || Array.isArray(rawTask)) {
+      continue;
+    }
+    const t = rawTask as Record<string, unknown>;
+    const updatedAt = validateOptionalIsoTimestamp(
+      t["updated_at"],
+      `bundle.tasks[${String(i)}].updated_at`,
+    );
+    const createdAt = validateOptionalIsoTimestamp(
+      t["created_at"],
+      `bundle.tasks[${String(i)}].created_at`,
+    );
+    const deletedAt = validateNullableIsoTimestamp(
+      t["deleted_at"],
+      `bundle.tasks[${String(i)}].deleted_at`,
+    );
+    const deleted =
+      t["deleted"] === true ||
+      (typeof deletedAt === "string" && deletedAt.length > 0);
+    const taskId =
+      typeof t["task_id"] === "string"
+        ? t["task_id"].trim().slice(0, 128)
+        : "";
+    const rawTitle =
+      typeof t["title"] === "string" ? t["title"].trim().slice(0, 200) : "";
+    const goal =
+      typeof t["goal"] === "string" ? t["goal"].trim().slice(0, 4000) : "";
+    if (taskId.length === 0) {
+      continue;
+    }
+    if (!deleted && rawTitle.length === 0) {
+      continue;
+    }
+    const title = rawTitle.length > 0 ? rawTitle : taskId;
+    const rawStatus =
+      typeof t["status"] === "string" ? t["status"] : "delivered";
+    const status: SyncWorkspaceTaskStatus = VALID_TASK_STATUSES.has(
+      rawStatus as SyncWorkspaceTaskStatus,
+    )
+      ? (rawStatus as SyncWorkspaceTaskStatus)
+      : "delivered";
+    const revision =
+      typeof t["revision"] === "number" &&
+      Number.isInteger(t["revision"]) &&
+      t["revision"] >= 1
+        ? t["revision"]
+        : 1;
+    let collabExecutionMode: SyncCollabExecutionMode | undefined;
+    if (
+      Object.prototype.hasOwnProperty.call(t, "collab_execution_mode") &&
+      t["collab_execution_mode"] !== undefined &&
+      t["collab_execution_mode"] !== null
+    ) {
+      if (typeof t["collab_execution_mode"] !== "string") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid bundle.tasks[${String(i)}].collab_execution_mode: expected string.`,
+        );
+      }
+      const modeTrimmed = t["collab_execution_mode"].trim();
+      if (modeTrimmed.length > 0) {
+        if (modeTrimmed === "lead_reviewer") {
+          collabExecutionMode = "split_roles";
+        } else if (
+          VALID_COLLAB_EXECUTION_MODES.has(
+            modeTrimmed as SyncCollabExecutionMode,
+          )
+        ) {
+          collabExecutionMode = modeTrimmed as SyncCollabExecutionMode;
+        } else {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid bundle.tasks[${String(i)}].collab_execution_mode: "${modeTrimmed}".`,
+          );
+        }
+      }
+    }
+    const hasAssignedBotHandle =
+      Object.prototype.hasOwnProperty.call(t, "assigned_bot_handle") &&
+      t["assigned_bot_handle"] !== undefined;
+    const assignedBotHandle: string | null | undefined = hasAssignedBotHandle
+      ? typeof t["assigned_bot_handle"] === "string" &&
+        t["assigned_bot_handle"].trim().length > 0
+        ? t["assigned_bot_handle"].trim().slice(0, 64)
+        : null
+      : undefined;
+    const rawArtifacts = assertArrayWithinLimit(
+      t["artifacts"],
+      `tasks[${String(i)}].artifacts`,
+    );
+    const artifacts = parseRawArtifactList(rawArtifacts, revision, revision);
+    const hasVariantCandidates =
+      Object.prototype.hasOwnProperty.call(t, "variant_candidates") &&
+      t["variant_candidates"] !== undefined;
+    let variantCandidates: readonly SyncTaskVariantCandidateItem[] | undefined;
+    if (hasVariantCandidates) {
+      const rawVariants = assertArrayWithinLimit(
+        t["variant_candidates"],
+        `tasks[${String(i)}].variant_candidates`,
+      );
+      variantCandidates = parseRawVariantList(rawVariants);
+    }
+    const hasSelectedVariantId =
+      Object.prototype.hasOwnProperty.call(t, "selected_variant_id") &&
+      t["selected_variant_id"] !== undefined;
+    const selectedVariantId: string | null | undefined = hasSelectedVariantId
+      ? typeof t["selected_variant_id"] === "string" &&
+        t["selected_variant_id"].trim().length > 0
+        ? t["selected_variant_id"].trim().slice(0, 80)
+        : null
+      : undefined;
+    const hasRevisionHistory =
+      Object.prototype.hasOwnProperty.call(t, "revision_history") &&
+      t["revision_history"] !== undefined;
+    let revisionHistory:
+      | readonly NormalizedTaskRevisionSnapshotRaw[]
+      | undefined;
+    if (hasRevisionHistory) {
+      const rawHistory = assertArrayWithinLimit(
+        t["revision_history"],
+        `tasks[${String(i)}].revision_history`,
+      );
+      const byRev = new Map<number, NormalizedTaskRevisionSnapshotRaw>();
+      for (let h = 0; h < rawHistory.length; h += 1) {
+        const rawSnap = rawHistory[h];
+        if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
+          continue;
+        }
+        const s = rawSnap as Record<string, unknown>;
+        const snapRev = s["revision"];
+        if (
+          typeof snapRev !== "number" ||
+          !Number.isInteger(snapRev) ||
+          snapRev < 1
+        ) {
+          continue;
+        }
+        const snapUpdatedAt = validateOptionalIsoTimestamp(
+          s["updated_at"],
+          `bundle.tasks[${String(i)}].revision_history[${String(h)}].updated_at`,
+        );
+        const snapRawArts = assertArrayWithinLimit(
+          s["artifacts"],
+          `tasks[${String(i)}].revision_history[${String(h)}].artifacts`,
+        );
+        // Normalize snapshot artifacts strictly to snapRev and deduplicate by filename
+        const snapArtifacts = parseRawArtifactList(
+          snapRawArts.map((a) =>
+            a && typeof a === "object" && !Array.isArray(a)
+              ? { ...(a as Record<string, unknown>), revision: snapRev }
+              : a,
+          ),
+          snapRev,
+          snapRev,
+        );
+        let snapVariants: readonly SyncTaskVariantCandidateItem[] | undefined;
+        if (
+          Object.prototype.hasOwnProperty.call(s, "variant_candidates") &&
+          s["variant_candidates"] !== undefined
+        ) {
+          const rawSnapVars = assertArrayWithinLimit(
+            s["variant_candidates"],
+            `tasks[${String(i)}].revision_history[${String(h)}].variant_candidates`,
+          );
+          const parsedVars = parseRawVariantList(rawSnapVars);
+          if (parsedVars.length > 0) {
+            snapVariants = parsedVars;
+          }
+        }
+        byRev.set(
+          snapRev,
+          Object.freeze({
+            revision: snapRev,
+            summary:
+              typeof s["summary"] === "string"
+                ? s["summary"].slice(0, 4000)
+                : "",
+            artifacts: snapArtifacts,
+            ...(snapVariants !== undefined
+              ? { variant_candidates: snapVariants }
+              : {}),
+            ...(snapUpdatedAt !== undefined
+              ? { updated_at: snapUpdatedAt }
+              : {}),
+          }),
+        );
+      }
+      revisionHistory = Object.freeze(
+        Array.from(byRev.values()).sort((a, b) => a.revision - b.revision),
+      );
+    }
+    const hasLastAnnotations =
+      Object.prototype.hasOwnProperty.call(t, "last_annotations") &&
+      t["last_annotations"] !== undefined;
+    let lastAnnotations: readonly unknown[] | undefined;
+    if (hasLastAnnotations) {
+      const rawAnns = assertArrayWithinLimit(
+        t["last_annotations"],
+        `tasks[${String(i)}].last_annotations`,
+      );
+      lastAnnotations = Object.freeze(
+        rawAnns.filter((entry) => entry !== undefined),
+      );
+    }
     normalizedTasks.push(
       Object.freeze({
         task_id: taskId,
@@ -1298,20 +2118,29 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
         revision,
         summary:
           typeof t["summary"] === "string" ? t["summary"].slice(0, 4000) : "",
-        assigned_bot_handle:
-          typeof t["assigned_bot_handle"] === "string" &&
-          t["assigned_bot_handle"].trim().length > 0
-            ? t["assigned_bot_handle"].trim().slice(0, 64)
-            : null,
-        artifacts: Object.freeze(artifacts),
-        variant_candidates: Object.freeze(variants),
-        selected_variant_id:
-          typeof t["selected_variant_id"] === "string" &&
-          t["selected_variant_id"].trim().length > 0
-            ? t["selected_variant_id"].trim().slice(0, 80)
-            : null,
+        ...(assignedBotHandle !== undefined
+          ? { assigned_bot_handle: assignedBotHandle }
+          : {}),
+        ...(collabExecutionMode !== undefined
+          ? { collab_execution_mode: collabExecutionMode }
+          : {}),
+        artifacts,
+        ...(variantCandidates !== undefined
+          ? { variant_candidates: variantCandidates }
+          : {}),
+        ...(selectedVariantId !== undefined
+          ? { selected_variant_id: selectedVariantId }
+          : {}),
+        ...(revisionHistory !== undefined
+          ? { revision_history: revisionHistory }
+          : {}),
+        ...(lastAnnotations !== undefined
+          ? { last_annotations: lastAnnotations }
+          : {}),
         ...(createdAt !== undefined ? { created_at: createdAt } : {}),
         ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
+        ...(deleted ? { deleted: true } : {}),
+        ...(deletedAt !== undefined ? { deleted_at: deletedAt } : {}),
       }),
     );
   }
@@ -1383,23 +2212,19 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       VALID_MINERAL_TONES.has(rawTone as CircleMineralTone)
         ? (rawTone as CircleMineralTone)
         : "slate";
+    const rawTagField =
+      c["domain_tags"] !== undefined ? c["domain_tags"] : c["tags"];
     const rawDomainTags =
-      c["domain_tags"] !== undefined
+      rawTagField !== undefined
         ? assertArrayWithinLimit(
-            c["domain_tags"],
+            rawTagField,
             `circles[${String(i)}].domain_tags`,
           )
         : undefined;
     const domainTags =
       rawDomainTags !== undefined
-        ? Object.freeze(
-            rawDomainTags
-              .filter(
-                (x): x is string =>
-                  typeof x === "string" && x.trim().length > 0,
-              )
-              .map((x) => x.trim().slice(0, 32))
-              .slice(0, 10),
+        ? normalizeDomainTags(
+            rawDomainTags.filter((x): x is string => typeof x === "string"),
           )
         : undefined;
 
@@ -1467,6 +2292,205 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     );
   }
 
+  interface NormalizedUploadRaw {
+    readonly upload_id: string;
+    readonly filename: string;
+    readonly mime_type: string;
+    readonly byte_size: number;
+    readonly sha256: string;
+    readonly content_base64: string;
+    readonly thread_id?: string | null;
+    readonly created_at?: string;
+  }
+
+  const rawUploads = assertArrayWithinLimit(obj["uploads"], "uploads");
+  const normalizedUploads: NormalizedUploadRaw[] = [];
+  for (let i = 0; i < rawUploads.length; i += 1) {
+    const rawUpload = rawUploads[i];
+    if (!rawUpload || typeof rawUpload !== "object" || Array.isArray(rawUpload)) {
+      continue;
+    }
+    const u = rawUpload as Record<string, unknown>;
+    const createdAt = validateOptionalIsoTimestamp(
+      u["created_at"],
+      `bundle.uploads[${String(i)}].created_at`,
+    );
+    const uploadId =
+      typeof u["upload_id"] === "string"
+        ? u["upload_id"].trim().slice(0, 128)
+        : "";
+    if (uploadId.length === 0) {
+      continue;
+    }
+    const rawFilename = typeof u["filename"] === "string" ? u["filename"] : "";
+    const filename = sanitizeUploadFilenameForSync(rawFilename);
+    const rawMime =
+      typeof u["mime_type"] === "string" && u["mime_type"].trim().length > 0
+        ? u["mime_type"].trim().toLowerCase().slice(0, 128)
+        : "application/octet-stream";
+    const mimeType = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(rawMime)
+      ? rawMime
+      : "application/octet-stream";
+    const declaredSha =
+      typeof u["sha256"] === "string" ? u["sha256"].trim().toLowerCase() : "";
+    if (!SHA256_HEX_RE.test(declaredSha)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid bundle.uploads[${String(i)}].sha256: expected 64-char hex SHA-256.`,
+      );
+    }
+    const rawBase64 =
+      typeof u["content_base64"] === "string"
+        ? u["content_base64"].trim().replace(/\s+/g, "")
+        : "";
+    if (
+      rawBase64.length === 0 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(rawBase64)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid bundle.uploads[${String(i)}].content_base64: expected valid base64.`,
+      );
+    }
+    const rawByteSize = u["byte_size"];
+    if (
+      typeof rawByteSize !== "number" ||
+      !Number.isInteger(rawByteSize) ||
+      rawByteSize <= 0 ||
+      rawByteSize > MAX_SYNC_UPLOAD_BYTES
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid bundle.uploads[${String(i)}].byte_size: must be between 1 and ${String(MAX_SYNC_UPLOAD_BYTES)} bytes.`,
+      );
+    }
+    // Guard against huge base64 strings before decoding
+    if (rawBase64.length > Math.ceil((MAX_SYNC_UPLOAD_BYTES * 4) / 3) + 16) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Sync upload "${uploadId}" exceeds maximum 2 MiB size limit.`,
+      );
+    }
+    const decoded = Buffer.from(rawBase64, "base64");
+    if (
+      decoded.byteLength <= 0 ||
+      decoded.byteLength > MAX_SYNC_UPLOAD_BYTES ||
+      decoded.byteLength !== rawByteSize
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Sync upload "${uploadId}" decoded byte length (${String(decoded.byteLength)}) does not match byte_size (${String(rawByteSize)}) or exceeds 2 MiB.`,
+      );
+    }
+    const computedSha = createHash("sha256").update(decoded).digest("hex");
+    if (computedSha !== declaredSha) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Sync upload "${uploadId}" SHA-256 verification failed.`,
+      );
+    }
+    const threadId =
+      typeof u["thread_id"] === "string" && u["thread_id"].trim().length > 0
+        ? u["thread_id"].trim().slice(0, 128)
+        : null;
+    normalizedUploads.push(
+      Object.freeze({
+        upload_id: uploadId,
+        filename,
+        mime_type: mimeType,
+        byte_size: decoded.byteLength,
+        sha256: declaredSha,
+        content_base64: decoded.toString("base64"),
+        thread_id: threadId,
+        ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+      }),
+    );
+  }
+
+  interface NormalizedBookmarkedPostRaw {
+    readonly post_id: string;
+    readonly author_handle: string;
+    readonly author_display_name: string;
+    readonly circle_id?: string | null;
+    readonly title: string;
+    readonly body: string;
+    readonly tags: readonly string[];
+    readonly created_at?: string;
+    readonly updated_at?: string;
+    readonly is_own_post?: boolean;
+  }
+
+  const rawBookmarkedPosts = assertArrayWithinLimit(
+    obj["bookmarked_posts"],
+    "bookmarked_posts",
+  );
+  const normalizedBookmarkedPosts: NormalizedBookmarkedPostRaw[] = [];
+  for (let i = 0; i < rawBookmarkedPosts.length; i += 1) {
+    const rawPost = rawBookmarkedPosts[i];
+    if (!rawPost || typeof rawPost !== "object" || Array.isArray(rawPost)) {
+      continue;
+    }
+    const p = rawPost as Record<string, unknown>;
+    const createdAt = validateOptionalIsoTimestamp(
+      p["created_at"],
+      `bundle.bookmarked_posts[${String(i)}].created_at`,
+    );
+    const updatedAt = validateOptionalIsoTimestamp(
+      p["updated_at"],
+      `bundle.bookmarked_posts[${String(i)}].updated_at`,
+    );
+    const postId =
+      typeof p["post_id"] === "string"
+        ? p["post_id"].trim().slice(0, 128)
+        : "";
+    const authorHandle =
+      typeof p["author_handle"] === "string"
+        ? normalizeSyncHandle(p["author_handle"])
+        : null;
+    const body =
+      typeof p["body"] === "string" ? p["body"].trim().slice(0, 16_000) : "";
+    if (postId.length === 0 || !authorHandle || body.length === 0) {
+      continue;
+    }
+    const rawTags = assertArrayWithinLimit(
+      p["tags"],
+      `bookmarked_posts[${String(i)}].tags`,
+      32,
+    );
+    const tags = normalizeDomainTags(
+      rawTags.filter((x): x is string => typeof x === "string"),
+    );
+    const circleId =
+      typeof p["circle_id"] === "string" && p["circle_id"].trim().length > 0
+        ? p["circle_id"].trim().slice(0, 128)
+        : null;
+    normalizedBookmarkedPosts.push(
+      Object.freeze({
+        post_id: postId,
+        author_handle: authorHandle,
+        author_display_name:
+          typeof p["author_display_name"] === "string" &&
+          p["author_display_name"].trim().length > 0
+            ? p["author_display_name"].trim().slice(0, 64)
+            : authorHandle,
+        circle_id: circleId,
+        title:
+          typeof p["title"] === "string" ? p["title"].trim().slice(0, 200) : "",
+        body,
+        tags,
+        ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+        ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
+        ...(p["is_own_post"] === true ? { is_own_post: true } : {}),
+      }),
+    );
+  }
+
   // Compute deterministic request digest BEFORE injecting `new Date().toISOString()` fallbacks
   const requestDigest = sha256Hex(
     canonicalJson({
@@ -1477,6 +2501,16 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       tasks: normalizedTasks,
       circles: normalizedCircles,
       read_cursors: readCursors,
+      uploads: normalizedUploads.map((u) => ({
+        upload_id: u.upload_id,
+        filename: u.filename,
+        mime_type: u.mime_type,
+        byte_size: u.byte_size,
+        sha256: u.sha256,
+        thread_id: u.thread_id ?? null,
+        created_at: u.created_at,
+      })),
+      bookmarked_posts: normalizedBookmarkedPosts,
     }),
   );
 
@@ -1545,8 +2579,27 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     });
   });
 
-  const customBots: SyncCustomBotItem[] = normalizedCustomBots.map((b) =>
-    Object.freeze({
+  const customBots: SyncCustomBotItem[] = normalizedCustomBots.map((b) => {
+    const isDeleted = b.deleted === true;
+    const effectiveDeletedAt = isDeleted
+      ? (b.deleted_at ?? b.updated_at ?? fallbackNowIso)
+      : b.deleted_at;
+    const updatedAt =
+      b.updated_at ??
+      (isDeleted ? (effectiveDeletedAt ?? fallbackNowIso) : fallbackNowIso);
+    const deletedMemoryRules =
+      b.deleted_memory_rules !== undefined
+        ? normalizeDeletedMemoryRulesForSync(
+            b.deleted_memory_rules.map((r) =>
+              Object.freeze({
+                rule_kind: r.rule_kind,
+                rule_text: r.rule_text,
+                deleted_at: r.deleted_at ?? updatedAt,
+              }),
+            ),
+          )
+        : undefined;
+    return Object.freeze({
       handle: b.handle,
       display_name: b.display_name,
       bio: b.bio,
@@ -1556,6 +2609,10 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       system_prompt: b.system_prompt,
       ask_questions: b.ask_questions,
       reject_rules: b.reject_rules,
+      ...(b.slash_commands !== undefined
+        ? { slash_commands: b.slash_commands }
+        : {}),
+      ...(b.template_id !== undefined ? { template_id: b.template_id } : {}),
       memory_rules: Object.freeze(
         b.memory_rules.map((r) =>
           Object.freeze({
@@ -1565,13 +2622,44 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
           }),
         ),
       ),
-      updated_at: b.updated_at ?? fallbackNowIso,
-    }),
-  );
+      ...(deletedMemoryRules !== undefined
+        ? { deleted_memory_rules: deletedMemoryRules }
+        : {}),
+      updated_at: updatedAt,
+      ...(isDeleted
+        ? { deleted: true, deleted_at: effectiveDeletedAt ?? updatedAt }
+        : {}),
+    });
+  });
 
   const tasks: SyncTaskItem[] = normalizedTasks.map((t) => {
-    const updatedAt = t.updated_at ?? fallbackNowIso;
+    const isDeleted =
+      t.deleted === true ||
+      (typeof t.deleted_at === "string" && t.deleted_at.length > 0);
+    const effectiveDeletedAt = isDeleted
+      ? (t.deleted_at ?? t.updated_at ?? fallbackNowIso)
+      : t.deleted_at;
+    const updatedAt =
+      t.updated_at ??
+      (isDeleted ? (effectiveDeletedAt ?? fallbackNowIso) : fallbackNowIso);
     const createdAt = t.created_at ?? updatedAt;
+    const materializedHistory: readonly SyncTaskRevisionSnapshot[] | undefined =
+      t.revision_history !== undefined
+        ? Object.freeze(
+            t.revision_history.map((snap) =>
+              Object.freeze({
+                revision: snap.revision,
+                summary: snap.summary,
+                artifacts: snap.artifacts,
+                ...(snap.variant_candidates !== undefined &&
+                snap.variant_candidates.length > 0
+                  ? { variant_candidates: snap.variant_candidates }
+                  : {}),
+                updated_at: snap.updated_at ?? updatedAt,
+              }),
+            ),
+          )
+        : undefined;
     return Object.freeze({
       task_id: t.task_id,
       title: t.title,
@@ -1579,12 +2667,30 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       status: t.status,
       revision: t.revision,
       summary: t.summary,
-      assigned_bot_handle: t.assigned_bot_handle,
+      ...(t.assigned_bot_handle !== undefined
+        ? { assigned_bot_handle: t.assigned_bot_handle }
+        : {}),
+      ...(t.collab_execution_mode !== undefined
+        ? { collab_execution_mode: t.collab_execution_mode }
+        : {}),
       artifacts: t.artifacts,
-      variant_candidates: t.variant_candidates,
-      selected_variant_id: t.selected_variant_id,
+      ...(t.variant_candidates !== undefined
+        ? { variant_candidates: t.variant_candidates }
+        : {}),
+      ...(t.selected_variant_id !== undefined
+        ? { selected_variant_id: t.selected_variant_id }
+        : {}),
+      ...(materializedHistory !== undefined
+        ? { revision_history: materializedHistory }
+        : {}),
+      ...(t.last_annotations !== undefined
+        ? { last_annotations: t.last_annotations }
+        : {}),
       created_at: createdAt,
       updated_at: updatedAt,
+      ...(isDeleted
+        ? { deleted: true, deleted_at: effectiveDeletedAt ?? updatedAt }
+        : {}),
     });
   });
 
@@ -1611,6 +2717,37 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     });
   });
 
+  const uploads: SyncUploadItem[] = normalizedUploads.map((u) =>
+    Object.freeze({
+      upload_id: u.upload_id,
+      filename: u.filename,
+      mime_type: u.mime_type,
+      byte_size: u.byte_size,
+      sha256: u.sha256,
+      content_base64: u.content_base64,
+      thread_id: u.thread_id ?? null,
+      created_at: u.created_at ?? fallbackNowIso,
+    }),
+  );
+
+  const bookmarkedPosts: SyncBookmarkedPostItem[] =
+    normalizedBookmarkedPosts.map((p) => {
+      const createdAt = p.created_at ?? p.updated_at ?? fallbackNowIso;
+      const updatedAt = p.updated_at ?? createdAt;
+      return Object.freeze({
+        post_id: p.post_id,
+        author_handle: p.author_handle,
+        author_display_name: p.author_display_name,
+        circle_id: p.circle_id ?? null,
+        title: p.title,
+        body: p.body,
+        tags: p.tags,
+        created_at: createdAt,
+        updated_at: updatedAt,
+        ...(p.is_own_post === true ? { is_own_post: true } : {}),
+      });
+    });
+
   const bundle: SyncDeltaBundle = Object.freeze({
     preferences,
     saved_notes: Object.freeze(savedNotes),
@@ -1619,6 +2756,8 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     tasks: Object.freeze(tasks),
     circles: Object.freeze(circles),
     read_cursors: Object.freeze(readCursors),
+    uploads: Object.freeze(uploads),
+    bookmarked_posts: Object.freeze(bookmarkedPosts),
   });
 
   return { bundle, requestDigest };
@@ -1626,11 +2765,16 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
 
 export class CloudSyncService {
   private readonly db: DatabaseSync;
+  private readonly blobStoreDir: string | null;
   private readonly runInTransaction: <T>(fn: () => T) => T;
   private readonly host: CloudSyncServiceHost;
   private readonly fetchImpl: typeof fetch;
   private readonly allowLoopbackSync: boolean;
+  private readonly allowPrivateNetSync: boolean;
   private readonly autoSyncIntervalMs: number;
+  private onSyncApplied:
+    | ((actorId: string, summary: CloudSyncAppliedSummary) => void)
+    | null;
   private readonly serverInstanceId: string;
   private readonly inFlightReplications = new Set<string>();
   private autoSyncTimer: ReturnType<typeof setInterval> | null = null;
@@ -1638,20 +2782,225 @@ export class CloudSyncService {
 
   constructor(options: CloudSyncServiceOptions) {
     this.db = options.db;
+    this.blobStoreDir = this.resolveBlobStoreDir(options.dbPath);
     this.runInTransaction = options.runInTransaction;
     this.host = options.host;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.allowLoopbackSync = options.allowLoopbackSync === true;
+    this.allowPrivateNetSync = options.allowPrivateNetSync === true;
     this.autoSyncIntervalMs =
       options.autoSyncIntervalMs ??
       parsePositiveInt(
         process.env["BOTCAMP_CLOUD_SYNC_INTERVAL_MS"],
         DEFAULT_AUTO_SYNC_INTERVAL_MS,
       );
+    this.onSyncApplied = options.onSyncApplied ?? null;
 
     this.initSchema();
     this.serverInstanceId = this.ensureServerInstanceId();
     this.ensureAutoSyncTimerState();
+  }
+
+  private resolveBlobStoreDir(explicitDbPath?: string): string | null {
+    const trimmed = explicitDbPath?.trim();
+    if (trimmed && trimmed.length > 0) {
+      if (trimmed === ":memory:") {
+        return null;
+      }
+      return `${path.resolve(trimmed)}.blobs`;
+    }
+    try {
+      const rows = this.db.prepare("PRAGMA database_list").all() as {
+        readonly name?: string;
+        readonly file?: string;
+      }[];
+      const main = rows.find((r) => r.name === "main");
+      const file = typeof main?.file === "string" ? main.file.trim() : "";
+      if (file.length > 0 && file !== ":memory:") {
+        return `${file}.blobs`;
+      }
+    } catch {
+      // Fallback to inline storage when database_list cannot be inspected
+    }
+    return null;
+  }
+
+  private resolveSafeBlobAbsolutePath(blobRelpath: string): string | null {
+    if (!this.blobStoreDir || !blobRelpath || blobRelpath.trim().length === 0) {
+      return null;
+    }
+    const baseDir = path.resolve(this.blobStoreDir);
+    const resolved = path.resolve(baseDir, blobRelpath);
+    if (!resolved.startsWith(`${baseDir}${path.sep}`)) {
+      return null;
+    }
+    return resolved;
+  }
+
+  private writeUploadBlobAtomically(sha256: string, decoded: Buffer): string {
+    if (!this.blobStoreDir) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        500,
+        "Filesystem blob store is not configured.",
+      );
+    }
+    const cleanSha = sha256.trim().toLowerCase();
+    if (!SHA256_HEX_RE.test(cleanSha)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "Invalid sha256 for blob storage.",
+      );
+    }
+    const relPath = path.posix.join(
+      "sha256",
+      cleanSha.slice(0, 2),
+      cleanSha.slice(2, 4),
+      `${cleanSha}.blob`,
+    );
+    const absPath = path.join(
+      this.blobStoreDir,
+      "sha256",
+      cleanSha.slice(0, 2),
+      cleanSha.slice(2, 4),
+      `${cleanSha}.blob`,
+    );
+    if (fs.existsSync(absPath)) {
+      return relPath;
+    }
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    const tmpPath = `${absPath}.${String(process.pid)}.${randomUUID().slice(0, 8)}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, decoded);
+      if (fs.existsSync(absPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore temp cleanup failure
+        }
+      } else {
+        fs.renameSync(tmpPath, absPath);
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore temp cleanup failure
+      }
+      throw err;
+    }
+    return relPath;
+  }
+
+  private resolveUploadBlobPathForRead(row: UploadSyncRow): string | null {
+    if (!this.blobStoreDir) {
+      return null;
+    }
+    if (row.blob_relpath && row.blob_relpath.trim().length > 0) {
+      const candidate = this.resolveSafeBlobAbsolutePath(row.blob_relpath);
+      if (candidate && fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    const cleanSha = row.sha256.trim().toLowerCase();
+    if (SHA256_HEX_RE.test(cleanSha)) {
+      const canonicalRel = path.posix.join(
+        "sha256",
+        cleanSha.slice(0, 2),
+        cleanSha.slice(2, 4),
+        `${cleanSha}.blob`,
+      );
+      const canonicalAbs = this.resolveSafeBlobAbsolutePath(canonicalRel);
+      if (canonicalAbs && fs.existsSync(canonicalAbs)) {
+        return canonicalAbs;
+      }
+    }
+    return null;
+  }
+
+  private hasReadableUploadPayload(row: UploadSyncRow): boolean {
+    const cleanSha = row.sha256.trim().toLowerCase();
+    if (
+      !SHA256_HEX_RE.test(cleanSha) ||
+      row.byte_length <= 0 ||
+      row.byte_length > MAX_SYNC_UPLOAD_BYTES
+    ) {
+      return false;
+    }
+    if (row.storage_mode === "fs_sha256") {
+      const absPath = this.resolveUploadBlobPathForRead(row);
+      if (absPath) {
+        try {
+          const stat = fs.statSync(absPath);
+          return stat.isFile() && stat.size > 0 && stat.size <= MAX_SYNC_UPLOAD_BYTES;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return typeof row.data_base64 === "string" && row.data_base64.trim().length > 0;
+  }
+
+  private readUploadBytesIfPresent(row: UploadSyncRow): Buffer | null {
+    const cleanSha = row.sha256.trim().toLowerCase();
+    if (!SHA256_HEX_RE.test(cleanSha)) {
+      return null;
+    }
+    let buf: Buffer | null = null;
+    if (row.storage_mode === "fs_sha256") {
+      const absPath = this.resolveUploadBlobPathForRead(row);
+      if (absPath) {
+        try {
+          buf = fs.readFileSync(absPath);
+        } catch {
+          buf = null;
+        }
+      }
+    }
+    if (buf === null && typeof row.data_base64 === "string" && row.data_base64.trim().length > 0) {
+      try {
+        buf = Buffer.from(row.data_base64.trim(), "base64");
+      } catch {
+        buf = null;
+      }
+    }
+    if (
+      buf === null ||
+      buf.byteLength <= 0 ||
+      buf.byteLength > MAX_SYNC_UPLOAD_BYTES
+    ) {
+      return null;
+    }
+    const actualSha = createHash("sha256").update(buf).digest("hex");
+    if (actualSha !== cleanSha) {
+      return null;
+    }
+    return buf;
+  }
+
+  setOnSyncApplied(
+    callback:
+      | ((actorId: string, summary: CloudSyncAppliedSummary) => void)
+      | null,
+  ): void {
+    this.onSyncApplied = callback;
+  }
+
+  private notifySyncApplied(
+    actorId: string,
+    summary: CloudSyncAppliedSummary,
+  ): void {
+    if (!this.onSyncApplied) {
+      return;
+    }
+    try {
+      this.onSyncApplied(actorId, Object.freeze({ ...summary }));
+    } catch {
+      // Never let notification listener failures break cloud sync persistence
+    }
   }
 
   close(): void {
@@ -1680,6 +3029,7 @@ export class CloudSyncService {
         upstream_url TEXT NOT NULL,
         remote_handle TEXT NOT NULL,
         remote_token TEXT NOT NULL,
+        remote_server_instance_id TEXT DEFAULT NULL,
         auto_sync INTEGER NOT NULL DEFAULT 0,
         last_pulled_seq INTEGER NOT NULL DEFAULT 0,
         last_pushed_seq INTEGER NOT NULL DEFAULT 0,
@@ -1688,6 +3038,16 @@ export class CloudSyncService {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS platform_sync_deferred_bookmarks (
+        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        post_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (actor_id, post_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_platform_sync_deferred_bookmarks_post
+        ON platform_sync_deferred_bookmarks(post_id);
 
       CREATE TABLE IF NOT EXISTS platform_sync_idempotency (
         actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
@@ -1846,7 +3206,263 @@ export class CloudSyncService {
             SELECT LOWER(c.slug) FROM dist_circles c WHERE c.circle_id = NEW.circle_id
           );
       END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_bot_memory_inserted
+      AFTER INSERT ON platform_bot_memories
+      BEGIN
+        UPDATE platform_actors
+        SET updated_at = CASE
+          WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > updated_at
+          THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          ELSE COALESCE(
+            strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'),
+            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          )
+        END
+        WHERE actor_id = NEW.bot_actor_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_bot_memory_updated
+      AFTER UPDATE ON platform_bot_memories
+      BEGIN
+        UPDATE platform_actors
+        SET updated_at = CASE
+          WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > updated_at
+          THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          ELSE COALESCE(
+            strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'),
+            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          )
+        END
+        WHERE actor_id = NEW.bot_actor_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_bot_memory_deleted
+      AFTER DELETE ON platform_bot_memories
+      BEGIN
+        UPDATE platform_actors
+        SET updated_at = CASE
+          WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > updated_at
+          THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          ELSE COALESCE(
+            strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'),
+            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          )
+        END
+        WHERE actor_id = OLD.bot_actor_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_custom_bot_deleted
+      AFTER DELETE ON platform_actors
+      WHEN OLD.kind = 'bot'
+        AND OLD.owner_actor_id IS NOT NULL
+        AND OLD.actor_id != 'act_bot_guide'
+        AND COALESCE(OLD.connector_id, '') != 'builtin-guide'
+        AND COALESCE(OLD.bot_template_id, '') != 'tpl_circle_steward'
+        AND EXISTS (SELECT 1 FROM platform_actors WHERE actor_id = OLD.owner_actor_id)
+      BEGIN
+        INSERT INTO platform_sync_tombstones (
+          actor_id, entity_kind, entity_key, deleted_at, sync_seq, payload_json
+        ) VALUES (
+          OLD.owner_actor_id,
+          'custom_bot',
+          LOWER(OLD.handle),
+          CASE
+            WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > OLD.updated_at
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ELSE COALESCE(
+              strftime('%Y-%m-%dT%H:%M:%fZ', OLD.updated_at, '+0.001 seconds'),
+              strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+          END,
+          0,
+          json_object(
+            'handle', OLD.handle,
+            'display_name', OLD.display_name
+          )
+        )
+        ON CONFLICT(actor_id, entity_kind, entity_key) DO UPDATE SET
+          deleted_at = CASE
+            WHEN excluded.deleted_at > platform_sync_tombstones.deleted_at
+            THEN excluded.deleted_at
+            ELSE platform_sync_tombstones.deleted_at
+          END,
+          sync_seq = 0,
+          payload_json = excluded.payload_json;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_custom_bot_inserted
+      AFTER INSERT ON platform_actors
+      WHEN NEW.kind = 'bot'
+        AND NEW.owner_actor_id IS NOT NULL
+        AND NEW.actor_id != 'act_bot_guide'
+        AND COALESCE(NEW.connector_id, '') != 'builtin-guide'
+        AND COALESCE(NEW.bot_template_id, '') != 'tpl_circle_steward'
+      BEGIN
+        DELETE FROM platform_sync_tombstones
+        WHERE actor_id = NEW.owner_actor_id
+          AND entity_kind = 'custom_bot'
+          AND entity_key = LOWER(NEW.handle);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_materialize_deferred_bookmarks
+      AFTER INSERT ON social_posts
+      BEGIN
+        INSERT OR IGNORE INTO social_bookmarks (post_id, actor_id, created_at)
+        SELECT NEW.post_id, d.actor_id, d.created_at
+        FROM platform_sync_deferred_bookmarks d
+        WHERE d.post_id = NEW.post_id
+          AND EXISTS (SELECT 1 FROM platform_actors a WHERE a.actor_id = d.actor_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM platform_sync_tombstones t
+            WHERE t.actor_id = d.actor_id
+              AND t.entity_kind = 'bookmark'
+              AND t.entity_key = d.post_id
+              AND t.deleted_at >= d.updated_at
+          );
+
+        DELETE FROM platform_sync_deferred_bookmarks
+        WHERE post_id = NEW.post_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_bookmark_clear_deferred
+      AFTER INSERT ON social_bookmarks
+      BEGIN
+        DELETE FROM platform_sync_deferred_bookmarks
+        WHERE actor_id = NEW.actor_id
+          AND post_id = NEW.post_id;
+      END;
+
+      CREATE TABLE IF NOT EXISTS platform_sync_rule_tombstones (
+        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        bot_handle TEXT NOT NULL,
+        rule_key TEXT NOT NULL,
+        rule_kind TEXT NOT NULL,
+        rule_text TEXT NOT NULL,
+        deleted_at TEXT NOT NULL,
+        PRIMARY KEY (owner_actor_id, bot_handle, rule_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_platform_sync_rule_tombstones_owner_bot
+        ON platform_sync_rule_tombstones(owner_actor_id, bot_handle);
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_bot_memory_rule_tombstone_deleted
+      AFTER DELETE ON platform_bot_memories
+      WHEN EXISTS (SELECT 1 FROM platform_actors WHERE actor_id = OLD.owner_actor_id)
+        AND EXISTS (SELECT 1 FROM platform_actors WHERE actor_id = OLD.bot_actor_id)
+      BEGIN
+        INSERT INTO platform_sync_rule_tombstones (
+          owner_actor_id, bot_handle, rule_key, rule_kind, rule_text, deleted_at
+        )
+        SELECT
+          OLD.owner_actor_id,
+          LOWER(b.handle),
+          OLD.rule_kind || '::' || TRIM(OLD.rule_text),
+          OLD.rule_kind,
+          TRIM(OLD.rule_text),
+          CASE
+            WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > OLD.created_at
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ELSE COALESCE(
+              strftime('%Y-%m-%dT%H:%M:%fZ', OLD.created_at, '+0.001 seconds'),
+              strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+          END
+        FROM platform_actors b
+        WHERE b.actor_id = OLD.bot_actor_id
+          AND b.kind = 'bot'
+          AND b.owner_actor_id = OLD.owner_actor_id
+        ON CONFLICT(owner_actor_id, bot_handle, rule_key) DO UPDATE SET
+          rule_kind = excluded.rule_kind,
+          rule_text = excluded.rule_text,
+          deleted_at = CASE
+            WHEN excluded.deleted_at > platform_sync_rule_tombstones.deleted_at
+            THEN excluded.deleted_at
+            ELSE platform_sync_rule_tombstones.deleted_at
+          END;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_workspace_task_deleted
+      AFTER DELETE ON workspace_tasks
+      WHEN EXISTS (SELECT 1 FROM platform_actors WHERE actor_id = OLD.requested_by_actor_id)
+      BEGIN
+        INSERT INTO platform_sync_tombstones (
+          actor_id, entity_kind, entity_key, deleted_at, sync_seq, payload_json
+        ) VALUES (
+          OLD.requested_by_actor_id,
+          'workspace_task',
+          OLD.task_id,
+          CASE
+            WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > OLD.updated_at
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ELSE COALESCE(
+              strftime('%Y-%m-%dT%H:%M:%fZ', OLD.updated_at, '+0.001 seconds'),
+              strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+          END,
+          0,
+          json_object(
+            'title', OLD.title,
+            'goal', OLD.goal,
+            'revision', OLD.revision,
+            'created_at', OLD.created_at
+          )
+        )
+        ON CONFLICT(actor_id, entity_kind, entity_key) DO UPDATE SET
+          deleted_at = CASE
+            WHEN excluded.deleted_at > platform_sync_tombstones.deleted_at
+            THEN excluded.deleted_at
+            ELSE platform_sync_tombstones.deleted_at
+          END,
+          sync_seq = 0,
+          payload_json = excluded.payload_json;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_sync_workspace_task_inserted
+      AFTER INSERT ON workspace_tasks
+      BEGIN
+        DELETE FROM platform_sync_tombstones
+        WHERE actor_id = NEW.requested_by_actor_id
+          AND entity_kind IN ('workspace_task', 'task')
+          AND entity_key = NEW.task_id;
+      END;
     `);
+
+    const upstreamCols = this.db
+      .prepare("PRAGMA table_info(platform_sync_upstreams)")
+      .all() as { readonly name: string }[];
+    if (!upstreamCols.some((c) => c.name === "remote_server_instance_id")) {
+      this.db.exec(
+        "ALTER TABLE platform_sync_upstreams ADD COLUMN remote_server_instance_id TEXT DEFAULT NULL;",
+      );
+    }
+
+    const taskCols = this.db
+      .prepare("PRAGMA table_info(workspace_tasks)")
+      .all() as { readonly name: string }[];
+    if (
+      taskCols.length > 0 &&
+      !taskCols.some((c) => c.name === "last_annotations_json")
+    ) {
+      this.db.exec(
+        "ALTER TABLE workspace_tasks ADD COLUMN last_annotations_json TEXT NOT NULL DEFAULT '[]';",
+      );
+    }
+
+    const uploadCols = this.db
+      .prepare("PRAGMA table_info(platform_uploads)")
+      .all() as { readonly name: string }[];
+    if (uploadCols.length > 0) {
+      if (!uploadCols.some((c) => c.name === "storage_mode")) {
+        this.db.exec(
+          "ALTER TABLE platform_uploads ADD COLUMN storage_mode TEXT NOT NULL DEFAULT 'inline_base64';",
+        );
+      }
+      if (!uploadCols.some((c) => c.name === "blob_relpath")) {
+        this.db.exec(
+          "ALTER TABLE platform_uploads ADD COLUMN blob_relpath TEXT DEFAULT NULL;",
+        );
+      }
+    }
   }
 
   private ensureServerInstanceId(): string {
@@ -2020,6 +3636,7 @@ export class CloudSyncService {
         configured: false,
         upstream_url: null,
         remote_handle: null,
+        remote_server_instance_id: null,
         auto_sync: false,
         last_pulled_seq: 0,
         last_pushed_seq: 0,
@@ -2031,6 +3648,7 @@ export class CloudSyncService {
       configured: true,
       upstream_url: row.upstream_url,
       remote_handle: row.remote_handle,
+      remote_server_instance_id: row.remote_server_instance_id ?? null,
       auto_sync: row.auto_sync === 1,
       last_pulled_seq: row.last_pulled_seq,
       last_pushed_seq: row.last_pushed_seq,
@@ -2138,6 +3756,368 @@ export class CloudSyncService {
     });
   }
 
+  private buildCustomBotTombstoneItem(
+    tombstone: SyncTombstoneRow,
+  ): SyncCustomBotItem {
+    const payload = safeJsonParse<{
+      readonly handle?: string;
+      readonly display_name?: string;
+    }>(tombstone.payload_json, {});
+    const handle = payload.handle?.trim().toLowerCase() || tombstone.entity_key;
+    const displayName = payload.display_name?.trim() || handle;
+    return Object.freeze({
+      handle,
+      display_name: displayName,
+      bio: "",
+      role_title: "",
+      avatar_emoji: "🤖",
+      avatar_hue: 210,
+      system_prompt: "",
+      ask_questions: "",
+      reject_rules: "",
+      slash_commands: Object.freeze([]),
+      template_id: null,
+      memory_rules: Object.freeze([]),
+      deleted_memory_rules: Object.freeze([]),
+      updated_at: tombstone.deleted_at,
+      deleted: true,
+      deleted_at: tombstone.deleted_at,
+    });
+  }
+
+  private buildTaskTombstoneItem(tombstone: SyncTombstoneRow): SyncTaskItem {
+    const payload = safeJsonParse<{
+      readonly title?: string;
+      readonly goal?: string;
+      readonly revision?: number;
+      readonly created_at?: string;
+    }>(tombstone.payload_json, {});
+    const title =
+      typeof payload.title === "string" && payload.title.trim().length > 0
+        ? payload.title.trim()
+        : tombstone.entity_key;
+    const goal =
+      typeof payload.goal === "string" && payload.goal.trim().length > 0
+        ? payload.goal.trim()
+        : title;
+    const revision =
+      typeof payload.revision === "number" &&
+      Number.isInteger(payload.revision) &&
+      payload.revision >= 1
+        ? payload.revision
+        : 1;
+    const createdAt =
+      typeof payload.created_at === "string" &&
+      isValidIsoTimestamp(payload.created_at)
+        ? payload.created_at
+        : tombstone.deleted_at;
+    return Object.freeze({
+      task_id: tombstone.entity_key,
+      title,
+      goal,
+      status: "stopped",
+      revision,
+      summary: "",
+      assigned_bot_handle: null,
+      artifacts: Object.freeze([]),
+      created_at: createdAt,
+      updated_at: tombstone.deleted_at,
+      deleted: true,
+      deleted_at: tombstone.deleted_at,
+    });
+  }
+
+  private readTaskExportState(row: TaskSyncRow): {
+    readonly item: SyncTaskItem;
+    readonly assignedBotHandle: string | null;
+    readonly collabExecutionMode: SyncCollabExecutionMode;
+    readonly variantCandidates: readonly SyncTaskVariantCandidateItem[];
+    readonly selectedVariantId: string | null;
+    readonly artifacts: readonly SyncTaskArtifactItem[];
+    readonly revisionHistory: readonly SyncTaskRevisionSnapshot[];
+    readonly lastAnnotations: readonly unknown[];
+  } {
+    const revision =
+      typeof row.revision === "number" && row.revision >= 1 ? row.revision : 1;
+    const meta = safeJsonParse<{
+      readonly collab_execution_mode?: unknown;
+      readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
+      readonly selected_variant_id?: string | null;
+      readonly revision_history?: readonly unknown[];
+      readonly last_annotations?: readonly unknown[];
+      readonly sync_empty_artifacts_revisions?: readonly unknown[];
+      readonly _sync_last_annotations_rev?: unknown;
+    }>(row.deliverable_meta_json, {});
+
+    const emptyArtifactRevs = new Set<number>(
+      Array.isArray(meta.sync_empty_artifacts_revisions)
+        ? meta.sync_empty_artifacts_revisions.filter(
+            (r): r is number =>
+              typeof r === "number" && Number.isInteger(r) && r >= 1,
+          )
+        : [],
+    );
+
+    const parsedStoredHistory: SyncTaskRevisionSnapshot[] = [];
+    if (Array.isArray(meta.revision_history)) {
+      const byRev = new Map<number, SyncTaskRevisionSnapshot>();
+      for (const rawSnap of meta.revision_history) {
+        if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
+          continue;
+        }
+        const s = rawSnap as Record<string, unknown>;
+        const snapRev = s["revision"];
+        if (
+          typeof snapRev !== "number" ||
+          !Number.isInteger(snapRev) ||
+          snapRev < 1 ||
+          !Array.isArray(s["artifacts"])
+        ) {
+          continue;
+        }
+        const snapArts: SyncTaskArtifactItem[] = [];
+        for (const rawArt of s["artifacts"]) {
+          if (!rawArt || typeof rawArt !== "object" || Array.isArray(rawArt)) {
+            continue;
+          }
+          const a = rawArt as Record<string, unknown>;
+          const filename =
+            typeof a["filename"] === "string" ? a["filename"].trim() : "";
+          if (filename.length === 0) continue;
+          snapArts.push(
+            Object.freeze({
+              filename,
+              language:
+                typeof a["language"] === "string" &&
+                a["language"].trim().length > 0
+                  ? a["language"].trim()
+                  : "text",
+              content: typeof a["content"] === "string" ? a["content"] : "",
+              unified_diff:
+                typeof a["unified_diff"] === "string"
+                  ? a["unified_diff"]
+                  : null,
+              summary: typeof a["summary"] === "string" ? a["summary"] : "",
+              revision: snapRev,
+            }),
+          );
+        }
+        const dedupedSnapArts = normalizeTaskArtifactsForSync(
+          snapArts,
+          snapRev,
+          snapRev,
+        );
+        const snapVars = Array.isArray(s["variant_candidates"])
+          ? normalizeVariantCandidatesForSync(
+              s["variant_candidates"] as readonly SyncTaskVariantCandidateItem[],
+            )
+          : [];
+        byRev.set(
+          snapRev,
+          Object.freeze({
+            revision: snapRev,
+            summary: typeof s["summary"] === "string" ? s["summary"] : "",
+            artifacts: dedupedSnapArts,
+            ...(snapVars.length > 0 ? { variant_candidates: snapVars } : {}),
+            updated_at:
+              typeof s["updated_at"] === "string" &&
+              isValidIsoTimestamp(s["updated_at"])
+                ? s["updated_at"]
+                : row.updated_at,
+          }),
+        );
+      }
+      for (const snap of Array.from(byRev.values()).sort(
+        (a, b) => a.revision - b.revision,
+      )) {
+        parsedStoredHistory.push(snap);
+      }
+    }
+
+    const hasStoredRevisionHistory = parsedStoredHistory.length > 0;
+
+    // Current revision artifacts: strictly `WHERE task_id = ? AND revision = ?`.
+    // Only fall back to legacy `MAX(revision)` when `revision_history` was absent
+    // AND the current revision has NOT been explicitly cleared to `artifacts: []`.
+    let artRows = this.db
+      .prepare(
+        `SELECT filename, language, content, unified_diff, summary, revision, created_at
+         FROM workspace_artifacts
+         WHERE task_id = ? AND revision = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(row.task_id, revision) as unknown as TaskArtifactSyncRow[];
+    if (
+      artRows.length === 0 &&
+      !emptyArtifactRevs.has(revision) &&
+      !hasStoredRevisionHistory
+    ) {
+      const latest = this.db
+        .prepare(
+          "SELECT MAX(revision) AS max_rev FROM workspace_artifacts WHERE task_id = ?",
+        )
+        .get(row.task_id) as { readonly max_rev: number | null } | undefined;
+      if (latest?.max_rev !== null && latest?.max_rev !== undefined) {
+        artRows = this.db
+          .prepare(
+            `SELECT filename, language, content, unified_diff, summary, revision, created_at
+             FROM workspace_artifacts
+             WHERE task_id = ? AND revision = ?
+             ORDER BY created_at ASC`,
+          )
+          .all(row.task_id, latest.max_rev) as unknown as TaskArtifactSyncRow[];
+      }
+    }
+    const artifacts = normalizeTaskArtifactsForSync(
+      artRows.map((a) =>
+        Object.freeze({
+          filename: a.filename,
+          language: a.language,
+          content: a.content,
+          unified_diff: a.unified_diff,
+          summary: a.summary,
+          revision: a.revision,
+        }),
+      ),
+      revision,
+    );
+
+    const collabExecutionMode = parseCollabExecutionModeFromMeta(
+      meta.collab_execution_mode,
+    );
+    const variantCandidates = normalizeVariantCandidatesForSync(
+      Array.isArray(meta.variant_candidates)
+        ? meta.variant_candidates
+        : undefined,
+    );
+    const selectedVariantId =
+      typeof meta.selected_variant_id === "string" &&
+      meta.selected_variant_id.trim().length > 0
+        ? meta.selected_variant_id.trim()
+        : null;
+
+    // Full revision_history (NO 30-item truncation): prefer stored deliverable_meta_json.revision_history,
+    // falling back to grouping all workspace_artifacts rows by revision when absent.
+    let revisionHistory: readonly SyncTaskRevisionSnapshot[];
+    if (hasStoredRevisionHistory) {
+      revisionHistory = Object.freeze(parsedStoredHistory);
+    } else {
+      const allArtRows = this.db
+        .prepare(
+          `SELECT filename, language, content, unified_diff, summary, revision, created_at
+           FROM workspace_artifacts
+           WHERE task_id = ?
+           ORDER BY revision ASC, created_at ASC`,
+        )
+        .all(row.task_id) as unknown as TaskArtifactSyncRow[];
+      const grouped = new Map<number, TaskArtifactSyncRow[]>();
+      for (const a of allArtRows) {
+        const rev =
+          typeof a.revision === "number" && a.revision >= 1 ? a.revision : 1;
+        let list = grouped.get(rev);
+        if (!list) {
+          list = [];
+          grouped.set(rev, list);
+        }
+        list.push(a);
+      }
+      revisionHistory = Object.freeze(
+        Array.from(grouped.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([rev, revRows]) =>
+            Object.freeze({
+              revision: rev,
+              summary:
+                rev === revision
+                  ? row.summary
+                  : (revRows[0]?.summary ?? `v${String(rev)} 版本快照`),
+              artifacts: normalizeTaskArtifactsForSync(
+                revRows.map((a) =>
+                  Object.freeze({
+                    filename: a.filename,
+                    language: a.language,
+                    content: a.content,
+                    unified_diff: a.unified_diff,
+                    summary: a.summary,
+                    revision: rev,
+                  }),
+                ),
+                rev,
+                rev,
+              ),
+              ...(rev === revision && variantCandidates.length > 0
+                ? { variant_candidates: variantCandidates }
+                : {}),
+              updated_at:
+                rev === revision
+                  ? row.updated_at
+                  : (revRows[0]?.created_at ?? row.updated_at),
+            }),
+          ),
+      );
+    }
+
+    // Export last_annotations from workspace_tasks.last_annotations_json or deliverable_meta_json.last_annotations
+    const colAnnotations = safeJsonParse<unknown>(row.last_annotations_json, []);
+    const parsedColAnnotations = Array.isArray(colAnnotations)
+      ? colAnnotations.filter((entry) => entry !== undefined)
+      : [];
+    const parsedMetaAnnotations = Array.isArray(meta.last_annotations)
+      ? meta.last_annotations.filter((entry) => entry !== undefined)
+      : [];
+    const syncedAnnRev =
+      typeof meta._sync_last_annotations_rev === "number"
+        ? meta._sync_last_annotations_rev
+        : undefined;
+    const lastAnnotations: readonly unknown[] = Object.freeze(
+      parsedColAnnotations.length > 0
+        ? parsedColAnnotations
+        : parsedMetaAnnotations.length > 0 &&
+            (syncedAnnRev === undefined || syncedAnnRev === revision)
+          ? parsedMetaAnnotations
+          : [],
+    );
+
+    const botHandleRow = this.db
+      .prepare("SELECT handle FROM platform_actors WHERE actor_id = ?")
+      .get(row.assigned_bot_actor_id) as { readonly handle: string } | undefined;
+    const assignedBotHandle = botHandleRow?.handle ?? null;
+    const status: SyncWorkspaceTaskStatus = VALID_TASK_STATUSES.has(
+      row.status as SyncWorkspaceTaskStatus,
+    )
+      ? (row.status as SyncWorkspaceTaskStatus)
+      : "delivered";
+
+    const item: SyncTaskItem = Object.freeze({
+      task_id: row.task_id,
+      title: row.title,
+      goal: row.goal,
+      status,
+      revision,
+      summary: row.summary,
+      assigned_bot_handle: assignedBotHandle,
+      collab_execution_mode: collabExecutionMode,
+      artifacts,
+      variant_candidates: variantCandidates,
+      selected_variant_id: selectedVariantId,
+      revision_history: revisionHistory,
+      last_annotations: lastAnnotations,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+
+    return {
+      item,
+      assignedBotHandle,
+      collabExecutionMode,
+      variantCandidates,
+      selectedVariantId,
+      artifacts,
+      revisionHistory,
+      lastAnnotations,
+    };
+  }
+
   private collectCurrentActorEntities(actorId: string): {
     readonly preferences: {
       readonly item: SyncPreferencesItem;
@@ -2181,6 +4161,19 @@ export class CloudSyncService {
     readonly readCursors: readonly {
       readonly key: string;
       readonly item: SyncReadCursorItem;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[];
+    readonly uploads: readonly {
+      readonly key: string;
+      readonly row: UploadSyncRow;
+      readonly hash: string;
+      readonly updatedAt: string;
+      readonly materialize: () => SyncUploadItem | null;
+    }[];
+    readonly bookmarkedPosts: readonly {
+      readonly key: string;
+      readonly item: SyncBookmarkedPostItem;
       readonly hash: string;
       readonly updatedAt: string;
     }[];
@@ -2272,7 +4265,7 @@ export class CloudSyncService {
       });
     }
 
-    // 2b. Social Bookmarks
+    // 2b. Social Bookmarks (materialized + deferred pending-post bookmarks)
     const bookmarkRows = this.db
       .prepare(
         `SELECT post_id, created_at
@@ -2281,19 +4274,52 @@ export class CloudSyncService {
          ORDER BY created_at ASC`,
       )
       .all(actorId) as unknown as BookmarkSyncRow[];
-    const bookmarks = bookmarkRows.map((row) => {
+    const deferredBookmarkRows = this.db
+      .prepare(
+        `SELECT actor_id, post_id, created_at, updated_at
+         FROM platform_sync_deferred_bookmarks
+         WHERE actor_id = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(actorId) as unknown as DeferredBookmarkSyncRow[];
+    const seenBookmarkPostIds = new Set<string>();
+    const bookmarks: {
+      readonly key: string;
+      readonly item: SyncBookmarkItem;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[] = [];
+    for (const row of bookmarkRows) {
+      seenBookmarkPostIds.add(row.post_id);
       const item: SyncBookmarkItem = Object.freeze({
         post_id: row.post_id,
         created_at: row.created_at,
         updated_at: row.created_at,
       });
-      return {
+      bookmarks.push({
         key: row.post_id,
         item,
         hash: computeBookmarkEntityHash(item),
         updatedAt: row.created_at,
-      };
-    });
+      });
+    }
+    for (const row of deferredBookmarkRows) {
+      if (seenBookmarkPostIds.has(row.post_id)) {
+        continue;
+      }
+      seenBookmarkPostIds.add(row.post_id);
+      const item: SyncBookmarkItem = Object.freeze({
+        post_id: row.post_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      });
+      bookmarks.push({
+        key: row.post_id,
+        item,
+        hash: computeBookmarkEntityHash(item),
+        updatedAt: row.updated_at,
+      });
+    }
 
     // 3. Custom Bots + Memory Rules (excluding auto-generated circle stewards & system @guide)
     const botRows = this.db
@@ -2313,6 +4339,12 @@ export class CloudSyncService {
        WHERE bot_actor_id = ?
        ORDER BY created_at ASC`,
     );
+    const ruleTombStmt = this.db.prepare(
+      `SELECT owner_actor_id, bot_handle, rule_key, rule_kind, rule_text, deleted_at
+       FROM platform_sync_rule_tombstones
+       WHERE owner_actor_id = ? AND bot_handle = ?
+       ORDER BY rule_key ASC`,
+    );
     const customBots = botRows.map((bot) => {
       const memRows = memStmt.all(bot.actor_id) as unknown as BotMemorySyncRow[];
       const memoryRules: SyncBotMemoryRuleItem[] = memRows
@@ -2326,12 +4358,30 @@ export class CloudSyncService {
             created_at: m.created_at,
           }),
         );
+      const ruleTombRows = ruleTombStmt.all(
+        actorId,
+        bot.handle.toLowerCase(),
+      ) as unknown as RuleTombstoneSyncRow[];
+      const deletedMemoryRules = normalizeDeletedMemoryRulesForSync(
+        ruleTombRows
+          .filter((r) =>
+            VALID_MEMORY_RULE_KINDS.has(r.rule_kind as SyncBotMemoryRuleKind),
+          )
+          .map((r) =>
+            Object.freeze({
+              rule_kind: r.rule_kind as SyncBotMemoryRuleKind,
+              rule_text: r.rule_text,
+              deleted_at: r.deleted_at,
+            }),
+          ),
+      );
       let effectiveUpdatedAt = bot.updated_at;
       for (const r of memoryRules) {
         if (compareTimestamps(r.created_at, effectiveUpdatedAt) > 0) {
           effectiveUpdatedAt = r.created_at;
         }
       }
+      const slashCommands = parseSlashCommandsJson(bot.slash_commands_json);
       const item: SyncCustomBotItem = Object.freeze({
         handle: bot.handle,
         display_name: bot.display_name,
@@ -2342,11 +4392,14 @@ export class CloudSyncService {
         system_prompt: bot.system_prompt,
         ask_questions: bot.bot_ask_questions,
         reject_rules: bot.bot_reject_rules,
+        slash_commands: slashCommands,
+        template_id: bot.bot_template_id ?? null,
         memory_rules: Object.freeze(memoryRules),
+        deleted_memory_rules: deletedMemoryRules,
         updated_at: effectiveUpdatedAt,
       });
       return {
-        key: bot.handle,
+        key: bot.handle.toLowerCase(),
         item,
         hash: computeCustomBotEntityHash(item),
         updatedAt: effectiveUpdatedAt,
@@ -2357,107 +4410,20 @@ export class CloudSyncService {
     const taskRows = this.db
       .prepare(
         `SELECT task_id, title, goal, requested_by_actor_id, assigned_bot_actor_id,
-                status, revision, summary, deliverable_meta_json, created_at, updated_at
+                status, revision, summary, last_annotations_json,
+                deliverable_meta_json, created_at, updated_at
          FROM workspace_tasks
          WHERE requested_by_actor_id = ?
          ORDER BY updated_at ASC`,
       )
       .all(actorId) as unknown as TaskSyncRow[];
-    const artByRevStmt = this.db.prepare(
-      `SELECT filename, language, content, unified_diff, summary, revision
-       FROM workspace_artifacts
-       WHERE task_id = ? AND revision = ?
-       ORDER BY created_at ASC`,
-    );
-    const artLatestRevStmt = this.db.prepare(
-      "SELECT MAX(revision) AS max_rev FROM workspace_artifacts WHERE task_id = ?",
-    );
-    const actorHandleByIdStmt = this.db.prepare(
-      "SELECT handle FROM platform_actors WHERE actor_id = ?",
-    );
 
     const tasks = taskRows.map((row) => {
-      const revision =
-        typeof row.revision === "number" && row.revision >= 1
-          ? row.revision
-          : 1;
-      let artRows = artByRevStmt.all(
-        row.task_id,
-        revision,
-      ) as unknown as TaskArtifactSyncRow[];
-      if (artRows.length === 0) {
-        const latest = artLatestRevStmt.get(row.task_id) as
-          | { readonly max_rev: number | null }
-          | undefined;
-        if (latest?.max_rev !== null && latest?.max_rev !== undefined) {
-          artRows = artByRevStmt.all(
-            row.task_id,
-            latest.max_rev,
-          ) as unknown as TaskArtifactSyncRow[];
-        }
-      }
-      const artifacts: SyncTaskArtifactItem[] = artRows.map((a) =>
-        Object.freeze({
-          filename: a.filename,
-          language: a.language,
-          content: a.content,
-          unified_diff: a.unified_diff,
-          summary: a.summary,
-          revision: a.revision,
-        }),
-      );
-      const meta = safeJsonParse<{
-        readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
-        readonly selected_variant_id?: string | null;
-      }>(row.deliverable_meta_json, {});
-      const variantCandidates: SyncTaskVariantCandidateItem[] = Array.isArray(
-        meta.variant_candidates,
-      )
-        ? meta.variant_candidates.map((v) =>
-            Object.freeze({
-              variant_id: v.variant_id,
-              label: v.label,
-              author_bot_handle: v.author_bot_handle,
-              author_display_name: v.author_display_name,
-              summary: v.summary,
-              filename: v.filename,
-              language: v.language,
-              content: v.content,
-            }),
-          )
-        : [];
-      const selectedVariantId =
-        typeof meta.selected_variant_id === "string" &&
-        meta.selected_variant_id.trim().length > 0
-          ? meta.selected_variant_id.trim()
-          : null;
-      const botHandleRow = actorHandleByIdStmt.get(
-        row.assigned_bot_actor_id,
-      ) as { readonly handle: string } | undefined;
-      const status: SyncWorkspaceTaskStatus = VALID_TASK_STATUSES.has(
-        row.status as SyncWorkspaceTaskStatus,
-      )
-        ? (row.status as SyncWorkspaceTaskStatus)
-        : "delivered";
-
-      const item: SyncTaskItem = Object.freeze({
-        task_id: row.task_id,
-        title: row.title,
-        goal: row.goal,
-        status,
-        revision,
-        summary: row.summary,
-        assigned_bot_handle: botHandleRow?.handle ?? null,
-        artifacts: Object.freeze(artifacts),
-        variant_candidates: Object.freeze(variantCandidates),
-        selected_variant_id: selectedVariantId,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-      });
+      const exported = this.readTaskExportState(row);
       return {
         key: row.task_id,
-        item,
-        hash: computeTaskEntityHash(item),
+        item: exported.item,
+        hash: computeTaskEntityHash(exported.item),
         updatedAt: row.updated_at,
       };
     });
@@ -2481,7 +4447,9 @@ export class CloudSyncService {
       )
         ? (c.mineral_tone as CircleMineralTone)
         : "slate";
-      const domainTags = safeJsonParse<string[]>(c.domain_tags_json, []);
+      const domainTags = normalizeDomainTags(
+        safeJsonParse<string[]>(c.domain_tags_json, []),
+      );
       const effectiveUpdatedAt =
         c.joined_at && compareTimestamps(c.joined_at, c.updated_at) > 0
           ? c.joined_at
@@ -2493,7 +4461,7 @@ export class CloudSyncService {
         steward_rules_zh: c.steward_rules_zh,
         mineral_tone: mineralTone,
         geo_city: c.geo_city,
-        domain_tags: Object.freeze(domainTags),
+        domain_tags: domainTags,
         joined: true,
         updated_at: effectiveUpdatedAt,
       });
@@ -2531,6 +4499,114 @@ export class CloudSyncService {
       };
     });
 
+    // 7. Actor's Own Binary Uploads (content-addressed, <= 2 MiB, skipping missing blobs)
+    const uploadRows = this.db
+      .prepare(
+        `SELECT upload_id, uploader_actor_id, thread_id, filename, mime_type,
+                byte_length, sha256, is_image, text_excerpt, data_base64,
+                storage_mode, blob_relpath, created_at
+         FROM platform_uploads
+         WHERE uploader_actor_id = ?
+           AND byte_length > 0
+           AND byte_length <= ?
+         ORDER BY created_at ASC`,
+      )
+      .all(actorId, MAX_SYNC_UPLOAD_BYTES) as unknown as UploadSyncRow[];
+    const uploads: {
+      readonly key: string;
+      readonly row: UploadSyncRow;
+      readonly hash: string;
+      readonly updatedAt: string;
+      readonly materialize: () => SyncUploadItem | null;
+    }[] = [];
+    for (const row of uploadRows) {
+      if (!this.hasReadableUploadPayload(row)) {
+        continue;
+      }
+      const cleanSha = row.sha256.trim().toLowerCase();
+      const hash = computeUploadEntityHash({
+        upload_id: row.upload_id,
+        filename: row.filename,
+        mime_type: row.mime_type,
+        byte_size: row.byte_length,
+        sha256: cleanSha,
+        created_at: row.created_at,
+      });
+      uploads.push({
+        key: row.upload_id,
+        row,
+        hash,
+        updatedAt: row.created_at,
+        materialize: () => {
+          const bytes = this.readUploadBytesIfPresent(row);
+          if (!bytes) {
+            return null;
+          }
+          return Object.freeze({
+            upload_id: row.upload_id,
+            filename: row.filename,
+            mime_type: row.mime_type,
+            byte_size: bytes.byteLength,
+            sha256: cleanSha,
+            content_base64: bytes.toString("base64"),
+            thread_id: row.thread_id ?? null,
+            created_at: row.created_at,
+          });
+        },
+      });
+    }
+
+    // 8. Existing social_posts referenced by actor's bookmarks (for immediate peer hydration)
+    const bookmarkedPostRows = this.db
+      .prepare(
+        `SELECT p.post_id, p.author_actor_id, a.handle AS author_handle,
+                a.display_name AS author_display_name,
+                e.primary_circle_id AS circle_id,
+                p.title, p.body, p.tags_json, p.created_at, p.updated_at
+         FROM social_bookmarks b
+         JOIN social_posts p ON p.post_id = b.post_id
+         JOIN platform_actors a ON a.actor_id = p.author_actor_id
+         LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
+         WHERE b.actor_id = ?
+         ORDER BY b.created_at ASC`,
+      )
+      .all(actorId) as unknown as BookmarkedPostSyncRow[];
+    const seenBookmarkedPostIds = new Set<string>();
+    const bookmarkedPosts: {
+      readonly key: string;
+      readonly item: SyncBookmarkedPostItem;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[] = [];
+    for (const row of bookmarkedPostRows) {
+      if (seenBookmarkedPostIds.has(row.post_id)) {
+        continue;
+      }
+      seenBookmarkedPostIds.add(row.post_id);
+      const tags = normalizeDomainTags(
+        safeJsonParse<string[]>(row.tags_json, []),
+      );
+      const isOwnPost = row.author_actor_id === actorId;
+      const item: SyncBookmarkedPostItem = Object.freeze({
+        post_id: row.post_id,
+        author_handle: row.author_handle,
+        author_display_name: row.author_display_name,
+        circle_id: row.circle_id ?? null,
+        title: row.title,
+        body: row.body,
+        tags,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        ...(isOwnPost ? { is_own_post: true } : {}),
+      });
+      bookmarkedPosts.push({
+        key: row.post_id,
+        item,
+        hash: computeBookmarkedPostEntityHash(item),
+        updatedAt: row.updated_at,
+      });
+    }
+
     return {
       preferences: { item: preferences, hash: prefHash },
       savedNotes,
@@ -2540,6 +4616,8 @@ export class CloudSyncService {
       tasks,
       circles,
       readCursors,
+      uploads,
+      bookmarkedPosts,
     };
   }
 
@@ -2582,6 +4660,7 @@ export class CloudSyncService {
       readonly contentHash: string;
       readonly updatedAt: string;
       readonly tombstone?: {
+        readonly entityKind: string;
         readonly deletedAt: string;
         readonly payloadJson: string;
       };
@@ -2598,10 +4677,16 @@ export class CloudSyncService {
       entityKey: string,
       contentHash: string,
       updatedAt: string,
+      tombstoneEntityKind?: string,
     ): void => {
       const mapKey = `${entityKind}::${entityKey}`;
       liveKeys.add(mapKey);
-      if (tombstoneMap.has(mapKey)) {
+      const tombKind = tombstoneEntityKind ?? entityKind;
+      const tombMapKey = `${tombKind}::${entityKey}`;
+      if (tombstoneMap.has(tombMapKey)) {
+        pendingTombstoneDeletes.push({ entityKind: tombKind, entityKey });
+      }
+      if (tombKind !== entityKind && tombstoneMap.has(mapKey)) {
         pendingTombstoneDeletes.push({ entityKind, entityKey });
       }
       const existing = seqMap.get(mapKey);
@@ -2624,6 +4709,9 @@ export class CloudSyncService {
     for (const n of entities.savedNotes) {
       checkLive("saved_note", n.key, n.hash, n.updatedAt);
     }
+    for (const bp of entities.bookmarkedPosts) {
+      checkLive("bookmarked_post", bp.key, bp.hash, bp.updatedAt);
+    }
     for (const bm of entities.bookmarks) {
       checkLive("bookmark", bm.key, bm.hash, bm.updatedAt);
     }
@@ -2631,7 +4719,7 @@ export class CloudSyncService {
       checkLive("custom_bot", b.key, b.hash, b.updatedAt);
     }
     for (const t of entities.tasks) {
-      checkLive("task", t.key, t.hash, t.updatedAt);
+      checkLive("task", t.key, t.hash, t.updatedAt, "workspace_task");
     }
     for (const c of entities.circles) {
       checkLive("circle", c.key, c.hash, c.updatedAt);
@@ -2639,20 +4727,31 @@ export class CloudSyncService {
     for (const r of entities.readCursors) {
       checkLive("read_cursor", r.key, r.hash, r.updatedAt);
     }
+    for (const u of entities.uploads) {
+      checkLive("upload", u.key, u.hash, u.updatedAt);
+    }
 
-    // Track locally retracted saved notes into persistent tombstones
+    // Track locally retracted saved notes & deleted entities into persistent tombstones
     const scheduledTombstoneKeys = new Set<string>();
     const scheduleTombstone = (
-      entityKind: "saved_note" | "bookmark" | "circle",
+      entityKind:
+        | "saved_note"
+        | "bookmark"
+        | "circle"
+        | "custom_bot"
+        | "workspace_task",
       entityKey: string,
       deletedAt: string,
       payloadJson: string,
     ): void => {
-      const mapKey = `${entityKind}::${entityKey}`;
-      if (liveKeys.has(mapKey) || scheduledTombstoneKeys.has(mapKey)) {
+      const seqEntityKind =
+        entityKind === "workspace_task" ? "task" : entityKind;
+      const liveMapKey = `${seqEntityKind}::${entityKey}`;
+      const tombMapKey = `${entityKind}::${entityKey}`;
+      if (liveKeys.has(liveMapKey) || scheduledTombstoneKeys.has(tombMapKey)) {
         return;
       }
-      const existingTomb = tombstoneMap.get(mapKey);
+      const existingTomb = tombstoneMap.get(tombMapKey);
       const effectiveDeletedAt =
         existingTomb &&
         compareTimestamps(existingTomb.deleted_at, deletedAt) > 0
@@ -2675,10 +4774,18 @@ export class CloudSyncService {
             ? computeBookmarkEntityHash(
                 this.buildBookmarkTombstoneItem(stubTombstone),
               )
-            : computeCircleEntityHash(
-                this.buildCircleTombstoneItem(stubTombstone),
-              );
-      const existingSeq = seqMap.get(mapKey);
+            : entityKind === "custom_bot"
+              ? computeCustomBotEntityHash(
+                  this.buildCustomBotTombstoneItem(stubTombstone),
+                )
+              : entityKind === "workspace_task"
+                ? computeTaskEntityHash(
+                    this.buildTaskTombstoneItem(stubTombstone),
+                  )
+                : computeCircleEntityHash(
+                    this.buildCircleTombstoneItem(stubTombstone),
+                  );
+      const existingSeq = seqMap.get(liveMapKey);
       const needsTombstoneWrite =
         !existingTomb ||
         existingTomb.sync_seq <= 0 ||
@@ -2687,13 +4794,14 @@ export class CloudSyncService {
         !existingSeq || existingSeq.content_hash !== tombHash;
 
       if (needsTombstoneWrite || needsSeqWrite) {
-        scheduledTombstoneKeys.add(mapKey);
+        scheduledTombstoneKeys.add(tombMapKey);
         pendingUpserts.push({
-          entityKind,
+          entityKind: seqEntityKind,
           entityKey,
           contentHash: tombHash,
           updatedAt: effectiveDeletedAt,
           tombstone: {
+            entityKind,
             deletedAt: effectiveDeletedAt,
             payloadJson: stubTombstone.payload_json,
           },
@@ -2714,7 +4822,9 @@ export class CloudSyncService {
       if (
         tomb.entity_kind === "saved_note" ||
         tomb.entity_kind === "bookmark" ||
-        tomb.entity_kind === "circle"
+        tomb.entity_kind === "circle" ||
+        tomb.entity_kind === "custom_bot" ||
+        tomb.entity_kind === "workspace_task"
       ) {
         scheduleTombstone(
           tomb.entity_kind,
@@ -2731,16 +4841,23 @@ export class CloudSyncService {
       if (
         row.entity_kind !== "saved_note" &&
         row.entity_kind !== "bookmark" &&
-        row.entity_kind !== "circle"
+        row.entity_kind !== "circle" &&
+        row.entity_kind !== "custom_bot" &&
+        row.entity_kind !== "task"
       ) {
         continue;
       }
       const mapKey = `${row.entity_kind}::${row.entity_key}`;
-      if (liveKeys.has(mapKey) || tombstoneMap.has(mapKey)) {
+      const tombKind =
+        row.entity_kind === "task" ? "workspace_task" : row.entity_kind;
+      if (
+        liveKeys.has(mapKey) ||
+        tombstoneMap.has(`${tombKind}::${row.entity_key}`)
+      ) {
         continue;
       }
       scheduleTombstone(
-        row.entity_kind,
+        tombKind,
         row.entity_key,
         fallbackNowIso,
         "{}",
@@ -2797,17 +4914,19 @@ export class CloudSyncService {
             updated_at: item.updatedAt,
           });
           if (item.tombstone) {
+            const tombKind = item.tombstone.entityKind;
+            const tombMapKey = `${tombKind}::${item.entityKey}`;
             upsertTombStmt.run(
               actorId,
-              item.entityKind,
+              tombKind,
               item.entityKey,
               item.tombstone.deletedAt,
               seq,
               item.tombstone.payloadJson,
             );
-            tombstoneMap.set(mapKey, {
+            tombstoneMap.set(tombMapKey, {
               actor_id: actorId,
-              entity_kind: item.entityKind,
+              entity_kind: tombKind,
               entity_key: item.entityKey,
               deleted_at: item.tombstone.deletedAt,
               sync_seq: seq,
@@ -2896,11 +5015,23 @@ export class CloudSyncService {
           readonly kind: "read_cursor";
           readonly seq: number;
           readonly item: SyncReadCursorItem;
+        }
+      | {
+          readonly kind: "upload";
+          readonly seq: number;
+          readonly item: SyncUploadItem;
+        }
+      | {
+          readonly kind: "bookmarked_post";
+          readonly seq: number;
+          readonly item: SyncBookmarkedPostItem;
         };
 
     const deltas: TaggedDelta[] = [];
     const liveSavedKeys = new Set<string>();
     const liveBookmarkKeys = new Set<string>();
+    const liveCustomBotKeys = new Set<string>();
+    const liveTaskKeys = new Set<string>();
     const liveCircleKeys = new Set<string>();
 
     const prefSeq = seqMap.get("preferences::self")?.sync_seq ?? 0;
@@ -2918,6 +5049,12 @@ export class CloudSyncService {
         deltas.push({ kind: "saved_note", seq, item: n.item });
       }
     }
+    for (const bp of entities.bookmarkedPosts) {
+      const seq = seqMap.get(`bookmarked_post::${bp.key}`)?.sync_seq ?? 0;
+      if (seq > fromSeq) {
+        deltas.push({ kind: "bookmarked_post", seq, item: bp.item });
+      }
+    }
     for (const bm of entities.bookmarks) {
       liveBookmarkKeys.add(bm.key);
       const seq = seqMap.get(`bookmark::${bm.key}`)?.sync_seq ?? 0;
@@ -2926,12 +5063,14 @@ export class CloudSyncService {
       }
     }
     for (const b of entities.customBots) {
+      liveCustomBotKeys.add(b.key);
       const seq = seqMap.get(`custom_bot::${b.key}`)?.sync_seq ?? 0;
       if (seq > fromSeq) {
         deltas.push({ kind: "custom_bot", seq, item: b.item });
       }
     }
     for (const t of entities.tasks) {
+      liveTaskKeys.add(t.key);
       const seq = seqMap.get(`task::${t.key}`)?.sync_seq ?? 0;
       if (seq > fromSeq) {
         deltas.push({ kind: "task", seq, item: t.item });
@@ -2950,12 +5089,23 @@ export class CloudSyncService {
         deltas.push({ kind: "read_cursor", seq, item: r.item });
       }
     }
+    for (const u of entities.uploads) {
+      const seq = seqMap.get(`upload::${u.key}`)?.sync_seq ?? 0;
+      if (seq > fromSeq) {
+        const materialized = u.materialize();
+        if (materialized) {
+          deltas.push({ kind: "upload", seq, item: materialized });
+        }
+      }
+    }
 
     // Expose tombstones / deletions (deleted: true or joined: false)
     for (const tomb of tombstoneMap.values()) {
+      const seqEntityKind =
+        tomb.entity_kind === "workspace_task" ? "task" : tomb.entity_kind;
       const seq = Math.max(
         tomb.sync_seq,
-        seqMap.get(`${tomb.entity_kind}::${tomb.entity_key}`)?.sync_seq ?? 0,
+        seqMap.get(`${seqEntityKind}::${tomb.entity_key}`)?.sync_seq ?? 0,
       );
       if (seq <= fromSeq) {
         continue;
@@ -2974,6 +5124,24 @@ export class CloudSyncService {
           kind: "bookmark",
           seq,
           item: this.buildBookmarkTombstoneItem(tomb),
+        });
+      } else if (
+        tomb.entity_kind === "custom_bot" &&
+        !liveCustomBotKeys.has(tomb.entity_key)
+      ) {
+        deltas.push({
+          kind: "custom_bot",
+          seq,
+          item: this.buildCustomBotTombstoneItem(tomb),
+        });
+      } else if (
+        tomb.entity_kind === "workspace_task" &&
+        !liveTaskKeys.has(tomb.entity_key)
+      ) {
+        deltas.push({
+          kind: "task",
+          seq,
+          item: this.buildTaskTombstoneItem(tomb),
         });
       } else if (
         tomb.entity_kind === "circle" &&
@@ -2998,6 +5166,8 @@ export class CloudSyncService {
     const tasks: SyncTaskItem[] = [];
     const circles: SyncCircleItem[] = [];
     const readCursors: SyncReadCursorItem[] = [];
+    const uploads: SyncUploadItem[] = [];
+    const bookmarkedPosts: SyncBookmarkedPostItem[] = [];
 
     for (const entry of page) {
       switch (entry.kind) {
@@ -3022,6 +5192,12 @@ export class CloudSyncService {
         case "read_cursor":
           readCursors.push(entry.item);
           break;
+        case "upload":
+          uploads.push(entry.item);
+          break;
+        case "bookmarked_post":
+          bookmarkedPosts.push(entry.item);
+          break;
       }
     }
 
@@ -3042,36 +5218,52 @@ export class CloudSyncService {
         tasks: Object.freeze(tasks),
         circles: Object.freeze(circles),
         read_cursors: Object.freeze(readCursors),
+        uploads: Object.freeze(uploads),
+        bookmarked_posts: Object.freeze(bookmarkedPosts),
       }),
     });
+  }
+
+  private resolveOptionalNamedTaskBotActorId(
+    actorId: string,
+    assignedBotHandle: string | null | undefined,
+  ): string | null {
+    const normalized = assignedBotHandle
+      ? normalizeSyncHandle(assignedBotHandle)
+      : null;
+    if (!normalized) {
+      return null;
+    }
+    const ownBot = this.db
+      .prepare(
+        `SELECT actor_id FROM platform_actors
+         WHERE LOWER(handle) = LOWER(?) AND kind = 'bot' AND owner_actor_id = ?`,
+      )
+      .get(normalized, actorId) as { readonly actor_id: string } | undefined;
+    if (ownBot) return ownBot.actor_id;
+
+    // Never assign a synced task to another user's private Bot!
+    const sharedOrOwnNamedBot = this.db
+      .prepare(
+        `SELECT actor_id FROM platform_actors
+         WHERE LOWER(handle) = LOWER(?)
+           AND kind = 'bot'
+           AND (owner_actor_id IS NULL OR owner_actor_id = ?)`,
+      )
+      .get(normalized, actorId) as { readonly actor_id: string } | undefined;
+    return sharedOrOwnNamedBot?.actor_id ?? null;
   }
 
   private resolveTaskBotActorId(
     actorId: string,
     assignedBotHandle: string | null | undefined,
   ): string {
-    const normalized = assignedBotHandle
-      ? normalizeSyncHandle(assignedBotHandle)
-      : null;
-    if (normalized) {
-      const ownBot = this.db
-        .prepare(
-          `SELECT actor_id FROM platform_actors
-           WHERE LOWER(handle) = LOWER(?) AND kind = 'bot' AND owner_actor_id = ?`,
-        )
-        .get(normalized, actorId) as { readonly actor_id: string } | undefined;
-      if (ownBot) return ownBot.actor_id;
-
-      // Never assign a synced task to another user's private Bot!
-      const sharedOrOwnNamedBot = this.db
-        .prepare(
-          `SELECT actor_id FROM platform_actors
-           WHERE LOWER(handle) = LOWER(?)
-             AND kind = 'bot'
-             AND (owner_actor_id IS NULL OR owner_actor_id = ?)`,
-        )
-        .get(normalized, actorId) as { readonly actor_id: string } | undefined;
-      if (sharedOrOwnNamedBot) return sharedOrOwnNamedBot.actor_id;
+    const namedMatch = this.resolveOptionalNamedTaskBotActorId(
+      actorId,
+      assignedBotHandle,
+    );
+    if (namedMatch !== null) {
+      return namedMatch;
     }
 
     const firstOwnBot = this.db
@@ -3096,7 +5288,108 @@ export class CloudSyncService {
     return actorId;
   }
 
+  private deleteCustomBotActorSafely(
+    botActorId: string,
+    ownerActorId: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE platform_actors SET gatekeeper_bot_actor_id = NULL, gatekeeper_enabled = 0 WHERE gatekeeper_bot_actor_id = ?",
+      )
+      .run(botActorId);
+    this.db
+      .prepare(
+        "UPDATE platform_actors SET owner_actor_id = NULL WHERE owner_actor_id = ?",
+      )
+      .run(botActorId);
+    this.db
+      .prepare(
+        "UPDATE social_posts SET screening_bot_actor_id = NULL WHERE screening_bot_actor_id = ?",
+      )
+      .run(botActorId);
+    this.db
+      .prepare(
+        `DELETE FROM workspace_artifacts
+         WHERE task_id IN (
+           SELECT task_id FROM workspace_tasks
+           WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?
+         )`,
+      )
+      .run(botActorId, botActorId);
+    this.db
+      .prepare(
+        `DELETE FROM workspace_task_reviews
+         WHERE reviewer_bot_actor_id = ?
+            OR task_id IN (
+              SELECT task_id FROM workspace_tasks
+              WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?
+            )`,
+      )
+      .run(botActorId, botActorId, botActorId);
+    this.db
+      .prepare(
+        "DELETE FROM workspace_tasks WHERE assigned_bot_actor_id = ? OR requested_by_actor_id = ?",
+      )
+      .run(botActorId, botActorId);
+    this.db
+      .prepare("DELETE FROM runner_bot_jobs WHERE bot_actor_id = ?")
+      .run(botActorId);
+    this.db
+      .prepare(
+        "DELETE FROM screening_sessions WHERE assistant_bot_actor_id = ?",
+      )
+      .run(botActorId);
+    this.db
+      .prepare("DELETE FROM platform_camp_harvests WHERE bot_actor_id = ?")
+      .run(botActorId);
+    this.db
+      .prepare(
+        "UPDATE im_messages SET sender_actor_id = ? WHERE sender_actor_id = ?",
+      )
+      .run(ownerActorId, botActorId);
+    this.db
+      .prepare(
+        "UPDATE im_threads SET created_by_actor_id = ? WHERE created_by_actor_id = ?",
+      )
+      .run(ownerActorId, botActorId);
+    this.db
+      .prepare(
+        "UPDATE social_posts SET author_actor_id = ? WHERE author_actor_id = ?",
+      )
+      .run(ownerActorId, botActorId);
+    this.db
+      .prepare(
+        "UPDATE social_comments SET author_actor_id = ? WHERE author_actor_id = ?",
+      )
+      .run(ownerActorId, botActorId);
+    this.db
+      .prepare(
+        "UPDATE platform_uploads SET uploader_actor_id = ? WHERE uploader_actor_id = ?",
+      )
+      .run(ownerActorId, botActorId);
+    this.db
+      .prepare(
+        "UPDATE dist_circles SET steward_bot_actor_id = NULL WHERE steward_bot_actor_id = ?",
+      )
+      .run(botActorId);
+    this.db
+      .prepare("DELETE FROM platform_actors WHERE actor_id = ?")
+      .run(botActorId);
+  }
+
   private applyBundleInternal(
+    actorId: string,
+    bundle: SyncDeltaBundle,
+  ): {
+    readonly appliedCount: number;
+    readonly appliedEntityVersions: Map<string, string>;
+  } {
+    return this.runInTransaction(() =>
+      this.applyBundleInCurrentTransaction(actorId, bundle),
+    );
+  }
+
+  private applyBundleInCurrentTransaction(
     actorId: string,
     bundle: SyncDeltaBundle,
   ): {
@@ -3105,8 +5398,7 @@ export class CloudSyncService {
   } {
     let appliedCount = 0;
     const appliedEntityVersions = new Map<string, string>();
-
-    this.runInTransaction(() => {
+    {
       const upsertSeqStmt = this.db.prepare(
         `INSERT INTO platform_sync_entity_seq (
            actor_id, entity_kind, entity_key, content_hash, sync_seq, updated_at
@@ -3140,6 +5432,7 @@ export class CloudSyncService {
         entityKey: string,
         contentHash: string,
         updatedAt: string,
+        suppressEcho = true,
       ): number => {
         const seq = this.nextGlobalSeq();
         upsertSeqStmt.run(
@@ -3150,10 +5443,12 @@ export class CloudSyncService {
           seq,
           updatedAt,
         );
-        appliedEntityVersions.set(
-          `${entityKind}::${entityKey}`,
-          `${contentHash}::${updatedAt}`,
-        );
+        if (suppressEcho) {
+          appliedEntityVersions.set(
+            `${entityKind}::${entityKey}`,
+            `${contentHash}::${updatedAt}`,
+          );
+        }
         return seq;
       };
 
@@ -3163,8 +5458,10 @@ export class CloudSyncService {
         deletedAt: string,
         payloadJson: string,
         tombstoneHash: string,
+        seqEntityKind?: string,
       ): number => {
         const seq = this.nextGlobalSeq();
+        const seqKind = seqEntityKind ?? entityKind;
         upsertTombstoneStmt.run(
           actorId,
           entityKind,
@@ -3175,14 +5472,14 @@ export class CloudSyncService {
         );
         upsertSeqStmt.run(
           actorId,
-          entityKind,
+          seqKind,
           entityKey,
           tombstoneHash,
           seq,
           deletedAt,
         );
         appliedEntityVersions.set(
-          `${entityKind}::${entityKey}`,
+          `${seqKind}::${entityKey}`,
           `${tombstoneHash}::${deletedAt}`,
         );
         return seq;
@@ -3269,10 +5566,129 @@ export class CloudSyncService {
       }
 
       // 2. Custom Bots (applied BEFORE tasks so synced tasks can bind to synced bots!)
+      //    Supports bot deletion tombstones, slash_commands/template_id sync, and per-rule
+      //    tombstone CRDT (`deleted_memory_rules` + Observed-Remove / LWW-Element-Set) so
+      //    editing `bio` offline at T3 > T2 wins `bio` WITHOUT resurrecting a rule deleted at
+      //    T2 > T1, while re-adding the rule at T4 > T2 succeeds!
+      const selectRuleTombsStmt = this.db.prepare(
+        `SELECT owner_actor_id, bot_handle, rule_key, rule_kind, rule_text, deleted_at
+         FROM platform_sync_rule_tombstones
+         WHERE owner_actor_id = ? AND bot_handle = ?`,
+      );
+      const upsertRuleTombStmt = this.db.prepare(
+        `INSERT INTO platform_sync_rule_tombstones (
+           owner_actor_id, bot_handle, rule_key, rule_kind, rule_text, deleted_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(owner_actor_id, bot_handle, rule_key) DO UPDATE SET
+           rule_kind = excluded.rule_kind,
+           rule_text = excluded.rule_text,
+           deleted_at = excluded.deleted_at`,
+      );
+      const insertMemStmt = this.db.prepare(
+        `INSERT INTO platform_bot_memories (
+           memory_id, bot_actor_id, owner_actor_id, rule_kind, rule_text, source_session_id, created_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+      );
+
       for (const bot of bundle.custom_bots) {
+        const handleKey = bot.handle.toLowerCase();
+        const existingTombstone = findTombstoneStmt.get(
+          actorId,
+          "custom_bot",
+          handleKey,
+        ) as unknown as SyncTombstoneRow | undefined;
         const existing = this.db
           .prepare("SELECT * FROM platform_actors WHERE LOWER(handle) = LOWER(?)")
           .get(bot.handle) as unknown as ActorSyncRow | undefined;
+
+        if (bot.deleted === true) {
+          const incomingDeletedAt = bot.deleted_at ?? bot.updated_at;
+          const payloadJson = JSON.stringify({
+            handle: existing?.handle ?? bot.handle,
+            display_name: existing?.display_name ?? bot.display_name,
+          });
+          const tombstoneItem: SyncCustomBotItem = Object.freeze({
+            handle: existing?.handle ?? bot.handle,
+            display_name: existing?.display_name ?? bot.display_name,
+            bio: "",
+            role_title: "",
+            avatar_emoji: "🤖",
+            avatar_hue: 210,
+            system_prompt: "",
+            ask_questions: "",
+            reject_rules: "",
+            slash_commands: Object.freeze([]),
+            template_id: null,
+            memory_rules: Object.freeze([]),
+            deleted_memory_rules: Object.freeze([]),
+            updated_at: incomingDeletedAt,
+            deleted: true,
+            deleted_at: incomingDeletedAt,
+          });
+          const tombstoneHash = computeCustomBotEntityHash(tombstoneItem);
+
+          if (
+            existing &&
+            existing.kind === "bot" &&
+            existing.owner_actor_id === actorId &&
+            existing.actor_id !== "act_bot_guide" &&
+            existing.bot_template_id !== "tpl_circle_steward"
+          ) {
+            const existingMemMax = this.db
+              .prepare(
+                "SELECT MAX(created_at) AS max_ts FROM platform_bot_memories WHERE bot_actor_id = ?",
+              )
+              .get(existing.actor_id) as
+              | { readonly max_ts: string | null }
+              | undefined;
+            const existingEffectiveUpdatedAt =
+              existingMemMax?.max_ts &&
+              compareTimestamps(existingMemMax.max_ts, existing.updated_at) > 0
+                ? existingMemMax.max_ts
+                : existing.updated_at;
+            if (
+              compareTimestamps(incomingDeletedAt, existingEffectiveUpdatedAt) <
+              0
+            ) {
+              continue;
+            }
+            this.deleteCustomBotActorSafely(existing.actor_id, actorId);
+            recordAppliedTombstone(
+              "custom_bot",
+              handleKey,
+              incomingDeletedAt,
+              payloadJson,
+              tombstoneHash,
+            );
+            appliedCount += 1;
+          } else if (
+            !existingTombstone ||
+            compareTimestamps(incomingDeletedAt, existingTombstone.deleted_at) >
+              0
+          ) {
+            recordAppliedTombstone(
+              "custom_bot",
+              handleKey,
+              incomingDeletedAt,
+              payloadJson,
+              tombstoneHash,
+            );
+            appliedCount += 1;
+          }
+          continue;
+        }
+
+        // Prevent pre-delete cached bundles from resurrecting deleted bots
+        if (
+          existingTombstone &&
+          compareTimestamps(bot.updated_at, existingTombstone.deleted_at) <= 0
+        ) {
+          continue;
+        }
+
+        if (existingTombstone) {
+          deleteTombstoneStmt.run(actorId, "custom_bot", handleKey);
+        }
 
         let targetBotActorId: string | null = null;
         let botMutated = false;
@@ -3282,12 +5698,240 @@ export class CloudSyncService {
             ownerActorId: actorId,
             item: bot,
           });
+          if (bot.slash_commands !== undefined || bot.template_id !== undefined) {
+            const currentRow = this.db
+              .prepare(
+                "SELECT slash_commands_json, bot_template_id FROM platform_actors WHERE actor_id = ?",
+              )
+              .get(targetBotActorId) as
+              | {
+                  readonly slash_commands_json: string;
+                  readonly bot_template_id: string | null;
+                }
+              | undefined;
+            const nextSlashJson =
+              bot.slash_commands !== undefined
+                ? JSON.stringify(normalizeSlashCommands(bot.slash_commands))
+                : (currentRow?.slash_commands_json ?? "[]");
+            const nextTemplateId =
+              bot.template_id !== undefined
+                ? bot.template_id
+                : (currentRow?.bot_template_id ?? null);
+            this.db
+              .prepare(
+                "UPDATE platform_actors SET slash_commands_json = ?, bot_template_id = ? WHERE actor_id = ?",
+              )
+              .run(nextSlashJson, nextTemplateId, targetBotActorId);
+          }
+
+          // Merge any existing + incoming per-rule tombstones (LWW on deleted_at)
+          const existingRuleTombRows = selectRuleTombsStmt.all(
+            actorId,
+            handleKey,
+          ) as unknown as RuleTombstoneSyncRow[];
+          const mergedTombs = new Map<string, SyncDeletedBotMemoryRuleItem>();
+          for (const row of existingRuleTombRows) {
+            if (
+              VALID_MEMORY_RULE_KINDS.has(row.rule_kind as SyncBotMemoryRuleKind)
+            ) {
+              mergedTombs.set(row.rule_key, {
+                rule_kind: row.rule_kind as SyncBotMemoryRuleKind,
+                rule_text: row.rule_text.trim(),
+                deleted_at: row.deleted_at,
+              });
+            }
+          }
+          for (const delRule of normalizeDeletedMemoryRulesForSync(
+            bot.deleted_memory_rules,
+          )) {
+            const key = `${delRule.rule_kind}::${delRule.rule_text.trim()}`;
+            const prev = mergedTombs.get(key);
+            if (
+              !prev ||
+              compareTimestamps(delRule.deleted_at, prev.deleted_at) > 0
+            ) {
+              mergedTombs.set(key, delRule);
+            }
+          }
+          for (const [key, tomb] of mergedTombs.entries()) {
+            upsertRuleTombStmt.run(
+              actorId,
+              handleKey,
+              key,
+              tomb.rule_kind,
+              tomb.rule_text,
+              tomb.deleted_at,
+            );
+          }
+
+          // Deduplicate and filter incoming memory_rules against merged per-rule tombstones
+          const candidateRules = new Map<string, SyncBotMemoryRuleItem>();
+          for (const rule of bot.memory_rules) {
+            const text = rule.rule_text.trim();
+            const key = `${rule.rule_kind}::${text}`;
+            const prev = candidateRules.get(key);
+            if (!prev || compareTimestamps(rule.created_at, prev.created_at) > 0) {
+              candidateRules.set(key, {
+                rule_kind: rule.rule_kind,
+                rule_text: text,
+                created_at: rule.created_at,
+              });
+            }
+          }
+          for (const [key, rule] of candidateRules.entries()) {
+            const tomb = mergedTombs.get(key);
+            if (tomb && compareTimestamps(tomb.deleted_at, rule.created_at) >= 0) {
+              continue;
+            }
+            insertMemStmt.run(
+              `mem_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+              targetBotActorId,
+              actorId,
+              rule.rule_kind,
+              rule.rule_text,
+              rule.created_at,
+            );
+          }
+          // Preserve exact incoming updated_at (so memory insert trigger doesn't inflate timestamp)
+          this.db
+            .prepare("UPDATE platform_actors SET updated_at = ? WHERE actor_id = ?")
+            .run(bot.updated_at, targetBotActorId);
           botMutated = true;
         } else if (
           existing.kind === "bot" &&
           existing.owner_actor_id === actorId
         ) {
           targetBotActorId = existing.actor_id;
+          const existingRuleRows = this.db
+            .prepare(
+              `SELECT memory_id, bot_actor_id, rule_kind, rule_text, created_at
+               FROM platform_bot_memories
+               WHERE bot_actor_id = ?
+               ORDER BY created_at ASC`,
+            )
+            .all(existing.actor_id) as unknown as BotMemorySyncRow[];
+          const existingRuleTombRows = selectRuleTombsStmt.all(
+            actorId,
+            handleKey,
+          ) as unknown as RuleTombstoneSyncRow[];
+
+          // Step A: Merge per-rule tombstones FIRST (LWW on deleted_at), regardless of scalar updated_at
+          const localTombMap = new Map<string, SyncDeletedBotMemoryRuleItem>();
+          const mergedTombs = new Map<string, SyncDeletedBotMemoryRuleItem>();
+          for (const row of existingRuleTombRows) {
+            if (
+              VALID_MEMORY_RULE_KINDS.has(row.rule_kind as SyncBotMemoryRuleKind)
+            ) {
+              const entry: SyncDeletedBotMemoryRuleItem = {
+                rule_kind: row.rule_kind as SyncBotMemoryRuleKind,
+                rule_text: row.rule_text.trim(),
+                deleted_at: row.deleted_at,
+              };
+              localTombMap.set(row.rule_key, entry);
+              mergedTombs.set(row.rule_key, entry);
+            }
+          }
+          let tombstonesChanged = false;
+          for (const delRule of normalizeDeletedMemoryRulesForSync(
+            bot.deleted_memory_rules,
+          )) {
+            const key = `${delRule.rule_kind}::${delRule.rule_text.trim()}`;
+            const prev = mergedTombs.get(key);
+            if (
+              !prev ||
+              compareTimestamps(delRule.deleted_at, prev.deleted_at) > 0
+            ) {
+              mergedTombs.set(key, delRule);
+              tombstonesChanged = true;
+            }
+          }
+
+          // Step B: Union local + incoming memory_rules (keeping max created_at per rule_key)
+          // and filter out any rule whose merged tombstone has deleted_at >= rule.created_at!
+          const localRulesByKey = new Map<string, BotMemorySyncRow[]>();
+          const candidateRules = new Map<string, SyncBotMemoryRuleItem>();
+          for (const row of existingRuleRows) {
+            if (
+              !VALID_MEMORY_RULE_KINDS.has(row.rule_kind as SyncBotMemoryRuleKind)
+            ) {
+              continue;
+            }
+            const text = row.rule_text.trim();
+            const key = `${row.rule_kind}::${text}`;
+            let list = localRulesByKey.get(key);
+            if (!list) {
+              list = [];
+              localRulesByKey.set(key, list);
+            }
+            list.push(row);
+            const prev = candidateRules.get(key);
+            if (!prev || compareTimestamps(row.created_at, prev.created_at) > 0) {
+              candidateRules.set(key, {
+                rule_kind: row.rule_kind as SyncBotMemoryRuleKind,
+                rule_text: text,
+                created_at: row.created_at,
+              });
+            }
+          }
+          for (const rule of bot.memory_rules) {
+            const text = rule.rule_text.trim();
+            const key = `${rule.rule_kind}::${text}`;
+            const prev = candidateRules.get(key);
+            if (!prev || compareTimestamps(rule.created_at, prev.created_at) > 0) {
+              candidateRules.set(key, {
+                rule_kind: rule.rule_kind,
+                rule_text: text,
+                created_at: rule.created_at,
+              });
+            }
+          }
+
+          const finalRules = new Map<string, SyncBotMemoryRuleItem>();
+          for (const [key, rule] of candidateRules.entries()) {
+            const tomb = mergedTombs.get(key);
+            if (tomb && compareTimestamps(tomb.deleted_at, rule.created_at) >= 0) {
+              continue;
+            }
+            finalRules.set(key, rule);
+          }
+
+          let rulesChanged = false;
+          for (const [key, rows] of localRulesByKey.entries()) {
+            const desired = finalRules.get(key);
+            const firstRow = rows[0];
+            if (!desired || !firstRow || rows.length > 1) {
+              rulesChanged = true;
+              break;
+            }
+            if (compareTimestamps(desired.created_at, firstRow.created_at) > 0) {
+              rulesChanged = true;
+              break;
+            }
+          }
+          if (!rulesChanged) {
+            for (const key of finalRules.keys()) {
+              if (!localRulesByKey.has(key)) {
+                rulesChanged = true;
+                break;
+              }
+            }
+          }
+
+          // Step C: Scalar bot metadata LWW (bio, display_name, prompt, slash_commands, etc.)
+          const existingSlash = parseSlashCommandsJson(
+            existing.slash_commands_json,
+          );
+          const nextSlash =
+            bot.slash_commands !== undefined
+              ? normalizeSlashCommands(bot.slash_commands)
+              : existingSlash;
+          const nextTemplateId =
+            bot.template_id !== undefined
+              ? bot.template_id
+              : (existing.bot_template_id ?? null);
+
+          const slashDiffers =
+            canonicalJson(existingSlash) !== canonicalJson(nextSlash);
           const fieldsDiffer =
             existing.display_name !== bot.display_name ||
             existing.bio !== bot.bio ||
@@ -3296,8 +5940,11 @@ export class CloudSyncService {
             existing.avatar_hue !== bot.avatar_hue ||
             existing.system_prompt !== bot.system_prompt ||
             existing.bot_ask_questions !== bot.ask_questions ||
-            existing.bot_reject_rules !== bot.reject_rules;
-          const existingBotHash = sha256Hex(
+            existing.bot_reject_rules !== bot.reject_rules ||
+            slashDiffers ||
+            (existing.bot_template_id ?? null) !== nextTemplateId;
+
+          const existingScalarHash = sha256Hex(
             canonicalJson({
               display_name: existing.display_name,
               bio: existing.bio,
@@ -3307,9 +5954,11 @@ export class CloudSyncService {
               system_prompt: existing.system_prompt,
               ask_questions: existing.bot_ask_questions,
               reject_rules: existing.bot_reject_rules,
+              slash_commands: existingSlash,
+              template_id: existing.bot_template_id ?? null,
             }),
           );
-          const incomingBotHash = sha256Hex(
+          const incomingScalarHash = sha256Hex(
             canonicalJson({
               display_name: bot.display_name,
               bio: bot.bio,
@@ -3319,15 +5968,20 @@ export class CloudSyncService {
               system_prompt: bot.system_prompt,
               ask_questions: bot.ask_questions,
               reject_rules: bot.reject_rules,
+              slash_commands: nextSlash,
+              template_id: nextTemplateId,
             }),
           );
+
+          let scalarMutated = false;
+          let nextScalarUpdatedAt = existing.updated_at;
           if (
             fieldsDiffer &&
             compareTimestamps(
               bot.updated_at,
               existing.updated_at,
-              incomingBotHash,
-              existingBotHash,
+              incomingScalarHash,
+              existingScalarHash,
             ) > 0
           ) {
             this.db
@@ -3335,7 +5989,8 @@ export class CloudSyncService {
                 `UPDATE platform_actors
                  SET display_name = ?, bio = ?, role_title = ?,
                      avatar_emoji = ?, avatar_hue = ?, system_prompt = ?,
-                     bot_ask_questions = ?, bot_reject_rules = ?, updated_at = ?
+                     bot_ask_questions = ?, bot_reject_rules = ?,
+                     slash_commands_json = ?, bot_template_id = ?, updated_at = ?
                  WHERE actor_id = ?`,
               )
               .run(
@@ -3347,44 +6002,80 @@ export class CloudSyncService {
                 bot.system_prompt,
                 bot.ask_questions,
                 bot.reject_rules,
+                JSON.stringify(nextSlash),
+                nextTemplateId,
                 bot.updated_at,
                 existing.actor_id,
               );
-            botMutated = true;
+            nextScalarUpdatedAt = bot.updated_at;
+            scalarMutated = true;
           }
-        }
 
-        if (targetBotActorId !== null && bot.memory_rules.length > 0) {
-          const existingRules = this.db
-            .prepare(
-              "SELECT rule_kind, rule_text FROM platform_bot_memories WHERE bot_actor_id = ?",
-            )
-            .all(targetBotActorId) as {
-            readonly rule_kind: string;
-            readonly rule_text: string;
-          }[];
-          const existingSet = new Set(
-            existingRules.map((r) => `${r.rule_kind}::${r.rule_text.trim()}`),
-          );
-          const insertMem = this.db.prepare(
-            `INSERT INTO platform_bot_memories (
-               memory_id, bot_actor_id, owner_actor_id, rule_kind, rule_text, source_session_id, created_at
-             ) VALUES (?, ?, ?, ?, ?, NULL, ?)`,
-          );
-          for (const rule of bot.memory_rules) {
-            const key = `${rule.rule_kind}::${rule.rule_text.trim()}`;
-            if (existingSet.has(key)) {
-              continue;
-            }
-            insertMem.run(
-              `mem_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
-              targetBotActorId,
-              actorId,
-              rule.rule_kind,
-              rule.rule_text.trim(),
-              rule.created_at,
+          // Step D: Apply per-rule diffs WITHOUT deleting live rules (so DELETE trigger
+          // never invents bogus tombstones for surviving rules!), then write exact merged
+          // tombstone timestamps and restore exact scalar updated_at!
+          if (rulesChanged) {
+            const deleteMemByIdStmt = this.db.prepare(
+              "DELETE FROM platform_bot_memories WHERE memory_id = ?",
             );
-            existingSet.add(key);
+            const updateMemCreatedAtStmt = this.db.prepare(
+              "UPDATE platform_bot_memories SET created_at = ? WHERE memory_id = ?",
+            );
+            for (const [key, rows] of localRulesByKey.entries()) {
+              const desired = finalRules.get(key);
+              const keepRow = rows[0];
+              if (!desired || !keepRow) {
+                for (const row of rows) {
+                  deleteMemByIdStmt.run(row.memory_id);
+                }
+              } else {
+                for (let idx = 1; idx < rows.length; idx += 1) {
+                  const extraRow = rows[idx];
+                  if (extraRow) {
+                    deleteMemByIdStmt.run(extraRow.memory_id);
+                  }
+                }
+                if (
+                  compareTimestamps(desired.created_at, keepRow.created_at) > 0
+                ) {
+                  updateMemCreatedAtStmt.run(desired.created_at, keepRow.memory_id);
+                }
+              }
+            }
+            for (const [key, desired] of finalRules.entries()) {
+              if (!localRulesByKey.has(key)) {
+                insertMemStmt.run(
+                  `mem_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+                  existing.actor_id,
+                  actorId,
+                  desired.rule_kind,
+                  desired.rule_text,
+                  desired.created_at,
+                );
+              }
+            }
+          }
+
+          if (tombstonesChanged || rulesChanged) {
+            for (const [key, tomb] of mergedTombs.entries()) {
+              upsertRuleTombStmt.run(
+                actorId,
+                handleKey,
+                key,
+                tomb.rule_kind,
+                tomb.rule_text,
+                tomb.deleted_at,
+              );
+            }
+            // Restore exact winning scalar updated_at after memory triggers ran
+            this.db
+              .prepare(
+                "UPDATE platform_actors SET updated_at = ? WHERE actor_id = ?",
+              )
+              .run(nextScalarUpdatedAt, existing.actor_id);
+          }
+
+          if (scalarMutated || rulesChanged || tombstonesChanged) {
             botMutated = true;
           }
         }
@@ -3415,6 +6106,25 @@ export class CloudSyncService {
                   created_at: m.created_at,
                 }),
               );
+            const tombRows = selectRuleTombsStmt.all(
+              actorId,
+              persistedBot.handle.toLowerCase(),
+            ) as unknown as RuleTombstoneSyncRow[];
+            const deletedMemItems = normalizeDeletedMemoryRulesForSync(
+              tombRows
+                .filter((r) =>
+                  VALID_MEMORY_RULE_KINDS.has(
+                    r.rule_kind as SyncBotMemoryRuleKind,
+                  ),
+                )
+                .map((r) =>
+                  Object.freeze({
+                    rule_kind: r.rule_kind as SyncBotMemoryRuleKind,
+                    rule_text: r.rule_text,
+                    deleted_at: r.deleted_at,
+                  }),
+                ),
+            );
             let effectiveUpdatedAt = persistedBot.updated_at;
             for (const r of memItems) {
               if (compareTimestamps(r.created_at, effectiveUpdatedAt) > 0) {
@@ -3431,14 +6141,25 @@ export class CloudSyncService {
               system_prompt: persistedBot.system_prompt,
               ask_questions: persistedBot.bot_ask_questions,
               reject_rules: persistedBot.bot_reject_rules,
+              slash_commands: parseSlashCommandsJson(
+                persistedBot.slash_commands_json,
+              ),
+              template_id: persistedBot.bot_template_id ?? null,
               memory_rules: Object.freeze(memItems),
+              deleted_memory_rules: deletedMemItems,
               updated_at: effectiveUpdatedAt,
             });
+            const persistedHash = computeCustomBotEntityHash(persistedItem);
+            const incomingHash = computeCustomBotEntityHash(bot);
+            const matchesIncomingExactly =
+              persistedHash === incomingHash &&
+              effectiveUpdatedAt === bot.updated_at;
             recordAppliedEntity(
               "custom_bot",
-              persistedBot.handle,
-              computeCustomBotEntityHash(persistedItem),
+              persistedBot.handle.toLowerCase(),
+              persistedHash,
               effectiveUpdatedAt,
+              matchesIncomingExactly,
             );
           }
           appliedCount += 1;
@@ -3583,6 +6304,9 @@ export class CloudSyncService {
               steward_rules_zh: createdRow.steward_rules_zh,
               mineral_tone: mineralTone,
               geo_city: createdRow.geo_city,
+              domain_tags: normalizeDomainTags(
+                safeJsonParse<string[]>(createdRow.domain_tags_json, []),
+              ),
               joined: true,
               updated_at: effectiveUpdatedAt,
             });
@@ -3612,12 +6336,23 @@ export class CloudSyncService {
         }
 
         if (existing.creator_actor_id === actorId) {
+          const existingTags = normalizeDomainTags(
+            safeJsonParse<string[]>(existing.domain_tags_json, []),
+          );
+          const nextTags =
+            circle.domain_tags !== undefined
+              ? normalizeDomainTags(circle.domain_tags)
+              : existingTags;
+          const tagsDiffer =
+            existingTags.length !== nextTags.length ||
+            existingTags.some((tag, idx) => tag !== nextTags[idx]);
           const differs =
             existing.title !== circle.title ||
             existing.manifesto !== circle.manifesto ||
             existing.steward_rules_zh !== circle.steward_rules_zh ||
             existing.mineral_tone !== circle.mineral_tone ||
-            (existing.geo_city ?? null) !== (circle.geo_city ?? null);
+            (existing.geo_city ?? null) !== (circle.geo_city ?? null) ||
+            tagsDiffer;
           const existingCircleHash = sha256Hex(
             canonicalJson({
               title: existing.title,
@@ -3625,6 +6360,7 @@ export class CloudSyncService {
               steward_rules_zh: existing.steward_rules_zh,
               mineral_tone: existing.mineral_tone,
               geo_city: existing.geo_city ?? null,
+              domain_tags: existingTags,
             }),
           );
           const incomingCircleHash = sha256Hex(
@@ -3634,6 +6370,7 @@ export class CloudSyncService {
               steward_rules_zh: circle.steward_rules_zh,
               mineral_tone: circle.mineral_tone,
               geo_city: circle.geo_city ?? null,
+              domain_tags: nextTags,
             }),
           );
           if (
@@ -3649,7 +6386,7 @@ export class CloudSyncService {
               .prepare(
                 `UPDATE dist_circles
                  SET title = ?, manifesto = ?, steward_rules_zh = ?,
-                     mineral_tone = ?, geo_city = ?, updated_at = ?
+                     mineral_tone = ?, geo_city = ?, domain_tags_json = ?, updated_at = ?
                  WHERE circle_id = ?`,
               )
               .run(
@@ -3658,6 +6395,7 @@ export class CloudSyncService {
                 circle.steward_rules_zh,
                 circle.mineral_tone,
                 circle.geo_city,
+                JSON.stringify(nextTags),
                 circle.updated_at,
                 existing.circle_id,
               );
@@ -3703,6 +6441,9 @@ export class CloudSyncService {
               steward_rules_zh: persistedRow.steward_rules_zh,
               mineral_tone: mineralTone,
               geo_city: persistedRow.geo_city,
+              domain_tags: normalizeDomainTags(
+                safeJsonParse<string[]>(persistedRow.domain_tags_json, []),
+              ),
               joined: true,
               updated_at: effectiveUpdatedAt,
             });
@@ -3717,121 +6458,535 @@ export class CloudSyncService {
         }
       }
 
-      // 4. Deliverable Workspace Tasks (LWW on revision then numeric updated_at)
-      const reloadTaskAndRecordSeq = (taskId: string): void => {
+      // 3.5. Bookmarked Posts Hydration (applied BEFORE Bookmarks so bookmarked own/local
+      //      posts resolve immediately on Peer B instead of waiting in deferred bookmarks!)
+      if ((bundle.bookmarked_posts?.length ?? 0) > 0) {
+        const localActor = this.requireActorRow(actorId);
+        const postExistsStmt = this.db.prepare(
+          "SELECT 1 FROM social_posts WHERE post_id = ?",
+        );
+        const actorByHandleStmt = this.db.prepare(
+          "SELECT actor_id FROM platform_actors WHERE LOWER(handle) = LOWER(?)",
+        );
+        const insertBookmarkedPostStmt = this.db.prepare(
+          `INSERT OR IGNORE INTO social_posts (
+             post_id, author_actor_id, channel_thread_id, post_category, title, body,
+             tags_json, artifact_json, source_task_id, forward_count,
+             screening_enabled, screening_bot_actor_id, screening_goal,
+             screening_questions, screening_reject_rules,
+             created_at, updated_at
+           ) VALUES (?, ?, NULL, 'general', ?, ?, ?, NULL, NULL, 0, 0, NULL, '', '', '', ?, ?)`,
+        );
+        const findCircleStmt = this.db.prepare(
+          "SELECT circle_id FROM dist_circles WHERE circle_id = ? OR LOWER(slug) = LOWER(?)",
+        );
+        const hasEnrichTable =
+          this.db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dist_post_enrichments'",
+            )
+            .get() !== undefined;
+        const insertEnrichStmt = hasEnrichTable
+          ? this.db.prepare(
+              `INSERT OR IGNORE INTO dist_post_enrichments (
+                 post_id, author_actor_id, primary_circle_id,
+                 last_active_at_ms, created_at_ms, updated_at_ms
+               ) VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+          : null;
+
+        for (const bp of bundle.bookmarked_posts ?? []) {
+          if (postExistsStmt.get(bp.post_id)) {
+            continue;
+          }
+          let targetAuthorActorId: string | null = null;
+          if (
+            bp.is_own_post === true ||
+            bp.author_handle.toLowerCase() === localActor.handle.toLowerCase()
+          ) {
+            targetAuthorActorId = actorId;
+          } else {
+            const matchedAuthor = actorByHandleStmt.get(bp.author_handle) as
+              | { readonly actor_id: string }
+              | undefined;
+            if (matchedAuthor) {
+              targetAuthorActorId = matchedAuthor.actor_id;
+            }
+          }
+          if (!targetAuthorActorId) {
+            continue;
+          }
+          const createdAt = toCanonicalIso(bp.created_at);
+          const updatedAt = toCanonicalIso(bp.updated_at);
+          const insertRes = insertBookmarkedPostStmt.run(
+            bp.post_id,
+            targetAuthorActorId,
+            bp.title,
+            bp.body,
+            JSON.stringify(normalizeDomainTags(bp.tags)),
+            createdAt,
+            updatedAt,
+          );
+          if (Number(insertRes.changes) > 0) {
+            if (bp.circle_id && insertEnrichStmt) {
+              const matchedCircle = findCircleStmt.get(
+                bp.circle_id,
+                bp.circle_id,
+              ) as { readonly circle_id: string } | undefined;
+              if (matchedCircle) {
+                const createdMs = Math.max(0, parseTimestampMs(createdAt) || Date.now());
+                const updatedMs = Math.max(createdMs, parseTimestampMs(updatedAt) || createdMs);
+                insertEnrichStmt.run(
+                  bp.post_id,
+                  targetAuthorActorId,
+                  matchedCircle.circle_id,
+                  updatedMs,
+                  createdMs,
+                  updatedMs,
+                );
+              }
+            }
+            recordAppliedEntity(
+              "bookmarked_post",
+              bp.post_id,
+              computeBookmarkedPostEntityHash(bp),
+              updatedAt,
+            );
+            appliedCount += 1;
+          }
+        }
+      }
+
+      // 4. Deliverable Workspace Tasks (tombstones, deterministic equal-version tie-breaker,
+      //    full revision_history & last_annotations sync, explicit selected_variant_id: null,
+      //    and clean per-(task_id, revision) workspace_artifacts persistence)
+      const deleteArtifactsByRevStmt = this.db.prepare(
+        "DELETE FROM workspace_artifacts WHERE task_id = ? AND revision = ?",
+      );
+      const insertArtStmt = this.db.prepare(
+        `INSERT INTO workspace_artifacts (
+           artifact_id, task_id, revision, filename, language, content, unified_diff,
+           summary, change_kind, base_sha256, next_sha256, base_content, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)`,
+      );
+
+      interface PreparedArtifactRow {
+        readonly artifact_id: string;
+        readonly task_id: string;
+        readonly revision: number;
+        readonly filename: string;
+        readonly language: string;
+        readonly content: string;
+        readonly unified_diff: string | null;
+        readonly summary: string;
+        readonly created_at: string;
+      }
+
+      const prepareTaskPersistencePlan = (
+        task: SyncTaskItem,
+        currentMeta: Record<string, unknown>,
+        isInsert: boolean,
+      ): {
+        readonly nextMeta: Record<string, unknown>;
+        readonly revisionsToReplace: readonly number[];
+        readonly rowsToInsertByRev: Map<number, readonly PreparedArtifactRow[]>;
+      } => {
+        const nextMeta: Record<string, unknown> = { ...currentMeta };
+
+        if (isInsert) {
+          nextMeta["collab_execution_mode"] =
+            task.collab_execution_mode ?? "single";
+          if (task.variant_candidates && task.variant_candidates.length > 0) {
+            nextMeta["variant_candidates"] = task.variant_candidates;
+          }
+          if (task.selected_variant_id !== undefined) {
+            nextMeta["selected_variant_id"] = task.selected_variant_id;
+          }
+        } else {
+          if (task.collab_execution_mode !== undefined) {
+            nextMeta["collab_execution_mode"] = task.collab_execution_mode;
+          }
+          if (task.variant_candidates !== undefined) {
+            if (task.variant_candidates.length > 0) {
+              nextMeta["variant_candidates"] = task.variant_candidates;
+            } else {
+              delete nextMeta["variant_candidates"];
+            }
+          }
+          // Preserve explicit `selected_variant_id: null` (NEVER delete when `null` is sent!)
+          if (task.selected_variant_id !== undefined) {
+            nextMeta["selected_variant_id"] = task.selected_variant_id;
+          }
+        }
+
+        const emptyRevs = new Set<number>(
+          Array.isArray(currentMeta["sync_empty_artifacts_revisions"])
+            ? (currentMeta["sync_empty_artifacts_revisions"] as unknown[]).filter(
+                (r): r is number =>
+                  typeof r === "number" && Number.isInteger(r) && r >= 1,
+              )
+            : [],
+        );
+
+        const artifactsByRev = new Map<
+          number,
+          Map<string, { readonly art: SyncTaskArtifactItem; readonly createdAt: string }>
+        >();
+        const revisionsToReplace = new Set<number>();
+
+        // 1. Collect per-revision snapshots from incoming revision_history
+        const historySnapshotByRev = new Map<number, Record<string, unknown>>();
+        if (Array.isArray(currentMeta["revision_history"])) {
+          for (const rawSnap of currentMeta["revision_history"] as unknown[]) {
+            if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
+              continue;
+            }
+            const s = rawSnap as Record<string, unknown>;
+            const snapRev = s["revision"];
+            if (
+              typeof snapRev === "number" &&
+              Number.isInteger(snapRev) &&
+              snapRev >= 1 &&
+              Array.isArray(s["artifacts"])
+            ) {
+              historySnapshotByRev.set(snapRev, { ...s });
+            }
+          }
+        }
+
+        const incomingHistoryRevSet = new Set<number>();
+        if (task.revision_history !== undefined) {
+          for (const snap of task.revision_history) {
+            incomingHistoryRevSet.add(snap.revision);
+            revisionsToReplace.add(snap.revision);
+            const revMap = new Map<
+              string,
+              { readonly art: SyncTaskArtifactItem; readonly createdAt: string }
+            >();
+            for (const art of normalizeTaskArtifactsForSync(
+              snap.artifacts,
+              snap.revision,
+              snap.revision,
+            )) {
+              revMap.set(art.filename, {
+                art: Object.freeze({ ...art, revision: snap.revision }),
+                createdAt: snap.updated_at,
+              });
+            }
+            artifactsByRev.set(snap.revision, revMap);
+            if (revMap.size === 0) {
+              emptyRevs.add(snap.revision);
+            } else {
+              emptyRevs.delete(snap.revision);
+            }
+            historySnapshotByRev.set(snap.revision, {
+              revision: snap.revision,
+              summary: snap.summary,
+              artifacts: [], // filled below with hydrated artifact_ids
+              ...(snap.variant_candidates && snap.variant_candidates.length > 0
+                ? { variant_candidates: snap.variant_candidates }
+                : {}),
+              updated_at: snap.updated_at,
+            });
+          }
+        }
+
+        // 2. Collect current `task.artifacts` per effective revision, deduplicated by `(revision, filename)`
+        revisionsToReplace.add(task.revision);
+        if (task.artifacts.length === 0) {
+          artifactsByRev.set(task.revision, new Map());
+          emptyRevs.add(task.revision);
+          const existingCurrSnap = historySnapshotByRev.get(task.revision);
+          if (existingCurrSnap) {
+            historySnapshotByRev.set(task.revision, {
+              ...existingCurrSnap,
+              summary: task.summary,
+              artifacts: [],
+              updated_at: task.updated_at,
+            });
+          }
+        } else {
+          const normalizedCurrentArts = normalizeTaskArtifactsForSync(
+            task.artifacts,
+            task.revision,
+            task.revision,
+          );
+          const currentArtsGrouped = new Map<number, SyncTaskArtifactItem[]>();
+          for (const art of normalizedCurrentArts) {
+            const effRev =
+              typeof art.revision === "number" &&
+              Number.isInteger(art.revision) &&
+              art.revision >= 1 &&
+              art.revision <= task.revision
+                ? art.revision
+                : task.revision;
+            let list = currentArtsGrouped.get(effRev);
+            if (!list) {
+              list = [];
+              currentArtsGrouped.set(effRev, list);
+            }
+            list.push(Object.freeze({ ...art, revision: effRev }));
+          }
+          for (const [effRev, list] of currentArtsGrouped.entries()) {
+            revisionsToReplace.add(effRev);
+            emptyRevs.delete(effRev);
+            if (effRev === task.revision || !incomingHistoryRevSet.has(effRev)) {
+              const revMap = new Map<
+                string,
+                { readonly art: SyncTaskArtifactItem; readonly createdAt: string }
+              >();
+              for (const art of list) {
+                revMap.set(art.filename, { art, createdAt: task.updated_at });
+              }
+              artifactsByRev.set(effRev, revMap);
+            } else {
+              const existingMap =
+                artifactsByRev.get(effRev) ??
+                new Map<
+                  string,
+                  { readonly art: SyncTaskArtifactItem; readonly createdAt: string }
+                >();
+              for (const art of list) {
+                existingMap.set(art.filename, {
+                  art,
+                  createdAt: task.updated_at,
+                });
+              }
+              artifactsByRev.set(effRev, existingMap);
+            }
+          }
+        }
+
+        // 3. Pre-generate PreparedArtifactRow objects with deterministic deduplication per (task_id, rev)
+        const rowsToInsertByRev = new Map<number, readonly PreparedArtifactRow[]>();
+        for (const rev of revisionsToReplace) {
+          const revMap = artifactsByRev.get(rev);
+          const rows: PreparedArtifactRow[] = [];
+          if (revMap) {
+            for (const entry of revMap.values()) {
+              rows.push(
+                Object.freeze({
+                  artifact_id: `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+                  task_id: task.task_id,
+                  revision: rev,
+                  filename: entry.art.filename,
+                  language: entry.art.language,
+                  content: entry.art.content,
+                  unified_diff: entry.art.unified_diff,
+                  summary: entry.art.summary,
+                  created_at: entry.createdAt,
+                }),
+              );
+            }
+          }
+          rowsToInsertByRev.set(rev, Object.freeze(rows));
+
+          // Hydrate matching revision_history snapshot with the exact prepared artifact rows
+          const snapObj = historySnapshotByRev.get(rev);
+          if (
+            snapObj &&
+            (incomingHistoryRevSet.has(rev) || rev === task.revision)
+          ) {
+            historySnapshotByRev.set(rev, {
+              ...snapObj,
+              ...(rev === task.revision && !incomingHistoryRevSet.has(rev)
+                ? { summary: task.summary, updated_at: task.updated_at }
+                : {}),
+              artifacts: rows.map((r) => ({
+                artifact_id: r.artifact_id,
+                task_id: r.task_id,
+                revision: r.revision,
+                filename: r.filename,
+                language: r.language,
+                content: r.content,
+                unified_diff: r.unified_diff,
+                summary: r.summary,
+                change_kind: null,
+                base_sha256: null,
+                next_sha256: null,
+                base_content: null,
+                created_at: r.created_at,
+              })),
+            });
+          }
+        }
+
+        if (historySnapshotByRev.size > 0) {
+          const sortedHistory = Array.from(historySnapshotByRev.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([, snap]) => snap);
+          nextMeta["revision_history"] = sortedHistory;
+        }
+
+        if (task.last_annotations !== undefined) {
+          nextMeta["last_annotations"] = [...task.last_annotations];
+          nextMeta["_sync_last_annotations_rev"] = task.revision;
+        }
+
+        if (emptyRevs.size > 0) {
+          nextMeta["sync_empty_artifacts_revisions"] = Array.from(
+            emptyRevs,
+          ).sort((a, b) => a - b);
+        } else {
+          delete nextMeta["sync_empty_artifacts_revisions"];
+        }
+
+        return {
+          nextMeta,
+          revisionsToReplace: Array.from(revisionsToReplace).sort(
+            (a, b) => a - b,
+          ),
+          rowsToInsertByRev,
+        };
+      };
+
+      const executeTaskArtifactPlan = (
+        taskId: string,
+        revisionsToReplace: readonly number[],
+        rowsToInsertByRev: Map<number, readonly PreparedArtifactRow[]>,
+      ): void => {
+        for (const rev of revisionsToReplace) {
+          deleteArtifactsByRevStmt.run(taskId, rev);
+          const rows = rowsToInsertByRev.get(rev) ?? [];
+          for (const row of rows) {
+            insertArtStmt.run(
+              row.artifact_id,
+              row.task_id,
+              row.revision,
+              row.filename,
+              row.language,
+              row.content,
+              row.unified_diff,
+              row.summary,
+              row.created_at,
+            );
+          }
+        }
+      };
+
+      const reloadTaskAndRecordSeq = (
+        taskId: string,
+        incomingTask: SyncTaskItem,
+      ): void => {
         const persisted = this.db
           .prepare(
             `SELECT task_id, title, goal, requested_by_actor_id, assigned_bot_actor_id,
-                    status, revision, summary, deliverable_meta_json, created_at, updated_at
+                    status, revision, summary, last_annotations_json,
+                    deliverable_meta_json, created_at, updated_at
              FROM workspace_tasks WHERE task_id = ?`,
           )
           .get(taskId) as unknown as TaskSyncRow | undefined;
         if (!persisted) return;
-        const rev =
-          typeof persisted.revision === "number" && persisted.revision >= 1
-            ? persisted.revision
-            : 1;
-        let artRows = this.db
-          .prepare(
-            `SELECT filename, language, content, unified_diff, summary, revision
-             FROM workspace_artifacts
-             WHERE task_id = ? AND revision = ?
-             ORDER BY created_at ASC`,
-          )
-          .all(persisted.task_id, rev) as unknown as TaskArtifactSyncRow[];
-        if (artRows.length === 0) {
-          const latest = this.db
-            .prepare(
-              "SELECT MAX(revision) AS max_rev FROM workspace_artifacts WHERE task_id = ?",
-            )
-            .get(persisted.task_id) as
-            | { readonly max_rev: number | null }
-            | undefined;
-          if (latest?.max_rev !== null && latest?.max_rev !== undefined) {
-            artRows = this.db
-              .prepare(
-                `SELECT filename, language, content, unified_diff, summary, revision
-                 FROM workspace_artifacts
-                 WHERE task_id = ? AND revision = ?
-                 ORDER BY created_at ASC`,
-              )
-              .all(
-                persisted.task_id,
-                latest.max_rev,
-              ) as unknown as TaskArtifactSyncRow[];
-          }
-        }
-        const meta = safeJsonParse<{
-          readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
-          readonly selected_variant_id?: string | null;
-        }>(persisted.deliverable_meta_json, {});
-        const variantCandidates: SyncTaskVariantCandidateItem[] = Array.isArray(
-          meta.variant_candidates,
-        )
-          ? meta.variant_candidates.map((v) =>
-              Object.freeze({
-                variant_id: v.variant_id,
-                label: v.label,
-                author_bot_handle: v.author_bot_handle,
-                author_display_name: v.author_display_name,
-                summary: v.summary,
-                filename: v.filename,
-                language: v.language,
-                content: v.content,
-              }),
-            )
-          : [];
-        const selectedVariantId =
-          typeof meta.selected_variant_id === "string" &&
-          meta.selected_variant_id.trim().length > 0
-            ? meta.selected_variant_id.trim()
-            : null;
-        const status: SyncWorkspaceTaskStatus = VALID_TASK_STATUSES.has(
-          persisted.status as SyncWorkspaceTaskStatus,
-        )
-          ? (persisted.status as SyncWorkspaceTaskStatus)
-          : "delivered";
-        const persistedItem: SyncTaskItem = Object.freeze({
-          task_id: persisted.task_id,
-          title: persisted.title,
-          goal: persisted.goal,
-          status,
-          revision: rev,
-          summary: persisted.summary,
-          assigned_bot_handle: null,
-          artifacts: Object.freeze(
-            artRows.map((a) =>
-              Object.freeze({
-                filename: a.filename,
-                language: a.language,
-                content: a.content,
-                unified_diff: a.unified_diff,
-                summary: a.summary,
-                revision: a.revision,
-              }),
-            ),
-          ),
-          variant_candidates: Object.freeze(variantCandidates),
-          selected_variant_id: selectedVariantId,
-          created_at: persisted.created_at,
-          updated_at: persisted.updated_at,
-        });
+        const exported = this.readTaskExportState(persisted);
+        const persistedHash = computeTaskEntityHash(exported.item);
+        const incomingHash = computeTaskEntityHash(incomingTask);
+        const matchesIncomingExactly =
+          persistedHash === incomingHash &&
+          persisted.updated_at === incomingTask.updated_at;
         recordAppliedEntity(
           "task",
           persisted.task_id,
-          computeTaskEntityHash(persistedItem),
+          persistedHash,
           persisted.updated_at,
+          matchesIncomingExactly,
         );
       };
 
       for (const task of bundle.tasks) {
+        const existingTombstone = findTombstoneStmt.get(
+          actorId,
+          "workspace_task",
+          task.task_id,
+        ) as unknown as SyncTombstoneRow | undefined;
         const existing = this.db
           .prepare(
             `SELECT task_id, title, goal, requested_by_actor_id, assigned_bot_actor_id,
-                    status, revision, summary, deliverable_meta_json, created_at, updated_at
+                    status, revision, summary, last_annotations_json,
+                    deliverable_meta_json, created_at, updated_at
              FROM workspace_tasks WHERE task_id = ?`,
           )
           .get(task.task_id) as unknown as TaskSyncRow | undefined;
+
+        if (isTaskTombstoneItem(task)) {
+          const incomingDeletedAt = task.deleted_at ?? task.updated_at;
+          const payloadJson = JSON.stringify({
+            title: existing?.title ?? task.title,
+            goal: existing?.goal ?? task.goal,
+            revision: existing?.revision ?? task.revision,
+            created_at:
+              existing?.created_at ?? task.created_at ?? incomingDeletedAt,
+          });
+          const tombstoneItem: SyncTaskItem = Object.freeze({
+            task_id: task.task_id,
+            title: existing?.title ?? task.title,
+            goal: existing?.goal ?? task.goal,
+            status: "stopped",
+            revision: existing?.revision ?? task.revision,
+            summary: "",
+            assigned_bot_handle: null,
+            artifacts: Object.freeze([]),
+            created_at:
+              existing?.created_at ?? task.created_at ?? incomingDeletedAt,
+            updated_at: incomingDeletedAt,
+            deleted: true,
+            deleted_at: incomingDeletedAt,
+          });
+          const tombstoneHash = computeTaskEntityHash(tombstoneItem);
+
+          if (existing) {
+            if (existing.requested_by_actor_id !== actorId) {
+              continue;
+            }
+            if (compareTimestamps(incomingDeletedAt, existing.updated_at) < 0) {
+              continue;
+            }
+            this.db
+              .prepare("DELETE FROM workspace_artifacts WHERE task_id = ?")
+              .run(task.task_id);
+            this.db
+              .prepare("DELETE FROM workspace_task_reviews WHERE task_id = ?")
+              .run(task.task_id);
+            this.db
+              .prepare("DELETE FROM workspace_tasks WHERE task_id = ?")
+              .run(task.task_id);
+            recordAppliedTombstone(
+              "workspace_task",
+              task.task_id,
+              incomingDeletedAt,
+              payloadJson,
+              tombstoneHash,
+              "task",
+            );
+            appliedCount += 1;
+          } else if (
+            !existingTombstone ||
+            compareTimestamps(incomingDeletedAt, existingTombstone.deleted_at) >
+              0
+          ) {
+            recordAppliedTombstone(
+              "workspace_task",
+              task.task_id,
+              incomingDeletedAt,
+              payloadJson,
+              tombstoneHash,
+              "task",
+            );
+            appliedCount += 1;
+          }
+          continue;
+        }
+
+        // Prevent stale pre-delete cached bundles from resurrecting deleted tasks
+        if (
+          existingTombstone &&
+          compareTimestamps(task.updated_at, existingTombstone.deleted_at) <= 0
+        ) {
+          continue;
+        }
+
+        if (existingTombstone) {
+          deleteTombstoneStmt.run(actorId, "workspace_task", task.task_id);
+        }
 
         if (!existing) {
           const botActorId = this.resolveTaskBotActorId(
@@ -3840,14 +6995,10 @@ export class CloudSyncService {
           );
           const createdAt = task.created_at ?? task.updated_at;
           const statusLabel = TASK_STATUS_LABELS[task.status];
-          const deliverableMeta = {
-            ...(task.variant_candidates.length > 0
-              ? { variant_candidates: task.variant_candidates }
-              : {}),
-            ...(task.selected_variant_id !== null
-              ? { selected_variant_id: task.selected_variant_id }
-              : {}),
-          };
+          const plan = prepareTaskPersistencePlan(task, {}, true);
+          const lastAnnotationsJson = JSON.stringify(
+            task.last_annotations ?? [],
+          );
           this.db
             .prepare(
               `INSERT INTO workspace_tasks (
@@ -3855,8 +7006,9 @@ export class CloudSyncService {
                  requested_by_actor_id, assigned_bot_actor_id, permission_profile,
                  status, status_label_zh, revision, source_project_dir, apply_status,
                  summary, needs_user_decision, pending_decision_summary, logs_json,
-                 deliverable_meta_json, published_post_id, created_at, updated_at
-               ) VALUES (?, NULL, NULL, ?, ?, ?, ?, 'managed_workspace', ?, ?, ?, NULL, 'not_applicable', ?, ?, NULL, '[]', ?, NULL, ?, ?)`,
+                 last_annotations_json, deliverable_meta_json, published_post_id,
+                 created_at, updated_at
+               ) VALUES (?, NULL, NULL, ?, ?, ?, ?, 'managed_workspace', ?, ?, ?, NULL, 'not_applicable', ?, ?, NULL, '[]', ?, ?, NULL, ?, ?)`,
             )
             .run(
               task.task_id,
@@ -3869,32 +7021,19 @@ export class CloudSyncService {
               task.revision,
               task.summary,
               task.status === "waiting_approval" ? 1 : 0,
-              JSON.stringify(deliverableMeta),
+              lastAnnotationsJson,
+              JSON.stringify(plan.nextMeta),
               createdAt,
               task.updated_at,
             );
 
-          const insertArt = this.db.prepare(
-            `INSERT INTO workspace_artifacts (
-               artifact_id, task_id, revision, filename, language, content, unified_diff,
-               summary, change_kind, base_sha256, next_sha256, base_content, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)`,
+          executeTaskArtifactPlan(
+            task.task_id,
+            plan.revisionsToReplace,
+            plan.rowsToInsertByRev,
           );
-          for (const art of task.artifacts) {
-            insertArt.run(
-              `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
-              task.task_id,
-              art.revision ?? task.revision,
-              art.filename,
-              art.language,
-              art.content,
-              art.unified_diff,
-              art.summary,
-              task.updated_at,
-            );
-          }
 
-          reloadTaskAndRecordSeq(task.task_id);
+          reloadTaskAndRecordSeq(task.task_id, task);
           appliedCount += 1;
           continue;
         }
@@ -3903,10 +7042,85 @@ export class CloudSyncService {
           continue;
         }
 
-        const incomingNewer =
-          task.revision > existing.revision ||
-          (task.revision === existing.revision &&
-            compareTimestamps(task.updated_at, existing.updated_at) > 0);
+        let incomingNewer = task.revision > existing.revision;
+        if (!incomingNewer && task.revision === existing.revision) {
+          const existingState = this.readTaskExportState(existing);
+          const existingStatus: SyncWorkspaceTaskStatus =
+            VALID_TASK_STATUSES.has(existing.status as SyncWorkspaceTaskStatus)
+              ? (existing.status as SyncWorkspaceTaskStatus)
+              : "delivered";
+          const existingTaskHash = computeTaskTieBreakerHash({
+            title: existing.title,
+            goal: existing.goal,
+            status: existingStatus,
+            revision: existing.revision,
+            summary: existing.summary,
+            assigned_bot_handle: existingState.assignedBotHandle,
+            collab_execution_mode: existingState.collabExecutionMode,
+            selected_variant_id: existingState.selectedVariantId,
+            artifacts: existingState.artifacts,
+            variant_candidates: existingState.variantCandidates,
+          });
+          const incomingTaskHash = computeTaskTieBreakerHash({
+            title: task.title,
+            goal: task.goal,
+            status: task.status,
+            revision: task.revision,
+            summary: task.summary,
+            assigned_bot_handle:
+              task.assigned_bot_handle !== undefined
+                ? task.assigned_bot_handle
+                : existingState.assignedBotHandle,
+            collab_execution_mode:
+              task.collab_execution_mode ?? existingState.collabExecutionMode,
+            selected_variant_id:
+              task.selected_variant_id !== undefined
+                ? task.selected_variant_id
+                : existingState.selectedVariantId,
+            artifacts: task.artifacts,
+            variant_candidates:
+              task.variant_candidates !== undefined
+                ? task.variant_candidates
+                : existingState.variantCandidates,
+          });
+          let tieCmp = compareTimestamps(
+            task.updated_at,
+            existing.updated_at,
+            incomingTaskHash,
+            existingTaskHash,
+          );
+          if (
+            tieCmp === 0 &&
+            (task.revision_history !== undefined ||
+              task.last_annotations !== undefined)
+          ) {
+            const existingExtraHash = sha256Hex(
+              canonicalJson({
+                revision_history: existingState.revisionHistory,
+                last_annotations: existingState.lastAnnotations,
+              }),
+            );
+            const incomingExtraHash = sha256Hex(
+              canonicalJson({
+                revision_history:
+                  task.revision_history !== undefined
+                    ? task.revision_history
+                    : existingState.revisionHistory,
+                last_annotations:
+                  task.last_annotations !== undefined
+                    ? task.last_annotations
+                    : existingState.lastAnnotations,
+              }),
+            );
+            tieCmp = compareTimestamps(
+              task.updated_at,
+              existing.updated_at,
+              incomingExtraHash,
+              existingExtraHash,
+            );
+          }
+          incomingNewer = tieCmp > 0;
+        }
         if (!incomingNewer) {
           continue;
         }
@@ -3915,66 +7129,55 @@ export class CloudSyncService {
           existing.deliverable_meta_json,
           {},
         );
-        const nextMeta: Record<string, unknown> = {
-          ...currentMeta,
-          ...(task.variant_candidates.length > 0
-            ? { variant_candidates: task.variant_candidates }
-            : {}),
-          ...(task.selected_variant_id !== null
-            ? { selected_variant_id: task.selected_variant_id }
-            : {}),
-        };
+        const plan = prepareTaskPersistencePlan(task, currentMeta, false);
+        const resolvedUpdateBotId =
+          task.assigned_bot_handle !== undefined &&
+          task.assigned_bot_handle !== null
+            ? this.resolveOptionalNamedTaskBotActorId(
+                actorId,
+                task.assigned_bot_handle,
+              )
+            : null;
+        const nextBotActorId =
+          resolvedUpdateBotId ?? existing.assigned_bot_actor_id;
         const statusLabel = TASK_STATUS_LABELS[task.status];
+        const nextLastAnnotationsJson =
+          task.last_annotations !== undefined
+            ? JSON.stringify(task.last_annotations)
+            : (existing.last_annotations_json ?? "[]");
 
         this.db
           .prepare(
             `UPDATE workspace_tasks
-             SET title = ?, goal = ?, status = ?, status_label_zh = ?,
+             SET title = ?, goal = ?, assigned_bot_actor_id = ?,
+                 status = ?, status_label_zh = ?,
                  revision = ?, summary = ?, needs_user_decision = ?,
+                 last_annotations_json = ?,
                  deliverable_meta_json = ?, updated_at = ?
              WHERE task_id = ?`,
           )
           .run(
             task.title,
             task.goal,
+            nextBotActorId,
             task.status,
             statusLabel,
             task.revision,
             task.summary,
             task.status === "waiting_approval" ? 1 : 0,
-            JSON.stringify(nextMeta),
+            nextLastAnnotationsJson,
+            JSON.stringify(plan.nextMeta),
             task.updated_at,
             task.task_id,
           );
 
-        if (task.artifacts.length > 0) {
-          this.db
-            .prepare(
-              "DELETE FROM workspace_artifacts WHERE task_id = ? AND revision = ?",
-            )
-            .run(task.task_id, task.revision);
-          const insertArt = this.db.prepare(
-            `INSERT INTO workspace_artifacts (
-               artifact_id, task_id, revision, filename, language, content, unified_diff,
-               summary, change_kind, base_sha256, next_sha256, base_content, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)`,
-          );
-          for (const art of task.artifacts) {
-            insertArt.run(
-              `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
-              task.task_id,
-              art.revision ?? task.revision,
-              art.filename,
-              art.language,
-              art.content,
-              art.unified_diff,
-              art.summary,
-              task.updated_at,
-            );
-          }
-        }
+        executeTaskArtifactPlan(
+          task.task_id,
+          plan.revisionsToReplace,
+          plan.rowsToInsertByRev,
+        );
 
-        reloadTaskAndRecordSeq(task.task_id);
+        reloadTaskAndRecordSeq(task.task_id, task);
         appliedCount += 1;
       }
 
@@ -4436,7 +7639,7 @@ export class CloudSyncService {
         }
       }
 
-      // 6. Bookmarks (with first-class tombstone & non-resurrection)
+      // 6. Bookmarks (with first-class tombstone, non-resurrection & deferred missing-post storage)
       for (const bm of bundle.bookmarks ?? []) {
         const existingTombstone = findTombstoneStmt.get(
           actorId,
@@ -4448,11 +7651,26 @@ export class CloudSyncService {
             "SELECT post_id, created_at FROM social_bookmarks WHERE post_id = ? AND actor_id = ?",
           )
           .get(bm.post_id, actorId) as unknown as BookmarkSyncRow | undefined;
+        const existingDeferred = this.db
+          .prepare(
+            `SELECT actor_id, post_id, created_at, updated_at
+             FROM platform_sync_deferred_bookmarks
+             WHERE actor_id = ? AND post_id = ?`,
+          )
+          .get(actorId, bm.post_id) as unknown as
+          | DeferredBookmarkSyncRow
+          | undefined;
 
         if (bm.deleted === true) {
-          const incomingDeletedAt = bm.deleted_at ?? bm.updated_at;
+          const incomingDeletedAt = toCanonicalIso(
+            bm.deleted_at ?? bm.updated_at,
+          );
           const payloadJson = JSON.stringify({
-            created_at: existingBm?.created_at ?? bm.created_at ?? incomingDeletedAt,
+            created_at:
+              existingBm?.created_at ??
+              existingDeferred?.created_at ??
+              bm.created_at ??
+              incomingDeletedAt,
           });
           const tombstoneItem: SyncBookmarkItem = Object.freeze({
             post_id: bm.post_id,
@@ -4471,6 +7689,33 @@ export class CloudSyncService {
                 "DELETE FROM social_bookmarks WHERE post_id = ? AND actor_id = ?",
               )
               .run(bm.post_id, actorId);
+            if (existingDeferred) {
+              this.db
+                .prepare(
+                  "DELETE FROM platform_sync_deferred_bookmarks WHERE actor_id = ? AND post_id = ?",
+                )
+                .run(actorId, bm.post_id);
+            }
+            recordAppliedTombstone(
+              "bookmark",
+              bm.post_id,
+              incomingDeletedAt,
+              payloadJson,
+              tombstoneHash,
+            );
+            appliedCount += 1;
+          } else if (existingDeferred) {
+            if (
+              compareTimestamps(incomingDeletedAt, existingDeferred.updated_at) <
+              0
+            ) {
+              continue;
+            }
+            this.db
+              .prepare(
+                "DELETE FROM platform_sync_deferred_bookmarks WHERE actor_id = ? AND post_id = ?",
+              )
+              .run(actorId, bm.post_id);
             recordAppliedTombstone(
               "bookmark",
               bm.post_id,
@@ -4507,13 +7752,51 @@ export class CloudSyncService {
           const postExists = this.db
             .prepare("SELECT 1 FROM social_posts WHERE post_id = ?")
             .get(bm.post_id);
+          const createdAt = toCanonicalIso(bm.created_at ?? bm.updated_at);
+          const updatedAt = toCanonicalIso(bm.updated_at);
           if (!postExists) {
+            if (
+              existingDeferred &&
+              compareTimestamps(updatedAt, existingDeferred.updated_at) <= 0
+            ) {
+              continue;
+            }
+            if (existingTombstone) {
+              deleteTombstoneStmt.run(actorId, "bookmark", bm.post_id);
+            }
+            this.db
+              .prepare(
+                `INSERT INTO platform_sync_deferred_bookmarks (
+                   actor_id, post_id, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(actor_id, post_id) DO UPDATE SET
+                   created_at = excluded.created_at,
+                   updated_at = excluded.updated_at`,
+              )
+              .run(actorId, bm.post_id, createdAt, updatedAt);
+            recordAppliedEntity(
+              "bookmark",
+              bm.post_id,
+              computeBookmarkEntityHash({
+                post_id: bm.post_id,
+                created_at: createdAt,
+                updated_at: updatedAt,
+              }),
+              updatedAt,
+            );
+            appliedCount += 1;
             continue;
           }
           if (existingTombstone) {
             deleteTombstoneStmt.run(actorId, "bookmark", bm.post_id);
           }
-          const createdAt = bm.created_at ?? bm.updated_at;
+          if (existingDeferred) {
+            this.db
+              .prepare(
+                "DELETE FROM platform_sync_deferred_bookmarks WHERE actor_id = ? AND post_id = ?",
+              )
+              .run(actorId, bm.post_id);
+          }
           this.db
             .prepare(
               `INSERT OR IGNORE INTO social_bookmarks (post_id, actor_id, created_at)
@@ -4531,6 +7814,143 @@ export class CloudSyncService {
             createdAt,
           );
           appliedCount += 1;
+        }
+      }
+
+      // 6.5. Content-Addressed Binary Uploads (SHA-256 & <= 2 MiB verified, atomic blob write)
+      if ((bundle.uploads?.length ?? 0) > 0) {
+        const findUploadStmt = this.db.prepare(
+          `SELECT upload_id, uploader_actor_id, storage_mode, blob_relpath, data_base64
+           FROM platform_uploads WHERE upload_id = ?`,
+        );
+        const checkThreadMemberStmt = this.db.prepare(
+          `SELECT 1 FROM im_threads t
+           JOIN im_members m ON m.thread_id = t.thread_id
+           WHERE t.thread_id = ? AND m.actor_id = ?`,
+        );
+        const insertUploadStmt = this.db.prepare(
+          `INSERT OR IGNORE INTO platform_uploads (
+             upload_id, uploader_actor_id, thread_id, filename, mime_type,
+             byte_length, sha256, is_image, text_excerpt, data_base64,
+             storage_mode, blob_relpath, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+
+        for (const upl of bundle.uploads ?? []) {
+          const decoded = Buffer.from(upl.content_base64, "base64");
+          if (
+            decoded.byteLength <= 0 ||
+            decoded.byteLength > MAX_SYNC_UPLOAD_BYTES ||
+            decoded.byteLength !== upl.byte_size
+          ) {
+            continue;
+          }
+          const actualSha = createHash("sha256").update(decoded).digest("hex");
+          if (actualSha !== upl.sha256.toLowerCase()) {
+            continue;
+          }
+
+          const existingUpload = findUploadStmt.get(upl.upload_id) as
+            | {
+                readonly upload_id: string;
+                readonly uploader_actor_id: string;
+                readonly storage_mode: string;
+                readonly blob_relpath: string | null;
+                readonly data_base64: string;
+              }
+            | undefined;
+
+          if (existingUpload) {
+            if (existingUpload.uploader_actor_id !== actorId) {
+              continue;
+            }
+            // Heal missing on-disk blob for an existing upload owned by this actor
+            if (
+              this.blobStoreDir !== null &&
+              existingUpload.storage_mode === "fs_sha256"
+            ) {
+              const targetRel =
+                existingUpload.blob_relpath ||
+                path.posix.join(
+                  "sha256",
+                  actualSha.slice(0, 2),
+                  actualSha.slice(2, 4),
+                  `${actualSha}.blob`,
+                );
+              const existingAbs = this.resolveSafeBlobAbsolutePath(targetRel);
+              if (!existingAbs || !fs.existsSync(existingAbs)) {
+                const healedRel = this.writeUploadBlobAtomically(
+                  actualSha,
+                  decoded,
+                );
+                if (existingUpload.blob_relpath !== healedRel) {
+                  this.db
+                    .prepare(
+                      "UPDATE platform_uploads SET blob_relpath = ? WHERE upload_id = ?",
+                    )
+                    .run(healedRel, upl.upload_id);
+                }
+                recordAppliedEntity(
+                  "upload",
+                  upl.upload_id,
+                  computeUploadEntityHash(upl),
+                  upl.created_at,
+                );
+                appliedCount += 1;
+              }
+            }
+            continue;
+          }
+
+          const mappedThreadId =
+            upl.thread_id && checkThreadMemberStmt.get(upl.thread_id, actorId)
+              ? upl.thread_id
+              : null;
+          const isImage = upl.mime_type.toLowerCase().startsWith("image/");
+          const textExcerpt =
+            !isImage && !isLikelyBinaryBufferForSync(decoded)
+              ? decoded
+                  .subarray(0, MAX_UPLOAD_TEXT_EXCERPT_BYTES)
+                  .toString("utf8")
+              : null;
+
+          let storageMode: "fs_sha256" | "inline_base64";
+          let blobRelpath: string | null = null;
+          let storedBase64: string;
+
+          if (this.blobStoreDir !== null) {
+            blobRelpath = this.writeUploadBlobAtomically(actualSha, decoded);
+            storageMode = "fs_sha256";
+            storedBase64 = "";
+          } else {
+            storageMode = "inline_base64";
+            storedBase64 = decoded.toString("base64");
+          }
+
+          const insertRes = insertUploadStmt.run(
+            upl.upload_id,
+            actorId,
+            mappedThreadId,
+            upl.filename,
+            upl.mime_type,
+            decoded.byteLength,
+            actualSha,
+            isImage ? 1 : 0,
+            textExcerpt,
+            storedBase64,
+            storageMode,
+            blobRelpath,
+            upl.created_at,
+          );
+          if (Number(insertRes.changes) > 0) {
+            recordAppliedEntity(
+              "upload",
+              upl.upload_id,
+              computeUploadEntityHash(upl),
+              upl.created_at,
+            );
+            appliedCount += 1;
+          }
         }
       }
 
@@ -4576,7 +7996,7 @@ export class CloudSyncService {
         );
         appliedCount += 1;
       }
-    });
+    }
 
     return { appliedCount, appliedEntityVersions };
   }
@@ -4611,54 +8031,73 @@ export class CloudSyncService {
     const { bundle: sanitizedBundle, requestDigest } =
       sanitizeIncomingBundleWithDigest(req.bundle);
 
-    const existingIdem = this.db
-      .prepare(
-        `SELECT * FROM platform_sync_idempotency
-         WHERE actor_id = ? AND idempotency_key = ?`,
-      )
-      .get(actorId, idempotencyKey) as unknown as SyncIdempotencyRow | undefined;
+    // Execute idempotency check, bundle mutations, and idempotency receipt INSERT
+    // atomically inside a single `BEGIN IMMEDIATE` SQLite transaction!
+    const result = this.runInTransaction((): SyncPushResponse => {
+      this.requireActorRow(actorId);
+      const existingIdem = this.db
+        .prepare(
+          `SELECT * FROM platform_sync_idempotency
+           WHERE actor_id = ? AND idempotency_key = ?`,
+        )
+        .get(actorId, idempotencyKey) as unknown as
+        | SyncIdempotencyRow
+        | undefined;
 
-    if (existingIdem) {
-      if (existingIdem.bundle_hash !== requestDigest) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.IDEMPOTENCY_PARAMETER_CONFLICT,
-          409,
-          `Sync idempotency_key "${idempotencyKey}" was already used with a different bundle payload.`,
-        );
+      if (existingIdem) {
+        if (existingIdem.bundle_hash !== requestDigest) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.IDEMPOTENCY_PARAMETER_CONFLICT,
+            409,
+            `Sync idempotency_key "${idempotencyKey}" was already used with a different bundle payload.`,
+          );
+        }
+        const actorMaxSeq = this.getActorMaxSeq(actorId);
+        return Object.freeze({
+          accepted: true,
+          applied_count: 0,
+          latest_seq: Math.max(actorMaxSeq, existingIdem.latest_seq),
+        });
       }
+
+      const { appliedCount } = this.applyBundleInCurrentTransaction(
+        actorId,
+        sanitizedBundle,
+      );
       const actorMaxSeq = this.getActorMaxSeq(actorId);
+
+      this.db
+        .prepare(
+          `INSERT INTO platform_sync_idempotency (
+             actor_id, idempotency_key, client_device_id, bundle_hash,
+             applied_count, latest_seq, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          actorId,
+          idempotencyKey,
+          clientDeviceId,
+          requestDigest,
+          appliedCount,
+          actorMaxSeq,
+          new Date().toISOString(),
+        );
+
       return Object.freeze({
         accepted: true,
-        applied_count: 0,
-        latest_seq: Math.max(actorMaxSeq, existingIdem.latest_seq),
+        applied_count: appliedCount,
+        latest_seq: actorMaxSeq,
+      });
+    });
+
+    if (result.applied_count > 0) {
+      this.notifySyncApplied(actorId, {
+        pulled: result.applied_count,
+        pushed: 0,
       });
     }
 
-    const { appliedCount } = this.applyBundleInternal(actorId, sanitizedBundle);
-    const actorMaxSeq = this.getActorMaxSeq(actorId);
-
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO platform_sync_idempotency (
-           actor_id, idempotency_key, client_device_id, bundle_hash,
-           applied_count, latest_seq, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        actorId,
-        idempotencyKey,
-        clientDeviceId,
-        requestDigest,
-        appliedCount,
-        actorMaxSeq,
-        new Date().toISOString(),
-      );
-
-    return Object.freeze({
-      accepted: true,
-      applied_count: appliedCount,
-      latest_seq: actorMaxSeq,
-    });
+    return result;
   }
 
   private persistUpstreamError(
@@ -4763,6 +8202,7 @@ export class CloudSyncService {
 
     const safeUpstreamUrl = assertSafeSyncUpstreamUrl(input.upstream_url ?? "", {
       allowLoopback: this.allowLoopbackSync,
+      allowPrivateNet: this.allowPrivateNetSync,
     });
 
     const explicitToken = input.remote_token?.trim() || null;
@@ -4772,6 +8212,7 @@ export class CloudSyncService {
 
     let remoteToken = "";
     let remoteHandle: string;
+    let remoteServerInstanceId: string | null;
 
     try {
       // 1. Pre-auth health probe: immediately block self-loop binding by server_instance_id
@@ -4892,6 +8333,11 @@ export class CloudSyncService {
           SELF_LOOP_ERROR_MESSAGE,
         );
       }
+      remoteServerInstanceId =
+        typeof statusResp.data.server_instance_id === "string" &&
+        statusResp.data.server_instance_id.trim().length > 0
+          ? statusResp.data.server_instance_id.trim()
+          : null;
     } catch (error) {
       this.persistUpstreamError(actorId, error, remoteToken || explicitToken);
       throw error;
@@ -4902,22 +8348,37 @@ export class CloudSyncService {
       .prepare("SELECT * FROM platform_sync_upstreams WHERE actor_id = ?")
       .get(actorId) as unknown as SyncUpstreamRow | undefined;
 
+    const tokenChanged =
+      existing !== undefined && existing.remote_token !== remoteToken;
+    const hadAuthExpiredError =
+      existing !== undefined &&
+      existing.last_error === REMOTE_AUTH_EXPIRED_ERROR_MESSAGE;
+    const sameInstance =
+      existing === undefined ||
+      existing.remote_server_instance_id === null ||
+      remoteServerInstanceId === null ||
+      existing.remote_server_instance_id === remoteServerInstanceId;
     const sameTarget =
       existing !== undefined &&
       existing.upstream_url === safeUpstreamUrl &&
-      existing.remote_handle === remoteHandle;
+      existing.remote_handle === remoteHandle &&
+      sameInstance &&
+      !tokenChanged &&
+      !hadAuthExpiredError;
 
     this.db
       .prepare(
         `INSERT INTO platform_sync_upstreams (
-           actor_id, upstream_url, remote_handle, remote_token, auto_sync,
+           actor_id, upstream_url, remote_handle, remote_token,
+           remote_server_instance_id, auto_sync,
            last_pulled_seq, last_pushed_seq, last_synced_at, last_error,
            created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
          ON CONFLICT(actor_id) DO UPDATE SET
            upstream_url = excluded.upstream_url,
            remote_handle = excluded.remote_handle,
            remote_token = excluded.remote_token,
+           remote_server_instance_id = excluded.remote_server_instance_id,
            auto_sync = excluded.auto_sync,
            last_pulled_seq = excluded.last_pulled_seq,
            last_pushed_seq = excluded.last_pushed_seq,
@@ -4930,6 +8391,7 @@ export class CloudSyncService {
         safeUpstreamUrl,
         remoteHandle,
         remoteToken,
+        remoteServerInstanceId,
         autoSync ? 1 : 0,
         sameTarget ? existing.last_pulled_seq : 0,
         sameTarget ? existing.last_pushed_seq : 0,
@@ -4977,10 +8439,14 @@ export class CloudSyncService {
     try {
       const safeUpstreamUrl = assertSafeSyncUpstreamUrl(upstream.upstream_url, {
         allowLoopback: this.allowLoopbackSync,
+        allowPrivateNet: this.allowPrivateNetSync,
       });
 
-      // 1. Pull remote delta pages from upstream
+      // 1. Pull remote delta pages from upstream (with automatic cursor reset on remote DB reset)
       let pullCursor = upstream.last_pulled_seq;
+      let persistedLastPushedSeq = upstream.last_pushed_seq;
+      let knownRemoteInstanceId = upstream.remote_server_instance_id ?? null;
+      let remoteInstanceResetDone = false;
       let pulledItems = 0;
       const pulledEntityVersions = new Map<string, string>();
 
@@ -4994,20 +8460,67 @@ export class CloudSyncService {
           },
         );
         if (!pullResp.data) {
+          if (pullResp.status === 401) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.UNAUTHORIZED,
+              401,
+              REMOTE_AUTH_EXPIRED_ERROR_MESSAGE,
+            );
+          }
           throw new BotCampApiError(
-            pullResp.status === 401
-              ? API_ERROR_CODES.UNAUTHORIZED
-              : API_ERROR_CODES.POLICY_VIOLATION,
-            pullResp.status === 401 ? 401 : 502,
+            API_ERROR_CODES.POLICY_VIOLATION,
+            502,
             `Upstream pull failed: ${scrubSyncError(pullResp.rawError ?? "unknown error", upstream.remote_token)}`,
           );
         }
-        if (pullResp.data.server_instance_id === this.serverInstanceId) {
+        const observedRemoteInstanceId =
+          typeof pullResp.data.server_instance_id === "string" &&
+          pullResp.data.server_instance_id.trim().length > 0
+            ? pullResp.data.server_instance_id.trim()
+            : null;
+        if (observedRemoteInstanceId === this.serverInstanceId) {
           throw new BotCampApiError(
             API_ERROR_CODES.VALIDATION_FAILED,
             400,
             SELF_LOOP_ERROR_MESSAGE,
           );
+        }
+
+        // If upstream's server_instance_id changed (e.g. cloud DB was wiped/rebuilt),
+        // reset both pull & push cursors to 0 so full bidirectional state re-syncs cleanly!
+        if (
+          observedRemoteInstanceId !== null &&
+          knownRemoteInstanceId !== null &&
+          observedRemoteInstanceId !== knownRemoteInstanceId &&
+          !remoteInstanceResetDone
+        ) {
+          remoteInstanceResetDone = true;
+          knownRemoteInstanceId = observedRemoteInstanceId;
+          pullCursor = 0;
+          persistedLastPushedSeq = 0;
+          pulledEntityVersions.clear();
+          this.db
+            .prepare(
+              `UPDATE platform_sync_upstreams
+               SET remote_server_instance_id = ?,
+                   last_pulled_seq = 0,
+                   last_pushed_seq = 0,
+                   updated_at = ?
+               WHERE actor_id = ?`,
+            )
+            .run(knownRemoteInstanceId, new Date().toISOString(), actorId);
+          continue;
+        }
+        if (
+          observedRemoteInstanceId !== null &&
+          knownRemoteInstanceId === null
+        ) {
+          knownRemoteInstanceId = observedRemoteInstanceId;
+          this.db
+            .prepare(
+              "UPDATE platform_sync_upstreams SET remote_server_instance_id = ?, updated_at = ? WHERE actor_id = ?",
+            )
+            .run(knownRemoteInstanceId, new Date().toISOString(), actorId);
         }
 
         const { bundle: sanitizedIncoming } = sanitizeIncomingBundleWithDigest(
@@ -5041,7 +8554,6 @@ export class CloudSyncService {
       // 2. Refresh local entity sequence tracking and collect outbound delta (incl. tombstones)
       const { entities, seqMap, tombstoneMap, actorMaxSeq } =
         this.refreshActorEntitySeqs(actorId);
-      let persistedLastPushedSeq = upstream.last_pushed_seq;
 
       const shouldPush = (
         entityKey: string,
@@ -5092,11 +8604,23 @@ export class CloudSyncService {
             readonly kind: "read_cursor";
             readonly seq: number;
             readonly item: SyncReadCursorItem;
+          }
+        | {
+            readonly kind: "upload";
+            readonly seq: number;
+            readonly item: SyncUploadItem;
+          }
+        | {
+            readonly kind: "bookmarked_post";
+            readonly seq: number;
+            readonly item: SyncBookmarkedPostItem;
           };
 
       const outboundEntries: OutboundEntry[] = [];
       const liveSavedKeys = new Set<string>();
       const liveBookmarkKeys = new Set<string>();
+      const liveCustomBotKeys = new Set<string>();
+      const liveTaskKeys = new Set<string>();
       const liveCircleKeys = new Set<string>();
 
       const prefSeq = shouldPush(
@@ -5118,6 +8642,12 @@ export class CloudSyncService {
           outboundEntries.push({ kind: "saved_note", seq, item: n.item });
         }
       }
+      for (const bp of entities.bookmarkedPosts) {
+        const seq = shouldPush(`bookmarked_post::${bp.key}`, bp.hash, bp.updatedAt);
+        if (seq !== null) {
+          outboundEntries.push({ kind: "bookmarked_post", seq, item: bp.item });
+        }
+      }
       for (const bm of entities.bookmarks) {
         liveBookmarkKeys.add(bm.key);
         const seq = shouldPush(`bookmark::${bm.key}`, bm.hash, bm.updatedAt);
@@ -5126,12 +8656,14 @@ export class CloudSyncService {
         }
       }
       for (const b of entities.customBots) {
+        liveCustomBotKeys.add(b.key);
         const seq = shouldPush(`custom_bot::${b.key}`, b.hash, b.updatedAt);
         if (seq !== null) {
           outboundEntries.push({ kind: "custom_bot", seq, item: b.item });
         }
       }
       for (const t of entities.tasks) {
+        liveTaskKeys.add(t.key);
         const seq = shouldPush(`task::${t.key}`, t.hash, t.updatedAt);
         if (seq !== null) {
           outboundEntries.push({ kind: "task", seq, item: t.item });
@@ -5148,6 +8680,15 @@ export class CloudSyncService {
         const seq = shouldPush(`read_cursor::${r.key}`, r.hash, r.updatedAt);
         if (seq !== null) {
           outboundEntries.push({ kind: "read_cursor", seq, item: r.item });
+        }
+      }
+      for (const u of entities.uploads) {
+        const seq = shouldPush(`upload::${u.key}`, u.hash, u.updatedAt);
+        if (seq !== null) {
+          const materialized = u.materialize();
+          if (materialized) {
+            outboundEntries.push({ kind: "upload", seq, item: materialized });
+          }
         }
       }
 
@@ -5181,6 +8722,34 @@ export class CloudSyncService {
             outboundEntries.push({ kind: "bookmark", seq, item });
           }
         } else if (
+          tomb.entity_kind === "custom_bot" &&
+          !liveCustomBotKeys.has(tomb.entity_key)
+        ) {
+          const item = this.buildCustomBotTombstoneItem(tomb);
+          const hash = computeCustomBotEntityHash(item);
+          const seq = shouldPush(
+            `custom_bot::${tomb.entity_key}`,
+            hash,
+            tomb.deleted_at,
+          );
+          if (seq !== null) {
+            outboundEntries.push({ kind: "custom_bot", seq, item });
+          }
+        } else if (
+          tomb.entity_kind === "workspace_task" &&
+          !liveTaskKeys.has(tomb.entity_key)
+        ) {
+          const item = this.buildTaskTombstoneItem(tomb);
+          const hash = computeTaskEntityHash(item);
+          const seq = shouldPush(
+            `task::${tomb.entity_key}`,
+            hash,
+            tomb.deleted_at,
+          );
+          if (seq !== null) {
+            outboundEntries.push({ kind: "task", seq, item });
+          }
+        } else if (
           tomb.entity_kind === "circle" &&
           !liveCircleKeys.has(tomb.entity_key)
         ) {
@@ -5200,17 +8769,41 @@ export class CloudSyncService {
       // Sort by monotonic sync_seq ASC so per-chunk cursor advancement never skips lower seqs
       outboundEntries.sort((a, b) => a.seq - b.seq);
 
-      // 3. Push outbound local delta in chunks of <= 200 items, advancing last_pushed_seq ONLY per acked chunk
+      const estimateEntryBytes = (entry: OutboundEntry): number => {
+        if (entry.kind === "upload") {
+          return entry.item.content_base64.length + 512;
+        }
+        return JSON.stringify(entry.item).length + 64;
+      };
+
+      // 3. Push outbound local delta in chunks of <= 200 items and <= 3.5 MiB,
+      //    advancing last_pushed_seq ONLY per acked chunk
       let pushedItems = 0;
-      for (
-        let offset = 0;
-        offset < outboundEntries.length;
-        offset += OUTBOUND_PUSH_CHUNK_SIZE
-      ) {
-        const chunk = outboundEntries.slice(
-          offset,
-          offset + OUTBOUND_PUSH_CHUNK_SIZE,
-        );
+      let offset = 0;
+      while (offset < outboundEntries.length) {
+        const chunk: OutboundEntry[] = [];
+        let estimatedBytes = 0;
+        while (
+          offset < outboundEntries.length &&
+          chunk.length < OUTBOUND_PUSH_CHUNK_SIZE
+        ) {
+          const nextEntry = outboundEntries[offset];
+          if (!nextEntry) {
+            offset += 1;
+            continue;
+          }
+          const entryBytes = estimateEntryBytes(nextEntry);
+          if (
+            chunk.length > 0 &&
+            estimatedBytes + entryBytes > MAX_OUTBOUND_CHUNK_ESTIMATED_BYTES
+          ) {
+            break;
+          }
+          chunk.push(nextEntry);
+          estimatedBytes += entryBytes;
+          offset += 1;
+        }
+
         let preferences: SyncPreferencesItem | null = null;
         const savedNotes: SyncSavedNoteItem[] = [];
         const bookmarks: SyncBookmarkItem[] = [];
@@ -5218,6 +8811,8 @@ export class CloudSyncService {
         const tasks: SyncTaskItem[] = [];
         const circles: SyncCircleItem[] = [];
         const readCursors: SyncReadCursorItem[] = [];
+        const uploads: SyncUploadItem[] = [];
+        const bookmarkedPosts: SyncBookmarkedPostItem[] = [];
 
         for (const entry of chunk) {
           switch (entry.kind) {
@@ -5242,6 +8837,12 @@ export class CloudSyncService {
             case "read_cursor":
               readCursors.push(entry.item);
               break;
+            case "upload":
+              uploads.push(entry.item);
+              break;
+            case "bookmarked_post":
+              bookmarkedPosts.push(entry.item);
+              break;
           }
         }
 
@@ -5253,6 +8854,8 @@ export class CloudSyncService {
           tasks: Object.freeze(tasks),
           circles: Object.freeze(circles),
           read_cursors: Object.freeze(readCursors),
+          uploads: Object.freeze(uploads),
+          bookmarked_posts: Object.freeze(bookmarkedPosts),
         });
 
         if (countBundleItems(chunkBundle) === 0) {
@@ -5267,7 +8870,14 @@ export class CloudSyncService {
             actorId,
             chunkMinSeq,
             chunkMaxSeq,
-            bundle: chunkBundle,
+            bundle: {
+              ...chunkBundle,
+              uploads: uploads.map((u) => ({
+                upload_id: u.upload_id,
+                sha256: u.sha256,
+                byte_size: u.byte_size,
+              })),
+            },
           }),
         ).slice(0, 24)}`;
 
@@ -5285,11 +8895,16 @@ export class CloudSyncService {
           },
         );
         if (!pushResp.data || !pushResp.data.accepted) {
+          if (pushResp.status === 401) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.UNAUTHORIZED,
+              401,
+              REMOTE_AUTH_EXPIRED_ERROR_MESSAGE,
+            );
+          }
           throw new BotCampApiError(
-            pushResp.status === 401
-              ? API_ERROR_CODES.UNAUTHORIZED
-              : API_ERROR_CODES.POLICY_VIOLATION,
-            pushResp.status === 401 ? 401 : 502,
+            API_ERROR_CODES.POLICY_VIOLATION,
+            502,
             `Upstream push failed: ${scrubSyncError(pushResp.rawError ?? "unknown error", upstream.remote_token)}`,
           );
         }
@@ -5313,11 +8928,26 @@ export class CloudSyncService {
       this.db
         .prepare(
           `UPDATE platform_sync_upstreams
-           SET last_pulled_seq = ?, last_pushed_seq = ?,
+           SET remote_server_instance_id = ?,
+               last_pulled_seq = ?, last_pushed_seq = ?,
                last_synced_at = ?, last_error = NULL, updated_at = ?
            WHERE actor_id = ?`,
         )
-        .run(pullCursor, finalPushedSeq, syncedAt, syncedAt, actorId);
+        .run(
+          knownRemoteInstanceId,
+          pullCursor,
+          finalPushedSeq,
+          syncedAt,
+          syncedAt,
+          actorId,
+        );
+
+      if (pulledItems > 0 || pushedItems > 0) {
+        this.notifySyncApplied(actorId, {
+          pulled: pulledItems,
+          pushed: pushedItems,
+        });
+      }
 
       return Object.freeze({
         status: this.getStatus(actorId),

@@ -99,10 +99,11 @@ export interface OfficeStageProps {
   ) => Promise<void> | void;
   readonly onReviseTask: (taskId: string, payload: ReviseTaskInput) => Promise<void>;
   readonly onChatWithBot: (botHandle: string, threadId?: string | null) => void;
-  readonly onJumpToThread: (threadId: string) => void;
+  readonly onJumpToThread: (threadId: string, taskId?: string) => void;
   readonly onOpenScheduleFromTaskModal?: (task: WorkspaceTask) => void;
   readonly onOpenPromoteTaskModal?: (task: WorkspaceTask) => void;
   readonly onOpenSetup?: () => void;
+  readonly onOpenStudioSharePoster?: (() => void) | undefined;
 }
 
 const STATUS_TEXT: Readonly<Record<DeskStatus, string>> = {
@@ -179,6 +180,7 @@ export function OfficeStage(props: OfficeStageProps) {
     onOpenScheduleFromTaskModal,
     onOpenPromoteTaskModal,
     onOpenSetup,
+    onOpenStudioSharePoster,
   } = props;
 
   const session = useMemo(getSession, []);
@@ -1011,6 +1013,22 @@ export function OfficeStage(props: OfficeStageProps) {
             </button>
           ) : null}
 
+          {onOpenStudioSharePoster ? (
+            <button
+              type="button"
+              className="bc-office-icon-btn wide"
+              data-testid="open-studio-share-poster-btn"
+              onClick={() => {
+                resetOverview();
+                onOpenStudioSharePoster();
+              }}
+              title="生成并分享工作室邀请名片"
+              aria-label="分享工作室名片"
+            >
+              <span>📤 分享名片</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             className="bc-office-primary"
@@ -1505,6 +1523,19 @@ export function OfficeStage(props: OfficeStageProps) {
                   {panelTask.assigned_bot.display_name} · {panelTask.status_label_zh}
                   {panelTask.revision > 1 ? ` · 第 ${String(panelTask.revision)} 版` : ""}
                 </span>
+                {stampFeedback ? (
+                  <div
+                    className={`bc-office-stamp-seal ${stampFeedback}`}
+                    data-testid="office-stamp-seal"
+                  >
+                    <span className="seal-main">
+                      {stampFeedback === "approved" ? "已批准 · 准予交付" : "退回修订"}
+                    </span>
+                    <span className="seal-sub">
+                      {stampFeedback === "approved" ? "APPROVED · ARCHIVED" : "REVISION REQUESTED"}
+                    </span>
+                  </div>
+                ) : null}
               </div>
               <div className="bc-office-panel-title">{panelTask.title}</div>
               {panelTask.pending_decision_summary ? (
@@ -1558,19 +1589,6 @@ export function OfficeStage(props: OfficeStageProps) {
 
               {doc ? (
                 <div className={`bc-office-paper ${stampFeedback ? `stamped-${stampFeedback}` : ""}`}>
-                  {stampFeedback ? (
-                    <div
-                      className={`bc-office-stamp-seal ${stampFeedback}`}
-                      data-testid="office-stamp-seal"
-                    >
-                      <span className="seal-main">
-                        {stampFeedback === "approved" ? "已批准 · 准予交付" : "退回修订"}
-                      </span>
-                      <span className="seal-sub">
-                        {stampFeedback === "approved" ? "APPROVED · ARCHIVED" : "REVISION REQUESTED"}
-                      </span>
-                    </div>
-                  ) : null}
                   <ArtifactAnnotatableViewer
                     filename={doc.filename}
                     language={doc.language}
@@ -1636,7 +1654,9 @@ export function OfficeStage(props: OfficeStageProps) {
                 <button
                   type="button"
                   className="bc-office-link"
-                  onClick={() => onJumpToThread(panelTask.thread_id as string)}
+                  onClick={() =>
+                    onJumpToThread(panelTask.thread_id as string, panelTask.task_id)
+                  }
                 >
                   查看完整协作过程
                 </button>

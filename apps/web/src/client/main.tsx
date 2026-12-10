@@ -11,3 +11,11 @@ if (container) {
     </StrictMode>,
   );
 }
+
+if (typeof window !== "undefined" && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {
+      // Ignore service worker registration failures in unsupported or test environments
+    });
+  });
+}

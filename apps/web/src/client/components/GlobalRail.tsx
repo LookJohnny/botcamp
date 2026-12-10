@@ -2,6 +2,7 @@ import {
   Bot,
   Boxes,
   Check,
+  Clock,
   Cloud,
   Compass,
   Download,
@@ -9,6 +10,7 @@ import {
   KeyRound,
   Laptop,
   Link2,
+  Lock,
   MessageSquare,
   Minimize2,
   Moon,
@@ -56,6 +58,11 @@ export interface GlobalRailProps {
   readonly onOpenCloudSync?: () => void;
   readonly cloudSyncConnected?: boolean;
   readonly onOpenGovernanceExport?: () => void;
+  readonly onOpenSchedulesManager?: () => void;
+  readonly onOpenAccountSecurity?: () => void;
+  readonly onOpenMyProfile?: (() => void) | undefined;
+  readonly onOpenStudioSharePoster?: (() => void) | undefined;
+  readonly studioSharePosterVisibleInStage?: boolean | undefined;
   readonly minimalistMode?: boolean;
   readonly reducedMotionHint?: boolean;
   readonly onToggleMinimalistMode?: () => void;
@@ -86,6 +93,11 @@ export function GlobalRail({
   onOpenCloudSync,
   cloudSyncConnected = false,
   onOpenGovernanceExport,
+  onOpenSchedulesManager,
+  onOpenAccountSecurity,
+  onOpenMyProfile,
+  onOpenStudioSharePoster,
+  studioSharePosterVisibleInStage = false,
   minimalistMode = false,
   reducedMotionHint = false,
   onToggleMinimalistMode,
@@ -496,6 +508,27 @@ export function GlobalRail({
                 </button>
               ) : null}
 
+              {onOpenSchedulesManager ? (
+                <button
+                  type="button"
+                  className="bc-rail-menu-item"
+                  data-testid="open-schedules-manager-btn"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenSchedulesManager();
+                  }}
+                >
+                  <span
+                    className="bc-rail-menu-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  >
+                    <Clock size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>定时任务管理</span>
+                  </span>
+                  <span className="bc-rail-menu-pill">试跑/暂停</span>
+                </button>
+              ) : null}
+
               {onOpenGovernanceExport ? (
                 <button
                   type="button"
@@ -512,6 +545,26 @@ export function GlobalRail({
                   >
                     <Download size={15} strokeWidth={1.75} aria-hidden="true" />
                     <span>套餐配额与导出数据</span>
+                  </span>
+                </button>
+              ) : null}
+
+              {onOpenAccountSecurity && me ? (
+                <button
+                  type="button"
+                  className="bc-rail-menu-item"
+                  data-testid="open-account-security-btn"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenAccountSecurity();
+                  }}
+                >
+                  <span
+                    className="bc-rail-menu-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  >
+                    <Lock size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>账号安全（改密 / 退出设备）</span>
                   </span>
                 </button>
               ) : null}
@@ -573,7 +626,58 @@ export function GlobalRail({
               })}
             </div>
 
-            <div style={{ borderTop: "1px solid var(--border-subtle)", marginTop: 8, paddingTop: 8 }}>
+            <div style={{ borderTop: "1px solid var(--border-subtle)", marginTop: 8, paddingTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+              {onOpenMyProfile || onOpenStudioSharePoster ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  {onOpenMyProfile ? (
+                    <button
+                      type="button"
+                      className="bc-btn"
+                      data-testid="account-menu-open-profile-btn"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onOpenMyProfile();
+                      }}
+                    >
+                      <span>个人主页</span>
+                    </button>
+                  ) : null}
+                  {onOpenStudioSharePoster ? (
+                    <button
+                      type="button"
+                      className="bc-btn"
+                      data-testid={
+                        studioSharePosterVisibleInStage
+                          ? "account-menu-share-poster-btn"
+                          : "open-studio-share-poster-btn"
+                      }
+                      style={{ flex: 1, whiteSpace: "nowrap" }}
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onOpenStudioSharePoster();
+                      }}
+                    >
+                      <span>📤 分享名片</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {onOpenAccountSecurity ? (
+                <button
+                  type="button"
+                  className="bc-btn"
+                  data-testid="account-menu-security-btn"
+                  style={{ width: "100%" }}
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    onOpenAccountSecurity();
+                  }}
+                >
+                  <Lock size={14} />
+                  <span>账号安全（改密 / 退出设备）</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="bc-btn primary"

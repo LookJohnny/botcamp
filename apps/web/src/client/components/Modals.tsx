@@ -5,6 +5,8 @@ import {
   Download,
   FolderGit2,
   Forward,
+  KeyRound,
+  LogOut,
   Megaphone,
   OctagonX,
   Pause,
@@ -43,7 +45,8 @@ export type ActiveModalState =
   | { readonly kind: "forward_post"; readonly post: SocialPostView }
   | { readonly kind: "bind_project_dir"; readonly thread: ThreadSummary }
   | { readonly kind: "runner_control" }
-  | { readonly kind: "governance_export" };
+  | { readonly kind: "governance_export" }
+  | { readonly kind: "account_security" };
 
 export interface ModalsProps {
   readonly modal: ActiveModalState;
@@ -90,6 +93,12 @@ export interface ModalsProps {
   readonly onOpenAiEngines: () => void;
   readonly onOpenSetupWizard?: () => void;
   readonly onOpenGovernanceExport?: () => void;
+  readonly onChangePassword?: (params: {
+    readonly current_password?: string;
+    readonly new_password: string;
+  }) => Promise<void>;
+  readonly onLogout?: () => Promise<void>;
+  readonly onLogoutAllDevices?: () => Promise<void>;
 }
 
 export function Modals({
@@ -112,6 +121,9 @@ export function Modals({
   onOpenAiEngines,
   onOpenSetupWizard,
   onOpenGovernanceExport,
+  onChangePassword,
+  onLogout,
+  onLogoutAllDevices,
 }: ModalsProps) {
   // Register & direct login state
   const [authMode, setAuthMode] = useState<"register" | "login">("register");
@@ -154,6 +166,18 @@ export function Modals({
     useState<ConnectorCapabilitiesMatrixResponse | null>(null);
   const [exportingData, setExportingData] = useState(false);
   const [lastExportSummary, setLastExportSummary] = useState<string | null>(null);
+
+  // Account security (change password / logout devices) modal state
+  const [secCurrentPassword, setSecCurrentPassword] = useState("");
+  const [secNewPassword, setSecNewPassword] = useState("");
+  const [secConfirmPassword, setSecConfirmPassword] = useState("");
+  const [secBusyAction, setSecBusyAction] = useState<
+    "password" | "logout" | "logout_all" | null
+  >(null);
+  const [secFeedback, setSecFeedback] = useState<{
+    readonly kind: "ok" | "err";
+    readonly text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (modal.kind !== "governance_export") {
@@ -211,6 +235,13 @@ export function Modals({
     if (modal.kind === "runner_control") {
       void onRefreshRunnerStatus();
     }
+    if (modal.kind === "account_security") {
+      setSecCurrentPassword("");
+      setSecNewPassword("");
+      setSecConfirmPassword("");
+      setSecBusyAction(null);
+      setSecFeedback(null);
+    }
   }, [modal, me, onRefreshRunnerStatus]);
 
   if (modal.kind === "none") {
@@ -231,6 +262,8 @@ export function Modals({
         <div
           className="bc-modal"
           data-testid="register-modal"
+          role="dialog"
+          aria-modal="true"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
@@ -298,7 +331,11 @@ export function Modals({
                   type="button"
                   className="bc-btn primary"
                   data-testid="login-submit-btn"
-                  disabled={submitting || !loginHandle.trim() || !loginPassword.trim()}
+                  disabled={
+                    submitting ||
+                    !loginHandle.trim() ||
+                    loginPassword.length === 0
+                  }
                   onClick={() => {
                     setSubmitting(true);
                     void onPasswordLogin(
@@ -392,7 +429,7 @@ export function Modals({
                     void onRegister({
                       handle: regHandle.trim(),
                       display_name: regName.trim(),
-                      ...(regPassword.trim() ? { password: regPassword.trim() } : {}),
+                      ...(regPassword.length > 0 ? { password: regPassword } : {}),
                       ...(regBio.trim() ? { bio: regBio.trim() } : {}),
                       avatar_emoji: regEmoji.trim() || "🙂",
                     })
@@ -419,7 +456,12 @@ export function Modals({
   if (modal.kind === "password_login") {
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
-        <div className="bc-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="bc-modal"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => e.stopPropagation()}
+        >
           <div className="bc-modal-header">
             <span>登录 {modal.account.display_name} (@{modal.account.handle})</span>
             <button type="button" className="bc-hover-btn" onClick={onClose}>
@@ -463,7 +505,12 @@ export function Modals({
     const candidates = profiles.filter((p) => p.actor.handle !== me?.handle);
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
-        <div className="bc-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="bc-modal"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => e.stopPropagation()}
+        >
           <div className="bc-modal-header">
             <span>💬 发起 1v1 私聊（选择真人或 Bot）</span>
             <button type="button" className="bc-hover-btn" onClick={onClose}>
@@ -511,6 +558,8 @@ export function Modals({
         <div
           className="bc-modal"
           data-testid="create-group-modal"
+          role="dialog"
+          aria-modal="true"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
@@ -633,7 +682,14 @@ export function Modals({
   if (modal.kind === "create_channel") {
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
-        <div className="bc-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="bc-modal"
+          data-testid="create-channel-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="创建公开广播频道"
+          onClick={(e) => e.stopPropagation()}
+        >
           <div className="bc-modal-header">
             <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <Megaphone size={18} color="var(--accent-green)" />
@@ -715,7 +771,12 @@ export function Modals({
 
     return (
       <div className="bc-modal-backdrop" onClick={onClose}>
-        <div className="bc-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="bc-modal"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => e.stopPropagation()}
+        >
           <div className="bc-modal-header">
             <span>➕ 拉新队友或 Bot 进入「{targetThread?.title ?? "群聊"}」</span>
             <button type="button" className="bc-hover-btn" onClick={onClose}>
@@ -794,6 +855,8 @@ export function Modals({
         <div
           className="bc-modal"
           data-testid="bind-project-dir-modal"
+          role="dialog"
+          aria-modal="true"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
@@ -923,6 +986,8 @@ export function Modals({
         <div
           className="bc-modal bc-runner-modal"
           data-testid="runner-control-modal"
+          role="dialog"
+          aria-modal="true"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
@@ -1212,6 +1277,8 @@ export function Modals({
         <div
           className="bc-modal bc-runner-modal"
           data-testid="governance-export-modal"
+          role="dialog"
+          aria-modal="true"
           onClick={(e) => e.stopPropagation()}
           style={{ maxWidth: 640, maxHeight: "86vh", overflowY: "auto" }}
         >
@@ -1471,28 +1538,298 @@ export function Modals({
     );
   }
 
+  // Account Security Modal (`修改密码 / 退出当前设备 / 退出所有设备`)
+  if (modal.kind === "account_security") {
+    const passwordMismatch =
+      secConfirmPassword.length > 0 && secNewPassword !== secConfirmPassword;
+    const passwordTooShort =
+      secNewPassword.length > 0 && secNewPassword.length < 6;
+    const canSubmitPassword =
+      secNewPassword.length >= 6 &&
+      secNewPassword === secConfirmPassword &&
+      secBusyAction === null;
+
+    const handleSubmitPasswordChange = async (): Promise<void> => {
+      if (!canSubmitPassword) return;
+      setSecBusyAction("password");
+      setSecFeedback(null);
+      try {
+        const payload = {
+          ...(secCurrentPassword.length > 0
+            ? { current_password: secCurrentPassword }
+            : {}),
+          new_password: secNewPassword,
+        };
+        if (onChangePassword) {
+          await onChangePassword(payload);
+        } else {
+          await platformApi.changePassword(payload);
+        }
+        setSecCurrentPassword("");
+        setSecNewPassword("");
+        setSecConfirmPassword("");
+        setSecFeedback({
+          kind: "ok",
+          text: "登录密码已更新，其他设备上的历史会话已自动吊销。",
+        });
+      } catch (err) {
+        setSecFeedback({
+          kind: "err",
+          text: err instanceof Error ? err.message : "修改密码失败，请检查当前密码",
+        });
+      } finally {
+        setSecBusyAction(null);
+      }
+    };
+
+    const handleLogoutCurrent = async (): Promise<void> => {
+      if (secBusyAction !== null) return;
+      setSecBusyAction("logout");
+      setSecFeedback(null);
+      try {
+        if (onLogout) {
+          await onLogout();
+        } else {
+          await platformApi.logout();
+        }
+      } catch (err) {
+        setSecFeedback({
+          kind: "err",
+          text: err instanceof Error ? err.message : "退出当前设备失败",
+        });
+      } finally {
+        setSecBusyAction(null);
+      }
+    };
+
+    const handleLogoutAll = async (): Promise<void> => {
+      if (secBusyAction !== null) return;
+      setSecBusyAction("logout_all");
+      setSecFeedback(null);
+      try {
+        if (onLogoutAllDevices) {
+          await onLogoutAllDevices();
+        } else {
+          await platformApi.logoutAllDevices();
+        }
+      } catch (err) {
+        setSecFeedback({
+          kind: "err",
+          text: err instanceof Error ? err.message : "退出所有设备失败",
+        });
+      } finally {
+        setSecBusyAction(null);
+      }
+    };
+
+    return (
+      <div className="bc-modal-backdrop" onClick={onClose}>
+        <div
+          className="bc-modal"
+          data-testid="account-security-modal"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => e.stopPropagation()}
+          style={{ maxWidth: 460 }}
+        >
+          <div className="bc-modal-header">
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <KeyRound size={18} color="var(--accent-sky)" />
+              <span>
+                账号安全{me ? ` · @${me.handle}` : ""}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="bc-hover-btn"
+              onClick={onClose}
+              aria-label="关闭"
+            >
+              <X size={18} />
+            </button>
+          </div>
+
+          <div
+            style={{
+              padding: "12px 13px",
+              borderRadius: 11,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: "13.5px", fontWeight: 700 }}>
+              修改登录密码
+            </div>
+            <div>
+              <label className="bc-field-label" htmlFor="sec-current-pw">
+                当前密码（若账号尚未设密可留空）
+              </label>
+              <input
+                id="sec-current-pw"
+                type="password"
+                className="bc-field-input"
+                data-testid="security-current-password-input"
+                placeholder="输入当前登录密码"
+                value={secCurrentPassword}
+                onChange={(e) => setSecCurrentPassword(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="bc-field-label" htmlFor="sec-new-pw">
+                新密码（至少 6 位字符）
+              </label>
+              <input
+                id="sec-new-pw"
+                type="password"
+                className="bc-field-input"
+                data-testid="security-new-password-input"
+                placeholder="设置至少 6 位新密码"
+                value={secNewPassword}
+                onChange={(e) => setSecNewPassword(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="bc-field-label" htmlFor="sec-confirm-pw">
+                确认新密码
+              </label>
+              <input
+                id="sec-confirm-pw"
+                type="password"
+                className="bc-field-input"
+                data-testid="security-confirm-password-input"
+                placeholder="再次输入新密码"
+                value={secConfirmPassword}
+                onChange={(e) => setSecConfirmPassword(e.target.value)}
+              />
+            </div>
+            {passwordTooShort ? (
+              <div style={{ fontSize: "12px", color: "var(--accent-amber)" }}>
+                新密码长度需不少于 6 位字符。
+              </div>
+            ) : passwordMismatch ? (
+              <div style={{ fontSize: "12px", color: "var(--accent-rose, #ef4444)" }}>
+                两次输入的新密码不一致。
+              </div>
+            ) : null}
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="bc-btn sm primary"
+                data-testid="security-change-password-btn"
+                disabled={!canSubmitPassword}
+                onClick={() => void handleSubmitPasswordChange()}
+              >
+                {secBusyAction === "password" ? "更新中…" : "保存新密码"}
+              </button>
+            </div>
+          </div>
+
+          {secFeedback ? (
+            <div
+              data-testid="security-feedback-banner"
+              style={{
+                padding: "8px 11px",
+                borderRadius: 9,
+                fontSize: "12.5px",
+                background:
+                  secFeedback.kind === "ok"
+                    ? "rgba(16, 185, 129, 0.14)"
+                    : "rgba(239, 68, 68, 0.14)",
+                color:
+                  secFeedback.kind === "ok"
+                    ? "var(--accent-green)"
+                    : "var(--accent-rose, #ef4444)",
+              }}
+            >
+              {secFeedback.text}
+            </div>
+          ) : null}
+
+          <div
+            style={{
+              padding: "12px 13px",
+              borderRadius: 11,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div style={{ fontSize: "13.5px", fontWeight: 700 }}>
+              设备与会话管理
+            </div>
+            <div style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              退出当前设备仅清除本标签页登录态；若在公共电脑登录过，可一键退出所有设备并使全部旧会话令牌立即失效。
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
+              <button
+                type="button"
+                className="bc-btn sm"
+                data-testid="security-logout-btn"
+                disabled={secBusyAction !== null}
+                onClick={() => void handleLogoutCurrent()}
+              >
+                <LogOut size={13} />
+                <span>
+                  {secBusyAction === "logout" ? "退出中…" : "退出当前设备"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="bc-btn sm danger"
+                data-testid="security-logout-all-btn"
+                disabled={secBusyAction !== null}
+                onClick={() => void handleLogoutAll()}
+              >
+                <OctagonX size={13} />
+                <span>
+                  {secBusyAction === "logout_all"
+                    ? "吊销中…"
+                    : "退出所有设备"}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // Forward Post Modal (`data-testid="forward-modal"`)
   const targetableThreads = threads.filter((t) => t.thread_kind !== "channel");
   const effectiveTargetId =
     forwardThreadId || targetableThreads[0]?.thread_id || "";
+  const selectedTargetThread =
+    targetableThreads.find((t) => t.thread_id === effectiveTargetId) ?? null;
+  const targetThreadBot =
+    selectedTargetThread?.thread_kind === "direct" &&
+    selectedTargetThread.peer_actor?.kind === "bot"
+      ? selectedTargetThread.peer_actor
+      : (selectedTargetThread?.members.find((m) => m.kind === "bot") ?? null);
 
-  const quickPrompts = [
-    "@agy_coder 帮我把这篇帖子里的架构方案拆解成落地代码结构",
-    "@claude_reviewer 请评估这篇帖子方案的边界与安全风险",
-    "@deepseek_analyst /summarize 提炼这篇帖子的核心行动项",
-  ];
+  const quickNotes = [
+    "请帮忙核对报价与交期",
+    "提炼核心合作要点",
+    "评估匹配度与下一步建议",
+  ] as const;
 
   return (
     <div className="bc-modal-backdrop" onClick={onClose}>
       <div
         className="bc-modal"
         data-testid="forward-modal"
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="bc-modal-header">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <Forward size={18} color="var(--accent-sky)" />
-            <span>转发到聊天并交给 @Bot 执行</span>
+            <span>转发到会话并协同跟进</span>
           </span>
           <button type="button" className="bc-hover-btn" onClick={onClose}>
             <X size={18} />
@@ -1527,28 +1864,39 @@ export function Modals({
         </div>
 
         <div>
-          <label className="bc-field-label">快捷指令模板（点击填入）</label>
+          <label className="bc-field-label">快捷附言（点击填入）</label>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {quickPrompts.map((qp) => (
+            {quickNotes.map((note, idx) => (
               <button
-                key={qp}
+                key={note}
                 type="button"
                 className="bc-tag-chip"
-                onClick={() => setForwardComment(qp)}
+                data-testid={`forward-quick-note-${String(idx)}`}
+                onClick={() =>
+                  setForwardComment(
+                    targetThreadBot && selectedTargetThread?.thread_kind === "group"
+                      ? `@${targetThreadBot.handle} ${note}`
+                      : note,
+                  )
+                }
               >
-                {qp}
+                {note}
               </button>
             ))}
           </div>
         </div>
 
         <div>
-          <label className="bc-field-label">附言与 @Bot 指令</label>
+          <label className="bc-field-label">附言与跟进要求</label>
           <textarea
             className="bc-field-textarea"
             data-testid="forward-comment-input"
             rows={2}
-            placeholder="例如 @agy_coder 帮我把这篇方案拆解成落地代码结构..."
+            placeholder={
+              targetThreadBot
+                ? `补充合作附言，或请 @${targetThreadBot.handle} 协助评估（如：请帮忙核对报价与交期）...`
+                : "补充合作附言或核对要点（如：请帮忙核对报价与交期）..."
+            }
             value={forwardComment}
             onChange={(e) => setForwardComment(e.target.value)}
           />

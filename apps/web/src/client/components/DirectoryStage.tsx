@@ -27,7 +27,7 @@ import type {
   ProfileListItem,
   VillagerAvatarSpec,
 } from "../types.js";
-import { engineLabelForBot } from "../utils.js";
+import { engineLabelForBot, stripMarkdownToPlainText } from "../utils.js";
 import { Avatar } from "./Avatar.js";
 import {
   VillagerSprite,
@@ -210,6 +210,7 @@ export interface DirectoryStageProps {
     },
   ) => Promise<CloudProviderTestResult>;
   readonly onTestBot: (handle: string) => Promise<BotSelfTestResult>;
+  readonly onDeleteBot?: (handle: string) => Promise<void>;
   readonly onOpenRunnerControl: () => void;
   readonly onOpenSetupWizard?: () => void;
   readonly minimalistMode?: boolean;
@@ -231,6 +232,7 @@ export function DirectoryStage({
   onDeleteProvider,
   onTestProvider,
   onTestBot,
+  onDeleteBot,
   onOpenRunnerControl,
   onOpenVillagerCustomizer,
   onOpenSetupWizard,
@@ -287,6 +289,7 @@ export function DirectoryStage({
     Record<string, CloudProviderTestResult>
   >({});
   const [testingBotHandle, setTestingBotHandle] = useState<string | null>(null);
+  const [deletingBotHandle, setDeletingBotHandle] = useState<string | null>(null);
   const [botTestResults, setBotTestResults] = useState<
     Record<string, BotSelfTestResult>
   >({});
@@ -1279,8 +1282,8 @@ export function DirectoryStage({
 
   return (
     <main className="bc-stage">
-      <header className="bc-stage-header">
-        <div>
+      <header className="bc-stage-header bc-directory-header">
+        <div style={{ flex: "1 1 180px", minWidth: 0 }}>
           <div className="bc-stage-title">
             {tab === "bots" ? "🤖 助理广场" : "👥 真实伙伴"}
           </div>
@@ -1290,10 +1293,15 @@ export function DirectoryStage({
               : "发现身边的真实好手艺与合作伙伴，点击主页可找 TA 的助理先聊聊"}
           </div>
         </div>
-        <div className="bc-search-box" style={{ maxWidth: 260 }}>
+        <div
+          className="bc-search-box bc-directory-search-box"
+          style={{ minWidth: 150, flex: "1 1 160px", maxWidth: 260 }}
+        >
           <Search size={14} color="var(--text-muted)" />
           <input
             type="text"
+            data-testid="directory-search-input"
+            style={{ minWidth: 0, width: "100%" }}
             placeholder="搜索昵称、@handle 或专长..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -1372,7 +1380,7 @@ export function DirectoryStage({
               </div>
 
               <div style={{ fontSize: "13px", color: "var(--text-secondary)", lineHeight: 1.5, flex: 1 }}>
-                {item.actor.bio || "暂无个人简介"}
+                {stripMarkdownToPlainText(item.actor.bio) || "暂无个人简介"}
               </div>
 
               <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
@@ -1434,7 +1442,34 @@ export function DirectoryStage({
                         <span>
                           {testingBotHandle === item.actor.handle
                             ? "自检中..."
-                            : "🩺 连通自检"}
+                            : "连通自检"}
+                        </span>
+                      </button>
+                    ) : null}
+                    {item.actor.kind === "bot" &&
+                    item.actor.owner_handle === me.handle &&
+                    onDeleteBot ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm danger"
+                        data-testid={`delete-bot-btn-${item.actor.handle}`}
+                        title="删除此自定义助理"
+                        disabled={deletingBotHandle === item.actor.handle}
+                        onClick={() => {
+                          if (deletingBotHandle) return;
+                          setDeletingBotHandle(item.actor.handle);
+                          void onDeleteBot(item.actor.handle).finally(() =>
+                            setDeletingBotHandle((curr) =>
+                              curr === item.actor.handle ? null : curr,
+                            ),
+                          );
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span>
+                          {deletingBotHandle === item.actor.handle
+                            ? "删除中..."
+                            : "删除"}
                         </span>
                       </button>
                     ) : null}

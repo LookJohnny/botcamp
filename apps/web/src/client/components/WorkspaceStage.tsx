@@ -14,7 +14,7 @@ import {
   Square,
   Wrench,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { platformApi } from "../api.js";
 import type {
   ActorView,
@@ -32,6 +32,7 @@ import {
   changeKindSymbol,
   formatShortTime,
   humanizeTaskStatusLabel,
+  stripMarkdownToPlainText,
 } from "../utils.js";
 import { resolveTaskStageBadge } from "../ux-state.js";
 import { Avatar } from "./Avatar.js";
@@ -48,7 +49,10 @@ export interface WorkspaceStageProps {
   readonly screeningSessions?: readonly ScreeningSessionView[];
   readonly screeningCounts?: ScreeningSessionCountsView | null;
   readonly onTakeoverScreening?: (sessionId: string) => Promise<void>;
-  readonly onDeclineScreening?: (sessionId: string) => Promise<void>;
+  readonly onDeclineScreening?: (
+    sessionId: string,
+    politeNote?: string,
+  ) => Promise<void>;
   readonly onCoachScreeningBot?: (params: {
     readonly botHandle: string;
     readonly ruleKind: BotMemoryRuleKind;
@@ -65,7 +69,10 @@ export interface WorkspaceStageProps {
     taskId: string,
     feedbackOrPayload: ReviseTaskInput,
   ) => Promise<void>;
-  readonly onRollbackTask: (taskId: string) => void;
+  readonly onRollbackTask: (
+    taskId: string,
+    targetRevision?: number,
+  ) => Promise<void> | void;
   readonly onStopTask: (taskId: string) => void;
   readonly onHandoffTask: (
     taskId: string,
@@ -74,6 +81,7 @@ export interface WorkspaceStageProps {
   readonly onPublishTaskToFeed: (taskId: string) => void;
   readonly onOpenPromoteTaskModal?: (task: WorkspaceTask) => void;
   readonly onOpenScheduleFromTaskModal?: (task: WorkspaceTask) => void;
+  readonly onOpenSchedulesManager?: () => void;
   readonly onJumpToThread: (threadId: string) => void;
   readonly campOverview?: CampOverviewView | null;
   readonly campPipOpen?: boolean;
@@ -83,6 +91,50 @@ export interface WorkspaceStageProps {
   readonly minimalistMode?: boolean;
   readonly runnerOnline?: boolean;
   readonly stopRequestedTaskIds?: ReadonlySet<string>;
+  readonly onNotifyToast?: ((msg: string) => void) | undefined;
+}
+
+export function escapeScreeningCsvCell(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (/[",\n]/.test(normalized)) {
+    return `"${normalized.replace(/"/g, '""')}"`;
+  }
+  return normalized;
+}
+
+export function buildScreeningLeadsCsv(
+  sessions: readonly ScreeningSessionView[],
+): string {
+  const header = [
+    "访客账号",
+    "显示名称",
+    "匹配分",
+    "结论状态",
+    "核心需求摘要",
+    "更新时间",
+  ]
+    .map(escapeScreeningCsvCell)
+    .join(",");
+
+  const rows = sessions.map((session) => {
+    const coreSummary = stripMarkdownToPlainText(
+      session.applicant_summary ||
+        session.reason_summary ||
+        session.qa_highlights.join("；") ||
+        "",
+    );
+    const cols = [
+      session.applicant.handle,
+      session.applicant.display_name,
+      session.match_score !== null ? String(session.match_score) : "",
+      session.status_label_zh || session.status,
+      coreSummary,
+      session.updated_at,
+    ];
+    return cols.map(escapeScreeningCsvCell).join(",");
+  });
+
+  return `\uFEFF${[header, ...rows].join("\r\n")}\r\n`;
 }
 
 function stripMarkdownPreview(raw: string): string {
@@ -97,6 +149,9 @@ function stripMarkdownPreview(raw: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+const DEFAULT_POLITE_DECLINE_NOTE =
+  "感谢您的联系，目前排期或合作方向暂不太匹配，祝项目顺利！";
 
 export function WorkspaceStage({
   me = null,
@@ -122,6 +177,7 @@ export function WorkspaceStage({
   onPublishTaskToFeed,
   onOpenPromoteTaskModal,
   onOpenScheduleFromTaskModal,
+  onOpenSchedulesManager,
   onJumpToThread,
   campOverview = null,
   campPipOpen = false,
@@ -131,12 +187,19 @@ export function WorkspaceStage({
   minimalistMode = false,
   runnerOnline = true,
   stopRequestedTaskIds,
+  onNotifyToast,
 }: WorkspaceStageProps) {
   const [reviseTaskId, setReviseTaskId] = useState<string | null>(null);
   const [reviseFeedback, setReviseFeedback] = useState("");
   const [submittingRevise, setSubmittingRevise] = useState(false);
   const [handoffingTaskId, setHandoffingTaskId] = useState<string | null>(null);
   const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [declineConfirmSessionId, setDeclineConfirmSessionId] = useState<
+    string | null
+  >(null);
+  const [politeNoteDrafts, setPoliteNoteDrafts] = useState<
+    Record<string, string>
+  >({});
   const [coachingBusySessionId, setCoachingBusySessionId] = useState<
     string | null
   >(null);
@@ -152,6 +215,18 @@ export function WorkspaceStage({
   const [rolePerspective, setRolePerspective] = useState<"host" | "applicant">(
     "host",
   );
+  const [screeningSort, setScreeningSort] = useState<"latest" | "score_desc">(
+    "latest",
+  );
+
+  // Reset screening perspective & open drawers whenever the signed-in account switches
+  useEffect(() => {
+    setRolePerspective("host");
+    setScreeningSort("latest");
+    setDeclineConfirmSessionId(null);
+    setPitfallOpenSessionId(null);
+    setReviseTaskId(null);
+  }, [me?.handle]);
 
   const submitCoachingRule = async (params: {
     readonly botHandle: string;
@@ -275,19 +350,27 @@ export function WorkspaceStage({
     },
   ];
 
-  const visibleSessions = scopedSessions.filter((s) => {
-    if (screeningFilter === "all") return true;
-    if (screeningFilter === "matched") return s.status === "matched";
-    if (screeningFilter === "active")
-      return (
-        s.status === "collecting" ||
-        s.status === "borderline" ||
-        (s.status as string) === "pending_host_confirm"
-      );
-    if (screeningFilter === "mismatched")
-      return s.status === "mismatched" || s.status === "declined";
-    return s.status === "handed_off";
-  });
+  const visibleSessions = [...scopedSessions]
+    .filter((s) => {
+      if (screeningFilter === "all") return true;
+      if (screeningFilter === "matched") return s.status === "matched";
+      if (screeningFilter === "active")
+        return (
+          s.status === "collecting" ||
+          s.status === "borderline" ||
+          (s.status as string) === "pending_host_confirm"
+        );
+      if (screeningFilter === "mismatched")
+        return s.status === "mismatched" || s.status === "declined";
+      return s.status === "handed_off";
+    })
+    .sort((a, b) => {
+      if (screeningSort === "score_desc") {
+        const scoreDiff = (b.match_score ?? -1) - (a.match_score ?? -1);
+        if (scoreDiff !== 0) return scoreDiff;
+      }
+      return b.updated_at.localeCompare(a.updated_at);
+    });
 
   return (
     <main className="bc-stage">
@@ -347,6 +430,18 @@ export function WorkspaceStage({
             高级协作产物
             {tasks.length > 0 ? ` (${String(tasks.length)})` : ""}
           </button>
+          {onOpenSchedulesManager ? (
+            <button
+              type="button"
+              className="bc-btn sm"
+              data-testid="workspace-schedules-manager-btn"
+              style={{ whiteSpace: "nowrap" }}
+              onClick={onOpenSchedulesManager}
+            >
+              <Clock size={13} />
+              <span>定时任务管理</span>
+            </button>
+          ) : null}
         </div>
       </header>
 
@@ -402,17 +497,91 @@ export function WorkspaceStage({
                 </button>
               </div>
 
-              <div className="bc-category-filter-bar">
-                {filterPills.map((pill) => (
+              <div className="bc-category-filter-bar bc-screening-filter-row">
+                <div className="bc-screening-filter-pills">
+                  {filterPills.map((pill) => (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      className={`bc-tag-chip ${screeningFilter === pill.key ? "active" : ""}`}
+                      onClick={() => onSelectScreeningFilter?.(pill.key)}
+                    >
+                      {pill.label} ({String(pill.count)})
+                    </button>
+                  ))}
+                </div>
+                <div
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
                   <button
-                    key={pill.key}
                     type="button"
-                    className={`bc-tag-chip ${screeningFilter === pill.key ? "active" : ""}`}
-                    onClick={() => onSelectScreeningFilter?.(pill.key)}
+                    className={`bc-btn sm bc-screening-sort-btn ${
+                      screeningSort === "score_desc" ? "active" : ""
+                    }`}
+                    data-testid="screening-sort-toggle"
+                    data-sort-mode={screeningSort}
+                    title="点击切换按最新时间或按匹配分从高到低排序"
+                    onClick={() =>
+                      setScreeningSort((prev) =>
+                        prev === "latest" ? "score_desc" : "latest",
+                      )
+                    }
                   >
-                    {pill.label} ({String(pill.count)})
+                    <span
+                      className={
+                        screeningSort === "latest"
+                          ? "bc-sort-opt active"
+                          : "bc-sort-opt"
+                      }
+                    >
+                      按最新时间
+                    </span>
+                    <span aria-hidden="true" style={{ opacity: 0.45 }}>
+                      /
+                    </span>
+                    <span
+                      className={
+                        screeningSort === "score_desc"
+                          ? "bc-sort-opt active"
+                          : "bc-sort-opt"
+                      }
+                    >
+                      按匹配分从高到低
+                    </span>
                   </button>
-                ))}
+
+                  <button
+                    type="button"
+                    className="bc-btn sm"
+                    data-testid="screening-export-csv-btn"
+                    style={{ whiteSpace: "nowrap" }}
+                    title="将当前筛选的访客初筛名单导出为 UTF-8 CSV 表格"
+                    onClick={() => {
+                      const csv = buildScreeningLeadsCsv(visibleSessions);
+                      const blob = new Blob([csv], {
+                        type: "text/csv;charset=utf-8;",
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const link = document.createElement("a");
+                      link.href = url;
+                      link.download = "botcamp-screening-leads.csv";
+                      document.body.appendChild(link);
+                      link.click();
+                      document.body.removeChild(link);
+                      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+                      onNotifyToast?.(
+                        `📥 已导出 ${String(visibleSessions.length)} 条初筛名单 (botcamp-screening-leads.csv)`,
+                      );
+                    }}
+                  >
+                    <span>📥 导出名单 (CSV)</span>
+                  </button>
+                </div>
               </div>
 
               {visibleSessions.length === 0 ? (
@@ -432,16 +601,38 @@ export function WorkspaceStage({
                   const canCoach =
                     isHost &&
                     (session.status === "matched" ||
+                      session.status === "borderline" ||
                       session.status === "mismatched" ||
+                      session.status === "declined" ||
                       session.status === "handed_off");
+                  const isDeclineConfirmOpen =
+                    declineConfirmSessionId === session.session_id;
+                  const politeNoteDraft =
+                    politeNoteDrafts[session.session_id] ??
+                    DEFAULT_POLITE_DECLINE_NOTE;
                   const isPitfallOpen =
                     pitfallOpenSessionId === session.session_id;
                   const pitfallDraft = pitfallDrafts[session.session_id] ?? "";
                   const coachFeedback =
                     coachingFeedbackBySession[session.session_id] ?? null;
+                  const rawPostRef = stripMarkdownToPlainText(
+                    session.source_post_title ||
+                      session.title ||
+                      "主页迎宾咨询",
+                  );
+                  const concisePostLabel =
+                    rawPostRef.length > 34
+                      ? `${rawPostRef.slice(0, 34)}…`
+                      : rawPostRef;
+                  const cleanApplicantSummary = stripMarkdownToPlainText(
+                    session.applicant_summary,
+                  );
+                  const cleanReasonSummary = stripMarkdownToPlainText(
+                    session.reason_summary,
+                  );
                   const evalSummary = (
-                    session.reason_summary ||
-                    session.applicant_summary ||
+                    cleanApplicantSummary ||
+                    cleanReasonSummary ||
                     session.status_label_zh ||
                     "符合预期判断标准"
                   )
@@ -498,7 +689,7 @@ export function WorkspaceStage({
                                 flexWrap: "wrap",
                               }}
                             >
-                              <span>需求：{session.source_post_title || session.title} · 接待助理：</span>
+                              <span>来源：{concisePostLabel} · 接待助理：</span>
                               {!minimalistMode && session.assistant_bot.villager ? (
                                 <span
                                   style={{
@@ -547,19 +738,6 @@ export function WorkspaceStage({
                         </div>
                       </div>
 
-                      {session.reason_summary || session.applicant_summary ? (
-                        <div className="bc-screening-reason-box">
-                          <div className="bc-screening-reason-label">
-                            {isHost
-                              ? "🤖 AI 给你的大白话判断理由"
-                              : "💬 对方 AI 助理接待进展"}
-                          </div>
-                          <div className="bc-screening-reason-text">
-                            {session.reason_summary || session.applicant_summary}
-                          </div>
-                        </div>
-                      ) : null}
-
                       {session.qa_highlights.length > 0 ? (
                         <div className="bc-qa-highlights-row">
                           {session.qa_highlights.map((hl, idx) => (
@@ -567,6 +745,44 @@ export function WorkspaceStage({
                               • {hl}
                             </span>
                           ))}
+                        </div>
+                      ) : null}
+
+                      {cleanApplicantSummary || cleanReasonSummary ? (
+                        <div className="bc-screening-reason-box">
+                          {cleanApplicantSummary ? (
+                            <>
+                              <div className="bc-screening-reason-label">
+                                {isHost
+                                  ? "💬 访客来意与条件摘要"
+                                  : "💬 我的咨询条件摘要"}
+                              </div>
+                              <div className="bc-screening-reason-text">
+                                {cleanApplicantSummary}
+                              </div>
+                            </>
+                          ) : null}
+                          {cleanReasonSummary &&
+                          cleanReasonSummary !== cleanApplicantSummary ? (
+                            <div
+                              style={{
+                                marginTop: cleanApplicantSummary ? 6 : 0,
+                                paddingTop: cleanApplicantSummary ? 6 : 0,
+                                borderTop: cleanApplicantSummary
+                                  ? "1px dashed var(--border-subtle)"
+                                  : undefined,
+                              }}
+                            >
+                              <div className="bc-screening-reason-label">
+                                {isHost
+                                  ? "🤖 AI 初筛判断结论"
+                                  : "🤖 对方 AI 助理接待进展"}
+                              </div>
+                              <div className="bc-screening-reason-text">
+                                {cleanReasonSummary}
+                              </div>
+                            </div>
+                          ) : null}
                         </div>
                       ) : null}
 
@@ -608,15 +824,25 @@ export function WorkspaceStage({
                         {canTakeover ? (
                           <button
                             type="button"
-                            className="bc-btn sm"
+                            className={`bc-btn sm ${isDeclineConfirmOpen ? "active" : ""}`}
                             style={{ whiteSpace: "nowrap" }}
                             data-testid="screening-decline-btn"
                             disabled={busySessionId === session.session_id}
                             onClick={() => {
-                              if (!onDeclineScreening || busySessionId) return;
-                              setBusySessionId(session.session_id);
-                              void onDeclineScreening(session.session_id).finally(
-                                () => setBusySessionId(null),
+                              if (busySessionId) return;
+                              setPoliteNoteDrafts((prev) =>
+                                prev[session.session_id] !== undefined
+                                  ? prev
+                                  : {
+                                      ...prev,
+                                      [session.session_id]:
+                                        DEFAULT_POLITE_DECLINE_NOTE,
+                                    },
+                              );
+                              setDeclineConfirmSessionId((prev) =>
+                                prev === session.session_id
+                                  ? null
+                                  : session.session_id,
                               );
                             }}
                           >
@@ -624,6 +850,79 @@ export function WorkspaceStage({
                           </button>
                         ) : null}
                       </div>
+
+                      {isDeclineConfirmOpen && canTakeover ? (
+                        <div
+                          data-testid={`screening-decline-confirm-${session.session_id}`}
+                          style={{
+                            marginTop: 8,
+                            padding: "10px 12px",
+                            borderRadius: 10,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <label
+                            className="bc-field-label"
+                            style={{ marginBottom: 0, fontSize: "12px" }}
+                          >
+                            礼貌告别留言（将由接待助理发送给对方并归档）
+                          </label>
+                          <input
+                            type="text"
+                            className="bc-field-input"
+                            data-testid="screening-polite-note-input"
+                            value={politeNoteDraft}
+                            onChange={(e) =>
+                              setPoliteNoteDrafts((prev) => ({
+                                ...prev,
+                                [session.session_id]: e.target.value,
+                              }))
+                            }
+                          />
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "flex-end",
+                              gap: 8,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="bc-btn sm ghost"
+                              onClick={() => setDeclineConfirmSessionId(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="bc-btn sm primary"
+                              data-testid="screening-confirm-decline-btn"
+                              disabled={busySessionId === session.session_id}
+                              onClick={() => {
+                                if (!onDeclineScreening || busySessionId) return;
+                                setBusySessionId(session.session_id);
+                                const note = politeNoteDraft.trim();
+                                void onDeclineScreening(
+                                  session.session_id,
+                                  note || DEFAULT_POLITE_DECLINE_NOTE,
+                                )
+                                  .then(() => {
+                                    setDeclineConfirmSessionId(null);
+                                  })
+                                  .finally(() => setBusySessionId(null));
+                              }}
+                            >
+                              {busySessionId === session.session_id
+                                ? "归档中…"
+                                : "确认礼貌婉拒"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
 
                       {canCoach ? (
                         <div className="bc-screening-coach-card">

@@ -52,12 +52,103 @@ export function extractFts5Tokens(text: string): string[] {
   return tokens;
 }
 
+function isCjkCodePoint(code: number): boolean {
+  return (
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xf900 && code <= 0xfaff)
+  );
+}
+
+function isAsciiAlphaNumCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x61 && code <= 0x7a)
+  );
+}
+
+/**
+ * Extracts normalized index tokens for SQLite FTS5 (`unicode61`):
+ * - NFKC normalize + lowercase
+ * - CJK runs with length >= 2 emit ALL overlapping 2-character bigrams AND
+ *   distinct 1-character CJK unigrams so both multi-char and 1-char CJK
+ *   queries (`MATCH '"中"'`) execute directly against FTS5 without `LIKE` scans.
+ * - CJK runs with length === 1 emit the 1-character CJK unigram.
+ * - ASCII alphanumeric words emit tokens with length >= 2.
+ */
+export function extractFts5IndexTokens(text: string): string[] {
+  if (!text) {
+    return [];
+  }
+  const normalized = text.normalize("NFKC").toLowerCase();
+  const len = normalized.length;
+  const tokens: string[] = [];
+  const seenCjkUnigrams = new Set<string>();
+
+  let i = 0;
+  while (i < len) {
+    const code = normalized.charCodeAt(i);
+    if (isAsciiAlphaNumCode(code)) {
+      const start = i;
+      i += 1;
+      while (i < len && isAsciiAlphaNumCode(normalized.charCodeAt(i))) {
+        i += 1;
+      }
+      if (i - start >= 2) {
+        tokens.push(normalized.slice(start, i));
+      }
+      continue;
+    }
+
+    if (isCjkCodePoint(code)) {
+      const start = i;
+      i += 1;
+      while (i < len && isCjkCodePoint(normalized.charCodeAt(i))) {
+        i += 1;
+      }
+      const runLen = i - start;
+      if (runLen === 1) {
+        const ch = normalized.charAt(start);
+        if (!seenCjkUnigrams.has(ch)) {
+          seenCjkUnigrams.add(ch);
+          tokens.push(ch);
+        }
+      } else {
+        for (let j = start; j < i - 1; j += 1) {
+          tokens.push(normalized.slice(j, j + 2));
+        }
+        for (let j = start; j < i; j += 1) {
+          const ch = normalized.charAt(j);
+          if (!seenCjkUnigrams.has(ch)) {
+            seenCjkUnigrams.add(ch);
+            tokens.push(ch);
+          }
+        }
+      }
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return tokens;
+}
+
+/**
+ * Produces space-separated pre-tokenized text (CJK bigrams + distinct 1-char CJK
+ * unigrams + >=2-char ASCII words) ready for SQLite FTS5 (`unicode61`) indexing.
+ */
+export function tokenizeForFtsIndex(text: string): string {
+  return extractFts5IndexTokens(text).join(" ");
+}
+
 /**
  * Produces space-separated pre-tokenized text ready for SQLite FTS5 (`unicode61`)
- * so 2-character Chinese terms ("杭州", "滨江", "转租", "徒步", "应援") recall cleanly.
+ * so both 1-character ("中") and multi-character ("杭州", "滨江", "转租", "徒步", "应援")
+ * Chinese terms recall cleanly via FTS5.
  */
 export function tokenizeForFts5(text: string): string {
-  return extractFts5Tokens(text).join(" ");
+  return tokenizeForFtsIndex(text);
 }
 
 /**

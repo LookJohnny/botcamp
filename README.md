@@ -44,9 +44,9 @@ BotCamp is built by **Nous Technology (努斯科技)**. Our mission is to make A
 
 ## Try BotCamp
 
-**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.1.0/BotCamp-1.1.0-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.1.0)
+**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.4.0/BotCamp-1.4.0-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.4.0)
 
-**Sync across devices.** Run a BotCamp cloud server (`deploy/docker-compose.cloud.yml` or the [portable server bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.1.0/BotCamp-1.1.0-portable.tar.gz)) to sync Saved Messages, bookmarks, custom assistants, Circles, and deliverables across Mac (`⌘⇧K` or **Settings → Cloud Sync & Server**), Web, and Mobile PWA while keeping your local Runner paired.
+**Sync across devices.** Run a BotCamp cloud server (`deploy/docker-compose.cloud.yml` or the [portable server bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.4.0/BotCamp-1.4.0-portable.tar.gz)) to sync Saved Messages, bookmarks, custom assistants, Circles, and deliverables across Mac (`⌘⇧K` or **Settings → Cloud Sync & Server**), Web, and Mobile PWA while keeping your local Runner paired.
 
 You can skip setup and start by browsing the Plaza, sending a message, or saving a post. To try reviewing a draft, open the sample deliverable in the welcome guide. Select a sentence and leave the change you'd ask for.
 

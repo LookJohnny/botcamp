@@ -13,7 +13,7 @@ import {
 
 export interface CampSharePosterModalProps {
   readonly open: boolean;
-  readonly post: SocialPostView | null;
+  readonly post?: SocialPostView | null | undefined;
   readonly hostActor?: ActorView | null | undefined;
   readonly guardianVillager?: VillagerAvatarSpec | null | undefined;
   readonly guardianName?: string | undefined;
@@ -44,8 +44,15 @@ const CATEGORY_LABEL_MAP: Readonly<Record<SocialPostCategory, string>> = {
   tech: "🛠️ 技术协作",
 };
 
-function sanitizePosterText(raw: string): string {
+function normalizeSimplifiedChineseCopy(raw: string): string {
   return raw
+    .replace(/內容撰寫/gu, "内容撰写")
+    .replace(/內容/gu, "内容")
+    .replace(/撰寫/gu, "撰写");
+}
+
+function sanitizePosterText(raw: string): string {
+  return normalizeSimplifiedChineseCopy(raw)
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/[#>*`_[\]]/g, " ")
     .replace(/\s+/g, " ")
@@ -559,7 +566,7 @@ function renderPosterToCanvas(params: {
   ctx.fillStyle = "#3b7a4f";
   ctx.font = `600 14px ${fontStack}`;
   ctx.fillText(
-    `—— 工作室接待专家「${params.guardianName}」 · ${formatSpecialistArchetypeLabel(params.villager)}`,
+    `—— 工作室接待专家「${normalizeSimplifiedChineseCopy(params.guardianName)}」 · ${normalizeSimplifiedChineseCopy(formatSpecialistArchetypeLabel(params.villager))}`,
     360,
     413,
   );
@@ -680,7 +687,7 @@ function renderPosterToCanvas(params: {
 
 export function CampSharePosterModal({
   open,
-  post,
+  post = null,
   hostActor = null,
   guardianVillager = null,
   guardianName,
@@ -706,17 +713,18 @@ export function CampSharePosterModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
-  if (!open || !post) {
+  const effectiveHost = hostActor ?? post?.author ?? null;
+  if (!open || !effectiveHost) {
     return null;
   }
 
-  const effectiveHost = hostActor ?? post.author;
-  const hostName = effectiveHost.display_name;
+  const hostName = normalizeSimplifiedChineseCopy(effectiveHost.display_name);
   const hostHandle = effectiveHost.handle;
   const effectiveBot =
-    post.screening?.bot ?? (post.author.kind === "bot" ? post.author : null);
-  const rawCandidateGuardian =
-    guardianName?.trim() || effectiveBot?.display_name || "";
+    post?.screening?.bot ?? (post?.author.kind === "bot" ? post.author : null);
+  const rawCandidateGuardian = normalizeSimplifiedChineseCopy(
+    guardianName?.trim() || effectiveBot?.display_name || "",
+  );
   const isGenericDocBot =
     effectiveBot?.handle === "doc_helper" ||
     effectiveBot?.handle === "data_helper" ||
@@ -725,15 +733,21 @@ export function CampSharePosterModal({
     rawCandidateGuardian === "数据助手";
   const effectiveGuardianName =
     (!isGenericDocBot && rawCandidateGuardian) ||
-    (post.screening?.enabled ? "默认接待小助理" : "工作室小助理");
+    (post?.screening?.enabled || effectiveHost.gatekeeper?.enabled
+      ? "默认接待小助理"
+      : "工作室小助理");
   const effectiveVillager =
     guardianVillager ??
-    post.screening?.bot?.villager ??
-    post.author.villager ??
+    post?.screening?.bot?.villager ??
+    post?.author.villager ??
+    effectiveHost.villager ??
     DEFAULT_CAMP_MASCOT;
+  const archetypeLabel = normalizeSimplifiedChineseCopy(
+    formatSpecialistArchetypeLabel(effectiveVillager),
+  );
 
-  const rawTitle = post.title.trim();
-  const cleanBodyText = sanitizePosterText(post.body);
+  const rawTitle = normalizeSimplifiedChineseCopy((post?.title ?? "").trim());
+  const cleanBodyText = post ? sanitizePosterText(post.body) : "";
   const strippedRawTitle = rawTitle.replace(/(?:\.\.\.|…)+$/u, "").trim();
   const normCompare = (value: string): string =>
     value
@@ -746,17 +760,23 @@ export function CampSharePosterModal({
       normBody &&
       (normBody.startsWith(normTitle) || normTitle.startsWith(normBody)),
   );
-  const postTitle =
-    (titleRepeatsBody && cleanBodyText.length > 0 && cleanBodyText.length <= 96
-      ? cleanBodyText
-      : rawTitle) ||
-    post.screening?.goal?.trim() ||
-    `${hostName} 的 BotCamp 工作室招募邀请`;
-  const candidateSummary = sanitizePosterText(
-    post.screening?.goal?.trim() && !titleRepeatsBody
-      ? `${post.screening.goal.trim()} · ${post.body}`
-      : post.body,
-  ).slice(0, 140);
+  const postTitle = post
+    ? (titleRepeatsBody && cleanBodyText.length > 0 && cleanBodyText.length <= 96
+        ? cleanBodyText
+        : rawTitle) ||
+      sanitizePosterText(post.screening?.goal ?? "") ||
+      `${hostName} 的 BotCamp 工作室招募邀请`
+    : `${hostName} 的 BotCamp 智能体工作室`;
+  const candidateSummary = post
+    ? sanitizePosterText(
+        post.screening?.goal?.trim() && !titleRepeatsBody
+          ? `${post.screening.goal.trim()} · ${post.body}`
+          : post.body,
+      ).slice(0, 140)
+    : (
+        sanitizePosterText(effectiveHost.bio || "") ||
+        "以人为主 · AI 专家团队在线协作与需求初筛接待，欢迎直达工作室沟通合作需求。"
+      ).slice(0, 140);
   const normSummary = normCompare(candidateSummary);
   const postSummary =
     titleRepeatsBody ||
@@ -765,30 +785,60 @@ export function CampSharePosterModal({
       (normSummary === normTitle || normTitle.startsWith(normSummary)))
       ? ""
       : candidateSummary;
-  const passCode = buildPassCode(post.post_id);
-  const looksLikeActualHiring =
-    /(?:招聘|招人|招工|急聘|诚聘|全职|兼职|月薪|年薪|岗位)/u.test(
-      `${post.title} ${post.body}`,
-    );
-  const categoryLabel = post.post_category
+  const passCode = buildPassCode(post ? post.post_id : hostHandle);
+  const looksLikeActualHiring = post
+    ? /(?:招聘|招人|招工|急聘|诚聘|全职|兼职|月薪|年薪|岗位)/u.test(
+        `${post.title} ${post.body}`,
+      )
+    : false;
+  const categoryLabel = post?.post_category
     ? post.post_category === "hiring" && !looksLikeActualHiring
       ? "🤝 合作对接"
       : CATEGORY_LABEL_MAP[post.post_category]
     : null;
-  const previewTags = [
-    ...(post.screening?.enabled ? ["AI 伙伴初筛"] : []),
-    ...(post.circle ? [post.circle.title] : []),
-    ...(categoryLabel && post.post_category !== "general" ? [categoryLabel] : []),
-    ...post.tags.slice(0, 3),
-  ].slice(0, 4);
+  const rawPreviewTags = post
+    ? [
+        ...(post.screening?.enabled ? ["AI 伙伴初筛"] : []),
+        ...(post.circle ? [post.circle.title] : []),
+        ...(categoryLabel && post.post_category !== "general"
+          ? [categoryLabel]
+          : []),
+        ...post.tags.slice(0, 3),
+      ]
+    : [
+        "智能体工作室",
+        archetypeLabel,
+        effectiveHost.gatekeeper?.enabled ? "AI 伙伴初筛" : "在线协作对接",
+      ];
+  const seenPreviewTagSet = new Set<string>();
+  const previewTags = rawPreviewTags
+    .map((t) => normalizeSimplifiedChineseCopy(t.trim()))
+    .filter((t) => {
+      const key = t.replace(/^#+/, "").toLowerCase();
+      if (!key || seenPreviewTagSet.has(key)) return false;
+      seenPreviewTagSet.add(key);
+      return true;
+    })
+    .slice(0, 4);
 
+  const basePathname =
+    typeof window !== "undefined" && window.location?.pathname
+      ? window.location.pathname
+      : "/";
+  const shareParams = new URLSearchParams();
+  if (post?.circle) {
+    shareParams.set("circle", post.circle.circle_id);
+  }
+  if (post) {
+    shareParams.set("post", post.post_id);
+  }
+  if (hostHandle) {
+    shareParams.set("host", hostHandle);
+  }
+  const shareQuery = shareParams.toString();
   const shareUrl =
     typeof window !== "undefined" && window.location?.origin
-      ? `${window.location.origin}${
-          post.circle
-            ? `/?circle=${encodeURIComponent(post.circle.circle_id)}&post=${encodeURIComponent(post.post_id)}`
-            : `/?post=${encodeURIComponent(post.post_id)}`
-        }`
+      ? `${window.location.origin}${basePathname}${shareQuery ? `?${shareQuery}` : ""}`
       : "";
 
   const inviteText = `【BotCamp 工作室邀请】${hostName} 派了接待专家「${effectiveGuardianName}」在线接待：${postTitle} —— 欢迎点击链接直接咨询：${shareUrl || `通行口令 ${passCode}`}`;
@@ -842,9 +892,11 @@ export function CampSharePosterModal({
         postSummary,
         tags: previewTags,
         passCode,
-        isScreening: Boolean(post.screening?.enabled),
-        inquiryCount: post.screening?.inquiry_count ?? 0,
-        matchedCount: post.screening?.matched_count ?? 0,
+        isScreening: Boolean(
+          post?.screening?.enabled || effectiveHost.gatekeeper?.enabled,
+        ),
+        inquiryCount: post?.screening?.inquiry_count ?? 0,
+        matchedCount: post?.screening?.matched_count ?? 0,
       });
 
       const triggerDownload = (href: string, revokeAfter: boolean): void => {
@@ -891,16 +943,16 @@ export function CampSharePosterModal({
       role="presentation"
     >
       <div
-        className="bc-modal"
+        className="bc-modal bc-camp-share-poster-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="camp-share-poster-heading"
         style={{
           maxWidth: 488,
-          maxHeight: "calc(100dvh - 32px)",
+          maxHeight: "calc(100dvh - 24px)",
           overflowY: "auto",
-          padding: 16,
-          gap: 11,
+          padding: 15,
+          gap: 10,
           background: "var(--bg-surface)",
         }}
         onClick={(e) => e.stopPropagation()}
@@ -939,6 +991,7 @@ export function CampSharePosterModal({
 
         {/* Illustrated Cream Parchment Poster Preview */}
         <div
+          className="bc-camp-share-poster-card"
           style={{
             position: "relative",
             borderRadius: 20,
@@ -1014,9 +1067,10 @@ export function CampSharePosterModal({
             }}
           >
             <div
+              className="bc-camp-share-poster-mascot-ring"
               style={{
-                width: 102,
-                height: 102,
+                width: 96,
+                height: 96,
                 borderRadius: "50%",
                 background:
                   "radial-gradient(circle at 38% 28%, #ffffff 0%, #f1f9eb 62%, #d8efd2 100%)",
@@ -1030,7 +1084,7 @@ export function CampSharePosterModal({
             >
               <VillagerSprite
                 spec={effectiveVillager}
-                size={88}
+                size={80}
                 activityKind="celebrating"
               />
             </div>
@@ -1066,7 +1120,7 @@ export function CampSharePosterModal({
                 }}
               >
                 —— 工作室接待专家「{effectiveGuardianName}」 ·{" "}
-                {formatSpecialistArchetypeLabel(effectiveVillager)}
+                {archetypeLabel}
               </div>
             </div>
           </div>
@@ -1109,6 +1163,7 @@ export function CampSharePosterModal({
                 {previewTags.map((tag) => (
                   <span
                     key={tag}
+                    className="bc-poster-tag-pill"
                     style={{
                       fontSize: "11px",
                       fontWeight: 700,
@@ -1117,6 +1172,7 @@ export function CampSharePosterModal({
                       background: "#eef8ec",
                       border: "1px solid #a9d5b2",
                       color: "#24683b",
+                      whiteSpace: "nowrap",
                     }}
                   >
                     {tag.startsWith("#") ? tag : `#${tag}`}
@@ -1204,6 +1260,8 @@ export function CampSharePosterModal({
 
         {/* Shareable Invite Text Snippet Preview */}
         <div
+          className="bc-share-invite-url-box"
+          data-testid="camp-share-invite-url-box"
           style={{
             padding: "8px 11px",
             borderRadius: 10,
@@ -1212,6 +1270,8 @@ export function CampSharePosterModal({
             fontSize: "12px",
             color: "var(--text-secondary)",
             lineHeight: 1.45,
+            overflowWrap: "anywhere",
+            wordBreak: "break-all",
           }}
         >
           {inviteText}
@@ -1238,7 +1298,10 @@ export function CampSharePosterModal({
         ) : null}
 
         {/* Export & Copy Action Buttons */}
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div
+          className="bc-camp-share-poster-actions"
+          style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
+        >
           <button
             type="button"
             className="bc-btn"

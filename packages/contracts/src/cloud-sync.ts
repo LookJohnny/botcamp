@@ -11,6 +11,7 @@ export interface SyncUpstreamState {
   readonly configured: boolean;
   readonly upstream_url: string | null;
   readonly remote_handle: string | null;
+  readonly remote_server_instance_id?: string | null;
   readonly auto_sync: boolean;
   readonly last_pulled_seq: number;
   readonly last_pushed_seq: number;
@@ -79,6 +80,17 @@ export interface SyncBotMemoryRuleItem {
   readonly created_at: string;
 }
 
+export interface SyncDeletedBotMemoryRuleItem {
+  readonly rule_kind: SyncBotMemoryRuleKind;
+  readonly rule_text: string;
+  readonly deleted_at: string;
+}
+
+export interface SyncBotSlashCommandItem {
+  readonly cmd: string;
+  readonly desc: string;
+}
+
 export interface SyncCustomBotItem {
   readonly handle: string;
   readonly display_name: string;
@@ -89,9 +101,18 @@ export interface SyncCustomBotItem {
   readonly system_prompt: string;
   readonly ask_questions: string;
   readonly reject_rules: string;
+  readonly slash_commands?: readonly SyncBotSlashCommandItem[];
+  readonly template_id?: string | null;
   readonly memory_rules: readonly SyncBotMemoryRuleItem[];
+  readonly deleted_memory_rules?: readonly SyncDeletedBotMemoryRuleItem[];
   readonly updated_at: string;
+  readonly deleted?: boolean;
+  readonly deleted_at?: string | null;
 }
+
+export type SyncBotPlaybookItem = SyncCustomBotItem;
+
+export type SyncCollabExecutionMode = "single" | "compare_two" | "split_roles";
 
 export type SyncWorkspaceTaskStatus =
   | "queued"
@@ -124,6 +145,14 @@ export interface SyncTaskVariantCandidateItem {
   readonly content: string;
 }
 
+export interface SyncTaskRevisionSnapshot {
+  readonly revision: number;
+  readonly summary: string;
+  readonly artifacts: readonly SyncTaskArtifactItem[];
+  readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
+  readonly updated_at: string;
+}
+
 export interface SyncTaskItem {
   readonly task_id: string;
   readonly title: string;
@@ -132,11 +161,16 @@ export interface SyncTaskItem {
   readonly revision: number;
   readonly summary: string;
   readonly assigned_bot_handle?: string | null;
+  readonly collab_execution_mode?: SyncCollabExecutionMode;
   readonly artifacts: readonly SyncTaskArtifactItem[];
-  readonly variant_candidates: readonly SyncTaskVariantCandidateItem[];
-  readonly selected_variant_id: string | null;
+  readonly variant_candidates?: readonly SyncTaskVariantCandidateItem[];
+  readonly selected_variant_id?: string | null;
+  readonly revision_history?: readonly SyncTaskRevisionSnapshot[];
+  readonly last_annotations?: readonly unknown[];
   readonly created_at?: string;
   readonly updated_at: string;
+  readonly deleted?: boolean;
+  readonly deleted_at?: string | null;
 }
 
 export interface SyncCircleItem {
@@ -161,6 +195,30 @@ export interface SyncReadCursorItem {
   readonly updated_at?: string;
 }
 
+export interface SyncUploadItem {
+  readonly upload_id: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly byte_size: number;
+  readonly sha256: string;
+  readonly content_base64: string;
+  readonly thread_id?: string | null;
+  readonly created_at: string;
+}
+
+export interface SyncBookmarkedPostItem {
+  readonly post_id: string;
+  readonly author_handle: string;
+  readonly author_display_name: string;
+  readonly circle_id?: string | null;
+  readonly title: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly is_own_post?: boolean;
+}
+
 export interface SyncDeltaBundle {
   readonly preferences: SyncPreferencesItem | null;
   readonly saved_notes: readonly SyncSavedNoteItem[];
@@ -169,7 +227,11 @@ export interface SyncDeltaBundle {
   readonly tasks: readonly SyncTaskItem[];
   readonly circles: readonly SyncCircleItem[];
   readonly read_cursors: readonly SyncReadCursorItem[];
+  readonly uploads?: readonly SyncUploadItem[];
+  readonly bookmarked_posts?: readonly SyncBookmarkedPostItem[];
 }
+
+export type SyncBundle = SyncDeltaBundle;
 
 export interface SyncPullResponse {
   readonly server_instance_id: string;

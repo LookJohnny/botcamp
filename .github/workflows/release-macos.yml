@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.1.0)"
+        description: "Release version (e.g. 1.4.0)"
         required: false
-        default: "1.1.0"
+        default: "1.4.0"
 
 permissions:
   contents: write
@@ -38,7 +38,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             REL_VER="${GITHUB_REF_NAME#v}"
           else
-            REL_VER="${{ inputs.version || '1.1.0' }}"
+            REL_VER="${{ inputs.version || '1.4.0' }}"
           fi
           export BOTCAMP_RELEASE_VERSION="$REL_VER"
           bash scripts/build-macos-dmg.sh
