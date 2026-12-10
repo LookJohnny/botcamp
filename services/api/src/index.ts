@@ -52,6 +52,35 @@ import {
   type LiveRunnerStatusSnapshot,
 } from "./bot-orchestrator.js";
 import {
+  BOTCAMP_MEMORY_FILENAME,
+  BOTCAMP_MEMORY_INDEX_END,
+  BOTCAMP_MEMORY_INDEX_START,
+  CLI_MEMORY_CALLBACK_THREAD_TITLE,
+  CliMemoryService,
+  ensureCliMemoryTables,
+  parseBotcampMemoryMarkdown,
+  serializeBotcampMemoryMarkdown,
+  type CliConnectedRuntimeBotView,
+  type CliDiscoveredIntent,
+  type CliIntentKind,
+  type CliIntentPriority,
+  type CliIntentRecommendedCadence,
+  type CliIntentStatus,
+  type CliMemoryActivePulseStatus,
+  type CliMemoryBatchScheduleResult,
+  type CliMemoryBootstrapResult,
+  type CliMemoryCadenceKind,
+  type CliMemoryIntentScheduleResult,
+  type CliMemoryOverviewResponse,
+  type CliMemoryPulseEnqueueResult,
+  type CliMemoryPulseJobPayload,
+  type CliMemoryPulseMode,
+  type CliMemoryPulseReceipt,
+  type CliMemoryPulseScheduleView,
+  type CliMemoryServiceLiveRunnerStatus,
+  type CliMemoryServiceOptions,
+} from "./cli-memory-service.js";
+import {
   CloudLlmAbortedError,
   CloudLlmDriver,
   CloudLlmStreamError,
@@ -637,6 +666,33 @@ export {
   type CloudLlmChatMessage,
   type CloudLlmDriverOptions,
   type CloudLlmProtocol,
+  BOTCAMP_MEMORY_FILENAME,
+  BOTCAMP_MEMORY_INDEX_END,
+  BOTCAMP_MEMORY_INDEX_START,
+  CLI_MEMORY_CALLBACK_THREAD_TITLE,
+  CliMemoryService,
+  ensureCliMemoryTables,
+  parseBotcampMemoryMarkdown,
+  serializeBotcampMemoryMarkdown,
+  type CliConnectedRuntimeBotView,
+  type CliDiscoveredIntent,
+  type CliIntentKind,
+  type CliIntentPriority,
+  type CliIntentRecommendedCadence,
+  type CliIntentStatus,
+  type CliMemoryActivePulseStatus,
+  type CliMemoryBatchScheduleResult,
+  type CliMemoryBootstrapResult,
+  type CliMemoryCadenceKind,
+  type CliMemoryIntentScheduleResult,
+  type CliMemoryOverviewResponse,
+  type CliMemoryPulseEnqueueResult,
+  type CliMemoryPulseJobPayload,
+  type CliMemoryPulseMode,
+  type CliMemoryPulseReceipt,
+  type CliMemoryPulseScheduleView,
+  type CliMemoryServiceLiveRunnerStatus,
+  type CliMemoryServiceOptions,
   type CloudLlmProviderSecretRecord,
   type CloudLlmProviderView,
   type CloudLlmStreamRequest,
@@ -1814,6 +1870,7 @@ export class BotCampApiGateway {
   readonly platformEvents: PlatformEventHub;
   readonly campActivityTracker: CampActivityTracker;
   readonly cloudLlmDriver: CloudLlmDriver;
+  readonly cliMemoryService: CliMemoryService;
   readonly botOrchestrator: BotOrchestrator;
   private readonly defaultBrowserPrincipalId: string | undefined;
   private readonly allowDevImpersonation: boolean;
@@ -1984,11 +2041,23 @@ export class BotCampApiGateway {
           ? { fetchImpl: options.cloudLlmFetch }
           : {}),
       });
+    this.cliMemoryService = new CliMemoryService({
+      store: this.platformStore,
+      events: this.platformEvents,
+      getLiveRunnerStatus: (ownerActorId?: string) => {
+        const snap = this.getLiveRunnerStatusSnapshot(ownerActorId);
+        return {
+          runnerOnline: snap.runnerOnline,
+          inspections: snap.inspections,
+        };
+      },
+    });
     this.botOrchestrator = new BotOrchestrator({
       store: this.platformStore,
       events: this.platformEvents,
       cloudLlmDriver: this.cloudLlmDriver,
       campActivityTracker: this.campActivityTracker,
+      cliMemoryService: this.cliMemoryService,
       getLiveRunnerStatus: (ownerActorId?: string) =>
         this.getLiveRunnerStatusSnapshot(ownerActorId),
       ...(options?.defaultSourceProjectDir !== undefined
@@ -2443,8 +2512,9 @@ export class BotCampApiGateway {
   }
 
   async tickDueBotSchedules(nowMs?: number): Promise<number> {
-    const executed = await this.botOrchestrator.runDueSchedules(nowMs);
-    return executed.length;
+    const res =
+      await this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
+    return res.scheduleRuns.length + res.memoryPulsesEnqueued;
   }
 
   close(): void {
@@ -2981,6 +3051,7 @@ export class BotCampApiGateway {
       events: this.platformEvents,
       campActivityTracker: this.campActivityTracker,
       orchestrator: this.botOrchestrator,
+      cliMemoryService: this.cliMemoryService,
       cloudLlmDriver: this.cloudLlmDriver,
       defaultDemoHandle,
       allowDevImpersonation: this.allowDevImpersonation,
@@ -4355,6 +4426,16 @@ export class BotCampApiGateway {
         });
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
         this.recordRunnerHeartbeatSnapshot(snapshot, ownerKey);
+        if (!pausedLocally && runtimeInspections.length > 0) {
+          try {
+            this.cliMemoryService.onRunnerHeartbeat({
+              ownerActorId: ownerKey,
+              inspections: runtimeInspections,
+            });
+          } catch {
+            // Isolate CLI auto-connect errors from Runner heartbeat lifecycle
+          }
+        }
         const isDevBootstrapDevice =
           this.isSharedLocalWorkstationRunner &&
           this.devBootstrapDeviceId !== null &&
@@ -4564,6 +4645,13 @@ export class BotCampApiGateway {
           claims.owner_principal_id,
           isClaimBootstrapDevice,
         );
+        if (claimed.job?.job_kind === "memory_pulse") {
+          try {
+            this.cliMemoryService.handleMemoryPulseJobClaimed(claimed.job);
+          } catch {
+            // Isolate CLI memory state tracking from job claim response
+          }
+        }
         if (claimed.task) {
           if (claimed.job?.review_id) {
             const refreshedMsg = this.platformStore.findLatestBotMessageForTask(
@@ -4761,6 +4849,13 @@ export class BotCampApiGateway {
               : {}),
           });
           if (!res.replayed) {
+            if (res.job.job_kind === "memory_pulse") {
+              try {
+                this.cliMemoryService.handleMemoryPulseJobStopped(res.job);
+              } catch {
+                // Isolate CLI memory stop sync
+              }
+            }
             if (res.message) {
               this.platformEvents.publish({
                 type: "im.message.updated",
@@ -5036,6 +5131,21 @@ export class BotCampApiGateway {
               : {}),
           });
 
+          let memoryPulseOutcome: {
+            readonly overview: CliMemoryOverviewResponse | null;
+            readonly callbackMessage: PlatformMessageView | null;
+            readonly upsertedIntentsCount: number;
+          } | null = null;
+          if (!res.replayed && res.job.job_kind === "memory_pulse") {
+            memoryPulseOutcome =
+              this.cliMemoryService.handleMemoryPulseJobCompleted({
+                job: res.job,
+                assistantText,
+                artifacts,
+                rawReceipt: payload["memory_pulse_receipt"],
+              });
+          }
+
           if (!res.replayed) {
             if (res.message) {
               this.platformEvents.publish({
@@ -5231,6 +5341,12 @@ export class BotCampApiGateway {
               task: res.task,
               review: res.review,
               screening_session: res.screeningSession,
+              ...(memoryPulseOutcome !== null
+                ? {
+                    callback_message: memoryPulseOutcome.callbackMessage,
+                    cli_memory_overview: memoryPulseOutcome.overview,
+                  }
+                : {}),
             }),
           };
         }
@@ -5254,6 +5370,16 @@ export class BotCampApiGateway {
             : {}),
         });
         if (!res.replayed) {
+          if (res.job.job_kind === "memory_pulse") {
+            try {
+              this.cliMemoryService.handleMemoryPulseJobFailed({
+                job: res.job,
+                errorMessage,
+              });
+            } catch {
+              // Isolate CLI memory failure notification
+            }
+          }
           if (res.message) {
             this.platformEvents.publish({
               type: "im.message.updated",

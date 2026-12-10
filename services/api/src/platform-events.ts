@@ -18,7 +18,8 @@ export type PlatformEventType =
   | "screening.session.updated"
   | "onboarding.updated"
   | "camp.updated"
-  | "sync.applied";
+  | "sync.applied"
+  | "cli.memory.updated";
 
 export interface PlatformRealtimeEvent<T = unknown> {
   readonly id: string;

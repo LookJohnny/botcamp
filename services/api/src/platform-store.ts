@@ -862,7 +862,8 @@ export type RunnerBotJobStatus =
 export type RunnerBotJobKind =
   | "execute"
   | "apply_changes"
-  | "rollback_changes";
+  | "rollback_changes"
+  | "memory_pulse";
 
 export interface PatchManifestEntry {
   readonly relative_path: string;
@@ -1519,6 +1520,7 @@ export interface RunnerBotJobView {
   readonly target_attempt_id: string | null;
   readonly expected_diff_sha256: string | null;
   readonly patch_manifest_json: string | null;
+  readonly memory_pulse_payload_json: string | null;
   readonly delegation_depth: number;
   readonly review_id: string | null;
   readonly input_files_json: string;
@@ -1686,6 +1688,7 @@ interface RunnerBotJobRow {
   readonly target_attempt_id?: string | null;
   readonly expected_diff_sha256?: string | null;
   readonly patch_manifest_json?: string | null;
+  readonly memory_pulse_payload_json?: string | null;
   readonly delegation_depth?: number;
   readonly review_id?: string | null;
   readonly input_files_json?: string;
@@ -2468,7 +2471,7 @@ const WEEKDAY_SHORT_TO_INDEX: Readonly<Record<string, number>> = {
   Sat: 6,
 };
 
-function isValidIanaTimeZone(timeZone: string): boolean {
+export function isValidIanaTimeZone(timeZone: string): boolean {
   const trimmed = timeZone.trim();
   if (trimmed.length === 0 || trimmed.length > 80) {
     return false;
@@ -2982,7 +2985,7 @@ function computeNextCronRunIso(
   );
 }
 
-function computeNextScheduleRunAt(params: {
+export function computeNextScheduleRunAt(params: {
   readonly status: BotScheduleStatus;
   readonly cadenceKind: BotScheduleCadenceKind;
   readonly runTimeLocal: string;
@@ -3591,6 +3594,7 @@ function mapRunnerBotJobRow(row: RunnerBotJobRow): RunnerBotJobView {
     target_attempt_id: row.target_attempt_id ?? null,
     expected_diff_sha256: row.expected_diff_sha256 ?? null,
     patch_manifest_json: row.patch_manifest_json ?? null,
+    memory_pulse_payload_json: row.memory_pulse_payload_json ?? null,
     delegation_depth:
       typeof row.delegation_depth === "number" ? row.delegation_depth : 0,
     review_id: row.review_id ?? null,
@@ -4781,6 +4785,14 @@ export class PlatformStore {
     this.syncMissingActorsFts();
     this.migrateFtsUnigramV14IfNeeded();
     this.sweepExpiredRunnerJobLeases();
+  }
+
+  getDatabaseHandle(): DatabaseSync {
+    return this.db;
+  }
+
+  runAtomicTransaction<T>(fn: () => T): T {
+    return this.runInTransaction(fn);
   }
 
   private recordLastBackupSuccessTimestampSeconds(epochSec: number): void {
@@ -6500,7 +6512,7 @@ export class PlatformStore {
 
       CREATE TABLE IF NOT EXISTS runner_bot_jobs (
         job_id TEXT PRIMARY KEY,
-        job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes')),
+        job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse')),
         task_id TEXT REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
         thread_id TEXT REFERENCES im_threads(thread_id) ON DELETE CASCADE,
         bot_message_id TEXT REFERENCES im_messages(message_id) ON DELETE CASCADE,
@@ -6515,6 +6527,7 @@ export class PlatformStore {
         target_attempt_id TEXT DEFAULT NULL,
         expected_diff_sha256 TEXT DEFAULT NULL,
         patch_manifest_json TEXT DEFAULT NULL,
+        memory_pulse_payload_json TEXT DEFAULT NULL,
         input_files_json TEXT NOT NULL DEFAULT '[]',
         delegation_depth INTEGER NOT NULL DEFAULT 0,
         review_id TEXT DEFAULT NULL,
@@ -6732,6 +6745,7 @@ export class PlatformStore {
       { name: "target_attempt_id", definition: "TEXT DEFAULT NULL" },
       { name: "expected_diff_sha256", definition: "TEXT DEFAULT NULL" },
       { name: "patch_manifest_json", definition: "TEXT DEFAULT NULL" },
+      { name: "memory_pulse_payload_json", definition: "TEXT DEFAULT NULL" },
       { name: "input_files_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
       { name: "delegation_depth", definition: "INTEGER NOT NULL DEFAULT 0" },
       { name: "review_id", definition: "TEXT DEFAULT NULL" },
@@ -6839,7 +6853,7 @@ export class PlatformStore {
         this.db.exec(`
           CREATE TABLE runner_bot_jobs__v09_mig (
             job_id TEXT PRIMARY KEY,
-            job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes')),
+            job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse')),
             task_id TEXT REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
             thread_id TEXT REFERENCES im_threads(thread_id) ON DELETE CASCADE,
             bot_message_id TEXT REFERENCES im_messages(message_id) ON DELETE CASCADE,
@@ -6973,6 +6987,72 @@ export class PlatformStore {
       }
     }
 
+    // Losslessly widen `runner_bot_jobs.job_kind` CHECK constraint from 3 values to include `'memory_pulse'`
+    const rjJobKindSchema = this.db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'runner_bot_jobs'",
+      )
+      .get() as { readonly sql?: string } | undefined;
+    if (
+      rjJobKindSchema?.sql &&
+      /job_kind[^,\n)]*IN\s*\(/i.test(rjJobKindSchema.sql) &&
+      !rjJobKindSchema.sql.includes("'memory_pulse'")
+    ) {
+      const migName = "runner_bot_jobs__v49_mem_mig";
+      const renamedSql = rjJobKindSchema.sql.replace(
+        /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`]?runner_bot_jobs["'`]?/i,
+        `CREATE TABLE ${migName}`,
+      );
+      const widenedExact = renamedSql.replace(
+        /job_kind\s+IN\s*\(\s*'execute'\s*,\s*'apply_changes'\s*,\s*'rollback_changes'\s*\)/gi,
+        "job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse')",
+      );
+      const finalCreateSql = widenedExact.includes("'memory_pulse'")
+        ? widenedExact
+        : widenedExact.replace(
+            /(job_kind\s+IN\s*\([^)]*)\)/gi,
+            "$1, 'memory_pulse')",
+          );
+      const dependentObjects = this.db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE tbl_name = 'runner_bot_jobs' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+        )
+        .all() as unknown as { readonly sql: string }[];
+      const colRows = this.db
+        .prepare("PRAGMA table_info(runner_bot_jobs)")
+        .all() as unknown as { readonly name: string }[];
+      const colList = colRows.map((c) => `"${c.name}"`).join(", ");
+      this.db.exec("PRAGMA foreign_keys = OFF;");
+      this.db.exec("PRAGMA legacy_alter_table = ON;");
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        this.db.exec(`
+          DROP TABLE IF EXISTS ${migName};
+          ${finalCreateSql};
+          INSERT INTO ${migName} (${colList}) SELECT ${colList} FROM runner_bot_jobs;
+          DROP TABLE runner_bot_jobs;
+          ALTER TABLE ${migName} RENAME TO runner_bot_jobs;
+        `);
+        for (const dep of dependentObjects) {
+          this.db.exec(`${dep.sql};`);
+        }
+        this.db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_runner_bot_jobs_status ON runner_bot_jobs(status, created_at ASC);",
+        );
+        this.db.exec("COMMIT;");
+      } catch (error) {
+        try {
+          this.db.exec("ROLLBACK;");
+        } catch {
+          // Ignore rollback failure
+        }
+        throw error;
+      } finally {
+        this.db.exec("PRAGMA legacy_alter_table = OFF;");
+        this.db.exec("PRAGMA foreign_keys = ON;");
+      }
+    }
+
     ensureColumns("platform_uploads", [
       { name: "storage_mode", definition: "TEXT NOT NULL DEFAULT 'inline_base64'" },
       { name: "blob_relpath", definition: "TEXT DEFAULT NULL" },
@@ -7056,6 +7136,7 @@ export class PlatformStore {
       { name: "target_device_id", definition: "TEXT DEFAULT NULL" },
       { name: "terminal_action", definition: "TEXT DEFAULT NULL" },
       { name: "terminal_receipt_sha256", definition: "TEXT DEFAULT NULL" },
+      { name: "memory_pulse_payload_json", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureGoldenPathsSchema(this.db);
     ensureColumns("platform_paired_device_credentials", [
@@ -21662,6 +21743,7 @@ export class PlatformStore {
     readonly slashCommands?: readonly SlashCommandSpec[];
     readonly villagerPrompt?: string;
     readonly villager?: Partial<VillagerAvatarSpec>;
+    readonly skipOnboardingAdvance?: boolean;
   }): PublicActorView {
     const rawHandle = params.handle?.trim() ?? "";
     const handle =
@@ -21937,7 +22019,11 @@ export class PlatformStore {
 
     // Auto-advance onboarding step 2 ("adopted first assistant Bot") for human owners
     const ownerRow = this.getActorRowById(params.ownerActorId);
-    if (ownerRow && ownerRow.kind === "human") {
+    if (
+      params.skipOnboardingAdvance !== true &&
+      ownerRow &&
+      ownerRow.kind === "human"
+    ) {
       const currentProgress = this.db
         .prepare(
           "SELECT step2_bot_adopted, adopted_bot_handle FROM platform_onboarding_progress WHERE actor_id = ?",
@@ -24804,6 +24890,7 @@ export class PlatformStore {
     readonly targetAttemptId?: string | null;
     readonly expectedDiffSha256?: string | null;
     readonly patchManifestJson?: string | null;
+    readonly memoryPulsePayloadJson?: string | null;
     readonly inputFilesJson?: string | null;
     readonly delegationDepth?: number;
     readonly reviewId?: string | null;
@@ -24870,10 +24957,10 @@ export class PlatformStore {
            target_comment_post_id, parent_comment_id,
            bot_actor_id, bot_handle, oar_runtime_family, permission_profile,
            prompt, source_project_dir, target_attempt_id, expected_diff_sha256,
-           patch_manifest_json, input_files_json, delegation_depth, review_id,
+           patch_manifest_json, memory_pulse_payload_json, input_files_json, delegation_depth, review_id,
            status, claimed_by_device_id, owner_actor_id, target_device_id,
            error_message, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, NULL, ?, ?)`,
       )
       .run(
         jobId,
@@ -24892,6 +24979,7 @@ export class PlatformStore {
         params.targetAttemptId ?? null,
         params.expectedDiffSha256 ?? null,
         params.patchManifestJson ?? null,
+        params.memoryPulsePayloadJson ?? null,
         params.inputFilesJson ?? "[]",
         rawDepth,
         reviewId,
@@ -24920,6 +25008,13 @@ export class PlatformStore {
 
   getRunnerBotJob(jobId: string): RunnerBotJobView {
     return this.requireRunnerBotJob(jobId);
+  }
+
+  getRunnerBotJobOrNull(jobId: string): RunnerBotJobView | null {
+    const row = this.db
+      .prepare("SELECT * FROM runner_bot_jobs WHERE job_id = ?")
+      .get(jobId) as RunnerBotJobRow | undefined;
+    return row ? mapRunnerBotJobRow(row) : null;
   }
 
   listStopRequestedJobIds(deviceId?: string): readonly string[] {
@@ -26641,6 +26736,30 @@ export class PlatformStore {
           review: null,
           screeningSession: null,
           assistantText: "",
+          memberActorIds,
+          replayed: false,
+        });
+      }
+
+      // 2.5. CLI Memory Pulse completion (`memory_pulse`):
+      //      Persist terminal completion cleanly; CliMemoryService updates BOTCAMP_MEMORY.md,
+      //      discovered intents, and posts the rich callback message to the memory thread.
+      if (job.job_kind === "memory_pulse") {
+        const cleanText =
+          redactSensitiveDiagnostics(params.assistantText).trim() ||
+          "已完成本机 CLI 记忆检索与需求同步。";
+        commitComplete();
+        const memberActorIds = this.getJobEventTargetActorIds(job);
+        return Object.freeze({
+          job: this.requireRunnerBotJob(job.job_id),
+          message: null,
+          refreshedTaskMessage: null,
+          noticeMessage: null,
+          comment: null,
+          task: null,
+          review: null,
+          screeningSession: null,
+          assistantText: cleanText,
           memberActorIds,
           replayed: false,
         });
@@ -32231,6 +32350,20 @@ export class PlatformStore {
       created_at: row.created_at,
       updated_at: row.updated_at,
     });
+  }
+
+  getBotScheduleOrNull(
+    scheduleId: string,
+    ownerActorId: string,
+  ): BotScheduleView | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM platform_bot_schedules WHERE schedule_id = ? AND owner_actor_id = ?",
+      )
+      .get(scheduleId.trim(), ownerActorId) as
+      | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
+      | undefined;
+    return row ? this.hydrateBotScheduleRow(row) : null;
   }
 
   listBotSchedulesForActor(ownerActorId: string): readonly BotScheduleView[] {

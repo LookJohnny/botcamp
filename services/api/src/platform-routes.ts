@@ -18,6 +18,12 @@ import {
   validateMarkdownAnnotationsPreFlight,
   type BotOrchestrator,
 } from "./bot-orchestrator.js";
+import type {
+  CliIntentStatus,
+  CliMemoryCadenceKind,
+  CliMemoryPulseMode,
+  CliMemoryService,
+} from "./cli-memory-service.js";
 import type { CloudLlmDriver } from "./cloud-llm-driver.js";
 import {
   SseSubscriberLimitError,
@@ -179,6 +185,7 @@ export interface PlatformRouteContext {
   readonly events: PlatformEventHub;
   readonly campActivityTracker?: CampActivityTracker;
   readonly orchestrator?: BotOrchestrator;
+  readonly cliMemoryService?: CliMemoryService;
   readonly cloudLlmDriver?: CloudLlmDriver;
   readonly defaultDemoHandle: string | null;
   readonly allowDevImpersonation: boolean;
@@ -6149,6 +6156,304 @@ export async function handlePlatformRoute(
       ownerActorId: me.actor_id,
     });
     return { status: 200, body: deleted };
+  }
+
+  // ─── CLI-Native Memory (`BOTCAMP_MEMORY.md`) & Trigger Control Hub ──────
+
+  if (pathname.startsWith("/v1/platform/cli-memory/")) {
+    const cliMemory = ctx.cliMemoryService;
+    if (!cliMemory) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        503,
+        "CLI memory service is unavailable.",
+      );
+    }
+
+    const parseOptionalCliCadence = (
+      payload: Readonly<Record<string, unknown>>,
+    ): CliMemoryCadenceKind | undefined => {
+      const raw = asStrictOptionalString(payload["cadence_kind"], "cadence_kind");
+      if (raw === undefined) {
+        return undefined;
+      }
+      if (
+        raw !== "daily" &&
+        raw !== "weekdays" &&
+        raw !== "weekly" &&
+        raw !== "interval" &&
+        raw !== "cron"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid cadence_kind "${raw}": expected daily, weekdays, weekly, interval, or cron.`,
+        );
+      }
+      return raw;
+    };
+
+    if (method === "GET" && pathname === "/v1/platform/cli-memory/overview") {
+      return {
+        status: 200,
+        body: cliMemory.getOverview(me.actor_id),
+      };
+    }
+
+    if (method === "POST" && pathname === "/v1/platform/cli-memory/bootstrap") {
+      const payload = asObject(req.body);
+      const forcePulse = asStrictOptionalScheduleBoolean(
+        payload,
+        "force_pulse",
+      );
+      const cliFamily = asStrictOptionalString(
+        payload["cli_family"],
+        "cli_family",
+      );
+      const res = cliMemory.bootstrap({
+        ownerActorId: me.actor_id,
+        ...(forcePulse !== undefined ? { forcePulse } : {}),
+        ...(cliFamily !== undefined ? { cliFamily } : {}),
+      });
+      return { status: 200, body: res };
+    }
+
+    if (method === "POST" && pathname === "/v1/platform/cli-memory/pulse") {
+      const payload = asObject(req.body);
+      const rawMode = asStrictOptionalString(payload["mode"], "mode");
+      let mode: CliMemoryPulseMode | undefined;
+      if (rawMode !== undefined) {
+        if (rawMode !== "discover" && rawMode !== "feedback") {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid mode "${rawMode}": expected "discover" or "feedback".`,
+          );
+        }
+        mode = rawMode;
+      }
+      const feedbackText = asStrictOptionalString(
+        payload["feedback_text"],
+        "feedback_text",
+      );
+      const cliFamily = asStrictOptionalString(
+        payload["cli_family"],
+        "cli_family",
+      );
+      const res = cliMemory.enqueuePulse({
+        ownerActorId: me.actor_id,
+        ...(mode !== undefined ? { mode } : {}),
+        ...(feedbackText !== undefined ? { feedbackText } : {}),
+        ...(cliFamily !== undefined ? { cliFamily } : {}),
+      });
+      return { status: 201, body: res };
+    }
+
+    if (method === "PATCH" && pathname === "/v1/platform/cli-memory/schedule") {
+      const payload = asObject(req.body);
+      const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
+      const autoConnectEnabled = asStrictOptionalScheduleBoolean(
+        payload,
+        "auto_connect_enabled",
+      );
+      const cadenceKind = parseOptionalCliCadence(payload);
+      const runTimeLocal = asStrictOptionalString(
+        payload["run_time_local"],
+        "run_time_local",
+      );
+      const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+      const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
+      const intervalHours = asStrictOptionalScheduleInt(
+        payload,
+        "interval_hours",
+        true,
+      );
+      const cronExpr = asStrictOptionalNullableString(
+        payload["cron_expr"],
+        "cron_expr",
+      );
+      const preferredCliFamily = asStrictOptionalString(
+        payload["preferred_cli_family"],
+        "preferred_cli_family",
+      );
+
+      const res = cliMemory.updatePulseSchedule({
+        ownerActorId: me.actor_id,
+        ...(enabled !== undefined ? { enabled } : {}),
+        ...(cadenceKind !== undefined ? { cadenceKind } : {}),
+        ...(runTimeLocal !== undefined ? { runTimeLocal } : {}),
+        ...(timezone !== undefined ? { timezone } : {}),
+        ...(weekday !== undefined ? { weekday } : {}),
+        ...(intervalHours !== undefined ? { intervalHours } : {}),
+        ...(cronExpr !== undefined ? { cronExpr } : {}),
+        ...(preferredCliFamily !== undefined ? { preferredCliFamily } : {}),
+        ...(autoConnectEnabled !== undefined ? { autoConnectEnabled } : {}),
+      });
+      return { status: 200, body: res };
+    }
+
+    if (
+      method === "POST" &&
+      pathname === "/v1/platform/cli-memory/intents/batch-schedule"
+    ) {
+      const payload = asObject(req.body);
+      const intentIds = asStrictStringArray(
+        payload["intent_ids"],
+        "intent_ids",
+      );
+      const rawKind = asStrictOptionalString(payload["kind"], "kind");
+      let kind: "all" | "explicit" | "latent" | undefined;
+      if (rawKind !== undefined) {
+        if (rawKind !== "all" && rawKind !== "explicit" && rawKind !== "latent") {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid kind "${rawKind}": expected all, explicit, or latent.`,
+          );
+        }
+        kind = rawKind;
+      }
+      const cadenceKind = parseOptionalCliCadence(payload);
+      const runTimeLocal = asStrictOptionalString(
+        payload["run_time_local"],
+        "run_time_local",
+      );
+      const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+      const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
+      const intervalHours = asStrictOptionalScheduleInt(
+        payload,
+        "interval_hours",
+        true,
+      );
+      const cronExpr = asStrictOptionalNullableString(
+        payload["cron_expr"],
+        "cron_expr",
+      );
+      const cliFamily = asStrictOptionalString(
+        payload["cli_family"],
+        "cli_family",
+      );
+      const precheckMode = parseStrictOptionalPrecheckMode(payload);
+      const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
+
+      const res = cliMemory.batchScheduleIntents({
+        ownerActorId: me.actor_id,
+        ...(intentIds !== undefined ? { intentIds } : {}),
+        ...(kind !== undefined ? { kind } : {}),
+        ...(cadenceKind !== undefined ? { cadenceKind } : {}),
+        ...(runTimeLocal !== undefined ? { runTimeLocal } : {}),
+        ...(timezone !== undefined ? { timezone } : {}),
+        ...(weekday !== undefined ? { weekday } : {}),
+        ...(intervalHours !== undefined ? { intervalHours } : {}),
+        ...(cronExpr !== undefined ? { cronExpr } : {}),
+        ...(cliFamily !== undefined ? { cliFamily } : {}),
+        ...(precheckMode !== undefined ? { precheckMode } : {}),
+        ...(enabled !== undefined ? { enabled } : {}),
+      });
+      return { status: 200, body: res };
+    }
+
+    const intentScheduleMatch =
+      /^\/v1\/platform\/cli-memory\/intents\/([^/]+)\/schedule$/.exec(pathname);
+    if (method === "POST" && intentScheduleMatch) {
+      const intentId = decodeSegment(intentScheduleMatch[1]);
+      const payload = asObject(req.body);
+      const cadenceKind = parseOptionalCliCadence(payload);
+      const runTimeLocal = asStrictOptionalString(
+        payload["run_time_local"],
+        "run_time_local",
+      );
+      const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+      const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
+      const intervalHours = asStrictOptionalScheduleInt(
+        payload,
+        "interval_hours",
+        true,
+      );
+      const cronExpr = asStrictOptionalNullableString(
+        payload["cron_expr"],
+        "cron_expr",
+      );
+      const cliFamily = asStrictOptionalString(
+        payload["cli_family"],
+        "cli_family",
+      );
+      const botHandle = asStrictOptionalString(
+        payload["bot_handle"],
+        "bot_handle",
+      );
+      const title = asStrictOptionalString(payload["title"], "title");
+      const instruction = asStrictOptionalString(
+        payload["instruction"],
+        "instruction",
+      );
+      const precheckMode = parseStrictOptionalPrecheckMode(payload);
+      const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
+
+      const res = cliMemory.scheduleIntent({
+        ownerActorId: me.actor_id,
+        intentId,
+        ...(cadenceKind !== undefined ? { cadenceKind } : {}),
+        ...(runTimeLocal !== undefined ? { runTimeLocal } : {}),
+        ...(timezone !== undefined ? { timezone } : {}),
+        ...(weekday !== undefined ? { weekday } : {}),
+        ...(intervalHours !== undefined ? { intervalHours } : {}),
+        ...(cronExpr !== undefined ? { cronExpr } : {}),
+        ...(cliFamily !== undefined ? { cliFamily } : {}),
+        ...(botHandle !== undefined ? { botHandle } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(instruction !== undefined ? { instruction } : {}),
+        ...(precheckMode !== undefined ? { precheckMode } : {}),
+        ...(enabled !== undefined ? { enabled } : {}),
+      });
+      return { status: 200, body: res };
+    }
+
+    const intentPatchMatch =
+      /^\/v1\/platform\/cli-memory\/intents\/([^/]+)$/.exec(pathname);
+    if (method === "PATCH" && intentPatchMatch) {
+      const intentId = decodeSegment(intentPatchMatch[1]);
+      const payload = asObject(req.body);
+      const rawStatus = asStrictOptionalString(payload["status"], "status");
+      let status: CliIntentStatus | undefined;
+      if (rawStatus !== undefined) {
+        if (
+          rawStatus !== "new" &&
+          rawStatus !== "active" &&
+          rawStatus !== "scheduled" &&
+          rawStatus !== "completed" &&
+          rawStatus !== "dismissed"
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid status "${rawStatus}": expected new, active, scheduled, completed, or dismissed.`,
+          );
+        }
+        status = rawStatus;
+      }
+      const title = asStrictOptionalString(payload["title"], "title");
+      const summary = asStrictOptionalString(payload["summary"], "summary");
+      const suggestedPrompt = asStrictOptionalString(
+        payload["suggested_prompt"],
+        "suggested_prompt",
+      );
+      const syncViaCli = asStrictOptionalScheduleBoolean(
+        payload,
+        "sync_via_cli",
+      );
+
+      const res = cliMemory.updateIntent({
+        ownerActorId: me.actor_id,
+        intentId,
+        ...(status !== undefined ? { status } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(suggestedPrompt !== undefined ? { suggestedPrompt } : {}),
+        ...(syncViaCli !== undefined ? { syncViaCli } : {}),
+      });
+      return { status: 200, body: res };
+    }
   }
 
   // ─── Cloud LLM Providers & Local OAR Runtimes ────────────────────────────
