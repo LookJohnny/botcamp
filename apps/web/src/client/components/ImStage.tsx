@@ -1,6 +1,7 @@
 import {
   ArrowUp,
   BookmarkPlus,
+  BrainCircuit,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -20,6 +21,7 @@ import {
   Paperclip,
   Pencil,
   Pin,
+  RefreshCw,
   RotateCcw,
   SearchCheck,
   Settings2,
@@ -37,6 +39,8 @@ import type {
   ActiveTyper,
   ActorView,
   CampOverviewView,
+  CliMemoryHubTab,
+  CliMemoryOverviewResponse,
   CollabExecutionMode,
   MessageAttachment,
   MessageView,
@@ -268,6 +272,9 @@ export interface ImStageProps {
   readonly previewVariantByTask?: Readonly<Record<string, string>> | undefined;
   readonly onPreviewTaskVariant?: ((taskId: string, variantId: string) => void) | undefined;
   readonly onReopenTask?: ((taskId: string) => Promise<void> | void) | undefined;
+  readonly cliMemoryOverview?: CliMemoryOverviewResponse | null | undefined;
+  readonly onOpenCliMemoryHub?: ((tab?: CliMemoryHubTab) => void) | undefined;
+  readonly onTriggerCliMemoryPulse?: (() => Promise<void> | void) | undefined;
 }
 
 /** v1.6 Step 3 interactive spotlight guide state (driven by App.tsx). */
@@ -427,6 +434,9 @@ export function ImStage({
   previewVariantByTask: externalPreviewVariantByTask,
   onPreviewTaskVariant,
   onReopenTask,
+  cliMemoryOverview = null,
+  onOpenCliMemoryHub,
+  onTriggerCliMemoryPulse,
 }: ImStageProps) {
   const [replyTarget, setReplyTarget] = useState<MessageView | null>(null);
   const [sending, setSending] = useState(false);
@@ -1738,6 +1748,81 @@ export function ImStage({
           </div>
         </div>
       </header>
+
+      {onOpenCliMemoryHub &&
+      ((cliMemoryOverview?.memory_thread_id &&
+        thread.thread_id === cliMemoryOverview.memory_thread_id) ||
+        thread.title.includes("灵犀记忆") ||
+        thread.title.includes("CLI 需求脉冲")) ? (
+        <div
+          className="bc-cli-memory-thread-bar"
+          data-testid="cli-memory-thread-bar"
+        >
+          <div className="bc-cli-memory-thread-summary">
+            <span
+              className={`bc-status-dot ${
+                cliMemoryOverview?.active_pulse_status === "queued" ||
+                cliMemoryOverview?.active_pulse_status === "running"
+                  ? "warn"
+                  : runnerOnline
+                    ? "ready"
+                    : "missing"
+              }`}
+              aria-hidden="true"
+            />
+            <BrainCircuit size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>
+              {cliMemoryOverview?.active_pulse_status === "queued" ||
+              cliMemoryOverview?.active_pulse_status === "running"
+                ? "正在唤醒本机 CLI 检索记忆并更新 BOTCAMP_MEMORY.md..."
+                : `在此直接发消息即可让 CLI 维护记忆或推进需求 · 显性 ${String(cliMemoryOverview?.counts.explicit_count ?? 0)} / 潜在 ${String(cliMemoryOverview?.counts.latent_count ?? 0)} / 已定时 ${String(cliMemoryOverview?.counts.scheduled_count ?? 0)}`}
+            </span>
+          </div>
+          <div className="bc-cli-memory-thread-actions">
+            <button
+              type="button"
+              className="bc-btn sm"
+              data-testid="cli-thread-open-triggers-btn"
+              onClick={() => onOpenCliMemoryHub("intents")}
+            >
+              <Clock size={13} strokeWidth={1.8} />
+              <span>需求与定时触发</span>
+            </button>
+            <button
+              type="button"
+              className="bc-btn sm"
+              data-testid="cli-thread-open-schedule-btn"
+              onClick={() => onOpenCliMemoryHub("schedule")}
+            >
+              <span>脉冲时间</span>
+            </button>
+            <button
+              type="button"
+              className="bc-btn sm"
+              data-testid="cli-thread-open-memory-btn"
+              onClick={() => onOpenCliMemoryHub("memory")}
+            >
+              <FileText size={13} strokeWidth={1.8} />
+              <span>BOTCAMP_MEMORY.md</span>
+            </button>
+            {onTriggerCliMemoryPulse ? (
+              <button
+                type="button"
+                className="bc-btn sm ghost"
+                data-testid="cli-thread-pulse-now-btn"
+                disabled={
+                  cliMemoryOverview?.active_pulse_status === "queued" ||
+                  cliMemoryOverview?.active_pulse_status === "running"
+                }
+                onClick={() => void Promise.resolve(onTriggerCliMemoryPulse())}
+              >
+                <RefreshCw size={13} strokeWidth={1.8} />
+                <span>立即检索</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {coachOverlayVisible && coachBarState?.active && onCloseCoachBar ? (
         <OnboardingCoachBar

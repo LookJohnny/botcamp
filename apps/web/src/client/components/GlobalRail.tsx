@@ -1,6 +1,7 @@
 import {
   Bot,
   Boxes,
+  BrainCircuit,
   Check,
   Clock,
   Cloud,
@@ -66,6 +67,10 @@ export interface GlobalRailProps {
   readonly minimalistMode?: boolean;
   readonly reducedMotionHint?: boolean;
   readonly onToggleMinimalistMode?: () => void;
+  readonly onOpenCliMemoryHub?: (() => void) | undefined;
+  readonly cliMemoryOpen?: boolean | undefined;
+  readonly cliMemoryBadgeCount?: number | undefined;
+  readonly cliMemoryPulseActive?: boolean | undefined;
 }
 
 export function GlobalRail({
@@ -101,6 +106,10 @@ export function GlobalRail({
   minimalistMode = false,
   reducedMotionHint = false,
   onToggleMinimalistMode,
+  onOpenCliMemoryHub,
+  cliMemoryOpen = false,
+  cliMemoryBadgeCount = 0,
+  cliMemoryPulseActive = false,
 }: GlobalRailProps) {
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
@@ -226,6 +235,41 @@ export function GlobalRail({
       <div className="bc-rail-spacer" />
 
       <div className="bc-rail-footer">
+        {onOpenCliMemoryHub ? (
+          <button
+            type="button"
+            className={`bc-rail-btn ${cliMemoryOpen ? "active" : ""}`}
+            data-testid="rail-cli-memory-btn"
+            aria-label="记忆"
+            onClick={() => {
+              setSettingsMenuOpen(false);
+              setAccountMenuOpen(false);
+              onOpenCliMemoryHub();
+            }}
+            title="CLI 记忆与触发管理 (BOTCAMP_MEMORY.md)"
+          >
+            <BrainCircuit size={18} strokeWidth={1.65} />
+            <span>记忆</span>
+            {cliMemoryBadgeCount > 0 ? (
+              <span className="bc-rail-badge amber" aria-hidden="true">
+                {cliMemoryBadgeCount > 99 ? "99+" : String(cliMemoryBadgeCount)}
+              </span>
+            ) : cliMemoryPulseActive ? (
+              <span
+                className="bc-runner-dot online"
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  right: 12,
+                  top: 6,
+                  width: 6,
+                  height: 6,
+                }}
+              />
+            ) : null}
+          </button>
+        ) : null}
+
         <button
           type="button"
           className={`bc-rail-btn bc-rail-settings-trigger ${
@@ -504,6 +548,31 @@ export function GlobalRail({
                       className={`bc-status-dot ${cloudSyncConnected ? "ready" : "missing"}`}
                     />
                     {cloudSyncConnected ? "已连接云端同步" : "本机独立模式"}
+                  </span>
+                </button>
+              ) : null}
+
+              {onOpenCliMemoryHub ? (
+                <button
+                  type="button"
+                  className="bc-rail-menu-item"
+                  data-testid="open-cli-memory-menu-btn"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenCliMemoryHub();
+                  }}
+                >
+                  <span
+                    className="bc-rail-menu-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  >
+                    <BrainCircuit size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>CLI 记忆与触发管理</span>
+                  </span>
+                  <span className="bc-rail-menu-pill">
+                    {cliMemoryBadgeCount > 0
+                      ? `${String(cliMemoryBadgeCount)} 待定`
+                      : "BOTCAMP_MEMORY.md"}
                   </span>
                 </button>
               ) : null}
