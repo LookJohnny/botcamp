@@ -210,15 +210,12 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
 
   it("4) wires standalone <IntentTaskPostCard /> stream in ImStage & CliMemoryHubModal on a widened 1040px #f3f2ee gallery with zero raw 600-char <pre> dumps", () => {
     const imSrc = read(path.join(componentsRoot, "ImStage.tsx"));
-    expect(imSrc).toContain("<IntentTaskPostCard");
+    expect(imSrc).toContain("<EventTaskPostCard");
     expect(imSrc).toContain('data-testid="cli-memory-intent-feed"');
     expect(imSrc).toContain('testId: "cli-thread-filter-all"');
-    expect(imSrc).toContain('testId: "cli-thread-filter-explicit"');
-    expect(imSrc).toContain('testId: "cli-thread-filter-latent"');
+    expect(imSrc).toContain("testId: `cli-thread-filter-${cat}`");
     expect(imSrc).toContain('testId: "cli-thread-filter-scheduled"');
-    expect(imSrc).toContain('label: "全部"');
-    expect(imSrc).toContain('label: "手头在忙的事"');
-    expect(imSrc).toContain('label: "帮你留心到的事"');
+    expect(imSrc).toContain('label: "全部事件"');
     expect(imSrc).toContain('label: "到点自动盯"');
     expect(imSrc).toContain("翻看小本本 (MEMORY.md)");
     expect(imSrc).toContain("统一设个提醒时间");
@@ -241,7 +238,7 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
     );
 
     const modalSrc = read(path.join(componentsRoot, "CliMemoryHubModal.tsx"));
-    expect(modalSrc).toContain("<IntentTaskPostCard");
+    expect(modalSrc).toContain("<EventTaskPostCard");
     expect(modalSrc).toContain("onScheduleIntent={handleScheduleIntentFromCard}");
     expect(modalSrc).toContain("onDelegateToCli={handleDelegateIntentFromCard}");
     expect(modalSrc).toContain("onUpdateStatus={handlePatchIntentStatus}");

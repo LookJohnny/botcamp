@@ -14,16 +14,21 @@ import {
   CLI_MEMORY_CADENCE_OPTIONS,
   buildCliIntentSchedulePayload,
   formatCliCadenceSummaryZh,
+  formatCliFamilyLabel,
   isValidCliRunTimeLocal,
 } from "../cli-memory-helpers.js";
 import type { CliTriggerTimingDraft } from "../cli-memory-helpers.js";
 import {
   QUICK_CADENCE_OPTIONS,
+  buildEventTaskPostModel,
   buildIntentTaskPostModel,
   buildMilestoneAdvancePrompt,
   buildStrategyFocusPrompt,
+  formatConciseEventTodoTitle,
   isIntentScheduled,
   recommendedCadenceSummaryZh,
+  resolveIntentKindChipZh,
+  resolveIntentStatusPill,
 } from "../intent-generative-ui.js";
 import type {
   ConversationSketchModel,
@@ -37,8 +42,10 @@ import type {
 import { SCHEDULE_WEEKDAY_OPTIONS } from "../schedule-helpers.js";
 import type {
   CliDiscoveredIntentView,
+  CliEntryTier,
   CliIntentScheduleInput,
   CliIntentStatus,
+  CliMemoryEventGroupView,
 } from "../types.js";
 
 export interface IntentTaskPostCardProps {
@@ -894,5 +901,776 @@ function StrategyCompareCanvas({
         </button>
       </div>
     </div>
+  );
+}
+
+// ─── v5.1 Event-Grouped 4-Layer TaskPost Card (`EventTaskPostCard`) ─────────
+
+export interface EventTaskPostCardProps {
+  readonly event: CliMemoryEventGroupView;
+  readonly compact?: boolean | undefined;
+  readonly busy?: boolean | undefined;
+  readonly busyIntentId?: string | null | undefined;
+  readonly initialOpenTodoId?: string | null | undefined;
+  readonly onScheduleIntent: (
+    intent: CliDiscoveredIntentView,
+    scheduleInput: CliIntentScheduleInput,
+  ) => Promise<void> | void;
+  readonly onDelegateToCli: (
+    intent: CliDiscoveredIntentView,
+    customMessage: string,
+  ) => Promise<void> | void;
+  readonly onUpdateStatus: (
+    intent: CliDiscoveredIntentView,
+    nextStatus: CliIntentStatus,
+  ) => Promise<void> | void;
+  readonly onChangeEntryTier?:
+    | ((
+        intent: CliDiscoveredIntentView,
+        nextTier: CliEntryTier,
+      ) => Promise<void> | void)
+    | undefined;
+}
+
+type EventPendingAction = "schedule" | "delegate" | "status" | "tier";
+
+export function EventTaskPostCard(props: EventTaskPostCardProps) {
+  return <EventTaskPostCardBody key={props.event.event_key} {...props} />;
+}
+
+function pickNextActionableEventTodo(
+  todos: readonly CliDiscoveredIntentView[],
+  scheduledOverrides: Readonly<Record<string, string>>,
+): CliDiscoveredIntentView | null {
+  const unscheduledActive = todos.find(
+    (todo) =>
+      todo.status !== "completed" &&
+      todo.status !== "dismissed" &&
+      !scheduledOverrides[todo.intent_id] &&
+      !isIntentScheduled(todo),
+  );
+  if (unscheduledActive) return unscheduledActive;
+  const anyActive = todos.find(
+    (todo) => todo.status !== "completed" && todo.status !== "dismissed",
+  );
+  if (anyActive) return anyActive;
+  return todos[0] ?? null;
+}
+
+function EventTaskPostCardBody({
+  event,
+  compact,
+  busy,
+  busyIntentId,
+  initialOpenTodoId,
+  onScheduleIntent,
+  onDelegateToCli,
+  onUpdateStatus,
+  onChangeEntryTier,
+}: EventTaskPostCardProps) {
+  const uid = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const delegateInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const busyRef = useRef(false);
+
+  const initialOpenTodo = initialOpenTodoId
+    ? (event.todos.find((t) => t.intent_id === initialOpenTodoId) ?? null)
+    : null;
+
+  const [selectedTodoId, setSelectedTodoId] = useState<string | null>(
+    initialOpenTodo ? initialOpenTodo.intent_id : null,
+  );
+  const [snapshotTodo, setSnapshotTodo] =
+    useState<CliDiscoveredIntentView | null>(initialOpenTodo);
+  const [dialogOpen, setDialogOpen] = useState(Boolean(initialOpenTodo));
+  const [dialogMode, setDialogMode] = useState<"schedule" | "delegate">(
+    "schedule",
+  );
+  const [timing, setTiming] = useState<CliTriggerTimingDraft>(() =>
+    initialOpenTodo
+      ? initialTimingDraft(initialOpenTodo)
+      : {
+          cadenceKind: "daily",
+          runTimeLocal: "09:30",
+          weekday: 1,
+          intervalHours: 4,
+          cronExpr: "0 9 * * 1-5",
+        },
+  );
+  const [draft, setDraft] = useState(
+    initialOpenTodo ? initialOpenTodo.suggested_prompt : "",
+  );
+  const [pending, setPending] = useState<EventPendingAction | null>(null);
+  const [pendingTodoId, setPendingTodoId] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState("");
+  const [error, setError] = useState("");
+  const [scheduledSummaries, setScheduledSummaries] = useState<
+    Readonly<Record<string, string>>
+  >({});
+
+  const eventModel = buildEventTaskPostModel(event, {
+    scheduledOverrides: scheduledSummaries,
+  });
+
+  const selectedTodo =
+    (selectedTodoId
+      ? event.todos.find((t) => t.intent_id === selectedTodoId)
+      : null) ?? snapshotTodo;
+
+  const cardDisabled = Boolean(busy) || pending !== null;
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el || !dialogOpen || el.open) return;
+    if (typeof el.showModal === "function") el.showModal();
+    else el.setAttribute("open", "");
+  }, [dialogOpen]);
+
+  useEffect(() => {
+    if (dialogOpen && dialogMode === "delegate") {
+      delegateInputRef.current?.focus();
+    }
+  }, [dialogOpen, dialogMode, selectedTodoId]);
+
+  function closeDialog() {
+    const el = dialogRef.current;
+    if (el && typeof el.close === "function" && el.open) el.close();
+    setDialogOpen(false);
+  }
+
+  function openTodoDialog(
+    todo: CliDiscoveredIntentView,
+    mode: "schedule" | "delegate" = "schedule",
+  ) {
+    setSelectedTodoId(todo.intent_id);
+    setSnapshotTodo(todo);
+    setTiming(initialTimingDraft(todo));
+    setDraft(todo.suggested_prompt || todo.title);
+    setDialogMode(mode);
+    setError("");
+    setDialogOpen(true);
+  }
+
+  async function runTodoAction(
+    todo: CliDiscoveredIntentView,
+    kind: EventPendingAction,
+    task: () => Promise<void> | void,
+    successReceipt: string,
+    failureMessage: string,
+    closeAfter = true,
+  ): Promise<boolean> {
+    if (busyRef.current || busy) return false;
+    busyRef.current = true;
+    setPending(kind);
+    setPendingTodoId(todo.intent_id);
+    setError("");
+    try {
+      await task();
+      setReceipt(successReceipt);
+      if (closeAfter) {
+        closeDialog();
+      }
+      return true;
+    } catch {
+      setError(failureMessage);
+      return false;
+    } finally {
+      busyRef.current = false;
+      setPending(null);
+      setPendingTodoId(null);
+    }
+  }
+
+  async function handleToggleTodoCheckbox(todo: CliDiscoveredIntentView) {
+    const nextStatus: CliIntentStatus =
+      todo.status === "completed" ? "active" : "completed";
+    const conciseTitle = formatConciseEventTodoTitle(
+      todo.title,
+      event.event_title,
+    );
+    await runTodoAction(
+      todo,
+      "status",
+      () => onUpdateStatus(todo, nextStatus),
+      nextStatus === "completed"
+        ? `✓ 已勾选完成「${conciseTitle}」`
+        : `已重新打开「${conciseTitle}」`,
+      "状态没能更新，请稍后再试。",
+      false,
+    );
+  }
+
+  async function scheduleSelectedTodo(
+    todo: CliDiscoveredIntentView,
+    nextTiming: CliTriggerTimingDraft,
+  ) {
+    const payload = buildCliIntentSchedulePayload(nextTiming);
+    const summary = formatCliCadenceSummaryZh(payload);
+    const cliLabel = formatCliFamilyLabel(todo.source_cli_family);
+    const conciseTitle = formatConciseEventTodoTitle(
+      todo.title,
+      event.event_title,
+    );
+    const ok = await runTodoAction(
+      todo,
+      "schedule",
+      () => onScheduleIntent(todo, payload),
+      `已给「${conciseTitle}」定好 ${summary}，到点交给 ${cliLabel}`,
+      "暂时没定上时间，设置还留着，可以再试一次。",
+    );
+    if (ok) {
+      setTiming(nextTiming);
+      setScheduledSummaries((prev) => ({
+        ...prev,
+        [todo.intent_id]: summary,
+      }));
+    }
+  }
+
+  async function delegateSelectedTodo(
+    todo: CliDiscoveredIntentView,
+    message: string,
+  ) {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    const cliLabel = formatCliFamilyLabel(todo.source_cli_family);
+    const conciseTitle = formatConciseEventTodoTitle(
+      todo.title,
+      event.event_title,
+    );
+    await runTodoAction(
+      todo,
+      "delegate",
+      () => onDelegateToCli(todo, trimmed),
+      `已把「${conciseTitle}」交给 ${cliLabel} 去办`,
+      "暂时没能交给电脑上的助手，刚才写的话还留着。",
+    );
+  }
+
+  async function updateSelectedTodoStatus(
+    todo: CliDiscoveredIntentView,
+    next: CliIntentStatus,
+  ) {
+    const label =
+      next === "completed"
+        ? "✓ 这事办完了"
+        : next === "dismissed"
+          ? "已擦掉这张记事贴"
+          : "已放回小本本";
+    await runTodoAction(
+      todo,
+      "status",
+      () => onUpdateStatus(todo, next),
+      label,
+      "状态没能更新，请稍后再试。",
+    );
+  }
+
+  async function demoteSelectedTodoToPreference(todo: CliDiscoveredIntentView) {
+    if (!onChangeEntryTier) return;
+    await runTodoAction(
+      todo,
+      "tier",
+      () => onChangeEntryTier(todo, "preference"),
+      "已移出事件，归入下方协作偏好与后台习惯",
+      "暂时没能移出事件，请稍后再试。",
+    );
+  }
+
+  function handleScheduleSubmit(ev: FormEvent<HTMLFormElement>) {
+    ev.preventDefault();
+    if (!selectedTodo) return;
+    void scheduleSelectedTodo(selectedTodo, timing);
+  }
+
+  function handleDelegateSubmit(ev: FormEvent<HTMLFormElement>) {
+    ev.preventDefault();
+    if (!selectedTodo) return;
+    void delegateSelectedTodo(selectedTodo, draft);
+  }
+
+  const nextActionableTodo = pickNextActionableEventTodo(
+    event.todos,
+    scheduledSummaries,
+  );
+
+  const classNames = [
+    "tp",
+    "tp-intent",
+    "tp-event",
+    compact ? "tp-intent--compact" : "",
+    eventModel.allCompleted ? "is-muted" : "",
+    event.scheduled_todo_count > 0 ? "is-scheduled" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const feedback = (
+    <>
+      {receipt ? (
+        <p
+          role="status"
+          className="tp-receipt"
+          data-testid={`event-receipt-${event.event_key}`}
+        >
+          <Check size={14} aria-hidden="true" />
+          <span>{receipt}</span>
+        </p>
+      ) : null}
+      {error && !dialogOpen ? (
+        <p role="alert" className="tp-error">
+          {error}
+        </p>
+      ) : null}
+    </>
+  );
+
+  const selectedTodoCliLabel = selectedTodo
+    ? formatCliFamilyLabel(selectedTodo.source_cli_family)
+    : eventModel.participatingAssistantsZh;
+  const selectedTodoScheduledSummary = selectedTodo
+    ? (scheduledSummaries[selectedTodo.intent_id] ?? null)
+    : null;
+  const selectedTodoPill = selectedTodo
+    ? resolveIntentStatusPill(selectedTodo, selectedTodoScheduledSummary)
+    : null;
+  const selectedTodoRecommended = selectedTodo
+    ? recommendedCadenceSummaryZh(selectedTodo)
+    : "每天 09:30";
+  const selectedTodoMuted = Boolean(
+    selectedTodo &&
+      (selectedTodo.status === "completed" ||
+        selectedTodo.status === "dismissed"),
+  );
+
+  return (
+    <article
+      className={classNames}
+      aria-labelledby={`${uid}-title`}
+      data-testid={`event-task-post-${event.event_key}`}
+      data-event-category={event.event_category}
+    >
+      <div className="tp-public">
+        <div className="tp-copy">
+          <div className="tp-by">
+            <span
+              className="tp-avatar"
+              aria-hidden="true"
+              data-cli-family={eventModel.primaryCliFamily}
+              data-event-category={event.event_category}
+            >
+              {eventModel.monogram}
+            </span>
+            <span
+              className="tp-agent-tag tp-category-pill"
+              data-testid={`event-category-pill-${event.event_key}`}
+            >
+              {eventModel.categoryLabelZh}
+            </span>
+            <strong>{eventModel.participatingAssistantsZh}</strong>
+            <span className="tp-kind-chip tp-todo-count-chip">
+              {eventModel.todoCountLabelZh}
+            </span>
+            <span className="tp-time">{eventModel.relativeTimeZh}</span>
+          </div>
+
+          <h2 id={`${uid}-title`}>{event.event_title}</h2>
+          {event.summary ? (
+            <p className="tp-summary">{event.summary}</p>
+          ) : null}
+
+          <div className="tp-meta">
+            <span
+              className={`tp-state tone-${eventModel.progressPill.tone}`}
+              data-testid={`event-status-pill-${event.event_key}`}
+            >
+              <i aria-hidden="true" />
+              {eventModel.progressPill.labelZh}
+            </span>
+          </div>
+        </div>
+
+        <figure
+          className={`tp-cover tp-canvas tp-event-canvas tp-event-canvas--${event.event_category}`}
+          aria-label={`${event.event_title} 具体待办清单`}
+          data-testid={`event-checklist-canvas-${event.event_key}`}
+        >
+          <figcaption>{eventModel.eyebrowZh}</figcaption>
+
+          <ul className="tp-todo-list">
+            {event.todos.map((todo) => {
+              const todoId = todo.intent_id;
+              const isDone = todo.status === "completed";
+              const overrideCadence = scheduledSummaries[todoId];
+              const todoScheduled =
+                Boolean(overrideCadence) || isIntentScheduled(todo);
+              const cadenceText =
+                overrideCadence ??
+                (todoScheduled ? recommendedCadenceSummaryZh(todo) : null);
+              const conciseTitle = formatConciseEventTodoTitle(
+                todo.title,
+                event.event_title,
+              );
+              const rowBusy =
+                cardDisabled ||
+                busyIntentId === todoId ||
+                pendingTodoId === todoId;
+
+              return (
+                <li
+                  key={todoId}
+                  className={`tp-todo-row ${isDone ? "is-done" : ""} ${
+                    todoScheduled ? "is-scheduled" : ""
+                  }`}
+                  data-testid={`event-todo-row-${todoId}`}
+                  data-todo-status={todo.status}
+                >
+                  <button
+                    type="button"
+                    className={`tp-todo-check ${isDone ? "is-checked" : ""}`}
+                    data-testid={`event-todo-check-${todoId}`}
+                    aria-pressed={isDone}
+                    aria-label={
+                      isDone
+                        ? `把「${conciseTitle}」标回未完成`
+                        : `把「${conciseTitle}」标记为已完成`
+                    }
+                    disabled={rowBusy}
+                    onClick={() => void handleToggleTodoCheckbox(todo)}
+                  >
+                    <span aria-hidden="true">✓</span>
+                  </button>
+
+                  <div className="tp-todo-main">
+                    <span className="tp-todo-title" title={todo.title}>
+                      {conciseTitle}
+                    </span>
+                    <div className="tp-todo-badges">
+                      <span className={`tp-todo-kind ${todo.kind}`}>
+                        {resolveIntentKindChipZh(todo)}
+                      </span>
+                      {todoScheduled && cadenceText ? (
+                        <span
+                          className="tp-todo-cadence"
+                          data-testid={`event-todo-cadence-${todoId}`}
+                        >
+                          ⏰ {cadenceText}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="tp-todo-actions">
+                    <button
+                      type="button"
+                      className={`tp-todo-btn ${
+                        todoScheduled ? "is-scheduled" : ""
+                      }`}
+                      data-testid={`cli-intent-schedule-btn-${todoId}`}
+                      disabled={rowBusy}
+                      onClick={() => openTodoDialog(todo, "schedule")}
+                    >
+                      <span>{todoScheduled ? "⏰ 已设" : "定时间"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tp-todo-btn solid"
+                      data-testid={`event-todo-delegate-btn-${todoId}`}
+                      disabled={rowBusy}
+                      onClick={() => openTodoDialog(todo, "delegate")}
+                    >
+                      <span>去办 →</span>
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </figure>
+      </div>
+
+      <section className="tp-private" aria-label="仅自己可见的事件来龙去脉">
+        <div className="tp-private-copy">
+          <div className="tp-private-label">
+            <span aria-hidden="true">🔒</span>
+            <span>仅自己可见 · 这件事的来龙去脉</span>
+          </div>
+          <h3>{eventModel.privateHookZh}</h3>
+          <p>{eventModel.whyGroupedZh}</p>
+        </div>
+        <div className="tp-private-actions">
+          {feedback}
+          {nextActionableTodo ? (
+            <button
+              type="button"
+              className="tp-button tp-action"
+              data-testid={`event-primary-cta-${event.event_key}`}
+              disabled={
+                cardDisabled || busyIntentId === nextActionableTodo.intent_id
+              }
+              onClick={() => openTodoDialog(nextActionableTodo, "schedule")}
+            >
+              <span>{eventModel.primaryCtaZh}</span>
+            </button>
+          ) : null}
+        </div>
+      </section>
+
+      <dialog
+        ref={dialogRef}
+        className="tp-dialog tp-intent-dialog"
+        aria-labelledby={`${uid}-dialog-title`}
+        data-testid={
+          selectedTodo
+            ? `cli-intent-dialog-${selectedTodo.intent_id}`
+            : `event-intent-dialog-${event.event_key}`
+        }
+        onClose={() => setDialogOpen(false)}
+        onCancel={(ev) => {
+          if (pending) ev.preventDefault();
+        }}
+      >
+        {dialogOpen && selectedTodo ? (
+          <>
+            <div className="tp-modal-head">
+              <span>
+                <Lock size={12} aria-hidden="true" /> {event.event_title} · 交给{" "}
+                {selectedTodoCliLabel} 办
+              </span>
+              <button
+                type="button"
+                aria-label="关闭"
+                className="tp-close"
+                onClick={closeDialog}
+                disabled={pending !== null}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+            <h3 id={`${uid}-dialog-title`}>{selectedTodo.title}</h3>
+            <p className="tp-dialog-sub">
+              {resolveIntentKindChipZh(selectedTodo)}
+              {selectedTodoPill ? ` · ${selectedTodoPill.labelZh}` : ""}
+            </p>
+
+            <form
+              className="tp-dialog-section"
+              onSubmit={handleScheduleSubmit}
+              data-testid={`cli-intent-schedule-panel-${selectedTodo.intent_id}`}
+            >
+              <div className="tp-section-title">
+                <Clock size={14} aria-hidden="true" />
+                <span>几点替你盯着（时间你说了算）</span>
+              </div>
+              <div className="tp-chip-row" role="group" aria-label="提醒频率">
+                {CLI_MEMORY_CADENCE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className="tp-chip"
+                    aria-pressed={timing.cadenceKind === option.value}
+                    data-testid={`cli-intent-cadence-${option.value}-${selectedTodo.intent_id}`}
+                    disabled={pending !== null}
+                    onClick={() =>
+                      setTiming((prev) => ({
+                        ...prev,
+                        cadenceKind: option.value,
+                      }))
+                    }
+                  >
+                    {option.shortZh}
+                  </button>
+                ))}
+              </div>
+              <div className="tp-field-row">
+                {timing.cadenceKind === "interval" ? (
+                  <label>
+                    <span>间隔小时</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={168}
+                      value={timing.intervalHours}
+                      disabled={pending !== null}
+                      onChange={(ev) =>
+                        setTiming((prev) => ({
+                          ...prev,
+                          intervalHours: Number(ev.target.value) || 1,
+                        }))
+                      }
+                    />
+                  </label>
+                ) : timing.cadenceKind === "cron" ? (
+                  <label className="grow">
+                    <span>Cron 表达式</span>
+                    <input
+                      type="text"
+                      value={timing.cronExpr}
+                      disabled={pending !== null}
+                      onChange={(ev) =>
+                        setTiming((prev) => ({
+                          ...prev,
+                          cronExpr: ev.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                ) : (
+                  <>
+                    {timing.cadenceKind === "weekly" ? (
+                      <label>
+                        <span>星期</span>
+                        <select
+                          value={timing.weekday}
+                          disabled={pending !== null}
+                          onChange={(ev) =>
+                            setTiming((prev) => ({
+                              ...prev,
+                              weekday: Number(ev.target.value),
+                            }))
+                          }
+                        >
+                          {SCHEDULE_WEEKDAY_OPTIONS.map((day) => (
+                            <option key={day.value} value={day.value}>
+                              {day.optionZh}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                    <label>
+                      <span>时间</span>
+                      <input
+                        type="time"
+                        value={timing.runTimeLocal}
+                        data-testid={`cli-intent-time-input-${selectedTodo.intent_id}`}
+                        disabled={pending !== null}
+                        onChange={(ev) =>
+                          setTiming((prev) => ({
+                            ...prev,
+                            runTimeLocal: ev.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+              <p className="tp-hint">
+                到点（
+                {formatCliCadenceSummaryZh(
+                  buildCliIntentSchedulePayload(timing),
+                )}
+                ）让 {selectedTodoCliLabel} 替你盯着 · 建议{" "}
+                {selectedTodoRecommended}
+              </p>
+              <button
+                type="submit"
+                className="tp-button tp-action"
+                data-testid={`cli-intent-schedule-confirm-${selectedTodo.intent_id}`}
+                disabled={pending !== null || Boolean(busy)}
+              >
+                <span>
+                  {pending === "schedule"
+                    ? "正在定好时间…"
+                    : "定好时间，到点替我盯 →"}
+                </span>
+              </button>
+            </form>
+
+            <form
+              className="tp-dialog-section"
+              onSubmit={handleDelegateSubmit}
+            >
+              <label
+                className="tp-section-title"
+                htmlFor={`${uid}-todo-draft`}
+              >
+                <Send size={14} aria-hidden="true" />
+                <span>或者现在就让 {selectedTodoCliLabel} 去办</span>
+              </label>
+              <textarea
+                ref={delegateInputRef}
+                id={`${uid}-todo-draft`}
+                value={draft}
+                required
+                data-testid={`cli-intent-delegate-draft-${selectedTodo.intent_id}`}
+                disabled={pending !== null}
+                onChange={(ev) => setDraft(ev.target.value)}
+              />
+              <button
+                type="submit"
+                className="tp-button tp-action"
+                data-testid={`cli-intent-delegate-btn-${selectedTodo.intent_id}`}
+                disabled={
+                  pending !== null || Boolean(busy) || !draft.trim()
+                }
+              >
+                <span>
+                  {pending === "delegate" ? "正在交办…" : "现在就去办 →"}
+                </span>
+              </button>
+            </form>
+
+            {error ? (
+              <p role="alert" className="tp-error">
+                {error}
+              </p>
+            ) : null}
+
+            <div className="tp-dialog-foot">
+              {selectedTodoMuted ? (
+                <button
+                  type="button"
+                  className="tp-button tp-quiet"
+                  disabled={pending !== null}
+                  onClick={() =>
+                    void updateSelectedTodoStatus(selectedTodo, "active")
+                  }
+                >
+                  放回小本本
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="tp-button tp-quiet"
+                    data-testid={`cli-intent-complete-btn-${selectedTodo.intent_id}`}
+                    disabled={pending !== null}
+                    onClick={() =>
+                      void updateSelectedTodoStatus(selectedTodo, "completed")
+                    }
+                  >
+                    ✓ 这事办完了
+                  </button>
+                  <button
+                    type="button"
+                    className="tp-button tp-quiet"
+                    data-testid={`cli-intent-dismiss-btn-${selectedTodo.intent_id}`}
+                    disabled={pending !== null}
+                    onClick={() =>
+                      void updateSelectedTodoStatus(selectedTodo, "dismissed")
+                    }
+                  >
+                    擦掉这张记事贴
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="tp-button tp-quiet tp-demote-pref"
+                data-testid={`cli-intent-demote-preference-btn-${selectedTodo.intent_id}`}
+                disabled={pending !== null || !onChangeEntryTier}
+                onClick={() =>
+                  void demoteSelectedTodoToPreference(selectedTodo)
+                }
+              >
+                移出事件（记为偏好习惯）
+              </button>
+            </div>
+          </>
+        ) : null}
+      </dialog>
+    </article>
   );
 }

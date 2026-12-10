@@ -1271,6 +1271,348 @@
   background: #000000a0;
 }
 
+/* ── v5.1 Event-Grouped Per-Todo Checklist Board (.tp-event) ──────────── */
+
+.tp-intent.tp-event .tp-public {
+  align-items: start;
+}
+
+.tp-intent .tp-event-canvas {
+  align-content: start;
+  min-height: 0;
+  gap: 12px;
+  padding: clamp(15px, 2.3cqw, 22px);
+}
+
+/* 1. product_dev (产品研发) · warm sand / amber dot canvas */
+.tp-intent .tp-event-canvas--product_dev {
+  --cv-bg: #f6e2bc;
+  --cv-dot: #9a743038;
+  --cv-line: #e7cd9c;
+  --cv-ink: #4a3410;
+  --cv-card: #fffaf0;
+  --cv-card-line: #5a4116;
+  --cv-shadow: #cfa964;
+  --cv-accent: #4a3410;
+  --cv-accent-ink: #fffaf0;
+}
+
+/* 2. business_research (业务与调研) · soft lavender dot canvas */
+.tp-intent .tp-event-canvas--business_research {
+  --cv-bg: #e8dff7;
+  --cv-dot: #6d58923a;
+  --cv-line: #d6c9ee;
+  --cv-ink: #3b2c5a;
+  --cv-card: #fbf8ff;
+  --cv-card-line: #43336a;
+  --cv-shadow: #b3a0d8;
+  --cv-accent: #3b2c5a;
+  --cv-accent-ink: #fbf8ff;
+}
+
+/* 3. fundraising_strategy (融资与商业) · warm coral / peach dot canvas */
+.tp-intent .tp-event-canvas--fundraising_strategy {
+  --cv-bg: #ffd6c9;
+  --cv-dot: #b85f5534;
+  --cv-line: #f2bba9;
+  --cv-ink: #45231b;
+  --cv-card: #fffaf6;
+  --cv-card-line: #592e24;
+  --cv-shadow: #d9937e;
+  --cv-accent: #45231b;
+  --cv-accent-ink: #fffaf6;
+}
+
+/* 4. site_ops (网站与发布) · calm sky-blue dot canvas */
+.tp-intent .tp-event-canvas--site_ops {
+  --cv-bg: #d7e6fb;
+  --cv-dot: #4c6f9e38;
+  --cv-line: #bcd2f2;
+  --cv-ink: #1f3a5f;
+  --cv-card: #f5f9ff;
+  --cv-card-line: #26446c;
+  --cv-shadow: #92b1dc;
+  --cv-accent: #1f3a5f;
+  --cv-accent-ink: #f5f9ff;
+}
+
+/* 5. daily_routine (日常习惯) · soft sage-green dot canvas */
+.tp-intent .tp-event-canvas--daily_routine {
+  --cv-bg: #d7ead9;
+  --cv-dot: #4f7a5838;
+  --cv-line: #bcd8c0;
+  --cv-ink: #23412b;
+  --cv-card: #f6fbf6;
+  --cv-card-line: #2e4f36;
+  --cv-shadow: #8db596;
+  --cv-accent: #23412b;
+  --cv-accent-ink: #f6fbf6;
+}
+
+/* 6. general (日常事项) · warm linen dot canvas */
+.tp-intent .tp-event-canvas--general {
+  --cv-bg: #ebe8e0;
+  --cv-dot: #6b665c32;
+  --cv-line: #dad6cb;
+  --cv-ink: #2f2d29;
+  --cv-card: #fcfbf8;
+  --cv-card-line: #44403a;
+  --cv-shadow: #b8b2a5;
+  --cv-accent: #2f2d29;
+  --cv-accent-ink: #fcfbf8;
+}
+
+.tp-intent .tp-todo-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.tp-intent .tp-todo-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--cv-card);
+  border: 1.3px solid color-mix(in srgb, var(--cv-card-line) 26%, transparent);
+  box-shadow: 1.5px 2px 0 color-mix(in srgb, var(--cv-shadow) 55%, transparent);
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+
+.tp-intent .tp-todo-row:hover {
+  border-color: color-mix(in srgb, var(--cv-card-line) 55%, transparent);
+}
+
+.tp-intent .tp-todo-row.is-done {
+  opacity: 0.74;
+  box-shadow: none;
+}
+
+.tp-intent .tp-todo-check {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1.5px solid color-mix(in srgb, var(--cv-card-line) 55%, transparent);
+  background: transparent;
+  color: transparent;
+  font: 750 12.5px/1 -apple-system, BlinkMacSystemFont, sans-serif;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.tp-intent .tp-todo-check:hover:not(:disabled) {
+  border-color: var(--cv-accent);
+  color: color-mix(in srgb, var(--cv-ink) 45%, transparent);
+}
+
+.tp-intent .tp-todo-check.is-checked {
+  background: #3f8a5c;
+  border-color: #3f8a5c;
+  color: #ffffff;
+}
+
+.tp-intent .tp-todo-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tp-intent .tp-todo-title {
+  font-size: 13.5px;
+  font-weight: 640;
+  line-height: 1.38;
+  color: var(--cv-ink);
+  overflow-wrap: anywhere;
+}
+
+.tp-intent .tp-todo-row.is-done .tp-todo-title {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+
+.tp-intent .tp-todo-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.tp-intent .tp-todo-kind {
+  font-size: 11px;
+  font-weight: 590;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--cv-card-line) 10%, transparent);
+  color: var(--cv-ink);
+  opacity: 0.88;
+}
+
+.tp-intent .tp-todo-cadence {
+  font-size: 11px;
+  font-weight: 620;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #edf5ef;
+  border: 1px solid #bfd9c6;
+  color: #285638;
+}
+
+.tp-intent .tp-todo-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tp-intent .tp-todo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 29px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1.2px solid color-mix(in srgb, var(--cv-card-line) 42%, transparent);
+  background: var(--cv-card);
+  color: var(--cv-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 620;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+
+.tp-intent .tp-todo-btn:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+  border-color: var(--cv-card-line);
+}
+
+.tp-intent .tp-todo-btn.is-scheduled {
+  background: #edf5ef;
+  border-color: #6ea882;
+  color: #245235;
+}
+
+.tp-intent .tp-todo-btn.solid {
+  background: var(--cv-accent);
+  border-color: var(--cv-accent);
+  color: var(--cv-accent-ink);
+}
+
+.tp-intent-dialog .tp-demote-pref {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+@container (max-width: 480px) {
+  .tp-intent .tp-todo-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .tp-intent .tp-todo-actions {
+    width: 100%;
+    padding-left: 32px;
+    justify-content: flex-start;
+  }
+}
+
+[data-theme="night"] .tp-intent .tp-event-canvas--product_dev,
+[data-theme="dark"] .tp-intent .tp-event-canvas--product_dev {
+  --cv-bg: #3a2e17;
+  --cv-dot: #f6e2bc22;
+  --cv-line: #574424;
+  --cv-ink: #f8e7c6;
+  --cv-card: #261e10;
+  --cv-card-line: #e9c987;
+  --cv-shadow: #6e5426;
+  --cv-accent: #f1d49a;
+  --cv-accent-ink: #2b210e;
+}
+
+[data-theme="night"] .tp-intent .tp-event-canvas--business_research,
+[data-theme="dark"] .tp-intent .tp-event-canvas--business_research {
+  --cv-bg: #2a2340;
+  --cv-dot: #e8dff724;
+  --cv-line: #3d3360;
+  --cv-ink: #ebe3f8;
+  --cv-card: #1c172c;
+  --cv-card-line: #c8b6ea;
+  --cv-shadow: #4a3b78;
+  --cv-accent: #d4c5f0;
+  --cv-accent-ink: #221a38;
+}
+
+[data-theme="night"] .tp-intent .tp-event-canvas--fundraising_strategy,
+[data-theme="dark"] .tp-intent .tp-event-canvas--fundraising_strategy {
+  --cv-bg: #4a2a26;
+  --cv-dot: #ff958726;
+  --cv-line: #6a3a33;
+  --cv-ink: #ffe1da;
+  --cv-card: #2a1b19;
+  --cv-card-line: #f2b3a8;
+  --cv-shadow: #8a4a40;
+  --cv-accent: #ffb3a7;
+  --cv-accent-ink: #2a1512;
+}
+
+[data-theme="night"] .tp-intent .tp-event-canvas--site_ops,
+[data-theme="dark"] .tp-intent .tp-event-canvas--site_ops {
+  --cv-bg: #1a283d;
+  --cv-dot: #d7e6fb22;
+  --cv-line: #2a3d5a;
+  --cv-ink: #dbe8fb;
+  --cv-card: #121c2b;
+  --cv-card-line: #a9c6ee;
+  --cv-shadow: #2d4a73;
+  --cv-accent: #b9d2f5;
+  --cv-accent-ink: #12203a;
+}
+
+[data-theme="night"] .tp-intent .tp-event-canvas--daily_routine,
+[data-theme="dark"] .tp-intent .tp-event-canvas--daily_routine {
+  --cv-bg: #1d3124;
+  --cv-dot: #a8d8b226;
+  --cv-line: #2d4a36;
+  --cv-ink: #d4eed9;
+  --cv-card: #142219;
+  --cv-card-line: #a8d8b2;
+  --cv-shadow: #2f5a3b;
+  --cv-accent: #b9e3c2;
+  --cv-accent-ink: #12261a;
+}
+
+[data-theme="night"] .tp-intent .tp-event-canvas--general,
+[data-theme="dark"] .tp-intent .tp-event-canvas--general {
+  --cv-bg: #26272c;
+  --cv-dot: #d8d6cf22;
+  --cv-line: #3a3b42;
+  --cv-ink: #eceae4;
+  --cv-card: #1b1c20;
+  --cv-card-line: #b8b5ac;
+  --cv-shadow: #44454d;
+  --cv-accent: #e5e2da;
+  --cv-accent-ink: #1b1c20;
+}
+
+[data-theme="night"] .tp-intent .tp-todo-cadence,
+[data-theme="dark"] .tp-intent .tp-todo-cadence,
+[data-theme="night"] .tp-intent .tp-todo-btn.is-scheduled,
+[data-theme="dark"] .tp-intent .tp-todo-btn.is-scheduled {
+  background: #1a3123;
+  border-color: #3d7552;
+  color: #b4e4c4;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tp-intent *,
   .tp-intent {

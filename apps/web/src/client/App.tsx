@@ -71,6 +71,7 @@ import type {
   CircleSummaryView,
   CliBatchIntentScheduleInput,
   CliDiscoveredIntentView,
+  CliEntryTier,
   CliIntentScheduleInput,
   CliIntentStatus,
   CliMemoryHubTab,
@@ -5549,6 +5550,33 @@ export function App() {
     [showToast],
   );
 
+  const handleUpdateCliIntentTier = useCallback(
+    async (
+      intent: CliDiscoveredIntentView,
+      nextTier: CliEntryTier,
+    ): Promise<void> => {
+      try {
+        const res = await platformApi.updateCliMemoryIntent(intent.intent_id, {
+          entry_tier: nextTier,
+          ...(nextTier === "todo" && intent.status === "dismissed"
+            ? { status: "active" }
+            : {}),
+          sync_via_cli: true,
+        });
+        setCliMemoryOverview(res.overview);
+        showToast(
+          nextTier === "preference"
+            ? `已将「${intent.title}」移入协作偏好与后台习惯`
+            : `已将「${intent.title}」转为待办事件`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "调整分类没成功");
+        throw err;
+      }
+    },
+    [showToast],
+  );
+
   const handleBatchScheduleCliIntents = useCallback(
     async (payload: CliBatchIntentScheduleInput): Promise<void> => {
       try {
@@ -6261,6 +6289,7 @@ export function App() {
           onScheduleCliIntent={handleScheduleCliIntent}
           onDelegateCliIntent={handleDelegateCliIntent}
           onUpdateCliIntentStatus={handleUpdateCliIntentStatus}
+          onUpdateCliIntentTier={handleUpdateCliIntentTier}
           onBatchScheduleCliIntents={handleBatchScheduleCliIntents}
         />
       ) : section === "plaza" ? (
