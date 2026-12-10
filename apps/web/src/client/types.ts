@@ -1696,7 +1696,7 @@ export interface ConfigureCloudUpstreamInput {
   readonly display_name?: string;
 }
 
-// ─── v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md) & User-Decided Triggers ─
+// ─── v4.9 Everyday Notebook ("我的小本本" · MEMORY.md) & User-Decided Reminders ─
 
 export type CliIntentKind = "explicit" | "latent";
 
@@ -1780,7 +1780,7 @@ export interface CliMemoryOverviewResponse {
   readonly auto_connect_enabled: boolean;
   readonly bootstrapped: boolean;
   readonly memory_thread_id: string | null;
-  readonly memory_filename: string;
+  readonly memory_filename: "MEMORY.md" | "BOTCAMP_MEMORY.md" | string;
   readonly memory_file_path: string;
   readonly memory_markdown: string;
   readonly last_pulsed_at: string | null;

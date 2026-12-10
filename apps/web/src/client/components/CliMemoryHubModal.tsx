@@ -122,18 +122,18 @@ export interface CliMemoryHubModalProps {
 }
 
 const DEFAULT_EMPTY_MEMORY_PREVIEW = [
-  "# BOTCAMP_MEMORY.md",
+  "# 我的小本本 (MEMORY.md)",
   "",
-  "> 本记忆账本由你已连接的本机 Agent CLI 原生检索与维护，BotCamp 界面仅负责传回消息、互动反馈与用户自主决定的定时触发管理。",
+  "> 这本小本本由你电脑上连着的助手顺手帮你记着；记事贴点一下就能接着办，几点提醒你说了算。",
   "",
-  "## 工作上下文",
-  "- 首次连接本机 CLI 后，将自动检索近期任务记忆并在此汇总核心上下文。",
+  "## 最近在忙的事",
+  "- 连上电脑上的助手后，会自动把近期聊过、做过的事顺手整理到这里。",
   "",
-  "## 显性需求清单 (Explicit Needs)",
-  "- 暂未传回显性待办；点击「立即唤醒 CLI 检索」或在下方直接发消息补充。",
+  "## 手头在忙的事",
+  "- 还没记下新的事；点一下「顺手整理一下」，或者直接在下面随手记一句。",
   "",
-  "## 潜在需求洞察 (Latent Needs)",
-  "- CLI 将结合重复摩擦点、周期巡检与里程碑自动提炼潜在需求，并交由你决定触发时间。",
+  "## 帮你留心到的事",
+  "- 平时经常重复做的杂事或容易忘的提醒，助手会顺手帮你记成记事贴，定个时间就能替你盯着。",
 ].join("\n");
 
 export function CliMemoryHubModal({
@@ -178,7 +178,7 @@ export function CliMemoryHubModal({
   const [preferredCliFamily, setPreferredCliFamily] = useState("");
   const [savingPulseSchedule, setSavingPulseSchedule] = useState(false);
 
-  // BOTCAMP_MEMORY.md viewer & feedback state
+  // MEMORY.md viewer & feedback state
   const [showRawMemoryIndex, setShowRawMemoryIndex] = useState(false);
   const [copiedMemory, setCopiedMemory] = useState(false);
   const [feedbackText, setFeedbackText] = useState("");
@@ -305,7 +305,7 @@ export function CliMemoryHubModal({
   }, [connectedClis, allIntents]);
 
   const memoryFilePath =
-    overview?.memory_file_path?.trim() || "~/.botcamp/BOTCAMP_MEMORY.md";
+    overview?.memory_file_path?.trim() || "~/.botcamp/MEMORY.md";
 
   const displayMemoryMarkdown = useMemo(() => {
     const raw = overview?.memory_markdown?.trim() ?? "";
@@ -331,12 +331,12 @@ export function CliMemoryHubModal({
             })
           : await platformApi.bootstrapCliMemory({ force_pulse: true });
       onOverviewUpdated(res.overview);
-      const msg = "已唤醒本机 CLI 检索近期记忆与显性/潜在需求，结果将实时传回";
+      const msg = "正在让电脑上的助手顺手翻看记录整理小本本，整理好会马上更新";
       setNoticeText(msg);
       onToast?.(msg);
     } catch (err) {
       setErrorText(
-        err instanceof Error ? err.message : "唤醒本机 CLI 检索失败，请确认本机设备在线",
+        err instanceof Error ? err.message : "没能连上电脑上的助手，请确认这台电脑的助手在线",
       );
     } finally {
       setPulsingNow(false);
@@ -351,7 +351,7 @@ export function CliMemoryHubModal({
         batchCadence === "weekly") &&
       !isValidCliRunTimeLocal(batchRunTime)
     ) {
-      setErrorText("请选择有效的触发时间（HH:mm，例如 09:00 或 18:30）");
+      setErrorText("请选一个有效的时间（HH:mm，比如 09:00 或 18:30）");
       return;
     }
     const targetPool =
@@ -392,11 +392,11 @@ export function CliMemoryHubModal({
       await onSchedulesChanged?.();
       const summary = formatCliCadenceSummaryZh(baseTiming);
       const count = res.schedules?.length ?? targetIds.length;
-      const msg = `已按你设定的时间（${summary}）开启 ${String(count)} 项定时触发任务`;
+      const msg = `已定好 ${summary} 替你盯着这 ${String(count)} 张记事贴`;
       setNoticeText(msg);
       onToast?.(msg);
     } catch (err) {
-      setErrorText(err instanceof Error ? err.message : "批量设置定时触发失败");
+      setErrorText(err instanceof Error ? err.message : "统一设提醒时间没成功");
     } finally {
       setBatchSaving(false);
     }
@@ -412,7 +412,7 @@ export function CliMemoryHubModal({
         scheduleInput.cadence_kind === "weekly") &&
       !isValidCliRunTimeLocal(scheduleInput.run_time_local)
     ) {
-      const errMsg = "请选择有效的触发时间（HH:mm）";
+      const errMsg = "请选一个有效的时间（HH:mm）";
       setErrorText(errMsg);
       throw new Error(errMsg);
     }
@@ -427,12 +427,12 @@ export function CliMemoryHubModal({
       onOverviewUpdated(res.overview);
       await onSchedulesChanged?.();
       const summary = formatCliCadenceSummaryZh(scheduleInput);
-      const msg = `已将「${intent.title}」设为定时任务（${summary}）`;
+      const msg = `已给「${intent.title}」定好时间（${summary} 替你盯着）`;
       setNoticeText(msg);
       onToast?.(msg);
     } catch (err) {
       const errMsg =
-        err instanceof Error ? err.message : "保存定时触发设置失败";
+        err instanceof Error ? err.message : "保存提醒时间没成功";
       setErrorText(errMsg);
       throw err;
     } finally {
@@ -467,7 +467,7 @@ export function CliMemoryHubModal({
       onClose();
     } catch (err) {
       const errMsg =
-        err instanceof Error ? err.message : "委托本机 CLI 执行失败";
+        err instanceof Error ? err.message : "暂时没能交给电脑上的助手去办";
       setErrorText(errMsg);
       throw err;
     } finally {
@@ -489,13 +489,13 @@ export function CliMemoryHubModal({
       onOverviewUpdated(res.overview);
       const label =
         nextStatus === "completed"
-          ? "已标记为已完成并同步至记忆账本"
+          ? "✓ 这事办完了，已顺手记回小本本"
           : nextStatus === "dismissed"
-            ? "已忽略该卡片并记录偏好"
-            : "已恢复为待跟进需求";
+            ? "已擦掉这张记事贴"
+            : "已把这张记事贴放回小本本";
       setNoticeText(label);
     } catch (err) {
-      setErrorText(err instanceof Error ? err.message : "更新需求状态失败");
+      setErrorText(err instanceof Error ? err.message : "更新记事贴状态没成功");
     } finally {
       setBusyIntentId(null);
     }
@@ -509,7 +509,7 @@ export function CliMemoryHubModal({
         pulseCadence === "weekly") &&
       !isValidCliRunTimeLocal(pulseRunTime)
     ) {
-      setErrorText("请输入有效的脉冲触发时间（HH:mm，例如 09:00）");
+      setErrorText("请填一个有效的整理时间（HH:mm，比如 09:00）");
       return;
     }
     setSavingPulseSchedule(true);
@@ -548,12 +548,12 @@ export function CliMemoryHubModal({
         cron_expr: pulseCronExpr,
       });
       const msg = pulseEnabled
-        ? `已保存记忆脉冲定时设置（${summary}）`
-        : "已暂停定期 CLI 记忆脉冲";
+        ? `已保存整理时间（${summary} 自动整理）`
+        : "已暂停自动整理小本本";
       setNoticeText(msg);
       onToast?.(msg);
     } catch (err) {
-      setErrorText(err instanceof Error ? err.message : "保存脉冲定时设置失败");
+      setErrorText(err instanceof Error ? err.message : "保存整理时间没成功");
     } finally {
       setSavingPulseSchedule(false);
     }
@@ -573,12 +573,12 @@ export function CliMemoryHubModal({
       });
       onOverviewUpdated(res.overview);
       setFeedbackText("");
-      const msg = "已将指令传给本机 CLI，正在更新 BOTCAMP_MEMORY.md 与需求清单";
+      const msg = "已告诉电脑上的助手，正在顺手更新小本本 (MEMORY.md) 和记事贴";
       setNoticeText(msg);
       onToast?.(msg);
     } catch (err) {
       setErrorText(
-        err instanceof Error ? err.message : "发送互动指令失败，请确认本机 CLI 在线",
+        err instanceof Error ? err.message : "暂时没能记进小本本，请确认电脑上的助手在线",
       );
     } finally {
       setSendingFeedback(false);
@@ -618,13 +618,13 @@ export function CliMemoryHubModal({
           <div className="bc-cli-memory-title-wrap">
             <div className="bc-cli-memory-eyebrow">
               <BrainCircuit size={14} strokeWidth={1.8} aria-hidden="true" />
-              <span>本机 CLI 记忆卡片 · 时间由你决定</span>
+              <span>电脑上的助手顺手帮你记着 · 几点提醒你说了算</span>
             </div>
             <h2 id="bc-cli-memory-modal-title" className="bc-cli-memory-title">
-              灵犀记忆与触发中枢 · BOTCAMP_MEMORY.md
+              我的小本本
             </h2>
             <p className="bc-cli-memory-subtitle">
-              由已连接的本机 CLI 自动梳理近期工作进展，每张意图卡片都可直接委托执行，或按你选定的时间定时触发。
+              平时你和电脑上的助手聊过、做过的事，都会顺手整理成一张张记事贴；点一下就能接着办，也能定个时间让它到点替你盯着。
             </p>
           </div>
 
@@ -643,13 +643,13 @@ export function CliMemoryHubModal({
               }}
             >
               <MessageSquareText size={14} strokeWidth={1.75} />
-              <span>传回消息会话</span>
+              <span>打开小本本会话</span>
             </button>
             <button
               type="button"
               className="bc-btn sm ghost"
               data-testid="cli-memory-close-btn"
-              aria-label="关闭灵犀记忆与触发中枢"
+              aria-label="关闭我的小本本"
               onClick={onClose}
             >
               <X size={16} strokeWidth={1.8} />
@@ -658,7 +658,7 @@ export function CliMemoryHubModal({
         </header>
 
         <div className="bc-cli-memory-nav-bar">
-          <div className="bc-cli-memory-tabs" role="tablist" aria-label="记忆与触发分区">
+          <div className="bc-cli-memory-tabs" role="tablist" aria-label="我的小本本分区">
             <button
               type="button"
               role="tab"
@@ -668,7 +668,7 @@ export function CliMemoryHubModal({
               onClick={() => setActiveTab("intents")}
             >
               <Sparkles size={14} strokeWidth={1.75} />
-              <span>需求与定时触发</span>
+              <span>记事贴</span>
               {allIntents.length > 0 ? (
                 <span className="bc-cli-memory-tab-count">
                   {String(allIntents.filter((i) => i.status !== "dismissed").length)}
@@ -685,7 +685,7 @@ export function CliMemoryHubModal({
               onClick={() => setActiveTab("schedule")}
             >
               <Clock size={14} strokeWidth={1.75} />
-              <span>记忆脉冲定时设置</span>
+              <span>几点自动整理</span>
             </button>
 
             <button
@@ -697,13 +697,13 @@ export function CliMemoryHubModal({
               onClick={() => setActiveTab("memory")}
             >
               <FileText size={14} strokeWidth={1.75} />
-              <span>BOTCAMP_MEMORY.md 记忆账本与互动</span>
+              <span>翻看小本本 (MEMORY.md)</span>
             </button>
           </div>
 
           {overview?.last_pulsed_at ? (
             <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-              最近同步：{formatIsoTimestampZh(overview.last_pulsed_at, "刚刚")}
+              上次整理：{formatIsoTimestampZh(overview.last_pulsed_at, "刚刚")}
             </span>
           ) : null}
         </div>
@@ -731,7 +731,7 @@ export function CliMemoryHubModal({
                   <div className="bc-cli-connected-left">
                     <span className="bc-cli-connected-label">
                       <Terminal size={14} strokeWidth={1.75} />
-                      <span>已接入 CLI</span>
+                      <span>已连上的助手：</span>
                     </span>
 
                     {connectedClis.length > 0 ? (
@@ -761,7 +761,7 @@ export function CliMemoryHubModal({
                           aria-hidden="true"
                         />
                         <span>
-                          尚未连接本机 CLI（支持 Codex / Antigravity / Claude Code 等）
+                          还没连上电脑上的助手（支持 Codex / Antigravity / Claude Code 等）
                         </span>
                       </span>
                     )}
@@ -772,7 +772,7 @@ export function CliMemoryHubModal({
                         data-testid="cli-memory-pulse-active-indicator"
                       >
                         <Loader2 size={13} className="bc-cli-spin" />
-                        <span>正在唤醒本机 CLI 检索记忆...</span>
+                        <span>正在顺手翻看记录整理小本本...</span>
                       </span>
                     ) : null}
                   </div>
@@ -785,7 +785,7 @@ export function CliMemoryHubModal({
                         data-testid="cli-memory-connect-device-btn"
                         onClick={onOpenSetupWizard}
                       >
-                        <span>连接本机设备</span>
+                        <span>连接电脑上的助手</span>
                       </button>
                     ) : null}
                     <button
@@ -802,14 +802,14 @@ export function CliMemoryHubModal({
                       />
                       <span>
                         {isPulseActive
-                          ? "正在唤醒本机 CLI 检索记忆..."
-                          : "立即唤醒 CLI 检索"}
+                          ? "正在顺手翻看记录整理小本本..."
+                          : "顺手整理一下"}
                       </span>
                     </button>
                   </div>
                 </section>
 
-                {/* Clean 1-Row Batch Schedule Bar — User decides exact trigger time */}
+                {/* Clean 1-Row Batch Schedule Bar — User decides exact reminder time */}
                 <section
                   className="bc-cli-batch-bar"
                   data-testid="cli-memory-batch-schedule-bar"
@@ -817,10 +817,10 @@ export function CliMemoryHubModal({
                   <div className="bc-cli-batch-label-group">
                     <div className="bc-cli-batch-title">
                       <CalendarClock size={15} strokeWidth={1.8} />
-                      <span>将待跟进需求设为定时任务</span>
+                      <span>把还没定时间的记事贴统一设个提醒</span>
                     </div>
                     <div className="bc-cli-batch-caption">
-                      时间由你决定 · 待跟进 {String(actionablePendingIntents.length)} 张 · 已开启定时{" "}
+                      定个你方便的时间 · 待安排 {String(actionablePendingIntents.length)} 张，到点自动盯{" "}
                       {String(scheduledCount)} 张
                     </div>
                   </div>
@@ -924,7 +924,7 @@ export function CliMemoryHubModal({
                       onClick={() => void handleBatchSchedule()}
                     >
                       <Clock size={13} strokeWidth={1.85} />
-                      <span>{batchSaving ? "设定中..." : "按此时间批量开启"}</span>
+                      <span>{batchSaving ? "正在定时间..." : "按这个点替我盯着"}</span>
                     </button>
                   </div>
                 </section>
@@ -941,7 +941,7 @@ export function CliMemoryHubModal({
                       data-testid="cli-memory-filter-all"
                       onClick={() => setIntentFilter("all")}
                     >
-                      <span>全部需求</span>
+                      <span>全部</span>
                       <span>({String(explicitCount + latentCount)})</span>
                     </button>
                     <button
@@ -950,7 +950,7 @@ export function CliMemoryHubModal({
                       data-testid="cli-memory-filter-explicit"
                       onClick={() => setIntentFilter("explicit")}
                     >
-                      <span>显性需求</span>
+                      <span>手头在忙的事</span>
                       <span>({String(explicitCount)})</span>
                     </button>
                     <button
@@ -959,7 +959,7 @@ export function CliMemoryHubModal({
                       data-testid="cli-memory-filter-latent"
                       onClick={() => setIntentFilter("latent")}
                     >
-                      <span>潜在需求</span>
+                      <span>帮你留心到的事</span>
                       <span>({String(latentCount)})</span>
                     </button>
                     <button
@@ -968,7 +968,7 @@ export function CliMemoryHubModal({
                       data-testid="cli-memory-filter-scheduled"
                       onClick={() => setIntentFilter("scheduled")}
                     >
-                      <span>已开启定时</span>
+                      <span>到点自动盯</span>
                       <span>({String(scheduledCount)})</span>
                     </button>
                   </div>
@@ -993,8 +993,8 @@ export function CliMemoryHubModal({
                       }}
                     >
                       {isPulseActive
-                        ? "正在唤醒本机 CLI 检索近期工作记忆..."
-                        : "当前筛选下暂无意图卡片"}
+                        ? "正在顺手翻看记录整理小本本..."
+                        : "这个分类下还没有记事贴"}
                     </div>
                     <div
                       style={{
@@ -1003,7 +1003,7 @@ export function CliMemoryHubModal({
                         maxWidth: 460,
                       }}
                     >
-                      连接本机 CLI 后，会自动从你的会话脉络里提炼显性待办与潜在省心机会，并交由你决定触发时间。
+                      连上电脑上的助手后，平时聊过、做过的事都会顺手整理成记事贴；点一下就能接着办，也能定个时间让它替你盯着。
                     </div>
                     <div style={{ display: "inline-flex", gap: 8, marginTop: 4 }}>
                       <button
@@ -1013,7 +1013,7 @@ export function CliMemoryHubModal({
                         onClick={() => void handleWakeCliPulseNow()}
                       >
                         <RefreshCw size={13} />
-                        <span>立即唤醒 CLI 检索</span>
+                        <span>顺手整理一下</span>
                       </button>
                       <button
                         type="button"
@@ -1021,7 +1021,7 @@ export function CliMemoryHubModal({
                         onClick={() => setActiveTab("memory")}
                       >
                         <FileText size={13} />
-                        <span>发消息补充需求</span>
+                        <span>随手记一句</span>
                       </button>
                     </div>
                   </div>
@@ -1049,7 +1049,7 @@ export function CliMemoryHubModal({
                     data-testid="cli-memory-dismissed-drawer"
                   >
                     <summary className="bc-cli-dismissed-summary">
-                      已忽略的卡片（{String(archivedDismissedIntents.length)}） · 点击可恢复或调整
+                      已擦掉收起的记事贴（{String(archivedDismissedIntents.length)}） · 点开可放回小本本
                     </summary>
                     <div className="bc-cli-dismissed-list">
                       {archivedDismissedIntents.map((intent) => {
@@ -1065,7 +1065,7 @@ export function CliMemoryHubModal({
                                 {intent.title}
                               </span>
                               <span className="bc-cli-source-badge">
-                                溯源: {formatCliFamilyLabel(intent.source_cli_family)}
+                                来自: {formatCliFamilyLabel(intent.source_cli_family)}
                               </span>
                             </div>
                             <div className="bc-cli-dismissed-actions">
@@ -1093,7 +1093,7 @@ export function CliMemoryHubModal({
                                 }
                               >
                                 <Clock size={12} />
-                                <span>恢复并定时</span>
+                                <span>放回并定时间</span>
                               </button>
                               <button
                                 type="button"
@@ -1110,7 +1110,7 @@ export function CliMemoryHubModal({
                                   onClose();
                                 }}
                               >
-                                <span>进入会话互动</span>
+                                <span>去会话里聊</span>
                               </button>
                               <button
                                 type="button"
@@ -1120,7 +1120,7 @@ export function CliMemoryHubModal({
                                   void handlePatchIntentStatus(intent, "active")
                                 }
                               >
-                                <span>恢复待办</span>
+                                <span>放回小本本</span>
                               </button>
                               <button
                                 type="button"
@@ -1133,7 +1133,7 @@ export function CliMemoryHubModal({
                                   )
                                 }
                               >
-                                <span>已完成</span>
+                                <span>这事办完了</span>
                               </button>
                             </div>
                           </div>
@@ -1153,10 +1153,10 @@ export function CliMemoryHubModal({
               <div className="bc-cli-switch-row">
                 <div>
                   <div style={{ fontSize: "13.5px", fontWeight: 630 }}>
-                    定期唤醒本机 CLI 检索记忆并维护 BOTCAMP_MEMORY.md
+                    按你定的时间自动整理小本本 (MEMORY.md)
                   </div>
                   <div className="bc-cli-field-hint">
-                    到达你设定的触发时间时，自动调用本机 Agent CLI 增量扫描工作记忆并发现新的显性/潜在需求
+                    到点后让电脑上的助手顺手翻看最近聊过和做过的事，把新的记事贴更新进小本本
                   </div>
                 </div>
                 <button
@@ -1170,17 +1170,17 @@ export function CliMemoryHubModal({
                     className={`bc-status-dot ${pulseEnabled ? "ready" : "missing"}`}
                     aria-hidden="true"
                   />
-                  <span>{pulseEnabled ? "已开启定时脉冲" : "已暂停"}</span>
+                  <span>{pulseEnabled ? "自动整理已开启" : "自动整理已暂停"}</span>
                 </button>
               </div>
 
               <div className="bc-cli-switch-row">
                 <div>
                   <div style={{ fontSize: "13px", fontWeight: 600 }}>
-                    首次与日常自动连接就绪的本机 Agent CLI
+                    新助手自动连上
                   </div>
                   <div className="bc-cli-field-hint">
-                    检测到本机已登录就绪的 Codex、Antigravity、Claude Code 等 CLI 时自动接入为可用助理
+                    电脑上装好并登录了 Codex、Antigravity、Claude Code 等助手时，自动连上一起帮你记事
                   </div>
                 </div>
                 <button
@@ -1190,14 +1190,14 @@ export function CliMemoryHubModal({
                   aria-pressed={autoConnectEnabled}
                   onClick={() => setAutoConnectEnabled((prev) => !prev)}
                 >
-                  <span>{autoConnectEnabled ? "自动接入已开" : "手动接入"}</span>
+                  <span>{autoConnectEnabled ? "新助手自动连上" : "手动连接"}</span>
                 </button>
               </div>
 
               <div className="bc-cli-schedule-grid">
                 <div className="bc-cli-field">
                   <label className="bc-cli-field-label" htmlFor="bc-cli-pulse-cadence">
-                    脉冲触发频率
+                    隔多久顺手整理一次
                   </label>
                   <select
                     id="bc-cli-pulse-cadence"
@@ -1221,7 +1221,7 @@ export function CliMemoryHubModal({
                 pulseCadence === "weekly" ? (
                   <div className="bc-cli-field">
                     <label className="bc-cli-field-label" htmlFor="bc-cli-pulse-time">
-                      触发时间（由你决定 · HH:mm）
+                      具体几点整理
                     </label>
                     <input
                       id="bc-cli-pulse-time"
@@ -1237,7 +1237,7 @@ export function CliMemoryHubModal({
                 {pulseCadence === "weekly" ? (
                   <div className="bc-cli-field">
                     <label className="bc-cli-field-label" htmlFor="bc-cli-pulse-weekday">
-                      触发星期
+                      星期几整理
                     </label>
                     <select
                       id="bc-cli-pulse-weekday"
@@ -1260,7 +1260,7 @@ export function CliMemoryHubModal({
                 {pulseCadence === "interval" ? (
                   <div className="bc-cli-field">
                     <label className="bc-cli-field-label" htmlFor="bc-cli-pulse-interval">
-                      间隔小时数（1–168 小时）
+                      每隔几小时整理（1–168 小时）
                     </label>
                     <input
                       id="bc-cli-pulse-interval"
@@ -1298,7 +1298,7 @@ export function CliMemoryHubModal({
 
                 <div className="bc-cli-field">
                   <label className="bc-cli-field-label" htmlFor="bc-cli-preferred-family">
-                    首选记忆维护 CLI
+                    默认让哪个助手整理
                   </label>
                   <select
                     id="bc-cli-preferred-family"
@@ -1307,7 +1307,7 @@ export function CliMemoryHubModal({
                     value={preferredCliFamily}
                     onChange={(ev) => setPreferredCliFamily(ev.target.value)}
                   >
-                    <option value="">自动选择在线 CLI</option>
+                    <option value="">自动挑在线的助手</option>
                     {connectedClis.map((cli) => {
                       const fam = String(cli.oar_runtime_family);
                       return (
@@ -1322,17 +1322,17 @@ export function CliMemoryHubModal({
 
               <div className="bc-cli-timestamps-row">
                 <span>
-                  上次检索：
+                  上次整理：
                   <strong>
                     {formatIsoTimestampZh(
                       overview?.pulse_schedule.last_run_at ??
                         overview?.last_pulsed_at,
-                      "尚未执行",
+                      "还没整理过",
                     )}
                   </strong>
                 </span>
                 <span>
-                  下次触发：
+                  下次整理：
                   <strong>
                     {pulseEnabled
                       ? formatIsoTimestampZh(
@@ -1346,7 +1346,7 @@ export function CliMemoryHubModal({
                           }),
                           overview?.pulse_schedule.timezone ?? resolveLocalTimezone(),
                         )
-                      : "已暂停"}
+                      : "自动整理已暂停"}
                   </strong>
                 </span>
               </div>
@@ -1359,7 +1359,7 @@ export function CliMemoryHubModal({
                   onClick={() => void handleWakeCliPulseNow()}
                 >
                   <RefreshCw size={13} />
-                  <span>立即试跑一次检索</span>
+                  <span>顺手整理一下</span>
                 </button>
                 <button
                   type="button"
@@ -1369,7 +1369,7 @@ export function CliMemoryHubModal({
                   onClick={() => void handleSavePulseSchedule()}
                 >
                   <Check size={14} />
-                  <span>{savingPulseSchedule ? "保存中..." : "保存脉冲定时设置"}</span>
+                  <span>{savingPulseSchedule ? "正在保存..." : "保存整理时间"}</span>
                 </button>
               </div>
             </section>
@@ -1387,7 +1387,7 @@ export function CliMemoryHubModal({
                   }}
                 >
                   <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                    本机账本路径：
+                    小本本文件：
                   </span>
                   <code
                     className="bc-cli-memory-path-code"
@@ -1397,7 +1397,7 @@ export function CliMemoryHubModal({
                   </code>
                   {contributingCliLabels.length > 0 ? (
                     <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                      协同维护 CLI：{contributingCliLabels.join(" · ")}
+                      一起维护的助手：{contributingCliLabels.join(" · ")}
                     </span>
                   ) : null}
                 </div>
@@ -1414,7 +1414,7 @@ export function CliMemoryHubModal({
                     ) : (
                       <Eye size={13} />
                     )}
-                    <span>{showRawMemoryIndex ? "隐藏索引块" : "查看原始全文"}</span>
+                    <span>{showRawMemoryIndex ? "看清爽排版" : "看原始 Markdown"}</span>
                   </button>
                   <button
                     type="button"
@@ -1423,7 +1423,7 @@ export function CliMemoryHubModal({
                     onClick={() => void handleCopyMemoryMarkdown()}
                   >
                     {copiedMemory ? <Check size={13} /> : <Copy size={13} />}
-                    <span>{copiedMemory ? "已复制" : "复制账本"}</span>
+                    <span>{copiedMemory ? "已复制" : "复制内容"}</span>
                   </button>
                   <button
                     type="button"
@@ -1436,7 +1436,7 @@ export function CliMemoryHubModal({
                       size={13}
                       className={isPulseActive ? "bc-cli-spin" : ""}
                     />
-                    <span>唤醒 CLI 更新</span>
+                    <span>顺手重新整理</span>
                   </button>
                 </div>
               </div>
@@ -1460,7 +1460,7 @@ export function CliMemoryHubModal({
                   type="text"
                   className="bc-cli-feedback-input"
                   data-testid="cli-memory-feedback-input"
-                  placeholder="发消息让 CLI 更新记忆或补充需求..."
+                  placeholder="随手记一句，或告诉助手哪条记错了、哪件事已经办完了..."
                   value={feedbackText}
                   onChange={(ev) => setFeedbackText(ev.target.value)}
                 />
@@ -1471,7 +1471,7 @@ export function CliMemoryHubModal({
                   disabled={sendingFeedback || feedbackText.trim().length === 0}
                 >
                   <Send size={13} strokeWidth={1.85} />
-                  <span>{sendingFeedback ? "正在传给 CLI..." : "发送给 CLI 维护"}</span>
+                  <span>{sendingFeedback ? "正在记进小本本..." : "记进小本本"}</span>
                 </button>
               </form>
             </>

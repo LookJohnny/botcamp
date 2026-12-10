@@ -797,10 +797,10 @@ export function FirstRunOnboardingModal({
                             <BrainCircuit size={13} strokeWidth={1.75} />
                             <span>
                               {cliMemoryPulseActive
-                                ? "检索记忆中"
+                                ? "正在整理小本本"
                                 : cliMemoryPendingCount > 0
-                                  ? `记忆与触发 (${String(cliMemoryPendingCount)})`
-                                  : "记忆与触发"}
+                                  ? `我的小本本 (${String(cliMemoryPendingCount)})`
+                                  : "我的小本本"}
                             </span>
                           </button>
                         ) : null}

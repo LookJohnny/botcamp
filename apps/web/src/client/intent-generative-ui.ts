@@ -36,9 +36,9 @@ export const INTENT_VISUAL_ARCHETYPES: readonly IntentVisualArchetype[] = [
 
 export interface IntentArchetypeMeta {
   readonly archetype: IntentVisualArchetype;
-  /** Eyebrow shown top-left in the canvas figcaption, e.g. `定时脉冲`. */
+  /** Eyebrow shown top-left in the canvas figcaption, e.g. `到点提醒`. */
   readonly eyebrowZh: string;
-  /** Second half of the figcaption, e.g. `触发预演`. */
+  /** Second half of the figcaption, e.g. `几点你说了算`. */
   readonly captionZh: string;
   /** Default soft-pill capability tag for the attribution row. */
   readonly agentRoleZh: string;
@@ -50,38 +50,38 @@ export const INTENT_ARCHETYPE_META: Readonly<
 > = {
   conversation_sketch: {
     archetype: "conversation_sketch",
-    eyebrowZh: "产品草图",
-    captionZh: "关键进展",
-    agentRoleZh: "研究 Agent",
-    ariaLabelZh: "核心问题与 Agent 下一步的对话草图",
+    eyebrowZh: "聊聊想法",
+    captionZh: "顺手往下推",
+    agentRoleZh: "理思路帮手",
+    ariaLabelZh: "聊聊想法并顺手往下推的对话卡片",
   },
   schedule_dial: {
     archetype: "schedule_dial",
-    eyebrowZh: "定时脉冲",
-    captionZh: "触发预演",
-    agentRoleZh: "晨报 Agent",
-    ariaLabelZh: "选择触发时间与节奏的定时预演",
+    eyebrowZh: "到点提醒",
+    captionZh: "几点你说了算",
+    agentRoleZh: "早报小帮手",
+    ariaLabelZh: "挑选提醒时间与频率的定时面板",
   },
   milestone_board: {
     archetype: "milestone_board",
-    eyebrowZh: "交付蓝图",
-    captionZh: "当前节点",
-    agentRoleZh: "架构 Agent",
-    ariaLabelZh: "三步交付进度蓝图",
+    eyebrowZh: "手头进度",
+    captionZh: "下一步做啥",
+    agentRoleZh: "写代码帮手",
+    ariaLabelZh: "三步手头进度与下一步安排",
   },
   site_health: {
     archetype: "site_health",
-    eyebrowZh: "站点巡检",
-    captionZh: "状态看板",
-    agentRoleZh: "运维 Agent",
-    ariaLabelZh: "站点与工作区健康巡检看板",
+    eyebrowZh: "日常盯梢",
+    captionZh: "状态一览",
+    agentRoleZh: "盯网站帮手",
+    ariaLabelZh: "网站与工作区日常盯梢状态一览",
   },
   strategy_compare: {
     archetype: "strategy_compare",
-    eyebrowZh: "方案推演",
-    captionZh: "核心问答",
-    agentRoleZh: "商业 Agent",
-    ariaLabelZh: "两种方案的对比推演",
+    eyebrowZh: "两种思路",
+    captionZh: "帮你比比看",
+    agentRoleZh: "理思路帮手",
+    ariaLabelZh: "两种思路帮你比比看",
   },
 };
 
@@ -93,7 +93,7 @@ const ARCHETYPE_SIGNALS: Readonly<
   site_health: [
     [/https|ssl|tls|证书/i, 3],
     [/域名|dns/i, 3],
-    [/巡检|体检|健康检查|健康度/i, 3],
+    [/盯梢|体检|健康检查|健康度|检查状态/i, 3],
     [/磁盘|存储空间|内存占用|cpu|负载/i, 2],
     [/宕机|可用性|uptime|响应时间|延迟|告警|监控/i, 2],
     [/站点|服务器|网站|线上环境|部署状态/i, 2],
@@ -103,7 +103,7 @@ const ARCHETYPE_SIGNALS: Readonly<
     [/定价|价格|收费|订阅制|pricing/i, 3],
     [/\bbp\b|商业计划|融资|投资人|估值/i, 3],
     [/市场|竞品|赛道|用户画像|需求验证|商业化/i, 2],
-    [/对比|权衡|还是|\bvs\b|方案选择|取舍/i, 2],
+    [/对比|权衡|还是|\bvs\b|方案选择|取舍|比比看/i, 2],
     [/增长|转化|获客|营收/i, 1],
   ],
   milestone_board: [
@@ -118,7 +118,7 @@ const ARCHETYPE_SIGNALS: Readonly<
     [/晨报|日报|周报|早报|简报|briefing/i, 3],
     [/每天|每日|每周|工作日|定时|例行|定期/i, 2],
     [/汇总|摘要|总结|复盘|回顾/i, 1],
-    [/记忆|收敛|pulse|脉冲|提醒/i, 2],
+    [/小本本|记事贴|提醒|到点/i, 2],
   ],
   conversation_sketch: [
     [/追问|问题|讨论|聊聊|想法|灵感|请教|咨询/i, 2],
@@ -260,21 +260,23 @@ export function resolveCliMonogram(label: string): string {
 }
 
 export function resolveIntentKindChipZh(intent: CliDiscoveredIntentView): string {
-  return intent.kind === "explicit" ? "显性任务" : "潜在机会";
+  return intent.kind === "explicit" ? "手头在忙" : "帮你留心";
 }
 
 export function resolveIntentAgentRoleZh(
   intent: CliDiscoveredIntentView,
   archetype: IntentVisualArchetype = classifyIntentArchetype(intent),
 ): string {
-  const productish = /\bui\b|界面|设计|交互|产品|原型|体验/i.test(
-    `${intent.title} ${intent.summary}`,
-  );
-  if (
-    productish &&
-    (archetype === "milestone_board" || archetype === "conversation_sketch")
-  ) {
-    return "产品 Agent";
+  const headline = `${intent.title} ${intent.summary}`;
+  const productish = /\bui\b|界面|设计|交互|产品|原型|体验/i.test(headline);
+  const releaseish = /发布|release|上线|发版|版本|部署/i.test(headline);
+  if (archetype === "milestone_board") {
+    if (productish) return "做产品帮手";
+    if (releaseish) return "管发布帮手";
+    return "写代码帮手";
+  }
+  if (archetype === "conversation_sketch" && productish) {
+    return "做产品帮手";
   }
   return INTENT_ARCHETYPE_META[archetype].agentRoleZh;
 }
@@ -305,19 +307,19 @@ export function resolveIntentStatusPill(
   intent: CliDiscoveredIntentView,
   scheduledSummaryZh?: string | null,
 ): IntentStatusPill {
-  if (intent.status === "completed") return { labelZh: "已完成", tone: "done" };
-  if (intent.status === "dismissed") return { labelZh: "已忽略", tone: "muted" };
+  if (intent.status === "completed") return { labelZh: "这件事办完啦", tone: "done" };
+  if (intent.status === "dismissed") return { labelZh: "已擦掉收起", tone: "muted" };
   if (scheduledSummaryZh) {
-    return { labelZh: `已设定 ${scheduledSummaryZh} 自动执行`, tone: "scheduled" };
+    return { labelZh: `已定好 ${scheduledSummaryZh} 替你盯着`, tone: "scheduled" };
   }
   if (isIntentScheduled(intent)) {
     return {
-      labelZh: `已设定 ${recommendedCadenceSummaryZh(intent)} 自动执行`,
+      labelZh: `已定好 ${recommendedCadenceSummaryZh(intent)} 替你盯着`,
       tone: "scheduled",
     };
   }
   return {
-    labelZh: `待设定触发时间 · 建议 ${recommendedCadenceSummaryZh(intent)}`,
+    labelZh: `还没定时间 · 建议 ${recommendedCadenceSummaryZh(intent)} 盯一下`,
     tone: "pending",
   };
 }
@@ -327,31 +329,30 @@ export function resolvePrivateHookZh(
   archetype: IntentVisualArchetype = classifyIntentArchetype(intent),
 ): string {
   const status: CliIntentStatus = intent.status;
-  if (status === "completed") return "这件事已经收尾，留个记录方便回顾";
-  if (status === "dismissed") return "你已忽略这张卡片，需要时随时找回";
-  if (isIntentScheduled(intent)) return "已按你定的时间接手，到点自动推进";
+  if (status === "completed") return "这件事办完收尾啦，留张记事贴方便回头看";
+  if (status === "dismissed") return "这张记事贴已擦掉收起，需要时随时放回小本本";
+  if (isIntentScheduled(intent)) return "已按你定的时间替你盯着，到点自动去办";
   if (intent.kind === "explicit") {
-    if (archetype === "strategy_compare") return "这个决定还悬着，值得系统推演一次";
-    if (archetype === "site_health") return "这项巡检你提过，还没交给 Agent 盯着";
-    return "你上次推进到这里还没收尾";
+    if (archetype === "strategy_compare") return "这事还没拍板，不妨让助手帮你把两种思路比比看";
+    if (archetype === "site_health") return "这事不用每次自己惦记，定个点让助手替你盯";
+    return "你上次忙到这儿还没收尾";
   }
   switch (archetype) {
     case "schedule_dial":
-      return "你总在手动重复这件事，可以交给定时脉冲";
     case "site_health":
-      return "你多次手动巡检，可以让 Agent 帮你盯着";
+      return "这事不用每次自己惦记，定个点让助手替你盯";
     case "strategy_compare":
-      return "你反复在权衡这件事，值得系统推演一次";
+      return "你前两天一直在琢磨怎么选，让助手帮你比比看";
     default:
-      return "这是从你高频追问里发现的省心机会";
+      return "顺着你前两天的想法往下走一步";
   }
 }
 
 export function resolvePrimaryActionLabelZh(intent: CliDiscoveredIntentView): string {
   if (intent.status === "completed" || intent.status === "dismissed") {
-    return "重新安排 / 委托";
+    return "定个时间 / 交办 →";
   }
-  return isIntentScheduled(intent) ? "调整定时 / 委托" : "设定定时 / 委托";
+  return isIntentScheduled(intent) ? "改时间 / 交办 →" : "定个时间 / 交办 →";
 }
 
 // ─── Per-archetype preview models ───────────────────────────────────────────
@@ -594,7 +595,7 @@ export function buildMilestoneAdvancePrompt(
   currentStepZh: string,
 ): string {
   const base = intent.suggested_prompt.trim() || intent.title;
-  return `${base}\n\n当前节点：${currentStepZh}。请推进下一步，完成后简短回执进展。`;
+  return `${base}\n\n目前进度：${currentStepZh}。请顺手推进下一步，办完跟我说一声进展。`;
 }
 
 export function buildStrategyFocusPrompt(
@@ -602,7 +603,7 @@ export function buildStrategyFocusPrompt(
   optionZh: string,
 ): string {
   const base = intent.suggested_prompt.trim() || intent.title;
-  return `${base}\n\n请重点推演「${optionZh}」：列出关键假设、主要风险和下一步验证动作。`;
+  return `${base}\n\n请重点帮我看看「${optionZh}」这条思路：说说关键前提、要注意的坑和下一步怎么试。`;
 }
 
 // ─── Aggregate card model ───────────────────────────────────────────────────

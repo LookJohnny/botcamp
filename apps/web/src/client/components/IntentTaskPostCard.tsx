@@ -2,8 +2,6 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Activity,
-  ArrowRight,
-  ArrowUpRight,
   Bot,
   Check,
   Clock,
@@ -164,8 +162,8 @@ function IntentTaskPostCardBody({
     const ok = await runAction(
       "schedule",
       () => onScheduleIntent(intent, payload),
-      `已设定 ${summary} 自动执行，到点交给 ${model.cliLabel}`,
-      "暂时没能开启定时，设置已保留，可以再试一次。",
+      `已定好 ${summary} 替你盯着，到点交给 ${model.cliLabel}`,
+      "暂时没定上时间，设置还留着，可以再试一次。",
     );
     if (ok) {
       setTiming(nextTiming);
@@ -179,18 +177,18 @@ function IntentTaskPostCardBody({
     await runAction(
       "delegate",
       () => onDelegateToCli(intent, trimmed),
-      `已交给 ${model.cliLabel} 执行，结果会回到会话里`,
-      "暂时无法交给 CLI，草稿已保留。",
+      `已交给 ${model.cliLabel} 去办，结果会回到会话里`,
+      "暂时没能交给电脑上的助手，刚才写的话还留着。",
     );
   }
 
   async function updateStatus(next: CliIntentStatus) {
     const label =
       next === "completed"
-        ? "已标记完成"
+        ? "✓ 这事办完了"
         : next === "dismissed"
-          ? "已忽略此卡片"
-          : "已恢复待办";
+          ? "已擦掉这张记事贴"
+          : "已放回小本本";
     await runAction(
       "status",
       () => onUpdateStatus(intent, next),
@@ -234,7 +232,6 @@ function IntentTaskPostCardBody({
       onClick={openDialog}
     >
       <span>{model.primaryActionZh}</span>
-      <ArrowRight size={16} aria-hidden="true" />
     </button>
   );
 
@@ -294,8 +291,7 @@ function IntentTaskPostCardBody({
               disabled={Boolean(busy)}
               onClick={openDialog}
             >
-              <span>查看完整指令与详情</span>
-              <ArrowUpRight size={15} aria-hidden="true" />
+              <span>看看具体怎么办 ↗</span>
             </button>
             {hasPrivateStrip ? null : primaryAction}
           </div>
@@ -331,11 +327,11 @@ function IntentTaskPostCardBody({
       </div>
 
       {hasPrivateStrip ? (
-        <section className="tp-private" aria-label="仅自己可见的关联原因">
+        <section className="tp-private" aria-label="仅自己可见的记事缘由">
           <div className="tp-private-copy">
             <div className="tp-private-label">
               <Lock size={13} aria-hidden="true" />
-              <span>仅我可见 · 为什么和你在做的事有关</span>
+              <span>仅自己可见 · 为什么记下这条</span>
             </div>
             <h3>{model.privateHookZh}</h3>
             <p>{model.privateReasonZh}</p>
@@ -361,7 +357,7 @@ function IntentTaskPostCardBody({
           <>
             <div className="tp-modal-head">
               <span>
-                <Lock size={12} aria-hidden="true" /> 私人委托 · {model.cliLabel}
+                <Lock size={12} aria-hidden="true" /> 交给 {model.cliLabel} 办
               </span>
               <button
                 type="button"
@@ -385,9 +381,9 @@ function IntentTaskPostCardBody({
             >
               <div className="tp-section-title">
                 <Clock size={14} aria-hidden="true" />
-                <span>触发时间由你决定</span>
+                <span>几点替你盯着（时间你说了算）</span>
               </div>
-              <div className="tp-chip-row" role="group" aria-label="触发节奏">
+              <div className="tp-chip-row" role="group" aria-label="提醒频率">
                 {CLI_MEMORY_CADENCE_OPTIONS.map((option) => (
                   <button
                     key={option.value}
@@ -476,8 +472,8 @@ function IntentTaskPostCardBody({
                 )}
               </div>
               <p className="tp-hint">
-                将在 {formatCliCadenceSummaryZh(buildCliIntentSchedulePayload(timing))}{" "}
-                交给 {model.cliLabel} 执行 · 建议 {recommendedSummary}
+                到点（{formatCliCadenceSummaryZh(buildCliIntentSchedulePayload(timing))}）让{" "}
+                {model.cliLabel} 替你盯着 · 建议 {recommendedSummary}
               </p>
               <button
                 type="submit"
@@ -485,15 +481,16 @@ function IntentTaskPostCardBody({
                 data-testid={`cli-intent-schedule-confirm-${id}`}
                 disabled={pending !== null || Boolean(busy)}
               >
-                <span>{pending === "schedule" ? "正在开启…" : "确认开启定时任务"}</span>
-                <ArrowRight size={16} aria-hidden="true" />
+                <span>
+                  {pending === "schedule" ? "正在定好时间…" : "定好时间，到点替我盯 →"}
+                </span>
               </button>
             </form>
 
             <form className="tp-dialog-section" onSubmit={handleDelegateSubmit}>
               <label className="tp-section-title" htmlFor={`${uid}-draft`}>
                 <Send size={14} aria-hidden="true" />
-                <span>给 {model.cliLabel} 的执行指令</span>
+                <span>或者现在就让 {model.cliLabel} 去办</span>
               </label>
               <textarea
                 id={`${uid}-draft`}
@@ -509,8 +506,7 @@ function IntentTaskPostCardBody({
                 data-testid={`cli-intent-delegate-btn-${id}`}
                 disabled={pending !== null || Boolean(busy) || !draft.trim()}
               >
-                <span>{pending === "delegate" ? "正在提交…" : "立即交给 CLI 执行"}</span>
-                <ArrowRight size={16} aria-hidden="true" />
+                <span>{pending === "delegate" ? "正在交办…" : "现在就去办 →"}</span>
               </button>
             </form>
 
@@ -528,7 +524,7 @@ function IntentTaskPostCardBody({
                   disabled={pending !== null}
                   onClick={() => void updateStatus("active")}
                 >
-                  恢复待办
+                  放回小本本
                 </button>
               ) : (
                 <>
@@ -539,8 +535,7 @@ function IntentTaskPostCardBody({
                     disabled={pending !== null}
                     onClick={() => void updateStatus("completed")}
                   >
-                    <Check size={14} aria-hidden="true" />
-                    已完成
+                    ✓ 这事办完了
                   </button>
                   <button
                     type="button"
@@ -549,7 +544,7 @@ function IntentTaskPostCardBody({
                     disabled={pending !== null}
                     onClick={() => void updateStatus("dismissed")}
                   >
-                    忽略此卡片
+                    擦掉这张记事贴
                   </button>
                 </>
               )}
@@ -624,7 +619,7 @@ function ConversationSketchCanvas({
           </i>
         </div>
       </div>
-      <div className="tp-canvas-actions" role="group" aria-label="快速触发">
+      <div className="tp-canvas-actions" role="group" aria-label="顺手操作">
         <button
           type="button"
           className="tp-pill solid"
@@ -632,7 +627,7 @@ function ConversationSketchCanvas({
           disabled={disabled}
           onClick={onDelegateDefault}
         >
-          立即交给 {cliLabel}
+          顺手交给 {cliLabel} 去办
         </button>
         <button
           type="button"
@@ -642,11 +637,11 @@ function ConversationSketchCanvas({
           onClick={scheduled ? onOpenDialog : onScheduleRecommended}
         >
           {scheduled
-            ? `已定时 · ${scheduledSummary ?? recommendedSummary}`
-            : `按建议 ${recommendedSummary} 定时`}
+            ? `已定好 · ${scheduledSummary ?? recommendedSummary}`
+            : `按建议 ${recommendedSummary} 盯一下`}
         </button>
         <button type="button" className="tp-pill" disabled={disabled} onClick={onOpenDialog}>
-          改写指令
+          改句话再交办
         </button>
       </div>
     </>
@@ -726,10 +721,10 @@ function ScheduleDialCanvas({
           }
         >
           <Clock size={14} aria-hidden="true" />
-          一键启用此时间
+          就按这个点盯一下
         </button>
         {scheduled && scheduledSummary ? (
-          <span className="tp-canvas-note">当前：{scheduledSummary}</span>
+          <span className="tp-canvas-note">当前：{scheduledSummary} 替你盯着</span>
         ) : null}
       </div>
     </div>
@@ -772,19 +767,19 @@ function MilestoneBoardCanvas({
       </ol>
       <div className="tp-canvas-actions">
         {model.allDone ? (
-          <span className="tp-canvas-note">三步都已完成，可以验收归档</span>
+          <span className="tp-canvas-note">三步都办完啦，可以收尾放好</span>
         ) : (
           <>
-            <span className="tp-canvas-note">当前节点：{model.currentLabelZh}</span>
+            <span className="tp-canvas-note">目前到这：{model.currentLabelZh}</span>
             <button
               type="button"
               className="tp-pill solid"
               data-testid={`intent-milestone-advance-${intentId}`}
               disabled={disabled}
-              title={`交给 ${cliLabel} 推进下一步`}
+              title={`交给 ${cliLabel} 顺手推进下一步`}
               onClick={() => onDelegate(milestonePrompt(model.currentLabelZh))}
             >
-              交给 CLI 推进下一步
+              顺手推进下一步
             </button>
           </>
         )}
@@ -794,9 +789,9 @@ function MilestoneBoardCanvas({
 }
 
 function healthStateLabel(state: SiteHealthModel["checks"][number]["state"]): string {
-  if (state === "passed") return "已通过";
-  if (state === "guarded") return "守护中";
-  return "待巡检";
+  if (state === "passed") return "一切正常";
+  if (state === "guarded") return "帮盯中";
+  return "待瞅一眼";
 }
 
 function SiteHealthCanvas({
@@ -817,7 +812,7 @@ function SiteHealthCanvas({
         </span>
         <div>
           <strong>{model.targetLabel}</strong>
-          <span>{scheduled ? "已纳入自动巡检" : "尚未纳入自动巡检"}</span>
+          <span>{scheduled ? "已在日常帮盯" : "还没设日常盯梢"}</span>
         </div>
       </div>
       <ul className="health-checks">
@@ -845,8 +840,8 @@ function SiteHealthCanvas({
         <span className="health-switch" aria-hidden="true" />
         <span>
           {scheduled
-            ? `${scheduledSummary ?? recommendedSummary} 自动巡检中`
-            : `${recommendedSummary} 自动巡检`}
+            ? `${scheduledSummary ?? recommendedSummary} 帮我瞅一眼（已开启）`
+            : `${recommendedSummary} 帮我瞅一眼`}
         </span>
       </button>
     </div>
@@ -866,7 +861,7 @@ function StrategyCompareCanvas({
   return (
     <div className="strategy-body">
       <p className="strategy-question">{model.questionZh}</p>
-      <div className="strategy-columns" role="group" aria-label="方案对比">
+      <div className="strategy-columns" role="group" aria-label="两种思路对比">
         {model.options.map((option, index) => (
           <button
             key={`${String(index)}-${option.labelZh}`}
@@ -894,8 +889,8 @@ function StrategyCompareCanvas({
           }}
         >
           {pickedOption
-            ? `让 ${cliLabel} 深推「${pickedOption.labelZh}」`
-            : "先选一个方案再推演"}
+            ? `让 ${cliLabel} 顺着「${pickedOption.labelZh}」细聊`
+            : "先挑一种思路看看"}
         </button>
       </div>
     </div>

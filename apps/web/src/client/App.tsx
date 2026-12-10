@@ -30,6 +30,7 @@ import {
   formatCliCadenceSummaryZh,
   formatCliFamilyLabel,
 } from "./components/CliMemoryHubModal.js";
+import { isCliMemoryThreadTitle } from "./cli-memory-helpers.js";
 import { CloudSyncModal } from "./components/CloudSyncModal.js";
 import { ContextSidebar } from "./components/ContextSidebar.js";
 import { DeterministicSetupModal } from "./components/DeterministicSetupModal.js";
@@ -5431,10 +5432,10 @@ export function App() {
           ? await platformApi.triggerCliMemoryPulse({ mode: "discover" })
           : await platformApi.bootstrapCliMemory({ force_pulse: true });
       setCliMemoryOverview(res.overview);
-      showToast("已唤醒本机 CLI 检索近期记忆与显性/潜在需求，结果将实时传回");
+      showToast("正在让电脑上的助手顺手翻看记录整理小本本");
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : "唤醒本机 CLI 检索失败，请确认设备在线",
+        err instanceof Error ? err.message : "没能连上电脑上的助手，请确认设备在线",
       );
     }
   }, [cliMemoryOverview, showToast]);
@@ -5448,10 +5449,7 @@ export function App() {
       let targetThreadId =
         params?.threadId ??
         cliMemoryOverview?.memory_thread_id ??
-        threads.find(
-          (t) =>
-            t.title.includes("灵犀记忆") || t.title.includes("CLI 需求脉冲"),
-        )?.thread_id ??
+        threads.find((t) => isCliMemoryThreadTitle(t.title))?.thread_id ??
         null;
 
       if (!targetThreadId) {
@@ -5464,14 +5462,14 @@ export function App() {
           showToast(
             err instanceof Error
               ? err.message
-              : "暂未能打开传回消息会话，请先连接本机 CLI",
+              : "暂时打不开我的小本本会话，请先连上电脑上的助手",
           );
           return;
         }
       }
 
       if (!targetThreadId) {
-        showToast("尚未创建 CLI 记忆传回会话，请先连接本机 CLI");
+        showToast("还没建好我的小本本会话，请先连上电脑上的助手");
         return;
       }
 
@@ -5484,10 +5482,10 @@ export function App() {
             threadId: targetThreadId,
             body: cleanPrompt,
           });
-          showToast("已将指令发给本机 CLI，正在同步处理");
+          showToast("已交给电脑上的助手去办，正在同步处理");
         } else {
           handleChangeDraft(targetThreadId, cleanPrompt);
-          showToast("已打开「灵犀记忆 · CLI 需求脉冲」会话并带入指令，可直接发送与 CLI 互动");
+          showToast("已打开「我的小本本」会话并填好内容，直接发送就能交给助手");
         }
       }
     },
@@ -5516,9 +5514,9 @@ export function App() {
         setCliMemoryOverview(res.overview);
         await Promise.all([refreshWorkspace(), refreshThreads()]);
         const summary = formatCliCadenceSummaryZh(scheduleInput);
-        showToast(`已将「${intent.title}」设为定时任务（${summary}）`);
+        showToast(`已给「${intent.title}」定好时间（${summary} 替你盯着）`);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : "保存定时触发设置失败");
+        showToast(err instanceof Error ? err.message : "保存提醒时间没成功");
         throw err;
       }
     },
@@ -5538,13 +5536,13 @@ export function App() {
         setCliMemoryOverview(res.overview);
         const label =
           nextStatus === "completed"
-            ? `已将「${intent.title}」标记为已完成`
+            ? `「${intent.title}」这事办完啦`
             : nextStatus === "dismissed"
-              ? `已忽略「${intent.title}」`
-              : `已更新「${intent.title}」状态`;
+              ? `已擦掉记事贴「${intent.title}」`
+              : `已把「${intent.title}」放回小本本`;
         showToast(label);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : "更新意图卡片状态失败");
+        showToast(err instanceof Error ? err.message : "更新记事贴状态没成功");
         throw err;
       }
     },
@@ -5560,10 +5558,10 @@ export function App() {
         const summary = formatCliCadenceSummaryZh(payload);
         const count = res.schedules?.length ?? payload.intent_ids?.length ?? 0;
         showToast(
-          `已按你设定的时间（${summary}）开启 ${String(count)} 项定时触发任务`,
+          `已定好 ${summary} 替你盯着这 ${String(count)} 张记事贴`,
         );
       } catch (err) {
-        showToast(err instanceof Error ? err.message : "批量设置定时触发失败");
+        showToast(err instanceof Error ? err.message : "统一设提醒时间没成功");
         throw err;
       }
     },
@@ -5620,7 +5618,7 @@ export function App() {
           body: promptText,
         });
         showToast(
-          `已委托 ${formatCliFamilyLabel(String(matchedCli.oar_runtime_family))} 推进「${intent.title}」`,
+          `已交给 ${formatCliFamilyLabel(String(matchedCli.oar_runtime_family))} 去办「${intent.title}」`,
         );
         return;
       }
@@ -6900,7 +6898,7 @@ export function App() {
         onOpenCliMemoryHub={() => handleOpenCliMemoryHub("intents")}
       />
 
-      {/* v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md) & User-Decided Trigger Hub */}
+      {/* 我的小本本 · 记事贴与定时提醒 (MEMORY.md) */}
       <CliMemoryHubModal
         open={cliMemoryModalOpen}
         initialTab={cliMemoryModalTab}

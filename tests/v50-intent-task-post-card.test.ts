@@ -63,11 +63,12 @@ const FIXTURES: Readonly<Record<IntentVisualArchetype, CliDiscoveredIntentView>>
   site_health: makeIntent({
     intent_id: "intent_site_health",
     kind: "latent",
-    title: "巡检 botcamp.dev 的 HTTPS 证书与磁盘空间",
+    title: "检查 botcamp.dev 的 HTTPS 证书与磁盘空间",
     summary: "证书还有 12 天过期，磁盘占用持续上涨。",
     evidence_note: "Antigravity 里你多次手动跑 openssl 与 df -h",
     source_cli_family: "antigravity",
     suggested_prompt: "检查 botcamp.dev 证书有效期与服务器磁盘空间并给出摘要",
+    recommended_run_time_local: "21:00",
   }),
   milestone_board: makeIntent({
     intent_id: "intent_release_ui",
@@ -127,15 +128,23 @@ describe("v5.0 intent generative UI · archetype classification", () => {
     ).toBe("conversation_sketch");
   });
 
-  it("ships a distinct figcaption eyebrow + agent role per archetype", () => {
+  it("ships a distinct everyday figcaption eyebrow + relatable helper role per archetype", () => {
     const eyebrows = new Set(INTENT_VISUAL_ARCHETYPES.map((a) => INTENT_ARCHETYPE_META[a].eyebrowZh));
     expect(eyebrows.size).toBe(5);
-    expect(INTENT_ARCHETYPE_META.conversation_sketch.eyebrowZh).toBe("产品草图");
-    expect(INTENT_ARCHETYPE_META.schedule_dial.eyebrowZh).toBe("定时脉冲");
-    expect(INTENT_ARCHETYPE_META.site_health.eyebrowZh).toBe("站点巡检");
-    expect(INTENT_ARCHETYPE_META.strategy_compare.eyebrowZh).toBe("方案推演");
-    expect(INTENT_ARCHETYPE_META.site_health.agentRoleZh).toBe("运维 Agent");
-    expect(INTENT_ARCHETYPE_META.strategy_compare.agentRoleZh).toBe("商业 Agent");
+    expect(INTENT_ARCHETYPE_META.conversation_sketch.eyebrowZh).toBe("聊聊想法");
+    expect(INTENT_ARCHETYPE_META.conversation_sketch.captionZh).toBe("顺手往下推");
+    expect(INTENT_ARCHETYPE_META.schedule_dial.eyebrowZh).toBe("到点提醒");
+    expect(INTENT_ARCHETYPE_META.schedule_dial.captionZh).toBe("几点你说了算");
+    expect(INTENT_ARCHETYPE_META.milestone_board.eyebrowZh).toBe("手头进度");
+    expect(INTENT_ARCHETYPE_META.milestone_board.captionZh).toBe("下一步做啥");
+    expect(INTENT_ARCHETYPE_META.site_health.eyebrowZh).toBe("日常盯梢");
+    expect(INTENT_ARCHETYPE_META.site_health.captionZh).toBe("状态一览");
+    expect(INTENT_ARCHETYPE_META.strategy_compare.eyebrowZh).toBe("两种思路");
+    expect(INTENT_ARCHETYPE_META.strategy_compare.captionZh).toBe("帮你比比看");
+    expect(INTENT_ARCHETYPE_META.site_health.agentRoleZh).toBe("盯网站帮手");
+    expect(INTENT_ARCHETYPE_META.strategy_compare.agentRoleZh).toBe("理思路帮手");
+    expect(INTENT_ARCHETYPE_META.schedule_dial.agentRoleZh).toBe("早报小帮手");
+    expect(INTENT_ARCHETYPE_META.milestone_board.agentRoleZh).toBe("写代码帮手");
   });
 });
 
@@ -165,29 +174,31 @@ describe("v5.0 intent generative UI · human copy", () => {
 
   it("resolves the status pill for pending / scheduled / completed intents", () => {
     expect(resolveIntentStatusPill(FIXTURES.site_health)).toEqual({
-      labelZh: "待设定触发时间 · 建议 每天 09:30",
+      labelZh: "还没定时间 · 建议 每天 21:00 盯一下",
       tone: "pending",
     });
     expect(
       resolveIntentStatusPill({ ...FIXTURES.schedule_dial, status: "scheduled", linked_schedule_id: "s1" }),
-    ).toEqual({ labelZh: "已设定 工作日 08:15 自动执行", tone: "scheduled" });
+    ).toEqual({ labelZh: "已定好 工作日 08:15 替你盯着", tone: "scheduled" });
     expect(resolveIntentStatusPill(FIXTURES.site_health, "工作日 09:15").labelZh).toBe(
-      "已设定 工作日 09:15 自动执行",
+      "已定好 工作日 09:15 替你盯着",
     );
     expect(resolveIntentStatusPill({ ...FIXTURES.site_health, status: "completed" }).labelZh).toBe(
-      "已完成",
+      "这件事办完啦",
     );
   });
 
   it("writes human private hooks and a single decisive action label", () => {
-    expect(resolvePrivateHookZh(FIXTURES.milestone_board)).toBe("你上次推进到这里还没收尾");
-    expect(resolvePrivateHookZh(FIXTURES.site_health)).toContain("巡检");
+    expect(resolvePrivateHookZh(FIXTURES.milestone_board)).toBe("你上次忙到这儿还没收尾");
+    expect(resolvePrivateHookZh(FIXTURES.site_health)).toBe(
+      "这事不用每次自己惦记，定个点让助手替你盯",
+    );
     expect(
       resolvePrivateHookZh(makeIntent({ intent_id: "l", kind: "latent", title: "想法" }), "conversation_sketch"),
-    ).toBe("这是从你高频追问里发现的省心机会");
-    expect(resolvePrimaryActionLabelZh(FIXTURES.site_health)).toBe("设定定时 / 委托");
+    ).toBe("顺着你前两天的想法往下走一步");
+    expect(resolvePrimaryActionLabelZh(FIXTURES.site_health)).toBe("定个时间 / 交办 →");
     expect(resolvePrimaryActionLabelZh({ ...FIXTURES.site_health, status: "scheduled" })).toBe(
-      "调整定时 / 委托",
+      "改时间 / 交办 →",
     );
   });
 
@@ -199,8 +210,8 @@ describe("v5.0 intent generative UI · human copy", () => {
     expect(model.privateReasonZh.length).toBeGreaterThan(0);
     expect(model.cliLabel).toBe("Claude Code");
     expect(model.monogram).toBe("C");
-    expect(model.agentRoleZh).toBe("产品 Agent");
-    expect(model.kindChipZh).toBe("显性任务");
+    expect(model.agentRoleZh).toBe("做产品帮手");
+    expect(model.kindChipZh).toBe("手头在忙");
     expect(model.relativeTimeZh).toBe("12 分钟前");
   });
 });
@@ -251,7 +262,7 @@ describe("v5.0 intent generative UI · per-archetype preview models", () => {
     expect(preview.replyZh.startsWith("交给我：")).toBe(true);
     expect(preview.replyZh).not.toContain("请帮我");
     expect(buildMilestoneAdvancePrompt(FIXTURES.milestone_board, "对齐上下文")).toContain(
-      "当前节点：对齐上下文",
+      "目前进度：对齐上下文",
     );
   });
 });
@@ -308,7 +319,7 @@ describe("v5.0 IntentTaskPostCard · 4-layer render", () => {
       expect(html).toContain('class="tp-time"');
       expect(html).toContain(intent.title.replace(/&/g, "&amp;"));
       expect(html).toContain("tp-state");
-      expect(html).toContain("查看完整指令与详情");
+      expect(html).toContain("看看具体怎么办 ↗");
       expect(html).toContain(`tp-canvas--${archetype}`);
       expect(html).toContain(INTENT_ARCHETYPE_META[archetype].eyebrowZh);
       expect(html).toContain(`data-testid="cli-intent-schedule-btn-${intent.intent_id}"`);
@@ -322,7 +333,7 @@ describe("v5.0 IntentTaskPostCard · 4-layer render", () => {
   it("renders archetype-specific interactive controls", async () => {
     const kit = await loadRenderKit();
     const dial = renderCard(kit, FIXTURES.schedule_dial);
-    expect(dial).toContain("一键启用此时间");
+    expect(dial).toContain("就按这个点盯一下");
     expect(dial).toContain('type="time"');
     for (const time of ["0730", "0930", "1800", "2100"]) {
       expect(dial).toContain(`intent-dial-time-${time}-intent_morning_brief`);
@@ -330,12 +341,13 @@ describe("v5.0 IntentTaskPostCard · 4-layer render", () => {
     expect(dial).toContain("工作日");
 
     const milestone = renderCard(kit, FIXTURES.milestone_board);
-    expect(milestone).toContain("交给 CLI 推进下一步");
+    expect(milestone).toContain("顺手推进下一步");
     expect(milestone).toContain("milestone-step current");
 
     const health = renderCard(kit, FIXTURES.site_health);
     expect(health).toContain('role="switch"');
     expect(health).toContain("botcamp.dev");
+    expect(health).toContain("每天 21:00 帮我瞅一眼");
 
     const strategy = renderCard(kit, FIXTURES.strategy_compare);
     expect(strategy).toContain("订阅制");
@@ -344,16 +356,16 @@ describe("v5.0 IntentTaskPostCard · 4-layer render", () => {
 
     const sketch = renderCard(kit, FIXTURES.conversation_sketch);
     expect(sketch).toContain("sketch-line reply");
-    expect(sketch).toContain("立即交给 Antigravity");
+    expect(sketch).toContain("顺手交给 Antigravity 去办");
   });
 
   it("shows the warm private strip only when evidence exists", async () => {
     const kit = await loadRenderKit();
     const withEvidence = renderCard(kit, FIXTURES.schedule_dial);
     expect(withEvidence).toContain('class="tp-private"');
-    expect(withEvidence).toContain("仅我可见 · 为什么和你在做的事有关");
-    expect(withEvidence).toContain("你总在手动重复这件事");
-    expect(withEvidence).toContain("设定定时 / 委托");
+    expect(withEvidence).toContain("仅自己可见 · 为什么记下这条");
+    expect(withEvidence).toContain("这事不用每次自己惦记，定个点让助手替你盯");
+    expect(withEvidence).toContain("定个时间 / 交办 →");
 
     const noEvidence = renderCard(kit, FIXTURES.conversation_sketch);
     expect(noEvidence).not.toContain('class="tp-private"');
@@ -370,12 +382,12 @@ describe("v5.0 IntentTaskPostCard · 4-layer render", () => {
       status: "scheduled",
       linked_schedule_id: "sched_1",
     });
-    expect(scheduled).toContain("已设定 工作日 08:15 自动执行");
+    expect(scheduled).toContain("已定好 工作日 08:15 替你盯着");
     expect(scheduled).toContain("is-scheduled");
 
     const done = renderCard(kit, { ...FIXTURES.milestone_board, status: "completed" });
     expect(done).toContain("is-muted");
-    expect(done).toContain("已完成");
+    expect(done).toContain("这件事办完啦");
 
     const compact = renderCard(kit, FIXTURES.site_health, { compact: true, busy: true });
     expect(compact).toContain("tp-intent--compact");
@@ -405,17 +417,24 @@ describe("v5.0 IntentTaskPostCard · source contract & clean-room", () => {
     expect(cardSource).toContain("export function IntentTaskPostCard(");
   });
 
-  it("exposes the delegation dialog with user-decided trigger time", () => {
-    expect(cardSource).toContain("触发时间由你决定");
-    expect(cardSource).toContain("确认开启定时任务");
-    expect(cardSource).toContain("立即交给 CLI 执行");
-    expect(cardSource).toContain("的执行指令");
-    expect(cardSource).toContain("忽略此卡片");
+  it("exposes the everyday delegation dialog with user-decided reminder time and zero cringe jargon", () => {
+    expect(cardSource).toContain("交给 {model.cliLabel} 办");
+    expect(cardSource).toContain("几点替你盯着（时间你说了算）");
+    expect(cardSource).toContain("定好时间，到点替我盯 →");
+    expect(cardSource).toContain("或者现在就让 {model.cliLabel} 去办");
+    expect(cardSource).toContain("现在就去办 →");
+    expect(cardSource).toContain("✓ 这事办完了");
+    expect(cardSource).toContain("擦掉这张记事贴");
+    expect(cardSource).toContain("放回小本本");
     expect(cardSource).toContain("tp-receipt");
     expect(cardSource).toContain("tp-dialog");
     expect(cardSource).toContain("onScheduleIntent(intent, payload)");
     expect(cardSource).toContain("onDelegateToCli(intent, trimmed)");
     expect(cardSource).toContain("onUpdateStatus(intent, next)");
+    for (const cringe of ["私人委托", "脉冲", "巡检", "推演", "交付蓝图"]) {
+      expect(cardSource).not.toContain(cringe);
+      expect(genSource).not.toContain(cringe);
+    }
   });
 
   it("ships light + dark styles, container collapse and five canvases", () => {

@@ -240,16 +240,16 @@ export function GlobalRail({
             type="button"
             className={`bc-rail-btn ${cliMemoryOpen ? "active" : ""}`}
             data-testid="rail-cli-memory-btn"
-            aria-label="记忆"
+            aria-label="我的小本本"
             onClick={() => {
               setSettingsMenuOpen(false);
               setAccountMenuOpen(false);
               onOpenCliMemoryHub();
             }}
-            title="CLI 记忆与触发管理 (BOTCAMP_MEMORY.md)"
+            title="我的小本本 · 记事贴与定时提醒 (MEMORY.md)"
           >
             <BrainCircuit size={18} strokeWidth={1.65} />
-            <span>记忆</span>
+            <span>小本本</span>
             {cliMemoryBadgeCount > 0 ? (
               <span className="bc-rail-badge amber" aria-hidden="true">
                 {cliMemoryBadgeCount > 99 ? "99+" : String(cliMemoryBadgeCount)}
@@ -567,12 +567,12 @@ export function GlobalRail({
                     style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
                   >
                     <BrainCircuit size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>CLI 记忆与触发管理</span>
+                    <span>我的小本本 · 记事贴</span>
                   </span>
                   <span className="bc-rail-menu-pill">
                     {cliMemoryBadgeCount > 0
-                      ? `${String(cliMemoryBadgeCount)} 待定`
-                      : "BOTCAMP_MEMORY.md"}
+                      ? `${String(cliMemoryBadgeCount)} 张待定`
+                      : "MEMORY.md"}
                   </span>
                 </button>
               ) : null}

@@ -1,4 +1,4 @@
-/* ─── v4.9 / v5.0 CLI-Native Living Memory (BOTCAMP_MEMORY.md) & Editorial Card Gallery ─── */
+/* ─── v4.9 / v5.0 Everyday Notebook ("我的小本本" · MEMORY.md) & Editorial Card Gallery ─── */
 
 .bc-cli-memory-backdrop {
   position: fixed;
@@ -530,7 +530,7 @@
   flex-wrap: wrap;
 }
 
-/* BOTCAMP_MEMORY.md Viewer & Feedback Tab */
+/* MEMORY.md Viewer & Quick Note Tab */
 .bc-cli-memory-meta-bar {
   display: flex;
   align-items: center;
@@ -656,7 +656,7 @@
   color: var(--accent-rose);
 }
 
-/* ─── ImStage Callback Conversation ("灵犀记忆 · CLI 需求脉冲") Airy Feed ─── */
+/* ─── ImStage Callback Conversation ("我的小本本") Airy Feed ─── */
 
 .bc-cli-memory-thread-bar {
   display: flex;

@@ -41,6 +41,7 @@ import {
   filterCliDiscoveredIntents,
   isBotcampMemoryAttachment,
   isCliMemoryPulseCallbackMessage,
+  isCliMemoryThreadTitle,
   stripBotcampMemoryIndexBlock,
   type CliIntentFilterTab,
 } from "../cli-memory-helpers.js";
@@ -548,8 +549,7 @@ export function ImStage({
     thread &&
       ((cliMemoryOverview?.memory_thread_id &&
         thread.thread_id === cliMemoryOverview.memory_thread_id) ||
-        thread.title.includes("灵犀记忆") ||
-        thread.title.includes("CLI 需求脉冲")),
+        isCliMemoryThreadTitle(thread.title)),
   );
 
   // Reset transient UI state when switching threads
@@ -1428,9 +1428,7 @@ export function ImStage({
     Boolean(
       cliMemoryOverview?.memory_thread_id &&
         thread.thread_id === cliMemoryOverview.memory_thread_id,
-    ) ||
-    thread.title.includes("灵犀记忆") ||
-    thread.title.includes("CLI 需求脉冲");
+    ) || isCliMemoryThreadTitle(thread.title);
 
   const cliThreadAllIntents = cliMemoryOverview?.intents ?? [];
   const cliThreadFilteredIntents = filterCliDiscoveredIntents(
@@ -1968,8 +1966,8 @@ export function ImStage({
             <BrainCircuit size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>
               {isCliPulseRunning
-                ? "正在唤醒本机 CLI 检索记忆并整理意图卡片..."
-                : `本机 CLI 记忆脉冲 · 共 ${String(cliThreadTotalActiveCount)} 张意图卡片（已开启定时 ${String(cliThreadScheduledCount)} 项）`}
+                ? "正在顺手翻看记录整理小本本..."
+                : `我的小本本 · 手头在忙 ${String(cliThreadExplicitCount)} 件 / 帮你留心 ${String(cliThreadLatentCount)} 件 / 到点自动盯 ${String(cliThreadScheduledCount)} 件`}
             </span>
           </div>
           <div className="bc-cli-memory-thread-actions">
@@ -1980,7 +1978,7 @@ export function ImStage({
               onClick={() => onOpenCliMemoryHub("intents")}
             >
               <Clock size={13} strokeWidth={1.8} />
-              <span>需求与定时触发</span>
+              <span>全部记事贴</span>
             </button>
             <button
               type="button"
@@ -1988,7 +1986,7 @@ export function ImStage({
               data-testid="cli-thread-open-schedule-btn"
               onClick={() => onOpenCliMemoryHub("schedule")}
             >
-              <span>脉冲时间</span>
+              <span>几点整理</span>
             </button>
             <button
               type="button"
@@ -1997,7 +1995,7 @@ export function ImStage({
               onClick={() => onOpenCliMemoryHub("memory")}
             >
               <FileText size={13} strokeWidth={1.8} />
-              <span>BOTCAMP_MEMORY.md</span>
+              <span>翻看 MEMORY.md</span>
             </button>
             {onTriggerCliMemoryPulse ? (
               <button
@@ -2008,7 +2006,7 @@ export function ImStage({
                 onClick={() => void Promise.resolve(onTriggerCliMemoryPulse())}
               >
                 <RefreshCw size={13} strokeWidth={1.8} />
-                <span>立即检索</span>
+                <span>顺手整理一下</span>
               </button>
             ) : null}
           </div>
@@ -2365,7 +2363,7 @@ export function ImStage({
                   const isEditingThis = editingMessageId === msg.message_id;
                   const isHoverMoreOpen = hoverMoreMsgId === msg.message_id;
 
-                  // Suppress dense wall-of-text & raw BOTCAMP_MEMORY.md <pre> dump on memory-pulse callbacks!
+                  // Collapse notebook callback updates into a clean single-line receipt!
                   if (
                     !isRetracted &&
                     isCliMemoryPulseCallbackMessage(msg, isCliMemoryThread)
@@ -2416,7 +2414,7 @@ export function ImStage({
                             }}
                           >
                             <FileText size={13} strokeWidth={1.8} />
-                            <span>阅读记忆账本 (BOTCAMP_MEMORY.md)</span>
+                            <span>翻看小本本 (MEMORY.md)</span>
                           </button>
                         </div>
                         {!onOpenCliMemoryHub &&
@@ -3247,7 +3245,7 @@ export function ImStage({
                 cliMemoryOverview,
               )
             : cliThreadTotalActiveCount > 0
-              ? `已从本机 CLI 记忆为你整理出 ${String(cliThreadTotalActiveCount)} 张意图卡片`
+              ? `已顺手帮你整理出 ${String(cliThreadTotalActiveCount)} 张记事贴`
               : null;
 
           return (
@@ -3282,7 +3280,7 @@ export function ImStage({
                       onClick={() => onOpenCliMemoryHub("memory")}
                     >
                       <FileText size={13} strokeWidth={1.8} />
-                      <span>阅读记忆账本 (BOTCAMP_MEMORY.md)</span>
+                      <span>翻看小本本 (MEMORY.md)</span>
                     </button>
                   ) : null}
                 </div>
@@ -3295,7 +3293,7 @@ export function ImStage({
                 <div
                   className="bc-cli-feed-segmented"
                   role="tablist"
-                  aria-label="意图卡片筛选"
+                  aria-label="记事贴筛选"
                 >
                   {(
                     [
@@ -3308,19 +3306,19 @@ export function ImStage({
                       {
                         key: "explicit",
                         testId: "cli-thread-filter-explicit",
-                        label: "显性任务",
+                        label: "手头在忙的事",
                         count: cliThreadExplicitCount,
                       },
                       {
                         key: "latent",
                         testId: "cli-thread-filter-latent",
-                        label: "潜在机会",
+                        label: "帮你留心到的事",
                         count: cliThreadLatentCount,
                       },
                       {
                         key: "scheduled",
                         testId: "cli-thread-filter-scheduled",
-                        label: "已开启定时",
+                        label: "到点自动盯",
                         count: cliThreadScheduledCount,
                       },
                     ] as const
@@ -3352,7 +3350,7 @@ export function ImStage({
                     onClick={() => onOpenCliMemoryHub?.("intents")}
                   >
                     <Clock size={13} strokeWidth={1.8} />
-                    <span>统一设定定时</span>
+                    <span>统一设个提醒时间</span>
                   </button>
                 ) : null}
               </div>
@@ -3385,15 +3383,15 @@ export function ImStage({
                   />
                   <div className="bc-cli-feed-empty-title">
                     {isCliPulseRunning
-                      ? "正在从本机 CLI 记忆整理意图卡片，完成后将逐张呈现…"
+                      ? "正在顺手翻看记录整理小本本，马上就好…"
                       : cliThreadAllIntents.length > 0
-                        ? "当前分类下暂无意图卡片"
-                        : "暂未生成意图卡片"}
+                        ? "这个分类下还没有记事贴"
+                        : "小本本里还没有记事贴"}
                   </div>
                   <div className="bc-cli-feed-empty-desc">
                     {cliThreadAllIntents.length > 0
-                      ? "可切换至「全部」查看其余意图卡片，或在下方直接发消息补充需求。"
-                      : "点击「立即检索」唤醒本机 CLI 梳理近期工作脉络，或直接在下方输入框发消息告诉 CLI 你正在推进的事。"}
+                      ? "可以切回「全部」看看其他记事贴，或者在下面随手说一句让助手记上。"
+                      : "点一下「顺手整理一下」让电脑上的助手帮你翻看最近忙的事，或者直接在下面输入框说一句。"}
                   </div>
                   <div className="bc-cli-feed-empty-actions">
                     {cliThreadAllIntents.length > 0 &&
@@ -3403,7 +3401,7 @@ export function ImStage({
                         className="bc-btn sm"
                         onClick={() => setCliThreadIntentFilter("all")}
                       >
-                        <span>查看全部卡片</span>
+                        <span>看全部记事贴</span>
                       </button>
                     ) : null}
                     {onTriggerCliMemoryPulse ? (
@@ -3417,7 +3415,7 @@ export function ImStage({
                       >
                         <RefreshCw size={13} />
                         <span>
-                          {isCliPulseRunning ? "正在检索…" : "立即检索"}
+                          {isCliPulseRunning ? "正在整理…" : "顺手整理一下"}
                         </span>
                       </button>
                     ) : null}
@@ -3436,13 +3434,13 @@ export function ImStage({
                 <summary className="bc-cli-thread-chat-summary">
                   <span className="bc-cli-thread-chat-summary-left">
                     <MessageCircle size={14} strokeWidth={1.8} />
-                    <span>互动对话</span>
+                    <span>随手记与聊天记录</span>
                     <span className="bc-cli-thread-chat-count">
                       {String(messages.length + localOutboundMessages.length)}
                     </span>
                   </span>
                   <span className="bc-cli-thread-chat-hint">
-                    在下方输入框发消息可随时让 CLI 补充或调整记忆
+                    在下面直接说句话，就能让助手记进小本本或改掉记错的事
                   </span>
                 </summary>
                 <div className="bc-cli-thread-chat-body">
@@ -3728,7 +3726,7 @@ export function ImStage({
                   isSavedMessagesThread
                     ? "记录一条常用资料、项目介绍或备忘（仅自己可见，发帖与派活时可一键引用）…"
                     : isCliMemoryThread
-                      ? "直接发消息让本机 CLI 补充需求、纠偏记忆，或点上方卡片委托执行…"
+                      ? "直接说句话，让助手记进小本本、改掉记错的事，或者顺手帮你办了..."
                       : isGuideDirectThread
                         ? "直接打字问接待助手，或说“帮我建一个需求对接与日程接待助理”..."
                         : screeningSession

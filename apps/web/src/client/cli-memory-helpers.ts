@@ -74,10 +74,25 @@ export function formatCliFamilyLabel(rawFamilyOrConnector: string): string {
 export function stripBotcampMemoryIndexBlock(markdown: string): string {
   return markdown
     .replace(
-      /<!--\s*BOTCAMP_MEMORY_INDEX_START\s*-->[\s\S]*?<!--\s*BOTCAMP_MEMORY_INDEX_END\s*-->/g,
+      /<!--\s*(?:BOTCAMP_)?MEMORY_INDEX_START\s*-->[\s\S]*?<!--\s*(?:BOTCAMP_)?MEMORY_INDEX_END\s*-->/g,
       "",
     )
     .trim();
+}
+
+/**
+ * Matches the pinned notebook thread title ("我的小本本") as well as legacy DB rows.
+ */
+export function isCliMemoryThreadTitle(
+  title: string | null | undefined,
+): boolean {
+  const trimmed = (title ?? "").trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.includes("我的小本本") ||
+    trimmed.includes("灵犀记忆") ||
+    trimmed.includes("CLI 需求脉冲")
+  );
 }
 
 export function isValidCliRunTimeLocal(value: string): boolean {
@@ -215,10 +230,15 @@ export function isBotcampMemoryAttachment(
   return candidates.some((raw) => {
     const lower = raw.trim().toLowerCase();
     return (
-      lower === "botcamp_memory.md" || lower.endsWith("/botcamp_memory.md")
+      lower === "memory.md" ||
+      lower.endsWith("/memory.md") ||
+      lower === "botcamp_memory.md" ||
+      lower.endsWith("/botcamp_memory.md")
     );
   });
 }
+
+export const isMemoryLedgerAttachment = isBotcampMemoryAttachment;
 
 export function isCliMemoryPulseCallbackMessage(
   msg: CliPulseMessageLike,
@@ -239,13 +259,21 @@ export function isCliMemoryPulseCallbackMessage(
   ) {
     return false;
   }
-  if (trimmed.startsWith("🧠")) {
+  if (trimmed.startsWith("📒") || trimmed.startsWith("🧠")) {
     return true;
   }
   if (
+    trimmed.includes("顺手帮你整理") ||
+    trimmed.includes("顺手整理出") ||
+    trimmed.includes("顺手翻了翻") ||
+    trimmed.includes("按你说的改好小本本") ||
+    trimmed.includes("更新了你的小本本") ||
+    trimmed.includes("记进了小本本") ||
+    (trimmed.includes("小本本") && trimmed.includes("记事贴")) ||
     trimmed.includes("已完成本机 CLI 记忆检索") ||
     trimmed.includes("完成 CLI 记忆维护") ||
-    (trimmed.includes("记忆") && trimmed.includes("意图卡片"))
+    (trimmed.includes("记忆") &&
+      (trimmed.includes("意图卡片") || trimmed.includes("记事贴")))
   ) {
     return true;
   }
@@ -258,10 +286,13 @@ export function buildCliMemoryPulseReceiptSummary(
 ): string {
   const body = msg.body ?? "";
   let sourceLabel = "CLI";
-  const sourceTagMatch = /来源[：:]\s*`?([a-zA-Z0-9_-]+)`?/.exec(body);
-  const inlineSourceMatch = /本机\s+([A-Za-z0-9_.-]+(?:\s+Code|\s+CLI)?)\s+记忆/.exec(
+  const sourceTagMatch = /(?:来源|来自|助手)[：:]\s*`?([a-zA-Z0-9_-]+)`?/.exec(
     body,
   );
+  const inlineSourceMatch =
+    /(?:本机|助手)\s+([A-Za-z0-9_.-]+(?:\s+Code|\s+CLI)?)\s+(?:记忆|小本本|顺手)/.exec(
+      body,
+    ) ?? /翻了翻\s*`?([A-Za-z0-9_.-]+)`?\s*的记录/.exec(body);
   if (sourceTagMatch?.[1]) {
     sourceLabel = formatCliFamilyLabel(sourceTagMatch[1]);
   } else if (
@@ -283,12 +314,16 @@ export function buildCliMemoryPulseReceiptSummary(
     sourceLabel === "本机 CLI" || !sourceLabel.trim() ? "CLI" : sourceLabel;
 
   let totalCards: number | null = null;
-  const directCardsMatch = /整理出\s*(\d+)\s*张意图卡片/.exec(body);
+  const directCardsMatch = /(?:整理出|记下)\s*(\d+)\s*张(?:记事贴|意图卡片)/.exec(
+    body,
+  );
   if (directCardsMatch?.[1]) {
     totalCards = Number.parseInt(directCardsMatch[1], 10);
   } else {
-    const expMatch = /显性(?:需求|任务)[^0-9\n]*(\d+)\s*项/.exec(body);
-    const latMatch = /潜在(?:需求|机会)[^0-9\n]*(\d+)\s*项/.exec(body);
+    const expMatch =
+      /(?:手头在忙|显性)(?:的事|需求|任务)?[^0-9\n]*(\d+)\s*[件项张]/.exec(body);
+    const latMatch =
+      /(?:帮你留心|潜在)(?:到的事|需求|机会)?[^0-9\n]*(\d+)\s*[件项张]/.exec(body);
     if (expMatch?.[1] || latMatch?.[1]) {
       const exp = expMatch?.[1] ? Number.parseInt(expMatch[1], 10) : 0;
       const lat = latMatch?.[1] ? Number.parseInt(latMatch[1], 10) : 0;
@@ -313,20 +348,27 @@ export function buildCliMemoryPulseReceiptSummary(
   }
 
   const isFeedbackMode =
-    body.includes("根据你的反馈") || body.includes("记忆维护");
+    body.includes("根据你的反馈") ||
+    body.includes("按你说的") ||
+    body.includes("根据你说的") ||
+    body.includes("改好小本本") ||
+    body.includes("记进了小本本") ||
+    body.includes("记忆维护") ||
+    body.includes("小本本维护");
   const resolvedCount =
     typeof totalCards === "number" && Number.isFinite(totalCards)
       ? Math.max(0, totalCards)
       : 0;
+  const sourceSuffix = sourceDisplay !== "CLI" ? ` · ${sourceDisplay}` : "";
 
   if (isFeedbackMode) {
     return resolvedCount > 0
-      ? `已根据你的反馈更新本机 ${sourceDisplay} 记忆，整理出 ${String(resolvedCount)} 张意图卡片`
-      : `已根据你的反馈同步本机 ${sourceDisplay} 记忆账本`;
+      ? `已按你说的话记进小本本，已顺手帮你整理出 ${String(resolvedCount)} 张记事贴${sourceSuffix}`
+      : `已按你说的话更新小本本${sourceSuffix}`;
   }
   return resolvedCount > 0
-    ? `已从本机 ${sourceDisplay} 记忆为你整理出 ${String(resolvedCount)} 张意图卡片`
-    : `已同步本机 ${sourceDisplay} 记忆账本`;
+    ? `已顺手帮你整理出 ${String(resolvedCount)} 张记事贴${sourceSuffix}`
+    : `已顺手帮你整理好小本本${sourceSuffix}`;
 }
 
 export function buildCleanDocAttachmentExcerpt(
@@ -357,6 +399,8 @@ export function buildCleanDocAttachmentExcerpt(
         line.length > 0 &&
         !/^[-=]{3,}$/.test(line) &&
         !/^\|[-:\s|]+\|$/.test(line) &&
+        line.toLowerCase() !== "memory.md" &&
+        line.toLowerCase() !== "我的小本本 (memory.md)" &&
         line.toLowerCase() !== "botcamp_memory.md",
     );
   const merged = cleanLines.slice(0, 3).join(" · ");

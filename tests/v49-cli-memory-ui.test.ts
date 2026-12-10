@@ -9,6 +9,7 @@ import {
   filterCliDiscoveredIntents,
   formatCliCadenceSummaryZh,
   formatCliFamilyLabel,
+  isCliMemoryThreadTitle,
   isValidCliRunTimeLocal,
   stripBotcampMemoryIndexBlock,
 } from "../apps/web/src/client/cli-memory-helpers.js";
@@ -91,12 +92,12 @@ const SAMPLE_OVERVIEW: CliMemoryOverviewResponse = {
   auto_connect_enabled: true,
   bootstrapped: true,
   memory_thread_id: "thr_cli_memory_pulse_alice",
-  memory_filename: "BOTCAMP_MEMORY.md",
-  memory_file_path: "~/.botcamp/BOTCAMP_MEMORY.md",
+  memory_filename: "MEMORY.md",
+  memory_file_path: "~/.botcamp/MEMORY.md",
   memory_markdown: [
-    "# BOTCAMP_MEMORY.md",
+    "# 我的小本本 (MEMORY.md)",
     "",
-    "## 工作上下文",
+    "## 最近在忙的事",
     "- 主力开发与产品交付协同空间",
     "",
     "<!-- BOTCAMP_MEMORY_INDEX_START -->",
@@ -303,14 +304,24 @@ describe("v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md), First-Run Auto-Conn
     expect(cronPayload.cron_expr).toBe("15 10 * * 1-5");
     expect(formatCliCadenceSummaryZh(cronPayload)).toBe("Cron (15 10 * * 1-5)");
 
-    // BOTCAMP_MEMORY.md human ledger view strips the embedded machine JSON index cleanly
+    // MEMORY.md human ledger view strips both MEMORY_INDEX and legacy BOTCAMP_MEMORY_INDEX blocks
     const cleanLedger = stripBotcampMemoryIndexBlock(
       SAMPLE_OVERVIEW.memory_markdown,
     );
-    expect(cleanLedger).toContain("# BOTCAMP_MEMORY.md");
+    expect(cleanLedger).toContain("# 我的小本本 (MEMORY.md)");
     expect(cleanLedger).toContain("主力开发与产品交付协同空间");
     expect(cleanLedger).not.toContain("BOTCAMP_MEMORY_INDEX_START");
     expect(cleanLedger).not.toContain("intent_exp_release_notes");
+
+    const cleanModernIndex = stripBotcampMemoryIndexBlock(
+      "# MEMORY.md\n\n- 记一条日常事\n<!-- MEMORY_INDEX_START -->\n{}\n<!-- MEMORY_INDEX_END -->",
+    );
+    expect(cleanModernIndex).toBe("# MEMORY.md\n\n- 记一条日常事");
+
+    // Thread title matcher supports both "我的小本本" and legacy DB thread titles
+    expect(isCliMemoryThreadTitle("我的小本本")).toBe(true);
+    expect(isCliMemoryThreadTitle("灵犀记忆 · CLI 需求脉冲")).toBe(true);
+    expect(isCliMemoryThreadTitle("产品周会讨论")).toBe(false);
   });
 
   it("3) wires platformApi /v1/platform/cli-memory/* endpoints for bootstrap, discover/feedback pulse, per-intent & batch user-timed scheduling, and pulse schedule config", async () => {
@@ -362,7 +373,7 @@ describe("v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md), First-Run Auto-Conn
     );
 
     const overview = await platformApi.getCliMemoryOverview();
-    expect(overview.memory_filename).toBe("BOTCAMP_MEMORY.md");
+    expect(overview.memory_filename).toBe("MEMORY.md");
 
     const boot = await platformApi.bootstrapCliMemory();
     expect(boot.pulse_enqueued).toBe(true);
@@ -422,48 +433,70 @@ describe("v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md), First-Run Auto-Conn
     });
   });
 
-  it("4) renders CliMemoryHubModal 3-tab structure, user-decided time/cadence controls, BOTCAMP_MEMORY.md feedback input, GlobalRail badge, ImStage callback bar & App SSE/bootstrap wiring", () => {
+  it("4) renders CliMemoryHubModal 3-tab everyday notebook UI ('我的小本本 · 记事贴'), user-decided time/cadence controls, MEMORY.md quick-note input, GlobalRail entry, ImStage callback bar & App SSE/bootstrap wiring", () => {
     const modalSrc = read(path.join(componentsRoot, "CliMemoryHubModal.tsx"));
     for (const anchor of [
       'data-testid="cli-memory-hub-modal"',
-      "灵犀记忆与触发中枢 · BOTCAMP_MEMORY.md",
+      "电脑上的助手顺手帮你记着 · 几点提醒你说了算",
+      "我的小本本",
+      "平时你和电脑上的助手聊过、做过的事，都会顺手整理成一张张记事贴；点一下就能接着办，也能定个时间让它到点替你盯着。",
+      "打开小本本会话",
       'data-testid="cli-memory-tab-intents"',
       'data-testid="cli-memory-tab-schedule"',
       'data-testid="cli-memory-tab-memory"',
-      "需求与定时触发",
-      "记忆脉冲定时设置",
-      "BOTCAMP_MEMORY.md 记忆账本与互动",
+      "记事贴",
+      "几点自动整理",
+      "翻看小本本 (MEMORY.md)",
+      "已连上的助手：",
       'data-testid="cli-memory-pulse-now-btn"',
-      "正在唤醒本机 CLI 检索记忆...",
-      "立即唤醒 CLI 检索",
+      "正在顺手翻看记录整理小本本...",
+      "顺手整理一下",
       'data-testid="cli-memory-batch-schedule-bar"',
-      "将待跟进需求设为定时任务",
+      "把还没定时间的记事贴统一设个提醒",
+      "按这个点替我盯着",
       'type="time"',
       'data-testid="cli-memory-filter-all"',
       'data-testid="cli-memory-filter-explicit"',
       'data-testid="cli-memory-filter-latent"',
       'data-testid="cli-memory-filter-scheduled"',
-      "全部需求",
-      "显性需求",
-      "潜在需求",
-      "已开启定时",
-      "溯源:",
+      "全部",
+      "手头在忙的事",
+      "帮你留心到的事",
+      "到点自动盯",
+      "来自:",
       "data-testid={`cli-intent-schedule-btn-${intent.intent_id}`}",
-      "进入会话互动",
-      "已完成",
-      "忽略",
-      "自动选择在线 CLI",
-      "上次检索：",
-      "下次触发：",
-      "~/.botcamp/BOTCAMP_MEMORY.md",
+      "放回小本本",
+      "这事办完了",
+      "自动整理已开启",
+      "自动整理已暂停",
+      "新助手自动连上",
+      "隔多久顺手整理一次",
+      "具体几点整理",
+      "默认让哪个助手整理",
+      "自动挑在线的助手",
+      "上次整理：",
+      "下次整理：",
+      "保存整理时间",
+      "小本本文件：",
+      "~/.botcamp/MEMORY.md",
+      "一起维护的助手：",
+      "看原始 Markdown",
+      "看清爽排版",
+      "复制内容",
+      "顺手重新整理",
       "<MarkdownBody",
       'data-testid="cli-memory-feedback-input"',
-      "发消息让 CLI 更新记忆或补充需求...",
+      "随手记一句，或告诉助手哪条记错了、哪件事已经办完了...",
+      "记进小本本",
       'mode: "feedback"',
     ]) {
       expect(modalSrc, `Missing ${anchor} in CliMemoryHubModal.tsx`).toContain(
         anchor,
       );
+    }
+
+    for (const cringe of ["灵犀", "需求脉冲", "记忆脉冲", "触发中枢", "私人委托", "立即唤醒 CLI 检索", "显性需求", "潜在需求"]) {
+      expect(modalSrc).not.toContain(cringe);
     }
 
     const cssSrc = read(path.join(clientRoot, "styles/cli-memory.css"));
@@ -476,21 +509,31 @@ describe("v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md), First-Run Auto-Conn
 
     const railSrc = read(path.join(componentsRoot, "GlobalRail.tsx"));
     expect(railSrc).toContain('data-testid="rail-cli-memory-btn"');
+    expect(railSrc).toContain('aria-label="我的小本本"');
     expect(railSrc).toContain(
-      'title="CLI 记忆与触发管理 (BOTCAMP_MEMORY.md)"',
+      'title="我的小本本 · 记事贴与定时提醒 (MEMORY.md)"',
     );
     expect(railSrc).toContain("<BrainCircuit");
 
+    const firstRunSrc = read(
+      path.join(componentsRoot, "FirstRunOnboardingModal.tsx"),
+    );
+    expect(firstRunSrc).toContain("我的小本本");
+
     const imSrc = read(path.join(componentsRoot, "ImStage.tsx"));
     expect(imSrc).toContain('data-testid="cli-memory-thread-bar"');
-    expect(imSrc).toContain('thread.title.includes("灵犀记忆")');
-    expect(imSrc).toContain('thread.title.includes("CLI 需求脉冲")');
+    expect(imSrc).toContain("isCliMemoryThreadTitle(thread.title)");
     expect(imSrc).toContain('data-testid="cli-thread-open-triggers-btn"');
+    expect(imSrc).toContain("全部记事贴");
+    expect(imSrc).toContain("几点整理");
     expect(imSrc).toContain('data-testid="cli-thread-open-memory-btn"');
+    expect(imSrc).toContain("翻看 MEMORY.md");
+    expect(imSrc).toContain("顺手整理一下");
 
     const appSrc = read(path.join(clientRoot, "App.tsx"));
     expect(appSrc).toContain("platformApi\n      .bootstrapCliMemory()");
     expect(appSrc).toContain('"cli.memory.updated"');
     expect(appSrc).toContain("<CliMemoryHubModal");
+    expect(appSrc).toContain("isCliMemoryThreadTitle(t.title)");
   });
 });

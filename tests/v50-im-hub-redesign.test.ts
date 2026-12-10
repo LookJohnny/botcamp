@@ -28,8 +28,14 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
   const componentsRoot = path.join(clientRoot, "components");
   const read = (filePath: string): string => fs.readFileSync(filePath, "utf8");
 
-  it("1) detects BOTCAMP_MEMORY.md attachments and legacy/modern pulse callback summaries while leaving human chat & offline/error notices untouched", () => {
-    const memoryAtt: MessageAttachment = {
+  it("1) detects MEMORY.md & legacy BOTCAMP_MEMORY.md attachments and modern 📒 / legacy 🧠 callback summaries while leaving human chat & offline/error notices untouched", () => {
+    const modernMemoryAtt: MessageAttachment = {
+      kind: "doc",
+      title: "我的小本本 (MEMORY.md)",
+      filename: "MEMORY.md",
+      content: "# 我的小本本\n\n## 最近在忙的事\n- 核心项目",
+    };
+    const legacyMemoryAtt: MessageAttachment = {
       kind: "doc",
       title: "BOTCAMP_MEMORY.md",
       filename: "BOTCAMP_MEMORY.md",
@@ -42,7 +48,14 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
       content: "# 发布核对清单\n\n- **第一步**：检查证书",
     };
 
-    expect(isBotcampMemoryAttachment(memoryAtt)).toBe(true);
+    expect(isBotcampMemoryAttachment(modernMemoryAtt)).toBe(true);
+    expect(
+      isBotcampMemoryAttachment({
+        filename: "~/.botcamp/MEMORY.md",
+        title: "我的小本本",
+      }),
+    ).toBe(true);
+    expect(isBotcampMemoryAttachment(legacyMemoryAtt)).toBe(true);
     expect(
       isBotcampMemoryAttachment({
         filename: "~/.botcamp/BOTCAMP_MEMORY.md",
@@ -51,24 +64,36 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
     ).toBe(true);
     expect(isBotcampMemoryAttachment(regularDocAtt)).toBe(false);
 
+    // Modern 2-line 📒 notebook summary from backend
+    expect(
+      isCliMemoryPulseCallbackMessage(
+        {
+          sender: BOT_SENDER,
+          body: "📒 已顺手帮你整理好小本本：记下 5 张记事贴（手头在忙的事 3 件 · 帮你留心到的事 2 件 · 来源：`codex`）。",
+          attachments: [modernMemoryAtt],
+        },
+        true,
+      ),
+    ).toBe(true);
+
     // Legacy 25-line bullet wall with BOTCAMP_MEMORY.md attachment
     expect(
       isCliMemoryPulseCallbackMessage(
         {
           sender: BOT_SENDER,
           body: "🧠 **已完成本机 CLI 记忆检索与需求发现**（来源：`antigravity`）\n\n- **显性需求**：9 项\n- **潜在需求**：6 项",
-          attachments: [memoryAtt],
+          attachments: [legacyMemoryAtt],
         },
         true,
       ),
     ).toBe(true);
 
-    // Modern concise pulse summary inside CLI memory thread even without attachment
+    // Modern concise summary inside CLI memory thread even without attachment
     expect(
       isCliMemoryPulseCallbackMessage(
         {
           sender: BOT_SENDER,
-          body: "已从本机 Antigravity 记忆整理出 15 张意图卡片（9 项显性任务 · 6 项潜在机会）。",
+          body: "已顺手帮你整理好小本本：记下 15 张记事贴（手头在忙的事 9 件 · 帮你留心到的事 6 件）。",
           attachments: [],
         },
         true,
@@ -80,7 +105,7 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
       isCliMemoryPulseCallbackMessage(
         {
           sender: HUMAN_SENDER,
-          body: "请把每周五下午的客户验收也加进记忆意图卡片",
+          body: "请把每周五下午的客户验收也记进小本本记事贴",
           attachments: [],
         },
         true,
@@ -92,7 +117,7 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
       isCliMemoryPulseCallbackMessage(
         {
           sender: BOT_SENDER,
-          body: "⏳ 本机 Runner 当前离线或 CLI 暂未就绪，你的反馈已安全排队。",
+          body: "⏳ 电脑上的助手暂时没在线，你刚说的话已经记好排队。",
           attachments: [],
         },
         true,
@@ -102,7 +127,7 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
       isCliMemoryPulseCallbackMessage(
         {
           sender: BOT_SENDER,
-          body: "⚠️ 本机 antigravity CLI 记忆检索脉冲未能完成：timeout",
+          body: "⚠️ 这次没能顺手整理完小本本：timeout",
           attachments: [],
         },
         true,
@@ -110,7 +135,16 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
     ).toBe(false);
   });
 
-  it("2) formats single-line editorial pulse receipt copy accurately across legacy bullet dumps, modern summaries, and feedback updates", () => {
+  it("2) formats single-line everyday receipt copy ('已顺手帮你整理出 N 张记事贴') across modern 📒 summaries, legacy 🧠 bullet dumps, and feedback updates", () => {
+    const modernBackendSummary = buildCliMemoryPulseReceiptSummary({
+      sender: { ...BOT_SENDER, handle: "codex_cli", display_name: "Codex" },
+      body: "📒 已顺手帮你整理好小本本：记下 5 张记事贴（手头在忙的事 3 件 · 帮你留心到的事 2 件 · 来源：`codex`）。",
+      attachments: [],
+    });
+    expect(modernBackendSummary).toBe(
+      "已顺手帮你整理出 5 张记事贴 · Codex",
+    );
+
     const legacySummary = buildCliMemoryPulseReceiptSummary({
       sender: BOT_SENDER,
       body: [
@@ -123,20 +157,13 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
       attachments: [],
     });
     expect(legacySummary).toBe(
-      "已从本机 Antigravity 记忆为你整理出 15 张意图卡片",
+      "已顺手帮你整理出 15 张记事贴 · Antigravity",
     );
-
-    const modernSummary = buildCliMemoryPulseReceiptSummary({
-      sender: { ...BOT_SENDER, handle: "codex_cli", display_name: "Codex" },
-      body: "已从本机 Codex 记忆整理出 8 张意图卡片（5 项显性任务 · 3 项潜在机会）。",
-      attachments: [],
-    });
-    expect(modernSummary).toBe("已从本机 Codex 记忆为你整理出 8 张意图卡片");
 
     const feedbackSummary = buildCliMemoryPulseReceiptSummary(
       {
         sender: { ...BOT_SENDER, handle: "claude_cli" },
-        body: "🧠 **已根据你的反馈完成 CLI 记忆维护**（来源：`claude`）",
+        body: "📒 已按你说的改好小本本（来源：`claude`）",
         attachments: [],
       },
       {
@@ -150,7 +177,7 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
       },
     );
     expect(feedbackSummary).toBe(
-      "已根据你的反馈更新本机 Claude Code 记忆，整理出 11 张意图卡片",
+      "已按你说的话记进小本本，已顺手帮你整理出 11 张记事贴 · Claude Code",
     );
   });
 
@@ -190,10 +217,14 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
     expect(imSrc).toContain('testId: "cli-thread-filter-latent"');
     expect(imSrc).toContain('testId: "cli-thread-filter-scheduled"');
     expect(imSrc).toContain('label: "全部"');
-    expect(imSrc).toContain('label: "显性任务"');
-    expect(imSrc).toContain('label: "潜在机会"');
-    expect(imSrc).toContain('label: "已开启定时"');
-    expect(imSrc).toContain("阅读记忆账本 (BOTCAMP_MEMORY.md)");
+    expect(imSrc).toContain('label: "手头在忙的事"');
+    expect(imSrc).toContain('label: "帮你留心到的事"');
+    expect(imSrc).toContain('label: "到点自动盯"');
+    expect(imSrc).toContain("翻看小本本 (MEMORY.md)");
+    expect(imSrc).toContain("统一设个提醒时间");
+    expect(imSrc).toContain(
+      "直接说句话，让助手记进小本本、改掉记错的事，或者顺手帮你办了...",
+    );
     expect(imSrc).toContain('data-testid="cli-thread-chat-section"');
     expect(imSrc).toContain('data-testid="doc-attachment-preview-card"');
     // Raw 600-char <pre><code> dump is completely eliminated from ImStage
