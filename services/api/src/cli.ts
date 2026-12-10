@@ -264,15 +264,19 @@ const explicitDevCred = (
 ).trim();
 const isLocalLoopback =
   host === "127.0.0.1" || host === "localhost" || host === "::1";
+const isExplicitLocalWorkstation =
+  process.env["BOTCAMP_LOCAL_WORKSTATION"] === "1";
 const bootstrapToken =
   explicitDevCred.length > 0
     ? explicitDevCred
-    : isLocalLoopback && !disableDemoSeed
+    : isLocalLoopback && (!disableDemoSeed || isExplicitLocalWorkstation)
       ? DEFAULT_LOCAL_DEV_DEVICE_CREDENTIAL
       : "";
 const bootstrapDeviceId =
   (process.env["BOTCAMP_DEVICE_ID"] ?? DEFAULT_LOCAL_DEV_DEVICE_ID).trim() ||
   DEFAULT_LOCAL_DEV_DEVICE_ID;
+const shareBootstrapDeviceOnLocalWorkstation =
+  isLocalLoopback && (isExplicitLocalWorkstation || bootstrapToken.length >= 12);
 
 const gateway = new BotCampApiGateway({
   deploymentMode,
@@ -283,6 +287,7 @@ const gateway = new BotCampApiGateway({
     ? null
     : DEFAULT_DEMO_PRINCIPAL_ID,
   allowDevImpersonation: !disableDemoSeed && isLocalLoopback,
+  shareBootstrapDeviceOnLocalWorkstation,
   allowUnsignedSandboxWebhooks: !disableDemoSeed && !isProduction,
   ...(billingWebhookSecret !== undefined ? { billingWebhookSecret } : {}),
   ...(bootstrapToken.length >= 12

@@ -20,17 +20,19 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { platformApi } from "../api.js";
 import { attachModalFocusTrap } from "../ux-state.js";
-import type {
-  AccountExportBundle,
-  ActorView,
-  BillingEntitlementsResponse,
-  ConnectorCapabilitiesMatrixResponse,
-  PlatformRunnerStatus,
-  ProfileListItem,
-  RunnerControlAction,
-  SocialPostView,
-  SwitchableAccount,
-  ThreadSummary,
+import {
+  resolveOarRuntimeCatalogEntry,
+  type AccountExportBundle,
+  type ActorView,
+  type BillingEntitlementsResponse,
+  type ConnectorCapabilitiesMatrixResponse,
+  type LocalRuntimeInspection,
+  type PlatformRunnerStatus,
+  type ProfileListItem,
+  type RunnerControlAction,
+  type SocialPostView,
+  type SwitchableAccount,
+  type ThreadSummary,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
 import { Avatar } from "./Avatar.js";
@@ -1144,14 +1146,74 @@ export function Modals({
 
     const runtimeDisplayMeta = (
       connectorId: string,
-    ): { readonly label: string; readonly loginCmd: string } => {
-      if (connectorId.includes("claude")) {
-        return { label: "Claude Code", loginCmd: "claude auth login" };
+    ): { readonly label: string; readonly loginCmd: string; readonly featured: boolean } => {
+      const cat = resolveOarRuntimeCatalogEntry(connectorId);
+      if (cat) {
+        return {
+          label: cat.displayName,
+          loginCmd: cat.loginCmd,
+          featured: cat.featured,
+        };
       }
-      if (connectorId.includes("codex")) {
-        return { label: "Codex CLI", loginCmd: "codex login" };
-      }
-      return { label: "Antigravity (agy)", loginCmd: "agy login" };
+      return {
+        label: connectorId,
+        loginCmd: `${connectorId} login`,
+        featured: false,
+      };
+    };
+
+    const sortedRuntimes = [...runtimes].sort((a, b) => {
+      const rank = (rt: LocalRuntimeInspection): number => {
+        if (rt.state === "available") return 0;
+        if (rt.runtime_installed || rt.state === "needs_login") return 1;
+        return runtimeDisplayMeta(rt.connector_id).featured ? 2 : 3;
+      };
+      return rank(a) - rank(b);
+    });
+    const primaryRuntimes = sortedRuntimes.filter(
+      (rt) =>
+        rt.state === "available" ||
+        rt.runtime_installed ||
+        rt.state === "needs_login" ||
+        runtimeDisplayMeta(rt.connector_id).featured,
+    );
+    const secondaryUninstalledRuntimes = sortedRuntimes.filter(
+      (rt) => !primaryRuntimes.includes(rt),
+    );
+
+    const renderRuntimeRow = (rt: LocalRuntimeInspection) => {
+      const meta = runtimeDisplayMeta(rt.connector_id);
+      return (
+        <div key={rt.connector_id} className="bc-runner-matrix-row">
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontWeight: 700, fontSize: "13px" }}>
+              {meta.label}{" "}
+              <span style={{ fontWeight: 400, fontSize: "11.5px", color: "var(--text-muted)" }}>
+                ({rt.runtime_version || "unknown"})
+              </span>
+            </div>
+            <div style={{ fontSize: "11.5px", color: "var(--text-secondary)", marginTop: 2 }}>
+              {rt.permission_boundary_note}
+            </div>
+            {rt.state === "needs_login" ? (
+              <div style={{ fontSize: "11.5px", color: "var(--accent-amber)", marginTop: 3 }}>
+                终端执行 <code className="bc-inline-code">{meta.loginCmd}</code> 登录后点击「重新探测 CLI」
+              </div>
+            ) : null}
+          </div>
+          <span
+            className={`bc-task-status-badge ${
+              rt.state === "available"
+                ? "delivered"
+                : rt.state === "needs_login"
+                  ? "waiting_approval"
+                  : "stopped"
+            }`}
+          >
+            {rt.state === "available" ? "available" : rt.state}
+          </span>
+        </div>
+      );
     };
 
     const runAction = (action: RunnerControlAction): void => {
@@ -1276,40 +1338,24 @@ export function Modals({
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {runtimes.map((rt) => {
-                  const meta = runtimeDisplayMeta(rt.connector_id);
-                  return (
-                    <div key={rt.connector_id} className="bc-runner-matrix-row">
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontWeight: 700, fontSize: "13px" }}>
-                          {meta.label}{" "}
-                          <span style={{ fontWeight: 400, fontSize: "11.5px", color: "var(--text-muted)" }}>
-                            ({rt.runtime_version || "unknown"})
-                          </span>
-                        </div>
-                        <div style={{ fontSize: "11.5px", color: "var(--text-secondary)", marginTop: 2 }}>
-                          {rt.permission_boundary_note}
-                        </div>
-                        {rt.state === "needs_login" ? (
-                          <div style={{ fontSize: "11.5px", color: "var(--accent-amber)", marginTop: 3 }}>
-                            终端执行 <code className="bc-inline-code">{meta.loginCmd}</code> 登录后点击「重新探测 CLI」
-                          </div>
-                        ) : null}
-                      </div>
-                      <span
-                        className={`bc-task-status-badge ${
-                          rt.state === "available"
-                            ? "delivered"
-                            : rt.state === "needs_login"
-                              ? "waiting_approval"
-                              : "stopped"
-                        }`}
-                      >
-                        {rt.state === "available" ? "available" : rt.state}
-                      </span>
+                {primaryRuntimes.map((rt) => renderRuntimeRow(rt))}
+                {secondaryUninstalledRuntimes.length > 0 ? (
+                  <details style={{ marginTop: 4 }}>
+                    <summary
+                      style={{
+                        cursor: "pointer",
+                        fontSize: "12px",
+                        color: "var(--text-secondary)",
+                        padding: "4px 2px",
+                      }}
+                    >
+                      展开其余 {String(secondaryUninstalledRuntimes.length)} 款受支持的主流 Agent CLI（本机未安装）
+                    </summary>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+                      {secondaryUninstalledRuntimes.map((rt) => renderRuntimeRow(rt))}
                     </div>
-                  );
-                })}
+                  </details>
+                ) : null}
               </div>
             )}
           </div>

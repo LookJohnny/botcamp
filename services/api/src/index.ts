@@ -1032,6 +1032,7 @@ export interface BotCampApiGatewayOptions {
   readonly idempotency?: IdempotencyCoordinator;
   readonly defaultBrowserPrincipalId?: string | null;
   readonly allowDevImpersonation?: boolean;
+  readonly shareBootstrapDeviceOnLocalWorkstation?: boolean;
   readonly allowUnsignedSandboxWebhooks?: boolean;
   readonly billingWebhookSecret?: string | null;
   readonly webPublicDir?: string;
@@ -1874,6 +1875,7 @@ export class BotCampApiGateway {
     string,
     RunnerControlDirective[]
   >();
+  private readonly isSharedLocalWorkstationRunner: boolean;
   private readonly stagingManifests = new Map<string, StagingManifestRecord>();
   private readonly uploadedArtifacts = new Map<string, StoredDataPlaneArtifact>();
   private demoSeeded = false;
@@ -2020,8 +2022,12 @@ export class BotCampApiGateway {
       this.dataPlane.registerBootstrapDeviceControlCredential(
         options.devBootstrapDeviceCredential,
       );
+      this.isSharedLocalWorkstationRunner =
+        this.allowDevImpersonation ||
+        options.shareBootstrapDeviceOnLocalWorkstation === true;
     } else {
       this.devBootstrapDeviceId = null;
+      this.isSharedLocalWorkstationRunner = false;
     }
 
     // Ensure direct server-side device revocations via `dataPlane.revokeDeviceControlCredential`
@@ -2646,6 +2652,73 @@ export class BotCampApiGateway {
     }
   }
 
+  private static readonly SHARED_WORKSTATION_RUNNER_KEY =
+    "__shared_local_workstation_runner__";
+
+  private isUsingSharedWorkstationBootstrapRunner(ownerKey: string | null): boolean {
+    if (
+      !this.isSharedLocalWorkstationRunner ||
+      this.devBootstrapDeviceId === null
+    ) {
+      return false;
+    }
+    if (ownerKey === null) {
+      return true;
+    }
+    const { latest, isFresh } = this.getLatestRunnerHeartbeatEntry(ownerKey);
+    if (
+      isFresh &&
+      latest !== undefined &&
+      latest.device_id !== this.devBootstrapDeviceId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isSharedWorkstationDesiredPaused(ownerKey: string | null): boolean {
+    if (
+      ownerKey !== null &&
+      this.desiredRunnerPausedByOwner.get(ownerKey) === true
+    ) {
+      return true;
+    }
+    if (this.isUsingSharedWorkstationBootstrapRunner(ownerKey)) {
+      return (
+        this.desiredRunnerPausedByOwner.get(
+          BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+        ) === true
+      );
+    }
+    return false;
+  }
+
+  private drainEffectiveRunnerControlDirectives(
+    ownerKey: string,
+    isSharedBootstrapDevice: boolean,
+  ): readonly RunnerControlDirective[] {
+    const ownDirectives = this.drainRunnerControlDirectives(ownerKey);
+    if (!isSharedBootstrapDevice) {
+      return ownDirectives;
+    }
+    const sharedDirectives = this.drainRunnerControlDirectives(
+      BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+    );
+    if (sharedDirectives.length === 0) {
+      return ownDirectives;
+    }
+    if (ownDirectives.length === 0) {
+      return sharedDirectives;
+    }
+    const merged: RunnerControlDirective[] = [...ownDirectives];
+    for (const dir of sharedDirectives) {
+      if (!merged.includes(dir)) {
+        merged.push(dir);
+      }
+    }
+    return Object.freeze(merged);
+  }
+
   private getPlatformRunnerStatus(
     ownerActorId?: string,
   ): PlatformRunnerStatusView {
@@ -2654,18 +2727,15 @@ export class BotCampApiGateway {
       ownerKey ?? undefined,
     );
     const connected = isFresh && latest !== undefined;
-    const desiredPaused =
-      ownerKey !== null
-        ? this.desiredRunnerPausedByOwner.get(ownerKey) === true
-        : false;
+    const desiredPaused = this.isSharedWorkstationDesiredPaused(ownerKey);
     const paused = desiredPaused || (connected && latest.paused_locally === true);
 
-    // Local dev single-host convenience (ONLY when explicit devBootstrapDeviceCredential is active
-    // and dev impersonation is enabled; NEVER exposes another user's workspace roots or jobs!):
+    // Local workstation / single-host convenience (ONLY when explicit devBootstrapDeviceCredential is active
+    // on loopback/desktop workstation; NEVER exposes another user's workspace roots or jobs!):
     if (
       !connected &&
       ownerKey !== null &&
-      this.allowDevImpersonation &&
+      this.isSharedLocalWorkstationRunner &&
       this.devBootstrapDeviceId !== null
     ) {
       const devHb = this.runnerHeartbeatsByDevice.get(this.devBootstrapDeviceId);
@@ -2738,10 +2808,22 @@ export class BotCampApiGateway {
   }): PlatformRunnerControlResult {
     const { action, reason, actorHandle, actorId } = params;
     const ownerKey = this.resolveOwnerKey(actorId);
+    const usesSharedWorkstationRunner =
+      this.isUsingSharedWorkstationBootstrapRunner(ownerKey);
 
     if (action === "pause") {
       this.desiredRunnerPausedByOwner.set(ownerKey, true);
       this.enqueueRunnerControlDirective(ownerKey, "pause");
+      if (usesSharedWorkstationRunner) {
+        this.desiredRunnerPausedByOwner.set(
+          BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+          true,
+        );
+        this.enqueueRunnerControlDirective(
+          BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+          "pause",
+        );
+      }
       const status = this.publishRunnerStatusEvent(ownerKey, actorHandle, {
         control_action: "pause",
       });
@@ -2755,11 +2837,18 @@ export class BotCampApiGateway {
 
     if (action === "resume") {
       this.desiredRunnerPausedByOwner.set(ownerKey, false);
-      // Clear cached local pause flag ONLY on devices owned by `ownerKey`!
+      if (usesSharedWorkstationRunner) {
+        this.desiredRunnerPausedByOwner.set(
+          BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+          false,
+        );
+      }
+      // Clear cached local pause flag ONLY on devices owned by `ownerKey` (or shared workstation bootstrap device)!
       for (const [devId, hb] of this.runnerHeartbeatsByDevice.entries()) {
         if (
           hb.paused_locally &&
-          this.resolveOwnerKey(hb.owner_principal_id) === ownerKey
+          (this.resolveOwnerKey(hb.owner_principal_id) === ownerKey ||
+            (usesSharedWorkstationRunner && devId === this.devBootstrapDeviceId))
         ) {
           const updated = Object.freeze({ ...hb, paused_locally: false });
           this.runnerHeartbeatsByDevice.set(devId, updated);
@@ -2768,6 +2857,12 @@ export class BotCampApiGateway {
         }
       }
       this.enqueueRunnerControlDirective(ownerKey, "resume");
+      if (usesSharedWorkstationRunner) {
+        this.enqueueRunnerControlDirective(
+          BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+          "resume",
+        );
+      }
       const status = this.publishRunnerStatusEvent(ownerKey, actorHandle, {
         control_action: "resume",
       });
@@ -2783,6 +2878,12 @@ export class BotCampApiGateway {
       // Scope emergency stop strictly to the calling actor's cloud streams & runner jobs!
       const stopRes = this.botOrchestrator.emergencyStopAll(reason, ownerKey);
       this.enqueueRunnerControlDirective(ownerKey, "emergency_stop");
+      if (usesSharedWorkstationRunner) {
+        this.enqueueRunnerControlDirective(
+          BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+          "emergency_stop",
+        );
+      }
       const status = this.publishRunnerStatusEvent(ownerKey, actorHandle, {
         control_action: "emergency_stop",
         stopped_job_count: stopRes.stopped_job_count,
@@ -2803,6 +2904,12 @@ export class BotCampApiGateway {
     const queued = currentStatus.runner_online;
     if (queued) {
       this.enqueueRunnerControlDirective(ownerKey, "reprobe");
+      if (usesSharedWorkstationRunner) {
+        this.enqueueRunnerControlDirective(
+          BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+          "reprobe",
+        );
+      }
     }
     const status = this.publishRunnerStatusEvent(ownerKey, actorHandle, {
       control_action: "reprobe",
@@ -2826,16 +2933,16 @@ export class BotCampApiGateway {
     );
     const desiredPaused =
       ownerKey !== null
-        ? this.desiredRunnerPausedByOwner.get(ownerKey) === true
+        ? this.isSharedWorkstationDesiredPaused(ownerKey)
         : latest !== undefined
-          ? this.desiredRunnerPausedByOwner.get(
+          ? this.isSharedWorkstationDesiredPaused(
               this.resolveOwnerKey(latest.owner_principal_id),
-            ) === true
+            )
           : false;
     if (
       (!isFresh || latest === undefined) &&
       ownerKey !== null &&
-      this.allowDevImpersonation &&
+      this.isSharedLocalWorkstationRunner &&
       this.devBootstrapDeviceId !== null
     ) {
       const devHb = this.runnerHeartbeatsByDevice.get(this.devBootstrapDeviceId);
@@ -4248,14 +4355,21 @@ export class BotCampApiGateway {
         });
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
         this.recordRunnerHeartbeatSnapshot(snapshot, ownerKey);
-        const controlDirectives = this.drainRunnerControlDirectives(ownerKey);
-        const desiredPaused =
-          this.desiredRunnerPausedByOwner.get(ownerKey) === true;
-        const effectivePaused = desiredPaused || pausedLocally;
         const isDevBootstrapDevice =
-          this.allowDevImpersonation &&
+          this.isSharedLocalWorkstationRunner &&
           this.devBootstrapDeviceId !== null &&
           claims.device_id === this.devBootstrapDeviceId;
+        const controlDirectives = this.drainEffectiveRunnerControlDirectives(
+          ownerKey,
+          isDevBootstrapDevice,
+        );
+        const desiredPaused =
+          this.desiredRunnerPausedByOwner.get(ownerKey) === true ||
+          (isDevBootstrapDevice &&
+            this.desiredRunnerPausedByOwner.get(
+              BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+            ) === true);
+        const effectivePaused = desiredPaused || pausedLocally;
         this.platformEvents.publish({
           type: "runner.status.updated",
           actorHandle: null,
@@ -4376,9 +4490,20 @@ export class BotCampApiGateway {
           });
         }
 
-        const controlDirectives = this.drainRunnerControlDirectives(ownerKey);
+        const isPollBootstrapDevice =
+          this.isSharedLocalWorkstationRunner &&
+          this.devBootstrapDeviceId !== null &&
+          claims.device_id === this.devBootstrapDeviceId;
+        const controlDirectives = this.drainEffectiveRunnerControlDirectives(
+          ownerKey,
+          isPollBootstrapDevice,
+        );
         const desiredPaused =
-          this.desiredRunnerPausedByOwner.get(ownerKey) === true;
+          this.desiredRunnerPausedByOwner.get(ownerKey) === true ||
+          (isPollBootstrapDevice &&
+            this.desiredRunnerPausedByOwner.get(
+              BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+            ) === true);
         return {
           status: 200,
           body: Object.freeze({
@@ -4403,8 +4528,21 @@ export class BotCampApiGateway {
           taskGrantHeader,
         );
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
-        const controlDirectives = this.drainRunnerControlDirectives(ownerKey);
-        if (this.desiredRunnerPausedByOwner.get(ownerKey) === true) {
+        const isClaimBootstrapDevice =
+          this.isSharedLocalWorkstationRunner &&
+          this.devBootstrapDeviceId !== null &&
+          claims.device_id === this.devBootstrapDeviceId;
+        const controlDirectives = this.drainEffectiveRunnerControlDirectives(
+          ownerKey,
+          isClaimBootstrapDevice,
+        );
+        if (
+          this.desiredRunnerPausedByOwner.get(ownerKey) === true ||
+          (isClaimBootstrapDevice &&
+            this.desiredRunnerPausedByOwner.get(
+              BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
+            ) === true)
+        ) {
           return {
             status: 200,
             body: Object.freeze({
@@ -4424,9 +4562,7 @@ export class BotCampApiGateway {
         const claimed = this.platformStore.claimNextRunnerBotJob(
           claims.device_id,
           claims.owner_principal_id,
-          this.allowDevImpersonation &&
-            this.devBootstrapDeviceId !== null &&
-            claims.device_id === this.devBootstrapDeviceId,
+          isClaimBootstrapDevice,
         );
         if (claimed.task) {
           if (claimed.job?.review_id) {

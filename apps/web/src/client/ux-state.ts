@@ -1,13 +1,14 @@
-import type {
-  AiProvidersResponse,
-  ImFolderTab,
-  LocalRuntimeInspection,
-  MessageAttachment,
-  PlatformRunnerStatus,
-  RailSection,
-  SocialFeedTab,
-  ThemeMode,
-  WorkspaceTask,
+import {
+  resolveOarRuntimeCatalogEntry,
+  type AiProvidersResponse,
+  type ImFolderTab,
+  type LocalRuntimeInspection,
+  type MessageAttachment,
+  type PlatformRunnerStatus,
+  type RailSection,
+  type SocialFeedTab,
+  type ThemeMode,
+  type WorkspaceTask,
 } from "./types.js";
 
 // ─── Session-Scoped Persistence Keys (window.sessionStorage ONLY) ────────────
@@ -600,11 +601,18 @@ export function classifyLocalRuntimeHonestFailure(
   runnerOnline: boolean,
   runnerPaused: boolean,
 ): SetupToolDiagnostic {
-  const meta = rt.connector_id.includes("claude")
-    ? { name: "Claude Code CLI", loginCmd: "claude auth login", installHint: "安装官方 Claude Code CLI 并执行 claude auth login" }
-    : rt.connector_id.includes("codex")
-      ? { name: "Codex CLI", loginCmd: "codex login", installHint: "安装官方 Codex CLI 并执行 codex login" }
-      : { name: "Antigravity CLI (agy)", loginCmd: "agy login", installHint: "安装 Antigravity CLI 并执行 agy login" };
+  const catalogEntry = resolveOarRuntimeCatalogEntry(rt.connector_id);
+  const meta = catalogEntry
+    ? {
+        name: catalogEntry.displayName,
+        loginCmd: catalogEntry.loginCmd,
+        installHint: catalogEntry.installHint,
+      }
+    : {
+        name: rt.connector_id,
+        loginCmd: `${rt.connector_id} login`,
+        installHint: `安装对应 CLI 并完成终端登录`,
+      };
 
   if (!runnerOnline) {
     return {
@@ -705,9 +713,19 @@ export function evaluateSetupChecklist(params: {
 
   const localTools: SetupToolDiagnostic[] =
     rawRuntimes.length > 0
-      ? rawRuntimes.map((rt) =>
-          classifyLocalRuntimeHonestFailure(rt, runnerOnline, runnerPaused),
-        )
+      ? [...rawRuntimes]
+          .sort((a, b) => {
+            const rank = (item: LocalRuntimeInspection): number => {
+              if (item.state === "available" && item.authenticated) return 0;
+              if (item.runtime_installed || item.state === "needs_login") return 1;
+              const cat = resolveOarRuntimeCatalogEntry(item.connector_id);
+              return cat?.featured ? 2 : 3;
+            };
+            return rank(a) - rank(b);
+          })
+          .map((rt) =>
+            classifyLocalRuntimeHonestFailure(rt, runnerOnline, runnerPaused),
+          )
       : [
           {
             toolId: "oar-antigravity-local",
@@ -1079,12 +1097,83 @@ export function attachModalFocusTrap(
     window.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("focusin", onFocusIn);
     releaseBackgroundInert();
-    if (previouslyFocused && previouslyFocused.isConnected) {
-      try {
-        previouslyFocused.focus();
-      } catch {
-        // Ignore focus restoration errors on detached hosts
+      if ( previouslyFocused && previouslyFocused.isConnected ) {
+        try {
+          previouslyFocused.focus();
+        } catch {
+          // Ignore focus restoration errors on detached hosts
+        }
       }
-    }
-  };
+    };
+}
+
+export type FirstRunAssistantTone = "ready" | "needs_login" | "missing";
+
+export interface FirstRunDetectedAssistant {
+  readonly connectorId: string;
+  readonly displayName: string;
+  readonly tone: FirstRunAssistantTone;
+  readonly statusLabel: string;
+  readonly actionLabel: string;
+}
+
+const KNOWN_FIRST_RUN_ASSISTANTS: readonly {
+  readonly connectorId: string;
+  readonly displayName: string;
+}[] = [
+  { connectorId: "oar-antigravity-local", displayName: "Antigravity" },
+  { connectorId: "oar-claude-local", displayName: "Claude Code" },
+  { connectorId: "oar-codex-local", displayName: "Codex" },
+];
+
+export function resolveFirstRunAssistantName(connectorId: string): string {
+  const known = KNOWN_FIRST_RUN_ASSISTANTS.find((k) => k.connectorId === connectorId);
+  if (known) return known.displayName;
+  const catalog = resolveOarRuntimeCatalogEntry(connectorId);
+  if (catalog) return catalog.shortName;
+  return connectorId;
+}
+
+export function classifyFirstRunAssistant(
+  rt: LocalRuntimeInspection | null,
+  runnerOnline: boolean,
+): FirstRunAssistantTone {
+  if (!rt || !runnerOnline) return "missing";
+  if (rt.state === "available" && rt.authenticated) return "ready";
+  if (
+    rt.state === "needs_login" ||
+    (rt.runtime_installed && !rt.authenticated && rt.state !== "not_found")
+  ) {
+    return "needs_login";
+  }
+  return "missing";
+}
+
+export function buildFirstRunDetectedAssistants(
+  runtimes: readonly LocalRuntimeInspection[],
+  runnerOnline: boolean,
+): readonly FirstRunDetectedAssistant[] {
+  const ids = new Set<string>(KNOWN_FIRST_RUN_ASSISTANTS.map((k) => k.connectorId));
+  for (const rt of runtimes) ids.add(rt.connector_id);
+  return Array.from(ids).map((connectorId) => {
+    const rt = runtimes.find((r) => r.connector_id === connectorId) ?? null;
+    const tone = classifyFirstRunAssistant(rt, runnerOnline);
+    return {
+      connectorId,
+      displayName: resolveFirstRunAssistantName(connectorId),
+      tone,
+      statusLabel:
+        tone === "ready"
+          ? "已就绪"
+          : tone === "needs_login"
+            ? "待登录"
+            : "未检测到",
+      actionLabel:
+        tone === "ready"
+          ? "已连接"
+          : tone === "needs_login"
+            ? "去登录 / 配对"
+            : "扫码或短码配对",
+    };
+  });
 }

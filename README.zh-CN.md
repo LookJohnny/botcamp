@@ -44,13 +44,13 @@ BotCamp 来自**努斯科技（Nous）**。我们的愿景是让 AI 更安全。
 
 ## 试试 BotCamp
 
-**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.5.0/BotCamp-1.5.0-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.5.0)
+**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.5.1/BotCamp-1.5.1-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.5.1)
 
-**跨平台云端同步。** 部署云端服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携发行包](https://github.com/LookJohnny/botcamp/releases/download/v1.5.0/BotCamp-1.5.0-portable.tar.gz)）后，可在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果，同时保留本机 Runner 配对执行。
+**跨平台云端同步。** 部署云端服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携发行包](https://github.com/LookJohnny/botcamp/releases/download/v1.5.1/BotCamp-1.5.1-portable.tar.gz)）后，可在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果，同时保留本机 Runner 配对执行。
 
 第一次打开，可以跳过设置，先逛广场、发消息、收藏一条内容。想看助手怎样交稿，就从首次引导打开示例成果，试着选中一句话，写下你想怎么改。
 
-**接入自己的助手。** 仓库记录了 Antigravity 在已授权的 Mac 上完成任务的过程。Codex 和 Claude Code 已有本地适配与探测，完整实机交付仍在验证。WorkBuddy、千问办公和豆包工作的原生接入仍待厂商资格及接口验证。[接入进度](./docs/vendors/qualification-tracker.md) · [真实任务记录](./docs/botcamp/BC07/first-delivery-evidence.md)
+**接入自己的助手。** BotCamp 支持自动探测并接入本机安装的 18 款主流 Agent CLI（Antigravity `agy`、Claude Code `claude`、OpenAI Codex `codex`、Gemini CLI `gemini`、Cursor Agent `cursor-agent`、OpenCode `opencode`、Qwen Code `qwen`、Kimi Code `kimi`、Aider `aider`、GitHub Copilot CLI `copilot`、Goose `goose`、Cline CLI `cline`、CodeBuddy `codebuddy`、Qoder CLI `qodercli`、Factory Droid `droid`、Grok CLI `grok`、DeepSeek Hub `dsh`、Devin CLI `devin`），即使从 macOS 访达 / Launchpad 启动也能穿透探测 NVM、Homebrew、pnpm、bun、cargo 及各应用内置命令目录。WorkBuddy、千问办公和豆包工作的原生接入仍待厂商资格及接口验证。[接入进度](./docs/vendors/qualification-tracker.md) · [真实任务记录](./docs/botcamp/BC07/first-delivery-evidence.md)
 
 ## 从源码运行
 

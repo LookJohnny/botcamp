@@ -1039,15 +1039,15 @@ describe("Round 10 Final Closeout Fixes (16/16 regression suite)", () => {
     // 6C: install-cloud-or-cli.sh points $BIN_DIR/botcamp -> $INSTALL_DIR/bin/botcamp
     //     and leaves old CLI executable when stage-2 $INSTALL_DIR switch fails!
     const instTmp = makeTempDir("bc-r10-installer-");
-    const fakePkgRoot = path.join(instTmp, "pkg-src", "BotCamp-1.5.0-portable");
+    const fakePkgRoot = path.join(instTmp, "pkg-src", "BotCamp-1.5.1-portable");
     fs.mkdirSync(path.join(fakePkgRoot, "bin"), { recursive: true });
     fs.writeFileSync(
       path.join(fakePkgRoot, "bin", "botcamp"),
-      "#!/usr/bin/env bash\necho 'BotCamp 1.5.0-new'\n",
+      "#!/usr/bin/env bash\necho 'BotCamp 1.5.1-new'\n",
       { mode: 0o755 },
     );
-    const tarball = path.join(instTmp, "BotCamp-1.5.0-portable.tar.gz");
-    execFileSync("tar", ["-czf", tarball, "-C", path.join(instTmp, "pkg-src"), "BotCamp-1.5.0-portable"]);
+    const tarball = path.join(instTmp, "BotCamp-1.5.1-portable.tar.gz");
+    execFileSync("tar", ["-czf", tarball, "-C", path.join(instTmp, "pkg-src"), "BotCamp-1.5.1-portable"]);
 
     const binDir = path.join(instTmp, "bin");
     const installParent = path.join(instTmp, "opt");
@@ -1085,7 +1085,7 @@ describe("Round 10 Final Closeout Fixes (16/16 regression suite)", () => {
     const cliOut = execFileSync(path.join(binDir, "botcamp"), ["--version"], {
       encoding: "utf8",
     });
-    expect(cliOut).toContain("1.5.0-new");
+    expect(cliOut).toContain("1.5.1-new");
 
     // Stage-2 failure rollback test: force symlink switch for $INSTALL_DIR to fail and prove
     // both $INSTALL_DIR and $BIN_DIR/botcamp remain intact and executable!
@@ -1137,6 +1137,6 @@ exec "${process.execPath}" "$@"
     const rolledBackOut = execFileSync(path.join(binDir, "botcamp"), ["--version"], {
       encoding: "utf8",
     });
-    expect(rolledBackOut).toContain("1.5.0-new");
+    expect(rolledBackOut).toContain("1.5.1-new");
   });
 });

@@ -309,11 +309,47 @@ final class RuntimeSupervisor {
     let isCloudMode = (remoteServerURL != nil)
     var env = ProcessInfo.processInfo.environment
     let home = NSHomeDirectory()
+    var nvmBinDirs: [String] = []
+    let nvmNodesRoot = "\(home)/.nvm/versions/node"
+    if let versions = try? fm.contentsOfDirectory(atPath: nvmNodesRoot) {
+      for ver in versions.sorted().reversed() {
+        let binPath = "\(nvmNodesRoot)/\(ver)/bin"
+        if fm.fileExists(atPath: binPath) {
+          nvmBinDirs.append(binPath)
+        }
+      }
+    }
     let extraPaths = [
       nodeBin.deletingLastPathComponent().path,
       "\(home)/.local/bin",
+      "\(home)/bin",
+      "\(home)/.antigravity/antigravity/bin",
+      "\(home)/.gemini/antigravity/bin",
+      "\(home)/Library/Application Support/Antigravity/bin",
+      "/Applications/Antigravity.app/Contents/Resources/app/bin",
+      "\(home)/.claude/local",
+      "\(home)/.claude/bin",
+      "\(home)/.cursor/bin",
+      "/Applications/Cursor.app/Contents/Resources/app/bin",
+      "\(home)/.opencode/bin",
+      "\(home)/.kimi-code/bin",
+      "\(home)/.factory/bin",
+      "\(home)/.qoder/bin",
+    ] + nvmBinDirs + [
+      "\(home)/.volta/bin",
+      "\(home)/.asdf/shims",
+      "\(home)/.local/share/mise/shims",
+      "\(home)/Library/pnpm",
+      "\(home)/.local/share/pnpm",
+      "\(home)/.bun/bin",
+      "\(home)/.npm-global/bin",
+      "\(home)/.yarn/bin",
+      "\(home)/.cargo/bin",
+      "\(home)/go/bin",
       "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
       "/usr/local/bin",
+      "/usr/local/sbin",
       "/usr/bin",
       "/bin",
       "/usr/sbin",
@@ -354,6 +390,7 @@ final class RuntimeSupervisor {
     // Default Local Workstation Mode: run embedded API + Worker + Runner on 127.0.0.1:<port>
     // (supports full offline operation AND bidirectional /v1/platform/sync/* cloud replication)
     let secret = try loadOrCreateDesktopRunnerSecret(in: dataDir)
+    env["BOTCAMP_LOCAL_WORKSTATION"] = "1"
     env["BOTCAMP_DEVICE_ID"] = "macos_desktop_runner"
     env["BOTCAMP_DEVICE_CREDENTIAL"] = secret
     env["HOST"] = "127.0.0.1"

@@ -10,11 +10,18 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useState } from "react";
-import type {
-  CollabExecutionMode,
-  LocalRuntimeInspection,
-  MessageAttachment,
+import {
+  type CollabExecutionMode,
+  type LocalRuntimeInspection,
+  type MessageAttachment,
 } from "../types.js";
+import {
+  buildFirstRunDetectedAssistants,
+  classifyFirstRunAssistant,
+  resolveFirstRunAssistantName,
+  type FirstRunAssistantTone,
+  type FirstRunDetectedAssistant,
+} from "../ux-state.js";
 
 /**
  * BotCamp v1.6 True 3-Step First-Time Interactive Onboarding.
@@ -43,82 +50,21 @@ import type {
 export const UI_SHELL_VERSION_STORAGE_KEY = "bc_ui_shell_version";
 export const UI_SHELL_VERSION = "v1.6";
 export const FIRST_RUN_DONE_STORAGE_KEY = "bc_v16_first_run_done";
+export const FIRST_RUN_FEATURED_CONNECTOR_IDS = [
+  "oar-antigravity-local",
+  "oar-claude-local",
+  "oar-codex-local",
+] as const;
 
 export type FirstRunStep = 1 | 2 | 3;
 
-export type FirstRunAssistantTone = "ready" | "needs_login" | "missing";
-
-export interface FirstRunDetectedAssistant {
-  readonly connectorId: string;
-  readonly displayName: string;
-  readonly tone: FirstRunAssistantTone;
-  readonly statusLabel: string;
-  readonly actionLabel: string;
-}
-
-const KNOWN_LOCAL_ASSISTANTS: readonly {
-  readonly connectorId: string;
-  readonly displayName: string;
-}[] = [
-  { connectorId: "oar-antigravity-local", displayName: "Antigravity" },
-  { connectorId: "oar-claude-local", displayName: "Claude Code" },
-  { connectorId: "oar-codex-local", displayName: "Codex" },
-];
-
-export function resolveFirstRunAssistantName(connectorId: string): string {
-  const known = KNOWN_LOCAL_ASSISTANTS.find((k) => k.connectorId === connectorId);
-  if (known) return known.displayName;
-  if (connectorId.includes("claude")) return "Claude Code";
-  if (connectorId.includes("codex")) return "Codex";
-  if (connectorId.includes("antigravity") || connectorId.includes("agy")) {
-    return "Antigravity";
-  }
-  return connectorId;
-}
-
-export function classifyFirstRunAssistant(
-  rt: LocalRuntimeInspection | null,
-  runnerOnline: boolean,
-): FirstRunAssistantTone {
-  if (!rt || !runnerOnline) return "missing";
-  if (rt.state === "available" && rt.authenticated) return "ready";
-  if (
-    rt.state === "needs_login" ||
-    (rt.runtime_installed && !rt.authenticated && rt.state !== "not_found")
-  ) {
-    return "needs_login";
-  }
-  return "missing";
-}
-
-export function buildFirstRunDetectedAssistants(
-  runtimes: readonly LocalRuntimeInspection[],
-  runnerOnline: boolean,
-): readonly FirstRunDetectedAssistant[] {
-  const ids = new Set<string>(KNOWN_LOCAL_ASSISTANTS.map((k) => k.connectorId));
-  for (const rt of runtimes) ids.add(rt.connector_id);
-  return Array.from(ids).map((connectorId) => {
-    const rt = runtimes.find((r) => r.connector_id === connectorId) ?? null;
-    const tone = classifyFirstRunAssistant(rt, runnerOnline);
-    return {
-      connectorId,
-      displayName: resolveFirstRunAssistantName(connectorId),
-      tone,
-      statusLabel:
-        tone === "ready"
-          ? "已就绪"
-          : tone === "needs_login"
-            ? "待登录"
-            : "未检测到",
-      actionLabel:
-        tone === "ready"
-          ? "已连接"
-          : tone === "needs_login"
-            ? "去登录 / 配对"
-            : "扫码或短码配对",
-    };
-  });
-}
+export {
+  buildFirstRunDetectedAssistants,
+  classifyFirstRunAssistant,
+  resolveFirstRunAssistantName,
+  type FirstRunAssistantTone,
+  type FirstRunDetectedAssistant,
+};
 
 export interface FirstRunStarter {
   readonly icon: LucideIcon;
@@ -671,7 +617,11 @@ export function FirstRunOnboardingModal({
   if (!open) return null;
 
   const detected = buildFirstRunDetectedAssistants(localRuntimes, runnerOnline);
-  const readyLocalCount = detected.filter((item) => item.tone === "ready").length;
+  const readyLocalItems = detected.filter((item) => item.tone === "ready");
+  const needsLoginLocalItems = detected.filter(
+    (item) => item.tone === "needs_login",
+  );
+  const readyLocalCount = readyLocalItems.length;
   const activeStarter =
     starterIndex !== null ? (FIRST_RUN_STARTERS[starterIndex] ?? null) : null;
 
@@ -811,12 +761,34 @@ export function FirstRunOnboardingModal({
                       </div>
                       <div className="bc-first-run-assistant-desc">
                         {readyLocalCount > 0
-                          ? `已连接 ${String(readyLocalCount)} 位电脑助手，可随时协同处理`
-                          : "不连接也能完整体验；之后随时可在左下角「设置」里绑定"}
+                          ? `已自动识别并就绪：${readyLocalItems
+                              .map((item) => item.displayName)
+                              .join("、")}（共 ${String(readyLocalCount)} 位）${
+                              needsLoginLocalItems.length > 0
+                                ? ` · 另有 ${needsLoginLocalItems
+                                    .map((item) => item.displayName)
+                                    .join("、")} 待登录`
+                                : ""
+                            }`
+                          : needsLoginLocalItems.length > 0
+                            ? `已检测到本机已安装 ${needsLoginLocalItems
+                                .map((item) => item.displayName)
+                                .join("、")}（完成终端登录后即可调用）`
+                            : "支持自动识别 Claude Code、Codex、Antigravity、Gemini、Cursor、OpenCode、Qwen、Kimi 等 18 款主流 CLI"}
                       </div>
                     </div>
                     {readyLocalCount > 0 ? (
-                      <span className="bc-first-run-connected-tag">已连接</span>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className="bc-first-run-connected-tag">已连接</span>
+                        <button
+                          type="button"
+                          className="bc-btn sm ghost"
+                          data-testid="first-run-open-setup-btn"
+                          onClick={onOpenSetupWizard}
+                        >
+                          查看全部
+                        </button>
+                      </div>
                     ) : (
                       <button
                         type="button"

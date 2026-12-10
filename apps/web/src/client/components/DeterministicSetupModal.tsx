@@ -15,13 +15,14 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { platformApi } from "../api.js";
-import type {
-  ActorView,
-  AiProvidersResponse,
-  PlatformRunnerStatus,
-  RunnerControlAction,
-  RunnerPairIntentCreated,
-  RunnerPairIntentStatus,
+import {
+  resolveOarRuntimeCatalogEntry,
+  type ActorView,
+  type AiProvidersResponse,
+  type PlatformRunnerStatus,
+  type RunnerControlAction,
+  type RunnerPairIntentCreated,
+  type RunnerPairIntentStatus,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
 import {
@@ -105,6 +106,7 @@ export function DeterministicSetupModal({
   const [copiedPairField, setCopiedPairField] = useState<"code" | "cmd" | null>(
     null,
   );
+  const [showAllLocalCliChips, setShowAllLocalCliChips] = useState(false);
 
   const snapshot = useMemo(
     () =>
@@ -241,17 +243,11 @@ export function DeterministicSetupModal({
     setProbing(true);
     setProbeNotice(null);
     try {
+      await onControlRunner("reprobe");
       await onRefreshStatus();
-      if (snapshot.runnerOnline) {
-        await onControlRunner("reprobe");
-        setProbeNotice(
-          "已触发本机 Runner 真实探测指令；状态将严格按实测回执更新，不凭点击假装就绪。",
-        );
-      } else {
-        setProbeNotice(
-          "已刷新服务端状态：当前尚未收到本机常驻进程心跳，请确认已在终端启动常驻进程。",
-        );
-      }
+      setProbeNotice(
+        "已触发本机全部 18 款主流 Agent CLI 真实重探；状态严格按实测回执实时刷新。",
+      );
     } finally {
       setProbing(false);
     }
@@ -406,41 +402,70 @@ export function DeterministicSetupModal({
                   gap: 6,
                 }}
               >
-                {snapshot.tools.map((tool) => (
-                  <li
-                    key={tool.toolId}
-                    className="bc-setup-assistant-chip"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                      padding: "4px 9px",
-                      borderRadius: 999,
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      fontSize: "12px",
-                    }}
-                  >
-                    <span
-                      className={`bc-status-dot ${
-                        tool.ready
-                          ? "ready"
-                          : tool.failureCode === "needs_login" ||
-                              tool.failureCode === "missing_api_key"
-                            ? "needs_login"
-                            : "missing"
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span style={{ fontWeight: 550 }}>{tool.displayName}</span>
-                    <span
-                      className="bc-setup-assistant-chip-state"
-                      style={{ color: "var(--text-muted)", fontSize: "11.5px" }}
+                {snapshot.tools
+                  .filter((tool) => {
+                    if (showAllLocalCliChips) return true;
+                    if (tool.channelKind !== "authorized_cli_oar") return true;
+                    if (tool.ready || tool.failureCode === "needs_login") {
+                      return true;
+                    }
+                    const cat = resolveOarRuntimeCatalogEntry(tool.toolId);
+                    return cat ? cat.featured : true;
+                  })
+                  .map((tool) => (
+                    <li
+                      key={tool.toolId}
+                      className="bc-setup-assistant-chip"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "4px 9px",
+                        borderRadius: 999,
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        fontSize: "12px",
+                      }}
                     >
-                      {tool.ready ? "已就绪" : tool.badgeLabel}
-                    </span>
+                      <span
+                        className={`bc-status-dot ${
+                          tool.ready
+                            ? "ready"
+                            : tool.failureCode === "needs_login" ||
+                                tool.failureCode === "missing_api_key"
+                              ? "needs_login"
+                              : "missing"
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span style={{ fontWeight: 550 }}>{tool.displayName}</span>
+                      <span
+                        className="bc-setup-assistant-chip-state"
+                        style={{ color: "var(--text-muted)", fontSize: "11.5px" }}
+                      >
+                        {tool.ready ? "已就绪" : tool.badgeLabel}
+                      </span>
+                    </li>
+                  ))}
+                {snapshot.tools.some(
+                  (tool) =>
+                    tool.channelKind === "authorized_cli_oar" &&
+                    !tool.ready &&
+                    tool.failureCode !== "needs_login" &&
+                    !(resolveOarRuntimeCatalogEntry(tool.toolId)?.featured ?? true),
+                ) ? (
+                  <li>
+                    <button
+                      type="button"
+                      className="bc-btn sm ghost"
+                      data-testid="toggle-all-cli-chips-btn"
+                      style={{ borderRadius: 999, padding: "3px 10px", fontSize: "11.5px" }}
+                      onClick={() => setShowAllLocalCliChips((prev) => !prev)}
+                    >
+                      {showAllLocalCliChips ? "收起未安装项" : "展开全部 18 款主流 CLI"}
+                    </button>
                   </li>
-                ))}
+                ) : null}
               </ul>
             ) : null}
 

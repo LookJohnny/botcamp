@@ -2716,27 +2716,30 @@ export function App() {
         }
 
         if (evt.type === "runner.status.updated") {
-          const runnerOnline = payload["runner_online"] === true;
-          const runnerConnected =
-            typeof payload["runner_connected"] === "boolean"
-              ? payload["runner_connected"]
-              : runnerOnline;
-          const paused =
-            payload["paused"] === true || payload["paused_locally"] === true;
-          const inspections = (payload["runtime_inspections"] ??
-            []) as readonly LocalRuntimeInspection[];
-          setAiProviders((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  runner_online: runnerOnline,
-                  runner_paused: paused,
-                  runner_connected: runnerConnected,
-                  local_oar_runtimes: inspections,
-                }
-              : prev,
-          );
+          if (Array.isArray(payload["runtime_inspections"])) {
+            const runnerOnline = payload["runner_online"] === true;
+            const runnerConnected =
+              typeof payload["runner_connected"] === "boolean"
+                ? payload["runner_connected"]
+                : runnerOnline;
+            const paused =
+              payload["paused"] === true || payload["paused_locally"] === true;
+            const inspections =
+              payload["runtime_inspections"] as readonly LocalRuntimeInspection[];
+            setAiProviders((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    runner_online: runnerOnline,
+                    runner_paused: paused,
+                    runner_connected: runnerConnected,
+                    local_oar_runtimes: inspections,
+                  }
+                : prev,
+            );
+          }
           void refreshRunnerStatus(streamGen);
+          void refreshAiProviders(streamGen);
           const currentDrawer = drawerRef.current;
           if (currentDrawer.kind === "profile") {
             const targetHandle = currentDrawer.handle;
@@ -3776,6 +3779,19 @@ export function App() {
             : "🛑 已广播物理急停指令（当前无活跃执行任务）",
         );
       } else {
+        if (res.queued) {
+          const expectedGen = sessionGenerationRef.current;
+          for (const followUpDelayMs of [1100, 2600]) {
+            window.setTimeout(() => {
+              if (sessionGenerationRef.current === expectedGen) {
+                void Promise.all([
+                  refreshRunnerStatus(expectedGen),
+                  refreshAiProviders(expectedGen),
+                ]);
+              }
+            }, followUpDelayMs);
+          }
+        }
         showToast(
           res.queued
             ? "🔄 已下发重新探测指令，本机 CLI 登录态将在数秒内刷新"

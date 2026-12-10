@@ -89,6 +89,7 @@ export interface LocalBotJobWorkerOptions {
   readonly allowedSourceRoots?: readonly string[];
   readonly isPaused?: () => boolean;
   readonly env?: Readonly<Record<string, string | null>>;
+  readonly envAllowlist?: ReadonlySet<string>;
   readonly fetchImpl?: typeof fetch;
   readonly customRuntimes?: Readonly<
     Partial<Record<ControlledOarRuntimeFamily, OarRuntime>>
@@ -505,7 +506,8 @@ export class LocalBotJobWorker {
   private readonly defaultSourceProjectDir: string | null;
   private readonly allowedSourceRoots: readonly string[];
   private readonly isPaused: () => boolean;
-  private readonly env: Readonly<Record<string, string | null>>;
+  private env: Readonly<Record<string, string | null>>;
+  private readonly envAllowlist: ReadonlySet<string> | undefined;
   private readonly fetchImpl: typeof fetch;
   private readonly customRuntimes: Readonly<
     Partial<Record<ControlledOarRuntimeFamily, OarRuntime>>
@@ -516,6 +518,10 @@ export class LocalBotJobWorker {
   private readonly onControlDirective:
     | ((directive: RunnerControlDirective) => Promise<void> | void)
     | null;
+  updateExecutionEnv(nextEnv: Readonly<Record<string, string | null>>): void {
+    this.env = nextEnv;
+  }
+
   private readonly workspaceEngine: ManagedWorkspaceEngine;
   private readonly activeJobControllers = new Map<string, AbortController>();
   private readonly activeJobLeases = new Map<string, number>();
@@ -542,6 +548,7 @@ export class LocalBotJobWorker {
     ]);
     this.isPaused = options.isPaused ?? (() => false);
     this.env = options.env ?? buildDefaultExecutionEnv();
+    this.envAllowlist = options.envAllowlist;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.customRuntimes = options.customRuntimes ?? {};
     this.onRuntimeTurnSucceeded = options.onRuntimeTurnSucceeded ?? null;
@@ -1466,7 +1473,7 @@ export class LocalBotJobWorker {
                   : ("plan" as const),
             }
           : {}),
-        env: buildSanitizedOarEnvOverlay(this.env),
+        env: buildSanitizedOarEnvOverlay(this.env, process.env, this.envAllowlist),
       };
 
       const customRuntime = this.customRuntimes[job.oar_runtime_family];

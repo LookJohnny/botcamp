@@ -13,19 +13,22 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { platformApi } from "../api.js";
-import type {
-  ActorView,
-  AiProvidersResponse,
-  BotEngineKind,
-  BotScenarioTemplateView,
-  BotSelfTestResult,
-  CloudLlmProtocol,
-  CloudProviderTestResult,
-  DirectoryTab,
-  OarRuntimeFamily,
-  PlatformPermissionProfile,
-  ProfileListItem,
-  VillagerAvatarSpec,
+import {
+  OAR_RUNTIME_CATALOG,
+  resolveOarRuntimeCatalogEntry,
+  type ActorView,
+  type AiProvidersResponse,
+  type BotEngineKind,
+  type BotScenarioTemplateView,
+  type BotSelfTestResult,
+  type CloudLlmProtocol,
+  type CloudProviderTestResult,
+  type DirectoryTab,
+  type LocalRuntimeInspection,
+  type OarRuntimeFamily,
+  type PlatformPermissionProfile,
+  type ProfileListItem,
+  type VillagerAvatarSpec,
 } from "../types.js";
 import { engineLabelForBot, stripMarkdownToPlainText } from "../utils.js";
 import { Avatar } from "./Avatar.js";
@@ -661,9 +664,23 @@ export function DirectoryStage({
                             setOarFamily(e.target.value as OarRuntimeFamily)
                           }
                         >
-                          <option value="antigravity">Antigravity (agy)</option>
-                          <option value="claude">Claude Code</option>
-                          <option value="codex">Codex CLI</option>
+                          {OAR_RUNTIME_CATALOG.map((entry) => {
+                            const matched = (
+                              aiProviders?.local_oar_runtimes ?? []
+                            ).find((rt) => rt.connector_id === entry.connectorId);
+                            const suffix =
+                              matched?.state === "available"
+                                ? " · 🟢 已就绪"
+                                : matched?.state === "needs_login"
+                                  ? " · 🟡 待登录"
+                                  : "";
+                            return (
+                              <option key={entry.family} value={entry.family}>
+                                {entry.displayName}
+                                {suffix}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
                       <div>
@@ -832,39 +849,68 @@ export function DirectoryStage({
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {runtimes.map((rt) => (
-                    <div
-                      key={rt.connector_id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        padding: "10px 12px",
-                        borderRadius: 12,
-                        background: "var(--bg-elevated)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 700, fontSize: "13.5px" }}>
-                          {rt.connector_id}{" "}
-                          <span style={{ fontWeight: 400, fontSize: "12px", color: "var(--text-muted)" }}>
-                            ({rt.runtime_version})
+                  {[...runtimes]
+                    .sort((a, b) => {
+                      const rank = (rt: LocalRuntimeInspection): number => {
+                        if (rt.state === "available") return 0;
+                        if (rt.runtime_installed || rt.state === "needs_login") return 1;
+                        return resolveOarRuntimeCatalogEntry(rt.connector_id)?.featured
+                          ? 2
+                          : 3;
+                      };
+                      return rank(a) - rank(b);
+                    })
+                    .filter(
+                      (rt) =>
+                        rt.state === "available" ||
+                        rt.runtime_installed ||
+                        rt.state === "needs_login" ||
+                        (resolveOarRuntimeCatalogEntry(rt.connector_id)?.featured ?? false),
+                    )
+                    .map((rt) => {
+                      const cat = resolveOarRuntimeCatalogEntry(rt.connector_id);
+                      return (
+                        <div
+                          key={rt.connector_id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            padding: "10px 12px",
+                            borderRadius: 12,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontWeight: 700, fontSize: "13.5px" }}>
+                              {cat?.displayName ?? rt.connector_id}{" "}
+                              <span style={{ fontWeight: 400, fontSize: "12px", color: "var(--text-muted)" }}>
+                                ({rt.runtime_version})
+                              </span>
+                            </div>
+                            <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                              {rt.permission_boundary_note}
+                            </div>
+                          </div>
+                          <span
+                            className={`bc-task-status-badge ${
+                              rt.state === "available"
+                                ? "delivered"
+                                : rt.state === "needs_login"
+                                  ? "waiting_approval"
+                                  : "stopped"
+                            }`}
+                          >
+                            {rt.state === "available"
+                              ? "已就绪"
+                              : rt.state === "needs_login"
+                                ? "待登录"
+                                : "未安装"}
                           </span>
                         </div>
-                        <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                          {rt.permission_boundary_note}
-                        </div>
-                      </div>
-                      <span
-                        className={`bc-task-status-badge ${
-                          rt.state === "available" ? "delivered" : "waiting_approval"
-                        }`}
-                      >
-                        {rt.state === "available" ? "已就绪" : rt.state}
-                      </span>
-                    </div>
-                  ))}
+                      );
+                    })}
                 </div>
               )}
             </div>

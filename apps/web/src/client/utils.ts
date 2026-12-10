@@ -48,6 +48,21 @@ export function engineLabelForBot(
     if (oarFamily === "antigravity") return "BOT · Antigravity";
     if (oarFamily === "claude") return "BOT · Claude";
     if (oarFamily === "codex") return "BOT · Codex";
+    if (oarFamily === "gemini") return "BOT · Gemini CLI";
+    if (oarFamily === "cursor") return "BOT · Cursor";
+    if (oarFamily === "opencode") return "BOT · OpenCode";
+    if (oarFamily === "qwen") return "BOT · Qwen Code";
+    if (oarFamily === "kimi") return "BOT · Kimi Code";
+    if (oarFamily === "aider") return "BOT · Aider";
+    if (oarFamily === "copilot") return "BOT · Copilot";
+    if (oarFamily === "goose") return "BOT · Goose";
+    if (oarFamily === "cline") return "BOT · Cline";
+    if (oarFamily === "codebuddy") return "BOT · CodeBuddy";
+    if (oarFamily === "qoder") return "BOT · Qoder";
+    if (oarFamily === "factory") return "BOT · Droid";
+    if (oarFamily === "grok") return "BOT · Grok";
+    if (oarFamily === "dsh") return "BOT · DeepSeek";
+    if (oarFamily === "devin") return "BOT · Devin";
     return "BOT · Local OAR";
   }
   if (botEngine === "cloud_api") {

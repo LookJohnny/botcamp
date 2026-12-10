@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ExecutionPermissionProfile } from "@botcamp/contracts";
+import type {
+  ExecutionPermissionProfile,
+  OarRuntimeFamily,
+} from "@botcamp/contracts";
 
 /**
  * Permission policy guard for @botcamp/oar-host.
@@ -18,7 +21,7 @@ export type ForbiddenPermissionBypassLiteral =
 
 export interface ControlledOarLaunchConfig {
   readonly cwd: string;
-  readonly runtimeFamily?: "codex" | "claude" | "antigravity" | "scripted";
+  readonly runtimeFamily?: OarRuntimeFamily | "scripted";
   readonly sessionMode?: "new" | "resume" | "fork";
   readonly permissionProfile?: ExecutionPermissionProfile;
   /**

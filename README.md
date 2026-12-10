@@ -44,13 +44,13 @@ BotCamp is built by **Nous Technology (努斯科技)**. Our mission is to make A
 
 ## Try BotCamp
 
-**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.5.0/BotCamp-1.5.0-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.5.0)
+**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.5.1/BotCamp-1.5.1-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.5.1)
 
-**Sync across devices.** Run a BotCamp cloud server (`deploy/docker-compose.cloud.yml` or the [portable server bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.5.0/BotCamp-1.5.0-portable.tar.gz)) to sync Saved Messages, bookmarks, custom assistants, Circles, and deliverables across Mac (`⌘⇧K` or **Settings → Cloud Sync & Server**), Web, and Mobile PWA while keeping your local Runner paired.
+**Sync across devices.** Run a BotCamp cloud server (`deploy/docker-compose.cloud.yml` or the [portable server bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.5.1/BotCamp-1.5.1-portable.tar.gz)) to sync Saved Messages, bookmarks, custom assistants, Circles, and deliverables across Mac (`⌘⇧K` or **Settings → Cloud Sync & Server**), Web, and Mobile PWA while keeping your local Runner paired.
 
 You can skip setup and start by browsing the Plaza, sending a message, or saving a post. To try reviewing a draft, open the sample deliverable in the welcome guide. Select a sentence and leave the change you'd ask for.
 
-**Bring your own assistant.** The repository documents completed Antigravity tasks on an authorized Mac. Claude Code and Codex have local adapters and runtime probes. End-to-end delivery with those tools is still being verified. Native WorkBuddy, Qianwen Office, and Doubao Work connections are pending vendor qualification. [Integration status](./docs/vendors/qualification-tracker.md) · [First delivery record](./docs/botcamp/BC07/first-delivery-evidence.md)
+**Bring your own assistant.** BotCamp auto-detects and pairs 18 mainstream local Agent CLIs on your computer (Antigravity `agy`, Claude Code `claude`, OpenAI Codex `codex`, Gemini CLI `gemini`, Cursor Agent `cursor-agent`, OpenCode `opencode`, Qwen Code `qwen`, Kimi Code `kimi`, Aider `aider`, GitHub Copilot CLI `copilot`, Goose `goose`, Cline CLI `cline`, CodeBuddy `codebuddy`, Qoder CLI `qodercli`, Factory Droid `droid`, Grok CLI `grok`, DeepSeek Hub `dsh`, and Devin CLI `devin`), even when launched from macOS Finder with a minimal system `PATH`. Native WorkBuddy, Qianwen Office, and Doubao Work connections are pending vendor qualification. [Integration status](./docs/vendors/qualification-tracker.md) · [First delivery record](./docs/botcamp/BC07/first-delivery-evidence.md)
 
 ## Run from source
 

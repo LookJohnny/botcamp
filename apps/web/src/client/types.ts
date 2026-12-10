@@ -1,6 +1,27 @@
+import {
+  OAR_RUNTIME_CATALOG,
+  OAR_RUNTIME_FAMILIES,
+  connectorIdForOarFamily,
+  isOarRuntimeFamily,
+  parseOarFamilyFromConnectorId,
+  resolveOarRuntimeCatalogEntry,
+  type OarRuntimeCatalogEntry,
+  type OarRuntimeFamily,
+} from "@botcamp/contracts";
+
+export {
+  OAR_RUNTIME_CATALOG,
+  OAR_RUNTIME_FAMILIES,
+  connectorIdForOarFamily,
+  isOarRuntimeFamily,
+  parseOarFamilyFromConnectorId,
+  resolveOarRuntimeCatalogEntry,
+  type OarRuntimeCatalogEntry,
+  type OarRuntimeFamily,
+};
+
 export type ActorKind = "human" | "bot";
 export type BotEngineKind = "local_oar" | "cloud_api" | "builtin";
-export type OarRuntimeFamily = "antigravity" | "claude" | "codex";
 export type PlatformPermissionProfile = "read_only_probe" | "managed_workspace";
 export type OnlineState = "online" | "offline" | "busy";
 export type PlatformThreadKind = "direct" | "group" | "channel";

@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.5.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.5.1}"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
   exit 1
@@ -380,6 +380,20 @@ case "$CMD" in
     export BOTCAMP_PLATFORM_DB_PATH="${BOTCAMP_PLATFORM_DB_PATH:-$DATA_DIR/platform.sqlite}"
     export BOTCAMP_API_URL="${BOTCAMP_API_URL:-http://${HOST_VAL}:${PORT_VAL}}"
     export BOTCAMP_RUNNER_STATE_DIR="${BOTCAMP_RUNNER_STATE_DIR:-$DATA_DIR}"
+    export BOTCAMP_LOCAL_WORKSTATION="${BOTCAMP_LOCAL_WORKSTATION:-1}"
+    if [[ -z "${BOTCAMP_DEVICE_CREDENTIAL:-}" ]]; then
+      WS_SECRET_FILE="$DATA_DIR/workstation-runner.secret"
+      if [[ -f "$WS_SECRET_FILE" ]]; then
+        BOTCAMP_DEVICE_CREDENTIAL="$(tr -d '[:space:]' < "$WS_SECRET_FILE")"
+      fi
+      if [[ -z "${BOTCAMP_DEVICE_CREDENTIAL:-}" || "${#BOTCAMP_DEVICE_CREDENTIAL}" -lt 24 ]]; then
+        BOTCAMP_DEVICE_CREDENTIAL="bcc_ws_$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("hex"))')"
+        umask 077
+        printf '%s\n' "$BOTCAMP_DEVICE_CREDENTIAL" > "$WS_SECRET_FILE"
+      fi
+      export BOTCAMP_DEVICE_CREDENTIAL
+    fi
+    export BOTCAMP_DEVICE_ID="${BOTCAMP_DEVICE_ID:-portable_workstation_runner}"
 
     cd "$BOTCAMP_HOME"
     PIDS=()

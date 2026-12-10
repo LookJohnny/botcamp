@@ -20,6 +20,7 @@ import { extractFts5Tokens, tokenizeForFts5 } from "@botcamp/content";
 import {
   API_ERROR_CODES,
   BotCampApiError,
+  type OarRuntimeFamily,
   type CircleBadgeView,
   type CircleMemberRole,
   type CircleMineralTone,
@@ -699,7 +700,7 @@ export type PrepareBotScheduleRunResult =
 
 export type ActorKind = "human" | "bot";
 export type BotEngineKind = "local_oar" | "cloud_api" | "builtin";
-export type OarRuntimeFamily = "antigravity" | "claude" | "codex";
+export type { OarRuntimeFamily };
 export type PlatformPermissionProfile = "read_only_probe" | "managed_workspace";
 export type OnlineState = "online" | "offline" | "busy";
 export type PlatformThreadKind = "direct" | "group" | "channel";
@@ -6221,7 +6222,7 @@ export class PlatformStore {
         is_demo_account INTEGER NOT NULL DEFAULT 0,
         owner_actor_id TEXT REFERENCES platform_actors(actor_id),
         bot_engine TEXT CHECK (bot_engine IS NULL OR bot_engine IN ('local_oar', 'cloud_api', 'builtin')),
-        oar_runtime_family TEXT CHECK (oar_runtime_family IS NULL OR oar_runtime_family IN ('antigravity', 'claude', 'codex')),
+        oar_runtime_family TEXT CHECK (oar_runtime_family IS NULL OR length(trim(oar_runtime_family)) > 0),
         connector_id TEXT,
         cloud_provider_id TEXT,
         cloud_model TEXT,
@@ -6507,7 +6508,7 @@ export class PlatformStore {
         parent_comment_id TEXT REFERENCES social_comments(comment_id) ON DELETE SET NULL,
         bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
         bot_handle TEXT NOT NULL,
-        oar_runtime_family TEXT NOT NULL CHECK (oar_runtime_family IN ('antigravity', 'claude', 'codex')),
+        oar_runtime_family TEXT NOT NULL CHECK (length(trim(oar_runtime_family)) > 0),
         permission_profile TEXT NOT NULL DEFAULT 'managed_workspace' CHECK (permission_profile IN ('read_only_probe', 'managed_workspace')),
         prompt TEXT NOT NULL,
         source_project_dir TEXT,
@@ -6846,7 +6847,7 @@ export class PlatformStore {
             parent_comment_id TEXT REFERENCES social_comments(comment_id) ON DELETE SET NULL,
             bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
             bot_handle TEXT NOT NULL,
-            oar_runtime_family TEXT NOT NULL CHECK (oar_runtime_family IN ('antigravity', 'claude', 'codex')),
+            oar_runtime_family TEXT NOT NULL CHECK (length(trim(oar_runtime_family)) > 0),
             permission_profile TEXT NOT NULL DEFAULT 'managed_workspace' CHECK (permission_profile IN ('read_only_probe', 'managed_workspace')),
             prompt TEXT NOT NULL,
             source_project_dir TEXT,
@@ -6898,6 +6899,77 @@ export class PlatformStore {
         throw error;
       } finally {
         this.db.exec("PRAGMA foreign_keys = ON;");
+      }
+    }
+
+    // Losslessly widen legacy 3-runtime `oar_runtime_family IN ('antigravity', 'claude', 'codex')` CHECK constraints
+    // on existing `platform_actors` and `runner_bot_jobs` SQLite tables so all 18 mainstream Agent CLIs can be stored.
+    for (const tableName of ["platform_actors", "runner_bot_jobs"] as const) {
+      const tblSchema = this.db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .get(tableName) as { readonly sql?: string } | undefined;
+      if (
+        tblSchema?.sql &&
+        /oar_runtime_family[^,\n)]*IN\s*\(\s*'antigravity'\s*,\s*'claude'\s*,\s*'codex'\s*\)/i.test(
+          tblSchema.sql,
+        )
+      ) {
+        const migName = `${tableName}__v15_oar_mig`;
+        const rewrittenCreateSql = tblSchema.sql
+          .replace(
+            new RegExp(`CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["'\`]?${tableName}["'\`]?`, "i"),
+            `CREATE TABLE ${migName}`,
+          )
+          .replace(
+            /oar_runtime_family\s+IN\s*\(\s*'antigravity'\s*,\s*'claude'\s*,\s*'codex'\s*\)/gi,
+            "length(trim(oar_runtime_family)) > 0",
+          );
+        const dependentObjects = this.db
+          .prepare(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+          )
+          .all(tableName) as unknown as { readonly sql: string }[];
+        const colRows = this.db
+          .prepare(`PRAGMA table_info(${tableName})`)
+          .all() as unknown as { readonly name: string }[];
+        const colList = colRows.map((c) => `"${c.name}"`).join(", ");
+        this.db.exec("PRAGMA foreign_keys = OFF;");
+        this.db.exec("PRAGMA legacy_alter_table = ON;");
+        this.db.exec("BEGIN IMMEDIATE;");
+        try {
+          this.db.exec(`
+            DROP TABLE IF EXISTS ${migName};
+            ${rewrittenCreateSql};
+            INSERT INTO ${migName} (${colList}) SELECT ${colList} FROM ${tableName};
+            DROP TABLE ${tableName};
+            ALTER TABLE ${migName} RENAME TO ${tableName};
+          `);
+          for (const dep of dependentObjects) {
+            this.db.exec(`${dep.sql};`);
+          }
+          if (tableName === "platform_actors") {
+            this.db.exec(
+              "CREATE INDEX IF NOT EXISTS idx_actors_owner_kind_created ON platform_actors(owner_actor_id, kind, created_at);",
+            );
+          } else {
+            this.db.exec(
+              "CREATE INDEX IF NOT EXISTS idx_runner_bot_jobs_status ON runner_bot_jobs(status, created_at ASC);",
+            );
+          }
+          this.db.exec("COMMIT;");
+        } catch (error) {
+          try {
+            this.db.exec("ROLLBACK;");
+          } catch {
+            // Ignore rollback failure
+          }
+          throw error;
+        } finally {
+          this.db.exec("PRAGMA legacy_alter_table = OFF;");
+          this.db.exec("PRAGMA foreign_keys = ON;");
+        }
       }
     }
 

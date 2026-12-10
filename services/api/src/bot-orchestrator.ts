@@ -3,7 +3,11 @@ import {
   redactSensitiveDiagnostics,
   type ConnectionInspection,
 } from "@botcamp/agent-adapter";
-import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
+import {
+  API_ERROR_CODES,
+  BotCampApiError,
+  OAR_RUNTIME_CATALOG,
+} from "@botcamp/contracts";
 import {
   CloudLlmAbortedError,
   type CloudLlmChatMessage,
@@ -7660,15 +7664,7 @@ export class BotOrchestrator {
     if (!runner.runnerOnline) {
       return null;
     }
-    const candidates: readonly {
-      readonly family: OarRuntimeFamily;
-      readonly connectorId: string;
-    }[] = [
-      { family: "antigravity", connectorId: "oar-antigravity-local" },
-      { family: "claude", connectorId: "oar-claude-local" },
-      { family: "codex", connectorId: "oar-codex-local" },
-    ];
-    for (const c of candidates) {
+    for (const c of OAR_RUNTIME_CATALOG) {
       const insp = runner.inspections.find(
         (i) => i.connector_id === c.connectorId,
       );

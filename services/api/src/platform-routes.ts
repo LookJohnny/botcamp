@@ -9,6 +9,9 @@ import {
 import {
   API_ERROR_CODES,
   BotCampApiError,
+  OAR_RUNTIME_CATALOG,
+  isOarRuntimeFamily,
+  resolveOarRuntimeCatalogEntry,
   type SyncDeltaBundle,
 } from "@botcamp/contracts";
 import {
@@ -1192,9 +1195,8 @@ function scrubProviderTestError(raw: string, apiKey: string): string {
 }
 
 function loginCommandHintForRuntime(family: OarRuntimeFamily | null): string {
-  if (family === "claude") return "claude auth login";
-  if (family === "codex") return "codex login";
-  return "agy login";
+  if (!family) return "agy login";
+  return resolveOarRuntimeCatalogEntry(family)?.loginCmd ?? "agy login";
 }
 
 async function runCloudProviderConnectivityProbe(params: {
@@ -6474,10 +6476,9 @@ export async function handlePlatformRoute(
       }
     }
     const rawOar = asOptionalString(payload["oar_runtime_family"]);
-    const oarRuntimeFamily: OarRuntimeFamily | null =
-      rawOar === "antigravity" || rawOar === "claude" || rawOar === "codex"
-        ? rawOar
-        : null;
+    const oarRuntimeFamily: OarRuntimeFamily | null = isOarRuntimeFamily(rawOar)
+      ? rawOar
+      : null;
     const cloudProviderId =
       payload["cloud_provider_id"] === null
         ? null
@@ -6499,15 +6500,7 @@ export async function handlePlatformRoute(
         me.actor_id,
       );
       if (runnerOnline) {
-        const candidates: readonly {
-          readonly family: OarRuntimeFamily;
-          readonly connectorId: string;
-        }[] = [
-          { family: "antigravity", connectorId: "oar-antigravity-local" },
-          { family: "claude", connectorId: "oar-claude-local" },
-          { family: "codex", connectorId: "oar-codex-local" },
-        ];
-        for (const c of candidates) {
+        for (const c of OAR_RUNTIME_CATALOG) {
           const insp = inspections.find((i) => i.connector_id === c.connectorId);
           if (insp?.state === "available") {
             liveRunnerAvailableOarFamily = c.family;
@@ -7017,7 +7010,7 @@ export async function handlePlatformRoute(
     const oarRuntimeFamily: OarRuntimeFamily | null | undefined =
       rawOar === null
         ? null
-        : rawOar === "antigravity" || rawOar === "claude" || rawOar === "codex"
+        : isOarRuntimeFamily(rawOar)
           ? rawOar
           : undefined;
     const cloudProviderId =

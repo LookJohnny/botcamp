@@ -4,7 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ConnectionInspection } from "@botcamp/agent-adapter";
-import { ControlledOarAdapter } from "@botcamp/oar-host";
+import {
+  AGENT_CLI_USER_AUTH_ENV_KEYS,
+  ControlledOarAdapter,
+  OAR_RUNTIME_FAMILIES,
+  buildAugmentedHostProbeEnv,
+  clearHostAgentCliEnvCache,
+  probeLocalEnvironment,
+  type ControlledRuntimeProbeSummary,
+} from "@botcamp/oar-host";
 import {
   LocalBotJobWorker,
   RunnerLocalControlPlane,
@@ -106,21 +114,47 @@ export function formatRunnerCliUsage(): string {
   ].join("\n");
 }
 
-function buildProbeEnv(): Readonly<Record<string, string | null>> {
-  const localBin = path.join(os.homedir(), ".local", "bin");
-  const basePath =
-    process.env["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
-  const segments = basePath.split(path.delimiter);
-  const fullPath = segments.includes(localBin)
-    ? basePath
-    : `${localBin}${path.delimiter}${basePath}`;
-  return buildSanitizedOarEnvOverlay({ PATH: fullPath });
+const RUNNER_USER_CLI_ENV_ALLOWLIST: ReadonlySet<string> = new Set<string>([
+  ...AGENT_CLI_USER_AUTH_ENV_KEYS,
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "GEMINI_CLI_HOME",
+  "QWEN_HOME",
+  "QODER_HOME",
+  "DSH_HOME",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+  "KIMI_INSTALL_DIR",
+  "SSH_AUTH_SOCK",
+]);
+
+async function buildProbeEnv(
+  forceShellRefresh = false,
+): Promise<Readonly<Record<string, string | null>>> {
+  if (forceShellRefresh) {
+    clearHostAgentCliEnvCache();
+  }
+  const hostDiscovered = await buildAugmentedHostProbeEnv(undefined, {
+    forceShellRefresh,
+  });
+  return buildSanitizedOarEnvOverlay(
+    hostDiscovered,
+    process.env,
+    RUNNER_USER_CLI_ENV_ALLOWLIST,
+  );
 }
 
 async function probeLocalRuntimes(
   orientDepth: "local" | "account",
-): Promise<readonly ConnectionInspection[]> {
-  const env = buildProbeEnv();
+  options?: { readonly forceShellRefresh?: boolean },
+): Promise<{
+  readonly inspections: readonly ConnectionInspection[];
+  readonly probeEnv: Readonly<Record<string, string | null>>;
+}> {
+  const env = await buildProbeEnv(options?.forceShellRefresh === true);
   const preferredCwd = (process.env["BOTCAMP_RUNNER_WORKSPACES_DIR"] ?? "").trim();
   let cwd = os.tmpdir();
   if (preferredCwd.length > 0) {
@@ -132,28 +166,65 @@ async function probeLocalRuntimes(
       cwd = os.tmpdir();
     }
   }
-  const adapters = [
-    new ControlledOarAdapter({
-      runtimeFamily: "codex",
-      orientDepth,
-      launchConfig: { cwd, nativePermissions: "inherit", env },
-    }),
-    new ControlledOarAdapter({
-      runtimeFamily: "claude",
-      orientDepth,
-      launchConfig: { cwd, claudePermissionMode: "plan", env },
-    }),
-    new ControlledOarAdapter({
-      runtimeFamily: "antigravity",
-      orientDepth,
-      launchConfig: { cwd, env },
-    }),
-  ];
 
-  const inspections = await Promise.all(
-    adapters.map((adapter) => adapter.inspectConnection()),
+  // Batch-orient all 18 mainstream Agent CLIs concurrently in one bounded OAR pass!
+  const batchedSnapshot = await probeLocalEnvironment({
+    runtimes: OAR_RUNTIME_FAMILIES,
+    depth: orientDepth,
+    env,
+    timeoutMs: 12_000,
+  });
+  const summaryById = new Map<string, ControlledRuntimeProbeSummary>(
+    batchedSnapshot.runtimes.map((entry) => [entry.id, entry]),
   );
-  return Object.freeze(inspections);
+
+  const adapters = OAR_RUNTIME_FAMILIES.map(
+    (family) =>
+      new ControlledOarAdapter({
+        runtimeFamily: family,
+        orientDepth,
+        probeRuntime: async () => summaryById.get(family) ?? null,
+        launchConfig: {
+          cwd,
+          ...(family === "codex" ? { nativePermissions: "inherit" as const } : {}),
+          ...(family === "claude" ? { claudePermissionMode: "plan" as const } : {}),
+          env,
+        },
+      }),
+  );
+
+  // Also apply supplemental credential-store/env checks at `account` depth
+  const rawInspections = await Promise.all(
+    adapters.map(async (adapter, idx) => {
+      const family = OAR_RUNTIME_FAMILIES[idx] ?? "codex";
+      const conn = await adapter.inspectConnection();
+      if (
+        orientDepth === "account" &&
+        conn.runtime_installed &&
+        !conn.authenticated &&
+        conn.state === "needs_login"
+      ) {
+        const { evaluateSupplementalRuntimeAuth } = await import(
+          "@botcamp/oar-host"
+        );
+        const supp = evaluateSupplementalRuntimeAuth(family, env);
+        if (supp.authenticated) {
+          return Object.freeze({
+            ...conn,
+            state: "available" as const,
+            authenticated: true,
+            model_ready: true,
+          });
+        }
+      }
+      return conn;
+    }),
+  );
+
+  return {
+    inspections: Object.freeze(rawInspections),
+    probeEnv: env,
+  };
 }
 
 export interface SavedRunnerPairRecord {
@@ -649,7 +720,7 @@ async function main(): Promise<void> {
 
   const { apiUrl, deviceId, deviceCredential } = startupConfig;
   const orientDepth: "local" | "account" =
-    process.env["BOTCAMP_OAR_ORIENT_DEPTH"] === "account" ? "account" : "local";
+    process.env["BOTCAMP_OAR_ORIENT_DEPTH"] === "local" ? "local" : "account";
   const heartbeatIntervalMs = parsePositiveInt(
     process.env["BOTCAMP_RUNNER_HEARTBEAT_MS"],
     DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -683,9 +754,11 @@ async function main(): Promise<void> {
   });
 
   const confirmedReadyConnectors = new Set<string>();
+  const initialProbe = await probeLocalRuntimes(orientDepth);
+  let latestProbeEnv = initialProbe.probeEnv;
   let latestInspections: readonly ConnectionInspection[] =
     mergeRuntimeInspectionsWithConfirmedAuth(
-      await probeLocalRuntimes(orientDepth),
+      initialProbe.inspections,
       confirmedReadyConnectors,
     );
 
@@ -728,10 +801,14 @@ async function main(): Promise<void> {
     }
     if (directive === "reprobe") {
       try {
-        const deepInspections = await probeLocalRuntimes("account");
+        const deepProbe = await probeLocalRuntimes("account", {
+          forceShellRefresh: true,
+        });
         if (!shuttingDown) {
+          latestProbeEnv = deepProbe.probeEnv;
+          botJobWorkerRef?.updateExecutionEnv(deepProbe.probeEnv);
           latestInspections = mergeRuntimeInspectionsWithConfirmedAuth(
-            deepInspections,
+            deepProbe.inspections,
             confirmedReadyConnectors,
           );
         }
@@ -755,9 +832,26 @@ async function main(): Promise<void> {
     }
     if (reprobe && !status.paused_locally) {
       try {
-        const freshInspections = await probeLocalRuntimes(orientDepth);
+        // Periodic heartbeat probes at lightweight `"local"` depth while `mergeRuntimeInspectionsWithConfirmedAuth`
+        // preserves `available` for already-verified runtimes and drops any uninstalled runtime immediately!
+        const freshProbe = await probeLocalRuntimes("local");
+        latestProbeEnv = freshProbe.probeEnv;
+        botJobWorkerRef?.updateExecutionEnv(freshProbe.probeEnv);
+        // If a brand-new CLI binary just appeared (`needs_login` and not yet checked at account depth),
+        // upgrade with a targeted `account` check!
+        const prevInstalled = new Set(
+          latestInspections
+            .filter((i) => i.runtime_installed)
+            .map((i) => i.connector_id),
+        );
+        const sawNewlyInstalled = freshProbe.inspections.some(
+          (i) => i.runtime_installed && !prevInstalled.has(i.connector_id),
+        );
+        const effectiveFresh = sawNewlyInstalled
+          ? (await probeLocalRuntimes("account")).inspections
+          : freshProbe.inspections;
         latestInspections = mergeRuntimeInspectionsWithConfirmedAuth(
-          freshInspections,
+          effectiveFresh,
           confirmedReadyConnectors,
         );
       } catch {
@@ -822,7 +916,8 @@ async function main(): Promise<void> {
     pollIntervalMs: jobPollIntervalMs,
     defaultSourceProjectDir,
     ...(allowedSourceRoots.length > 0 ? { allowedSourceRoots } : {}),
-    env: buildProbeEnv(),
+    env: latestProbeEnv,
+    envAllowlist: RUNNER_USER_CLI_ENV_ALLOWLIST,
     isPaused: () => {
       const st = controlPlane.getStatusSnapshot();
       return st.paused_locally || st.connection_state === "disconnected";
@@ -874,17 +969,19 @@ async function main(): Promise<void> {
   });
   botJobWorker.start();
 
-  // Keep boot instant with `local` probe, then run one non-blocking `account`-depth
+  // If `BOTCAMP_OAR_ORIENT_DEPTH=local` was explicitly set, run one non-blocking `account`-depth
   // refresh in the background so already-logged-in native CLIs upgrade to `available`.
   if (orientDepth === "local") {
     void (async () => {
       try {
-        const deepInspections = await probeLocalRuntimes("account");
+        const deepProbe = await probeLocalRuntimes("account");
         if (shuttingDown) {
           return;
         }
+        latestProbeEnv = deepProbe.probeEnv;
+        botJobWorker.updateExecutionEnv(deepProbe.probeEnv);
         latestInspections = mergeRuntimeInspectionsWithConfirmedAuth(
-          deepInspections,
+          deepProbe.inspections,
           confirmedReadyConnectors,
         );
         await sendHeartbeatOnce(false);

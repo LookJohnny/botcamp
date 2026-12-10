@@ -6,12 +6,20 @@ import path from "node:path";
 import {
   API_ERROR_CODES,
   BotCampApiError,
+  OAR_RUNTIME_CATALOG,
+  OAR_RUNTIME_FAMILIES,
+  connectorIdForOarFamily,
   definePackageBoundary,
+  isOarRuntimeFamily,
+  parseOarFamilyFromConnectorId,
+  resolveOarRuntimeCatalogEntry,
   validatePermissionProfileForConnector,
   type CapabilityDeclaration,
   type CapabilityKey,
   type ConnectorCapabilityManifest,
   type ExecutionPermissionProfile,
+  type OarRuntimeCatalogEntry,
+  type OarRuntimeFamily,
 } from "@botcamp/contracts";
 import {
   assertAdapterCapability,
@@ -46,6 +54,37 @@ import {
   assertSafeOarLaunchConfig,
   type ControlledOarLaunchConfig,
 } from "./permission-guard.js";
+import {
+  AGENT_CLI_USER_AUTH_ENV_KEYS,
+  buildAugmentedHostProbeEnv,
+  clearHostAgentCliEnvCache,
+  collectKnownHostCliBinDirs,
+  createExtendedMainstreamCliRuntimes,
+  evaluateSupplementalRuntimeAuth,
+  mergeAugmentedCliPath,
+  readCachedUserLoginShellEnv,
+} from "./host-cli-discovery.js";
+
+export {
+  OAR_RUNTIME_CATALOG,
+  OAR_RUNTIME_FAMILIES,
+  connectorIdForOarFamily,
+  isOarRuntimeFamily,
+  parseOarFamilyFromConnectorId,
+  resolveOarRuntimeCatalogEntry,
+  type OarRuntimeCatalogEntry,
+  type OarRuntimeFamily,
+};
+
+export {
+  AGENT_CLI_USER_AUTH_ENV_KEYS,
+  buildAugmentedHostProbeEnv,
+  clearHostAgentCliEnvCache,
+  collectKnownHostCliBinDirs,
+  evaluateSupplementalRuntimeAuth,
+  mergeAugmentedCliPath,
+  readCachedUserLoginShellEnv,
+};
 
 export {
   FORBIDDEN_PERMISSION_BYPASS_LITERALS,
@@ -104,7 +143,12 @@ export type ControlledAuthSkippedReason =
   | "logged_out"
   | "depth";
 
-export type ControlledOarRuntimeFamily = "codex" | "claude" | "antigravity";
+export type ControlledOarRuntimeFamily = OarRuntimeFamily;
+
+export const botcampRuntimesRegistry = createRuntimeRegistry([
+  ...defaultRuntimes.list(),
+  ...createExtendedMainstreamCliRuntimes(),
+]);
 
 export type OrientationProbeInput<T> =
   | {
@@ -168,6 +212,7 @@ export interface ControlledLocalOrientOptions {
   readonly depth?: "local" | "account" | "models";
   readonly env?: Readonly<Record<string, string | null>>;
   readonly timeoutMs?: number;
+  readonly forceShellRefresh?: boolean;
 }
 
 export interface ControlledScriptedSmokeInput {
@@ -324,16 +369,19 @@ export function projectOrientation(
 export async function probeLocalEnvironment(
   options?: ControlledLocalOrientOptions,
 ): Promise<ControlledOrientationSnapshot> {
+  const effectiveEnv = await buildAugmentedHostProbeEnv(options?.env, {
+    forceShellRefresh: options?.forceShellRefresh === true,
+  });
   const orientOptions: OrientOptions = {
     depth: options?.depth ?? "local",
     ...(options?.runtimes ? { runtimes: options.runtimes } : {}),
-    ...(options?.env ? { env: options.env } : {}),
+    env: effectiveEnv,
     ...(options?.timeoutMs !== undefined
       ? { timeoutMs: options.timeoutMs }
       : {}),
   };
 
-  const orientation = await orient(defaultRuntimes, orientOptions);
+  const orientation = await orient(botcampRuntimesRegistry, orientOptions);
   return projectOrientation(orientation);
 }
 
@@ -1030,12 +1078,12 @@ export async function runLiveOarTurn(
 
   const runtime =
     input.customRuntime ??
-    defaultRuntimes.list().find((entry) => entry.id === input.runtimeFamily);
+    botcampRuntimesRegistry.list().find((entry) => entry.id === input.runtimeFamily);
   if (!runtime) {
     throw new BotCampApiError(
       API_ERROR_CODES.CONNECTOR_NOT_VERIFIED,
       409,
-      `OAR runtime "${input.runtimeFamily}" is not registered in defaultRuntimes.`,
+      `OAR runtime "${input.runtimeFamily}" is not registered in botcampRuntimesRegistry.`,
     );
   }
 
@@ -1138,11 +1186,13 @@ export async function runLiveOarTurn(
   let unsubscribeRawEvents: (() => void) | null = null;
 
   try {
+    const augmentedTurnEnv =
+      input.customRuntime === undefined
+        ? await buildAugmentedHostProbeEnv(effectiveLaunchConfig.env)
+        : effectiveLaunchConfig.env;
     const installationPromise = runtime.installation
       ? runtime.installation(
-          effectiveLaunchConfig.env
-            ? { env: effectiveLaunchConfig.env }
-            : undefined,
+          augmentedTurnEnv !== undefined ? { env: augmentedTurnEnv } : undefined,
         )
       : Promise.resolve(undefined);
     void installationPromise.catch(() => undefined);
@@ -1191,8 +1241,8 @@ export async function runLiveOarTurn(
     let effectiveSessionEnv: Record<string, string | null> | undefined;
     if (!refusedEnv) {
       const merged: Record<string, string | null> = {};
-      if (effectiveLaunchConfig.env) {
-        for (const [key, value] of Object.entries(effectiveLaunchConfig.env)) {
+      if (augmentedTurnEnv) {
+        for (const [key, value] of Object.entries(augmentedTurnEnv)) {
           merged[key] = value;
         }
       }
@@ -1534,19 +1584,12 @@ export class ControlledOarAdapter implements AgentAdapter {
         limitations,
       });
 
-    const displayName =
-      this.runtimeFamily === "codex"
-        ? "Codex (Local Controlled Host)"
-        : this.runtimeFamily === "claude"
-          ? "Claude Code (Local Controlled Host)"
-          : "Antigravity (Local Controlled Host)";
+    const catalogEntry = resolveOarRuntimeCatalogEntry(this.runtimeFamily);
+    const displayName = catalogEntry
+      ? `${catalogEntry.shortName} (Local Controlled Host)`
+      : `${this.runtimeFamily} (Local Controlled Host)`;
 
-    const vendor =
-      this.runtimeFamily === "codex"
-        ? "OpenAI"
-        : this.runtimeFamily === "claude"
-          ? "Anthropic"
-          : "Google";
+    const vendor = catalogEntry?.vendor ?? "Community";
 
     const userQuestionLimitations =
       this.runtimeFamily === "claude"
@@ -1602,20 +1645,37 @@ export class ControlledOarAdapter implements AgentAdapter {
   }
 
   async inspectConnection(): Promise<ConnectionInspection> {
+    const effectiveProbeEnv = this.probeRuntimeFn
+      ? this.baseLaunchConfig.env
+      : await buildAugmentedHostProbeEnv(this.baseLaunchConfig.env);
     const probe = this.probeRuntimeFn
       ? await this.probeRuntimeFn()
       : (
           await probeLocalEnvironment({
             runtimes: [this.runtimeFamily],
             depth: this.orientDepth,
-            ...(this.baseLaunchConfig.env
-              ? { env: this.baseLaunchConfig.env }
-              : {}),
+            ...(effectiveProbeEnv ? { env: effectiveProbeEnv } : {}),
             timeoutMs: 10_000,
           })
         ).runtimes.find((entry) => entry.id === this.runtimeFamily) ?? null;
 
     const osEnforced = this.baseLaunchConfig.osSandboxEnforced === true;
+
+    let isAuthenticated = probe?.authenticated === true;
+    if (
+      !this.probeRuntimeFn &&
+      probe?.installed === true &&
+      !isAuthenticated &&
+      this.orientDepth === "account"
+    ) {
+      const supplemental = evaluateSupplementalRuntimeAuth(
+        this.runtimeFamily,
+        effectiveProbeEnv,
+      );
+      if (supplemental.authenticated) {
+        isAuthenticated = true;
+      }
+    }
 
     let state: ConnectionInspection["state"];
     let runtimeInstalled: boolean;
@@ -1630,7 +1690,7 @@ export class ControlledOarAdapter implements AgentAdapter {
       runtimeInstalled = false;
       authenticated = false;
       modelReady = false;
-    } else if (!probe.authenticated) {
+    } else if (!isAuthenticated) {
       state = "needs_login";
       runtimeInstalled = true;
       authenticated = false;
