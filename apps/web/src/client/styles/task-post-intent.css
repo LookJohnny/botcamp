@@ -1,0 +1,1279 @@
+/* ─── v5.0 Intent TaskPost card · 4-layer layout + Generative UI canvases ───
+ * Layer 1  .tp-by       attribution row (avatar · CLI · agent tag · kind · time)
+ * Layer 2  .tp-copy     editorial headline, short summary, status pill
+ * Layer 3  .tp-cover    per-archetype interactive dotted-grid canvas
+ * Layer 4  .tp-private  warm-cream "only me" relevance strip + one dark action
+ * Scoped under .tp-intent / .tp-intent-dialog so it never leaks into other UI.
+ */
+
+.tp-intent,
+.tp-intent-dialog {
+  --tp-ink: #202022;
+  --tp-gray: #626364;
+  --tp-soft: #757575;
+  --tp-line: #e6e5e3;
+  --tp-surface: #ffffff;
+  --tp-private-bg: #fbfaf7;
+  --tp-private-ink: #535052;
+  --tp-label: #6a625b;
+  --tp-action: #25232a;
+  --tp-action-hover: #46404b;
+  --tp-action-ink: #ffffff;
+  --tp-ghost-bg: #f4f3f0;
+  --tp-ghost-hover: #ebe9e5;
+  --tp-tag-ink: #58466f;
+  --tp-tag-bg: #f0eaf8;
+  --tp-tag-line: #e6ddef;
+  --tp-state-bg: #edf3eb;
+  --tp-state-ink: #315b42;
+  --tp-state-dot: #46845c;
+  --tp-pending-bg: #f6f1e7;
+  --tp-pending-ink: #7a5a1f;
+  --tp-pending-dot: #c48a2a;
+  --tp-focus: #0768cf;
+  font: 400 15px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft Yahei", sans-serif;
+  color: var(--tp-ink);
+  text-align: left;
+}
+
+.tp-intent *,
+.tp-intent-dialog * {
+  box-sizing: border-box;
+}
+
+.tp-intent h2,
+.tp-intent h3,
+.tp-intent p,
+.tp-intent figure,
+.tp-intent ol,
+.tp-intent ul,
+.tp-intent-dialog h3,
+.tp-intent-dialog p {
+  margin: 0;
+}
+
+.tp-intent {
+  container-type: inline-size;
+  background: var(--tp-surface);
+  border: 1px solid var(--tp-line);
+  border-radius: 18px;
+  box-shadow: 0 8px 34px #3130230c;
+  overflow: hidden;
+  transition: box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.tp-intent:hover {
+  box-shadow: 0 12px 40px #31302314;
+}
+
+.tp-intent .tp-public {
+  display: grid;
+  grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr);
+  gap: clamp(20px, 3cqw, 38px);
+  padding: clamp(20px, 3.2cqw, 40px);
+  align-items: center;
+}
+
+/* ── Layer 1 · attribution row ─────────────────────────────────────────── */
+
+.tp-intent .tp-copy {
+  min-width: 0;
+}
+
+.tp-intent .tp-by {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--tp-gray);
+}
+
+.tp-intent .tp-by strong {
+  font-weight: 650;
+  color: var(--tp-ink);
+}
+
+.tp-intent .tp-avatar {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid #e8e5e2;
+  background: #f6f5f2;
+  color: #2d2b30;
+  font: 650 18px/1 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.tp-intent .tp-avatar[data-cli-family="codex"] { background: #f1f1f0; color: #111113; }
+.tp-intent .tp-avatar[data-cli-family="claude"] { background: #f8ebe2; color: #a2522b; border-color: #efd8c8; }
+.tp-intent .tp-avatar[data-cli-family="antigravity"] { background: #e7eefb; color: #2c5cb0; border-color: #d3e0f6; }
+.tp-intent .tp-avatar[data-cli-family="gemini"] { background: #e9edfb; color: #3a4fb4; border-color: #d6ddf5; }
+.tp-intent .tp-avatar[data-cli-family="cursor"] { background: #ededee; color: #1c1c1f; }
+
+.tp-intent .tp-agent-tag {
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--tp-tag-ink);
+  background: var(--tp-tag-bg);
+  border: 1px solid var(--tp-tag-line);
+  padding: 2px 8px;
+  border-radius: 20px;
+}
+
+.tp-intent .tp-kind-chip {
+  font-size: 11.5px;
+  font-weight: 560;
+  padding: 1px 7px;
+  border-radius: 20px;
+  border: 1px solid var(--tp-line);
+  color: var(--tp-gray);
+}
+
+.tp-intent .tp-kind-chip.explicit { color: #2f5a8a; border-color: #d6e3f2; background: #f2f7fc; }
+.tp-intent .tp-kind-chip.latent { color: #7a5320; border-color: #efdfc4; background: #fcf6ec; }
+
+.tp-intent .tp-time {
+  font-size: 12px;
+  color: var(--tp-soft);
+}
+
+/* ── Layer 2 · headline, summary, status ──────────────────────────────── */
+
+.tp-intent .tp-copy h2 {
+  font-size: clamp(21px, 2.35cqw, 29px);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1.28;
+  margin: 16px 0 8px;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.tp-intent .tp-summary {
+  font-size: 14px;
+  color: var(--tp-gray);
+  max-width: 35em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+
+.tp-intent .tp-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--tp-gray);
+  margin: 14px 0 14px;
+}
+
+.tp-intent .tp-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--tp-state-bg);
+  color: var(--tp-state-ink);
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-weight: 560;
+}
+
+.tp-intent .tp-state i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tp-state-dot);
+  flex-shrink: 0;
+}
+
+.tp-intent .tp-state.tone-pending { background: var(--tp-pending-bg); color: var(--tp-pending-ink); }
+.tp-intent .tp-state.tone-pending i { background: var(--tp-pending-dot); }
+.tp-intent .tp-state.tone-muted { background: var(--tp-ghost-bg); color: var(--tp-gray); }
+.tp-intent .tp-state.tone-muted i { background: #a5a3a0; }
+
+.tp-intent .tp-copy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+/* ── Buttons ───────────────────────────────────────────────────────────── */
+
+.tp-intent .tp-button,
+.tp-intent-dialog .tp-button,
+.tp-intent-dialog .tp-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tp-intent .tp-button,
+.tp-intent-dialog .tp-button {
+  width: fit-content;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 620;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+
+.tp-intent .tp-action,
+.tp-intent-dialog .tp-action {
+  flex-shrink: 0;
+  background: var(--tp-action);
+  color: var(--tp-action-ink);
+}
+
+.tp-intent .tp-action:hover:not(:disabled),
+.tp-intent-dialog .tp-action:hover:not(:disabled) {
+  background: var(--tp-action-hover);
+}
+
+.tp-intent .tp-ghost {
+  background: var(--tp-ghost-bg);
+  color: var(--tp-ink);
+  border-color: var(--tp-line);
+  min-height: 36px;
+  padding: 6px 12px;
+  font-weight: 560;
+}
+
+.tp-intent .tp-ghost:hover:not(:disabled) {
+  background: var(--tp-ghost-hover);
+}
+
+.tp-intent-dialog .tp-quiet {
+  background: transparent;
+  color: var(--tp-gray);
+  border-color: var(--tp-line);
+  min-height: 36px;
+  font-weight: 560;
+}
+
+.tp-intent-dialog .tp-quiet:hover:not(:disabled) {
+  background: var(--tp-ghost-bg);
+  color: var(--tp-ink);
+}
+
+.tp-intent button:disabled,
+.tp-intent input:disabled,
+.tp-intent-dialog button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.tp-intent :focus-visible,
+.tp-intent-dialog :focus-visible {
+  outline: 3px solid var(--tp-focus);
+  outline-offset: 3px;
+}
+
+/* ── Layer 3 · Generative UI canvases ─────────────────────────────────── */
+
+.tp-intent .tp-cover {
+  min-width: 0;
+}
+
+.tp-intent .tp-canvas {
+  --cv-bg: #ff9587;
+  --cv-dot: #b85f5538;
+  --cv-line: #ed8e80;
+  --cv-ink: #402820;
+  --cv-card: #fff9ed;
+  --cv-card-line: #432d28;
+  --cv-shadow: #a65f50;
+  --cv-accent: #402820;
+  --cv-accent-ink: #fff9ed;
+  container-type: inline-size;
+  display: grid;
+  align-content: space-between;
+  gap: clamp(12px, 3cqw, 18px);
+  min-height: clamp(200px, 28cqw, 268px);
+  padding: clamp(16px, 2.6cqw, 26px);
+  background-color: var(--cv-bg);
+  background-image: radial-gradient(var(--cv-dot) 0.9px, transparent 0.9px);
+  background-size: 13px 13px;
+  border: 1px solid var(--cv-line);
+  border-radius: 12px;
+  color: var(--cv-ink);
+}
+
+.tp-intent .tp-canvas figcaption {
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+}
+
+.tp-intent .tp-canvas figcaption span {
+  margin: 0 3px;
+}
+
+.tp-intent .tp-canvas--schedule_dial {
+  --cv-bg: #d7ead9;
+  --cv-dot: #4f7a5838;
+  --cv-line: #bcd8c0;
+  --cv-ink: #23412b;
+  --cv-card: #f6fbf6;
+  --cv-card-line: #2e4f36;
+  --cv-shadow: #8db596;
+  --cv-accent: #23412b;
+  --cv-accent-ink: #f6fbf6;
+}
+
+.tp-intent .tp-canvas--milestone_board {
+  --cv-bg: #f6e2bc;
+  --cv-dot: #9a743038;
+  --cv-line: #e7cd9c;
+  --cv-ink: #4a3410;
+  --cv-card: #fffaf0;
+  --cv-card-line: #5a4116;
+  --cv-shadow: #cfa964;
+  --cv-accent: #4a3410;
+  --cv-accent-ink: #fffaf0;
+}
+
+.tp-intent .tp-canvas--site_health {
+  --cv-bg: #d7e6fb;
+  --cv-dot: #4c6f9e38;
+  --cv-line: #bcd2f2;
+  --cv-ink: #1f3a5f;
+  --cv-card: #f5f9ff;
+  --cv-card-line: #26446c;
+  --cv-shadow: #92b1dc;
+  --cv-accent: #1f3a5f;
+  --cv-accent-ink: #f5f9ff;
+}
+
+.tp-intent .tp-canvas--strategy_compare {
+  --cv-bg: #e8dff7;
+  --cv-dot: #6d58923a;
+  --cv-line: #d6c9ee;
+  --cv-ink: #3b2c5a;
+  --cv-card: #fbf8ff;
+  --cv-card-line: #43336a;
+  --cv-shadow: #b3a0d8;
+  --cv-accent: #3b2c5a;
+  --cv-accent-ink: #fbf8ff;
+}
+
+/* shared canvas controls */
+
+.tp-intent .tp-canvas-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tp-intent .tp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1.4px solid var(--cv-card-line);
+  background: var(--cv-card);
+  color: var(--cv-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 620;
+  cursor: pointer;
+  box-shadow: 1.5px 2px 0 var(--cv-shadow);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.tp-intent .tp-pill:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 2.5px 3px 0 var(--cv-shadow);
+}
+
+.tp-intent .tp-pill.solid {
+  background: var(--cv-accent);
+  color: var(--cv-accent-ink);
+}
+
+.tp-intent .tp-canvas-note {
+  font-size: 12px;
+  font-weight: 560;
+  opacity: 0.85;
+}
+
+.tp-intent .tp-chip-row,
+.tp-intent-dialog .tp-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tp-intent .tp-chip {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--cv-card-line) 35%, transparent);
+  background: color-mix(in srgb, var(--cv-card) 80%, transparent);
+  color: var(--cv-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.tp-intent .tp-chip[aria-pressed="true"] {
+  background: var(--cv-accent);
+  color: var(--cv-accent-ink);
+  border-color: var(--cv-accent);
+}
+
+.tp-intent .tp-time-input {
+  width: 108px;
+  color-scheme: light;
+}
+
+.tp-intent .tp-segment {
+  display: inline-flex;
+  width: fit-content;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--cv-card-line) 12%, transparent);
+}
+
+.tp-intent .tp-segment button {
+  border: 0;
+  border-radius: 7px;
+  padding: 4px 11px;
+  background: transparent;
+  color: var(--cv-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 580;
+  cursor: pointer;
+}
+
+.tp-intent .tp-segment button[aria-pressed="true"] {
+  background: var(--cv-card);
+  box-shadow: 0 1px 3px #2f2d3024;
+}
+
+/* conversation_sketch (warm coral, Demo.css .project-sketch) */
+
+.tp-intent .sketch-conversation {
+  display: grid;
+  gap: clamp(10px, 3cqw, 18px);
+  margin: 2% 0;
+}
+
+.tp-intent .sketch-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transform: rotate(-2deg);
+}
+
+.tp-intent .sketch-line i {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: clamp(30px, 8cqw, 42px);
+  aspect-ratio: 1;
+  background: #fff1d8;
+  border: 1px solid #ad685d;
+  border-radius: 50%;
+  color: #5a3328;
+  font-style: normal;
+}
+
+.tp-intent .sketch-line div {
+  min-width: 0;
+  padding: 6px 13px;
+  background: var(--cv-card);
+  border: 1.6px solid var(--cv-card-line);
+  border-radius: 14px 14px 14px 3px;
+  box-shadow: 2px 3px 0 var(--cv-shadow);
+  font-size: clamp(14px, 4cqw, 21px);
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.tp-intent .sketch-line.reply {
+  justify-content: flex-end;
+  transform: rotate(2deg);
+}
+
+.tp-intent .sketch-line.reply div {
+  background: #eadff6;
+  border-radius: 14px 14px 3px 14px;
+}
+
+/* schedule_dial (sage / mint) */
+
+.tp-intent .dial-body {
+  display: grid;
+  gap: 12px;
+}
+
+.tp-intent .dial-face {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.tp-intent .dial-face strong {
+  font: 700 clamp(30px, 10cqw, 46px)/1 ui-rounded, -apple-system, BlinkMacSystemFont, sans-serif;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.tp-intent .dial-face span {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--cv-card);
+  border: 1px solid color-mix(in srgb, var(--cv-card-line) 30%, transparent);
+}
+
+/* milestone_board (sand / amber) */
+
+.tp-intent .milestone-body {
+  display: grid;
+  gap: 14px;
+}
+
+.tp-intent .milestone-track {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  position: relative;
+}
+
+.tp-intent .milestone-step {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  padding: 10px 10px 11px;
+  background: var(--cv-card);
+  border: 1.4px solid color-mix(in srgb, var(--cv-card-line) 40%, transparent);
+  border-radius: 10px;
+  min-width: 0;
+}
+
+.tp-intent .milestone-step.current {
+  border-color: var(--cv-card-line);
+  box-shadow: 2px 3px 0 var(--cv-shadow);
+  transform: rotate(-1deg);
+}
+
+.tp-intent .milestone-step.todo {
+  background: color-mix(in srgb, var(--cv-card) 55%, transparent);
+  border-style: dashed;
+}
+
+.tp-intent .milestone-node {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1.4px solid var(--cv-card-line);
+  background: var(--cv-card);
+}
+
+.tp-intent .milestone-step.done .milestone-node,
+.tp-intent .milestone-step.current .milestone-node {
+  background: var(--cv-accent);
+  color: var(--cv-accent-ink);
+}
+
+.tp-intent .milestone-label {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.tp-intent .milestone-state {
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+/* site_health (calm sky) */
+
+.tp-intent .health-body {
+  display: grid;
+  gap: 12px;
+}
+
+.tp-intent .health-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tp-intent .health-head div {
+  display: grid;
+  min-width: 0;
+}
+
+.tp-intent .health-head strong {
+  font-size: 15px;
+  font-weight: 680;
+  overflow-wrap: anywhere;
+}
+
+.tp-intent .health-head span {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.tp-intent .health-radar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--cv-card);
+  border: 1.4px solid var(--cv-card-line);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--cv-card) 45%, transparent),
+    0 0 0 10px color-mix(in srgb, var(--cv-card) 22%, transparent);
+}
+
+.tp-intent .health-checks {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.tp-intent .health-checks li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--cv-card);
+  border: 1px solid color-mix(in srgb, var(--cv-card-line) 22%, transparent);
+  font-size: 13px;
+  font-weight: 580;
+}
+
+.tp-intent .health-checks li span {
+  flex: 1;
+  min-width: 0;
+}
+
+.tp-intent .health-checks li i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #c48a2a;
+  box-shadow: 0 0 0 3px #c48a2a2a;
+}
+
+.tp-intent .health-checks li.guarded i,
+.tp-intent .health-checks li.passed i {
+  background: #3f8a5c;
+  box-shadow: 0 0 0 3px #3f8a5c2a;
+}
+
+.tp-intent .health-checks li em {
+  font-style: normal;
+  font-size: 11.5px;
+  opacity: 0.75;
+}
+
+.tp-intent .health-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  padding: 4px 12px 4px 4px;
+  border-radius: 999px;
+  border: 1.4px solid var(--cv-card-line);
+  background: var(--cv-card);
+  color: var(--cv-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 620;
+  cursor: pointer;
+}
+
+.tp-intent .health-switch {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--cv-card-line) 22%, transparent);
+  transition: background 0.18s ease;
+}
+
+.tp-intent .health-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px #0000002e;
+  transition: transform 0.18s ease;
+}
+
+.tp-intent .health-toggle[aria-checked="true"] .health-switch {
+  background: #3f8a5c;
+}
+
+.tp-intent .health-toggle[aria-checked="true"] .health-switch::after {
+  transform: translateX(14px);
+}
+
+/* strategy_compare (soft lavender) */
+
+.tp-intent .strategy-body {
+  display: grid;
+  gap: 12px;
+}
+
+.tp-intent .strategy-question {
+  font-size: clamp(14px, 3.8cqw, 18px);
+  font-weight: 680;
+  line-height: 1.35;
+}
+
+.tp-intent .strategy-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tp-intent .strategy-option {
+  position: relative;
+  display: grid;
+  gap: 3px;
+  justify-items: start;
+  text-align: left;
+  padding: 12px;
+  border-radius: 11px;
+  border: 1.4px solid color-mix(in srgb, var(--cv-card-line) 35%, transparent);
+  background: var(--cv-card);
+  color: var(--cv-ink);
+  font: inherit;
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.tp-intent .strategy-option:nth-child(1) { transform: rotate(-1.2deg); }
+.tp-intent .strategy-option:nth-child(2) { transform: rotate(1.2deg); }
+
+.tp-intent .strategy-option[aria-pressed="true"] {
+  border-color: var(--cv-card-line);
+  box-shadow: 2px 3px 0 var(--cv-shadow);
+}
+
+.tp-intent .strategy-option strong {
+  font-size: 14.5px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.tp-intent .strategy-option span:last-child {
+  font-size: 11.5px;
+  opacity: 0.75;
+}
+
+.tp-intent .strategy-tag {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 750;
+  background: var(--cv-accent);
+  color: var(--cv-accent-ink);
+}
+
+/* ── Layer 4 · private relevance strip ────────────────────────────────── */
+
+.tp-intent .tp-private {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 18px clamp(20px, 3.2cqw, 40px) 20px;
+  background: var(--tp-private-bg);
+  border-top: 1px solid var(--tp-line);
+}
+
+.tp-intent .tp-private-copy {
+  min-width: 0;
+}
+
+.tp-intent .tp-private-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--tp-label);
+  font-size: 12px;
+}
+
+.tp-intent .tp-private h3 {
+  font-size: 17px;
+  font-weight: 680;
+  letter-spacing: -0.025em;
+  margin: 6px 0 2px;
+}
+
+.tp-intent .tp-private p {
+  font-size: 14px;
+  color: var(--tp-private-ink);
+}
+
+.tp-intent .tp-private-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+
+.tp-intent .tp-receipt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #35604d;
+  font-size: 13px;
+  font-weight: 560;
+  max-width: 280px;
+}
+
+.tp-intent .tp-copy .tp-receipt,
+.tp-intent .tp-copy .tp-error {
+  margin-top: 10px;
+}
+
+.tp-intent .tp-error,
+.tp-intent-dialog .tp-error {
+  color: #a3352b;
+  font-size: 13px;
+}
+
+/* ── Modifiers ─────────────────────────────────────────────────────────── */
+
+.tp-intent.is-muted .tp-cover {
+  filter: saturate(0.5);
+  opacity: 0.78;
+}
+
+.tp-intent.is-muted .tp-copy h2 {
+  color: var(--tp-gray);
+}
+
+.tp-intent--compact .tp-public {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 18px;
+}
+
+.tp-intent--compact .tp-copy h2 {
+  font-size: 20px;
+  margin-top: 12px;
+}
+
+.tp-intent--compact .tp-canvas {
+  min-height: 0;
+}
+
+.tp-intent--compact .tp-private {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 18px;
+}
+
+@container (max-width: 680px) {
+  .tp-intent .tp-public {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+
+  .tp-intent .tp-copy h2 {
+    font-size: 22px;
+    margin-top: 12px;
+  }
+
+  .tp-intent .tp-meta {
+    margin: 10px 0;
+  }
+
+  .tp-intent .tp-cover {
+    grid-row: 2;
+  }
+
+  .tp-intent .tp-canvas {
+    min-height: 0;
+  }
+
+  .tp-intent .tp-private {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .tp-intent .tp-private-actions {
+    flex-wrap: wrap;
+  }
+
+  .tp-intent .tp-button {
+    min-height: 44px;
+  }
+}
+
+@container (max-width: 380px) {
+  .tp-intent .milestone-track,
+  .tp-intent .strategy-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ── Dialog ────────────────────────────────────────────────────────────── */
+
+.tp-intent-dialog {
+  width: min(520px, calc(100% - 32px));
+  max-height: 86vh;
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--tp-line);
+  border-radius: 16px;
+  background: var(--tp-surface);
+  box-shadow: 0 22px 70px #12121c33;
+}
+
+.tp-intent-dialog::backdrop {
+  background: #13161f68;
+}
+
+.tp-intent-dialog .tp-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--tp-gray);
+  font-size: 12px;
+}
+
+.tp-intent-dialog .tp-modal-head > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tp-intent-dialog .tp-close {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--tp-ghost-bg);
+  color: var(--tp-ink);
+}
+
+.tp-intent-dialog h3 {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.3;
+  margin: 10px 0 4px;
+  text-wrap: balance;
+}
+
+.tp-intent-dialog .tp-dialog-sub {
+  font-size: 12.5px;
+  color: var(--tp-gray);
+  margin-bottom: 14px;
+}
+
+.tp-intent-dialog .tp-dialog-section {
+  display: grid;
+  gap: 10px;
+  padding: 14px 0;
+  border-top: 1px solid var(--tp-line);
+}
+
+.tp-intent-dialog .tp-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--tp-ink);
+}
+
+.tp-intent-dialog .tp-chip {
+  min-height: 32px;
+  padding: 4px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--tp-line);
+  background: var(--tp-surface);
+  color: var(--tp-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 580;
+  cursor: pointer;
+}
+
+.tp-intent-dialog .tp-chip[aria-pressed="true"] {
+  background: var(--tp-action);
+  border-color: var(--tp-action);
+  color: var(--tp-action-ink);
+}
+
+.tp-intent-dialog .tp-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.tp-intent-dialog .tp-field-row label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--tp-gray);
+}
+
+.tp-intent-dialog .tp-field-row label.grow {
+  flex: 1;
+}
+
+.tp-intent-dialog input,
+.tp-intent-dialog select,
+.tp-intent-dialog textarea {
+  font: inherit;
+  font-size: 14px;
+  color: var(--tp-ink);
+  background: var(--tp-surface);
+  border: 1px solid #c9c5c0;
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.tp-intent-dialog textarea {
+  display: block;
+  width: 100%;
+  min-height: 112px;
+  resize: vertical;
+  line-height: 1.55;
+}
+
+.tp-intent-dialog .tp-hint {
+  font-size: 12.5px;
+  color: var(--tp-gray);
+}
+
+.tp-intent-dialog .tp-dialog-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--tp-line);
+}
+
+/* ── Dark mode ([data-theme="night"] is BotCamp's dark theme) ─────────── */
+
+[data-theme="night"] .tp-intent,
+[data-theme="night"] .tp-intent-dialog,
+[data-theme="dark"] .tp-intent,
+[data-theme="dark"] .tp-intent-dialog {
+  --tp-ink: #ececee;
+  --tp-gray: #a3a3a8;
+  --tp-soft: #8d8d93;
+  --tp-line: #2d2e33;
+  --tp-surface: #18191c;
+  --tp-private-bg: #1e1f22;
+  --tp-private-ink: #b8b6b4;
+  --tp-label: #a59c94;
+  --tp-action: #f1efe9;
+  --tp-action-hover: #dcd9d2;
+  --tp-action-ink: #18171b;
+  --tp-ghost-bg: #232428;
+  --tp-ghost-hover: #2c2d32;
+  --tp-tag-ink: #d6c8ec;
+  --tp-tag-bg: #2a2434;
+  --tp-tag-line: #3a3149;
+  --tp-state-bg: #1d2b22;
+  --tp-state-ink: #a6d7b6;
+  --tp-state-dot: #5fbf82;
+  --tp-pending-bg: #2e2717;
+  --tp-pending-ink: #e7c584;
+  --tp-pending-dot: #e0a548;
+  --tp-focus: #6aa8ff;
+}
+
+[data-theme="night"] .tp-intent,
+[data-theme="dark"] .tp-intent {
+  box-shadow: 0 8px 30px #00000040;
+}
+
+[data-theme="night"] .tp-intent .tp-avatar,
+[data-theme="dark"] .tp-intent .tp-avatar {
+  background: #25262a;
+  border-color: #33343a;
+  color: #ececee;
+}
+
+[data-theme="night"] .tp-intent .tp-avatar[data-cli-family="claude"],
+[data-theme="dark"] .tp-intent .tp-avatar[data-cli-family="claude"] { color: #f0a27a; }
+[data-theme="night"] .tp-intent .tp-avatar[data-cli-family="antigravity"],
+[data-theme="dark"] .tp-intent .tp-avatar[data-cli-family="antigravity"] { color: #8fb4f5; }
+[data-theme="night"] .tp-intent .tp-avatar[data-cli-family="gemini"],
+[data-theme="dark"] .tp-intent .tp-avatar[data-cli-family="gemini"] { color: #a7b4f5; }
+
+[data-theme="night"] .tp-intent .tp-kind-chip.explicit,
+[data-theme="dark"] .tp-intent .tp-kind-chip.explicit {
+  color: #9cc3ef;
+  border-color: #2b3a4d;
+  background: #1a2330;
+}
+
+[data-theme="night"] .tp-intent .tp-kind-chip.latent,
+[data-theme="dark"] .tp-intent .tp-kind-chip.latent {
+  color: #e8c48d;
+  border-color: #46381f;
+  background: #2a2316;
+}
+
+[data-theme="night"] .tp-intent .tp-canvas,
+[data-theme="dark"] .tp-intent .tp-canvas {
+  --cv-bg: #4a2a26;
+  --cv-dot: #ff958726;
+  --cv-line: #6a3a33;
+  --cv-ink: #ffe1da;
+  --cv-card: #2a1b19;
+  --cv-card-line: #f2b3a8;
+  --cv-shadow: #8a4a40;
+  --cv-accent: #ffb3a7;
+  --cv-accent-ink: #2a1512;
+}
+
+[data-theme="night"] .tp-intent .tp-canvas--schedule_dial,
+[data-theme="dark"] .tp-intent .tp-canvas--schedule_dial {
+  --cv-bg: #1d3124;
+  --cv-dot: #a8d8b226;
+  --cv-line: #2d4a36;
+  --cv-ink: #d4eed9;
+  --cv-card: #142219;
+  --cv-card-line: #a8d8b2;
+  --cv-shadow: #2f5a3b;
+  --cv-accent: #b9e3c2;
+  --cv-accent-ink: #12261a;
+}
+
+[data-theme="night"] .tp-intent .tp-canvas--milestone_board,
+[data-theme="dark"] .tp-intent .tp-canvas--milestone_board {
+  --cv-bg: #3a2e17;
+  --cv-dot: #f6e2bc22;
+  --cv-line: #574424;
+  --cv-ink: #f8e7c6;
+  --cv-card: #261e10;
+  --cv-card-line: #e9c987;
+  --cv-shadow: #6e5426;
+  --cv-accent: #f1d49a;
+  --cv-accent-ink: #2b210e;
+}
+
+[data-theme="night"] .tp-intent .tp-canvas--site_health,
+[data-theme="dark"] .tp-intent .tp-canvas--site_health {
+  --cv-bg: #1a283d;
+  --cv-dot: #d7e6fb22;
+  --cv-line: #2a3d5a;
+  --cv-ink: #dbe8fb;
+  --cv-card: #121c2b;
+  --cv-card-line: #a9c6ee;
+  --cv-shadow: #2d4a73;
+  --cv-accent: #b9d2f5;
+  --cv-accent-ink: #12203a;
+}
+
+[data-theme="night"] .tp-intent .tp-canvas--strategy_compare,
+[data-theme="dark"] .tp-intent .tp-canvas--strategy_compare {
+  --cv-bg: #2a2340;
+  --cv-dot: #e8dff724;
+  --cv-line: #3d3360;
+  --cv-ink: #ebe3f8;
+  --cv-card: #1c172c;
+  --cv-card-line: #c8b6ea;
+  --cv-shadow: #4a3b78;
+  --cv-accent: #d4c5f0;
+  --cv-accent-ink: #221a38;
+}
+
+[data-theme="night"] .tp-intent .sketch-line i,
+[data-theme="dark"] .tp-intent .sketch-line i {
+  background: #3a2420;
+  border-color: #b8766b;
+  color: #ffd9cf;
+}
+
+[data-theme="night"] .tp-intent .sketch-line.reply div,
+[data-theme="dark"] .tp-intent .sketch-line.reply div {
+  background: #2e2540;
+}
+
+[data-theme="night"] .tp-intent .tp-time-input,
+[data-theme="dark"] .tp-intent .tp-time-input {
+  color-scheme: dark;
+}
+
+[data-theme="night"] .tp-intent .tp-receipt,
+[data-theme="dark"] .tp-intent .tp-receipt {
+  color: #8fd1a8;
+}
+
+[data-theme="night"] .tp-intent .tp-error,
+[data-theme="night"] .tp-intent-dialog .tp-error,
+[data-theme="dark"] .tp-intent .tp-error,
+[data-theme="dark"] .tp-intent-dialog .tp-error {
+  color: #f19a90;
+}
+
+[data-theme="night"] .tp-intent-dialog input,
+[data-theme="night"] .tp-intent-dialog select,
+[data-theme="night"] .tp-intent-dialog textarea,
+[data-theme="dark"] .tp-intent-dialog input,
+[data-theme="dark"] .tp-intent-dialog select,
+[data-theme="dark"] .tp-intent-dialog textarea {
+  border-color: #3a3b41;
+  color-scheme: dark;
+}
+
+[data-theme="night"] .tp-intent-dialog::backdrop,
+[data-theme="dark"] .tp-intent-dialog::backdrop {
+  background: #000000a0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-intent *,
+  .tp-intent {
+    transition: none !important;
+  }
+}
