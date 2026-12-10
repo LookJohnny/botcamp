@@ -13,6 +13,7 @@ import {
   type ControlledOarRuntimeFamily,
   type OarRuntime,
 } from "@botcamp/oar-host";
+import { executeMemoryPulseJob } from "./cli-memory-executor.js";
 import { isSensitiveSecretFile } from "./data-plane-transfer.js";
 import {
   ManagedWorkspaceEngine,
@@ -33,7 +34,13 @@ export interface RunnerInputFileManifestItem {
 
 export interface ClaimedRunnerBotJob {
   readonly job_id: string;
-  readonly job_kind?: "execute" | "apply_changes" | "rollback_changes";
+  readonly job_kind?:
+    | "execute"
+    | "apply_changes"
+    | "rollback_changes"
+    | "memory_pulse";
+  /** JSON-encoded `CliMemoryPulseJobPayload` for `job_kind: "memory_pulse"`. */
+  readonly memory_pulse_payload_json?: string | null;
   readonly task_id: string | null;
   readonly thread_id: string | null;
   readonly bot_message_id: string | null;
@@ -57,6 +64,7 @@ export interface ClaimedRunnerBotJob {
 }
 
 export interface RunnerArtifactPayload {
+  readonly title?: string;
   readonly filename: string;
   readonly language: string;
   readonly content: string;
@@ -100,6 +108,15 @@ export interface LocalBotJobWorkerOptions {
   readonly onControlDirective?: (
     directive: RunnerControlDirective,
   ) => Promise<void> | void;
+  /**
+   * Persistent `BOTCAMP_MEMORY.md` path override for `memory_pulse` jobs (defaults to
+   * `BOTCAMP_MEMORY_FILE_PATH` or `~/.botcamp/BOTCAMP_MEMORY.md`).
+   */
+  readonly memoryFilePath?: string;
+  /** Home directory used for Agent CLI memory pointer discovery (defaults to `os.homedir()`). */
+  readonly memoryHomeDir?: string;
+  /** Turn timeout for `memory_pulse` jobs (defaults to max(turnTimeoutMs, 300s)). */
+  readonly memoryPulseTurnTimeoutMs?: number;
 }
 
 export function connectorIdForRuntimeFamily(
@@ -202,6 +219,7 @@ export interface BotJobPollOutcome {
 const DEFAULT_POLL_INTERVAL_MS = 800;
 const DEFAULT_TURN_TIMEOUT_MS = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+const DEFAULT_MEMORY_PULSE_TURN_TIMEOUT_MS = 300_000;
 const MAX_UPLOAD_ARTIFACT_TEXT_BYTES = 512 * 1024;
 const SENSITIVE_CONTENT_PROBE_BYTES = 16 * 1024;
 const COMPLETE_RECEIPT_RETRY_BACKOFFS_MS = [100, 250] as const;
@@ -518,6 +536,9 @@ export class LocalBotJobWorker {
   private readonly onControlDirective:
     | ((directive: RunnerControlDirective) => Promise<void> | void)
     | null;
+  private readonly memoryFilePath: string | undefined;
+  private readonly memoryHomeDir: string | undefined;
+  private readonly memoryPulseTurnTimeoutMs: number;
   updateExecutionEnv(nextEnv: Readonly<Record<string, string | null>>): void {
     this.env = nextEnv;
   }
@@ -553,6 +574,11 @@ export class LocalBotJobWorker {
     this.customRuntimes = options.customRuntimes ?? {};
     this.onRuntimeTurnSucceeded = options.onRuntimeTurnSucceeded ?? null;
     this.onControlDirective = options.onControlDirective ?? null;
+    this.memoryFilePath = options.memoryFilePath;
+    this.memoryHomeDir = options.memoryHomeDir;
+    this.memoryPulseTurnTimeoutMs =
+      options.memoryPulseTurnTimeoutMs ??
+      Math.max(this.turnTimeoutMs, DEFAULT_MEMORY_PULSE_TURN_TIMEOUT_MS);
     this.workspaceEngine = new ManagedWorkspaceEngine(this.workspacesBaseDir, {
       allowedSourceRoots: this.allowedSourceRoots,
     });
@@ -1313,6 +1339,123 @@ export class LocalBotJobWorker {
     }
   }
 
+  /**
+   * `memory_pulse` (`BOTCAMP_MEMORY.md`): lets the user's own Agent CLI inspect its native
+   * memories / histories and maintain BotCamp's sovereign living memory file.
+   */
+  private async runMemoryPulseJob(
+    job: ClaimedRunnerBotJob,
+  ): Promise<BotJobPollOutcome> {
+    const abortController = new AbortController();
+    this.activeJobControllers.set(job.job_id, abortController);
+    this.activeJobLeases.set(job.job_id, job.lease_epoch ?? 0);
+    const leasePayload =
+      typeof job.lease_epoch === "number" ? { lease_epoch: job.lease_epoch } : {};
+
+    let stopCheckInFlight = false;
+    const stopWatcher = setInterval(() => {
+      if (abortController.signal.aborted || stopCheckInFlight) {
+        return;
+      }
+      stopCheckInFlight = true;
+      void this.getRunnerControlJson<{
+        readonly stop_requested?: boolean;
+        readonly control_directives?: readonly RunnerControlDirective[];
+      }>(
+        `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/status`,
+        Math.min(this.fetchTimeoutMs, 5_000),
+      )
+        .then((res) => {
+          if (res.ok && res.body?.control_directives?.length) {
+            void this.applyControlDirectives(res.body.control_directives);
+          }
+          if (
+            res.ok &&
+            res.body?.stop_requested === true &&
+            !abortController.signal.aborted
+          ) {
+            abortController.abort();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          stopCheckInFlight = false;
+        });
+    }, 200);
+    stopWatcher.unref();
+
+    const customRuntime = this.customRuntimes[job.oar_runtime_family];
+    try {
+      return await executeMemoryPulseJob(
+        {
+          workspaceEngine: this.workspaceEngine,
+          workspacesBaseDir: this.workspacesBaseDir,
+          turnTimeoutMs: this.memoryPulseTurnTimeoutMs,
+          launchEnv: buildSanitizedOarEnvOverlay(
+            this.env,
+            process.env,
+            this.envAllowlist,
+          ),
+          signal: abortController.signal,
+          ...(customRuntime !== undefined ? { customRuntime } : {}),
+          ...(this.memoryFilePath !== undefined
+            ? { memoryFilePath: this.memoryFilePath }
+            : {}),
+          ...(this.memoryHomeDir !== undefined
+            ? { homeDir: this.memoryHomeDir }
+            : {}),
+          sendProgress: async (summary, partialText) => {
+            try {
+              const res = await this.postRunnerControlJson<{
+                readonly stop_requested?: boolean;
+              }>(
+                `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/progress`,
+                {
+                  summary,
+                  ...(partialText !== undefined ? { partial_text: partialText } : {}),
+                  ...leasePayload,
+                },
+                this.buildJobLeaseHeaders(job, false),
+              );
+              if (res.body?.stop_requested === true && !abortController.signal.aborted) {
+                abortController.abort();
+              }
+            } catch {
+              // Non-fatal progress report failure
+            }
+          },
+          postComplete: (payload) => this.postCompleteReceiptWithRetry(job, payload),
+          postFail: async (errorMessage) => {
+            await this.postRunnerControlJson(
+              `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/fail`,
+              { error_message: errorMessage, ...leasePayload },
+              this.buildJobLeaseHeaders(job, false),
+            );
+          },
+          postStopped: async (partialText) => {
+            await this.postRunnerControlJson(
+              `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/stopped`,
+              {
+                partial_text: partialText,
+                summary: "已手动停止本地记忆脉冲。",
+                ...leasePayload,
+              },
+              this.buildJobLeaseHeaders(job, false),
+            );
+          },
+          ...(this.onRuntimeTurnSucceeded !== null
+            ? { onRuntimeTurnSucceeded: this.onRuntimeTurnSucceeded }
+            : {}),
+        },
+        job,
+      );
+    } finally {
+      clearInterval(stopWatcher);
+      this.activeJobControllers.delete(job.job_id);
+      this.activeJobLeases.delete(job.job_id);
+    }
+  }
+
   private async executeClaimedJob(
     job: ClaimedRunnerBotJob,
   ): Promise<BotJobPollOutcome> {
@@ -1322,6 +1465,9 @@ export class LocalBotJobWorker {
     }
     if (jobKind === "rollback_changes") {
       return this.executeRollbackChangesJob(job);
+    }
+    if (jobKind === "memory_pulse") {
+      return this.runMemoryPulseJob(job);
     }
 
     let keepWorkspaceForReview = false;

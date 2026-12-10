@@ -97,6 +97,15 @@ export {
 
 export type { Runtime as OarRuntime } from "@botiverse/oar";
 
+export {
+  buildCliMemoryMaintenancePrompt,
+  discoverLocalCliMemoryPointers,
+  isSensitiveCliMemoryPathName,
+  type BuildCliMemoryMaintenancePromptParams,
+  type CliMemoryPointer,
+  type DiscoverLocalCliMemoryPointersOptions,
+} from "./cli-memory-probe.js";
+
 export const OAR_HOST_PACKAGE = definePackageBoundary({
   name: "@botcamp/oar-host",
   layer: "package",

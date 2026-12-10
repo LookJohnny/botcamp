@@ -6,6 +6,7 @@ export * from "./v07-core.js";
 export * from "./distribution.js";
 export * from "./cloud-sync.js";
 export * from "./oar-runtimes.js";
+export * from "./cli-memory.js";
 
 export type PackageLayer = "app" | "service" | "package";
 
