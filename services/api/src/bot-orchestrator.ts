@@ -13,6 +13,7 @@ import {
   type CloudLlmChatMessage,
   type CloudLlmDriver,
 } from "./cloud-llm-driver.js";
+import type { CliMemoryService } from "./cli-memory-service.js";
 import type { PlatformEventHub } from "./platform-events.js";
 import {
   buildSimpleUnifiedDiff,
@@ -87,6 +88,7 @@ export interface BotOrchestratorOptions {
   readonly getLiveRunnerStatus: (ownerActorId?: string) => LiveRunnerStatusSnapshot;
   readonly defaultSourceProjectDir?: string | null;
   readonly campActivityTracker?: CampActivityTracker;
+  readonly cliMemoryService?: CliMemoryService;
 }
 
 const GROUP_TRIGGER_COMMANDS = new Set<string>([
@@ -4697,6 +4699,7 @@ export class BotOrchestrator {
   ) => LiveRunnerStatusSnapshot;
   private readonly defaultSourceProjectDir: string | null;
   private readonly campTracker: CampActivityTracker;
+  private readonly cliMemoryService: CliMemoryService | null;
   private readonly inflight = new Set<Promise<void>>();
   private readonly activeStreamsByTask = new Map<string, ActiveCloudStreamEntry>();
   private readonly activeStreamsByMessage = new Map<
@@ -4721,6 +4724,7 @@ export class BotOrchestrator {
     this.defaultSourceProjectDir = options.defaultSourceProjectDir ?? null;
     this.campTracker =
       options.campActivityTracker ?? new CampActivityTracker(options.events);
+    this.cliMemoryService = options.cliMemoryService ?? null;
   }
 
   private getBotCatchphrase(bot: PublicActorView): string {
@@ -5453,6 +5457,22 @@ export class BotOrchestrator {
       );
 
       if (thread.thread_kind === "channel") {
+        return;
+      }
+
+      if (
+        this.cliMemoryService !== null &&
+        !existingTaskId &&
+        this.cliMemoryService.isMemoryCallbackThread(
+          threadId,
+          message.sender.actor_id,
+        )
+      ) {
+        this.cliMemoryService.handleCallbackThreadUserMessage({
+          ownerActorId: message.sender.actor_id,
+          threadId,
+          message,
+        });
         return;
       }
 
@@ -9858,13 +9878,11 @@ export class BotOrchestrator {
     });
   }
 
-  async runDueSchedules(
-    nowMs = Date.now(),
-  ): Promise<readonly BotScheduleTestRunResultView[]> {
+  async runDueSchedulesWithMemoryPulses(nowMs = Date.now()): Promise<{
+    readonly scheduleRuns: readonly BotScheduleTestRunResultView[];
+    readonly memoryPulsesEnqueued: number;
+  }> {
     const claimed = this.store.claimDueBotSchedules(nowMs);
-    if (claimed.length === 0) {
-      return Object.freeze([]);
-    }
     const results: BotScheduleTestRunResultView[] = [];
     for (const entry of claimed) {
       if (entry.kind === "skipped") {
@@ -9877,7 +9895,21 @@ export class BotOrchestrator {
       this.publishScheduleRunEvents(res, "schedule_auto_run");
       results.push(res);
     }
-    return Object.freeze(results);
+    const memoryPulsesEnqueued =
+      this.cliMemoryService !== null
+        ? this.cliMemoryService.tickDueMemoryPulseSchedules(nowMs)
+        : 0;
+    return Object.freeze({
+      scheduleRuns: Object.freeze(results),
+      memoryPulsesEnqueued,
+    });
+  }
+
+  async runDueSchedules(
+    nowMs = Date.now(),
+  ): Promise<readonly BotScheduleTestRunResultView[]> {
+    const res = await this.runDueSchedulesWithMemoryPulses(nowMs);
+    return res.scheduleRuns;
   }
 
   private async executePreparedScheduleRun(
@@ -10043,6 +10075,12 @@ export class BotOrchestrator {
       10,
     );
     const botMemories = this.store.listBotMemoriesForBot(bot.actor_id);
+    const cliMemoryExcerpt =
+      engine === "local_oar" && this.cliMemoryService !== null
+        ? this.cliMemoryService.getMemoryContextExcerptForOwner(
+            schedule.owner_actor_id,
+          )
+        : "";
     const exactLiteral = extractExactLiteralOutputRequest(schedule.instruction);
     const arithmeticResults =
       exactLiteral === null
@@ -10072,6 +10110,13 @@ export class BotOrchestrator {
         .slice(0, 5)
         .map((mem) => `- [${mem.rule_kind}] ${mem.rule_text}`);
       const appendixSections: string[] = [];
+      if (cliMemoryExcerpt.length > 0) {
+        appendixSections.push(
+          "## 已参考的 BOTCAMP_MEMORY.md 记忆上下文",
+          cliMemoryExcerpt,
+          "",
+        );
+      }
       if (recentHighlights.length > 0) {
         appendixSections.push(
           "## 会话最新动态摘录",
@@ -10093,7 +10138,8 @@ export class BotOrchestrator {
 
     const contextChars =
       recentMsgs.reduce((acc, m) => acc + m.body.length, 0) +
-      botMemories.reduce((acc, mem) => acc + mem.rule_text.length, 0);
+      botMemories.reduce((acc, mem) => acc + mem.rule_text.length, 0) +
+      cliMemoryExcerpt.length;
     const dynamicTokens = Math.max(
       1,
       Math.ceil(
