@@ -1695,3 +1695,156 @@ export interface ConfigureCloudUpstreamInput {
   readonly register_if_missing?: boolean;
   readonly display_name?: string;
 }
+
+// ─── v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md) & User-Decided Triggers ─
+
+export type CliIntentKind = "explicit" | "latent";
+
+export type CliIntentPriority = "high" | "medium" | "low";
+
+export type CliIntentStatus =
+  | "new"
+  | "active"
+  | "scheduled"
+  | "completed"
+  | "dismissed";
+
+export type CliMemoryCadenceKind =
+  | "daily"
+  | "weekdays"
+  | "weekly"
+  | "interval"
+  | "cron";
+
+export type CliMemoryPulseMode = "discover" | "feedback";
+
+export type CliMemoryActivePulseStatus =
+  | "idle"
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed";
+
+export type CliMemoryHubTab = "intents" | "schedule" | "memory";
+
+export interface CliDiscoveredIntentView {
+  readonly intent_id: string;
+  readonly kind: CliIntentKind;
+  readonly title: string;
+  readonly summary: string;
+  readonly evidence_note: string;
+  readonly source_cli_family: string;
+  readonly suggested_prompt: string;
+  readonly recommended_cadence: CliMemoryCadenceKind;
+  readonly recommended_run_time_local: string;
+  readonly priority: CliIntentPriority;
+  readonly status: CliIntentStatus;
+  readonly linked_schedule_id: string | null;
+  readonly discovered_at: string;
+  readonly updated_at: string;
+}
+
+export interface CliConnectedRuntimeBotView {
+  readonly bot_actor_id: string;
+  readonly bot_handle: string;
+  readonly display_name: string;
+  readonly oar_runtime_family: OarRuntimeFamily | string;
+  readonly connector_id: string;
+  readonly ready: boolean;
+  readonly state: string;
+  readonly runtime_version?: string | null;
+}
+
+export interface CliMemoryPulseScheduleView {
+  readonly schedule_id: string | null;
+  readonly enabled: boolean;
+  readonly cadence_kind: CliMemoryCadenceKind;
+  readonly run_time_local: string;
+  readonly timezone: string;
+  readonly weekday: number | null;
+  readonly interval_hours: number | null;
+  readonly cron_expr: string | null;
+  readonly preferred_cli_family: string | null;
+  readonly next_run_at: string | null;
+  readonly last_run_at: string | null;
+}
+
+export interface CliMemoryIntentCountsView {
+  readonly total: number;
+  readonly explicit_count: number;
+  readonly latent_count: number;
+  readonly scheduled_count: number;
+}
+
+export interface CliMemoryOverviewResponse {
+  readonly auto_connect_enabled: boolean;
+  readonly bootstrapped: boolean;
+  readonly memory_thread_id: string | null;
+  readonly memory_filename: string;
+  readonly memory_file_path: string;
+  readonly memory_markdown: string;
+  readonly last_pulsed_at: string | null;
+  readonly active_pulse_job_id: string | null;
+  readonly active_pulse_status: CliMemoryActivePulseStatus;
+  readonly connected_clis: readonly CliConnectedRuntimeBotView[];
+  readonly pulse_schedule: CliMemoryPulseScheduleView;
+  readonly intents: readonly CliDiscoveredIntentView[];
+  readonly counts: CliMemoryIntentCountsView;
+}
+
+export interface CliMemoryBootstrapResponse {
+  readonly auto_adopted_bots: readonly (ActorView | CliConnectedRuntimeBotView)[];
+  readonly pulse_enqueued: boolean;
+  readonly job_id: string | null;
+  readonly overview: CliMemoryOverviewResponse;
+}
+
+export interface CliMemoryPulseTriggerInput {
+  readonly mode?: CliMemoryPulseMode;
+  readonly feedback_text?: string;
+  readonly cli_family?: string;
+}
+
+export interface CliMemoryPulseTriggerResponse {
+  readonly job_id: string | null;
+  readonly pulse_status: CliMemoryActivePulseStatus;
+  readonly overview: CliMemoryOverviewResponse;
+}
+
+export interface CliMemorySchedulePatchInput {
+  readonly enabled?: boolean;
+  readonly cadence_kind?: CliMemoryCadenceKind;
+  readonly run_time_local?: string;
+  readonly timezone?: string;
+  readonly weekday?: number | null;
+  readonly interval_hours?: number | null;
+  readonly cron_expr?: string | null;
+  readonly preferred_cli_family?: string | null;
+  readonly auto_connect_enabled?: boolean;
+}
+
+export interface CliIntentPatchInput {
+  readonly status?: CliIntentStatus;
+  readonly title?: string;
+  readonly summary?: string;
+  readonly suggested_prompt?: string;
+  readonly sync_via_cli?: boolean;
+}
+
+export interface CliIntentScheduleInput {
+  readonly cadence_kind: CliMemoryCadenceKind;
+  readonly run_time_local: string;
+  readonly timezone?: string;
+  readonly weekday?: number | null;
+  readonly interval_hours?: number | null;
+  readonly cron_expr?: string | null;
+  readonly cli_family?: string;
+  readonly bot_handle?: string;
+  readonly target_thread_id?: string;
+  readonly enabled?: boolean;
+}
+
+export interface CliBatchIntentScheduleInput extends CliIntentScheduleInput {
+  readonly intent_ids?: readonly string[];
+  readonly kind_filter?: CliIntentKind | "all";
+}

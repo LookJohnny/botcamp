@@ -1,6 +1,7 @@
 import {
   ArrowRight,
   Bookmark,
+  BrainCircuit,
   FileText,
   Globe,
   MessageSquareText,
@@ -183,6 +184,9 @@ export interface FirstRunOnboardingModalProps {
   readonly onOpenSetupWizard: () => void;
   readonly onViewShowcase: () => void;
   readonly onSubmitTask: (params: FirstRunSubmitParams) => Promise<void>;
+  readonly cliMemoryPendingCount?: number | undefined;
+  readonly cliMemoryPulseActive?: boolean | undefined;
+  readonly onOpenCliMemoryHub?: (() => void) | undefined;
 }
 
 function SkeletonLine({ width }: { readonly width: string }) {
@@ -587,6 +591,9 @@ export function FirstRunOnboardingModal({
   onOpenSetupWizard,
   onViewShowcase,
   onSubmitTask,
+  cliMemoryPendingCount = 0,
+  cliMemoryPulseActive = false,
+  onOpenCliMemoryHub,
 }: FirstRunOnboardingModalProps) {
   const [step, setStep] = useState<FirstRunStep>(initialStep);
   const [starterIndex, setStarterIndex] = useState<number | null>(0);
@@ -780,6 +787,23 @@ export function FirstRunOnboardingModal({
                     {readyLocalCount > 0 ? (
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                         <span className="bc-first-run-connected-tag">已连接</span>
+                        {onOpenCliMemoryHub ? (
+                          <button
+                            type="button"
+                            className="bc-btn sm ghost"
+                            data-testid="first-run-open-cli-memory-btn"
+                            onClick={onOpenCliMemoryHub}
+                          >
+                            <BrainCircuit size={13} strokeWidth={1.75} />
+                            <span>
+                              {cliMemoryPulseActive
+                                ? "检索记忆中"
+                                : cliMemoryPendingCount > 0
+                                  ? `记忆与触发 (${String(cliMemoryPendingCount)})`
+                                  : "记忆与触发"}
+                            </span>
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className="bc-btn sm ghost"

@@ -24,6 +24,10 @@ import {
   StudioViewerHandleContext,
 } from "./components/CampMiniPiP.js";
 import { CampSharePosterModal } from "./components/CampSharePosterModal.js";
+import {
+  CliMemoryHubModal,
+  countUnscheduledActionableIntents,
+} from "./components/CliMemoryHubModal.js";
 import { CloudSyncModal } from "./components/CloudSyncModal.js";
 import { ContextSidebar } from "./components/ContextSidebar.js";
 import { DeterministicSetupModal } from "./components/DeterministicSetupModal.js";
@@ -62,6 +66,8 @@ import type {
   CircleDetailView,
   CircleMineralTone,
   CircleSummaryView,
+  CliMemoryHubTab,
+  CliMemoryOverviewResponse,
   CloudSyncStatusView,
   CollabExecutionMode,
   ContentModality,
@@ -457,6 +463,13 @@ export function App() {
   const [runnerStatus, setRunnerStatus] = useState<PlatformRunnerStatus | null>(
     null,
   );
+  const [cliMemoryOverview, setCliMemoryOverview] =
+    useState<CliMemoryOverviewResponse | null>(null);
+  const [cliMemoryModalOpen, setCliMemoryModalOpen] = useState(false);
+  const [cliMemoryModalTab, setCliMemoryModalTab] =
+    useState<CliMemoryHubTab>("intents");
+  const cliMemoryRequestSeqRef = useRef(0);
+  const cliMemoryBootstrappedKeysRef = useRef<Set<string>>(new Set());
   const [campOverview, setCampOverview] = useState<CampOverviewView | null>(
     null,
   );
@@ -597,6 +610,7 @@ export function App() {
     feedRequestSeqRef.current += 1;
     focusedPostRequestSeqRef.current += 1;
     profileRequestSeqRef.current += 1;
+    cliMemoryRequestSeqRef.current += 1;
     feedNextCursorRef.current = { filterKey: "", cursor: null };
     lastSeenServerEpochRef.current = null;
     lastAppliedSseSeqRef.current = 0;
@@ -621,6 +635,8 @@ export function App() {
     setImHomeMode(true);
     setWorkspaceTasks([]);
     setSelectedWorkspaceTaskId(null);
+    setCliMemoryOverview(null);
+    setCliMemoryModalOpen(false);
     setStopRequestedTaskIds(new Set());
     setPreviewVariantByTask({});
     setFeedPosts([]);
@@ -1738,6 +1754,28 @@ export function App() {
     [],
   );
 
+  const refreshCliMemoryOverview = useCallback(
+    async (
+      expectedGen = sessionGenerationRef.current,
+    ): Promise<CliMemoryOverviewResponse | null> => {
+      const reqId = ++cliMemoryRequestSeqRef.current;
+      try {
+        const data = await platformApi.getCliMemoryOverview();
+        if (
+          sessionGenerationRef.current !== expectedGen ||
+          cliMemoryRequestSeqRef.current !== reqId
+        ) {
+          return null;
+        }
+        setCliMemoryOverview(data);
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
   const loadAllForActiveSession = useCallback(
     async (
       expectedGen = sessionGenerationRef.current,
@@ -1776,6 +1814,7 @@ export function App() {
             refreshCampOverview(null, expectedGen),
             refreshAccounts(expectedGen),
             refreshBlocks(expectedGen),
+            refreshCliMemoryOverview(expectedGen),
           ]);
         if (!isEpochValid()) return;
 
@@ -1848,6 +1887,7 @@ export function App() {
       refreshCampOverview,
       refreshAccounts,
       refreshBlocks,
+      refreshCliMemoryOverview,
       refreshMessages,
     ],
   );
@@ -2798,6 +2838,32 @@ export function App() {
           void refreshProfiles(streamGen);
           void refreshAccounts(streamGen);
           void refreshCampOverview(undefined, streamGen);
+          return;
+        }
+
+        if (
+          evt.type === "cli.memory.updated" ||
+          rawEvt.type === "cli.memory.updated"
+        ) {
+          const incomingOverview = payload["overview"] as
+            | CliMemoryOverviewResponse
+            | undefined;
+          if (
+            incomingOverview &&
+            typeof incomingOverview === "object" &&
+            "intents" in incomingOverview
+          ) {
+            setCliMemoryOverview(incomingOverview);
+          } else {
+            void refreshCliMemoryOverview(streamGen);
+          }
+          void refreshThreads(streamGen);
+          void refreshProfiles(streamGen);
+          void refreshWorkspace(streamGen);
+          const activeTid = selectedThreadRef.current;
+          if (activeTid) {
+            void refreshMessages(activeTid, streamGen);
+          }
         }
       };
 
@@ -2946,6 +3012,7 @@ export function App() {
       "onboarding.updated",
       "camp.updated",
       "profile.updated",
+      "cli.memory.updated",
     ];
 
     const scheduleReconnectWithBackoff = (): void => {
@@ -5283,6 +5350,143 @@ export function App() {
     [drawer, threads],
   );
 
+  const isRunnerOnlineForCliMemory = runnerStatus
+    ? runnerStatus.runner_online && !runnerStatus.paused
+    : (aiProviders?.runner_online ?? false);
+
+  // First-run / per-session automatic CLI connect & memory pulse bootstrap when Runner comes online
+  useEffect(() => {
+    if (!sessionToken || !me || !isRunnerOnlineForCliMemory) return undefined;
+    const bootScopeKey = `${apiBaseUrl}::${me.actor_id}`;
+    if (cliMemoryBootstrappedKeysRef.current.has(bootScopeKey)) {
+      return undefined;
+    }
+    cliMemoryBootstrappedKeysRef.current.add(bootScopeKey);
+    const expectedGen = sessionGenerationRef.current;
+    let cancelled = false;
+    void platformApi
+      .bootstrapCliMemory()
+      .then(async (res) => {
+        if (cancelled || sessionGenerationRef.current !== expectedGen) return;
+        setCliMemoryOverview(res.overview);
+        if (
+          res.auto_adopted_bots.length > 0 ||
+          res.pulse_enqueued ||
+          Boolean(res.overview.memory_thread_id)
+        ) {
+          await Promise.all([
+            refreshThreads(expectedGen),
+            refreshProfiles(expectedGen),
+            refreshCampOverview(undefined, expectedGen),
+          ]);
+        }
+      })
+      .catch(() => {
+        cliMemoryBootstrappedKeysRef.current.delete(bootScopeKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    sessionToken,
+    me,
+    isRunnerOnlineForCliMemory,
+    apiBaseUrl,
+    refreshThreads,
+    refreshProfiles,
+    refreshCampOverview,
+  ]);
+
+  const cliMemoryBadgeCount = useMemo(
+    () =>
+      cliMemoryOverview
+        ? countUnscheduledActionableIntents(cliMemoryOverview.intents)
+        : 0,
+    [cliMemoryOverview],
+  );
+
+  const cliMemoryPulseActive =
+    cliMemoryOverview?.active_pulse_status === "queued" ||
+    cliMemoryOverview?.active_pulse_status === "running";
+
+  const handleOpenCliMemoryHub = useCallback(
+    (tab: CliMemoryHubTab = "intents"): void => {
+      setCliMemoryModalTab(tab);
+      setCliMemoryModalOpen(true);
+      void refreshCliMemoryOverview();
+    },
+    [refreshCliMemoryOverview],
+  );
+
+  const handleTriggerCliMemoryPulseQuick = useCallback(async (): Promise<void> => {
+    try {
+      const res =
+        cliMemoryOverview && cliMemoryOverview.bootstrapped
+          ? await platformApi.triggerCliMemoryPulse({ mode: "discover" })
+          : await platformApi.bootstrapCliMemory({ force_pulse: true });
+      setCliMemoryOverview(res.overview);
+      showToast("已唤醒本机 CLI 检索近期记忆与显性/潜在需求，结果将实时传回");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "唤醒本机 CLI 检索失败，请确认设备在线",
+      );
+    }
+  }, [cliMemoryOverview, showToast]);
+
+  const handleOpenCliMemoryThread = useCallback(
+    async (params?: {
+      readonly threadId?: string | null;
+      readonly suggestedPrompt?: string;
+    }): Promise<void> => {
+      let targetThreadId =
+        params?.threadId ??
+        cliMemoryOverview?.memory_thread_id ??
+        threads.find(
+          (t) =>
+            t.title.includes("灵犀记忆") || t.title.includes("CLI 需求脉冲"),
+        )?.thread_id ??
+        null;
+
+      if (!targetThreadId) {
+        try {
+          const bootRes = await platformApi.bootstrapCliMemory();
+          setCliMemoryOverview(bootRes.overview);
+          targetThreadId = bootRes.overview.memory_thread_id;
+          await refreshThreads();
+        } catch (err) {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : "暂未能打开传回消息会话，请先连接本机 CLI",
+          );
+          return;
+        }
+      }
+
+      if (!targetThreadId) {
+        showToast("尚未创建 CLI 记忆传回会话，请先连接本机 CLI");
+        return;
+      }
+
+      handleSelectThread(targetThreadId);
+      await refreshMessages(targetThreadId);
+      const cleanPrompt = params?.suggestedPrompt?.trim() ?? "";
+      if (cleanPrompt.length > 0) {
+        handleChangeDraft(targetThreadId, cleanPrompt);
+        showToast("已打开「灵犀记忆 · CLI 需求脉冲」会话并带入指令，可直接发送与 CLI 互动");
+      }
+    },
+    [
+      cliMemoryOverview?.memory_thread_id,
+      threads,
+      refreshThreads,
+      handleSelectThread,
+      refreshMessages,
+      handleChangeDraft,
+      showToast,
+    ],
+  );
+
   if (bootError) {
     return (
       <div
@@ -5513,6 +5717,10 @@ export function App() {
         minimalistMode={minimalistMode}
         reducedMotionHint={reducedMotionHint}
         onToggleMinimalistMode={handleToggleMinimalistMode}
+        onOpenCliMemoryHub={() => handleOpenCliMemoryHub("intents")}
+        cliMemoryOpen={cliMemoryModalOpen}
+        cliMemoryBadgeCount={cliMemoryBadgeCount}
+        cliMemoryPulseActive={cliMemoryPulseActive}
       />
 
       {/* Pane 2: Dynamic Context Sidebar (hidden on full-screen Camp, Docking Center & unauthenticated login wall) */}
@@ -5893,6 +6101,9 @@ export function App() {
           onOpenSavedMessages={handleOpenSavedMessages}
           previewVariantByTask={previewVariantByTask}
           onPreviewTaskVariant={handlePreviewTaskVariant}
+          cliMemoryOverview={cliMemoryOverview}
+          onOpenCliMemoryHub={handleOpenCliMemoryHub}
+          onTriggerCliMemoryPulse={handleTriggerCliMemoryPulseQuick}
         />
       ) : section === "plaza" ? (
         <PlazaStage
@@ -6524,6 +6735,29 @@ export function App() {
         onOpenSetupWizard={openSetupWizardFresh}
         onViewShowcase={handleFirstRunViewShowcase}
         onSubmitTask={handleFirstRunSubmitTask}
+        cliMemoryPendingCount={cliMemoryBadgeCount}
+        cliMemoryPulseActive={cliMemoryPulseActive}
+        onOpenCliMemoryHub={() => handleOpenCliMemoryHub("intents")}
+      />
+
+      {/* v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md) & User-Decided Trigger Hub */}
+      <CliMemoryHubModal
+        open={cliMemoryModalOpen}
+        initialTab={cliMemoryModalTab}
+        overview={cliMemoryOverview}
+        runnerOnline={runnerOnlineNow}
+        localRuntimes={localRuntimesNow}
+        onClose={() => setCliMemoryModalOpen(false)}
+        onOverviewUpdated={(next) => setCliMemoryOverview(next)}
+        onSchedulesChanged={async () => {
+          await Promise.all([refreshWorkspace(), refreshThreads()]);
+        }}
+        onOpenMemoryThread={handleOpenCliMemoryThread}
+        onOpenSetupWizard={() => {
+          setCliMemoryModalOpen(false);
+          openSetupWizardFresh();
+        }}
+        onToast={(msg) => showToast(msg)}
       />
 
       {/* BC07 Deterministic Skippable Resumable Setup Checklist Modal */}

@@ -34,6 +34,15 @@ import type {
   CircleMineralTone,
   CirclePairingView,
   CircleSummaryView,
+  CliBatchIntentScheduleInput,
+  CliDiscoveredIntentView,
+  CliIntentPatchInput,
+  CliIntentScheduleInput,
+  CliMemoryBootstrapResponse,
+  CliMemoryOverviewResponse,
+  CliMemoryPulseTriggerInput,
+  CliMemoryPulseTriggerResponse,
+  CliMemorySchedulePatchInput,
   CloudLlmProtocol,
   CloudProviderTestResult,
   CloudProviderView,
@@ -1678,6 +1687,88 @@ export const platformApi = {
     return apiRequest("/v1/platform/sync/replicate-now", {
       method: "POST",
       body: {},
+    });
+  },
+
+  // ─── v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md) & Trigger Control ───
+  async getCliMemoryOverview(): Promise<CliMemoryOverviewResponse> {
+    const res = await apiRequest<
+      CliMemoryOverviewResponse | { readonly overview: CliMemoryOverviewResponse }
+    >("/v1/platform/cli-memory/overview");
+    return "overview" in res && res.overview ? res.overview : (res as CliMemoryOverviewResponse);
+  },
+
+  bootstrapCliMemory(params?: {
+    readonly force_pulse?: boolean;
+  }): Promise<CliMemoryBootstrapResponse> {
+    return apiRequest("/v1/platform/cli-memory/bootstrap", {
+      method: "POST",
+      body: params ?? {},
+    });
+  },
+
+  triggerCliMemoryPulse(
+    params?: CliMemoryPulseTriggerInput,
+  ): Promise<CliMemoryPulseTriggerResponse> {
+    return apiRequest("/v1/platform/cli-memory/pulse", {
+      method: "POST",
+      body: params ?? { mode: "discover" },
+    });
+  },
+
+  async updateCliMemorySchedule(
+    patch: CliMemorySchedulePatchInput,
+  ): Promise<{ readonly overview: CliMemoryOverviewResponse }> {
+    const res = await apiRequest<
+      { readonly overview: CliMemoryOverviewResponse } | CliMemoryOverviewResponse
+    >("/v1/platform/cli-memory/schedule", {
+      method: "PATCH",
+      body: patch,
+    });
+    return "overview" in res && res.overview
+      ? { overview: res.overview }
+      : { overview: res as CliMemoryOverviewResponse };
+  },
+
+  updateCliMemoryIntent(
+    intentId: string,
+    patch: CliIntentPatchInput,
+  ): Promise<{
+    readonly intent?: CliDiscoveredIntentView;
+    readonly overview: CliMemoryOverviewResponse;
+  }> {
+    return apiRequest(
+      `/v1/platform/cli-memory/intents/${encodeURIComponent(intentId)}`,
+      {
+        method: "PATCH",
+        body: patch,
+      },
+    );
+  },
+
+  scheduleCliMemoryIntent(
+    intentId: string,
+    input: CliIntentScheduleInput,
+  ): Promise<{
+    readonly schedule?: BotScheduleView;
+    readonly overview: CliMemoryOverviewResponse;
+  }> {
+    return apiRequest(
+      `/v1/platform/cli-memory/intents/${encodeURIComponent(intentId)}/schedule`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  batchScheduleCliMemoryIntents(input: CliBatchIntentScheduleInput): Promise<{
+    readonly schedules?: readonly BotScheduleView[];
+    readonly overview: CliMemoryOverviewResponse;
+  }> {
+    return apiRequest("/v1/platform/cli-memory/intents/batch-schedule", {
+      method: "POST",
+      body: input,
     });
   },
 };
