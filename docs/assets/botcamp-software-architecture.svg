@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="1080" viewBox="0 0 1640 1080" role="img" aria-labelledby="title desc">
+<title id="title">BotCamp 软件架构</title><desc id="desc">组件与连接方向。客户端经 HTTP 访问 API，SSE 返回事件。Runner 主动出站领取任务并回传；云模型由 API 直接调用。参见 services/api、services/worker、apps/runner、deploy 与 desktop/macos。</desc>
+<rect x="0" y="0" width="1640" height="1080" rx="0" fill="#f8f7f2" stroke="none" stroke-width="1"/>
+<rect x="54" y="43" width="9" height="27" rx="3" fill="#136e64" stroke="none" stroke-width="1"/>
+<text x="77" y="65" font-family="Helvetica Neue,Arial,sans-serif" font-size="31" font-weight="600" fill="#122f33" text-anchor="start">BotCamp</text>
+<text x="1586" y="65" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#456166" text-anchor="end">工程视图  /  当前工作区</text>
+<text x="54" y="143" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="59" font-weight="600" fill="#122f33" text-anchor="start">软件架构</text>
+<text x="57" y="189" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#456166" text-anchor="start">同一套协作服务可部署在 Mac、团队服务器或私有网络，Agent 按配置执行。</text>
+<polyline points="54,217 1586,217" fill="none" stroke="#bacbc6" stroke-width="1.5" stroke-linejoin="round"/>
+<rect x="54" y="252" width="323" height="307" rx="17" fill="#ffffff" stroke="#bacbc6" stroke-width="1.5"/>
+<text x="77" y="300" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="32" font-weight="600" fill="#122f33" text-anchor="start">用户端</text>
+<text x="77" y="344" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="22" font-weight="600" fill="#136e64" text-anchor="start">React Web 界面</text>
+<text x="77" y="398" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#122f33" text-anchor="start">浏览器 / 移动 PWA</text>
+<text x="77" y="429" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="20" font-weight="400" fill="#456166" text-anchor="start">打开团队或个人实例</text>
+<text x="77" y="483" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#122f33" text-anchor="start">macOS 桌面应用</text>
+<text x="77" y="514" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="20" font-weight="400" fill="#456166" text-anchor="start">WKWebView 加载同一界面</text>
+<rect x="54" y="628" width="323" height="169" rx="16" fill="#e3f1e9" stroke="none" stroke-width="1"/>
+<text x="77" y="670" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="26" font-weight="600" fill="#136e64" text-anchor="start">可选的上游实例</text>
+<text x="77" y="713" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="22" font-weight="400" fill="#122f33" text-anchor="start">通过 API 同步业务数据</text>
+<text x="77" y="746" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">收藏、助手、圈子、任务等</text>
+<text x="77" y="775" font-family="Helvetica Neue,Arial,sans-serif" font-size="17" font-weight="400" fill="#456166" text-anchor="start">/v1/platform/sync/*</text>
+<rect x="528" y="252" width="550" height="545" rx="17" fill="#ecf3ee" stroke="#a7c4b8" stroke-width="1.5"/>
+<text x="550" y="299" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="32" font-weight="600" fill="#122f33" text-anchor="start">BotCamp 实例</text>
+<rect x="549" y="324" width="508" height="246" rx="13" fill="#ffffff" stroke="#c6d8d0" stroke-width="1.3"/>
+<text x="570" y="367" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="30" font-weight="600" fill="#136e64" text-anchor="start">API 与 Agent 编排</text>
+<text x="570" y="401" font-family="Helvetica Neue,Arial,sans-serif" font-size="18" font-weight="400" fill="#456166" text-anchor="start">services/api</text>
+<circle cx="577" cy="438" r="3.5" fill="#136e64" stroke="none" stroke-width="1"/>
+<text x="593" y="446" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="22" font-weight="400" fill="#122f33" text-anchor="start">会话、筛选、任务、权限与成果版本</text>
+<circle cx="577" cy="476" r="3.5" fill="#136e64" stroke="none" stroke-width="1"/>
+<text x="593" y="484" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="22" font-weight="400" fill="#122f33" text-anchor="start">按助手配置分配本机或模型 API 任务</text>
+<circle cx="577" cy="514" r="3.5" fill="#136e64" stroke="none" stroke-width="1"/>
+<text x="593" y="522" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="22" font-weight="400" fill="#122f33" text-anchor="start">内置规则也可直接处理部分请求</text>
+<polyline points="672,570 672,615" fill="none" stroke="#136e64" stroke-width="2.6" stroke-linejoin="round"/>
+<polygon points="672,615 676.8,605.0 667.2,605.0" fill="#136e64"/>
+<rect x="549" y="615" width="270" height="153" rx="12" fill="#ffffff" stroke="#c6d8d0" stroke-width="1.3"/>
+<text x="566" y="657" font-family="Helvetica Neue,Arial,sans-serif" font-size="27" font-weight="600" fill="#122f33" text-anchor="start">SQLite WAL</text>
+<text x="566" y="699" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">会话、任务、授权与版本</text>
+<text x="566" y="732" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">上传文件随实例保存</text>
+<rect x="834" y="615" width="223" height="153" rx="12" fill="#ffffff" stroke="#c6d8d0" stroke-width="1.3"/>
+<text x="850" y="657" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#122f33" text-anchor="start">后台 Worker</text>
+<text x="850" y="699" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">定期扫描登记的</text>
+<text x="850" y="732" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">过期或撤销暂存项</text>
+<rect x="1220" y="252" width="366" height="288" rx="16" fill="#ffffff" stroke="#c7d5e6" stroke-width="1.5"/>
+<text x="1242" y="298" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="31" font-weight="600" fill="#2a5b8b" text-anchor="start">配对电脑</text>
+<text x="1242" y="341" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#122f33" text-anchor="start">本机 Runner</text>
+<text x="1242" y="378" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="20" font-weight="400" fill="#456166" text-anchor="start">领取任务，在受控工作目录执行</text>
+<polyline points="1257,395 1257,421" fill="none" stroke="#2a5b8b" stroke-width="2.4" stroke-linejoin="round"/>
+<polygon points="1257,421 1260.84,413.0 1253.16,413.0" fill="#2a5b8b"/>
+<text x="1242" y="455" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">OAR 适配本机 Agent CLI</text>
+<text x="1242" y="488" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="20" font-weight="400" fill="#456166" text-anchor="start">例如 Codex、Claude Code</text>
+<text x="1242" y="519" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="400" fill="#456166" text-anchor="start">需要相应工具已安装并可用</text>
+<rect x="1220" y="610" width="366" height="187" rx="16" fill="#ffffff" stroke="#dfcdaf" stroke-width="1.5"/>
+<text x="1242" y="657" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="29" font-weight="600" fill="#91551d" text-anchor="start">模型服务端点</text>
+<text x="1242" y="701" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">OpenAI 兼容 / Anthropic</text>
+<text x="1242" y="739" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="20" font-weight="400" fill="#456166" text-anchor="start">按已配置的模型和凭证调用</text>
+<text x="1242" y="771" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="400" fill="#456166" text-anchor="start">流式结果返回 BotCamp 实例</text>
+<polyline points="377,370 528,370" fill="none" stroke="#136e64" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="528,370 518.0,365.2 518.0,374.8" fill="#136e64"/>
+<text x="452" y="353" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="600" fill="#136e64" text-anchor="middle">HTTP 请求</text>
+<polyline points="528,455 377,455" fill="none" stroke="#136e64" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="377,455 387.0,459.8 387.0,450.2" fill="#136e64"/>
+<text x="452" y="439" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="600" fill="#136e64" text-anchor="middle">SSE 更新</text>
+<polyline points="1220,370 1078,370" fill="none" stroke="#2a5b8b" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="1078,370 1088.0,374.8 1088.0,365.2" fill="#2a5b8b"/>
+<text x="1149" y="351" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="600" fill="#2a5b8b" text-anchor="middle">主动领单</text>
+<polyline points="1220,451 1078,451" fill="none" stroke="#2a5b8b" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="1078,451 1088.0,455.8 1088.0,446.2" fill="#2a5b8b"/>
+<text x="1149" y="434" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="600" fill="#2a5b8b" text-anchor="middle">回传进度</text>
+<text x="1149" y="478" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="400" fill="#2a5b8b" text-anchor="middle">与成果</text>
+<polyline points="1078,515 1149,515 1149,673 1220,673" fill="none" stroke="#91551d" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="1220,673 1210.0,668.2 1210.0,677.8" fill="#91551d"/>
+<text x="1149" y="704" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="600" fill="#91551d" text-anchor="middle">调用模型</text>
+<polyline points="528,685 377,685" fill="none" stroke="#136e64" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="6 4.800000000000001"/>
+<polygon points="377,685 387.0,689.8 387.0,680.2" fill="#136e64"/>
+<text x="452" y="666" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="600" fill="#136e64" text-anchor="middle">增量推送</text>
+<polyline points="377,746 528,746" fill="none" stroke="#136e64" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="6 4.800000000000001"/>
+<polygon points="528,746 518.0,741.2 518.0,750.8" fill="#136e64"/>
+<text x="452" y="731" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="600" fill="#136e64" text-anchor="middle">增量拉取</text>
+<text x="55" y="859" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="28" font-weight="600" fill="#122f33" text-anchor="start">部署方式</text>
+<rect x="54" y="884" width="494" height="111" rx="12" fill="#edf0ec" stroke="none" stroke-width="1"/>
+<text x="73" y="918" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">Mac 本机模式</text>
+<text x="73" y="952" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">桌面应用启动 API、Worker 和 Runner。</text>
+<text x="73" y="980" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">可选配上游实例进行同步。</text>
+<rect x="573" y="884" width="494" height="111" rx="12" fill="#edf0ec" stroke="none" stroke-width="1"/>
+<text x="592" y="918" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">团队服务器</text>
+<text x="592" y="952" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">浏览器或桌面端直连团队 API。</text>
+<text x="592" y="980" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">需要本机工具时，任务交给配对电脑。</text>
+<rect x="1092" y="884" width="494" height="111" rx="12" fill="#edf0ec" stroke="none" stroke-width="1"/>
+<text x="1111" y="918" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">隔离私有部署</text>
+<text x="1111" y="952" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">API 和 Worker 在内网运行。</text>
+<text x="1111" y="980" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">默认关闭公共目录和外部 SaaS 同步。</text>
+<text x="55" y="1043" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="600" fill="#91551d" text-anchor="start">后续规划</text>
+<text x="157" y="1043" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="400" fill="#456166" text-anchor="start">PostgreSQL 多副本部署。WorkBuddy、千问办公、豆包工作的原生连接仍待厂商资格与验证。</text>
+</svg>

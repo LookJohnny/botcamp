@@ -1,6 +1,17 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
-import { BotCampApiGateway, PlatformStore } from "./index.js";
+import { parseArgs } from "node:util";
+import {
+  API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope,
+  type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
+  type V55Action, type V55Home,
+} from "@botcamp/contracts";
+import { collaborationFor } from "./a2a/v55-projects.js";
+import { recoverDesktopMemoryPulse } from "./desktop-memory-recovery.js";
+import { BotCampApiGateway, PlatformStore, type PublicActorView } from "./index.js";
 
 const DEFAULT_PORT = 4020;
 const DEFAULT_HOST = "127.0.0.1";
@@ -126,259 +137,489 @@ function parseStrictPort(
   return parsed;
 }
 
-let parsedCli: ParsedCliArgs;
-try {
-  parsedCli = parseAllCliArgs(process.argv);
-} catch (err) {
-  console.error(
-    JSON.stringify({
-      ok: false,
-      event: "botcamp_cli_invalid_args",
-      error: err instanceof Error ? err.message : String(err),
-    }),
-  );
-  process.exit(1);
+const collabActions = [
+  "save", "remove", "feedback", "invite", "accept", "decline", "withdraw",
+  "message", "grant", "stop", "approve", "revise",
+] satisfies V55Action["kind"][];
+
+function invalidCli(message: string): never {
+  throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, message);
 }
 
-if (parsedCli.help) {
-  console.log(
-    [
-      "BotCamp API Server",
-      "",
-      "Usage: node services/api/dist/cli.js [options]",
-      "",
-      "Options:",
-      "  --help, -h                         Show this help text and exit",
-      "  --backup-dir <dir>                 Create an atomic SQLite + blob backup bundle into <dir> and exit",
-      "  --verify-backup-dir <dir>          Verify backup-manifest.json, SQLite integrity, and blob SHA-256 in <dir> and exit",
-      "",
-      "Environment variables:",
-      `  HOST                               Bind address (default: ${DEFAULT_HOST})`,
-      `  PORT / BOTCAMP_API_PORT            HTTP port (default: ${String(DEFAULT_PORT)})`,
-      "  BOTCAMP_DEPLOYMENT_MODE            saas | private (default: saas)",
-      "  BOTCAMP_PLATFORM_DB_PATH           SQLite path (default: .botcamp-data/platform.sqlite)",
-      "  BOTCAMP_BACKUP_DIR                 Optional root directory for POST /v1/platform/admin/backup",
-      "  BOTCAMP_BACKUP_COOLDOWN_MS         Optional cooldown ms for POST /v1/platform/admin/backup (default: 5000)",
-      "  BOTCAMP_METRICS_TOKEN              Optional Bearer token gating GET /metrics",
-      "  BOTCAMP_DISABLE_DEMO_SEED          true to boot unseeded with fail-closed auth",
-      "  BOTCAMP_ENABLE_DEMO_SEED           true to opt into legacy demo use-case seed (default local boot uses a clean empty workspace)",
-      "  BOTCAMP_BILLING_WEBHOOK_SECRET     HMAC secret for sandbox billing webhooks",
-      "  BOTCAMP_ALLOW_LOOPBACK_LLM_BASE_URL  true to permit loopback cloud LLM URLs",
-      "  BOTCAMP_DEVICE_CREDENTIAL          Optional explicit bootstrap Runner token",
-      "  BOTCAMP_DEVICE_ID                  Optional bootstrap Runner device ID",
-    ].join("\n"),
-  );
-  process.exit(0);
+function jsonObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-const platformDbPath =
-  (process.env["BOTCAMP_PLATFORM_DB_PATH"] ?? "").trim() ||
-  path.resolve(process.cwd(), ".botcamp-data", "platform.sqlite");
+function isLocalGoal(goal: unknown): goal is LocalGoal {
+  return jsonObject(goal) && typeof goal.id === "string" && !!goal.id.trim() &&
+    Array.isArray(goal.modes) && goal.modes.every(mode => ["workshop", "diagnosis", "cofound", "project"].includes(mode)) &&
+    (goal.term === "short" || goal.term === "long" || goal.term === "either") &&
+    ["original", "goal", "offers", "needs", "alias", "availability", "proof"].every(k => typeof goal[k] === "string");
+}
 
-if (parsedCli.backupDir !== null) {
+function shelfChange(input: Record<string, unknown>, projects: V55Home["projects"]): ShelfChange {
+  const { kind, id, peerKey, value, goal } = input;
+  const key = (v: unknown): v is string => typeof v === "string" && !!v.trim();
+  switch (kind) {
+    case "enable":
+      if (typeof value === "boolean") return { kind, value };
+      break;
+    case "bookmark":
+    case "deleteGoal":
+      if (key(id)) return { kind, id };
+      break;
+    case "note":
+      if (key(peerKey) && key(input.alias) && typeof input.reason === "string") {
+        return { kind, peerKey, alias: input.alias, reason: input.reason, restore: input.restore === true };
+      }
+      break;
+    case "mute":
+      if (key(peerKey) && typeof value === "boolean") return { kind, peerKey, value };
+      break;
+    case "seen":
+      if (key(peerKey) && key(input.opportunityId)) return { kind, peerKey, opportunityId: input.opportunityId };
+      break;
+    case "forget":
+      if (key(peerKey)) return { kind, peerKey };
+      break;
+    case "goal":
+      if (isLocalGoal(goal)) {
+        const { id, original, goal: text, offers, needs, modes, term, alias, availability, proof } = goal;
+        return {
+          kind, goal: { id, original, goal: text, offers, needs, modes, term, alias, availability, proof },
+          ...(key(input.replaceId) ? { replaceId: input.replaceId } : {}),
+        };
+      }
+      break;
+    case "history":
+      // Only use projects fetched for this authenticated account.
+      return { kind, projects };
+  }
+  invalidCli("Invalid shelf change. See collab --help.");
+}
+
+function localShelf(file: string, scope: string, change?: ShelfChange): PrivateShelf {
+  let current = emptyShelf();
+  if (fs.existsSync(file)) {
+    const stored: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!jsonObject(stored) || stored.scope !== scope) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403,
+        "This shelf does not belong to the selected account and server.");
+    }
+    if (typeof stored.enabled !== "boolean" || typeof stored.since !== "number" || !Number.isFinite(stored.since) ||
+        !Array.isArray(stored.goals) || !stored.goals.every(isLocalGoal) ||
+        !Array.isArray(stored.notes) || !Array.isArray(stored.forgotten) || !Array.isArray(stored.bookmarks)) {
+      invalidCli("Invalid PrivateShelf file.");
+    }
+    const { enabled, since, goals, notes, forgotten, bookmarks } = stored;
+    current = { enabled, since, goals, notes, forgotten, bookmarks };
+  }
+  if (!change) return current;
+  const next = changeShelf(current, change);
+  const tmp = file + "." + randomUUID();
   try {
-    const manifest = PlatformStore.backupExistingDbFileToDir(
-      platformDbPath,
-      parsedCli.backupDir,
-    );
-    console.log(
-      JSON.stringify({
-        ok: true,
-        event: "botcamp_backup_completed",
-        backup_dir: manifest.bundle_dir,
-        manifest,
-      }),
-    );
-    process.exit(0);
+    fs.writeFileSync(tmp, JSON.stringify({ scope, ...next }) + "\n", { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return next;
+}
+
+async function collabCommand(args: readonly string[]) {
+  if (args[0] === "--help" || args[0] === "-h") return {
+    usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL>) --token <human session> [--json <object>]",
+    actions: ["home", ...collabActions, "shelf"],
+    input: "Use the V55Action fields for the chosen command. home accepts cursor or projectId. BOTCAMP_SESSION_TOKEN can replace --token.",
+    shelf: "Use --shelf-file <private JSON file> per account. Omit --json to read, or supply a ShelfChange. history uses your visible projects.",
+    examples: [
+      'collab home --db-path platform.sqlite',
+      'collab message --api-url http://127.0.0.1:4020 --json \'{"projectId":"…","text":"@青禾 @海星 请写活动手册"}\'',
+      'collab shelf --db-path platform.sqlite --shelf-file notes.json --json \'{"kind":"enable","value":true}\'',
+    ],
+  };
+  const [action, ...flags] = args;
+  const { values } = parseArgs({ args: flags, options: {
+    "api-url": { type: "string" }, "db-path": { type: "string" }, token: { type: "string" },
+    json: { type: "string" }, "shelf-file": { type: "string" },
+  } });
+  const dbPath = values["db-path"]?.trim();
+  const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
+  const file = values["shelf-file"]?.trim();
+  const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
+  if (!action || !["home", "shelf", ...collabActions].includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!!apiUrl === !!dbPath) invalidCli("Choose exactly one of --api-url and --db-path.");
+  if (apiUrl) {
+    const url = new URL(apiUrl);
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      invalidCli("Expected an HTTP(S) API base URL without credentials, query or fragment.");
+    }
+  }
+  if ((action === "shelf") !== !!file) invalidCli("Specify --shelf-file only for the shelf command.");
+  if (!token) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "A human session token is required.");
+  const input: unknown = JSON.parse(values.json ?? "{}");
+  if (!jsonObject(input)) invalidCli("--json must contain an object.");
+  if (action !== "shelf" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
+  if (action === "home" && input.cursor !== undefined && typeof input.cursor !== "string") invalidCli("Invalid cursor.");
+  const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
+  const body = action === "home" || action === "shelf" ? undefined : { ...input, kind: action };
+
+  async function request(route: string, payload?: Record<string, unknown>) {
+    let response: Response;
+    let result: unknown;
+    try {
+      response = await fetch(apiUrl + route, {
+        method: payload ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(30_000),
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+      });
+      result = await response.json();
+    } catch {
+      throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
+        payload ? "Check collab home before repeating this action." : "Unable to read the collaboration API.", !payload);
+    }
+    if (!response.ok) {
+      const error = (result as Partial<ApiErrorEnvelope>)?.error;
+      throw new BotCampApiError(error?.code ?? API_ERROR_CODES.VALIDATION_FAILED, response.status,
+        error?.message ?? "Collaboration request failed.", error?.retryable);
+    }
+    return result;
+  }
+
+  const local = dbPath ? new PlatformStore({ dbPath: fs.realpathSync(dbPath), autoSeed: false }) : null;
+  try {
+    // No dev impersonation or caller-provided actor IDs on either path.
+    const actor = local ? local.resolveActorBySessionToken(token)
+      : file ? (await request("/v1/platform/auth/me") as { actor: PublicActorView }).actor : null;
+    if ((local || file) && !actor) {
+      throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "Invalid or expired platform session token.");
+    }
+    if (actor && actor.kind !== "human") {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
+    }
+    async function home(): Promise<V55Home> {
+      if (local && actor) {
+        const service = collaborationFor(local);
+        if (body) service.act(actor.actor_id, body);
+        return service.home(actor.actor_id, cursor);
+      }
+      const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
+      return await request("/v1/platform/collaboration" + query, body) as V55Home;
+    }
+    if (file && actor) {
+      const scope = shelfScope(local?.dbPath ?? String(apiUrl), actor.actor_id);
+      const projects = input.kind === "history" ? (await home()).projects : [];
+      return localShelf(file, scope, values.json === undefined ? undefined : shelfChange(input, projects));
+    }
+    const result = await home();
+    if (action === "home" && input.projectId !== undefined) {
+      const project = result.projects.find(p => p.id === input.projectId);
+      if (!project) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "Project unavailable.");
+      return project;
+    }
+    return result;
+  } finally {
+    local?.close();
+  }
+}
+
+export async function runCollabCli(args: readonly string[]) {
+  try {
+    return { ok: true as const, data: await collabCommand(args) };
+  } catch (error) {
+    const failure = error instanceof BotCampApiError ? error :
+      new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400,
+        error instanceof SyntaxError ? "Invalid JSON." : "Check options, connection and file paths. See collab --help.");
+    return { ok: false as const, ...failure.toEnvelope(randomUUID()) };
+  }
+}
+
+// macOS may launch through /var or /tmp while Node resolves the module under /private.
+// Early Node 24 releases need the real-path fallback.
+const isMain = import.meta.main ?? (
+  process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename
+);
+if (isMain) {
+  if (process.argv[2] === "collab") {
+    const result = await runCollabCli(process.argv.slice(3));
+    console.log(JSON.stringify(result));
+    if (!result.ok) process.exitCode = 1;
+  } else {
+    runServerCli();
+  }
+}
+
+function runServerCli() {
+  let parsedCli: ParsedCliArgs;
+  try {
+    parsedCli = parseAllCliArgs(process.argv);
   } catch (err) {
     console.error(
       JSON.stringify({
         ok: false,
-        event: "botcamp_backup_failed",
+        event: "botcamp_cli_invalid_args",
         error: err instanceof Error ? err.message : String(err),
       }),
     );
     process.exit(1);
   }
-}
 
-if (parsedCli.verifyBackupDir !== null) {
-  const verification = PlatformStore.verifyBackupBundleDir(
-    parsedCli.verifyBackupDir,
-  );
-  if (verification.ok) {
+  if (parsedCli.help) {
     console.log(
-      JSON.stringify({
-        event: "botcamp_backup_verified",
-        ...verification,
-      }),
+      [
+        "BotCamp API Server",
+        "",
+        "Usage: node services/api/dist/cli.js [options]",
+        "       node services/api/dist/cli.js collab --help",
+        "",
+        "Options:",
+        "  --help, -h                         Show this help text and exit",
+        "  --backup-dir <dir>                 Create an atomic SQLite + blob backup bundle into <dir> and exit",
+        "  --verify-backup-dir <dir>          Verify backup-manifest.json, SQLite integrity, and blob SHA-256 in <dir> and exit",
+        "",
+        "Environment variables:",
+        `  HOST                               Bind address (default: ${DEFAULT_HOST})`,
+        `  PORT / BOTCAMP_API_PORT            HTTP port (default: ${String(DEFAULT_PORT)})`,
+        "  BOTCAMP_DEPLOYMENT_MODE            saas | private (default: saas)",
+        "  BOTCAMP_PLATFORM_DB_PATH           SQLite path (default: .botcamp-data/platform.sqlite)",
+        "  BOTCAMP_BACKUP_DIR                 Optional root directory for POST /v1/platform/admin/backup",
+        "  BOTCAMP_BACKUP_COOLDOWN_MS         Optional cooldown ms for POST /v1/platform/admin/backup (default: 5000)",
+        "  BOTCAMP_METRICS_TOKEN              Optional Bearer token gating GET /metrics",
+        "  BOTCAMP_DISABLE_DEMO_SEED          true to boot unseeded with fail-closed auth",
+        "  BOTCAMP_ENABLE_DEMO_SEED           true to opt into legacy demo use-case seed (default local boot uses a clean empty workspace)",
+        "  BOTCAMP_BILLING_WEBHOOK_SECRET     HMAC secret for sandbox billing webhooks",
+        "  BOTCAMP_ALLOW_LOOPBACK_LLM_BASE_URL  true to permit loopback cloud LLM URLs",
+        "  BOTCAMP_DEVICE_CREDENTIAL          Optional explicit bootstrap Runner token",
+        "  BOTCAMP_DEVICE_ID                  Optional bootstrap Runner device ID",
+      ].join("\n"),
     );
     process.exit(0);
-  } else {
+  }
+
+  const platformDbPath =
+    (process.env["BOTCAMP_PLATFORM_DB_PATH"] ?? "").trim() ||
+    path.resolve(process.cwd(), ".botcamp-data", "platform.sqlite");
+
+  if (parsedCli.backupDir !== null) {
+    try {
+      const manifest = PlatformStore.backupExistingDbFileToDir(
+        platformDbPath,
+        parsedCli.backupDir,
+      );
+      console.log(
+        JSON.stringify({
+          ok: true,
+          event: "botcamp_backup_completed",
+          backup_dir: manifest.bundle_dir,
+          manifest,
+        }),
+      );
+      process.exit(0);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          ok: false,
+          event: "botcamp_backup_failed",
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      process.exit(1);
+    }
+  }
+
+  if (parsedCli.verifyBackupDir !== null) {
+    const verification = PlatformStore.verifyBackupBundleDir(
+      parsedCli.verifyBackupDir,
+    );
+    if (verification.ok) {
+      console.log(
+        JSON.stringify({
+          event: "botcamp_backup_verified",
+          ...verification,
+        }),
+      );
+      process.exit(0);
+    } else {
+      console.error(
+        JSON.stringify({
+          event: "botcamp_backup_verify_failed",
+          ...verification,
+        }),
+      );
+      process.exit(1);
+    }
+  }
+
+  const host = (process.env["HOST"] ?? DEFAULT_HOST).trim() || DEFAULT_HOST;
+  let port: number;
+  try {
+    port = parseStrictPort(
+      process.env["PORT"],
+      process.env["BOTCAMP_API_PORT"],
+      DEFAULT_PORT,
+    );
+  } catch (err) {
     console.error(
       JSON.stringify({
-        event: "botcamp_backup_verify_failed",
-        ...verification,
+        ok: false,
+        event: "botcamp_api_config_error",
+        error: err instanceof Error ? err.message : String(err),
       }),
     );
     process.exit(1);
   }
-}
+  const deploymentMode: "saas" | "private" =
+    process.env["BOTCAMP_DEPLOYMENT_MODE"] === "private" ? "private" : "saas";
+  const isProduction = process.env["NODE_ENV"] === "production";
+  const explicitEnableDemoSeed =
+    process.env["BOTCAMP_ENABLE_DEMO_SEED"] === "true";
+  const explicitDisableDemoSeed =
+    process.env["BOTCAMP_DISABLE_DEMO_SEED"] === "true";
+  const disableDemoSeed =
+    explicitDisableDemoSeed || (isProduction && !explicitEnableDemoSeed);
+  const enableLegacyDemoSeed = !disableDemoSeed && explicitEnableDemoSeed;
+  const cleanWorkspaceBootstrap = !disableDemoSeed && !explicitEnableDemoSeed;
+  const billingWebhookSecret =
+    (process.env["BOTCAMP_BILLING_WEBHOOK_SECRET"] ?? "").trim() || undefined;
 
-const host = (process.env["HOST"] ?? DEFAULT_HOST).trim() || DEFAULT_HOST;
-let port: number;
-try {
-  port = parseStrictPort(
-    process.env["PORT"],
-    process.env["BOTCAMP_API_PORT"],
-    DEFAULT_PORT,
-  );
-} catch (err) {
-  console.error(
-    JSON.stringify({
-      ok: false,
-      event: "botcamp_api_config_error",
-      error: err instanceof Error ? err.message : String(err),
-    }),
-  );
-  process.exit(1);
-}
-const deploymentMode: "saas" | "private" =
-  process.env["BOTCAMP_DEPLOYMENT_MODE"] === "private" ? "private" : "saas";
-const isProduction = process.env["NODE_ENV"] === "production";
-const explicitEnableDemoSeed =
-  process.env["BOTCAMP_ENABLE_DEMO_SEED"] === "true";
-const explicitDisableDemoSeed =
-  process.env["BOTCAMP_DISABLE_DEMO_SEED"] === "true";
-const disableDemoSeed =
-  explicitDisableDemoSeed || (isProduction && !explicitEnableDemoSeed);
-const enableLegacyDemoSeed = !disableDemoSeed && explicitEnableDemoSeed;
-const cleanWorkspaceBootstrap = !disableDemoSeed && !explicitEnableDemoSeed;
-const billingWebhookSecret =
-  (process.env["BOTCAMP_BILLING_WEBHOOK_SECRET"] ?? "").trim() || undefined;
+  const explicitDevCred = (
+    process.env["BOTCAMP_DEVICE_CREDENTIAL"] ??
+    process.env["BOTCAMP_DEV_DEVICE_CREDENTIAL"] ??
+    ""
+  ).trim();
+  const isLocalLoopback =
+    host === "127.0.0.1" || host === "localhost" || host === "::1";
+  const isExplicitLocalWorkstation =
+    process.env["BOTCAMP_LOCAL_WORKSTATION"] === "1";
+  const bootstrapToken =
+    explicitDevCred.length > 0
+      ? explicitDevCred
+      : isLocalLoopback && (!disableDemoSeed || isExplicitLocalWorkstation)
+        ? DEFAULT_LOCAL_DEV_DEVICE_CREDENTIAL
+        : "";
+  const bootstrapDeviceId =
+    (process.env["BOTCAMP_DEVICE_ID"] ?? DEFAULT_LOCAL_DEV_DEVICE_ID).trim() ||
+    DEFAULT_LOCAL_DEV_DEVICE_ID;
+  const shareBootstrapDeviceOnLocalWorkstation =
+    isLocalLoopback && (isExplicitLocalWorkstation || bootstrapToken.length >= 12);
 
-const explicitDevCred = (
-  process.env["BOTCAMP_DEVICE_CREDENTIAL"] ??
-  process.env["BOTCAMP_DEV_DEVICE_CREDENTIAL"] ??
-  ""
-).trim();
-const isLocalLoopback =
-  host === "127.0.0.1" || host === "localhost" || host === "::1";
-const isExplicitLocalWorkstation =
-  process.env["BOTCAMP_LOCAL_WORKSTATION"] === "1";
-const bootstrapToken =
-  explicitDevCred.length > 0
-    ? explicitDevCred
-    : isLocalLoopback && (!disableDemoSeed || isExplicitLocalWorkstation)
-      ? DEFAULT_LOCAL_DEV_DEVICE_CREDENTIAL
-      : "";
-const bootstrapDeviceId =
-  (process.env["BOTCAMP_DEVICE_ID"] ?? DEFAULT_LOCAL_DEV_DEVICE_ID).trim() ||
-  DEFAULT_LOCAL_DEV_DEVICE_ID;
-const shareBootstrapDeviceOnLocalWorkstation =
-  isLocalLoopback && (isExplicitLocalWorkstation || bootstrapToken.length >= 12);
+  const gateway = new BotCampApiGateway({
+    deploymentMode,
+    platformDbPath,
+    autoSeedPlatform: !disableDemoSeed,
+    cleanWorkspaceBootstrap,
+    defaultBrowserPrincipalId: disableDemoSeed
+      ? null
+      : DEFAULT_DEMO_PRINCIPAL_ID,
+    allowDevImpersonation: !disableDemoSeed && isLocalLoopback,
+    shareBootstrapDeviceOnLocalWorkstation,
+    allowUnsignedSandboxWebhooks: !disableDemoSeed && !isProduction,
+    ...(billingWebhookSecret !== undefined ? { billingWebhookSecret } : {}),
+    ...(bootstrapToken.length >= 12
+      ? {
+          devBootstrapDeviceCredential: {
+            device_id: bootstrapDeviceId,
+            owner_principal_id: DEFAULT_DEMO_PRINCIPAL_ID,
+            raw_token: bootstrapToken,
+          },
+        }
+      : {}),
+  });
 
-const gateway = new BotCampApiGateway({
-  deploymentMode,
-  platformDbPath,
-  autoSeedPlatform: !disableDemoSeed,
-  cleanWorkspaceBootstrap,
-  defaultBrowserPrincipalId: disableDemoSeed
-    ? null
-    : DEFAULT_DEMO_PRINCIPAL_ID,
-  allowDevImpersonation: !disableDemoSeed && isLocalLoopback,
-  shareBootstrapDeviceOnLocalWorkstation,
-  allowUnsignedSandboxWebhooks: !disableDemoSeed && !isProduction,
-  ...(billingWebhookSecret !== undefined ? { billingWebhookSecret } : {}),
-  ...(bootstrapToken.length >= 12
-    ? {
-        devBootstrapDeviceCredential: {
-          device_id: bootstrapDeviceId,
-          owner_principal_id: DEFAULT_DEMO_PRINCIPAL_ID,
-          raw_token: bootstrapToken,
-        },
-      }
-    : {}),
-});
-
-if (enableLegacyDemoSeed) {
-  gateway.seedInteractiveDemoState();
-}
-
-const server = gateway.createNodeHttpServer();
-
-let shuttingDown = false;
-function shutdown(signal: NodeJS.Signals): void {
-  if (shuttingDown) {
-    return;
+  if (enableLegacyDemoSeed) {
+    gateway.seedInteractiveDemoState();
   }
-  shuttingDown = true;
-  console.log(
-    JSON.stringify({
-      event: "botcamp_api_stopping",
-      signal,
-      timestamp: new Date().toISOString(),
-    }),
-  );
-  try {
-    gateway.botOrchestrator.emergencyStopAll(
-      `API server shutting down (${signal})`,
-    );
-  } catch {
-    // Ignore errors while aborting active runs during shutdown
-  }
-  gateway.platformEvents.close();
-  const forceExitTimer = setTimeout(() => {
+
+  if (isLocalLoopback && isExplicitLocalWorkstation && bootstrapDeviceId === "macos_desktop_runner") {
     try {
-      server.closeAllConnections?.();
+      if (recoverDesktopMemoryPulse(
+        gateway.platformStore,
+        gateway.cliMemoryService,
+        path.join(os.homedir(), ".botcamp", "MEMORY.md"),
+      )) {
+        console.log(JSON.stringify({ event: "desktop_memory_import_recovered" }));
+      }
     } catch {
-      // Ignore connection cleanup errors
+      // A damaged or unreadable notebook must not prevent desktop startup.
+      console.warn(JSON.stringify({ event: "desktop_memory_import_unavailable" }));
     }
-    gateway.close();
-    process.exit(0);
-  }, 2_000);
-  forceExitTimer.unref();
-  try {
-    server.closeIdleConnections?.();
-  } catch {
-    // Ignore closeIdleConnections errors
   }
-  server.close(() => {
-    clearTimeout(forceExitTimer);
-    gateway.close();
-    process.exit(0);
+
+  const server = gateway.createNodeHttpServer();
+
+  let shuttingDown = false;
+  function shutdown(signal: NodeJS.Signals): void {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    console.log(
+      JSON.stringify({
+        event: "botcamp_api_stopping",
+        signal,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    try {
+      gateway.botOrchestrator.emergencyStopAll(
+        `API server shutting down (${signal})`,
+      );
+    } catch {
+      // Ignore errors while aborting active runs during shutdown
+    }
+    gateway.platformEvents.close();
+    const forceExitTimer = setTimeout(() => {
+      try {
+        server.closeAllConnections?.();
+      } catch {
+        // Ignore connection cleanup errors
+      }
+      gateway.close();
+      process.exit(0);
+    }, 2_000);
+    forceExitTimer.unref();
+    try {
+      server.closeIdleConnections?.();
+    } catch {
+      // Ignore closeIdleConnections errors
+    }
+    server.close(() => {
+      clearTimeout(forceExitTimer);
+      gateway.close();
+      process.exit(0);
+    });
+  }
+
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  if (process.env["BOTCAMP_EXIT_ON_STDIN_EOF"] === "1") {
+    process.stdin.resume();
+    process.stdin.on("end", () => shutdown("SIGTERM"));
+    process.stdin.on("close", () => shutdown("SIGTERM"));
+  }
+
+  server.listen(port, host, () => {
+    const addr = server.address() as AddressInfo | null;
+    const boundPort = addr?.port ?? port;
+    const boundHost = addr?.address ?? host;
+    console.log(
+      JSON.stringify({
+        event: "botcamp_api_started",
+        url: `http://${boundHost}:${String(boundPort)}`,
+        deployment_mode: deploymentMode,
+        platform_db_path: gateway.platformStore.dbPath,
+        workspace_mode: disableDemoSeed
+          ? "unseeded"
+          : enableLegacyDemoSeed
+            ? "demo_seed"
+            : "clean_workspace",
+        demo_seeded: enableLegacyDemoSeed,
+        clean_workspace_bootstrapped: cleanWorkspaceBootstrap,
+        dev_runner_pairing_enabled: bootstrapToken.length >= 12,
+        dev_runner_device_id:
+          bootstrapToken.length >= 12 ? bootstrapDeviceId : null,
+        timestamp: new Date().toISOString(),
+      }),
+    );
   });
 }
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-if (process.env["BOTCAMP_EXIT_ON_STDIN_EOF"] === "1") {
-  process.stdin.resume();
-  process.stdin.on("end", () => shutdown("SIGTERM"));
-  process.stdin.on("close", () => shutdown("SIGTERM"));
-}
-
-server.listen(port, host, () => {
-  const addr = server.address() as AddressInfo | null;
-  const boundPort = addr?.port ?? port;
-  const boundHost = addr?.address ?? host;
-  console.log(
-    JSON.stringify({
-      event: "botcamp_api_started",
-      url: `http://${boundHost}:${String(boundPort)}`,
-      deployment_mode: deploymentMode,
-      platform_db_path: gateway.platformStore.dbPath,
-      workspace_mode: disableDemoSeed
-        ? "unseeded"
-        : enableLegacyDemoSeed
-          ? "demo_seed"
-          : "clean_workspace",
-      demo_seeded: enableLegacyDemoSeed,
-      clean_workspace_bootstrapped: cleanWorkspaceBootstrap,
-      dev_runner_pairing_enabled: bootstrapToken.length >= 12,
-      dev_runner_device_id:
-        bootstrapToken.length >= 12 ? bootstrapDeviceId : null,
-      timestamp: new Date().toISOString(),
-    }),
-  );
-});

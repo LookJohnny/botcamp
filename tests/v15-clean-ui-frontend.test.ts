@@ -136,7 +136,6 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Warm-Stone & O
       'data-testid="rail-im"',
       'data-testid="rail-plaza"',
       'data-testid="rail-workspace"',
-      'data-testid="rail-camp"',
       'data-testid="rail-settings-btn"',
       'data-testid="rail-settings-popover"',
       'data-testid="open-setup-wizard-btn"',
@@ -151,8 +150,8 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Warm-Stone & O
     ]) {
       expect(railSrc, `Missing ${anchor} in GlobalRail.tsx`).toContain(anchor);
     }
-    expect(railSrc).toContain("{!minimalistMode ? (");
-    expect(railSrc).toContain("<span>工作室</span>");
+    expect(railSrc).not.toContain('data-testid="rail-camp"');
+    expect(railSrc).not.toContain("<span>工作室</span>");
     expect(railSrc).toContain("对接中心");
     expect(railSrc).toContain("人脉助理");
     expect(railSrc).toContain("bc-status-dot");

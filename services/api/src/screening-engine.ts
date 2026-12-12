@@ -430,7 +430,6 @@ const CULINARY_SPECIALTY_MISMATCH_CLUSTERS: readonly {
 
 const HARD_FRAUD_SPAM_SIGNALS = [
   "代开发票",
-  "开发票",
   "办证",
   "刷流水",
   "兼职刷单",
@@ -453,18 +452,50 @@ const AD_SPAM_SIGNALS = [
   "贷款办理",
   "办卡优惠",
   "卖课",
-  "代运营推广",
-  "引流拓客",
-  "外呼系统",
   "代开发票",
-  "开发票",
-  "税筹",
-  "加微信",
-  "加v",
-  "加微",
   "办证",
   "刷流水",
 ];
+
+const BUYER_PROCUREMENT_INTENT_REGEX =
+  /(?:预算|报价|委托|定制|采购|立项|对公|走账|一期|二期|合同|上线|交付|系统开发|软件开发|(?:我们|我司|我方|公司|团队|品牌|银行|集团)[^。！？\n]{0,24}(?:需要|希望|想做|想找|计划|打算|准备|正在|开发|搭建|建设|研发|设计|改版|重构|升级|采购|委托))/iu;
+
+const DOMAIN_SUBJECT_SOLICITATION_SIGNALS = new Set<string>([
+  "广告推广",
+  "精准获客",
+  "低价促销",
+  "贷款办理",
+  "网贷",
+  "办卡优惠",
+  "卖课",
+]);
+
+function isSystemDomainSubjectRatherThanSpam(
+  fullText: string,
+  signal: string,
+): boolean {
+  if (!DOMAIN_SUBJECT_SOLICITATION_SIGNALS.has(signal)) {
+    return false;
+  }
+  if (!BUYER_PROCUREMENT_INTENT_REGEX.test(fullText)) {
+    return false;
+  }
+  const escaped = signal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const systemNounSuffixRe = new RegExp(
+    `${escaped}[^。！？!?\\n]{0,20}(?:系统|平台|软件|小程序|App|后台|工具|看板|模块|流程|自动化|数据|分析|风控|审批|工作流|中台|引擎|门户|网站|模型|Agent)`,
+    "iu",
+  );
+  const procurementVerbPrefixRe = new RegExp(
+    `(?:定制|采购|开发|搭建|建设|研发|重构|升级|委托|设计)[^。！？!?\\n]{0,18}${escaped}`,
+    "iu",
+  );
+  return (
+    systemNounSuffixRe.test(fullText) || procurementVerbPrefixRe.test(fullText)
+  );
+}
+
+const PURE_COLD_SOLICITATION_PITCH_REGEX =
+  /(?:老板您好|您好老板|专业(?:提供|办理|承接)|了解一下[？?]?|有需要(?:联系|加))[^。！？\n]{0,28}(?:税筹(?:节税|返点)|电销外呼系统|外呼系统|代运营推广|引流拓客)/iu;
 
 const GENERIC_REJECT_STOPWORDS = new Set<string>([
   "仅做过",
@@ -1240,6 +1271,7 @@ interface NumericThresholdRule {
 interface ApplicantNumericMention {
   readonly family: CanonicalThresholdUnitFamily;
   readonly topicTag: NumericTopicTag;
+  readonly isRecurringMaintenance?: boolean;
   readonly minNormalized: number;
   readonly maxNormalized: number;
   readonly minInclusive: boolean;
@@ -1266,6 +1298,26 @@ const CN_DIGIT_MAP: Readonly<Record<string, number>> = Object.freeze({
   九: 9,
 });
 
+const COLLOQUIAL_CN_NUMBER_MAP: Readonly<Record<string, number>> =
+  Object.freeze({
+    十来: 11,
+    十几: 12,
+    十多: 13,
+    大几: 8,
+    好几: 5,
+    三五: 4,
+    五六: 5.5,
+    一两: 1.5,
+    一二: 1.5,
+    两三: 2.5,
+    二三: 2.5,
+    三四: 3.5,
+    四五: 4.5,
+    六七: 6.5,
+    七八: 7.5,
+    八九: 8.5,
+  });
+
 function parseFlexibleNumber(raw: string): number | null {
   const cleaned = raw.replace(/,/g, "").trim();
   if (cleaned.length === 0) {
@@ -1278,12 +1330,24 @@ function parseFlexibleNumber(raw: string): number | null {
     const val = Number.parseFloat(cleaned);
     return Number.isFinite(val) ? val : null;
   }
+  const colloquialExact = COLLOQUIAL_CN_NUMBER_MAP[cleaned];
+  if (colloquialExact !== undefined) {
+    return colloquialExact;
+  }
+  const tensApproxMatch = /^([二三四五六七八九])十(来|几|多)$/u.exec(cleaned);
+  if (tensApproxMatch?.[1] && tensApproxMatch[2]) {
+    const tensDigit = CN_DIGIT_MAP[tensApproxMatch[1]];
+    if (tensDigit !== undefined) {
+      const offset =
+        tensApproxMatch[2] === "来" ? 1 : tensApproxMatch[2] === "几" ? 2 : 3;
+      return tensDigit * 10 + offset;
+    }
+  }
   if (cleaned === "百" || cleaned === "上百") return 100;
   if (cleaned === "几百") return 300;
   if (cleaned === "千" || cleaned === "上千") return 1000;
   if (cleaned === "几千") return 3000;
   if (cleaned === "十") return 10;
-  if (cleaned === "十几") return 12;
 
   let total = 0;
   let current = 0;
@@ -1375,8 +1439,12 @@ function normalizeThresholdUnit(
     case "cny":
       return { family: "money_cny", scale: 1 };
     case "千元":
+    case "千块":
+    case "千人民币":
       return { family: "money_cny", scale: 1000 };
     case "万元":
+    case "万块":
+    case "万人民币":
       return { family: "money_cny", scale: 10_000 };
     case "美元":
     case "美金":
@@ -1396,12 +1464,14 @@ function normalizeThresholdUnit(
     case "k":
       return { family: hasUsdCue ? "money_usd" : "money_cny", scale: 1000 };
     case "家":
+    case "户":
     case "clients":
     case "client":
     case "customers":
     case "customer":
       return { family: "orgs", scale: 1 };
     case "万家":
+    case "万户":
       return { family: "orgs", scale: 10_000 };
     case "年":
     case "yr":
@@ -1417,6 +1487,7 @@ function normalizeThresholdUnit(
     case "名":
       return { family: "people", scale: 1 };
     case "万人":
+    case "万名":
       return { family: "people", scale: 10_000 };
     case "件":
     case "套":
@@ -1424,11 +1495,26 @@ function normalizeThresholdUnit(
     case "箱":
     case "单":
     case "批":
+    case "篇":
+    case "份":
+    case "条":
+    case "页":
+    case "张":
+    case "字":
     case "pcs":
     case "units":
     case "unit":
       return { family: "items", scale: 1 };
     case "万件":
+    case "万套":
+    case "万台":
+    case "万单":
+    case "万篇":
+    case "万份":
+    case "万条":
+    case "万页":
+    case "万张":
+    case "万字":
       return { family: "items", scale: 10_000 };
     case "天":
     case "day":
@@ -1440,15 +1526,17 @@ function normalizeThresholdUnit(
       return { family: "days", scale: 7 };
     case "个":
       return { family: "count", scale: 1 };
+    case "万个":
+      return { family: "count", scale: 10_000 };
     default:
       return null;
   }
 }
 
 const UNIT_CAPTURE_SOURCE =
-  "(万美元|万美金|万刀|万人|万件|万家|万元|万|千元|美元|美金|人民币|刀|元|块|USD|RMB|CNY|dollars?|clients?|customers?|years?|yrs?|months?|weeks?|days?|pcs|units?|k|w|家|年|个月|人|名|件|套|台|箱|单|批|天|周|个)";
+  "(万美元|万美金|万刀|万人民币|万块|万元|万人(?!民币)|万名|万件|万套|万台|万单|万篇|万份|万条|万页|万张|万字|万家|万户|万个|万|千人民币|千块|千元|美元|美金|人民币|刀|元|块|USD|RMB|CNY|dollars?|clients?|customers?|years?|yrs?|months?|weeks?|days?|pcs|units?|k|w|家|户|年|个月|人(?!民币)|名|件|套|台|箱|单|批|篇|份|条|页|张|字|天|周|个)";
 const NUM_CAPTURE_SOURCE =
-  "((?<!\\d\\.)(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|半|[零一二两三四五六七八九十百千]+)";
+  "((?<!\\d\\.)(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|[二三四五六七八九]?十(?:几|来|多)|大几|好几|三五|五六|一两|一二|两三|二三|三四|四五|六七|七八|八九|半|[零一二两三四五六七八九十百千]+)";
 
 function isTrailingAsciiLetterAttached(
   fullText: string,
@@ -2037,11 +2125,48 @@ const TURN_CORRECTION_CUE_REGEX =
 const BUDGET_RETRACT_INDETERMINATE_REGEX =
   /(?:预算|报价|费用|金额|起订量?|数量|MOQ)\s*(?:[:：]|目前|暂时|还)?\s*(?:未知|待定|未定|不确定|暂未确定|暂未定|面议|另议|再议|保密|看情况|\btbd\b|\bunknown\b|\bunsure\b)/iu;
 
+const RECURRING_OR_MAINTENANCE_FEE_CLAUSE_REGEX =
+  /(?:日常运维|运维费|日常维护|维护费|维保费?|后期运维|后续运维|后期维护|后续维护|二期运维|后期二期|后续二期|托管费|月费|年费|每月|每年|每个月|按月|按年|[/／]\s*(?:月|年)|\b(?:per\s+month|per\s+year|\/mo\b|\/yr\b|monthly\s+(?:maintenance|ops|retainer|fee|support)|annual\s+(?:maintenance|support|fee))\b)/iu;
+
+function isRecurringMaintenanceMoneyClause(
+  family: CanonicalThresholdUnitFamily,
+  rawClause: string,
+  matchStart?: number,
+  matchEnd?: number,
+): boolean {
+  if (family !== "money_cny" && family !== "money_usd") {
+    return false;
+  }
+  if (
+    typeof matchStart === "number" &&
+    typeof matchEnd === "number" &&
+    matchStart >= 0 &&
+    matchEnd >= matchStart
+  ) {
+    // Isolate local context around this specific monetary mention, stopping at '+' or additive/clause boundaries
+    const leftSlice = rawClause.slice(Math.max(0, matchStart - 16), matchStart);
+    const rightSlice = rawClause.slice(
+      matchEnd,
+      Math.min(rawClause.length, matchEnd + 16),
+    );
+    const boundedLeft =
+      leftSlice.split(/[+＋&＆]|(?:另有|另外|此外|外加|另加|以及|加上)/u).pop() ??
+      leftSlice;
+    const boundedRight =
+      rightSlice.split(/[+＋&＆]|(?:另有|另外|此外|外加|另加|以及|加上)/u)[0] ??
+      rightSlice;
+    const localWindow = `${boundedLeft}${rawClause.slice(matchStart, matchEnd)}${boundedRight}`;
+    return RECURRING_OR_MAINTENANCE_FEE_CLAUSE_REGEX.test(localWindow);
+  }
+  return RECURRING_OR_MAINTENANCE_FEE_CLAUSE_REGEX.test(rawClause);
+}
+
 function getNumericDimensionKey(m: ApplicantNumericMention): string {
   if (m.family === "money_cny" || m.family === "money_usd") {
     if (m.topicTag === "salary") return "money:salary";
     if (m.topicTag === "revenue") return "money:revenue";
     if (m.topicTag === "ancillary") return "money:ancillary";
+    if (m.isRecurringMaintenance) return "money:recurring_ops";
     return "money:budget";
   }
   return m.family;
@@ -2056,10 +2181,10 @@ function extractApplicantNumericMentionsForSingleTurn(
     return Object.freeze([]);
   }
 
-  // Split turn into sub-clauses so currency symbols & topics NEVER bleed across commas or "另有/外加"
+  // Split turn into sub-clauses so currency symbols & topics NEVER bleed across commas, '+', or "另有/外加/每月"
   const subClauses = contactStripped
     .split(
-      /(?<=[。！？!?\n；;])\s*|\r?\n+|(?:，|(?<!\d),|,(?!\d{3}(?!\d)))+|(?=(?:另有|另外|此外|外加|另加))/u,
+      /(?<=[。！？!?\n；;])\s*|\r?\n+|(?:，|(?<!\d),|,(?!\d{3}(?!\d)))+|\s*[+＋]\s*(?=(?:上线后|交付后|后期|后续|日常|次年|二期)?\s*(?:每月|每年|每个月|按月|按年|日常运维|运维|维护|维保|\d|[¥￥$]))|(?=(?:另有|另外|此外|外加|另加|(?:上线后|交付后)(?:每月|每年|日常运维|运维费|维护费)))/u,
     )
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -2199,6 +2324,12 @@ function extractApplicantNumericMentionsForSingleTurn(
       clauseMentions.push({
         family,
         topicTag: classifyNumericTopic(rawClause),
+        isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
+          family,
+          rawClause,
+          mStart,
+          mEnd,
+        ),
         minNormalized: minVal,
         maxNormalized: maxVal,
         minInclusive: true,
@@ -2271,6 +2402,12 @@ function extractApplicantNumericMentionsForSingleTurn(
       clauseMentions.push({
         family,
         topicTag: classifyNumericTopic(rawClause),
+        isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
+          family,
+          rawClause,
+          mStart,
+          mEnd,
+        ),
         minNormalized: minVal,
         maxNormalized: maxVal,
         minInclusive: true,
@@ -2341,6 +2478,12 @@ function extractApplicantNumericMentionsForSingleTurn(
       clauseMentions.push({
         family,
         topicTag: classifyNumericTopic(rawClause),
+        isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
+          family,
+          rawClause,
+          mStart,
+          mEnd,
+        ),
         minNormalized: bound.minNormalized,
         maxNormalized: bound.maxNormalized,
         minInclusive: bound.minInclusive,
@@ -2436,6 +2579,12 @@ function extractApplicantNumericMentionsForSingleTurn(
       clauseMentions.push({
         family,
         topicTag: classifyNumericTopic(rawClause),
+        isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
+          family,
+          rawClause,
+          mStart,
+          mEnd,
+        ),
         minNormalized: bound.minNormalized,
         maxNormalized: bound.maxNormalized,
         minInclusive: bound.minInclusive,
@@ -2504,11 +2653,13 @@ function extractApplicantNumericMentionsAcrossTurns(
 
     // If this turn explicitly retracted budget/quantity to unknown/TBD without providing a new number, clear stale budget/items
     if (BUDGET_RETRACT_INDETERMINATE_REGEX.test(rawMsg)) {
-      if (
-        /(?:预算|报价|费用|金额)/iu.test(rawMsg) &&
-        !updatedKeysThisTurn.has("money:budget")
-      ) {
-        byDimension.delete("money:budget");
+      if (/(?:预算|报价|费用|金额)/iu.test(rawMsg)) {
+        if (!updatedKeysThisTurn.has("money:budget")) {
+          byDimension.delete("money:budget");
+        }
+        if (!updatedKeysThisTurn.has("money:recurring_ops")) {
+          byDimension.delete("money:recurring_ops");
+        }
       }
       if (
         /(?:起订量?|数量|MOQ)/iu.test(rawMsg) &&
@@ -2519,8 +2670,14 @@ function extractApplicantNumericMentionsAcrossTurns(
     }
   }
 
+  const hasPrimaryProjectBudget =
+    (byDimension.get("money:budget")?.length ?? 0) > 0;
   const merged: ApplicantNumericMention[] = [];
-  for (const list of byDimension.values()) {
+  for (const [dimKey, list] of byDimension.entries()) {
+    if (dimKey === "money:recurring_ops" && hasPrimaryProjectBudget) {
+      // Never let ancillary monthly/annual maintenance or phase-2 ops fees overwrite the primary project budget!
+      continue;
+    }
     merged.push(...list);
   }
   return Object.freeze(merged);
@@ -4579,13 +4736,25 @@ export function evaluateScreeningHeuristically(
   const rejectsAds =
     (input.sourceKind === "post" || input.sourceKind === "profile") &&
     !explicitlyInvitesAdAgencies;
-  const hitHardFraudSignals = HARD_FRAUD_SPAM_SIGNALS.filter((sig) =>
-    containsTermUnnegated(allApplicantText, sig),
+  const hitHardFraudSignals = HARD_FRAUD_SPAM_SIGNALS.filter(
+    (sig) =>
+      containsTermUnnegated(allApplicantText, sig) &&
+      !isSystemDomainSubjectRatherThanSpam(allApplicantText, sig),
   );
-  const hitAdSignals = AD_SPAM_SIGNALS.filter((sig) =>
-    containsTermUnnegated(allApplicantText, sig),
+  const hitAdSignals = AD_SPAM_SIGNALS.filter(
+    (sig) =>
+      containsTermUnnegated(allApplicantText, sig) &&
+      !isSystemDomainSubjectRatherThanSpam(allApplicantText, sig),
   );
-  const effectiveSpamHits = rejectsAds ? hitAdSignals : hitHardFraudSignals;
+  const coldPitchMatch =
+    rejectsAds &&
+    !BUYER_PROCUREMENT_INTENT_REGEX.test(allApplicantText)
+      ? PURE_COLD_SOLICITATION_PITCH_REGEX.exec(allApplicantText)
+      : null;
+  const effectiveSpamHits = [
+    ...(rejectsAds ? hitAdSignals : hitHardFraudSignals),
+    ...(coldPitchMatch ? [coldPitchMatch[0].trim()] : []),
+  ];
   if (effectiveSpamHits.length > 0) {
     const summary = summarizeApplicantText(allApplicantText);
     const reason = `对方来意包含推广/推销或违规灰产广告特征（${effectiveSpamHits.slice(0, 3).join("、")}），已默认拦截并礼貌婉拒，未打扰主理人。`;
@@ -5107,5 +5276,883 @@ export function evaluateScreeningHeuristically(
         applicantNumbers,
       }),
     }),
+  });
+}
+
+export const evaluateScreeningTurnHeuristically =
+  evaluateScreeningHeuristically;
+
+// ─── Structured 6-Dimension Evidence Qualification Scorecard (v5.2) ──────────
+
+export type CriterionVerificationState =
+  | "confirmed"
+  | "inferred"
+  | "unknown"
+  | "contradicted";
+
+export type LeadQualificationCriterionKey =
+  | "problem_impact"
+  | "delivery_fit"
+  | "budget_fit"
+  | "authority"
+  | "timeline"
+  | "next_step";
+
+export interface LeadQualificationCriterion {
+  readonly key: LeadQualificationCriterionKey;
+  readonly label_zh: string;
+  readonly weight: number;
+  readonly state: CriterionVerificationState;
+  readonly evidence_excerpt: string;
+}
+
+export interface LeadQualificationScorecard {
+  readonly fit_score: number | null;
+  readonly completeness_pct: number;
+  readonly verified_count: number;
+  readonly total_criteria_count: number;
+  readonly hard_disqualifier: string | null;
+  readonly original_budget_text: string | null;
+  readonly fx_rate_note: string | null;
+  readonly missing_questions: readonly string[];
+  readonly criteria: readonly LeadQualificationCriterion[];
+}
+
+function splitConversationIntoEvidenceClauses(text: string): readonly string[] {
+  const trimmed = redactSensitiveDiagnostics(text).trim();
+  if (trimmed.length === 0) {
+    return Object.freeze([]);
+  }
+  const lines = trimmed
+    .split(/\r?\n+|(?<=[。！？!?；;])\s*/u)
+    .map((s) => collapseWhitespace(s))
+    .filter((s) => s.length > 0);
+  const clauses: string[] = [];
+  for (const line of lines) {
+    const subParts = line
+      .split(/(?:，|(?<!\d),|,(?!\d{3}(?!\d)))+/u)
+      .map((s) => collapseWhitespace(s.replace(/^[。！？!?；;\s]+|[。！!；;\s]+$/gu, "")))
+      .filter((s) => s.length > 0);
+    if (subParts.length > 0) {
+      clauses.push(...subParts);
+    } else {
+      clauses.push(line);
+    }
+  }
+  return Object.freeze(clauses);
+}
+
+function clipEvidenceExcerpt(raw: string, maxLen = 96): string {
+  const clean = collapseWhitespace(redactSensitiveDiagnostics(raw));
+  if (clean.length <= maxLen) {
+    return clean;
+  }
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function findBestEvidenceClause(
+  clauses: readonly string[],
+  matcher: (clause: string) => boolean,
+): string {
+  for (let i = clauses.length - 1; i >= 0; i -= 1) {
+    const c = clauses[i];
+    if (c && matcher(c)) {
+      return clipEvidenceExcerpt(c);
+    }
+  }
+  return "";
+}
+
+const PROBLEM_PAIN_IMPACT_REGEX =
+  /(?:痛点|诉求|需求|需要|希望|想做|想找|寻找|打算|计划|准备|正在做|搭建|开发|设计|改版|重构|升级|定制|优化|解决|提升|增长|转化|获客|降本|自动化|采购|代工|招聘|急招|合作|外包|咨询|诊断|落地|\b(?:need|looking\s+for|want\s+to|building|launching|redesign|upgrade|automate|solve|improve|struggling|pain\s+point|goal|project|commission|hire|outsourc)\b)/iu;
+
+const SMALL_TALK_ONLY_REGEX =
+  /^(?:你好|您好|嗨|哈喽|在吗|有人吗|请问一下|hi|hello|hey|good\s+(?:morning|afternoon|evening)|test|测试)[！!。.~～？?\s]*$/iu;
+
+const AUTHORITY_CONFIRMED_REGEX =
+  /(?:(?:我是|本人是?|我叫)[^，,。；;\n]{0,18}(?:创始人|联合创始人|联创|主理人|负责人|总监|经理|老板|合伙人|院长|店长|厂长|董事长|总经理|CEO|CTO|COO|CMO|CFO|VP|副总裁|采购|主厨)|(?:创始人|联合创始人|CEO|CTO|COO|VP|业务负责人|项目负责人|市场总监|技术总监|产品总监|采购负责人|品牌主理人)|[\u4e00-\u9fffA-Za-z0-9]{2,20}(?:科技|网络|信息|文化|传媒|贸易|实业|餐饮|食品|医疗|咨询|设计|集团|股份)?(?:有限公司|工作室|事务所|品牌方|研究院|实验室|工厂|集团)|\b(?:i\s+am|i'm)\s+(?:the\s+)?(?:founder|co-founder|ceo|cto|coo|vp|director|head\s+of|owner|partner|general\s+manager|lead)\b|\b[A-Z][A-Za-z0-9&.\s-]{1,24}\s+(?:Inc\.?|LLC|Ltd\.?|Corp\.?|Studio|Labs?)\b)/iu;
+
+const AUTHORITY_INFERRED_REGEX =
+  /(?:我们公司|我司|我们团队|我们品牌|我们工作室|我们厂|我们门店|我们项目|贵司合作|内部立项|\b(?:our\s+company|our\s+team|our\s+brand|our\s+startup|our\s+studio|our\s+organization)\b)/iu;
+
+function isAuthorityClauseNegated(clause: string): boolean {
+  return /(?:不是|并非|不算|不担任|不再是|没有|并无|暂无|无|没法|无法|不能|无权)[^，,。；;\n]{0,12}(?:创始人|联合创始人|联创|主理人|负责人|总监|经理|老板|合伙人|院长|店长|厂长|董事长|总经理|CEO|CTO|COO|CMO|CFO|VP|副总裁|采购|决策人?|决定权|决策权|审批权|拍板权?|签字权)|\b(?:not|never|neither|no|don't\s+have|do\s+not\s+have|without)\s+(?:the\s+|a\s+|an\s+|any\s+)?(?:founder|co-founder|ceo|cto|coo|vp|director|head|owner|partner|manager|decision[\s-]*maker|purchasing\s+authority|signing\s+authority|budget\s+authority|authority)\b/iu.test(
+    clause,
+  );
+}
+
+function isProblemImpactClauseNegated(clause: string): boolean {
+  if (isAuthorityClauseNegated(clause)) {
+    const strippedDisclaimer = clause.replace(
+      /(?:我|本人)?(?:也|并)?(?:不是|并非|不算|没有|并无|暂无|无|无权)[^，,。；;\n]{0,14}(?:创始人|联合创始人|联创|主理人|负责人|总监|经理|老板|合伙人|CEO|CTO|COO|VP|采购|决策人?|决定权|决策权|审批权|拍板权?|签字权)/giu,
+      "",
+    );
+    if (!PROBLEM_PAIN_IMPACT_REGEX.test(strippedDisclaimer)) {
+      return true;
+    }
+  }
+  if (
+    /(?:没有|并无|暂无|不需要|不想|不打算|不考虑|无意|并非|不是)[^，,。；;\n]{0,10}(?:痛点|诉求|需求|需要|采购|合作|外包|开发|设计|改版|重构|升级|定制|项目|决定权|决策权)/iu.test(
+      clause,
+    ) &&
+    !/(?:需要|希望|想做|想找|寻找|打算|计划|准备)[^，,。；;\n]{1,20}(?:搭建|开发|设计|改版|重构|升级|定制|优化|解决|提升|方案|官网|系统|独立站|品牌)/iu.test(
+      clause,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const AUTHORITY_INTERMEDIARY_SIGNALS = [
+  "中介",
+  "转包",
+  "二手外包",
+  "二包",
+  "皮包公司",
+  "代投",
+  "猎头推荐",
+  "学生作业",
+  "毕业设计",
+  "课程作业",
+];
+
+const BUDGET_FREE_OR_SWAP_SIGNALS = [
+  "免费比稿",
+  "无偿比稿",
+  "先免费出方案",
+  "先出效果图",
+  "零预算",
+  "0预算",
+  "没预算",
+  "没有预算",
+  "纯资源置换",
+  "纯分成",
+  "纯佣金",
+  "不付定金",
+  "零首付",
+];
+
+const NEXT_STEP_CONTACT_OR_ACTION_REGEX =
+  /(?:(?:微信|微信号|vx|wx|wechat|邮箱|邮件|email|电话|手机|联系方式|飞书|钉钉|telegram|whatsapp)\s*[：:号是]?\s*[A-Za-z0-9._%+-]{3,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)|约个?(?:会议|电话|时间|腾讯会议|飞书会议|zoom)|发(?:一份|个)?(?:报价|方案|合同)|拉群|加我|联系我|随时可聊|今天下午|明天(?:上午|下午)?沟通|\b(?:book\s+a\s+call|schedule\s+a\s+call|send\s+(?:over\s+)?(?:a\s+)?proposal|reach\s+me\s+at|my\s+(?:email|wechat|phone))\b)/iu;
+
+const NEXT_STEP_INFERRED_REGEX =
+  /(?:怎么收费|合作流程|下一步|方便沟通|方便聊|可以接吗|有档期吗|\b(?:next\s+steps?|how\s+do\s+we\s+proceed|are\s+you\s+available)\b)/iu;
+
+const TIMELINE_ROUGH_INFERRED_REGEX =
+  /(?:近期|最近|本季度|下季度|Q[1-4]|年内|今年内|立项中|筹备中|\b(?:this\s+quarter|next\s+quarter|q[1-4]|soon)\b)/iu;
+
+const BUDGET_WITHDRAWN_OR_UNDETERMINED_REGEX =
+  /(?:预算\s*(?:待定|未定|暂不确定|暂未确定|还不确定|不好说|没定|取消|作废|撤回|另议|再议|以后再说|先不谈)|刚才的?\s*(?:预算|报价|金额)\s*(?:作废|不算|取消|撤回|不准)|(?:金额|经费|费用)\s*(?:待定|未定|作废|取消))/iu;
+
+function isMoneyMentionWithdrawnInLaterText(
+  turns: readonly string[],
+  mention: { readonly turnIndex: number; readonly rawLabel: string },
+): boolean {
+  const sameTurn = turns[mention.turnIndex] ?? "";
+  const labelPos = sameTurn.lastIndexOf(mention.rawLabel);
+  const sameTurnTail =
+    labelPos >= 0 ? sameTurn.slice(labelPos + mention.rawLabel.length) : "";
+  if (
+    sameTurnTail.length > 0 &&
+    BUDGET_WITHDRAWN_OR_UNDETERMINED_REGEX.test(sameTurnTail)
+  ) {
+    return true;
+  }
+  for (let i = mention.turnIndex + 1; i < turns.length; i += 1) {
+    if (BUDGET_WITHDRAWN_OR_UNDETERMINED_REGEX.test(turns[i] ?? "")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure, deterministic 6-dimension evidence qualification scorecard builder.
+ * Strictly decouples `completeness_pct` (0..100 verified information completeness)
+ * from `fit_score` (hard-threshold & domain compatibility score), and extracts
+ * verbatim evidence excerpts without fabricating unmentioned budget or timeline facts.
+ */
+export function buildLeadQualificationScorecard(params: {
+  readonly criteriaSummary: string;
+  readonly questionsToAsk: string;
+  readonly rejectRules: string;
+  readonly conversationText: string;
+  readonly evalStatus: ScreeningSessionStatus;
+  readonly matchScore: number | null;
+  readonly qaHighlights: readonly string[];
+  readonly reasonSummary: string;
+}): LeadQualificationScorecard {
+  const cleanConversation = redactSensitiveDiagnostics(
+    params.conversationText ?? "",
+  ).trim();
+  const criteriaText = (params.criteriaSummary ?? "").trim();
+  const questionsText = (params.questionsToAsk ?? "").trim();
+  const rejectText = (params.rejectRules ?? "").trim();
+
+  const turns =
+    cleanConversation.length > 0
+      ? cleanConversation
+          .split(/\r?\n+/u)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+      : [];
+
+  const clauses = splitConversationIntoEvidenceClauses(cleanConversation);
+  const isEmptyOrTrivial =
+    cleanConversation.length === 0 || SMALL_TALK_ONLY_REGEX.test(cleanConversation);
+
+  const numericThresholds = extractNumericThresholds({
+    criteriaText,
+    questionsText,
+    rejectText,
+    memories: [],
+  });
+  const applicantNumbers =
+    turns.length > 0 ? extractApplicantNumericMentionsAcrossTurns(turns) : [];
+  const thresholdEval = evaluateNumericThresholds(
+    numericThresholds,
+    applicantNumbers,
+  );
+  const slots = analyzeApplicantInquirySlots(
+    turns,
+    cleanConversation,
+    applicantNumbers,
+    criteriaText,
+    questionsText,
+    numericThresholds,
+  );
+
+  // Extract original currency budget text & FX conversion note (1 USD ≈ 7.1 CNY)
+  // Prefer primary project budget (`money:budget` / `money:general`) over trailing recurring ops/retainer clauses (`money:recurring_ops`)
+  const moneyMentions = applicantNumbers.filter(
+    (m) =>
+      (m.family === "money_cny" || m.family === "money_usd") &&
+      m.topicTag !== "ancillary",
+  );
+  const primaryMoneyMentions = moneyMentions.filter(
+    (m) => m.isRecurringMaintenance !== true,
+  );
+  const candidatePool =
+    primaryMoneyMentions.length > 0 ? primaryMoneyMentions : moneyMentions;
+  const candidateLatestMoney =
+    candidatePool.length > 0
+      ? candidatePool[candidatePool.length - 1]
+      : undefined;
+  const budgetWasWithdrawn =
+    candidateLatestMoney !== undefined &&
+    isMoneyMentionWithdrawnInLaterText(turns, candidateLatestMoney);
+  const latestMoney = budgetWasWithdrawn ? undefined : candidateLatestMoney;
+
+  let originalBudgetText: string | null = null;
+  let fxRateNote: string | null = null;
+  if (latestMoney) {
+    originalBudgetText = latestMoney.rawLabel;
+    const hostHasCnyRule = numericThresholds.some(
+      (r) => r.family === "money_cny",
+    );
+    const hostHasUsdRule = numericThresholds.some(
+      (r) => r.family === "money_usd",
+    );
+    if (latestMoney.family === "money_usd") {
+      if (latestMoney.isRange && Number.isFinite(latestMoney.maxNormalized)) {
+        const minCny = Math.round(
+          latestMoney.minNormalized * USD_TO_CNY_RATE,
+        ).toLocaleString("en-US");
+        const maxCny = Math.round(
+          latestMoney.maxNormalized * USD_TO_CNY_RATE,
+        ).toLocaleString("en-US");
+        fxRateNote = `按 1 USD ≈ ${String(USD_TO_CNY_RATE)} CNY 折算约 ¥${minCny}–¥${maxCny} CNY`;
+      } else {
+        const repCny = Math.round(
+          latestMoney.representativeValue * USD_TO_CNY_RATE,
+        ).toLocaleString("en-US");
+        fxRateNote = `按 1 USD ≈ ${String(USD_TO_CNY_RATE)} CNY 折算约 ¥${repCny} CNY`;
+      }
+    } else if (
+      latestMoney.family === "money_cny" &&
+      hostHasUsdRule &&
+      !hostHasCnyRule
+    ) {
+      const repUsd = Math.round(
+        latestMoney.representativeValue / USD_TO_CNY_RATE,
+      ).toLocaleString("en-US");
+      fxRateNote = `按 1 USD ≈ ${String(USD_TO_CNY_RATE)} CNY 折算约 $${repUsd} USD`;
+    }
+  }
+
+  // Compute unanswered owner questions (`missing_questions`)
+  const defaultQuestions = inferDefaultQuestionsForContext(
+    criteriaText,
+    criteriaText,
+  );
+  const explicitQuestions = splitQuestionsIntoIndividualItems(questionsText);
+  const questionSource =
+    explicitQuestions.length > 0
+      ? explicitQuestions
+      : splitQuestionsIntoIndividualItems(defaultQuestions);
+  const missingQuestions: string[] = [];
+  for (const qItem of questionSource) {
+    if (
+      cleanConversation.length === 0 ||
+      !isIndividualQuestionAnswered(
+        qItem,
+        cleanConversation,
+        slots,
+        applicantNumbers,
+      )
+    ) {
+      if (!missingQuestions.includes(qItem)) {
+        missingQuestions.push(qItem);
+      }
+    }
+  }
+
+  // Check spam / reject rules / domain tokens for structured 6D classification
+  const explicitlyInvitesAds =
+    !/(?:推销|广告|刷单|中介|推广|引流|卖课|贷款|发票|税筹)/u.test(rejectText) &&
+    /(?:寻找|诚寻|招募|急招|需要|求推荐|征集|欢迎|采购)[^，。；;\n]{0,14}(?:广告(?:代理|公司|服务商|投放团队)|推广(?:代理|机构|服务商|渠道|合作)|代运营(?:团队|公司|服务商)|营销推广机构)/u.test(
+      criteriaText,
+    );
+  const spamBaseHits = (
+    explicitlyInvitesAds ? HARD_FRAUD_SPAM_SIGNALS : AD_SPAM_SIGNALS
+  ).filter(
+    (sig) =>
+      containsTermUnnegated(cleanConversation, sig) &&
+      !isSystemDomainSubjectRatherThanSpam(cleanConversation, sig),
+  );
+  const coldPitchScorecardMatch =
+    !explicitlyInvitesAds &&
+    !BUYER_PROCUREMENT_INTENT_REGEX.test(cleanConversation)
+      ? PURE_COLD_SOLICITATION_PITCH_REGEX.exec(cleanConversation)
+      : null;
+  const spamHits = [
+    ...spamBaseHits,
+    ...(coldPitchScorecardMatch ? [coldPitchScorecardMatch[0].trim()] : []),
+  ];
+
+  const structuredRejects = extractStructuredRejectPhrases(rejectText);
+  const hitRejectPhrases: string[] = [];
+  for (const item of structuredRejects) {
+    if (
+      containsTermUnnegated(cleanConversation, item.phrase, {
+        skipInterrogative: true,
+      })
+    ) {
+      if (
+        item.exclusiveOnly &&
+        applicantIndicatesOtherExperience(cleanConversation, [item.phrase])
+      ) {
+        continue;
+      }
+      hitRejectPhrases.push(item.phrase);
+    }
+  }
+  const compoundHits = findCompoundRejectHits({
+    applicantText: cleanConversation,
+    rejectText,
+    rejectPhrases: structuredRejects
+      .filter((i) => !i.exclusiveOnly)
+      .map((i) => i.phrase),
+    memories: [],
+  });
+  for (const ch of compoundHits) {
+    if (!hitRejectPhrases.includes(ch)) {
+      hitRejectPhrases.push(ch);
+    }
+  }
+
+  const coreReqTokens = extractPositiveDomainTokens(criteriaText);
+  const positiveDomainTokens = extractPositiveDomainTokens(
+    `${criteriaText} ${questionsText}`,
+  );
+  const applicantForNegation = cleanConversation
+    .toLowerCase()
+    .replace(/(?:还没有|没有|暂无|尚无)\s*现成(?:的)?/gu, "需新建");
+  const negatedCoreTokens = coreReqTokens.filter((tok) =>
+    containsTermExplicitlyNegated(applicantForNegation, tok.toLowerCase(), {
+      skipInterrogative: true,
+    }),
+  );
+  const hitPositiveTokens = positiveDomainTokens.filter((tok) =>
+    containsTermUnnegated(cleanConversation, tok.toLowerCase(), {
+      skipInterrogative: true,
+    }),
+  );
+
+  let hardDisqualifier: string | null = null;
+
+  // ── Dimension 1: `problem_impact` (业务痛点与诉求, weight 25) ──
+  let problemState: CriterionVerificationState = "unknown";
+  let problemExcerpt = "";
+  if (spamHits.length > 0) {
+    problemState = "contradicted";
+    problemExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        spamHits.some((sig) => c.toLowerCase().includes(sig.toLowerCase())),
+      ) || clipEvidenceExcerpt(cleanConversation);
+    hardDisqualifier ??= `触发推广/垃圾广告拦截：${spamHits.slice(0, 3).join("、")}`;
+  } else if (!isEmptyOrTrivial) {
+    const painClause = findBestEvidenceClause(
+      clauses,
+      (c) =>
+        c.length >= 6 &&
+        PROBLEM_PAIN_IMPACT_REGEX.test(c) &&
+        !isProblemImpactClauseNegated(c),
+    );
+    if (painClause.length > 0) {
+      problemState = "confirmed";
+      problemExcerpt = painClause;
+    } else if (
+      cleanConversation.length >= 6 &&
+      clauses.some((c) => !isProblemImpactClauseNegated(c) && !isAuthorityClauseNegated(c))
+    ) {
+      problemState = "inferred";
+      problemExcerpt = clipEvidenceExcerpt(
+        clauses.find((c) => !isProblemImpactClauseNegated(c) && !isAuthorityClauseNegated(c)) ??
+          cleanConversation,
+      );
+    }
+  }
+
+  // ── Dimension 3 (evaluated early for hardDisqualifier priority): `budget_fit` (预算门槛核验, weight 20) ──
+  let budgetState: CriterionVerificationState = "unknown";
+  let budgetExcerpt = "";
+  const budgetViolation =
+    thresholdEval.violated &&
+    (thresholdEval.violated.rule.family === "money_cny" ||
+      thresholdEval.violated.rule.family === "money_usd" ||
+      thresholdEval.violated.rule.family === "items")
+      ? thresholdEval.violated
+      : null;
+  const budgetAmbiguous = thresholdEval.ambiguous.find(
+    (a) =>
+      a.rule.family === "money_cny" ||
+      a.rule.family === "money_usd" ||
+      a.rule.family === "items",
+  );
+  const hitFreeSwapReject = BUDGET_FREE_OR_SWAP_SIGNALS.find(
+    (sig) =>
+      rejectText.includes(sig.slice(0, 2)) &&
+      containsTermUnnegated(cleanConversation, sig, { skipInterrogative: true }),
+  );
+
+  if (budgetViolation) {
+    budgetState = "contradicted";
+    budgetExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.includes(budgetViolation.actual.rawLabel),
+      ) || clipEvidenceExcerpt(budgetViolation.actual.rawLabel);
+    const reqZh = formatRuleRequirementZh(budgetViolation.rule);
+    const fxSuffix =
+      fxRateNote && budgetViolation.actual.family !== budgetViolation.rule.family
+        ? `（${fxRateNote}）`
+        : "";
+    hardDisqualifier ??= `预算/规模未达硬门槛：当前 ${budgetViolation.actual.rawLabel}${fxSuffix}，要求${reqZh}`;
+  } else if (hitFreeSwapReject) {
+    budgetState = "contradicted";
+    budgetExcerpt =
+      findBestEvidenceClause(clauses, (c) => c.includes(hitFreeSwapReject)) ||
+      clipEvidenceExcerpt(hitFreeSwapReject);
+    hardDisqualifier ??= `触犯报价合作红线：${hitFreeSwapReject}`;
+  } else if (budgetAmbiguous) {
+    budgetState = "inferred";
+    budgetExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.includes(budgetAmbiguous.actual.rawLabel),
+      ) || clipEvidenceExcerpt(budgetAmbiguous.actual.rawLabel);
+  } else if (latestMoney && latestMoney.isAffirmative) {
+    budgetState = "confirmed";
+    budgetExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.includes(latestMoney.rawLabel),
+      ) || clipEvidenceExcerpt(latestMoney.rawLabel);
+  } else if (!budgetWasWithdrawn && slots.budgetScale.filled) {
+    const isQualitative = slots.budgetScale.labelZh === "预算充足";
+    budgetState = isQualitative ? "inferred" : "confirmed";
+    budgetExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.includes(slots.budgetScale.labelZh),
+      ) || clipEvidenceExcerpt(slots.budgetScale.labelZh);
+  }
+
+  // ── Dimension 4: `authority` (决策人与主体, weight 15) ──
+  let authorityState: CriterionVerificationState = "unknown";
+  let authorityExcerpt = "";
+  const hitAuthorityReject = AUTHORITY_INTERMEDIARY_SIGNALS.find(
+    (sig) =>
+      hitRejectPhrases.some((r) => r.includes(sig)) ||
+      (rejectText.includes(sig) &&
+        containsTermUnnegated(cleanConversation, sig, {
+          skipInterrogative: true,
+        })),
+  );
+  if (hitAuthorityReject) {
+    authorityState = "contradicted";
+    authorityExcerpt =
+      findBestEvidenceClause(clauses, (c) => c.includes(hitAuthorityReject)) ||
+      clipEvidenceExcerpt(hitAuthorityReject);
+    hardDisqualifier ??= `主体身份不符合合作要求：${hitAuthorityReject}`;
+  } else if (!isEmptyOrTrivial) {
+    const authConfirmedClause = findBestEvidenceClause(
+      clauses,
+      (c) => AUTHORITY_CONFIRMED_REGEX.test(c) && !isAuthorityClauseNegated(c),
+    );
+    if (authConfirmedClause.length > 0) {
+      authorityState = "confirmed";
+      authorityExcerpt = authConfirmedClause;
+    } else {
+      const authInferredClause = findBestEvidenceClause(
+        clauses,
+        (c) => AUTHORITY_INFERRED_REGEX.test(c) && !isAuthorityClauseNegated(c),
+      );
+      if (authInferredClause.length > 0) {
+        authorityState = "inferred";
+        authorityExcerpt = authInferredClause;
+      }
+    }
+  }
+
+  // ── Dimension 5: `timeline` (交付周期与档期, weight 10) ──
+  let timelineState: CriterionVerificationState = "unknown";
+  let timelineExcerpt = "";
+  const validatedTimeline = extractValidatedTimelineFromTurns(turns);
+  const timelineRejectPhrase = hitRejectPhrases.find((p) =>
+    /(?:急单|当天|24小时|明天就要|加急|连夜)/u.test(p),
+  );
+  if (timelineRejectPhrase) {
+    timelineState = "contradicted";
+    timelineExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.includes(timelineRejectPhrase),
+      ) || clipEvidenceExcerpt(timelineRejectPhrase);
+    hardDisqualifier ??= `交付周期触犯排期红线：${timelineRejectPhrase}`;
+  } else if (validatedTimeline !== null) {
+    timelineState = "confirmed";
+    timelineExcerpt =
+      findBestEvidenceClause(clauses, (c) => c.includes(validatedTimeline)) ||
+      clipEvidenceExcerpt(validatedTimeline);
+  } else if (
+    !isEmptyOrTrivial &&
+    !TIMELINE_UNDETERMINED_REGEX.test(cleanConversation)
+  ) {
+    const roughTimelineClause = findBestEvidenceClause(clauses, (c) =>
+      TIMELINE_ROUGH_INFERRED_REGEX.test(c),
+    );
+    if (roughTimelineClause.length > 0) {
+      timelineState = "inferred";
+      timelineExcerpt = roughTimelineClause;
+    }
+  }
+
+  // ── Dimension 2: `delivery_fit` (合作范围匹配, weight 20) ──
+  let deliveryState: CriterionVerificationState = "unknown";
+  let deliveryExcerpt = "";
+  const nonBudgetNumericViolation =
+    thresholdEval.violated && !budgetViolation ? thresholdEval.violated : null;
+  const remainingRejectHits = hitRejectPhrases.filter(
+    (p) =>
+      p !== hitAuthorityReject &&
+      p !== timelineRejectPhrase &&
+      p !== hitFreeSwapReject,
+  );
+
+  if (nonBudgetNumericViolation) {
+    deliveryState = "contradicted";
+    deliveryExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.includes(nonBudgetNumericViolation.actual.rawLabel),
+      ) || clipEvidenceExcerpt(nonBudgetNumericViolation.actual.rawLabel);
+    hardDisqualifier ??= `资质/规模未达硬门槛：当前 ${nonBudgetNumericViolation.actual.rawLabel}，要求${formatRuleRequirementZh(nonBudgetNumericViolation.rule)}`;
+  } else if (remainingRejectHits.length > 0) {
+    deliveryState = "contradicted";
+    const firstRej = remainingRejectHits[0] ?? "";
+    deliveryExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.toLowerCase().includes(firstRej.toLowerCase()),
+      ) || clipEvidenceExcerpt(cleanConversation);
+    hardDisqualifier ??= `命中明确排除红线：${remainingRejectHits.slice(0, 3).join("、")}`;
+  } else if (
+    negatedCoreTokens.length >= 2 ||
+    (negatedCoreTokens.length === 1 && hitPositiveTokens.length <= 1)
+  ) {
+    deliveryState = "contradicted";
+    const firstNeg = negatedCoreTokens[0] ?? "";
+    deliveryExcerpt =
+      findBestEvidenceClause(clauses, (c) =>
+        c.toLowerCase().includes(firstNeg.toLowerCase()),
+      ) || clipEvidenceExcerpt(cleanConversation);
+    hardDisqualifier ??= `明确缺少核心合作要素：${negatedCoreTokens.slice(0, 3).join("、")}`;
+  } else if (
+    params.evalStatus === "mismatched" &&
+    hardDisqualifier === null &&
+    !isEmptyOrTrivial
+  ) {
+    deliveryState = "contradicted";
+    deliveryExcerpt = clipEvidenceExcerpt(
+      clauses[clauses.length - 1] ?? cleanConversation,
+    );
+    hardDisqualifier =
+      params.reasonSummary.trim().length > 0
+        ? clipEvidenceExcerpt(params.reasonSummary, 120)
+        : "合作方向与主理人设定门槛不匹配";
+  } else if (!isEmptyOrTrivial) {
+    if (hitPositiveTokens.length > 0 || slots.contextSpec.filled) {
+      deliveryState = "confirmed";
+      deliveryExcerpt =
+        findBestEvidenceClause(clauses, (c) =>
+          hitPositiveTokens.some((tok) =>
+            c.toLowerCase().includes(tok.toLowerCase()),
+          ),
+        ) ||
+        (slots.contextSpec.filled
+          ? findBestEvidenceClause(clauses, (c) =>
+              c.includes(slots.contextSpec.labelZh),
+            )
+          : "") ||
+        problemExcerpt ||
+        clipEvidenceExcerpt(clauses[0] ?? cleanConversation);
+    } else if (
+      params.evalStatus === "matched" ||
+      params.evalStatus === "handed_off" ||
+      problemState === "confirmed"
+    ) {
+      deliveryState = "inferred";
+      deliveryExcerpt =
+        problemExcerpt || clipEvidenceExcerpt(clauses[0] ?? cleanConversation);
+    }
+  }
+
+  // ── Dimension 6: `next_step` (下一步动作与留资, weight 10) ──
+  let nextStepState: CriterionVerificationState = "unknown";
+  let nextStepExcerpt = "";
+  if (!isEmptyOrTrivial) {
+    const contactOrActionClause = findBestEvidenceClause(clauses, (c) =>
+      NEXT_STEP_CONTACT_OR_ACTION_REGEX.test(c),
+    );
+    if (contactOrActionClause.length > 0) {
+      nextStepState = "confirmed";
+      nextStepExcerpt = contactOrActionClause;
+    } else if (params.evalStatus === "handed_off") {
+      nextStepState = "confirmed";
+      nextStepExcerpt = clipEvidenceExcerpt(
+        clauses[clauses.length - 1] ?? cleanConversation,
+      );
+    } else {
+      const inferredNextClause = findBestEvidenceClause(clauses, (c) =>
+        NEXT_STEP_INFERRED_REGEX.test(c),
+      );
+      if (inferredNextClause.length > 0) {
+        nextStepState = "inferred";
+        nextStepExcerpt = inferredNextClause;
+      }
+    }
+  }
+
+  const criteria: readonly LeadQualificationCriterion[] = Object.freeze([
+    Object.freeze({
+      key: "problem_impact",
+      label_zh: "业务痛点与诉求",
+      weight: 25,
+      state: problemState,
+      evidence_excerpt: problemExcerpt,
+    }),
+    Object.freeze({
+      key: "delivery_fit",
+      label_zh: "合作范围匹配",
+      weight: 20,
+      state: deliveryState,
+      evidence_excerpt: deliveryExcerpt,
+    }),
+    Object.freeze({
+      key: "budget_fit",
+      label_zh: "预算门槛核验",
+      weight: 20,
+      state: budgetState,
+      evidence_excerpt: budgetExcerpt,
+    }),
+    Object.freeze({
+      key: "authority",
+      label_zh: "决策人与主体",
+      weight: 15,
+      state: authorityState,
+      evidence_excerpt: authorityExcerpt,
+    }),
+    Object.freeze({
+      key: "timeline",
+      label_zh: "交付周期与档期",
+      weight: 10,
+      state: timelineState,
+      evidence_excerpt: timelineExcerpt,
+    }),
+    Object.freeze({
+      key: "next_step",
+      label_zh: "下一步动作与留资",
+      weight: 10,
+      state: nextStepState,
+      evidence_excerpt: nextStepExcerpt,
+    }),
+  ]);
+
+  // Decoupled completeness_pct (0..100) vs fit_score (0..100 | null)
+  let completenessWeighted = 0;
+  let verifiedCount = 0;
+  for (const c of criteria) {
+    if (c.state === "confirmed" || c.state === "contradicted") {
+      completenessWeighted += c.weight;
+      verifiedCount += 1;
+    } else if (c.state === "inferred") {
+      completenessWeighted += c.weight * 0.5;
+    }
+  }
+  const completenessPct = Math.min(
+    100,
+    Math.max(0, Math.round(completenessWeighted)),
+  );
+
+  const hostHasMoneyThreshold = numericThresholds.some(
+    (r) => r.family === "money_cny" || r.family === "money_usd",
+  );
+
+  let fitScore: number | null;
+  if (isEmptyOrTrivial) {
+    fitScore = null;
+  } else if (params.matchScore !== null && Number.isFinite(params.matchScore)) {
+    const clamped = Math.min(100, Math.max(0, Math.round(params.matchScore)));
+    fitScore =
+      hardDisqualifier !== null || params.evalStatus === "mismatched"
+        ? Math.min(clamped, 32)
+        : clamped;
+  } else {
+    if (hardDisqualifier !== null || params.evalStatus === "mismatched") {
+      fitScore = 24;
+    } else if (
+      params.evalStatus === "matched" ||
+      params.evalStatus === "handed_off"
+    ) {
+      fitScore = 88;
+    } else if (params.evalStatus === "borderline") {
+      fitScore = 66;
+    } else {
+      fitScore = 52;
+    }
+  }
+
+  // If host configured an explicit money/budget threshold and budget has NOT been verified yet, cap fit_score <= 75!
+  if (
+    fitScore !== null &&
+    hostHasMoneyThreshold &&
+    budgetState === "unknown"
+  ) {
+    fitScore = Math.min(fitScore, 75);
+  }
+
+  // Filter missingQuestions once 6D states are resolved so scope/problem/authority questions already confirmed aren't falsely flagged missing
+  const resolvedMissingQuestions = missingQuestions.filter((qItem) => {
+    if (cleanConversation.length === 0) {
+      return true;
+    }
+    const asksBudgetHere =
+      /(?:预算|报价|费用|价格|金额|单价|投入|起订|\bbudget\b|\bprice\b|\bcost\b)/iu.test(
+        qItem,
+      );
+    const asksTimelineHere =
+      /(?:时间|周期|工期|交期|排期|档期|何时|什么时候|上线|交付|\btimeline\b|\bwhen\b|\bschedule\b|\bdeadline\b)/iu.test(
+        qItem,
+      );
+    if (asksBudgetHere || asksTimelineHere) {
+      const bOk = !asksBudgetHere || budgetState === "confirmed" || budgetState === "contradicted";
+      const tOk = !asksTimelineHere || timelineState === "confirmed" || timelineState === "contradicted";
+      return !(bOk && tOk);
+    }
+    if (
+      /(?:诉求|范围|场景|痛点|背景|想做|需求|\bscope\b|\bgoal\b|\bneed\b)/iu.test(
+        qItem,
+      ) &&
+      problemState === "confirmed" &&
+      (deliveryState === "confirmed" || deliveryState === "inferred")
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  return Object.freeze({
+    fit_score: fitScore,
+    completeness_pct: completenessPct,
+    verified_count: verifiedCount,
+    total_criteria_count: criteria.length,
+    hard_disqualifier: hardDisqualifier,
+    original_budget_text: originalBudgetText,
+    fx_rate_note: fxRateNote,
+    missing_questions: Object.freeze(resolvedMissingQuestions),
+    criteria,
+  });
+}
+
+const PEER_REFERENCE_BUDGET_ANCHOR_REGEX =
+  /(?:参考同行|参照同行|按同行|(?:同行|友商|别家|其他家|其他团队)[^。；，,\n]{0,8}(?:报价|报的|给的?(?:报价|价格|方案)|要价)|市场同行价?)/iu;
+
+/**
+ * Detects whether the client's stated budget references a competitor / peer quote anchor
+ * (e.g. "参考同行报价 15万") so the proposal compiler can emit a `peer_reference_budget_anchor` diagnostic.
+ */
+export function hasPeerReferenceBudgetAnchor(conversationText: string): boolean {
+  const clean = redactSensitiveDiagnostics(conversationText ?? "").trim();
+  if (clean.length === 0) {
+    return false;
+  }
+  return PEER_REFERENCE_BUDGET_ANCHOR_REGEX.test(clean);
+}
+
+/**
+ * Extracts a structured affirmative monetary budget in minor units (integer cents / 分)
+ * without cross-currency conflation or hallucinating unmentioned amounts.
+ */
+export function extractStructuredLeadBudget(conversationText: string): {
+  readonly currency: "CNY" | "USD";
+  readonly amount_minor: number;
+  readonly raw_label: string;
+  readonly is_peer_reference?: boolean;
+} | null {
+  const clean = redactSensitiveDiagnostics(conversationText ?? "").trim();
+  if (clean.length === 0) {
+    return null;
+  }
+  const turns = clean
+    .split(/\r?\n+/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (turns.length === 0) {
+    return null;
+  }
+  const mentions = extractApplicantNumericMentionsAcrossTurns(turns).filter(
+    (m) =>
+      (m.family === "money_cny" || m.family === "money_usd") &&
+      m.topicTag !== "ancillary" &&
+      m.isAffirmative &&
+      Number.isFinite(m.representativeValue) &&
+      m.representativeValue > 0,
+  );
+  const primaryMentions = mentions.filter(
+    (m) => m.isRecurringMaintenance !== true,
+  );
+  const pool = primaryMentions.length > 0 ? primaryMentions : mentions;
+  const latest = pool.length > 0 ? pool[pool.length - 1] : undefined;
+  if (!latest || isMoneyMentionWithdrawnInLaterText(turns, latest)) {
+    return null;
+  }
+  const currency: "CNY" | "USD" =
+    latest.family === "money_usd" ? "USD" : "CNY";
+  const amountMinor = Math.round(latest.representativeValue * 100);
+  if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) {
+    return null;
+  }
+  const isPeerRef = PEER_REFERENCE_BUDGET_ANCHOR_REGEX.test(clean);
+  return Object.freeze({
+    currency,
+    amount_minor: amountMinor,
+    raw_label: latest.rawLabel,
+    ...(isPeerRef ? { is_peer_reference: true } : {}),
   });
 }

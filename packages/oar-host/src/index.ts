@@ -38,10 +38,12 @@ import {
   defaultRuntimes,
   orient,
   type AuthStatus,
+  type FailureClass,
   type InstallationSnapshot,
   type OrientOptions,
   type Runtime,
   type SessionOptions,
+  type TurnOutcome,
 } from "@botiverse/oar";
 import {
   initialStatus,
@@ -98,6 +100,7 @@ export {
 export type { Runtime as OarRuntime } from "@botiverse/oar";
 
 export {
+  CLI_MEMORY_UNCHANGED_MARKER,
   buildCliMemoryMaintenancePrompt,
   discoverLocalCliMemoryPointers,
   isSensitiveCliMemoryPathName,
@@ -668,6 +671,9 @@ export type LiveOarTurnOptions = LiveOarTurnInput;
 export interface LiveOarTurnResult {
   readonly runtimeId: string;
   readonly turnKind: "ended" | "handled" | "rejected" | "interrupted";
+  /** An ended turn may have failed after producing text or staging file edits. */
+  readonly turnOutcome: TurnOutcome["kind"] | null;
+  readonly failureClass?: FailureClass;
   readonly assistantText: string;
   readonly observedRecordCount: number;
   readonly effectiveCwd: string;
@@ -1475,6 +1481,10 @@ export async function runLiveOarTurn(
     return Object.freeze({
       runtimeId: runtime.id,
       turnKind: run.kind,
+      turnOutcome: run.kind === "ended" ? run.outcome.kind : null,
+      ...(run.kind === "ended" && run.outcome.kind === "failed"
+        ? { failureClass: run.outcome.failure }
+        : {}),
       assistantText: redactSensitiveDiagnostics(rawAssistantText),
       observedRecordCount,
       effectiveCwd: effectiveLaunchConfig.cwd,

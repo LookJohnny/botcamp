@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delayMs } from "node:timers/promises";
 import {
   redactSensitiveDiagnostics,
   type ConnectionInspection,
 } from "@botcamp/agent-adapter";
+import type { CommercialProposalDomainIR, V55Provider } from "@botcamp/contracts";
 import {
   OarTurnAbortedError,
   runLiveOarTurn,
@@ -13,8 +15,24 @@ import {
   type ControlledOarRuntimeFamily,
   type OarRuntime,
 } from "@botcamp/oar-host";
-import { executeMemoryPulseJob } from "./cli-memory-executor.js";
+import {
+  LocalReverseMcpBridge,
+  REVERSE_MCP_TOOL_NAMES,
+  ReverseMcpClient,
+  ReverseMcpError,
+  isReverseMcpToolName,
+  type AttachedStdioTransport,
+  type LocalReverseMcpBridgeOptions,
+  type ReverseMcpClientOptions,
+  type ReverseMcpToolDescriptor,
+  type RunningReverseMcpBridgeInfo,
+} from "./a2a-mcp-bridge.js";
+import {
+  executeMemoryPulseJob,
+  resolveBotcampMemoryFilePath,
+} from "./cli-memory-executor.js";
 import { isSensitiveSecretFile } from "./data-plane-transfer.js";
+import { DEFAULT_V55_TEXT_TIMEOUT_MS, executeV55Text, type V55TextSettings } from "./v55-text.js";
 import {
   ManagedWorkspaceEngine,
   WorkspaceWriteBackConflictError,
@@ -22,6 +40,14 @@ import {
   type StagedInputFile,
   type WorkspacePatchManifestEntry,
 } from "./managed-workspace.js";
+import {
+  buildCommercialWbsProbePrompt,
+  buildDeterministicCommercialDomainIR,
+  normalizeCommercialProposalDomainIR,
+  parseCommercialWbsProbePayload,
+  probeWhitelistedReferenceAssets,
+  scrubLocalPathsAndSecrets,
+} from "./reference-assets.js";
 
 export interface RunnerInputFileManifestItem {
   readonly upload_id: string | null;
@@ -32,15 +58,36 @@ export interface RunnerInputFileManifestItem {
   readonly inline_data_base64?: string;
 }
 
+export {
+  LocalReverseMcpBridge,
+  REVERSE_MCP_TOOL_NAMES,
+  ReverseMcpClient,
+  ReverseMcpError,
+  isReverseMcpToolName,
+  type AttachedStdioTransport,
+  type LocalReverseMcpBridgeOptions,
+  type ReverseMcpClientOptions,
+  type ReverseMcpToolDescriptor,
+  type RunningReverseMcpBridgeInfo,
+};
+
 export interface ClaimedRunnerBotJob {
   readonly job_id: string;
+  readonly owner_actor_id?: string | null;
+  readonly v55_expires_at?: string;
+  readonly v55_provider?: V55Provider;
   readonly job_kind?:
     | "execute"
+    | "v55_text"
+    | "a2a_execute"
     | "apply_changes"
     | "rollback_changes"
-    | "memory_pulse";
+    | "memory_pulse"
+    | "commercial_wbs_probe";
   /** JSON-encoded `CliMemoryPulseJobPayload` for `job_kind: "memory_pulse"`. */
   readonly memory_pulse_payload_json?: string | null;
+  /** JSON-encoded payload for `job_kind: "commercial_wbs_probe"`. */
+  readonly wbs_probe_payload_json?: string | null;
   readonly task_id: string | null;
   readonly thread_id: string | null;
   readonly bot_message_id: string | null;
@@ -48,7 +95,11 @@ export interface ClaimedRunnerBotJob {
   readonly parent_comment_id: string | null;
   readonly bot_handle: string;
   readonly oar_runtime_family: ControlledOarRuntimeFamily;
-  readonly permission_profile: "read_only_probe" | "managed_workspace";
+  readonly permission_profile:
+    | "read_only_probe"
+    | "review_comment_only"
+    | "managed_workspace"
+    | "external_side_effect";
   readonly prompt: string;
   readonly source_project_dir: string | null;
   readonly target_attempt_id?: string | null;
@@ -57,6 +108,13 @@ export interface ClaimedRunnerBotJob {
   readonly input_files_json?: string | null;
   readonly task_grant_token?: string | null;
   readonly task_grant_expires_at?: string | null;
+  /** Short-lived Ed25519 JWS Reverse MCP token for `job_kind: "a2a_execute"` (held strictly in Runner memory). */
+  readonly reverse_mcp_token?: string | null;
+  readonly trace_id?: string | null;
+  readonly span_id?: string | null;
+  readonly dag_node_id?: string | null;
+  /** True when executing an external / cross-owner A2A task that must not load host HOME or global MEMORY.md. */
+  readonly cross_owner?: boolean;
   readonly input_file_manifests?: readonly RunnerInputFileManifestItem[];
   readonly delegation_depth?: number;
   readonly review_id?: string | null;
@@ -87,6 +145,9 @@ export type RunnerControlDirective =
   | "reprobe";
 
 export interface LocalBotJobWorkerOptions {
+  readonly v55TextSettings?: V55TextSettings;
+  /** Separate from interactive turns, always capped by the text grant's expiry. */
+  readonly v55TextTimeoutMs?: number;
   readonly apiUrl: string;
   readonly deviceCredential: string;
   readonly workspacesBaseDir?: string;
@@ -110,14 +171,26 @@ export interface LocalBotJobWorkerOptions {
   ) => Promise<void> | void;
   /**
    * Persistent 「我的小本本」 `MEMORY.md` path override for `memory_pulse` jobs (defaults to
-   * `BOTCAMP_MEMORY_FILE_PATH` or `~/.botcamp/MEMORY.md`, auto-migrating a legacy
-   * `~/.botcamp/BOTCAMP_MEMORY.md`).
+   * `BOTCAMP_MEMORY_FILE_PATH`, `BOTCAMP_MEMORY_FILE` or `~/.botcamp/MEMORY.md`).
+   * The claimed owner determines which notebook at that location may be used.
    */
   readonly memoryFilePath?: string;
   /** Home directory used for Agent CLI memory pointer discovery (defaults to `os.homedir()`). */
   readonly memoryHomeDir?: string;
   /** Turn timeout for `memory_pulse` jobs (defaults to max(turnTimeoutMs, 300s)). */
   readonly memoryPulseTurnTimeoutMs?: number;
+  /** Turn timeout for `commercial_wbs_probe` jobs (defaults to turnTimeoutMs). */
+  readonly wbsProbeTurnTimeoutMs?: number;
+  /** Optional default whitelisted local reference directories for `commercial_wbs_probe`. */
+  readonly referenceAssetDirs?: readonly string[];
+  /**
+   * Whether an OS-level read-only filesystem sandbox (e.g., Seatbelt / Landlock / container)
+   * restricts child CLI reads outside `0o555` `cwd` during `commercial_wbs_probe`.
+   * Defaults to `false`: unless `true` or an isolated `customRuntime` is supplied, the probe
+   * deterministically uses the local Node manifest/directory scanner without spawning a native CLI
+   * process that would inherit arbitrary host filesystem read access.
+   */
+  readonly wbsProbeOsFilesystemSandboxEnforced?: boolean;
 }
 
 export function connectorIdForRuntimeFamily(
@@ -225,6 +298,10 @@ const MAX_UPLOAD_ARTIFACT_TEXT_BYTES = 512 * 1024;
 const SENSITIVE_CONTENT_PROBE_BYTES = 16 * 1024;
 const COMPLETE_RECEIPT_RETRY_BACKOFFS_MS = [100, 250] as const;
 
+function isTransientControlStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
 function hasParentTraversalSegment(relPath: string): boolean {
   return relPath.split("/").some((segment) => segment === "..");
 }
@@ -247,9 +324,20 @@ function readFileBoundedWithStat(
   if (!st.isFile() || st.isSymbolicLink()) {
     return { exists: false, size: 0, bytes: null, probe: undefined };
   }
-  const fd = fs.openSync(absPath, "r");
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(absPath, openFlags);
+  } catch {
+    return { exists: false, size: 0, bytes: null, probe: undefined };
+  }
   try {
     const fdStat = fs.fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== st.dev || fdStat.ino !== st.ino) {
+      return { exists: false, size: 0, bytes: null, probe: undefined };
+    }
     const size = fdStat.size;
     if (size <= maxBytes) {
       const buf = Buffer.allocUnsafe(size);
@@ -285,12 +373,6 @@ function readFileBoundedWithStat(
   }
 }
 
-function delayMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
 const EXTENSION_LANGUAGES: Readonly<Record<string, string>> = Object.freeze({
   ".ts": "typescript",
   ".tsx": "tsx",
@@ -317,9 +399,14 @@ function inferLanguage(filename: string): string {
 }
 
 const SENSITIVE_SUBPROCESS_ENV_KEYS = new Set<string>([
+  // The Runner resolves the owner-specific path. Child CLIs only need the staged copy.
+  "BOTCAMP_MEMORY_FILE_PATH",
+  "BOTCAMP_MEMORY_FILE",
   "BOTCAMP_DEVICE_CREDENTIAL",
   "BOTCAMP_DEV_DEVICE_CREDENTIAL",
   "BOTCAMP_TASK_GRANT_TOKEN",
+  "BOTCAMP_REVERSE_MCP_TOKEN",
+  "REVERSE_MCP_TOKEN",
   "BOTCAMP_RUNNER_LOCAL_TOKEN",
   "BOTCAMP_SESSION_TOKEN",
   "BOTCAMP_API_KEY",
@@ -516,6 +603,8 @@ function extractFencedArtifactBlocks(
  * live `progress` + `complete`/`fail` back to the BotCamp API gateway.
  */
 export class LocalBotJobWorker {
+  private readonly v55TextSettings: V55TextSettings;
+  private readonly v55TextTimeoutMs: number;
   private readonly apiUrl: string;
   private readonly deviceCredential: string;
   private readonly workspacesBaseDir: string;
@@ -540,6 +629,9 @@ export class LocalBotJobWorker {
   private readonly memoryFilePath: string | undefined;
   private readonly memoryHomeDir: string | undefined;
   private readonly memoryPulseTurnTimeoutMs: number;
+  private readonly wbsProbeTurnTimeoutMs: number;
+  private readonly referenceAssetDirs: readonly string[];
+  private readonly wbsProbeOsFilesystemSandboxEnforced: boolean;
   updateExecutionEnv(nextEnv: Readonly<Record<string, string | null>>): void {
     this.env = nextEnv;
   }
@@ -549,9 +641,19 @@ export class LocalBotJobWorker {
   private readonly activeJobLeases = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  private stoppedExplicitly = false;
+  private stopEpoch = 0;
   private busy = false;
 
   constructor(options: LocalBotJobWorkerOptions) {
+    this.v55TextSettings = options.v55TextSettings ?? {};
+    const textTimeout = options.v55TextTimeoutMs ?? Number(
+      options.env?.["BOTCAMP_V55_TEXT_TIMEOUT_MS"] ?? process.env["BOTCAMP_V55_TEXT_TIMEOUT_MS"],
+    );
+    this.v55TextTimeoutMs =
+      Number.isInteger(textTimeout) && textTimeout > 0 && textTimeout <= 2_147_483_647
+        ? textTimeout
+        : DEFAULT_V55_TEXT_TIMEOUT_MS;
     this.apiUrl = options.apiUrl.trim().replace(/\/+$/, "");
     this.deviceCredential = options.deviceCredential.trim();
     this.workspacesBaseDir = path.resolve(
@@ -580,6 +682,13 @@ export class LocalBotJobWorker {
     this.memoryPulseTurnTimeoutMs =
       options.memoryPulseTurnTimeoutMs ??
       Math.max(this.turnTimeoutMs, DEFAULT_MEMORY_PULSE_TURN_TIMEOUT_MS);
+    this.wbsProbeTurnTimeoutMs =
+      options.wbsProbeTurnTimeoutMs ?? this.turnTimeoutMs;
+    this.referenceAssetDirs = Object.freeze([
+      ...(options.referenceAssetDirs ?? []),
+    ]);
+    this.wbsProbeOsFilesystemSandboxEnforced =
+      options.wbsProbeOsFilesystemSandboxEnforced === true;
     this.workspaceEngine = new ManagedWorkspaceEngine(this.workspacesBaseDir, {
       allowedSourceRoots: this.allowedSourceRoots,
     });
@@ -618,12 +727,21 @@ export class LocalBotJobWorker {
     if (includeTaskGrant && job.task_grant_token) {
       out["x-task-grant-token"] = job.task_grant_token;
     }
+    if (job.job_kind === "a2a_execute") {
+      if (typeof job.trace_id === "string" && job.trace_id.trim().length > 0) {
+        out["x-trace-id"] = job.trace_id.trim();
+      }
+      if (typeof job.span_id === "string" && job.span_id.trim().length > 0) {
+        out["x-span-id"] = job.span_id.trim();
+      }
+    }
     return Object.keys(out).length > 0 ? out : undefined;
   }
 
   private async postCompleteReceiptWithRetry(
     job: ClaimedRunnerBotJob,
     payload: Readonly<Record<string, unknown>>,
+    signal?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly status: number; readonly errorMessage?: string }> {
     const fullPayload = {
       ...payload,
@@ -637,20 +755,20 @@ export class LocalBotJobWorker {
     let lastError = "Failed to deliver runner job completion receipt.";
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      signal?.throwIfAborted();
       try {
         const res = await this.postRunnerControlJson(
           `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/complete`,
           fullPayload,
           extraHeaders,
+          signal,
         );
         if (res.ok) {
           return { ok: true, status: res.status };
         }
         lastStatus = res.status;
         lastError = `Failed to complete runner job (HTTP ${String(res.status)}).`;
-        const retryableStatus =
-          res.status === 408 || res.status === 429 || res.status >= 500;
-        if (!retryableStatus || attempt >= COMPLETE_RECEIPT_RETRY_BACKOFFS_MS.length) {
+        if (!isTransientControlStatus(res.status) || attempt >= COMPLETE_RECEIPT_RETRY_BACKOFFS_MS.length) {
           break;
         }
       } catch (err) {
@@ -663,7 +781,7 @@ export class LocalBotJobWorker {
         }
       }
       const backoffMs = COMPLETE_RECEIPT_RETRY_BACKOFFS_MS[attempt] ?? 100;
-      await delayMs(backoffMs);
+      await delayMs(backoffMs, undefined, { signal });
     }
 
     return { ok: false, status: lastStatus, errorMessage: lastError };
@@ -693,12 +811,15 @@ export class LocalBotJobWorker {
     if (this.running) {
       return;
     }
+    this.stoppedExplicitly = false;
     this.running = true;
     this.scheduleNext(50);
   }
 
   stop(reason = "worker_stopped"): void {
     this.running = false;
+    this.stoppedExplicitly = true;
+    this.stopEpoch += 1;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -735,13 +856,16 @@ export class LocalBotJobWorker {
   private async getRunnerControlJson<T = unknown>(
     routePath: string,
     timeoutMs = this.fetchTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly status: number; readonly body: T | null }> {
+    const timeout = AbortSignal.timeout(timeoutMs);
     const response = await this.fetchImpl(`${this.apiUrl}${routePath}`, {
       method: "GET",
       headers: {
         "x-device-credential": this.deviceCredential,
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     const text = await response.text().catch(() => "");
     let body: T | null = null;
@@ -759,8 +883,9 @@ export class LocalBotJobWorker {
     routePath: string,
     payload: unknown,
     extraHeaders?: Readonly<Record<string, string>>,
-    timeoutMs = this.fetchTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly status: number; readonly body: T | null }> {
+    const timeout = AbortSignal.timeout(this.fetchTimeoutMs);
     const response = await this.fetchImpl(`${this.apiUrl}${routePath}`, {
       method: "POST",
       headers: {
@@ -769,7 +894,8 @@ export class LocalBotJobWorker {
         ...(extraHeaders ?? {}),
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     const text = await response.text().catch(() => "");
     let body: T | null = null;
@@ -827,6 +953,7 @@ export class LocalBotJobWorker {
             headers: {
               "x-task-grant-token": grantToken,
             },
+            redirect: "error",
             signal: AbortSignal.timeout(this.fetchTimeoutMs),
           },
         );
@@ -907,9 +1034,10 @@ export class LocalBotJobWorker {
   }
 
   async pollOnce(): Promise<BotJobPollOutcome> {
-    if (this.busy) {
+    if (this.busy || this.stoppedExplicitly) {
       return Object.freeze({ claimed: false, jobId: null, status: "idle" });
     }
+    const pollStopEpoch = this.stopEpoch;
 
     if (this.isPaused()) {
       // Stay lightly responsive to control directives (`resume`, `emergency_stop`, `reprobe`)
@@ -936,7 +1064,7 @@ export class LocalBotJobWorker {
         readonly job: ClaimedRunnerBotJob | null;
         readonly paused?: boolean;
         readonly control_directives?: readonly RunnerControlDirective[];
-      }>("/v1/runner/jobs/claim", {});
+      }>("/v1/runner/jobs/claim", { v55_text_only: true });
 
       if (claimRes.ok && claimRes.body?.control_directives) {
         await this.applyControlDirectives(claimRes.body.control_directives);
@@ -951,6 +1079,24 @@ export class LocalBotJobWorker {
       }
 
       const job = claimRes.body.job;
+      if (this.stoppedExplicitly || this.stopEpoch !== pollStopEpoch) {
+        await this.postRunnerControlJson(
+          `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/stopped`,
+          {
+            partial_text: "",
+            summary: "本地 Runner 已停止，未启动已领取任务。",
+            ...(typeof job.lease_epoch === "number"
+              ? { lease_epoch: job.lease_epoch }
+              : {}),
+          },
+          this.buildJobLeaseHeaders(job, false),
+        ).catch(() => undefined);
+        return Object.freeze({
+          claimed: true,
+          jobId: job.job_id,
+          status: "stopped",
+        });
+      }
       return await this.executeClaimedJob(job);
     } finally {
       this.busy = false;
@@ -1405,7 +1551,24 @@ export class LocalBotJobWorker {
           ...(this.memoryHomeDir !== undefined
             ? { homeDir: this.memoryHomeDir }
             : {}),
-          sendProgress: async (summary, partialText) => {
+          ...(this.referenceAssetDirs.length > 0 ||
+          this.defaultSourceProjectDir !== null
+            ? {
+                referenceStackTags: (memoryFilePath) => probeWhitelistedReferenceAssets({
+                  candidates: [],
+                  memoryFilePath,
+                  fallbackSourceDirs: [
+                    ...this.referenceAssetDirs,
+                    this.defaultSourceProjectDir,
+                  ],
+                  allowedSourceRoots: this.allowedSourceRoots,
+                  ...(this.memoryHomeDir !== undefined
+                    ? { homeDir: this.memoryHomeDir }
+                    : {}),
+                }).combined_stack_tags,
+              }
+            : {}),
+          sendProgress: async (summary) => {
             try {
               const res = await this.postRunnerControlJson<{
                 readonly stop_requested?: boolean;
@@ -1413,7 +1576,6 @@ export class LocalBotJobWorker {
                 `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/progress`,
                 {
                   summary,
-                  ...(partialText !== undefined ? { partial_text: partialText } : {}),
                   ...leasePayload,
                 },
                 this.buildJobLeaseHeaders(job, false),
@@ -1433,11 +1595,11 @@ export class LocalBotJobWorker {
               this.buildJobLeaseHeaders(job, false),
             );
           },
-          postStopped: async (partialText) => {
+          postStopped: async () => {
             await this.postRunnerControlJson(
               `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/stopped`,
               {
-                partial_text: partialText,
+                partial_text: "",
                 summary: "已停下这次小本本整理。",
                 ...leasePayload,
               },
@@ -1457,51 +1619,66 @@ export class LocalBotJobWorker {
     }
   }
 
-  private async executeClaimedJob(
+  /**
+   * `commercial_wbs_probe`: runs a read-only (`0o555`) local 18-CLI WBS architecture & effort probe
+   * grounded in whitelisted local reference asset metadata (`package.json`, `pyproject.toml`,
+   * `Cargo.toml`, `go.mod`, directory modules — zero source code content & zero secret files)
+   * and `~/.botcamp/MEMORY.md` pitfalls, falling back deterministically if no CLI runtime is ready
+   * or the turn times out, and delivering `wbs_probe_receipt` (`CommercialProposalDomainIR`).
+   */
+  private async runCommercialWbsProbeJob(
     job: ClaimedRunnerBotJob,
   ): Promise<BotJobPollOutcome> {
-    const jobKind = job.job_kind ?? "execute";
-    if (jobKind === "apply_changes") {
-      return this.executeApplyChangesJob(job);
-    }
-    if (jobKind === "rollback_changes") {
-      return this.executeRollbackChangesJob(job);
-    }
-    if (jobKind === "memory_pulse") {
-      return this.runMemoryPulseJob(job);
-    }
-
-    let keepWorkspaceForReview = false;
-    let workspacePrepared = false;
-    const isReviewJob =
-      (typeof job.review_id === "string" && job.review_id.trim().length > 0) ||
-      (job.delegation_depth ?? 0) >= 1;
-    const effectivePermissionProfile: "read_only_probe" | "managed_workspace" =
-      isReviewJob ? "read_only_probe" : job.permission_profile;
     const abortController = new AbortController();
     this.activeJobControllers.set(job.job_id, abortController);
     this.activeJobLeases.set(job.job_id, job.lease_epoch ?? 0);
-    let latestPartialText = "";
-    let stopWatcher: ReturnType<typeof setInterval> | null = null;
+    const leasePayload =
+      typeof job.lease_epoch === "number" ? { lease_epoch: job.lease_epoch } : {};
+    let workspacePrepared = false;
 
-    const sendProgress = async (
-      summary: string,
-      partialText?: string,
-    ): Promise<void> => {
-      if (partialText && partialText.length > 0) {
-        latestPartialText = partialText;
+    let stopCheckInFlight = false;
+    const stopWatcher = setInterval(() => {
+      if (abortController.signal.aborted || stopCheckInFlight) {
+        return;
       }
+      stopCheckInFlight = true;
+      void this.getRunnerControlJson<{
+        readonly stop_requested?: boolean;
+        readonly control_directives?: readonly RunnerControlDirective[];
+      }>(
+        `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/status`,
+        Math.min(this.fetchTimeoutMs, 5_000),
+      )
+        .then((res) => {
+          if (res.ok && res.body?.control_directives?.length) {
+            void this.applyControlDirectives(res.body.control_directives);
+          }
+          if (
+            res.ok &&
+            res.body?.stop_requested === true &&
+            !abortController.signal.aborted
+          ) {
+            abortController.abort();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          stopCheckInFlight = false;
+        });
+    }, 200);
+    stopWatcher.unref();
+
+    const sendStructuredProbeProgress = async (
+      fixedSummary: string,
+    ): Promise<void> => {
       try {
         const res = await this.postRunnerControlJson<{
           readonly stop_requested?: boolean;
         }>(
           `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/progress`,
           {
-            summary,
-            ...(partialText !== undefined ? { partial_text: partialText } : {}),
-            ...(typeof job.lease_epoch === "number"
-              ? { lease_epoch: job.lease_epoch }
-              : {}),
+            summary: scrubLocalPathsAndSecrets(fixedSummary, 200),
+            ...leasePayload,
           },
           this.buildJobLeaseHeaders(job, false),
         );
@@ -1514,8 +1691,444 @@ export class LocalBotJobWorker {
     };
 
     try {
-      const candidateSourceDir =
-        job.source_project_dir ?? this.defaultSourceProjectDir;
+      const payload = parseCommercialWbsProbePayload(
+        job.wbs_probe_payload_json,
+        job.prompt,
+        job.source_project_dir ?? this.defaultSourceProjectDir,
+      );
+      const resolvedHomeDir = path.resolve(this.memoryHomeDir ?? os.homedir());
+      const memoryFilePath = resolveBotcampMemoryFilePath({
+        ...(this.memoryFilePath !== undefined
+          ? { explicitPath: this.memoryFilePath }
+          : {}),
+        ownerActorId: job.owner_actor_id ?? null,
+        homeDir: resolvedHomeDir,
+        workspacesBaseDir: this.workspacesBaseDir,
+      });
+
+      const probeBundle = probeWhitelistedReferenceAssets({
+        candidates: payload.reference_assets,
+        fallbackSourceDirs: this.referenceAssetDirs,
+        allowedSourceRoots: this.allowedSourceRoots,
+        homeDir: resolvedHomeDir,
+        memoryFilePath,
+        fallbackMemoryMarkdown: payload.existing_memory_markdown,
+      });
+
+      const fallbackIr = buildDeterministicCommercialDomainIR({
+        payload,
+        probeBundle,
+      });
+
+      // Stage ONLY sanitized metadata into an OS-enforced `0o555` `read_only_probe` workspace
+      const sanitizedMetadataJson = JSON.stringify(
+        {
+          schema: "botcamp.reference_probe_metadata.v1",
+          industry_template_kind: payload.industry_template_kind,
+          assets: probeBundle.assets,
+          combined_stack_tags: probeBundle.combined_stack_tags,
+          memory_pitfall_hits: probeBundle.memory_scan.pitfall_hits,
+        },
+        null,
+        2,
+      );
+      const layout = this.workspaceEngine.prepareAttemptWorkspace({
+        attempt_id: job.job_id,
+        permission_profile: "read_only_probe",
+        input_files: [
+          Object.freeze({
+            relative_path: "REFERENCE_ASSETS_SUMMARY.json",
+            content: sanitizedMetadataJson,
+          }),
+        ],
+      });
+      workspacePrepared = true;
+
+      await sendStructuredProbeProgress(
+        `已完成本机 ${String(probeBundle.assets.length)} 处参考资产与 MEMORY.md 只读扫描（0o555 隔离），正在由 ${job.oar_runtime_family} 测算 WBS 模块…`,
+      );
+
+      let domainIr: CommercialProposalDomainIR = fallbackIr;
+      let usedLiveCli = false;
+      let runtimeTurnSucceeded = false;
+
+      const customRuntime = this.customRuntimes[job.oar_runtime_family];
+      const canSafelySpawnWbsCli =
+        customRuntime !== undefined || this.wbsProbeOsFilesystemSandboxEnforced;
+
+      if (canSafelySpawnWbsCli) {
+        const launchConfig: ControlledOarLaunchConfig = {
+          cwd: layout.effective_cwd,
+          runtimeFamily: job.oar_runtime_family,
+          permissionProfile: "read_only_probe",
+          requireOsReadOnlyCwd: true,
+          ...(job.oar_runtime_family === "codex"
+            ? { nativePermissions: "inherit" as const }
+            : {}),
+          ...(job.oar_runtime_family === "claude"
+            ? { claudePermissionMode: "plan" as const }
+            : {}),
+          env: buildSanitizedOarEnvOverlay(
+            this.env,
+            process.env,
+            this.envAllowlist,
+          ),
+        };
+
+        const probePrompt = buildCommercialWbsProbePrompt({
+          payload,
+          probeBundle,
+          stagedMetadataPathHint: "../inputs/REFERENCE_ASSETS_SUMMARY.json",
+        });
+
+        let pendingProgressChain = Promise.resolve();
+        try {
+          const turnResult = await runLiveOarTurn({
+            runtimeFamily: job.oar_runtime_family,
+            prompt: probePrompt,
+            launchConfig,
+            timeoutMs: this.wbsProbeTurnTimeoutMs,
+            signal: abortController.signal,
+            ...(customRuntime !== undefined ? { customRuntime } : {}),
+            onProgress: () => {
+              // Strictly emit fixed structured status only — NEVER transmit raw CLI partialText or unvalidated stdout!
+              pendingProgressChain = pendingProgressChain.then(() =>
+                sendStructuredProbeProgress(
+                  `本机 ${job.oar_runtime_family} 只读探针正在生成 WBS 模块与技术边界…`,
+                ),
+              );
+            },
+          });
+          await pendingProgressChain;
+          if (abortController.signal.aborted) {
+            throw new OarTurnAbortedError(job.oar_runtime_family, "");
+          }
+          runtimeTurnSucceeded = true;
+          const normalized = normalizeCommercialProposalDomainIR({
+            rawCliText: turnResult.assistantText,
+            fallbackIr,
+            maxMilestoneIndex: payload.milestone_count,
+            currency: payload.currency,
+          });
+          domainIr = normalized.domainIr;
+          usedLiveCli = normalized.usedCliOutput;
+        } catch (turnErr) {
+          await pendingProgressChain.catch(() => undefined);
+          if (
+            turnErr instanceof OarTurnAbortedError ||
+            abortController.signal.aborted
+          ) {
+            throw turnErr;
+          }
+          // Timeout or unavailable local CLI: fall back deterministically to local metadata + MEMORY.md IR
+          domainIr = fallbackIr;
+          usedLiveCli = false;
+        }
+      }
+
+      if (abortController.signal.aborted) {
+        throw new OarTurnAbortedError(job.oar_runtime_family, "");
+      }
+
+      const completionSummary = usedLiveCli
+        ? `本机 ${job.oar_runtime_family} 已结合参考工程元数据完成 WBS 架构拆解（共 ${String(domainIr.wbs_modules.length)} 个交付模块，建议周期 ${String(domainIr.recommended_delivery_weeks)} 周）。`
+        : `已基于本机参考工程目录结构与 MEMORY.md 踩坑记录生成确定性 WBS 拆解（共 ${String(domainIr.wbs_modules.length)} 个交付模块，建议周期 ${String(domainIr.recommended_delivery_weeks)} 周）。`;
+
+      const delivered = await this.postCompleteReceiptWithRetry(job, {
+        assistant_text: completionSummary,
+        artifacts: [],
+        unified_diff: null,
+        diff_sha256: null,
+        has_source_changes: false,
+        wbs_probe_receipt: domainIr,
+        wbs_probe_mode: usedLiveCli ? "cli_enriched" : "deterministic_fallback",
+      });
+      if (!delivered.ok) {
+        return Object.freeze({
+          claimed: true,
+          jobId: job.job_id,
+          status: "failed",
+          errorMessage:
+            delivered.errorMessage ??
+            `Failed to deliver commercial_wbs_probe completion receipt (HTTP ${String(delivered.status)}).`,
+        });
+      }
+
+      if (runtimeTurnSucceeded && this.onRuntimeTurnSucceeded) {
+        try {
+          this.onRuntimeTurnSucceeded(job.oar_runtime_family);
+        } catch {
+          // Callback errors must not fail an already-completed job
+        }
+      }
+
+      return Object.freeze({
+        claimed: true,
+        jobId: job.job_id,
+        status: "completed",
+      });
+    } catch (error) {
+      if (
+        error instanceof OarTurnAbortedError ||
+        abortController.signal.aborted
+      ) {
+        try {
+          await this.postRunnerControlJson(
+            `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/stopped`,
+            {
+              partial_text: "",
+              summary: "已停止本机 WBS 只读探针任务。",
+              ...leasePayload,
+            },
+            this.buildJobLeaseHeaders(job, false),
+          );
+        } catch {
+          // Ignore report failure if API went offline
+        }
+        return Object.freeze({
+          claimed: true,
+          jobId: job.job_id,
+          status: "stopped",
+        });
+      }
+
+      const safeError =
+        scrubLocalPathsAndSecrets(
+          error instanceof Error ? error.message : String(error),
+          240,
+        ) || "本机 WBS 探针执行失败。";
+      try {
+        await this.postRunnerControlJson(
+          `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/fail`,
+          {
+            error_message: safeError,
+            ...leasePayload,
+          },
+          this.buildJobLeaseHeaders(job, false),
+        );
+      } catch {
+        // Ignore report failure if API went offline
+      }
+      return Object.freeze({
+        claimed: true,
+        jobId: job.job_id,
+        status: "failed",
+        errorMessage: safeError,
+      });
+    } finally {
+      clearInterval(stopWatcher);
+      this.activeJobControllers.delete(job.job_id);
+      this.activeJobLeases.delete(job.job_id);
+      if (workspacePrepared) {
+        try {
+          this.workspaceEngine.cleanupAttemptWorkspace(job.job_id);
+        } catch {
+          // Ignore cleanup errors on temp directories
+        }
+      }
+    }
+  }
+
+  private async runV55TextJob(job: ClaimedRunnerBotJob): Promise<BotJobPollOutcome> {
+    const jobId = job.job_id;
+    const route = `/v1/runner/jobs/${encodeURIComponent(jobId)}`;
+    const controller = new AbortController();
+    const deadline = Date.parse(job.v55_expires_at ?? "");
+    const remainingMs = Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : 0;
+    const signal = AbortSignal.any([
+      controller.signal, AbortSignal.timeout(Math.min(remainingMs, this.v55TextTimeoutMs)),
+    ]);
+    this.activeJobControllers.set(jobId, controller);
+    this.activeJobLeases.set(jobId, job.lease_epoch ?? 0);
+    let checking = false;
+    let consecutiveFailures = 0;
+    const transientFailure = () => {
+      if (++consecutiveFailures >= 3) controller.abort();
+    };
+    const check = async () => {
+      if (checking || signal.aborted) return;
+      checking = true;
+      try {
+        const state = await this.getRunnerControlJson<{
+          readonly stop_requested?: boolean;
+          readonly status?: string;
+          readonly control_directives?: readonly RunnerControlDirective[];
+        }>(`${route}/status`, Math.min(this.fetchTimeoutMs, 3_000), signal);
+        const status = state.body?.status;
+        // Revocation, a lost lease and terminal jobs must interrupt inference immediately.
+        if (
+          state.body?.stop_requested === true ||
+          (status !== undefined && status !== "running" && status !== "claimed") ||
+          (!state.ok && !isTransientControlStatus(state.status))
+        ) {
+          controller.abort();
+        } else if (!state.ok || !state.body) {
+          transientFailure();
+        } else {
+          consecutiveFailures = 0;
+        }
+        if (state.ok && state.body?.control_directives?.length) {
+          void this.applyControlDirectives(state.body.control_directives);
+        }
+      } catch {
+        transientFailure();
+      } finally {
+        checking = false;
+      }
+    };
+    const watcher = setInterval(() => void check(), 400);
+    watcher.unref();
+    try {
+      await check();
+      const output = await executeV55Text(
+        job, this.v55TextSettings, signal, this.fetchImpl, this.env["PATH"] ?? "/usr/bin:/bin",
+      );
+      signal.throwIfAborted();
+      const delivered = await this.postCompleteReceiptWithRetry(job, {
+        assistant_text: output.replaceAll(this.deviceCredential, "[REDACTED]"),
+      }, signal);
+      if (!delivered.ok) throw new Error("Text receipt refused");
+      return { claimed: true, jobId, status: "completed" };
+    } catch {
+      const stopped = controller.signal.aborted || Date.now() >= deadline;
+      const error = "请检查这台设备的纯文本协作配置、连接和模型额度。";
+      await this.postRunnerControlJson(
+        `${route}/${stopped ? "stopped" : "fail"}`,
+        stopped ? { summary: "项目任务已停止。" } : { error_message: error },
+        this.buildJobLeaseHeaders(job),
+      ).catch(() => undefined);
+      return stopped ? { claimed: true, jobId, status: "stopped" }
+        : { claimed: true, jobId, status: "failed", errorMessage: error };
+    } finally {
+      clearInterval(watcher);
+      this.activeJobLeases.delete(jobId);
+      this.activeJobControllers.delete(jobId);
+    }
+  }
+
+  private async executeClaimedJob(
+    job: ClaimedRunnerBotJob,
+  ): Promise<BotJobPollOutcome> {
+    const jobKind = job.job_kind ?? "execute";
+    if (jobKind === "v55_text") {
+      return this.runV55TextJob(job);
+    }
+    if (jobKind === "apply_changes") {
+      return this.executeApplyChangesJob(job);
+    }
+    if (jobKind === "rollback_changes") {
+      return this.executeRollbackChangesJob(job);
+    }
+    if (jobKind === "memory_pulse") {
+      return this.runMemoryPulseJob(job);
+    }
+    if (jobKind === "commercial_wbs_probe") {
+      return this.runCommercialWbsProbeJob(job);
+    }
+
+    let keepWorkspaceForReview = false;
+    let workspacePrepared = false;
+    let reverseMcpBridge: LocalReverseMcpBridge | null = null;
+    let reverseMcpBridgeInfo: RunningReverseMcpBridgeInfo | null = null;
+    const isA2AExecuteJob = jobKind === "a2a_execute";
+    // Legacy `job_kind: "execute"` strictly keeps single-hop depth>=1 read-only review coercion;
+    // `job_kind: "a2a_execute"` enables explicit V54 multi-hop DAG execution while respecting permission_profile.
+    const isReviewJob =
+      (!isA2AExecuteJob &&
+        ((typeof job.review_id === "string" && job.review_id.trim().length > 0) ||
+          (job.delegation_depth ?? 0) >= 1)) ||
+      (isA2AExecuteJob &&
+        ((typeof job.review_id === "string" && job.review_id.trim().length > 0) ||
+          job.permission_profile === "review_comment_only"));
+    const effectivePermissionProfile: "read_only_probe" | "managed_workspace" =
+      !isReviewJob && job.permission_profile === "managed_workspace"
+        ? "managed_workspace"
+        : "read_only_probe";
+    const a2aTraceReceiptMeta: Readonly<Record<string, string>> = isA2AExecuteJob
+      ? {
+          ...(typeof job.trace_id === "string" && job.trace_id.trim().length > 0
+            ? { trace_id: job.trace_id.trim() }
+            : {}),
+          ...(typeof job.span_id === "string" && job.span_id.trim().length > 0
+            ? { span_id: job.span_id.trim() }
+            : {}),
+          ...(typeof job.dag_node_id === "string" &&
+          job.dag_node_id.trim().length > 0
+            ? { dag_node_id: job.dag_node_id.trim() }
+            : {}),
+        }
+      : {};
+    const jobSecretsToScrub: string[] = [];
+    if (
+      typeof job.reverse_mcp_token === "string" &&
+      job.reverse_mcp_token.trim().length >= 6
+    ) {
+      jobSecretsToScrub.push(job.reverse_mcp_token.trim());
+    }
+    const scrubJobTokens = (rawText: string): string => {
+      let out = rawText;
+      for (const secret of jobSecretsToScrub) {
+        if (secret.length >= 6 && out.includes(secret)) {
+          out = out.split(secret).join("[REDACTED_REVERSE_MCP_TOKEN]");
+        }
+      }
+      return out;
+    };
+
+    const abortController = new AbortController();
+    this.activeJobControllers.set(job.job_id, abortController);
+    this.activeJobLeases.set(job.job_id, job.lease_epoch ?? 0);
+    let latestPartialText = "";
+    let stopWatcher: ReturnType<typeof setInterval> | null = null;
+    let terminalReported = false;
+    let pendingProgressChain = Promise.resolve();
+
+    const sendProgress = async (
+      summary: string,
+      partialText?: string,
+    ): Promise<void> => {
+      if (terminalReported) {
+        return;
+      }
+      const cleanSummary = scrubJobTokens(summary);
+      const cleanPartial =
+        partialText !== undefined ? scrubJobTokens(partialText) : undefined;
+      if (cleanPartial && cleanPartial.length > 0) {
+        latestPartialText = cleanPartial;
+      }
+      try {
+        const res = await this.postRunnerControlJson<{
+          readonly stop_requested?: boolean;
+        }>(
+          `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/progress`,
+          {
+            summary: cleanSummary,
+            ...(cleanPartial !== undefined ? { partial_text: cleanPartial } : {}),
+            ...(typeof job.lease_epoch === "number"
+              ? { lease_epoch: job.lease_epoch }
+              : {}),
+            ...a2aTraceReceiptMeta,
+          },
+          this.buildJobLeaseHeaders(job, false),
+        );
+        if (res.body?.stop_requested === true && !abortController.signal.aborted) {
+          abortController.abort();
+        }
+      } catch {
+        // Non-fatal progress report failure
+      }
+    };
+
+    try {
+      // Fail-closed ownership isolation for `a2a_execute`: unless explicitly classified as `cross_owner: false`,
+      // never mount local source directories or inherit host HOME / CLI config roots (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_*`).
+      const disallowHostSourceAndHome =
+        isA2AExecuteJob && job.cross_owner !== false;
+      const candidateSourceDir = disallowHostSourceAndHome
+        ? null
+        : isA2AExecuteJob
+          ? job.source_project_dir
+          : (job.source_project_dir ?? this.defaultSourceProjectDir);
       let validSourceDir: string | undefined;
       if (candidateSourceDir && candidateSourceDir.trim().length > 0) {
         // Enforce sensitive $HOME dotdir & allowedSourceRoots policy BEFORE touching disk
@@ -1599,6 +2212,141 @@ export class LocalBotJobWorker {
       }, 200);
       stopWatcher.unref();
 
+      if (
+        isA2AExecuteJob &&
+        typeof job.reverse_mcp_token === "string" &&
+        job.reverse_mcp_token.trim().length > 0
+      ) {
+        reverseMcpBridge = new LocalReverseMcpBridge({
+          apiUrl: this.apiUrl,
+          reverseMcpToken: job.reverse_mcp_token.trim(),
+          leaseEpoch: job.lease_epoch ?? 0,
+          traceId: job.trace_id ?? null,
+          spanId: job.span_id ?? null,
+          timeoutMs: this.fetchTimeoutMs,
+          fetchImpl: this.fetchImpl,
+        });
+        reverseMcpBridgeInfo = await reverseMcpBridge.start();
+        if (reverseMcpBridgeInfo.localBridgeSecret.length >= 6) {
+          jobSecretsToScrub.push(reverseMcpBridgeInfo.localBridgeSecret);
+        }
+      }
+
+      const sanitizedBaseEnv = buildSanitizedOarEnvOverlay(
+        this.env,
+        process.env,
+        this.envAllowlist,
+      );
+      const launchEnv: Record<string, string | null> = {
+        ...sanitizedBaseEnv,
+        BOTCAMP_REVERSE_MCP_TOKEN: null,
+        REVERSE_MCP_TOKEN: null,
+      };
+      if (disallowHostSourceAndHome) {
+        // Strict Clean-Room env allowlist for cross-owner execution: purge ALL inherited host config/socket/agent
+        // environment variables (OPENCODE_CONFIG, BOTCAMP_MEMORY_FILE_PATH, XDG_CONFIG_DIRS, SSH_AUTH_SOCK, etc.)
+        const CROSS_OWNER_SAFE_OS_ENV_KEYS = new Set<string>([
+          "PATH",
+          "LANG",
+          "LC_ALL",
+          "LC_CTYPE",
+          "TZ",
+          "TERM",
+          "SYSTEMROOT",
+          "COMSPEC",
+          "WINDIR",
+          "PATHEXT",
+        ]);
+        for (const hostKey of Object.keys(process.env)) {
+          if (!CROSS_OWNER_SAFE_OS_ENV_KEYS.has(hostKey.toUpperCase())) {
+            launchEnv[hostKey] = null;
+          }
+        }
+        for (const cfgKey of Object.keys(this.env)) {
+          if (!CROSS_OWNER_SAFE_OS_ENV_KEYS.has(cfgKey.toUpperCase())) {
+            launchEnv[cfgKey] = null;
+          }
+        }
+        const isolatedHomeDir = path.join(
+          layout.attempt_root_dir,
+          "isolated-home",
+        );
+        const isolatedTmpDir = path.join(
+          layout.attempt_root_dir,
+          "isolated-tmp",
+        );
+        fs.mkdirSync(isolatedHomeDir, { recursive: true, mode: 0o700 });
+        fs.mkdirSync(isolatedTmpDir, { recursive: true, mode: 0o700 });
+        launchEnv["HOME"] = isolatedHomeDir;
+        launchEnv["USERPROFILE"] = isolatedHomeDir;
+        launchEnv["TMPDIR"] = isolatedTmpDir;
+        launchEnv["TEMP"] = isolatedTmpDir;
+        launchEnv["TMP"] = isolatedTmpDir;
+        launchEnv["XDG_CONFIG_HOME"] = path.join(isolatedHomeDir, ".config");
+        launchEnv["XDG_DATA_HOME"] = path.join(
+          isolatedHomeDir,
+          ".local",
+          "share",
+        );
+        launchEnv["XDG_STATE_HOME"] = path.join(
+          isolatedHomeDir,
+          ".local",
+          "state",
+        );
+        launchEnv["XDG_CACHE_HOME"] = path.join(isolatedHomeDir, ".cache");
+        launchEnv["CODEX_HOME"] = path.join(isolatedHomeDir, ".codex");
+        launchEnv["CLAUDE_CONFIG_DIR"] = path.join(isolatedHomeDir, ".claude");
+        launchEnv["GEMINI_CLI_HOME"] = path.join(isolatedHomeDir, ".gemini");
+        launchEnv["OPENCODE_CONFIG_DIR"] = path.join(
+          isolatedHomeDir,
+          ".opencode",
+        );
+        launchEnv["CONTINUE_GLOBAL_DIR"] = path.join(
+          isolatedHomeDir,
+          ".continue",
+        );
+        launchEnv["CURSOR_CONFIG_DIR"] = path.join(isolatedHomeDir, ".cursor");
+        launchEnv["AIDER_CONF"] = path.join(
+          isolatedHomeDir,
+          ".aider.conf.yml",
+        );
+        launchEnv["GIT_CONFIG_GLOBAL"] = path.join(
+          isolatedHomeDir,
+          ".gitconfig",
+        );
+        launchEnv["GIT_CONFIG_NOSYSTEM"] = "1";
+        launchEnv["NPM_CONFIG_USERCONFIG"] = path.join(
+          isolatedHomeDir,
+          ".npmrc",
+        );
+        launchEnv["BOTCAMP_HOME"] = path.join(isolatedHomeDir, ".botcamp");
+        launchEnv["BOTCAMP_DISABLE_GLOBAL_MEMORY"] = "1";
+      }
+      if (isA2AExecuteJob) {
+        if (typeof job.trace_id === "string" && job.trace_id.trim().length > 0) {
+          launchEnv["BOTCAMP_A2A_TRACE_ID"] = job.trace_id.trim();
+        }
+        if (typeof job.span_id === "string" && job.span_id.trim().length > 0) {
+          launchEnv["BOTCAMP_A2A_SPAN_ID"] = job.span_id.trim();
+        }
+        if (
+          typeof job.dag_node_id === "string" &&
+          job.dag_node_id.trim().length > 0
+        ) {
+          launchEnv["BOTCAMP_A2A_DAG_NODE_ID"] = job.dag_node_id.trim();
+        }
+      }
+      if (reverseMcpBridgeInfo !== null) {
+        // Expose ONLY the per-attempt loopback bridge endpoint & local ephemeral secret — NEVER reverse_mcp_token!
+        launchEnv["BOTCAMP_REVERSE_MCP_URL"] = reverseMcpBridgeInfo.mcpUrl;
+        launchEnv["BOTCAMP_REVERSE_MCP_BRIDGE_URL"] =
+          reverseMcpBridgeInfo.baseUrl;
+        launchEnv["BOTCAMP_REVERSE_MCP_HEADER_NAME"] =
+          "x-botcamp-bridge-secret";
+        launchEnv["BOTCAMP_REVERSE_MCP_LOCAL_AUTH"] =
+          reverseMcpBridgeInfo.localBridgeSecret;
+      }
+
       const launchConfig: ControlledOarLaunchConfig = {
         cwd: layout.effective_cwd,
         runtimeFamily: job.oar_runtime_family,
@@ -1620,16 +2368,23 @@ export class LocalBotJobWorker {
                   : ("plan" as const),
             }
           : {}),
-        env: buildSanitizedOarEnvOverlay(this.env, process.env, this.envAllowlist),
+        env: Object.freeze(launchEnv),
       };
 
       const customRuntime = this.customRuntimes[job.oar_runtime_family];
-      const effectivePrompt =
-        stagedInputFiles.length > 0
-          ? `${job.prompt}\n\n[本机 Runner 只读输入附件挂载点]\n- 只读目录绝对路径：${layout.inputs_dir}\n- 相对当前工作目录路径：../inputs/\n- 已挂载只读文件（0o444）：${stagedInputFiles.map((f) => f.relative_path).join("、")}`
-          : job.prompt;
+      const promptBlocks: string[] = [job.prompt];
+      if (stagedInputFiles.length > 0) {
+        promptBlocks.push(
+          `[本机 Runner 只读输入附件挂载点]\n- 只读目录绝对路径：${layout.inputs_dir}\n- 相对当前工作目录路径：../inputs/\n- 已挂载只读文件（0o444）：${stagedInputFiles.map((f) => f.relative_path).join("、")}`,
+        );
+      }
+      if (reverseMcpBridgeInfo !== null) {
+        promptBlocks.push(
+          `[BotCamp 受控 Reverse MCP 本地回环桥接]\n- MCP JSON-RPC / HTTP 端点：${reverseMcpBridgeInfo.mcpUrl}\n- 本地鉴权请求头：x-botcamp-bridge-secret（从当前进程环境变量 BOTCAMP_REVERSE_MCP_LOCAL_AUTH 读取，严禁打印或外传）\n- 白名单工具：${REVERSE_MCP_TOOL_NAMES.join(", ")}`,
+        );
+      }
+      const effectivePrompt = promptBlocks.join("\n\n");
 
-      let pendingProgressChain = Promise.resolve();
       const turnResult = await runLiveOarTurn({
         runtimeFamily: job.oar_runtime_family,
         prompt: effectivePrompt,
@@ -1639,7 +2394,7 @@ export class LocalBotJobWorker {
         ...(customRuntime !== undefined ? { customRuntime } : {}),
         onProgress: (evt) => {
           if (evt.partialText && evt.partialText.length > 0) {
-            latestPartialText = evt.partialText;
+            latestPartialText = scrubJobTokens(evt.partialText);
           }
           pendingProgressChain = pendingProgressChain.then(() =>
             sendProgress(evt.summary, evt.partialText),
@@ -1652,15 +2407,18 @@ export class LocalBotJobWorker {
         throw new OarTurnAbortedError(job.oar_runtime_family, latestPartialText);
       }
 
-      // Single-hop depth=1 review jobs run strictly read-only and NEVER upload file diffs/artifacts
+      terminalReported = true;
+
+      // Single-hop depth=1 review jobs (and A2A review_comment_only jobs) run strictly read-only and NEVER upload file diffs/artifacts
       if (isReviewJob) {
         keepWorkspaceForReview = false;
         const receipt = await this.postCompleteReceiptWithRetry(job, {
-          assistant_text: turnResult.assistantText,
+          assistant_text: scrubJobTokens(turnResult.assistantText),
           artifacts: [],
           unified_diff: null,
           diff_sha256: null,
           has_source_changes: false,
+          ...a2aTraceReceiptMeta,
         });
         if (!receipt.ok) {
           return Object.freeze({
@@ -1735,20 +2493,65 @@ export class LocalBotJobWorker {
           changeBuf = bounded.bytes;
         }
 
-        if (isSensitiveSecretFile(change.relative_path, changeBuf)) {
+        if (
+          isSensitiveSecretFile(change.relative_path, changeBuf) ||
+          jobSecretsToScrub.some((s) => change.relative_path.includes(s))
+        ) {
           continue;
         }
 
-        safeDiffChunks.push(change.unified_diff);
+        const baseHadJobSecret =
+          baseRawBytes !== null &&
+          jobSecretsToScrub.some((s) => baseRawBytes.includes(s));
+        const cleanBaseText =
+          baseContent !== null
+            ? scrubJobTokens(baseContent)
+            : baseHadJobSecret && baseRawBytes !== null
+              ? scrubJobTokens(baseRawBytes.toString("utf8"))
+              : null;
+        const effectiveBaseBytes =
+          baseHadJobSecret && cleanBaseText !== null
+            ? Buffer.from(cleanBaseText, "utf8")
+            : baseRawBytes;
+        const effectiveBaseSha256 =
+          baseHadJobSecret && effectiveBaseBytes !== null
+            ? createHash("sha256").update(effectiveBaseBytes).digest("hex")
+            : change.base_sha256;
+        const baseContentBase64 =
+          effectiveBaseBytes !== null
+            ? effectiveBaseBytes.toString("base64")
+            : null;
+
+        const nextHadJobSecret =
+          change.change_kind !== "deleted" &&
+          changeBuf !== undefined &&
+          jobSecretsToScrub.some((s) => changeBuf.includes(s));
+        const cleanContentText =
+          change.change_kind !== "deleted" && changeBuf !== undefined
+            ? scrubJobTokens(changeBuf.toString("utf8"))
+            : "";
+        const effectiveNextBytes =
+          change.change_kind !== "deleted" && changeBuf !== undefined
+            ? nextHadJobSecret
+              ? Buffer.from(cleanContentText, "utf8")
+              : changeBuf
+            : null;
+        const effectiveNextSha256 =
+          change.change_kind === "deleted"
+            ? null
+            : nextHadJobSecret && effectiveNextBytes !== null
+              ? createHash("sha256").update(effectiveNextBytes).digest("hex")
+              : change.next_sha256;
+
+        const cleanUnifiedDiff = scrubJobTokens(change.unified_diff);
+        safeDiffChunks.push(cleanUnifiedDiff);
         safeDigestEntries.push({
           relative_path: change.relative_path,
           change_kind: change.change_kind,
-          base_sha256: change.base_sha256,
-          next_sha256: change.next_sha256,
+          base_sha256: effectiveBaseSha256,
+          next_sha256: effectiveNextSha256,
         });
 
-        const baseContentBase64 =
-          baseRawBytes !== null ? baseRawBytes.toString("base64") : null;
         if (change.change_kind === "deleted") {
           seenFilenames.add(change.relative_path);
           artifacts.push(
@@ -1756,12 +2559,14 @@ export class LocalBotJobWorker {
               filename: change.relative_path,
               language: inferLanguage(change.relative_path),
               content: "",
-              unified_diff: change.unified_diff,
-              summary: `隔离工作区变更（deleted）：${change.relative_path}`,
+              unified_diff: cleanUnifiedDiff,
+              summary: scrubJobTokens(
+                `隔离工作区变更（deleted）：${change.relative_path}`,
+              ),
               change_kind: "deleted",
-              base_sha256: change.base_sha256,
+              base_sha256: effectiveBaseSha256,
               next_sha256: null,
-              base_content: baseContent,
+              base_content: cleanBaseText,
               ...(baseContentBase64 !== null
                 ? { base_content_base64: baseContentBase64 }
                 : {}),
@@ -1770,20 +2575,23 @@ export class LocalBotJobWorker {
                 : {}),
             }),
           );
-        } else if (changeBuf !== undefined) {
+        } else if (effectiveNextBytes !== null) {
           seenFilenames.add(change.relative_path);
+          const cleanContentBase64 = effectiveNextBytes.toString("base64");
           artifacts.push(
             Object.freeze({
               filename: change.relative_path,
               language: inferLanguage(change.relative_path),
-              content: changeBuf.toString("utf8"),
-              content_base64: changeBuf.toString("base64"),
-              unified_diff: change.unified_diff,
-              summary: `隔离工作区变更（${change.change_kind}）：${change.relative_path}`,
+              content: cleanContentText,
+              content_base64: cleanContentBase64,
+              unified_diff: cleanUnifiedDiff,
+              summary: scrubJobTokens(
+                `隔离工作区变更（${change.change_kind}）：${change.relative_path}`,
+              ),
               change_kind: change.change_kind,
-              base_sha256: change.base_sha256,
-              next_sha256: change.next_sha256,
-              base_content: baseContent,
+              base_sha256: effectiveBaseSha256,
+              next_sha256: effectiveNextSha256,
+              base_content: cleanBaseText,
               ...(baseContentBase64 !== null
                 ? { base_content_base64: baseContentBase64 }
                 : {}),
@@ -1801,6 +2609,7 @@ export class LocalBotJobWorker {
       for (const outputEntry of diffReport.outputs_files) {
         if (
           isSensitiveSecretFile(outputEntry.relative_path) ||
+          jobSecretsToScrub.some((s) => outputEntry.relative_path.includes(s)) ||
           seenFilenames.has(outputEntry.relative_path)
         ) {
           continue;
@@ -1811,7 +2620,11 @@ export class LocalBotJobWorker {
           MAX_UPLOAD_ARTIFACT_TEXT_BYTES,
         );
         if (boundedOut.exists && boundedOut.bytes !== null) {
-          if (isSensitiveSecretFile(outputEntry.relative_path, boundedOut.bytes)) {
+          if (
+            isSensitiveSecretFile(outputEntry.relative_path, boundedOut.bytes) ||
+            (jobSecretsToScrub.length > 0 &&
+              jobSecretsToScrub.some((s) => boundedOut.bytes?.includes(s)))
+          ) {
             continue;
           }
           seenFilenames.add(outputEntry.relative_path);
@@ -1819,18 +2632,32 @@ export class LocalBotJobWorker {
             Object.freeze({
               filename: outputEntry.relative_path,
               language: inferLanguage(outputEntry.relative_path),
-              content: boundedOut.bytes.toString("utf8"),
+              content: scrubJobTokens(boundedOut.bytes.toString("utf8")),
               unified_diff: null,
-              summary: `受控输出目录产物：${outputEntry.relative_path}`,
+              summary: scrubJobTokens(
+                `受控输出目录产物：${outputEntry.relative_path}`,
+              ),
             }),
           );
         }
       }
 
-      for (const fenced of extractFencedArtifactBlocks(turnResult.assistantText)) {
-        if (!seenFilenames.has(fenced.filename)) {
+      const cleanAssistantText = scrubJobTokens(turnResult.assistantText);
+      for (const fenced of extractFencedArtifactBlocks(cleanAssistantText)) {
+        if (
+          !seenFilenames.has(fenced.filename) &&
+          !jobSecretsToScrub.some((s) => fenced.filename.includes(s))
+        ) {
           seenFilenames.add(fenced.filename);
-          artifacts.push(fenced);
+          artifacts.push(
+            Object.freeze({
+              ...fenced,
+              content: scrubJobTokens(fenced.content),
+              ...(fenced.summary !== undefined
+                ? { summary: scrubJobTokens(fenced.summary) }
+                : {}),
+            }),
+          );
         }
       }
 
@@ -1845,11 +2672,12 @@ export class LocalBotJobWorker {
       keepWorkspaceForReview = hasSourceChanges && validSourceDir !== undefined;
 
       const receipt = await this.postCompleteReceiptWithRetry(job, {
-        assistant_text: turnResult.assistantText,
+        assistant_text: cleanAssistantText,
         artifacts,
         unified_diff: combinedSafeDiff.length > 0 ? combinedSafeDiff : null,
         diff_sha256: safeDiffSha256,
         has_source_changes: hasSourceChanges,
+        ...a2aTraceReceiptMeta,
       });
       if (!receipt.ok) {
         // NEVER convert a locally succeeded execution into `/fail` if receipt delivery failed (`r07_a` #2)!
@@ -1877,24 +2705,30 @@ export class LocalBotJobWorker {
         status: "completed",
       });
     } catch (error) {
+      terminalReported = true;
+      await pendingProgressChain.catch(() => undefined);
       if (
         error instanceof OarTurnAbortedError ||
         abortController.signal.aborted
       ) {
         keepWorkspaceForReview = false;
-        const partial =
+        const rawPartial =
           error instanceof OarTurnAbortedError && error.partialText.length > 0
             ? error.partialText
             : latestPartialText;
+        const safePartial = redactSensitiveDiagnostics(
+          scrubJobTokens(rawPartial),
+        );
         try {
           await this.postRunnerControlJson(
             `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/stopped`,
             {
-              partial_text: partial,
+              partial_text: safePartial,
               summary: "已手动停止本地执行。",
               ...(typeof job.lease_epoch === "number"
                 ? { lease_epoch: job.lease_epoch }
                 : {}),
+              ...a2aTraceReceiptMeta,
             },
             this.buildJobLeaseHeaders(job, false),
           );
@@ -1909,7 +2743,7 @@ export class LocalBotJobWorker {
       }
 
       const safeError = redactSensitiveDiagnostics(
-        error instanceof Error ? error.message : String(error),
+        scrubJobTokens(error instanceof Error ? error.message : String(error)),
       );
       try {
         await this.postRunnerControlJson(
@@ -1919,6 +2753,7 @@ export class LocalBotJobWorker {
             ...(typeof job.lease_epoch === "number"
               ? { lease_epoch: job.lease_epoch }
               : {}),
+            ...a2aTraceReceiptMeta,
           },
           this.buildJobLeaseHeaders(job, false),
         );
@@ -1936,6 +2771,11 @@ export class LocalBotJobWorker {
       this.activeJobLeases.delete(job.job_id);
       if (stopWatcher !== null) {
         clearInterval(stopWatcher);
+      }
+      if (reverseMcpBridge !== null) {
+        await (reverseMcpBridge as LocalReverseMcpBridge)
+          .stop()
+          .catch(() => undefined);
       }
       if (workspacePrepared && !keepWorkspaceForReview) {
         try {

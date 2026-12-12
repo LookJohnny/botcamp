@@ -223,18 +223,38 @@
 .bc-cli-pulse-status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
 }
 
-.bc-cli-pulse-status.running {
+.bc-cli-pulse-status strong {
   color: var(--accent-sky);
-  font-weight: 560;
+  font-weight: 630;
+}
+
+.bc-cli-pulse-status.failed {
+  border-color: rgba(244, 63, 94, 0.35);
+}
+
+.bc-cli-pulse-status.failed strong {
+  color: var(--accent-rose);
+}
+
+.bc-cli-pulse-status .bc-btn {
+  margin-inline-start: auto;
 }
 
 .bc-cli-spin {
   animation: bc-cli-spin-kf 1.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bc-cli-spin { animation: none; }
 }
 
 @keyframes bc-cli-spin-kf {

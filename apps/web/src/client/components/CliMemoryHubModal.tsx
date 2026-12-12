@@ -7,15 +7,19 @@ import {
   Eye,
   EyeOff,
   FileText,
+  FolderGit2,
   Loader2,
   MessageSquareText,
+  Plus,
   RefreshCw,
+  Scale,
   Send,
   Sparkles,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { platformApi } from "../api.js";
 import {
   CLI_EVENT_CATEGORY_LABELS_ZH,
@@ -23,6 +27,7 @@ import {
   CLI_MEMORY_CADENCE_OPTIONS,
   buildCliIntentSchedulePayload,
   countUnscheduledActionableIntents,
+  describeCliMemoryPulse,
   filterCliDiscoveredIntents,
   filterCliEventGroups,
   formatCliCadenceSummaryZh,
@@ -48,6 +53,11 @@ import {
   type CliMemoryCadenceKind,
   type CliMemoryHubTab,
   type CliMemoryOverviewResponse,
+  type CommercialPricingRuleView,
+  type CommercialRuleCategory,
+  type CommercialRuleVisibility,
+  type CommercialRulesListResponse,
+  type HostReferenceAssetSummary,
   type LocalRuntimeInspection,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
@@ -106,6 +116,7 @@ function formatIsoTimestampZh(
 
 export interface CliMemoryHubModalProps {
   readonly open: boolean;
+  readonly ownerScopeKey?: string | undefined;
   readonly initialTab?: CliMemoryHubTab;
   readonly overview: CliMemoryOverviewResponse | null;
   readonly runnerOnline: boolean;
@@ -125,7 +136,105 @@ export interface CliMemoryHubModalProps {
       ) => Promise<void> | void)
     | undefined;
   readonly onOpenSetupWizard?: (() => void) | undefined;
+  readonly onCommercialRulesChanged?: (() => Promise<void> | void) | undefined;
   readonly onToast?: ((msg: string) => void) | undefined;
+}
+
+function parseHubPaymentSplits(raw: string): readonly number[] | null {
+  const parts = raw
+    .split(/[/／,，\s:：-]+/u)
+    .map((s) => s.replace(/%/g, "").trim())
+    .filter((s) => s.length > 0);
+  if (parts.length < 1 || parts.length > 5) return null;
+  const nums: number[] = [];
+  let sum = 0;
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    const val = Number.parseInt(part, 10);
+    if (val <= 0 || val > 100) return null;
+    nums.push(val);
+    sum += val;
+  }
+  return sum === 100 ? nums : null;
+}
+
+function synthesizeHubCommercialRule(
+  category: CommercialRuleCategory,
+  params: {
+    readonly splits: string;
+    readonly weeks: string;
+    readonly freeRevs: string;
+    readonly handover: "after_100pct_payment" | "on_final_acceptance";
+    readonly warrantyDays: string;
+    readonly floorMajor: string;
+  },
+): {
+  readonly title: string;
+  readonly clauseText: string;
+  readonly visibility: CommercialRuleVisibility;
+  readonly effect: Readonly<Record<string, unknown>>;
+} {
+  if (category === "payment_schedule") {
+    const parsed = parseHubPaymentSplits(params.splits) ?? [60, 30, 10];
+    const joined = parsed.map((n) => `${String(n)}%`).join(" / ");
+    return {
+      title: `阶段付款比例 ${joined}`,
+      clauseText: `项目款按 ${joined} 分阶段里程碑结算，首期款到账后正式排期启动。`,
+      visibility: "client_contract_clause",
+      effect: { splits_pct: parsed },
+    };
+  }
+  if (category === "revision_cap") {
+    const weeks = Math.max(1, Math.min(52, Number.parseInt(params.weeks, 10) || 4));
+    const revs = Math.max(0, Math.min(10, Number.parseInt(params.freeRevs, 10) || 1));
+    return {
+      title: `标准周期 ${String(weeks)} 周 · 含 ${String(revs)} 轮免费修订`,
+      clauseText: `标准交付周期为 ${String(weeks)} 周，包含最多 ${String(revs)} 轮结构内免费修订，超出范围按增补单计费。`,
+      visibility: "client_contract_clause",
+      effect: { delivery_weeks: weeks, max_free_revisions: revs },
+    };
+  }
+  if (category === "handover_condition") {
+    const full = params.handover === "after_100pct_payment";
+    return {
+      title: full ? "100% 全款结清后移交源码" : "终验确认后移交交付物",
+      clauseText: full
+        ? "全部阶段款项 100% 结清到账后，正式移交完整源代码与工程部署权限。"
+        : "终验里程碑经客户签署确认后移交交付物。",
+      visibility: "client_contract_clause",
+      effect: { handover_policy: params.handover },
+    };
+  }
+  if (category === "warranty_sla") {
+    const days = Math.max(0, Math.min(365, Number.parseInt(params.warrantyDays, 10) || 30));
+    return {
+      title: `${String(days)} 天缺陷质保与不含税说明`,
+      clauseText: `终验后提供 ${String(days)} 天原定需求范围内免费缺陷修复质保；报价默认不含税。`,
+      visibility: "client_contract_clause",
+      effect: {
+        warranty_days: days,
+        tax_policy_label: "报价默认不含税，如需开票按税点另计",
+      },
+    };
+  }
+  if (category === "min_price_floor") {
+    const major = Math.max(
+      0,
+      Number.parseFloat(params.floorMajor.replace(/,/g, "")) || 50000,
+    );
+    return {
+      title: `内部起接底价 ¥${major.toLocaleString("zh-CN")}`,
+      clauseText: `内部底线：单笔定制项目低于 ¥${major.toLocaleString("zh-CN")} 时触发主理人低价预警，不写入对外报价单。`,
+      visibility: "internal_guardrail_only",
+      effect: { min_price_minor: Math.round(major * 100), currency: "CNY" },
+    };
+  }
+  return {
+    title: "明确不含项与免责边界",
+    clauseText: "不含第三方云服务器租赁、商用字体与版权素材采买及驻场支持费用。",
+    visibility: "client_contract_clause",
+    effect: {},
+  };
 }
 
 const DEFAULT_EMPTY_MEMORY_PREVIEW = [
@@ -137,7 +246,7 @@ const DEFAULT_EMPTY_MEMORY_PREVIEW = [
   "- 连上电脑上的助手后，会自动把近期聊过、做过的事顺手整理到这里。",
   "",
   "## 手头在忙的事",
-  "- 还没记下新的事；点一下「顺手整理一下」，或者直接在下面随手记一句。",
+  "- 还没有新的记录，可以在下方随手记一句。",
   "",
   "## 帮你留心到的事",
   "- 平时经常重复做的杂事或容易忘的提醒，助手会顺手帮你记成记事贴，定个时间就能替你盯着。",
@@ -145,6 +254,7 @@ const DEFAULT_EMPTY_MEMORY_PREVIEW = [
 
 export function CliMemoryHubModal({
   open,
+  ownerScopeKey,
   initialTab = "intents",
   overview,
   runnerOnline,
@@ -155,6 +265,7 @@ export function CliMemoryHubModal({
   onOpenMemoryThread,
   onDelegateIntent,
   onOpenSetupWizard,
+  onCommercialRulesChanged,
   onToast,
 }: CliMemoryHubModalProps) {
   const [activeTab, setActiveTab] = useState<CliMemoryHubTab>(initialTab);
@@ -191,6 +302,139 @@ export function CliMemoryHubModal({
   const [feedbackText, setFeedbackText] = useState("");
   const [sendingFeedback, setSendingFeedback] = useState(false);
 
+  // Structured Commercial Pricing & Contract Rules (offline SQLite + MEMORY.md sync)
+  const [rulesOverview, setRulesOverview] =
+    useState<CommercialRulesListResponse | null>(null);
+  const [rulesLoading, setRulesLoading] = useState(false);
+  const [addRuleOpen, setAddRuleOpen] = useState(false);
+  const [newRuleCategory, setNewRuleCategory] =
+    useState<CommercialRuleCategory>("payment_schedule");
+  const [newRuleSplits, setNewRuleSplits] = useState("60/30/10");
+  const [newRuleWeeks, setNewRuleWeeks] = useState("4");
+  const [newRuleFreeRevs, setNewRuleFreeRevs] = useState("1");
+  const [newRuleHandover, setNewRuleHandover] = useState<
+    "after_100pct_payment" | "on_final_acceptance"
+  >("after_100pct_payment");
+  const [newRuleWarrantyDays, setNewRuleWarrantyDays] = useState("30");
+  const [newRuleFloorMajor, setNewRuleFloorMajor] = useState("50000");
+  const [newRuleTitle, setNewRuleTitle] = useState(
+    "阶段付款比例 60% / 30% / 10%",
+  );
+  const [newRuleClause, setNewRuleClause] = useState(
+    "项目款按 60% / 30% / 10% 分阶段里程碑结算，首期款到账后正式排期启动。",
+  );
+  const [newRuleCustomEdited, setNewRuleCustomEdited] = useState(false);
+  const [savingRuleBusy, setSavingRuleBusy] = useState(false);
+  const [busyRuleIds, setBusyRuleIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const rulesReqSeqRef = useRef(0);
+  const inFlightRuleMutCountRef = useRef(0);
+  const rulesNeedRefetchAfterMutRef = useRef(false);
+
+  // V53 Local Reference Engineering & Case Assets Library (read-only WBS probing, zero code upload)
+  const [referenceAssets, setReferenceAssets] = useState<
+    readonly HostReferenceAssetSummary[]
+  >([]);
+  const [referenceAssetsLoading, setReferenceAssetsLoading] = useState(false);
+  const [addAssetOpen, setAddAssetOpen] = useState(false);
+  const [assetAliasInput, setAssetAliasInput] = useState("");
+  const [assetLocalPathInput, setAssetLocalPathInput] = useState("");
+  const [assetTagsInput, setAssetTagsInput] = useState("");
+  const [savingAssetBusy, setSavingAssetBusy] = useState(false);
+  const [busyAssetIds, setBusyAssetIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const assetsReqSeqRef = useRef(0);
+  const inFlightAssetMutCountRef = useRef(0);
+  const assetsNeedRefetchAfterMutRef = useRef(false);
+  const activeOwnerScopeRef = useRef(ownerScopeKey ?? "");
+  activeOwnerScopeRef.current = ownerScopeKey ?? "";
+
+  const reloadRulesList = (): void => {
+    const reqId = ++rulesReqSeqRef.current;
+    const reqOwner = activeOwnerScopeRef.current;
+    setRulesLoading(true);
+    void platformApi
+      .listCommercialRules()
+      .then((res) => {
+        if (
+          rulesReqSeqRef.current !== reqId ||
+          activeOwnerScopeRef.current !== reqOwner
+        ) {
+          return;
+        }
+        setRulesOverview(res);
+      })
+      .catch(() => {
+        // Keep current state or empty on transient error
+      })
+      .finally(() => {
+        if (rulesReqSeqRef.current === reqId) {
+          setRulesLoading(false);
+        }
+      });
+  };
+
+  const reloadReferenceAssetsList = (): void => {
+    const assetReqId = ++assetsReqSeqRef.current;
+    const reqOwner = activeOwnerScopeRef.current;
+    setReferenceAssetsLoading(true);
+    void platformApi
+      .listHostReferenceAssets()
+      .then((res) => {
+        if (
+          assetsReqSeqRef.current !== assetReqId ||
+          activeOwnerScopeRef.current !== reqOwner
+        ) {
+          return;
+        }
+        setReferenceAssets(res.assets);
+      })
+      .catch(() => {
+        // Keep current state or empty on transient error
+      })
+      .finally(() => {
+        if (assetsReqSeqRef.current === assetReqId) {
+          setReferenceAssetsLoading(false);
+        }
+      });
+  };
+
+  useEffect(() => {
+    rulesReqSeqRef.current += 1;
+    assetsReqSeqRef.current += 1;
+    inFlightRuleMutCountRef.current = 0;
+    inFlightAssetMutCountRef.current = 0;
+    rulesNeedRefetchAfterMutRef.current = false;
+    assetsNeedRefetchAfterMutRef.current = false;
+    setRulesOverview(null);
+    setRulesLoading(false);
+    setSavingRuleBusy(false);
+    setBusyRuleIds(new Set());
+    setReferenceAssets([]);
+    setReferenceAssetsLoading(false);
+    setSavingAssetBusy(false);
+    setBusyAssetIds(new Set());
+    setAssetAliasInput("");
+    setAssetLocalPathInput("");
+    setAssetTagsInput("");
+    setAddAssetOpen(false);
+    setAddRuleOpen(false);
+  }, [ownerScopeKey]);
+
+  useEffect(() => {
+    if (!open) {
+      rulesReqSeqRef.current += 1;
+      assetsReqSeqRef.current += 1;
+      setRulesLoading(false);
+      setReferenceAssetsLoading(false);
+      return;
+    }
+    reloadRulesList();
+    reloadReferenceAssetsList();
+  }, [open, ownerScopeKey]);
+
   useEffect(() => {
     if (open) {
       setActiveTab(initialTab);
@@ -199,6 +443,7 @@ export function CliMemoryHubModal({
     }
   }, [open, initialTab]);
 
+  // Polling the current job must not reset unsaved schedule edits.
   useEffect(() => {
     if (!overview) return;
     const sched = overview.pulse_schedule;
@@ -220,7 +465,17 @@ export function CliMemoryHubModal({
       setPulseCronExpr(sched.cron_expr.trim());
     }
     setPreferredCliFamily(sched.preferred_cli_family ?? "");
-  }, [overview]);
+  }, [
+    ownerScopeKey,
+    overview?.auto_connect_enabled,
+    overview?.pulse_schedule.enabled,
+    overview?.pulse_schedule.cadence_kind,
+    overview?.pulse_schedule.run_time_local,
+    overview?.pulse_schedule.weekday,
+    overview?.pulse_schedule.interval_hours,
+    overview?.pulse_schedule.cron_expr,
+    overview?.pulse_schedule.preferred_cli_family,
+  ]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -311,11 +566,23 @@ export function CliMemoryHubModal({
       ).length,
     [allEventTodos],
   );
+  const visibleBatchCandidateIds = useMemo(() => {
+    const visibleTodos = filteredEvents.flatMap((e) => e.todos);
+    const unscheduled = visibleTodos.filter(
+      (i) =>
+        (i.status === "new" || i.status === "active") &&
+        !i.linked_schedule_id,
+    );
+    if (unscheduled.length > 0) {
+      return unscheduled.map((i) => i.intent_id);
+    }
+    return visibleTodos
+      .filter((i) => i.status !== "completed" && i.status !== "dismissed")
+      .map((i) => i.intent_id);
+  }, [filteredEvents]);
 
-  const isPulseActive =
-    pulsingNow ||
-    overview?.active_pulse_status === "queued" ||
-    overview?.active_pulse_status === "running";
+  const pulse = describeCliMemoryPulse(overview, pulsingNow || sendingFeedback);
+  const isPulseActive = pulse?.busy ?? false;
 
   const contributingCliLabels = useMemo(() => {
     const labels = new Set<string>();
@@ -346,7 +613,7 @@ export function CliMemoryHubModal({
   }
 
   const handleWakeCliPulseNow = async (): Promise<void> => {
-    if (pulsingNow) return;
+    if (isPulseActive) return;
     setPulsingNow(true);
     setErrorText(null);
     setNoticeText(null);
@@ -359,9 +626,9 @@ export function CliMemoryHubModal({
             })
           : await platformApi.bootstrapCliMemory({ force_pulse: true });
       onOverviewUpdated(res.overview);
-      const msg = "正在让电脑上的助手顺手翻看记录整理小本本，整理好会马上更新";
-      setNoticeText(msg);
-      onToast?.(msg);
+      if (!res.job_id && !describeCliMemoryPulse(res.overview)) {
+        setErrorText("未能开始整理，请检查电脑上的助手是否在线。");
+      }
     } catch (err) {
       setErrorText(
         err instanceof Error ? err.message : "没能连上电脑上的助手，请确认这台电脑的助手在线",
@@ -382,20 +649,11 @@ export function CliMemoryHubModal({
       setErrorText("请选一个有效的时间（HH:mm，比如 09:00 或 18:30）");
       return;
     }
-    const visibleTodos = filteredEvents.flatMap((e) => e.todos);
-    const targetPool = visibleTodos.filter(
-      (i) =>
-        (i.status === "new" || i.status === "active") &&
-        !i.linked_schedule_id,
-    );
-    const targetIds =
-      targetPool.length > 0
-        ? targetPool.map((i) => i.intent_id)
-        : visibleTodos
-            .filter(
-              (i) => i.status !== "completed" && i.status !== "dismissed",
-            )
-            .map((i) => i.intent_id);
+    const targetIds = visibleBatchCandidateIds;
+    if (targetIds.length === 0) {
+      setErrorText("当前筛选下没有可设提醒的待办事件");
+      return;
+    }
 
     setBatchSaving(true);
     setErrorText(null);
@@ -410,7 +668,7 @@ export function CliMemoryHubModal({
       });
       const payload: CliBatchIntentScheduleInput = {
         ...baseTiming,
-        ...(targetIds.length > 0 ? { intent_ids: targetIds } : {}),
+        intent_ids: targetIds,
         kind_filter: "all",
       };
       const res = await platformApi.batchScheduleCliMemoryIntents(payload);
@@ -629,9 +887,7 @@ export function CliMemoryHubModal({
       });
       onOverviewUpdated(res.overview);
       setFeedbackText("");
-      const msg = "已告诉电脑上的助手，正在顺手更新小本本 (MEMORY.md) 和记事贴";
-      setNoticeText(msg);
-      onToast?.(msg);
+      onToast?.("已提交小本本更新请求");
     } catch (err) {
       setErrorText(
         err instanceof Error ? err.message : "暂时没能记进小本本，请确认电脑上的助手在线",
@@ -685,6 +941,20 @@ export function CliMemoryHubModal({
           </div>
 
           <div className="bc-cli-memory-header-actions">
+            <button
+              type="button"
+              className="bc-btn sm"
+              data-testid="cli-memory-jump-commercial-rules-btn"
+              onClick={() => setActiveTab("memory")}
+            >
+              <Scale size={14} strokeWidth={1.75} />
+              <span>
+                ⚖️ 商业红线库
+                {rulesOverview && rulesOverview.rules.length > 0
+                  ? ` (${String(rulesOverview.rules.filter((r) => r.enabled).length)})`
+                  : ""}
+              </span>
+            </button>
             <button
               type="button"
               className="bc-btn sm"
@@ -776,6 +1046,29 @@ export function CliMemoryHubModal({
                 {noticeText}
               </div>
             ) : null}
+            {pulse ? (
+              <div
+                className={`bc-cli-inline-notice bc-cli-pulse-status ${pulse.phase}`}
+                data-testid={pulse.busy ? "cli-memory-pulse-active-indicator" : "cli-memory-pulse-error"}
+                role={pulse.busy ? "status" : "alert"}
+              >
+                {pulse.phase === "queued" ? <Clock size={14} /> : null}
+                {pulse.phase === "running" ? <Loader2 size={14} className="bc-cli-spin" /> : null}
+                <strong>{pulse.title}</strong>
+                {pulse.detail ? <span>{pulse.detail}</span> : null}
+                {!pulse.busy ? (
+                  <button
+                    type="button"
+                    className="bc-btn sm primary"
+                    data-testid="cli-memory-retry-btn"
+                    onClick={() => void handleWakeCliPulseNow()}
+                  >
+                    <RefreshCw size={13} />
+                    <span>{pulse.button}</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
 
             {activeTab === "intents" ? (
               <>
@@ -821,16 +1114,6 @@ export function CliMemoryHubModal({
                         </span>
                       </span>
                     )}
-
-                    {isPulseActive ? (
-                      <span
-                        className="bc-cli-pulse-status running"
-                        data-testid="cli-memory-pulse-active-indicator"
-                      >
-                        <Loader2 size={13} className="bc-cli-spin" />
-                        <span>正在顺手翻看记录整理小本本...</span>
-                      </span>
-                    ) : null}
                   </div>
 
                   <div className="bc-cli-connected-right">
@@ -844,24 +1127,17 @@ export function CliMemoryHubModal({
                         <span>连接电脑上的助手</span>
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      className="bc-btn sm primary"
-                      data-testid="cli-memory-pulse-now-btn"
-                      disabled={isPulseActive}
-                      onClick={() => void handleWakeCliPulseNow()}
-                    >
-                      <RefreshCw
-                        size={13}
-                        strokeWidth={1.85}
-                        className={isPulseActive ? "bc-cli-spin" : ""}
-                      />
-                      <span>
-                        {isPulseActive
-                          ? "正在顺手翻看记录整理小本本..."
-                          : "顺手整理一下"}
-                      </span>
-                    </button>
+                    {!pulse ? (
+                      <button
+                        type="button"
+                        className="bc-btn sm primary"
+                        data-testid="cli-memory-pulse-now-btn"
+                        onClick={() => void handleWakeCliPulseNow()}
+                      >
+                        <RefreshCw size={13} strokeWidth={1.85} />
+                        <span>顺手整理一下</span>
+                      </button>
+                    ) : null}
                   </div>
                 </section>
 
@@ -976,11 +1252,17 @@ export function CliMemoryHubModal({
                       type="button"
                       className="bc-btn sm primary"
                       data-testid="cli-memory-batch-apply-btn"
-                      disabled={batchSaving || allEventTodos.length === 0}
+                      disabled={
+                        batchSaving || visibleBatchCandidateIds.length === 0
+                      }
                       onClick={() => void handleBatchSchedule()}
                     >
                       <Clock size={13} strokeWidth={1.85} />
-                      <span>{batchSaving ? "正在定时间..." : "按这个点替我盯着"}</span>
+                      <span>
+                        {batchSaving
+                          ? "正在定时间..."
+                          : `按这个点替我盯着 (${String(visibleBatchCandidateIds.length)})`}
+                      </span>
                     </button>
                   </div>
                 </section>
@@ -1047,9 +1329,11 @@ export function CliMemoryHubModal({
                         color: "var(--text-primary)",
                       }}
                     >
-                      {isPulseActive
+                      {pulse?.phase === "running"
                         ? "正在顺手翻看记录整理小本本..."
-                        : "这个分类下还没有待办事件"}
+                        : isPulseActive
+                          ? "等待助手开始整理"
+                          : "这个分类下还没有待办事件"}
                     </div>
                     <div
                       style={{
@@ -1058,18 +1342,11 @@ export function CliMemoryHubModal({
                         maxWidth: 460,
                       }}
                     >
-                      连上电脑上的助手后，平时聊过、做过的事都会按事件归拢成清单卡片；每项待办都能单独勾选、定时间或交办。
+                      {isPulseActive
+                        ? "可以先处理其他事情，整理完成后这里会自动更新。"
+                        : "助手会按事件整理清单，每项待办都能单独勾选、定时间或交办。"}
                     </div>
                     <div style={{ display: "inline-flex", gap: 8, marginTop: 4 }}>
-                      <button
-                        type="button"
-                        className="bc-btn sm primary"
-                        disabled={isPulseActive}
-                        onClick={() => void handleWakeCliPulseNow()}
-                      >
-                        <RefreshCw size={13} />
-                        <span>顺手整理一下</span>
-                      </button>
                       <button
                         type="button"
                         className="bc-btn sm"
@@ -1475,15 +1752,16 @@ export function CliMemoryHubModal({
               </div>
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <button
-                  type="button"
-                  className="bc-btn sm"
-                  disabled={isPulseActive}
-                  onClick={() => void handleWakeCliPulseNow()}
-                >
-                  <RefreshCw size={13} />
-                  <span>顺手整理一下</span>
-                </button>
+                {!pulse ? (
+                  <button
+                    type="button"
+                    className="bc-btn sm"
+                    onClick={() => void handleWakeCliPulseNow()}
+                  >
+                    <RefreshCw size={13} />
+                    <span>顺手整理一下</span>
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="bc-btn sm primary"
@@ -1500,6 +1778,1080 @@ export function CliMemoryHubModal({
 
           {activeTab === "memory" ? (
             <>
+              <section
+                className="bc-commercial-rules-card"
+                data-testid="commercial-rules-library-card"
+              >
+                <div className="bc-commercial-rules-card-header">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontSize: "14px",
+                        fontWeight: 750,
+                        color: "var(--text-primary)",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span>⚖️ 商业报价与合同红线库（同步 MEMORY.md）</span>
+                      <span className="bc-commercial-rules-card-badge">
+                        {rulesOverview?.memory_synced
+                          ? `✅ 已同步 MEMORY.md${rulesOverview.memory_file_sha256 ? ` · #${rulesOverview.memory_file_sha256.slice(0, 8)}` : ""}`
+                          : rulesLoading
+                            ? "读取红线库中…"
+                            : "离线直写权威库"}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "12px",
+                        color: "var(--text-secondary)",
+                        marginTop: 3,
+                      }}
+                    >
+                      无需电脑助手在线即可直接保存生效；起草或重编方案时自动编译阶段付款比例、质保与免责边界，内部底价仅做主理人预警绝不写入对外报价单。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="bc-btn sm primary"
+                    data-testid="commercial-rules-open-form-btn"
+                    onClick={() => setAddRuleOpen((prev) => !prev)}
+                  >
+                    <Plus size={13} />
+                    <span>{addRuleOpen ? "收起表单" : "新增商业红线"}</span>
+                  </button>
+                </div>
+
+                {addRuleOpen ||
+                (!rulesLoading &&
+                  (rulesOverview?.rules.length ?? 0) === 0) ? (
+                  <div
+                    className="bc-commercial-rules-card-form"
+                    data-testid="commercial-rules-add-form"
+                  >
+                    <div className="bc-rule-capture-grid">
+                      <div className="bc-rule-capture-field">
+                        <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                          红线类别
+                        </label>
+                        <select
+                          className="bc-rule-capture-select"
+                          data-testid="commercial-rules-category-select"
+                          value={newRuleCategory}
+                          onChange={(ev) => {
+                            const nextCat =
+                              ev.target.value as CommercialRuleCategory;
+                            setNewRuleCategory(nextCat);
+                            const draft = synthesizeHubCommercialRule(nextCat, {
+                              splits: newRuleSplits,
+                              weeks: newRuleWeeks,
+                              freeRevs: newRuleFreeRevs,
+                              handover: newRuleHandover,
+                              warrantyDays: newRuleWarrantyDays,
+                              floorMajor: newRuleFloorMajor,
+                            });
+                            setNewRuleTitle(draft.title);
+                            setNewRuleClause(draft.clauseText);
+                            setNewRuleCustomEdited(false);
+                          }}
+                        >
+                          <option value="payment_schedule">阶段付款比例（如 60/30/10）</option>
+                          <option value="revision_cap">交付周数与免费修订轮次</option>
+                          <option value="handover_condition">源码/源文件移交条件</option>
+                          <option value="warranty_sla">质保天数与税票口径</option>
+                          <option value="scope_exclusion">明确不含项与免责边界</option>
+                          <option value="min_price_floor">🔒 内部起接底价（仅内部预警）</option>
+                        </select>
+                      </div>
+
+                      {newRuleCategory === "payment_schedule" ? (
+                        <div className="bc-rule-capture-field">
+                          <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                            分期比例（总和 100%）
+                          </label>
+                          <input
+                            type="text"
+                            className="bc-rule-capture-input"
+                            data-testid="commercial-rules-splits-input"
+                            value={newRuleSplits}
+                            onChange={(ev) => {
+                              const val = ev.target.value;
+                              setNewRuleSplits(val);
+                              if (!newRuleCustomEdited) {
+                                const draft = synthesizeHubCommercialRule(
+                                  "payment_schedule",
+                                  {
+                                    splits: val,
+                                    weeks: newRuleWeeks,
+                                    freeRevs: newRuleFreeRevs,
+                                    handover: newRuleHandover,
+                                    warrantyDays: newRuleWarrantyDays,
+                                    floorMajor: newRuleFloorMajor,
+                                  },
+                                );
+                                setNewRuleTitle(draft.title);
+                                setNewRuleClause(draft.clauseText);
+                              }
+                            }}
+                          />
+                        </div>
+                      ) : null}
+
+                      {newRuleCategory === "revision_cap" ? (
+                        <>
+                          <div className="bc-rule-capture-field">
+                            <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                              标准周数
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={52}
+                              className="bc-rule-capture-input"
+                              value={newRuleWeeks}
+                              onChange={(ev) => {
+                                const val = ev.target.value;
+                                setNewRuleWeeks(val);
+                                if (!newRuleCustomEdited) {
+                                  const draft = synthesizeHubCommercialRule(
+                                    "revision_cap",
+                                    {
+                                      splits: newRuleSplits,
+                                      weeks: val,
+                                      freeRevs: newRuleFreeRevs,
+                                      handover: newRuleHandover,
+                                      warrantyDays: newRuleWarrantyDays,
+                                      floorMajor: newRuleFloorMajor,
+                                    },
+                                  );
+                                  setNewRuleTitle(draft.title);
+                                  setNewRuleClause(draft.clauseText);
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="bc-rule-capture-field">
+                            <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                              免费修订轮次
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={10}
+                              className="bc-rule-capture-input"
+                              value={newRuleFreeRevs}
+                              onChange={(ev) => {
+                                const val = ev.target.value;
+                                setNewRuleFreeRevs(val);
+                                if (!newRuleCustomEdited) {
+                                  const draft = synthesizeHubCommercialRule(
+                                    "revision_cap",
+                                    {
+                                      splits: newRuleSplits,
+                                      weeks: newRuleWeeks,
+                                      freeRevs: val,
+                                      handover: newRuleHandover,
+                                      warrantyDays: newRuleWarrantyDays,
+                                      floorMajor: newRuleFloorMajor,
+                                    },
+                                  );
+                                  setNewRuleTitle(draft.title);
+                                  setNewRuleClause(draft.clauseText);
+                                }
+                              }}
+                            />
+                          </div>
+                        </>
+                      ) : null}
+
+                      {newRuleCategory === "handover_condition" ? (
+                        <div className="bc-rule-capture-field">
+                          <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                            移交条件
+                          </label>
+                          <select
+                            className="bc-rule-capture-select"
+                            value={newRuleHandover}
+                            onChange={(ev) => {
+                              const val = ev.target.value as
+                                | "after_100pct_payment"
+                                | "on_final_acceptance";
+                              setNewRuleHandover(val);
+                              if (!newRuleCustomEdited) {
+                                const draft = synthesizeHubCommercialRule(
+                                  "handover_condition",
+                                  {
+                                    splits: newRuleSplits,
+                                    weeks: newRuleWeeks,
+                                    freeRevs: newRuleFreeRevs,
+                                    handover: val,
+                                    warrantyDays: newRuleWarrantyDays,
+                                    floorMajor: newRuleFloorMajor,
+                                  },
+                                );
+                                setNewRuleTitle(draft.title);
+                                setNewRuleClause(draft.clauseText);
+                              }
+                            }}
+                          >
+                            <option value="after_100pct_payment">100% 全款结清后移交源码</option>
+                            <option value="on_final_acceptance">终验签署后移交交付物</option>
+                          </select>
+                        </div>
+                      ) : null}
+
+                      {newRuleCategory === "warranty_sla" ? (
+                        <div className="bc-rule-capture-field">
+                          <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                            质保天数
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={365}
+                            className="bc-rule-capture-input"
+                            value={newRuleWarrantyDays}
+                            onChange={(ev) => {
+                              const val = ev.target.value;
+                              setNewRuleWarrantyDays(val);
+                              if (!newRuleCustomEdited) {
+                                const draft = synthesizeHubCommercialRule(
+                                  "warranty_sla",
+                                  {
+                                    splits: newRuleSplits,
+                                    weeks: newRuleWeeks,
+                                    freeRevs: newRuleFreeRevs,
+                                    handover: newRuleHandover,
+                                    warrantyDays: val,
+                                    floorMajor: newRuleFloorMajor,
+                                  },
+                                );
+                                setNewRuleTitle(draft.title);
+                                setNewRuleClause(draft.clauseText);
+                              }
+                            }}
+                          />
+                        </div>
+                      ) : null}
+
+                      {newRuleCategory === "min_price_floor" ? (
+                        <div className="bc-rule-capture-field">
+                          <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                            起接底价（元 RMB）
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            step={1000}
+                            className="bc-rule-capture-input"
+                            data-testid="commercial-rules-floor-input"
+                            value={newRuleFloorMajor}
+                            onChange={(ev) => {
+                              const val = ev.target.value;
+                              setNewRuleFloorMajor(val);
+                              if (!newRuleCustomEdited) {
+                                const draft = synthesizeHubCommercialRule(
+                                  "min_price_floor",
+                                  {
+                                    splits: newRuleSplits,
+                                    weeks: newRuleWeeks,
+                                    freeRevs: newRuleFreeRevs,
+                                    handover: newRuleHandover,
+                                    warrantyDays: newRuleWarrantyDays,
+                                    floorMajor: val,
+                                  },
+                                );
+                                setNewRuleTitle(draft.title);
+                                setNewRuleClause(draft.clauseText);
+                              }
+                            }}
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="bc-rule-capture-grid">
+                      <div className="bc-rule-capture-field">
+                        <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                          规则标题
+                        </label>
+                        <input
+                          type="text"
+                          className="bc-rule-capture-input"
+                          data-testid="commercial-rules-title-input"
+                          value={newRuleTitle}
+                          onChange={(ev) => {
+                            setNewRuleCustomEdited(true);
+                            setNewRuleTitle(ev.target.value);
+                          }}
+                        />
+                      </div>
+                      <div className="bc-rule-capture-field">
+                        <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                          条款正文
+                        </label>
+                        <input
+                          type="text"
+                          className="bc-rule-capture-input"
+                          data-testid="commercial-rules-clause-input"
+                          value={newRuleClause}
+                          onChange={(ev) => {
+                            setNewRuleCustomEdited(true);
+                            setNewRuleClause(ev.target.value);
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="bc-rule-capture-actions">
+                      <button
+                        type="button"
+                        className="bc-btn sm primary"
+                        data-testid="commercial-rules-save-btn"
+                        disabled={
+                          savingRuleBusy ||
+                          newRuleTitle.trim().length === 0 ||
+                          newRuleClause.trim().length === 0
+                        }
+                        onClick={() => {
+                          if (savingRuleBusy) return;
+                          if (newRuleCategory === "payment_schedule") {
+                            if (!parseHubPaymentSplits(newRuleSplits)) {
+                              setErrorText(
+                                "阶段付款百分比总和需等于 100%（例如 60/30/10 或 70/30）",
+                              );
+                              return;
+                            }
+                          }
+                          const computed = synthesizeHubCommercialRule(
+                            newRuleCategory,
+                            {
+                              splits: newRuleSplits,
+                              weeks: newRuleWeeks,
+                              freeRevs: newRuleFreeRevs,
+                              handover: newRuleHandover,
+                              warrantyDays: newRuleWarrantyDays,
+                              floorMajor: newRuleFloorMajor,
+                            },
+                          );
+                          const mutSeq = ++rulesReqSeqRef.current;
+                          const originOwner = activeOwnerScopeRef.current;
+                          if (inFlightRuleMutCountRef.current > 0) {
+                            rulesNeedRefetchAfterMutRef.current = true;
+                          }
+                          inFlightRuleMutCountRef.current += 1;
+                          setSavingRuleBusy(true);
+                          setRulesLoading(false);
+                          setErrorText(null);
+                          void platformApi
+                            .upsertCommercialRule({
+                              category: newRuleCategory,
+                              title: newRuleTitle.trim(),
+                              clause_text: newRuleClause.trim(),
+                              visibility: computed.visibility,
+                              enabled: true,
+                              effect: computed.effect,
+                            })
+                            .then(async (res) => {
+                              if (activeOwnerScopeRef.current !== originOwner) {
+                                return;
+                              }
+                              if (rulesReqSeqRef.current === mutSeq) {
+                                setRulesOverview(res.overview);
+                              } else {
+                                rulesNeedRefetchAfterMutRef.current = true;
+                              }
+                              setAddRuleOpen(false);
+                              const msg = `✅ 已保存商业红线「${res.rule.title}」并同步 MEMORY.md`;
+                              setNoticeText(msg);
+                              onToast?.(msg);
+                              await onCommercialRulesChanged?.();
+                            })
+                            .catch((err) => {
+                              if (activeOwnerScopeRef.current !== originOwner) {
+                                return;
+                              }
+                              setErrorText(
+                                err instanceof Error
+                                  ? err.message
+                                  : "保存商业报价红线失败",
+                              );
+                            })
+                            .finally(() => {
+                              if (activeOwnerScopeRef.current === originOwner) {
+                                inFlightRuleMutCountRef.current = Math.max(
+                                  0,
+                                  inFlightRuleMutCountRef.current - 1,
+                                );
+                                setSavingRuleBusy(false);
+                                if (
+                                  inFlightRuleMutCountRef.current === 0 &&
+                                  rulesNeedRefetchAfterMutRef.current
+                                ) {
+                                  rulesNeedRefetchAfterMutRef.current = false;
+                                  reloadRulesList();
+                                }
+                              }
+                            });
+                        }}
+                      >
+                        <Check size={13} />
+                        <span>
+                          {savingRuleBusy
+                            ? "保存并同步中…"
+                            : "保存红线并同步 MEMORY.md"}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {(rulesOverview?.rules.length ?? 0) > 0 ? (
+                  <div className="bc-commercial-rules-card-list">
+                    {(rulesOverview?.rules ?? []).map(
+                      (rule: CommercialPricingRuleView) => {
+                        const isRuleBusy = busyRuleIds.has(rule.rule_id);
+                        return (
+                          <div
+                            key={rule.rule_id}
+                            className="bc-commercial-rules-card-item"
+                            data-testid={`commercial-rule-item-${rule.rule_id}`}
+                            style={{ opacity: rule.enabled ? 1 : 0.62 }}
+                          >
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 7,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <strong style={{ fontSize: "13px" }}>
+                                  {rule.title}
+                                </strong>
+                                <span className="bc-commercial-rules-card-badge">
+                                  {rule.visibility === "internal_guardrail_only"
+                                    ? "🔒 仅内部底线预警"
+                                    : "📄 对外合同条款"}
+                                </span>
+                                <span className="bc-commercial-rules-card-badge">
+                                  {rule.enabled ? "已启用" : "已暂停"}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: "12px",
+                                  color: "var(--text-secondary)",
+                                  marginTop: 3,
+                                }}
+                              >
+                                {rule.clause_text}
+                              </div>
+                            </div>
+
+                            <div
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                flexShrink: 0,
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                data-testid={`commercial-rule-toggle-${rule.rule_id}`}
+                                disabled={isRuleBusy}
+                                onClick={() => {
+                                  if (busyRuleIds.has(rule.rule_id)) return;
+                                  const mutSeq = ++rulesReqSeqRef.current;
+                                  const originOwner = activeOwnerScopeRef.current;
+                                  if (inFlightRuleMutCountRef.current > 0) {
+                                    rulesNeedRefetchAfterMutRef.current = true;
+                                  }
+                                  inFlightRuleMutCountRef.current += 1;
+                                  setRulesLoading(false);
+                                  setBusyRuleIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(rule.rule_id);
+                                    return next;
+                                  });
+                                  void platformApi
+                                    .upsertCommercialRule({
+                                      rule_id: rule.rule_id,
+                                      category: rule.category,
+                                      title: rule.title,
+                                      clause_text: rule.clause_text,
+                                      visibility: rule.visibility,
+                                      enabled: !rule.enabled,
+                                      effect: rule.effect,
+                                      source_task_id: rule.source_task_id,
+                                    })
+                                    .then(async (res) => {
+                                      if (
+                                        activeOwnerScopeRef.current !==
+                                        originOwner
+                                      ) {
+                                        return;
+                                      }
+                                      if (rulesReqSeqRef.current === mutSeq) {
+                                        setRulesOverview(res.overview);
+                                      } else {
+                                        rulesNeedRefetchAfterMutRef.current = true;
+                                      }
+                                      await onCommercialRulesChanged?.();
+                                    })
+                                    .catch((err) => {
+                                      if (
+                                        activeOwnerScopeRef.current !==
+                                        originOwner
+                                      ) {
+                                        return;
+                                      }
+                                      setErrorText(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "切换红线状态失败",
+                                      );
+                                    })
+                                    .finally(() => {
+                                      if (
+                                        activeOwnerScopeRef.current ===
+                                        originOwner
+                                      ) {
+                                        inFlightRuleMutCountRef.current =
+                                          Math.max(
+                                            0,
+                                            inFlightRuleMutCountRef.current - 1,
+                                          );
+                                        setBusyRuleIds((prev) => {
+                                          const next = new Set(prev);
+                                          next.delete(rule.rule_id);
+                                          return next;
+                                        });
+                                        if (
+                                          inFlightRuleMutCountRef.current ===
+                                            0 &&
+                                          rulesNeedRefetchAfterMutRef.current
+                                        ) {
+                                          rulesNeedRefetchAfterMutRef.current = false;
+                                          reloadRulesList();
+                                        }
+                                      }
+                                    });
+                                }}
+                              >
+                                <span>{rule.enabled ? "暂停" : "启用"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                data-testid={`commercial-rule-delete-${rule.rule_id}`}
+                                disabled={isRuleBusy}
+                                aria-label={`删除红线 ${rule.title}`}
+                                onClick={() => {
+                                  if (busyRuleIds.has(rule.rule_id)) return;
+                                  const mutSeq = ++rulesReqSeqRef.current;
+                                  const originOwner = activeOwnerScopeRef.current;
+                                  if (inFlightRuleMutCountRef.current > 0) {
+                                    rulesNeedRefetchAfterMutRef.current = true;
+                                  }
+                                  inFlightRuleMutCountRef.current += 1;
+                                  setRulesLoading(false);
+                                  setBusyRuleIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(rule.rule_id);
+                                    return next;
+                                  });
+                                  void platformApi
+                                    .deleteCommercialRule(rule.rule_id)
+                                    .then(async (res) => {
+                                      if (
+                                        activeOwnerScopeRef.current !==
+                                        originOwner
+                                      ) {
+                                        return;
+                                      }
+                                      if (rulesReqSeqRef.current === mutSeq) {
+                                        setRulesOverview(res.overview);
+                                      } else {
+                                        rulesNeedRefetchAfterMutRef.current = true;
+                                      }
+                                      await onCommercialRulesChanged?.();
+                                    })
+                                    .catch((err) => {
+                                      if (
+                                        activeOwnerScopeRef.current !==
+                                        originOwner
+                                      ) {
+                                        return;
+                                      }
+                                      setErrorText(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "删除红线失败",
+                                      );
+                                    })
+                                    .finally(() => {
+                                      if (
+                                        activeOwnerScopeRef.current ===
+                                        originOwner
+                                      ) {
+                                        inFlightRuleMutCountRef.current =
+                                          Math.max(
+                                            0,
+                                            inFlightRuleMutCountRef.current - 1,
+                                          );
+                                        setBusyRuleIds((prev) => {
+                                          const next = new Set(prev);
+                                          next.delete(rule.rule_id);
+                                          return next;
+                                        });
+                                        if (
+                                          inFlightRuleMutCountRef.current ===
+                                            0 &&
+                                          rulesNeedRefetchAfterMutRef.current
+                                        ) {
+                                          rulesNeedRefetchAfterMutRef.current = false;
+                                          reloadRulesList();
+                                        }
+                                      }
+                                    });
+                                }}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      },
+                    )}
+                  </div>
+                ) : null}
+              </section>
+
+              <section
+                className="bc-commercial-rules-card"
+                data-testid="host-reference-assets-card"
+              >
+                <div className="bc-commercial-rules-card-head">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <FolderGit2 size={15} />
+                      <span className="bc-commercial-rules-card-title">
+                        📁 本地参考工程与案例资产库（供本机 CLI 只读测算 WBS，源码零上传）
+                      </span>
+                      <span className="bc-commercial-rules-card-badge">
+                        {referenceAssetsLoading
+                          ? "读取资产库中…"
+                          : `已登记 ${String(referenceAssets.length)} 个本地底座`}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "12px",
+                        color: "var(--text-secondary)",
+                        marginTop: 3,
+                      }}
+                    >
+                      登记本机已沉淀的历史项目目录别名与技术标签；起草方案触发 WBS 探针时，仅由本机 CLI 在本地只读提取功能模块拆分与复用人天，绝不上传任何源码或本机绝对路径到对外文档。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="bc-btn sm"
+                    data-testid="reference-assets-open-form-btn"
+                    onClick={() => setAddAssetOpen((prev) => !prev)}
+                  >
+                    <Plus size={13} />
+                    <span>{addAssetOpen ? "收起表单" : "登记本地参考工程"}</span>
+                  </button>
+                </div>
+
+                {addAssetOpen ? (
+                  <div
+                    className="bc-commercial-rules-card-form"
+                    data-testid="reference-assets-add-form"
+                  >
+                    <div className="bc-rule-capture-grid">
+                      <div className="bc-rule-capture-field">
+                        <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                          参考底座别名（脱敏展示名）
+                        </label>
+                        <input
+                          type="text"
+                          className="bc-rule-capture-input"
+                          data-testid="reference-asset-alias-input"
+                          placeholder="如：企业 RAG 知识库与权限底座 v2"
+                          value={assetAliasInput}
+                          onChange={(ev) => setAssetAliasInput(ev.target.value)}
+                        />
+                      </div>
+                      <div className="bc-rule-capture-field">
+                        <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                          本机目录路径（仅供本机 CLI 只读探针定位）
+                        </label>
+                        <input
+                          type="text"
+                          className="bc-rule-capture-input"
+                          data-testid="reference-asset-path-input"
+                          placeholder="如：~/projects/enterprise-rag-starter"
+                          value={assetLocalPathInput}
+                          onChange={(ev) =>
+                            setAssetLocalPathInput(ev.target.value)
+                          }
+                        />
+                      </div>
+                      <div className="bc-rule-capture-field">
+                        <label style={{ fontSize: "11.5px", fontWeight: 650 }}>
+                          技术栈与业务标签（逗号分隔）
+                        </label>
+                        <input
+                          type="text"
+                          className="bc-rule-capture-input"
+                          data-testid="reference-asset-tags-input"
+                          placeholder="如：Next.js, RAG, SSO, 私有部署"
+                          value={assetTagsInput}
+                          onChange={(ev) => setAssetTagsInput(ev.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div className="bc-rule-capture-actions">
+                      <button
+                        type="button"
+                        className="bc-btn sm primary"
+                        data-testid="reference-asset-save-btn"
+                        disabled={
+                          savingAssetBusy ||
+                          assetAliasInput.trim().length === 0
+                        }
+                        onClick={() => {
+                          if (
+                            savingAssetBusy ||
+                            assetAliasInput.trim().length === 0
+                          ) {
+                            return;
+                          }
+                          const stackTags = assetTagsInput
+                            .split(/[,，、/\s]+/u)
+                            .map((t) => t.trim())
+                            .filter((t) => t.length > 0);
+                          const mutSeq = ++assetsReqSeqRef.current;
+                          const originOwner = activeOwnerScopeRef.current;
+                          if (inFlightAssetMutCountRef.current > 0) {
+                            assetsNeedRefetchAfterMutRef.current = true;
+                          }
+                          inFlightAssetMutCountRef.current += 1;
+                          setSavingAssetBusy(true);
+                          setReferenceAssetsLoading(false);
+                          setErrorText(null);
+                          void platformApi
+                            .upsertHostReferenceAsset({
+                              alias: assetAliasInput.trim(),
+                              ...(assetLocalPathInput.trim()
+                                ? { local_path: assetLocalPathInput.trim() }
+                                : {}),
+                              ...(stackTags.length > 0
+                                ? { stack_tags: stackTags }
+                                : {}),
+                              enabled: true,
+                            })
+                            .then((res) => {
+                              if (activeOwnerScopeRef.current !== originOwner) {
+                                return;
+                              }
+                              if (assetsReqSeqRef.current === mutSeq) {
+                                setReferenceAssets(res.assets);
+                              } else {
+                                assetsNeedRefetchAfterMutRef.current = true;
+                              }
+                              setAssetAliasInput("");
+                              setAssetLocalPathInput("");
+                              setAssetTagsInput("");
+                              setAddAssetOpen(false);
+                              const msg = `✅ 已登记本地参考底座「${res.asset.alias}」（供本机 CLI 只读测算 WBS）`;
+                              setNoticeText(msg);
+                              onToast?.(msg);
+                            })
+                            .catch((err) => {
+                              if (activeOwnerScopeRef.current !== originOwner) {
+                                return;
+                              }
+                              setErrorText(
+                                err instanceof Error
+                                  ? err.message
+                                  : "登记本地参考工程失败",
+                              );
+                            })
+                            .finally(() => {
+                              if (activeOwnerScopeRef.current === originOwner) {
+                                inFlightAssetMutCountRef.current = Math.max(
+                                  0,
+                                  inFlightAssetMutCountRef.current - 1,
+                                );
+                                setSavingAssetBusy(false);
+                                if (
+                                  inFlightAssetMutCountRef.current === 0 &&
+                                  assetsNeedRefetchAfterMutRef.current
+                                ) {
+                                  assetsNeedRefetchAfterMutRef.current = false;
+                                  reloadReferenceAssetsList();
+                                }
+                              }
+                            });
+                        }}
+                      >
+                        <Check size={13} />
+                        <span>
+                          {savingAssetBusy
+                            ? "保存中…"
+                            : "保存至本地参考工程白名单"}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {referenceAssets.length > 0 ? (
+                  <div className="bc-commercial-rules-card-list">
+                    {referenceAssets.map((asset) => {
+                      const isAssetBusy = busyAssetIds.has(asset.asset_id);
+                      return (
+                        <div
+                          key={asset.asset_id}
+                          className="bc-commercial-rules-card-item"
+                          data-testid={`reference-asset-item-${asset.asset_id}`}
+                          style={{ opacity: asset.enabled ? 1 : 0.62 }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 7,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <strong style={{ fontSize: "13px" }}>
+                                {asset.alias}
+                              </strong>
+                              {asset.local_dir_hint ? (
+                                <code className="bc-cli-memory-path-code">
+                                  {asset.local_dir_hint}
+                                </code>
+                              ) : null}
+                              <span className="bc-commercial-rules-card-badge">
+                                {asset.enabled ? "参与 WBS 测算" : "已暂停"}
+                              </span>
+                            </div>
+                            {asset.stack_tags.length > 0 ? (
+                              <div
+                                style={{
+                                  fontSize: "11.5px",
+                                  color: "var(--text-secondary)",
+                                  marginTop: 4,
+                                  display: "flex",
+                                  gap: 5,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                {asset.stack_tags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="bc-commercial-rules-card-badge"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="bc-btn sm ghost"
+                              data-testid={`reference-asset-toggle-${asset.asset_id}`}
+                              disabled={isAssetBusy}
+                              onClick={() => {
+                                if (busyAssetIds.has(asset.asset_id)) return;
+                                const mutSeq = ++assetsReqSeqRef.current;
+                                const originOwner = activeOwnerScopeRef.current;
+                                if (inFlightAssetMutCountRef.current > 0) {
+                                  assetsNeedRefetchAfterMutRef.current = true;
+                                }
+                                inFlightAssetMutCountRef.current += 1;
+                                setReferenceAssetsLoading(false);
+                                setBusyAssetIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(asset.asset_id);
+                                  return next;
+                                });
+                                void platformApi
+                                  .upsertHostReferenceAsset({
+                                    asset_id: asset.asset_id,
+                                    alias: asset.alias,
+                                    stack_tags: asset.stack_tags,
+                                    enabled: !asset.enabled,
+                                  })
+                                  .then((res) => {
+                                    if (
+                                      activeOwnerScopeRef.current !==
+                                      originOwner
+                                    ) {
+                                      return;
+                                    }
+                                    if (assetsReqSeqRef.current === mutSeq) {
+                                      setReferenceAssets(res.assets);
+                                    } else {
+                                      assetsNeedRefetchAfterMutRef.current = true;
+                                    }
+                                  })
+                                  .catch((err) => {
+                                    if (
+                                      activeOwnerScopeRef.current !==
+                                      originOwner
+                                    ) {
+                                      return;
+                                    }
+                                    setErrorText(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "更新参考工程状态失败",
+                                    );
+                                  })
+                                  .finally(() => {
+                                    if (
+                                      activeOwnerScopeRef.current ===
+                                      originOwner
+                                    ) {
+                                      inFlightAssetMutCountRef.current =
+                                        Math.max(
+                                          0,
+                                          inFlightAssetMutCountRef.current - 1,
+                                        );
+                                      setBusyAssetIds((prev) => {
+                                        const next = new Set(prev);
+                                        next.delete(asset.asset_id);
+                                        return next;
+                                      });
+                                      if (
+                                        inFlightAssetMutCountRef.current ===
+                                          0 &&
+                                        assetsNeedRefetchAfterMutRef.current
+                                      ) {
+                                        assetsNeedRefetchAfterMutRef.current = false;
+                                        reloadReferenceAssetsList();
+                                      }
+                                    }
+                                  });
+                              }}
+                            >
+                              <span>{asset.enabled ? "暂停" : "启用"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="bc-btn sm ghost"
+                              data-testid={`reference-asset-delete-${asset.asset_id}`}
+                              disabled={isAssetBusy}
+                              aria-label={`移除参考工程 ${asset.alias}`}
+                              onClick={() => {
+                                if (busyAssetIds.has(asset.asset_id)) return;
+                                const mutSeq = ++assetsReqSeqRef.current;
+                                const originOwner = activeOwnerScopeRef.current;
+                                if (inFlightAssetMutCountRef.current > 0) {
+                                  assetsNeedRefetchAfterMutRef.current = true;
+                                }
+                                inFlightAssetMutCountRef.current += 1;
+                                setReferenceAssetsLoading(false);
+                                setBusyAssetIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(asset.asset_id);
+                                  return next;
+                                });
+                                void platformApi
+                                  .deleteHostReferenceAsset(asset.asset_id)
+                                  .then((res) => {
+                                    if (
+                                      activeOwnerScopeRef.current !==
+                                      originOwner
+                                    ) {
+                                      return;
+                                    }
+                                    if (assetsReqSeqRef.current === mutSeq) {
+                                      setReferenceAssets(res.assets);
+                                    } else {
+                                      assetsNeedRefetchAfterMutRef.current = true;
+                                    }
+                                  })
+                                  .catch((err) => {
+                                    if (
+                                      activeOwnerScopeRef.current !==
+                                      originOwner
+                                    ) {
+                                      return;
+                                    }
+                                    setErrorText(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "移除参考工程失败",
+                                    );
+                                  })
+                                  .finally(() => {
+                                    if (
+                                      activeOwnerScopeRef.current ===
+                                      originOwner
+                                    ) {
+                                      inFlightAssetMutCountRef.current =
+                                        Math.max(
+                                          0,
+                                          inFlightAssetMutCountRef.current - 1,
+                                        );
+                                      setBusyAssetIds((prev) => {
+                                        const next = new Set(prev);
+                                        next.delete(asset.asset_id);
+                                        return next;
+                                      });
+                                      if (
+                                        inFlightAssetMutCountRef.current ===
+                                          0 &&
+                                        assetsNeedRefetchAfterMutRef.current
+                                      ) {
+                                        assetsNeedRefetchAfterMutRef.current = false;
+                                        reloadReferenceAssetsList();
+                                      }
+                                    }
+                                  });
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </section>
+
               <div className="bc-cli-memory-meta-bar">
                 <div
                   style={{
@@ -1548,19 +2900,17 @@ export function CliMemoryHubModal({
                     {copiedMemory ? <Check size={13} /> : <Copy size={13} />}
                     <span>{copiedMemory ? "已复制" : "复制内容"}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="bc-btn sm"
-                    data-testid="cli-memory-rescan-btn"
-                    disabled={isPulseActive}
-                    onClick={() => void handleWakeCliPulseNow()}
-                  >
-                    <RefreshCw
-                      size={13}
-                      className={isPulseActive ? "bc-cli-spin" : ""}
-                    />
-                    <span>顺手重新整理</span>
-                  </button>
+                  {!pulse ? (
+                    <button
+                      type="button"
+                      className="bc-btn sm"
+                      data-testid="cli-memory-rescan-btn"
+                      onClick={() => void handleWakeCliPulseNow()}
+                    >
+                      <RefreshCw size={13} />
+                      <span>顺手重新整理</span>
+                    </button>
+                  ) : null}
                 </div>
               </div>
 
@@ -1568,7 +2918,25 @@ export function CliMemoryHubModal({
                 className="bc-cli-memory-paper"
                 data-testid="cli-memory-markdown-viewer"
               >
-                <MarkdownBody text={displayMemoryMarkdown} />
+                {showRawMemoryIndex ? (
+                  <pre
+                    className="bc-cli-raw-md"
+                    data-testid="cli-memory-raw-markdown"
+                    style={{
+                      margin: 0,
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                      fontSize: "12.5px",
+                      lineHeight: 1.56,
+                    }}
+                  >
+                    {displayMemoryMarkdown}
+                  </pre>
+                ) : (
+                  <MarkdownBody text={displayMemoryMarkdown} />
+                )}
               </div>
 
               <form

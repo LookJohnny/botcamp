@@ -23,7 +23,7 @@
     "@botcamp/task-core": "workspace:*"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').copyFileSync('../../docs/a2a-openapi-v1.json', 'dist/a2a-openapi-v1.json')\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   }

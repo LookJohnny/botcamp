@@ -114,6 +114,7 @@ const ISO_8601_TIMESTAMP_RE =
 
 export interface CloudSyncServiceHost {
   readonly deploymentMode: SyncDeploymentMode;
+  readonly resolveActiveDealRoomsCap?: (actorId: string) => number | null;
   readonly ensureSavedMessagesThreadId: (actorId: string) => string;
   readonly createSyncedBot: (params: {
     readonly ownerActorId: string;
@@ -828,6 +829,70 @@ function assertArrayWithinLimit(
   return raw;
 }
 
+export interface SyncCommercialRuleItem {
+  readonly rule_id: string;
+  readonly category:
+    | "payment_schedule"
+    | "delivery_duration"
+    | "revision_cap"
+    | "warranty_sla"
+    | "tax_invoice"
+    | "scope_exclusion"
+    | "handover_condition";
+  readonly title: string;
+  readonly clause_text: string;
+  readonly enabled: boolean;
+  readonly effect?: Readonly<Record<string, unknown>>;
+  readonly updated_at: string;
+}
+
+export interface SyncClientAcceptanceSnapshotItem {
+  readonly event_id: string;
+  readonly task_id: string;
+  readonly kind: "accepted" | "revision_requested";
+  readonly revision: number;
+  readonly content_sha256: string;
+  readonly signer_name: string;
+  readonly signer_org: string;
+  readonly signer_contact_masked: string;
+  readonly receipt_code: string | null;
+  readonly locked_total_minor: number | null;
+  readonly currency: string | null;
+  readonly created_at: string;
+}
+
+export type ExtendedSyncDeltaBundle = SyncDeltaBundle & {
+  readonly commercial_rules?: readonly SyncCommercialRuleItem[];
+  readonly client_acceptance_snapshots?: readonly SyncClientAcceptanceSnapshotItem[];
+};
+
+const VALID_SYNC_COMMERCIAL_RULE_CATEGORIES = new Set<
+  SyncCommercialRuleItem["category"]
+>([
+  "payment_schedule",
+  "delivery_duration",
+  "revision_cap",
+  "warranty_sla",
+  "tax_invoice",
+  "scope_exclusion",
+  "handover_condition",
+]);
+
+function maskSyncedSignerContact(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  const atIdx = trimmed.indexOf("@");
+  if (atIdx > 0 && atIdx < trimmed.length - 1) {
+    const local = trimmed.slice(0, atIdx);
+    const domain = trimmed.slice(atIdx);
+    return `${local.slice(0, local.length >= 3 ? 2 : 1)}***${domain}`;
+  }
+  const cp = Array.from(trimmed);
+  if (cp.length <= 2) return `${cp[0] ?? "*"}***`;
+  if (cp.length <= 5) return `${cp[0]}***${cp[cp.length - 1]}`;
+  return `${cp.slice(0, 3).join("")}***${cp.slice(-2).join("")}`;
+}
+
 function emptyBundle(): SyncDeltaBundle {
   return Object.freeze({
     preferences: null,
@@ -842,7 +907,7 @@ function emptyBundle(): SyncDeltaBundle {
   });
 }
 
-function countBundleItems(bundle: SyncDeltaBundle): number {
+function countBundleItems(bundle: ExtendedSyncDeltaBundle): number {
   return (
     (bundle.preferences ? 1 : 0) +
     bundle.saved_notes.length +
@@ -852,7 +917,9 @@ function countBundleItems(bundle: SyncDeltaBundle): number {
     bundle.circles.length +
     bundle.read_cursors.length +
     (bundle.uploads?.length ?? 0) +
-    (bundle.bookmarked_posts?.length ?? 0)
+    (bundle.bookmarked_posts?.length ?? 0) +
+    (bundle.commercial_rules?.length ?? 0) +
+    (bundle.client_acceptance_snapshots?.length ?? 0)
   );
 }
 
@@ -1553,7 +1620,7 @@ function computeReadCursorEntityHash(
 }
 
 function sanitizeIncomingBundleWithDigest(raw: unknown): {
-  readonly bundle: SyncDeltaBundle;
+  readonly bundle: ExtendedSyncDeltaBundle;
   readonly requestDigest: string;
 } {
   if (
@@ -2756,6 +2823,165 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     );
   }
 
+  interface NormalizedCommercialRuleRaw {
+    readonly rule_id: string;
+    readonly category: SyncCommercialRuleItem["category"];
+    readonly title: string;
+    readonly clause_text: string;
+    readonly enabled: boolean;
+    readonly effect?: Readonly<Record<string, unknown>>;
+    readonly updated_at?: string;
+  }
+  const rawCommercialRules = assertArrayWithinLimit(
+    obj["commercial_rules"],
+    "commercial_rules",
+  );
+  const normalizedCommercialRules: NormalizedCommercialRuleRaw[] = [];
+  for (let i = 0; i < rawCommercialRules.length; i += 1) {
+    const rawRule = rawCommercialRules[i];
+    if (!rawRule || typeof rawRule !== "object" || Array.isArray(rawRule)) {
+      continue;
+    }
+    const r = rawRule as Record<string, unknown>;
+    const ruleId =
+      typeof r["rule_id"] === "string" ? r["rule_id"].trim().slice(0, 96) : "";
+    const rawCat =
+      typeof r["category"] === "string" ? r["category"].trim() : "";
+    // Strictly reject/skip internal min_price_floor rules in cross-node cloud sync bundles
+    if (
+      ruleId.length === 0 ||
+      !VALID_SYNC_COMMERCIAL_RULE_CATEGORIES.has(
+        rawCat as SyncCommercialRuleItem["category"],
+      )
+    ) {
+      continue;
+    }
+    const title =
+      typeof r["title"] === "string" ? r["title"].trim().slice(0, 120) : "";
+    const clauseText =
+      typeof r["clause_text"] === "string"
+        ? r["clause_text"].trim().slice(0, 600)
+        : "";
+    if (title.length === 0 || clauseText.length === 0) {
+      continue;
+    }
+    const updatedAt = validateOptionalIsoTimestamp(
+      r["updated_at"],
+      `bundle.commercial_rules[${String(i)}].updated_at`,
+    );
+    const effect =
+      r["effect"] &&
+      typeof r["effect"] === "object" &&
+      !Array.isArray(r["effect"])
+        ? Object.freeze({ ...(r["effect"] as Record<string, unknown>) })
+        : undefined;
+    normalizedCommercialRules.push(
+      Object.freeze({
+        rule_id: ruleId,
+        category: rawCat as SyncCommercialRuleItem["category"],
+        title,
+        clause_text: clauseText,
+        enabled: r["enabled"] !== false,
+        ...(effect !== undefined ? { effect } : {}),
+        ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
+      }),
+    );
+  }
+
+  interface NormalizedClientAcceptanceSnapshotRaw {
+    readonly event_id: string;
+    readonly task_id: string;
+    readonly kind: "accepted" | "revision_requested";
+    readonly revision: number;
+    readonly content_sha256: string;
+    readonly signer_name: string;
+    readonly signer_org: string;
+    readonly signer_contact_masked: string;
+    readonly receipt_code: string | null;
+    readonly locked_total_minor: number | null;
+    readonly currency: string | null;
+    readonly created_at?: string;
+  }
+  const rawAcceptanceSnapshots = assertArrayWithinLimit(
+    obj["client_acceptance_snapshots"],
+    "client_acceptance_snapshots",
+  );
+  const normalizedAcceptanceSnapshots: NormalizedClientAcceptanceSnapshotRaw[] =
+    [];
+  for (let i = 0; i < rawAcceptanceSnapshots.length; i += 1) {
+    const rawSnap = rawAcceptanceSnapshots[i];
+    if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
+      continue;
+    }
+    const s = rawSnap as Record<string, unknown>;
+    const eventId =
+      typeof s["event_id"] === "string"
+        ? s["event_id"].trim().slice(0, 96)
+        : "";
+    const taskId =
+      typeof s["task_id"] === "string" ? s["task_id"].trim().slice(0, 96) : "";
+    const kind =
+      s["kind"] === "accepted" || s["kind"] === "revision_requested"
+        ? s["kind"]
+        : null;
+    const rev =
+      typeof s["revision"] === "number" &&
+      Number.isSafeInteger(s["revision"]) &&
+      s["revision"] >= 1
+        ? s["revision"]
+        : 0;
+    const contentSha =
+      typeof s["content_sha256"] === "string" &&
+      SHA256_HEX_RE.test(s["content_sha256"].trim().toLowerCase())
+        ? s["content_sha256"].trim().toLowerCase()
+        : "";
+    if (!eventId || !taskId || !kind || rev < 1 || !contentSha) {
+      continue;
+    }
+    const createdAt = validateOptionalIsoTimestamp(
+      s["created_at"],
+      `bundle.client_acceptance_snapshots[${String(i)}].created_at`,
+    );
+    const rawContact =
+      typeof s["signer_contact_masked"] === "string"
+        ? s["signer_contact_masked"]
+        : "";
+    normalizedAcceptanceSnapshots.push(
+      Object.freeze({
+        event_id: eventId,
+        task_id: taskId,
+        kind,
+        revision: rev,
+        content_sha256: contentSha,
+        signer_name:
+          typeof s["signer_name"] === "string"
+            ? s["signer_name"].trim().slice(0, 80)
+            : "",
+        signer_org:
+          typeof s["signer_org"] === "string"
+            ? s["signer_org"].trim().slice(0, 120)
+            : "",
+        signer_contact_masked: maskSyncedSignerContact(rawContact),
+        receipt_code:
+          typeof s["receipt_code"] === "string" &&
+          s["receipt_code"].trim().length > 0
+            ? s["receipt_code"].trim().slice(0, 64)
+            : null,
+        locked_total_minor:
+          typeof s["locked_total_minor"] === "number" &&
+          Number.isSafeInteger(s["locked_total_minor"]) &&
+          s["locked_total_minor"] >= 0
+            ? s["locked_total_minor"]
+            : null,
+        currency:
+          typeof s["currency"] === "string" && s["currency"].trim().length > 0
+            ? s["currency"].trim().toUpperCase().slice(0, 8)
+            : null,
+        ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+      }),
+    );
+  }
+
   // Compute deterministic request digest BEFORE injecting `new Date().toISOString()` fallbacks
   const requestDigest = sha256Hex(
     canonicalJson({
@@ -2776,6 +3002,12 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
         created_at: u.created_at,
       })),
       bookmarked_posts: normalizedBookmarkedPosts,
+      ...(normalizedCommercialRules.length > 0
+        ? { commercial_rules: normalizedCommercialRules }
+        : {}),
+      ...(normalizedAcceptanceSnapshots.length > 0
+        ? { client_acceptance_snapshots: normalizedAcceptanceSnapshots }
+        : {}),
     }),
   );
 
@@ -3030,7 +3262,38 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
       });
     });
 
-  const bundle: SyncDeltaBundle = Object.freeze({
+  const commercialRules: SyncCommercialRuleItem[] =
+    normalizedCommercialRules.map((r) =>
+      Object.freeze({
+        rule_id: r.rule_id,
+        category: r.category,
+        title: r.title,
+        clause_text: r.clause_text,
+        enabled: r.enabled,
+        ...(r.effect !== undefined ? { effect: r.effect } : {}),
+        updated_at: r.updated_at ?? fallbackNowIso,
+      }),
+    );
+
+  const clientAcceptanceSnapshots: SyncClientAcceptanceSnapshotItem[] =
+    normalizedAcceptanceSnapshots.map((s) =>
+      Object.freeze({
+        event_id: s.event_id,
+        task_id: s.task_id,
+        kind: s.kind,
+        revision: s.revision,
+        content_sha256: s.content_sha256,
+        signer_name: s.signer_name,
+        signer_org: s.signer_org,
+        signer_contact_masked: s.signer_contact_masked,
+        receipt_code: s.receipt_code,
+        locked_total_minor: s.locked_total_minor,
+        currency: s.currency,
+        created_at: s.created_at ?? fallbackNowIso,
+      }),
+    );
+
+  const bundle: ExtendedSyncDeltaBundle = Object.freeze({
     preferences,
     saved_notes: Object.freeze(savedNotes),
     bookmarks: Object.freeze(bookmarks),
@@ -3040,6 +3303,14 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
     read_cursors: Object.freeze(readCursors),
     uploads: Object.freeze(uploads),
     bookmarked_posts: Object.freeze(bookmarkedPosts),
+    ...(commercialRules.length > 0
+      ? { commercial_rules: Object.freeze(commercialRules) }
+      : {}),
+    ...(clientAcceptanceSnapshots.length > 0
+      ? {
+          client_acceptance_snapshots: Object.freeze(clientAcceptanceSnapshots),
+        }
+      : {}),
   });
 
   return { bundle, requestDigest };
@@ -4681,6 +4952,18 @@ export class CloudSyncService {
       readonly hash: string;
       readonly updatedAt: string;
     }[];
+    readonly commercialRules: readonly {
+      readonly key: string;
+      readonly item: SyncCommercialRuleItem;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[];
+    readonly clientAcceptanceSnapshots: readonly {
+      readonly key: string;
+      readonly item: SyncClientAcceptanceSnapshotItem;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[];
   } {
     const actor = this.requireActorRow(actorId);
 
@@ -5251,6 +5534,198 @@ export class CloudSyncService {
       });
     }
 
+    // 9. Sanitized Commercial Contract Rules (strictly `client_contract_clause`, NEVER `internal_guardrail_only` / `min_price_floor`!)
+    const commercialRules: {
+      readonly key: string;
+      readonly item: SyncCommercialRuleItem;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[] = [];
+    const hasCommercialRulesTable =
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commercial_pricing_rules'",
+        )
+        .get() !== undefined;
+    if (hasCommercialRulesTable) {
+      const ruleRows = this.db
+        .prepare(
+          `SELECT rule_id, category, title, clause_text, enabled, effect_json, updated_at
+           FROM commercial_pricing_rules
+           WHERE owner_actor_id = ?
+             AND visibility = 'client_contract_clause'
+             AND category != 'min_price_floor'
+           ORDER BY updated_at ASC, rule_id ASC`,
+        )
+        .all(actorId) as {
+        readonly rule_id: string;
+        readonly category: string;
+        readonly title: string;
+        readonly clause_text: string;
+        readonly enabled: number;
+        readonly effect_json: string;
+        readonly updated_at: string;
+      }[];
+      for (const r of ruleRows) {
+        if (
+          !VALID_SYNC_COMMERCIAL_RULE_CATEGORIES.has(
+            r.category as SyncCommercialRuleItem["category"],
+          )
+        ) {
+          continue;
+        }
+        const eff = safeJsonParse<Record<string, unknown>>(r.effect_json, {});
+        const item: SyncCommercialRuleItem = Object.freeze({
+          rule_id: r.rule_id,
+          category: r.category as SyncCommercialRuleItem["category"],
+          title: r.title,
+          clause_text: r.clause_text,
+          enabled: r.enabled === 1,
+          effect: Object.freeze(eff),
+          updated_at: r.updated_at,
+        });
+        commercialRules.push({
+          key: r.rule_id,
+          item,
+          hash: sha256Hex(canonicalJson(item)),
+          updatedAt: r.updated_at,
+        });
+      }
+    }
+
+    // 10. Sanitized Client Acceptance Snapshots (masked signer_contact_masked, zero raw PII)
+    const clientAcceptanceSnapshots: {
+      readonly key: string;
+      readonly item: SyncClientAcceptanceSnapshotItem;
+      readonly hash: string;
+      readonly updatedAt: string;
+    }[] = [];
+    const hasClientAcceptanceTable =
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'client_acceptance_events'",
+        )
+        .get() !== undefined;
+    if (hasClientAcceptanceTable) {
+      const evCols = new Set(
+        (
+          this.db
+            .prepare("PRAGMA table_info(client_acceptance_events)")
+            .all() as { readonly name: string }[]
+        ).map((c) => c.name),
+      );
+      const hasEventLockedMinorCol = evCols.has("locked_total_minor");
+      const hasEventLockedCurrencyCol = evCols.has("locked_currency");
+      const hasCompRevTable =
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_commercial_compilation_revisions'",
+          )
+          .get() !== undefined;
+      const hasCompTable =
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_commercial_compilations'",
+          )
+          .get() !== undefined;
+      const hasDealLedgerTable =
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commercial_deal_ledger'",
+          )
+          .get() !== undefined;
+
+      const evLockedExpr = hasEventLockedMinorCol
+        ? "e.locked_total_minor"
+        : "NULL";
+      const revJoinSql = hasCompRevTable
+        ? "LEFT JOIN task_commercial_compilation_revisions r ON r.task_id = e.task_id AND r.revision = e.revision"
+        : "";
+      const compJoinSql = hasCompTable
+        ? "LEFT JOIN task_commercial_compilations c ON c.task_id = e.task_id"
+        : "";
+      const dealJoinSql = hasDealLedgerTable
+        ? "LEFT JOIN commercial_deal_ledger d ON d.proposal_task_id = e.task_id"
+        : "";
+      const minorSelectSql = [
+        evLockedExpr,
+        ...(hasCompRevTable ? ["r.quoted_total_minor"] : []),
+        ...(hasDealLedgerTable
+          ? [
+              "CASE WHEN d.locked_accepted_revision = e.revision THEN d.locked_accepted_minor ELSE NULL END",
+            ]
+          : []),
+      ].join(", ");
+      const currencySelectSql = [
+        ...(hasEventLockedCurrencyCol ? ["e.locked_currency"] : []),
+        ...(hasCompRevTable ? ["r.quoted_currency"] : []),
+        ...(hasDealLedgerTable
+          ? [
+              "CASE WHEN d.locked_accepted_revision = e.revision THEN d.locked_accepted_currency ELSE d.quoted_currency END",
+            ]
+          : []),
+        ...(hasCompTable ? ["c.quoted_currency"] : []),
+      ];
+      const currencyExpr =
+        currencySelectSql.length > 0
+          ? `COALESCE(${currencySelectSql.join(", ")})`
+          : "NULL";
+
+      const evRows = this.db
+        .prepare(
+          `SELECT e.event_id, e.task_id, e.kind, e.revision, e.content_sha256,
+                  e.signer_name, e.signer_org, e.signer_contact, e.receipt_code, e.created_at,
+                  COALESCE(${minorSelectSql}) AS snapshot_locked_minor,
+                  ${currencyExpr} AS snapshot_currency
+           FROM client_acceptance_events e
+           ${revJoinSql}
+           ${compJoinSql}
+           ${dealJoinSql}
+           WHERE e.host_actor_id = ?
+           ORDER BY e.created_at ASC, e.event_id ASC`,
+        )
+        .all(actorId) as {
+        readonly event_id: string;
+        readonly task_id: string;
+        readonly kind: "accepted" | "revision_requested";
+        readonly revision: number;
+        readonly content_sha256: string;
+        readonly signer_name: string;
+        readonly signer_org: string;
+        readonly signer_contact: string;
+        readonly receipt_code: string | null;
+        readonly created_at: string;
+        readonly snapshot_locked_minor: number | null;
+        readonly snapshot_currency: string | null;
+      }[];
+      for (const ev of evRows) {
+        const item: SyncClientAcceptanceSnapshotItem = Object.freeze({
+          event_id: ev.event_id,
+          task_id: ev.task_id,
+          kind: ev.kind,
+          revision: ev.revision,
+          content_sha256: ev.content_sha256,
+          signer_name: ev.signer_name,
+          signer_org: ev.signer_org,
+          signer_contact_masked: maskSyncedSignerContact(ev.signer_contact),
+          receipt_code: ev.receipt_code,
+          locked_total_minor:
+            ev.kind === "accepted" ? (ev.snapshot_locked_minor ?? null) : null,
+          currency:
+            ev.kind === "accepted"
+              ? (ev.snapshot_currency ?? "CNY")
+              : null,
+          created_at: ev.created_at,
+        });
+        clientAcceptanceSnapshots.push({
+          key: ev.event_id,
+          item,
+          hash: sha256Hex(canonicalJson(item)),
+          updatedAt: ev.created_at,
+        });
+      }
+    }
+
     return {
       preferences: { item: preferences, hash: prefHash },
       savedNotes,
@@ -5264,6 +5739,8 @@ export class CloudSyncService {
       unreadableUploads,
       oversizedUploadIds,
       bookmarkedPosts,
+      commercialRules,
+      clientAcceptanceSnapshots,
     };
   }
 
@@ -5391,6 +5868,12 @@ export class CloudSyncService {
     }
     for (const u of entities.unreadableUploads) {
       checkLive("upload", u.key, u.hash, u.updatedAt);
+    }
+    for (const cr of entities.commercialRules) {
+      checkLive("commercial_rule", cr.key, cr.hash, cr.updatedAt);
+    }
+    for (const cas of entities.clientAcceptanceSnapshots) {
+      checkLive("client_acceptance", cas.key, cas.hash, cas.updatedAt);
     }
 
     // Track locally retracted saved notes & deleted entities into persistent tombstones
@@ -5692,6 +6175,16 @@ export class CloudSyncService {
           readonly kind: "bookmarked_post";
           readonly seq: number;
           readonly item: SyncBookmarkedPostItem;
+        }
+      | {
+          readonly kind: "commercial_rule";
+          readonly seq: number;
+          readonly item: SyncCommercialRuleItem;
+        }
+      | {
+          readonly kind: "client_acceptance";
+          readonly seq: number;
+          readonly item: SyncClientAcceptanceSnapshotItem;
         };
 
     const deltas: TaggedDelta[] = [];
@@ -5720,6 +6213,18 @@ export class CloudSyncService {
       const seq = seqMap.get(`bookmarked_post::${bp.key}`)?.sync_seq ?? 0;
       if (seq > fromSeq) {
         deltas.push({ kind: "bookmarked_post", seq, item: bp.item });
+      }
+    }
+    for (const cr of entities.commercialRules) {
+      const seq = seqMap.get(`commercial_rule::${cr.key}`)?.sync_seq ?? 0;
+      if (seq > fromSeq) {
+        deltas.push({ kind: "commercial_rule", seq, item: cr.item });
+      }
+    }
+    for (const cas of entities.clientAcceptanceSnapshots) {
+      const seq = seqMap.get(`client_acceptance::${cas.key}`)?.sync_seq ?? 0;
+      if (seq > fromSeq) {
+        deltas.push({ kind: "client_acceptance", seq, item: cas.item });
       }
     }
     for (const bm of entities.bookmarks) {
@@ -5857,6 +6362,8 @@ export class CloudSyncService {
     const readCursors: SyncReadCursorItem[] = [];
     const uploads: SyncUploadItem[] = [];
     const bookmarkedPosts: SyncBookmarkedPostItem[] = [];
+    const commercialRules: SyncCommercialRuleItem[] = [];
+    const clientAcceptanceSnapshots: SyncClientAcceptanceSnapshotItem[] = [];
 
     for (const entry of page) {
       switch (entry.kind) {
@@ -5886,6 +6393,12 @@ export class CloudSyncService {
           break;
         case "bookmarked_post":
           bookmarkedPosts.push(entry.item);
+          break;
+        case "commercial_rule":
+          commercialRules.push(entry.item);
+          break;
+        case "client_acceptance":
+          clientAcceptanceSnapshots.push(entry.item);
           break;
       }
     }
@@ -5923,7 +6436,17 @@ export class CloudSyncService {
         read_cursors: Object.freeze(readCursors),
         uploads: Object.freeze(uploads),
         bookmarked_posts: Object.freeze(bookmarkedPosts),
-      }),
+        ...(commercialRules.length > 0
+          ? { commercial_rules: Object.freeze(commercialRules) }
+          : {}),
+        ...(clientAcceptanceSnapshots.length > 0
+          ? {
+              client_acceptance_snapshots: Object.freeze(
+                clientAcceptanceSnapshots,
+              ),
+            }
+          : {}),
+      }) as SyncDeltaBundle,
     });
   }
 
@@ -6271,7 +6794,7 @@ export class CloudSyncService {
 
   private applyBundleInCurrentTransaction(
     actorId: string,
-    bundle: SyncDeltaBundle,
+    bundle: ExtendedSyncDeltaBundle,
   ): {
     readonly appliedCount: number;
     readonly appliedEntityVersions: Map<string, string>;
@@ -9345,6 +9868,397 @@ export class CloudSyncService {
         );
         appliedCount += 1;
       }
+
+      // 8. Sanitized Commercial Contract Rules (LWW by `updated_at`, strictly `client_contract_clause`)
+      if (
+        bundle.commercial_rules &&
+        bundle.commercial_rules.length > 0 &&
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commercial_pricing_rules'",
+          )
+          .get() !== undefined
+      ) {
+        for (const cr of bundle.commercial_rules) {
+          const existingRule = this.db
+            .prepare(
+              "SELECT owner_actor_id, updated_at FROM commercial_pricing_rules WHERE rule_id = ?",
+            )
+            .get(cr.rule_id) as
+            | { readonly owner_actor_id: string; readonly updated_at: string }
+            | undefined;
+          if (existingRule && existingRule.owner_actor_id !== actorId) {
+            continue;
+          }
+          if (
+            existingRule &&
+            compareTimestamps(cr.updated_at, existingRule.updated_at) <= 0
+          ) {
+            continue;
+          }
+          const effJson = JSON.stringify(cr.effect ?? {});
+          this.db
+            .prepare(
+              `INSERT INTO commercial_pricing_rules (
+                 rule_id, owner_actor_id, category, title, clause_text,
+                 visibility, enabled, effect_json, source_task_id, memory_synced,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 'client_contract_clause', ?, ?, NULL, 1, ?, ?)
+               ON CONFLICT(rule_id) DO UPDATE SET
+                 category = excluded.category,
+                 title = excluded.title,
+                 clause_text = excluded.clause_text,
+                 enabled = excluded.enabled,
+                 effect_json = excluded.effect_json,
+                 updated_at = excluded.updated_at
+               WHERE commercial_pricing_rules.owner_actor_id = excluded.owner_actor_id`,
+            )
+            .run(
+              cr.rule_id,
+              actorId,
+              cr.category,
+              cr.title,
+              cr.clause_text,
+              cr.enabled ? 1 : 0,
+              effJson,
+              cr.updated_at,
+              cr.updated_at,
+            );
+          recordAppliedEntity(
+            "commercial_rule",
+            cr.rule_id,
+            sha256Hex(canonicalJson(cr)),
+            cr.updated_at,
+          );
+          appliedCount += 1;
+        }
+      }
+
+      // 9. Sanitized Client Acceptance Snapshots (append-only audit receipts on owned synced tasks)
+      if (
+        bundle.client_acceptance_snapshots &&
+        bundle.client_acceptance_snapshots.length > 0 &&
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'client_acceptance_events'",
+          )
+          .get() !== undefined &&
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'client_acceptance_links'",
+          )
+          .get() !== undefined
+      ) {
+        for (const snap of bundle.client_acceptance_snapshots) {
+          const ownedTask = this.db
+            .prepare(
+              "SELECT task_id FROM workspace_tasks WHERE task_id = ? AND requested_by_actor_id = ?",
+            )
+            .get(snap.task_id, actorId) as
+            | { readonly task_id: string }
+            | undefined;
+          if (!ownedTask) {
+            continue;
+          }
+          const evCols = new Set(
+            (
+              this.db
+                .prepare("PRAGMA table_info(client_acceptance_events)")
+                .all() as { readonly name: string }[]
+            ).map((c) => c.name),
+          );
+          const hasLockedMinorCol = evCols.has("locked_total_minor");
+          const hasLockedCurrencyCol = evCols.has("locked_currency");
+          const snapLockedMinor =
+            snap.kind === "accepted" &&
+            typeof snap.locked_total_minor === "number" &&
+            Number.isSafeInteger(snap.locked_total_minor) &&
+            snap.locked_total_minor >= 0
+              ? snap.locked_total_minor
+              : null;
+          const snapCurrency =
+            snap.kind === "accepted" &&
+            typeof snap.currency === "string" &&
+            snap.currency.trim().length > 0
+              ? snap.currency.trim().toUpperCase()
+              : null;
+          const selectExistingCols = [
+            "event_id",
+            ...(hasLockedMinorCol ? ["locked_total_minor"] : []),
+            ...(hasLockedCurrencyCol ? ["locked_currency"] : []),
+          ].join(", ");
+          const existingEv = this.db
+            .prepare(
+              `SELECT ${selectExistingCols} FROM client_acceptance_events WHERE event_id = ?`,
+            )
+            .get(snap.event_id) as
+            | {
+                readonly event_id: string;
+                readonly locked_total_minor?: number | null;
+                readonly locked_currency?: string | null;
+              }
+            | undefined;
+          const needsMinorBackfill =
+            hasLockedMinorCol &&
+            existingEv?.locked_total_minor === null &&
+            snapLockedMinor !== null;
+          const needsCurrencyBackfill =
+            hasLockedCurrencyCol &&
+            !existingEv?.locked_currency &&
+            snapCurrency !== null;
+          if (existingEv && !needsMinorBackfill && !needsCurrencyBackfill) {
+            continue;
+          }
+          let linkRow = this.db
+            .prepare(
+              "SELECT link_id FROM client_acceptance_links WHERE task_id = ?",
+            )
+            .get(snap.task_id) as { readonly link_id: string } | undefined;
+          if (!linkRow) {
+            let activeDealRoomsCap: number | null;
+            if (this.host.resolveActiveDealRoomsCap) {
+              activeDealRoomsCap = this.host.resolveActiveDealRoomsCap(actorId);
+            } else if (this.host.deploymentMode === "private") {
+              activeDealRoomsCap = null;
+            } else {
+              const hasSubsTable =
+                this.db
+                  .prepare(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bc_sandbox_subscriptions'",
+                  )
+                  .get() !== undefined;
+              let fallbackCap: number | null = 5;
+              if (hasSubsTable) {
+                const subRows = this.db
+                  .prepare(
+                    `SELECT plan_id FROM bc_sandbox_subscriptions
+                     WHERE owner_actor_id = ?
+                       AND status NOT IN ('expired', 'canceled_retention', 'past_due_grace')`,
+                  )
+                  .all(actorId) as { readonly plan_id: string }[];
+                for (const sr of subRows) {
+                  if (sr.plan_id === "self_hosted") {
+                    fallbackCap = null;
+                    break;
+                  }
+                  const planCap =
+                    sr.plan_id === "team"
+                      ? 200
+                      : sr.plan_id === "pro"
+                        ? 30
+                        : 5;
+                  if (fallbackCap !== null && planCap > fallbackCap) {
+                    fallbackCap = planCap;
+                  }
+                }
+              }
+              activeDealRoomsCap = fallbackCap;
+            }
+            const activeRoomsRow = this.db
+              .prepare(
+                `SELECT COUNT(*) AS cnt
+                 FROM client_acceptance_links
+                 WHERE host_actor_id = ? AND status = 'active'`,
+              )
+              .get(actorId) as { readonly cnt: number };
+            const syncedLinkStatus =
+              activeDealRoomsCap === null ||
+              activeRoomsRow.cnt < activeDealRoomsCap
+                ? "active"
+                : "revoked";
+            const linkId = `cal_sync_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+            const token = `cacc_${randomUUID().replace(/-/g, "")}${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+            this.db
+              .prepare(
+                `INSERT INTO client_acceptance_links (
+                   link_id, token, host_actor_id, task_id, status, views_count, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+              )
+              .run(
+                linkId,
+                token,
+                actorId,
+                snap.task_id,
+                syncedLinkStatus,
+                snap.created_at,
+                snap.created_at,
+              );
+            linkRow = { link_id: linkId };
+          }
+
+          if (hasLockedMinorCol && hasLockedCurrencyCol) {
+            this.db
+              .prepare(
+                `INSERT INTO client_acceptance_events (
+                   event_id, link_id, task_id, host_actor_id, kind,
+                   revision, content_sha256, signer_name, signer_org, signer_contact,
+                   note, receipt_code, locked_total_minor, locked_currency, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                 ON CONFLICT(event_id) DO UPDATE SET
+                   locked_total_minor = COALESCE(excluded.locked_total_minor, client_acceptance_events.locked_total_minor),
+                   locked_currency = COALESCE(excluded.locked_currency, client_acceptance_events.locked_currency)`,
+              )
+              .run(
+                snap.event_id,
+                linkRow.link_id,
+                snap.task_id,
+                actorId,
+                snap.kind,
+                snap.revision,
+                snap.content_sha256,
+                snap.signer_name,
+                snap.signer_org,
+                maskSyncedSignerContact(snap.signer_contact_masked),
+                snap.receipt_code,
+                snapLockedMinor,
+                snapCurrency,
+                snap.created_at,
+              );
+          } else if (hasLockedMinorCol) {
+            this.db
+              .prepare(
+                `INSERT INTO client_acceptance_events (
+                   event_id, link_id, task_id, host_actor_id, kind,
+                   revision, content_sha256, signer_name, signer_org, signer_contact,
+                   note, receipt_code, locked_total_minor, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+                 ON CONFLICT(event_id) DO UPDATE SET
+                   locked_total_minor = COALESCE(excluded.locked_total_minor, client_acceptance_events.locked_total_minor)`,
+              )
+              .run(
+                snap.event_id,
+                linkRow.link_id,
+                snap.task_id,
+                actorId,
+                snap.kind,
+                snap.revision,
+                snap.content_sha256,
+                snap.signer_name,
+                snap.signer_org,
+                maskSyncedSignerContact(snap.signer_contact_masked),
+                snap.receipt_code,
+                snapLockedMinor,
+                snap.created_at,
+              );
+          } else {
+            this.db
+              .prepare(
+                `INSERT OR IGNORE INTO client_acceptance_events (
+                   event_id, link_id, task_id, host_actor_id, kind,
+                   revision, content_sha256, signer_name, signer_org, signer_contact,
+                   note, receipt_code, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+              )
+              .run(
+                snap.event_id,
+                linkRow.link_id,
+                snap.task_id,
+                actorId,
+                snap.kind,
+                snap.revision,
+                snap.content_sha256,
+                snap.signer_name,
+                snap.signer_org,
+                maskSyncedSignerContact(snap.signer_contact_masked),
+                snap.receipt_code,
+                snap.created_at,
+              );
+          }
+
+          if (snap.kind === "accepted") {
+            const hasDealLedger =
+              this.db
+                .prepare(
+                  "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commercial_deal_ledger'",
+                )
+                .get() !== undefined;
+            if (hasDealLedger) {
+              const existingDeal = this.db
+                .prepare(
+                  "SELECT deal_id, locked_accepted_revision FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+                )
+                .get(snap.task_id) as
+                | {
+                    readonly deal_id: string;
+                    readonly locked_accepted_revision: number | null;
+                  }
+                | undefined;
+              const effectiveCur = snapCurrency ?? "CNY";
+              if (!existingDeal) {
+                this.db
+                  .prepare(
+                    `INSERT INTO commercial_deal_ledger (
+                       deal_id, host_actor_id, proposal_task_id, is_sample, inquiry_status,
+                       quoted_currency, quoted_total_minor,
+                       locked_accepted_revision, locked_accepted_sha256,
+                       locked_accepted_currency, locked_accepted_minor,
+                       locked_accepted_receipt_code, locked_accepted_at,
+                       inquiry_created_at, first_quoted_at, first_accepted_at,
+                       created_at, updated_at
+                     ) VALUES (?, ?, ?, 0, 'matched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                  )
+                  .run(
+                    `cdl_sync_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+                    actorId,
+                    snap.task_id,
+                    effectiveCur,
+                    snapLockedMinor,
+                    snap.revision,
+                    snap.content_sha256,
+                    effectiveCur,
+                    snapLockedMinor,
+                    snap.receipt_code,
+                    snap.created_at,
+                    snap.created_at,
+                    snap.created_at,
+                    snap.created_at,
+                    snap.created_at,
+                    snap.created_at,
+                  );
+              } else if (
+                existingDeal.locked_accepted_revision === null ||
+                snap.revision >= existingDeal.locked_accepted_revision
+              ) {
+                this.db
+                  .prepare(
+                    `UPDATE commercial_deal_ledger
+                     SET locked_accepted_revision = ?,
+                         locked_accepted_sha256 = ?,
+                         locked_accepted_currency = COALESCE(?, locked_accepted_currency),
+                         locked_accepted_minor = COALESCE(?, locked_accepted_minor),
+                         locked_accepted_receipt_code = COALESCE(?, locked_accepted_receipt_code),
+                         locked_accepted_at = ?,
+                         first_accepted_at = CASE
+                           WHEN first_accepted_at IS NULL OR ? < first_accepted_at THEN ?
+                           ELSE first_accepted_at
+                         END,
+                         updated_at = ?
+                     WHERE deal_id = ?`,
+                  )
+                  .run(
+                    snap.revision,
+                    snap.content_sha256,
+                    snapCurrency,
+                    snapLockedMinor,
+                    snap.receipt_code,
+                    snap.created_at,
+                    snap.created_at,
+                    snap.created_at,
+                    snap.created_at,
+                    existingDeal.deal_id,
+                  );
+              }
+            }
+          }
+          recordAppliedEntity(
+            "client_acceptance",
+            snap.event_id,
+            sha256Hex(canonicalJson(snap)),
+            snap.created_at,
+          );
+          appliedCount += 1;
+        }
+      }
     }
 
     return { appliedCount, appliedEntityVersions };
@@ -10120,6 +11034,16 @@ export class CloudSyncService {
             readonly kind: "bookmarked_post";
             readonly seq: number;
             readonly item: SyncBookmarkedPostItem;
+          }
+        | {
+            readonly kind: "commercial_rule";
+            readonly seq: number;
+            readonly item: SyncCommercialRuleItem;
+          }
+        | {
+            readonly kind: "client_acceptance";
+            readonly seq: number;
+            readonly item: SyncClientAcceptanceSnapshotItem;
           };
 
       const outboundEntries: OutboundEntry[] = [];
@@ -10152,6 +11076,26 @@ export class CloudSyncService {
         const seq = shouldPush(`bookmarked_post::${bp.key}`, bp.hash, bp.updatedAt);
         if (seq !== null) {
           outboundEntries.push({ kind: "bookmarked_post", seq, item: bp.item });
+        }
+      }
+      for (const cr of entities.commercialRules) {
+        const seq = shouldPush(`commercial_rule::${cr.key}`, cr.hash, cr.updatedAt);
+        if (seq !== null) {
+          outboundEntries.push({ kind: "commercial_rule", seq, item: cr.item });
+        }
+      }
+      for (const cas of entities.clientAcceptanceSnapshots) {
+        const seq = shouldPush(
+          `client_acceptance::${cas.key}`,
+          cas.hash,
+          cas.updatedAt,
+        );
+        if (seq !== null) {
+          outboundEntries.push({
+            kind: "client_acceptance",
+            seq,
+            item: cas.item,
+          });
         }
       }
       for (const bm of entities.bookmarks) {
@@ -10312,6 +11256,8 @@ export class CloudSyncService {
         const readCursors: SyncReadCursorItem[] = [];
         const uploads: SyncUploadItem[] = [];
         const bookmarkedPosts: SyncBookmarkedPostItem[] = [];
+        const commercialRules: SyncCommercialRuleItem[] = [];
+        const clientAcceptanceSnapshots: SyncClientAcceptanceSnapshotItem[] = [];
 
         for (const entry of chunk) {
           switch (entry.kind) {
@@ -10342,6 +11288,12 @@ export class CloudSyncService {
             case "bookmarked_post":
               bookmarkedPosts.push(entry.item);
               break;
+            case "commercial_rule":
+              commercialRules.push(entry.item);
+              break;
+            case "client_acceptance":
+              clientAcceptanceSnapshots.push(entry.item);
+              break;
           }
         }
 
@@ -10355,7 +11307,17 @@ export class CloudSyncService {
           read_cursors: Object.freeze(readCursors),
           uploads: Object.freeze(uploads),
           bookmarked_posts: Object.freeze(bookmarkedPosts),
-        });
+          ...(commercialRules.length > 0
+            ? { commercial_rules: Object.freeze(commercialRules) }
+            : {}),
+          ...(clientAcceptanceSnapshots.length > 0
+            ? {
+                client_acceptance_snapshots: Object.freeze(
+                  clientAcceptanceSnapshots,
+                ),
+              }
+            : {}),
+        }) as SyncDeltaBundle;
       };
 
       // 3. Build initial UTF-8 byte-bounded chunks (<= 200 items and <= 3.2 MiB UTF-8 bytes),

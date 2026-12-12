@@ -22,6 +22,7 @@ import {
   type CliEntryTier,
   type CliEventCategory,
   type CliMemoryEventGroup,
+  type HostCapabilityFingerprint,
   type OarRuntimeFamily,
 } from "@botcamp/contracts";
 import type { PlatformEventHub } from "./platform-events.js";
@@ -50,6 +51,87 @@ export const BOTCAMP_MEMORY_INDEX_START =
   "<!-- BOTCAMP_MEMORY_INDEX_START -->" as const;
 export const BOTCAMP_MEMORY_INDEX_END =
   "<!-- BOTCAMP_MEMORY_INDEX_END -->" as const;
+export const BOTCAMP_COMMERCIAL_RULES_START =
+  "<!-- BOTCAMP_COMMERCIAL_RULES_START -->" as const;
+export const BOTCAMP_COMMERCIAL_RULES_END =
+  "<!-- BOTCAMP_COMMERCIAL_RULES_END -->" as const;
+
+const COMMERCIAL_RULES_BLOCK_REGEX =
+  /(?:^|\r?\n(?:\r?\n)?)[ \t]*(?:##[ \t]+商业报价与合同红线[^\r\n]*\r?\n[ \t\r\n]*)?[ \t]*<!--\s*BOTCAMP_COMMERCIAL_RULES_START\s*-->[\s\S]*?<!--\s*BOTCAMP_COMMERCIAL_RULES_END\s*-->[ \t]*/giu;
+
+function stripAllProtectedCommercialRulesBlocks(markdown: string): string {
+  let current = markdown;
+  for (let pass = 0; pass < 8; pass += 1) {
+    COMMERCIAL_RULES_BLOCK_REGEX.lastIndex = 0;
+    if (!COMMERCIAL_RULES_BLOCK_REGEX.test(current)) {
+      break;
+    }
+    COMMERCIAL_RULES_BLOCK_REGEX.lastIndex = 0;
+    current = current.replace(COMMERCIAL_RULES_BLOCK_REGEX, "\n\n");
+  }
+  return current;
+}
+
+export function extractProtectedCommercialRulesBlock(
+  markdown: string,
+): string | null {
+  COMMERCIAL_RULES_BLOCK_REGEX.lastIndex = 0;
+  const match = COMMERCIAL_RULES_BLOCK_REGEX.exec(markdown);
+  if (!match) {
+    return null;
+  }
+  return match[0].trim();
+}
+
+export function upsertProtectedCommercialRulesBlock(
+  existingMarkdown: string,
+  renderedSectionWithMarkers: string | null,
+): string {
+  if (
+    !renderedSectionWithMarkers ||
+    renderedSectionWithMarkers.trim().length === 0
+  ) {
+    return stripAllProtectedCommercialRulesBlocks(existingMarkdown)
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  const cleanBlock = renderedSectionWithMarkers.trim();
+  COMMERCIAL_RULES_BLOCK_REGEX.lastIndex = 0;
+  if (COMMERCIAL_RULES_BLOCK_REGEX.test(existingMarkdown)) {
+    COMMERCIAL_RULES_BLOCK_REGEX.lastIndex = 0;
+    let inserted = false;
+    const firstPass = existingMarkdown.replace(
+      COMMERCIAL_RULES_BLOCK_REGEX,
+      () => {
+        if (!inserted) {
+          inserted = true;
+          return `\n\n__BOTCAMP_COMMERCIAL_BLOCK_PLACEHOLDER__\n\n`;
+        }
+        return "\n\n";
+      },
+    );
+    const cleanedRemaining = stripAllProtectedCommercialRulesBlocks(firstPass);
+    const restored = cleanedRemaining.replace(
+      "__BOTCAMP_COMMERCIAL_BLOCK_PLACEHOLDER__",
+      cleanBlock,
+    );
+    return `${restored.replace(/\n{3,}/g, "\n\n").trim()}\n`;
+  }
+
+  if (existingMarkdown.trim().length === 0) {
+    return `${BOTCAMP_MEMORY_HEADING}\n\n${cleanBlock}\n`;
+  }
+
+  const indexIdx = existingMarkdown.indexOf(BOTCAMP_MEMORY_INDEX_START);
+  if (indexIdx >= 0) {
+    const head = existingMarkdown.slice(0, indexIdx).trimEnd();
+    const tail = existingMarkdown.slice(indexIdx).trim();
+    return `${head}\n\n${cleanBlock}\n\n${tail}\n`;
+  }
+
+  return `${existingMarkdown.trimEnd()}\n\n${cleanBlock}\n`;
+}
 export const CLI_MEMORY_CALLBACK_THREAD_TITLE = "我的小本本" as const;
 /** Older pinned-thread titles that are migrated in place to {@link CLI_MEMORY_CALLBACK_THREAD_TITLE}. */
 export const LEGACY_CLI_MEMORY_CALLBACK_THREAD_TITLES: readonly string[] = Object.freeze([
@@ -132,6 +214,7 @@ export interface CliMemoryPulseReceipt {
   readonly pulse_mode: CliMemoryPulseMode;
   readonly callback_summary_zh: string;
   readonly updated_at: string;
+  readonly capability_fingerprint?: HostCapabilityFingerprint | null;
 }
 
 export interface CliConnectedRuntimeBotView {
@@ -173,6 +256,9 @@ export interface CliMemoryOverviewResponse {
   readonly last_pulsed_at: string | null;
   readonly active_pulse_job_id: string | null;
   readonly active_pulse_status: CliMemoryActivePulseStatus;
+  readonly active_pulse_cli_family?: string | null;
+  readonly active_pulse_started_at?: string | null;
+  readonly active_pulse_error?: string | null;
   readonly connected_clis: readonly CliConnectedRuntimeBotView[];
   readonly pulse_schedule: CliMemoryPulseScheduleView;
   /** Flat intents (backwards compatible), enriched with resolved taxonomy fields. */
@@ -253,6 +339,8 @@ interface CliMemoryStateRow {
   readonly pulse_preferred_cli_family: string;
   readonly pulse_next_run_at: string | null;
   readonly pulse_last_run_at: string | null;
+  readonly pulse_offline_deferred?: number;
+  readonly capability_fingerprint_json?: string | null;
   readonly pending_feedback_json: string;
   readonly created_at: string;
   readonly updated_at: string;
@@ -373,7 +461,7 @@ const RELATIVE_UUID_SESSION_PATH_RE = new RegExp(
   "gi",
 );
 const ABSOLUTE_OS_PATH_RE =
-  /`?(?:\/(?:Users|home|private|var|tmp|opt)\/[^\s`"'）)】，。；、]+|[A-Za-z]:\\(?:Users|Program Files|Windows)\\[^\s`"'）)】，。；、]+)`?/g;
+  /`?(?:file:\/\/\/[^\s`"'）)】，。；、]+|(?<![A-Za-z0-9._-])\/(?:Users|home|private|var|tmp|opt|srv|etc|root|usr|mnt|Volumes|workspaces?|app|data)\/[^\s`"'<>|）)】，。；、]+|(?<![A-Za-z0-9._-])[A-Za-z]:[\\/][^\s`"'<>|）)】，。；、]+)`?/g;
 const MULTI_STANDALONE_UUID_LOCATIVE_RE = new RegExp(
   `${STRICT_UUID_OR_HEX_SRC}(?:\\s*(?:与|和|、|，|,|及|\\/)\\s*${STRICT_UUID_OR_HEX_SRC})+\\s*([中里内])`,
   "gi",
@@ -1084,6 +1172,9 @@ export function ensureCliMemoryTables(db: DatabaseSync): void {
       pulse_preferred_cli_family TEXT NOT NULL DEFAULT 'auto',
       pulse_next_run_at TEXT DEFAULT NULL,
       pulse_last_run_at TEXT DEFAULT NULL,
+      pulse_offline_deferred INTEGER NOT NULL DEFAULT 0,
+      commercial_rules_memory_synced INTEGER NOT NULL DEFAULT 1,
+      capability_fingerprint_json TEXT DEFAULT NULL,
       pending_feedback_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -1139,6 +1230,109 @@ function ensureCliMemoryTaxonomyColumns(db: DatabaseSync): void {
       db.exec(`ALTER TABLE platform_cli_memory_intents ADD COLUMN ${column} TEXT DEFAULT NULL`);
     }
   }
+  const existingStateCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(platform_cli_memory_state)").all() as unknown as readonly {
+        readonly name: string;
+      }[]
+    ).map((col) => col.name),
+  );
+  if (!existingStateCols.has("pulse_offline_deferred")) {
+    db.exec(
+      "ALTER TABLE platform_cli_memory_state ADD COLUMN pulse_offline_deferred INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!existingStateCols.has("commercial_rules_memory_synced")) {
+    db.exec(
+      "ALTER TABLE platform_cli_memory_state ADD COLUMN commercial_rules_memory_synced INTEGER NOT NULL DEFAULT 1",
+    );
+  }
+  if (!existingStateCols.has("capability_fingerprint_json")) {
+    db.exec(
+      "ALTER TABLE platform_cli_memory_state ADD COLUMN capability_fingerprint_json TEXT DEFAULT NULL",
+    );
+  }
+}
+
+function normalizeHostCapabilityFingerprint(
+  raw: unknown,
+  nowIso: string,
+): HostCapabilityFingerprint | null {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const generalUnixRootPathRe =
+    /(?<![A-Za-z0-9._:%/\u4e00-\u9fa5-])\/(?!\?)(?:[A-Za-z0-9._\u4e00-\u9fa5-]+\/)+[A-Za-z0-9._@\u4e00-\u9fa5-]+\/?/gu;
+  const rawTags = Array.isArray(obj["stack_tags"]) ? obj["stack_tags"] : [];
+  const stackTags: string[] = [];
+  for (const item of rawTags) {
+    if (typeof item !== "string") continue;
+    const clean = sanitizeText(
+      item.replace(ABSOLUTE_OS_PATH_RE, "").replace(generalUnixRootPathRe, ""),
+      32,
+    )
+      .replace(/[\\/]/g, "")
+      .trim();
+    if (
+      clean.length >= 1 &&
+      !/(?:min_price_floor|min_price_minor|floor_minor|内部底价|底价红线)/iu.test(
+        clean,
+      ) &&
+      !stackTags.includes(clean)
+    ) {
+      stackTags.push(clean);
+      if (stackTags.length >= 12) break;
+    }
+  }
+  const rawQuestions = Array.isArray(obj["domain_followup_questions"])
+    ? obj["domain_followup_questions"]
+    : [];
+  const domainFollowupQuestions: string[] = [];
+  for (const q of rawQuestions) {
+    if (typeof q !== "string") continue;
+    const clean = sanitizeText(
+      q.replace(ABSOLUTE_OS_PATH_RE, "").replace(generalUnixRootPathRe, ""),
+      100,
+    )
+      .replace(ABSOLUTE_OS_PATH_RE, "")
+      .replace(generalUnixRootPathRe, "")
+      .trim();
+    if (
+      clean.length >= 4 &&
+      !/(?:min_price_floor|min_price_minor|floor_minor|内部底价|底价红线)/iu.test(
+        clean,
+      ) &&
+      !domainFollowupQuestions.includes(clean)
+    ) {
+      domainFollowupQuestions.push(clean);
+      if (domainFollowupQuestions.length >= 5) break;
+    }
+  }
+  let minW = 2;
+  let maxW = 6;
+  const rawRange = obj["typical_delivery_weeks_range"];
+  if (Array.isArray(rawRange) && rawRange.length >= 2) {
+    const a = Number(rawRange[0]);
+    const b = Number(rawRange[1]);
+    if (Number.isFinite(a) && Number.isFinite(b) && a >= 1 && b >= 1) {
+      minW = Math.min(52, Math.max(1, Math.round(Math.min(a, b))));
+      maxW = Math.min(52, Math.max(minW, Math.round(Math.max(a, b))));
+    }
+  }
+  if (stackTags.length === 0 && domainFollowupQuestions.length === 0) {
+    return null;
+  }
+  const fp: HostCapabilityFingerprint = Object.freeze({
+    stack_tags: Object.freeze(stackTags),
+    domain_followup_questions: Object.freeze(domainFollowupQuestions),
+    typical_delivery_weeks_range: Object.freeze([minW, maxW] as const),
+    updated_at:
+      typeof obj["updated_at"] === "string" && obj["updated_at"].trim().length > 0
+        ? sanitizeText(obj["updated_at"], 40)
+        : nowIso,
+  });
+  return Buffer.byteLength(JSON.stringify(fp), "utf8") <= 2048 ? fp : null;
 }
 
 /**
@@ -1481,6 +1675,26 @@ function buildDefaultPulsePrompt(params: {
     return `请用 ${params.family} 自己的本事，按用户刚说的话改一改「我的小本本」（${BOTCAMP_MEMORY_FILENAME}），把手头在忙的事和帮你留心到的事一起理顺：\n${params.feedbackText}`;
   }
   return `请用 ${params.family} 自己的记忆和历史记录，翻一翻用户最近在忙什么，把手头在忙的事（explicit）和帮你留心到的事（latent）都顺手记进「我的小本本」（${BOTCAMP_MEMORY_FILENAME}）。`;
+}
+
+export const MEMORY_PULSE_SAVE_FAILED =
+  "助手已返回结果，但未能保存到小本本。请重新整理。";
+
+// Never echo arbitrary CLI stderr, file names or notebook excerpts into status text.
+function pulseFailureReason(job: RunnerBotJobView | null): string {
+  if (!job) return "找不到上次的整理任务，请重新整理。";
+  if (job.status === "completed") return "助手已完成整理，但结果未能保存到小本本。请重新整理。";
+  const error = job.error_message ?? "";
+  if (error === MEMORY_PULSE_SAVE_FAILED) return error;
+  if (/timeout|timed out|超时/i.test(error)) return "助手整理超时，请重试或换一个助手。";
+  if (/额度不足|quota/i.test(error)) return "助手额度不足，请检查账户额度或换一个助手。";
+  if (/当前繁忙|rate limit/i.test(error)) return "助手当前繁忙，请稍后重试。";
+  if (/login|authentication|unauthorized|登录失效|认证/i.test(error)) return "助手需要重新登录。登录后请重试。";
+  if (/ENOSPC|磁盘空间/i.test(error)) return "磁盘空间不足，清理空间后请重试。";
+  if (/EACCES|EPERM|权限不足/i.test(error)) return "无法读写本地记忆文件，请检查文件权限。";
+  if (/内容过多|过长/.test(error)) return "助手返回的内容过多，请重试或换一个助手。";
+  if (/未返回|没有返回|空结果|没有生成|是空的/.test(error)) return "助手没有返回可用的整理结果，请重试或换一个助手。";
+  return "助手未能完成整理，请检查连接后重试。";
 }
 
 export class CliMemoryService {
@@ -1944,13 +2158,14 @@ export class CliMemoryService {
 
   private reconcileActivePulseStatus(
     state: CliMemoryStateRow,
+    job = state.active_pulse_job_id
+      ? this.store.getRunnerBotJobOrNull(state.active_pulse_job_id)
+      : null,
   ): CliMemoryActivePulseStatus {
-    if (!state.active_pulse_job_id) {
-      return state.active_pulse_status;
-    }
-    const job = this.store.getRunnerBotJobOrNull(state.active_pulse_job_id);
     if (!job) {
-      return state.active_pulse_status;
+      return state.active_pulse_status === "queued" || state.active_pulse_status === "running"
+        ? "failed"
+        : state.active_pulse_status;
     }
     if (job.status === "queued") {
       return "queued";
@@ -1963,7 +2178,8 @@ export class CliMemoryService {
       return "running";
     }
     if (job.status === "completed") {
-      return "completed";
+      // Legacy jobs could commit before the notebook transaction failed.
+      return state.active_pulse_status === "completed" ? "completed" : "failed";
     }
     if (job.status === "failed") {
       return "failed";
@@ -1989,7 +2205,10 @@ export class CliMemoryService {
       0,
     );
 
-    const effectivePulseStatus = this.reconcileActivePulseStatus(state);
+    const job = state.active_pulse_job_id
+      ? this.store.getRunnerBotJobOrNull(state.active_pulse_job_id)
+      : null;
+    const effectivePulseStatus = this.reconcileActivePulseStatus(state, job);
 
     return Object.freeze({
       auto_connect_enabled: state.auto_connect_enabled === 1,
@@ -2001,6 +2220,9 @@ export class CliMemoryService {
       last_pulsed_at: state.last_pulsed_at,
       active_pulse_job_id: state.active_pulse_job_id,
       active_pulse_status: effectivePulseStatus,
+      active_pulse_cli_family: job?.oar_runtime_family ?? null,
+      active_pulse_started_at: job?.created_at ?? null,
+      active_pulse_error: effectivePulseStatus === "failed" ? pulseFailureReason(job) : null,
       connected_clis: connectedClis,
       pulse_schedule: Object.freeze({
         schedule_id: state.pulse_schedule_id,
@@ -2063,6 +2285,26 @@ export class CliMemoryService {
       inspections: params.inspections,
       skipOnboardingAdvance: true,
     });
+    if (
+      extractReadyOarFamilies(params.inspections).length > 0 &&
+      this.getLiveRunnerStatus(params.ownerActorId).runnerOnline
+    ) {
+      const nowIso = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE platform_cli_memory_state
+           SET pulse_next_run_at = CASE
+                 WHEN pulse_next_run_at IS NULL OR pulse_next_run_at > ? THEN ?
+                 ELSE pulse_next_run_at
+               END,
+               pulse_offline_deferred = 0,
+               updated_at = ?
+           WHERE owner_actor_id = ?
+             AND pulse_schedule_enabled = 1
+             AND pulse_offline_deferred = 1`,
+        )
+        .run(nowIso, nowIso, nowIso, params.ownerActorId);
+    }
     if (autoAdoptedBots.length > 0) {
       this.publishMemoryUpdatedEvent({
         ownerActorId: params.ownerActorId,
@@ -3053,7 +3295,14 @@ export class CliMemoryService {
     readonly enabled?: boolean;
   }): CliMemoryBatchScheduleResult {
     let targetRows: CliMemoryIntentRow[];
-    if (params.intentIds && params.intentIds.length > 0) {
+    if (params.intentIds !== undefined) {
+      if (params.intentIds.length === 0) {
+        return Object.freeze({
+          schedules: Object.freeze([]),
+          scheduled_count: 0,
+          overview: this.getOverview(params.ownerActorId),
+        });
+      }
       targetRows = [];
       for (const rawId of params.intentIds) {
         const trimmed = rawId.trim();
@@ -3374,7 +3623,7 @@ export class CliMemoryService {
       )
       .run(params.job.job_id, nowIso, ownerActorId);
 
-    const safeError = sanitizeText(params.errorMessage, 400);
+    const safeError = pulseFailureReason(params.job);
     let noticeMessage: PlatformMessageView | null = null;
     const threadId = params.job.thread_id ?? state.memory_thread_id;
     if (threadId) {
@@ -3439,6 +3688,7 @@ export class CliMemoryService {
     readonly incomingIntents: readonly CliDiscoveredIntent[];
     readonly pulseMode: CliMemoryPulseMode;
     readonly callbackSummaryZh: string;
+    readonly capabilityFingerprint: HostCapabilityFingerprint | null;
   } {
     const nowIso = new Date().toISOString();
     const jobPayload = safeJsonParse<Partial<CliMemoryPulseJobPayload>>(
@@ -3560,6 +3810,14 @@ export class CliMemoryService {
           ? sanitizeText(safeAssistantText, 1200)
           : "";
 
+    const capabilityFingerprint = receiptObj
+      ? normalizeHostCapabilityFingerprint(
+          receiptObj["capability_fingerprint"] ??
+            receiptObj["host_capability_fingerprint"],
+          nowIso,
+        )
+      : null;
+
     return {
       memoryMarkdown: candidateMarkdown,
       memoryFilePath,
@@ -3568,6 +3826,7 @@ export class CliMemoryService {
       incomingIntents,
       pulseMode,
       callbackSummaryZh,
+      capabilityFingerprint,
     };
   }
 
@@ -3580,15 +3839,10 @@ export class CliMemoryService {
     readonly overview: CliMemoryOverviewResponse | null;
     readonly callbackMessage: PlatformMessageView | null;
     readonly upsertedIntentsCount: number;
+    readonly publish: () => void;
   } {
     const ownerActorId = this.resolveJobOwnerActorId(params.job);
-    if (!ownerActorId) {
-      return Object.freeze({
-        overview: null,
-        callbackMessage: null,
-        upsertedIntentsCount: 0,
-      });
-    }
+    if (!ownerActorId) throw new Error("Memory job has no owner");
 
     const state = this.ensureStateRow(ownerActorId);
     const extracted = this.extractPulseCompletionData({
@@ -3600,7 +3854,7 @@ export class CliMemoryService {
       existingFilePath: state.memory_file_path,
     });
 
-    const nowIso = new Date().toISOString();
+    const nowIso = params.job.updated_at;
     let upsertedIntentsCount = 0;
 
     this.store.runAtomicTransaction(() => {
@@ -3663,29 +3917,23 @@ export class CliMemoryService {
           existingByTitleKey.get(titleKey);
 
         const targetIntentId = existing ? existing.intent_id : incoming.intent_id;
-        const linkedScheduleId =
-          existing?.linked_schedule_id ?? incoming.linked_schedule_id ?? null;
-
-        let effectiveStatus: CliIntentStatus = incoming.status;
+        // Only platform links on this owner's intent are authoritative. Imported
+        // notebooks can reference deleted, foreign or invented schedules.
+        const linkedScheduleId = existing?.linked_schedule_id
+          ? this.store.getBotScheduleOrNull(existing.linked_schedule_id, ownerActorId)?.schedule_id ?? null
+          : null;
+        let effectiveStatus: CliIntentStatus =
+          incoming.status === "scheduled" ? "new" : incoming.status;
         if (existing) {
           if (
             existing.status === "completed" ||
             existing.status === "dismissed"
           ) {
-            // Preserve user's completed/dismissed state unless feedback mode explicitly changes it
-            if (
-              extracted.pulseMode === "feedback" &&
-              incoming.status !== "new" &&
-              incoming.status !== existing.status
-            ) {
-              effectiveStatus = incoming.status;
-            } else {
+            // Only explicit feedback can reopen a completed or dismissed item.
+            if (extracted.pulseMode !== "feedback" || effectiveStatus === "new") {
               effectiveStatus = existing.status;
             }
-          } else if (
-            existing.status === "scheduled" ||
-            linkedScheduleId !== null
-          ) {
+          } else if (linkedScheduleId !== null) {
             if (
               extracted.pulseMode === "feedback" &&
               (incoming.status === "completed" ||
@@ -3693,16 +3941,11 @@ export class CliMemoryService {
             ) {
               effectiveStatus = incoming.status;
             } else {
-              effectiveStatus = "scheduled";
+              effectiveStatus = existing.status;
             }
-          } else if (
-            existing.status === "active" &&
-            incoming.status === "new"
-          ) {
+          } else if (existing.status === "active" && effectiveStatus === "new") {
             effectiveStatus = "active";
           }
-        } else if (linkedScheduleId !== null) {
-          effectiveStatus = "scheduled";
         }
 
         upsertStmt.run(
@@ -3730,8 +3973,24 @@ export class CliMemoryService {
       }
 
       const allIntents = this.listIntentsForOwner(ownerActorId);
+      const authoritativeCommercialBlock =
+        this.store.renderAuthoritativeCommercialRulesSection(ownerActorId);
+      const incomingCommercialBlock = extractProtectedCommercialRulesBlock(
+        extracted.memoryMarkdown,
+      );
+      const incomingMatchedAuthoritative =
+        (incomingCommercialBlock ?? null) ===
+        (authoritativeCommercialBlock ?? null);
+      // Unconditionally apply `upsertProtectedCommercialRulesBlock`:
+      // - when `authoritativeCommercialBlock` is non-null, injects/repairs the current rules;
+      // - when `authoritativeCommercialBlock` is null (all rules deleted), strips any stale incoming block so deleted rules never resurrect!
+      const bodyWithProtectedCommercialRules =
+        upsertProtectedCommercialRulesBlock(
+          extracted.memoryMarkdown,
+          authoritativeCommercialBlock,
+        );
       const finalMarkdown = serializeBotcampMemoryMarkdown({
-        bodyMarkdown: extracted.memoryMarkdown,
+        bodyMarkdown: bodyWithProtectedCommercialRules,
         intents: allIntents,
         updatedAt: nowIso,
         sourceCliFamily: extracted.sourceCliFamily,
@@ -3747,6 +4006,7 @@ export class CliMemoryService {
                last_pulsed_at = ?,
                active_pulse_job_id = ?,
                active_pulse_status = 'completed',
+               capability_fingerprint_json = COALESCE(?, capability_fingerprint_json),
                updated_at = ?
            WHERE owner_actor_id = ?`,
         )
@@ -3755,9 +4015,19 @@ export class CliMemoryService {
           extracted.memoryFilePath,
           nowIso,
           params.job.job_id,
+          extracted.capabilityFingerprint
+            ? JSON.stringify(extracted.capabilityFingerprint)
+            : null,
           nowIso,
           ownerActorId,
         );
+
+      this.store.reconcileCommercialRulesDiskSyncAfterPulse({
+        ownerActorId,
+        finalMarkdown,
+        runnerMemoryFilePath: extracted.memoryFilePath,
+        incomingMatchedAuthoritative,
+      });
     });
 
     // Post rich callback message with 「我的小本本」 MEMORY.md doc attachment into the callback thread
@@ -3779,6 +4049,7 @@ export class CliMemoryService {
     );
 
     let callbackMessage: PlatformMessageView | null = null;
+    let publishMessage: (() => void) | undefined;
     if (botActor) {
       const callbackBody = formatCliMemoryPulseCallbackBody({
         pulseMode: extracted.pulseMode,
@@ -3807,41 +4078,45 @@ export class CliMemoryService {
       });
       callbackMessage = inserted.message;
 
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: botActor.handle,
-        targetActorIds: inserted.memberActorIds,
-        payload: Object.freeze({
-          thread_id: threadId,
-          message: inserted.message,
-        }),
-      });
-      this.events.publish({
-        type: "im.thread.updated",
-        actorHandle: botActor.handle,
-        targetActorIds: inserted.memberActorIds,
-        payload: Object.freeze({
-          thread_id: threadId,
-          last_message_seq: inserted.message.seq,
-          last_message_at: inserted.message.created_at,
-          reason: "cli_memory_pulse_completed",
-        }),
-      });
+      publishMessage = () => {
+        this.events.publish({
+          type: "im.message.created",
+          actorHandle: botActor.handle,
+          targetActorIds: inserted.memberActorIds,
+          payload: Object.freeze({
+            thread_id: threadId,
+            message: inserted.message,
+          }),
+        });
+        this.events.publish({
+          type: "im.thread.updated",
+          actorHandle: botActor.handle,
+          targetActorIds: inserted.memberActorIds,
+          payload: Object.freeze({
+            thread_id: threadId,
+            last_message_seq: inserted.message.seq,
+            last_message_at: inserted.message.created_at,
+            reason: "cli_memory_pulse_completed",
+          }),
+        });
+      };
     }
 
     const overview = this.getOverview(ownerActorId);
-    this.publishMemoryUpdatedEvent({
-      ownerActorId,
-      reason: "pulse_completed",
-      actorHandle: params.job.bot_handle,
-      jobId: params.job.job_id,
-      overview,
-    });
-
     return Object.freeze({
       overview,
       callbackMessage,
       upsertedIntentsCount,
+      publish: () => {
+        publishMessage?.();
+        this.publishMemoryUpdatedEvent({
+          ownerActorId,
+          reason: "pulse_completed",
+          actorHandle: params.job.bot_handle,
+          jobId: params.job.job_id,
+          overview,
+        });
+      },
     });
   }
 
@@ -3862,7 +4137,9 @@ export class CliMemoryService {
       return 0;
     }
 
+    const OFFLINE_PULSE_RETRY_BACKOFF_MS = 5 * 60 * 1000;
     let enqueuedCount = 0;
+
     for (const row of dueRows) {
       const nextRunAt = computeNextPulseRunIso({
         enabled: true,
@@ -3875,28 +4152,49 @@ export class CliMemoryService {
         fromMs: nowMs,
       });
 
-      const updatedRes = this.db
-        .prepare(
-          `UPDATE platform_cli_memory_state
-           SET pulse_next_run_at = ?, pulse_last_run_at = ?, updated_at = ?
-           WHERE owner_actor_id = ?
-             AND pulse_schedule_enabled = 1
-             AND pulse_next_run_at IS NOT NULL
-             AND pulse_next_run_at <= ?`,
-        )
-        .run(nextRunAt, nowIso, nowIso, row.owner_actor_id, nowIso);
-      if (Number(updatedRes.changes ?? 0) === 0) {
-        continue;
-      }
+      const deferWhileUnavailable = (): void => {
+        const nextMs = nextRunAt ? Date.parse(nextRunAt) : Number.NaN;
+        const deferredMs = Number.isFinite(nextMs)
+          ? Math.min(nextMs, nowMs + OFFLINE_PULSE_RETRY_BACKOFF_MS)
+          : nowMs + OFFLINE_PULSE_RETRY_BACKOFF_MS;
+        const deferredIso = new Date(deferredMs).toISOString();
+        this.db
+          .prepare(
+            `UPDATE platform_cli_memory_state
+             SET pulse_next_run_at = ?,
+                 pulse_offline_deferred = 1,
+                 updated_at = ?
+             WHERE owner_actor_id = ?
+               AND pulse_schedule_enabled = 1
+               AND pulse_next_run_at IS NOT NULL
+               AND pulse_next_run_at <= ?`,
+          )
+          .run(deferredIso, nowIso, row.owner_actor_id, nowIso);
+      };
 
       // Skip duplicate enqueue if a pulse job is already queued/running for this owner
+      // (advance next_run_at without falsifying pulse_last_run_at).
       const currentStatus = this.reconcileActivePulseStatus(row);
       if (currentStatus === "queued" || currentStatus === "running") {
+        this.db
+          .prepare(
+            `UPDATE platform_cli_memory_state
+             SET pulse_next_run_at = ?,
+                 pulse_offline_deferred = 0,
+                 updated_at = ?
+             WHERE owner_actor_id = ?
+               AND pulse_schedule_enabled = 1
+               AND pulse_next_run_at IS NOT NULL
+               AND pulse_next_run_at <= ?`,
+          )
+          .run(nextRunAt, nowIso, row.owner_actor_id, nowIso);
         continue;
       }
 
+      // Never swallow a scheduled turn or fake `pulse_last_run_at` when Runner is offline!
       const live = this.getLiveRunnerStatus(row.owner_actor_id);
       if (!live.runnerOnline) {
+        deferWhileUnavailable();
         continue;
       }
 
@@ -3911,6 +4209,24 @@ export class CliMemoryService {
         preferredFamily: row.pulse_preferred_cli_family,
       });
       if (!target) {
+        deferWhileUnavailable();
+        continue;
+      }
+
+      const updatedRes = this.db
+        .prepare(
+          `UPDATE platform_cli_memory_state
+           SET pulse_next_run_at = ?,
+               pulse_last_run_at = ?,
+               pulse_offline_deferred = 0,
+               updated_at = ?
+           WHERE owner_actor_id = ?
+             AND pulse_schedule_enabled = 1
+             AND pulse_next_run_at IS NOT NULL
+             AND pulse_next_run_at <= ?`,
+        )
+        .run(nextRunAt, nowIso, nowIso, row.owner_actor_id, nowIso);
+      if (Number(updatedRes.changes ?? 0) === 0) {
         continue;
       }
 

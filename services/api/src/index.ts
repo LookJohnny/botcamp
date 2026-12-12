@@ -1,3 +1,4 @@
+import { collaborationFor } from "./a2a/v55-projects.js";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import {
@@ -46,6 +47,7 @@ import {
   type SequencedConversationMessage,
 } from "@botcamp/sync";
 import { TaskCoreEngine } from "@botcamp/task-core";
+import { A2A_OPENAPI_PATH } from "./a2a/a2a-wire-cards.js";
 import {
   BotOrchestrator,
   type BotOrchestratorOptions,
@@ -72,6 +74,7 @@ import {
   type CliMemoryCadenceKind,
   type CliMemoryIntentScheduleResult,
   type CliMemoryOverviewResponse,
+  MEMORY_PULSE_SAVE_FAILED,
   type CliMemoryPulseEnqueueResult,
   type CliMemoryPulseJobPayload,
   type CliMemoryPulseMode,
@@ -1276,6 +1279,12 @@ const STATUS_LABELS_ZH: Readonly<Record<AuthoritativeTaskState, string>> =
     accepted: "已验收",
   });
 
+// Desktop and portable bundles ship only the API's dist directory.
+const A2A_OPENAPI_FILE = path.basename(import.meta.dirname) === "dist"
+  ? path.join(import.meta.dirname, path.basename(A2A_OPENAPI_PATH))
+  : path.join(import.meta.dirname, "../../..", A2A_OPENAPI_PATH);
+let openApiText: string | undefined;
+
 const DEFAULT_WEB_PUBLIC_DIR = path.resolve(
   import.meta.dirname,
   "..",
@@ -1315,9 +1324,9 @@ const GZIP_COMPRESSIBLE_ASSET_EXTS = new Set<string>([".js", ".mjs", ".css"]);
 
 const ALLOWED_HTTP_METHODS = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS";
 const CORS_ALLOWED_HEADERS =
-  "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-Correlation-Id, X-Actor-Handle, If-None-Match, X-Client-Device-Id";
+  "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-Correlation-Id, X-Actor-Handle, If-None-Match, X-Client-Device-Id, X-Lease-Epoch, X-Runner-Lease-Epoch, X-Reverse-Mcp-Token, X-A2A-Webhook-Signature, X-A2A-Obo-Grant, X-A2A-Task-Capability";
 const CORS_EXPOSED_HEADERS =
-  "Content-Type, Authorization, Last-Event-ID, Content-Disposition, ETag";
+  "Content-Type, Authorization, Last-Event-ID, Content-Disposition, ETag, X-A2A-Task-Capability";
 
 type MetricRouteGroup =
   | "auth"
@@ -2064,6 +2073,64 @@ export class BotCampApiGateway {
         ? { defaultSourceProjectDir: options.defaultSourceProjectDir }
         : {}),
     });
+    this.platformStore.configureA2ARuntimeHooks({
+      resolveSessionActorId: ({ bearerToken, headers }) => {
+        if (bearerToken) {
+          return (
+            this.platformStore.resolveActorBySessionToken(bearerToken)
+              ?.actor_id ?? null
+          );
+        }
+        if (this.allowDevImpersonation) {
+          const devHandle = headers["x-actor-handle"]?.trim();
+          if (devHandle) {
+            return (
+              this.platformStore.resolveActorByHandle(devHandle)?.actor_id ??
+              null
+            );
+          }
+        }
+        return null;
+      },
+      isRunnerOnlineForOwner: (ownerActorId, oarRuntimeFamily) => {
+        const snap = this.getLiveRunnerStatusSnapshot(ownerActorId);
+        if (!snap.runnerOnline) {
+          return false;
+        }
+        if (!oarRuntimeFamily || snap.inspections.length === 0) {
+          return true;
+        }
+        const connectorId = `oar-${oarRuntimeFamily}-local`;
+        const matched = snap.inspections.find(
+          (i) => i.connector_id === connectorId,
+        );
+        return matched ? matched.state === "available" : true;
+      },
+      publishEvent: (ev) => {
+        this.platformEvents.publish({
+          type: "workspace.task.updated",
+          actorHandle: ev.actorHandle,
+          targetActorIds: ev.targetActorIds
+            ? Object.freeze([...ev.targetActorIds])
+            : null,
+          payload: Object.freeze({
+            a2a_event_type: ev.type,
+            ...ev.payload,
+          }),
+        });
+      },
+      getCliMemoryPrivateText: (ownerActorId) =>
+        this.cliMemoryService.getMemoryContextExcerptForOwner(
+          ownerActorId,
+          200_000,
+        ),
+      ...(options?.cloudSyncFetch !== undefined
+        ? { fetchImpl: options.cloudSyncFetch }
+        : {}),
+      ...(this.billingWebhookSecret !== null
+        ? { settlementWebhookSecret: this.billingWebhookSecret }
+        : {}),
+    });
     this.defaultBrowserPrincipalId =
       this.allowDevImpersonation && options?.defaultBrowserPrincipalId
         ? options.defaultBrowserPrincipalId
@@ -2499,6 +2566,7 @@ export class BotCampApiGateway {
     this.pruneExpiredPairExchangeRateLimits(nowMs);
     const prunedHeartbeats = this.pruneExpiredRunnerHeartbeats(nowMs);
     const prunedStaticAssets = this.pruneInvalidStaticAssets();
+    collaborationFor(this.platformStore).advanceDue();
 
     return Object.freeze({
       expired_runner_jobs: expiredJobs.length,
@@ -4184,6 +4252,56 @@ export class BotCampApiGateway {
         };
       }
 
+      // V54 Open A2A Protocol, Well-Known Agent Cards / JWKS, Reverse MCP & Settlement Endpoints
+      if (req.method === "GET" && pathname === A2A_OPENAPI_PATH) {
+        openApiText ??= await fs.promises.readFile(A2A_OPENAPI_FILE, "utf8");
+        return {
+          status: 200,
+          headers: SECURITY_RESPONSE_HEADERS,
+          body: JSON.parse(openApiText),
+        };
+      }
+
+      if (
+        pathname === "/.well-known/agent.json" ||
+        pathname === "/.well-known/agent-card.json" ||
+        pathname === "/.well-known/jwks.json" ||
+        pathname === "/a2a" ||
+        pathname.startsWith("/v1/a2a/") ||
+        pathname === "/v1/mcp/reverse" ||
+        pathname === "/v1/mcp/reverse/tools"
+      ) {
+        const a2aBearer = extractBearerToken(headers["authorization"]);
+        this.assertPlatformCredentialBarriers(
+          headers,
+          a2aBearer,
+          parsedUrl.searchParams.get("token"),
+        );
+        const a2aOut =
+          this.platformStore.a2a.tryHandlePublicOrProtocolA2ARoute({
+            method: req.method,
+            url: parsedUrl,
+            headers,
+            bearerToken: a2aBearer,
+            body: req.body,
+            ...(req.rawBody !== undefined ? { rawBodyText: req.rawBody } : {}),
+            ...(typeof req.remoteAddress === "string"
+              ? { remoteAddress: req.remoteAddress }
+              : {}),
+          });
+        if (a2aOut !== null) {
+          return {
+            status: a2aOut.status,
+            ...(a2aOut.contentType ? { contentType: a2aOut.contentType } : {}),
+            headers: Object.freeze({
+              ...SECURITY_RESPONSE_HEADERS,
+              ...(a2aOut.headers ?? {}),
+            }),
+            body: a2aOut.body,
+          };
+        }
+      }
+
       // Static browser UI assets (offline-capable, strict allowlist + traversal protection)
       if (
         req.method === "GET" &&
@@ -4451,6 +4569,15 @@ export class BotCampApiGateway {
               BotCampApiGateway.SHARED_WORKSTATION_RUNNER_KEY,
             ) === true);
         const effectivePaused = desiredPaused || pausedLocally;
+        if (!effectivePaused) {
+          try {
+            this.platformStore.a2a.dag.onRunnerHeartbeat({
+              ownerActorId: ownerKey,
+            });
+          } catch {
+            // Isolate A2A DAG offline wakeup from Runner heartbeat response
+          }
+        }
         this.platformEvents.publish({
           type: "runner.status.updated",
           actorHandle: null,
@@ -4644,6 +4771,8 @@ export class BotCampApiGateway {
           claims.device_id,
           claims.owner_principal_id,
           isClaimBootstrapDevice,
+          !!req.body && typeof req.body === "object" &&
+            (req.body as Record<string, unknown>)["v55_text_only"] === true,
         );
         if (claimed.job?.job_kind === "memory_pulse") {
           try {
@@ -5117,7 +5246,7 @@ export class BotCampApiGateway {
             });
           }
 
-          const res = this.platformStore.completeRunnerJob({
+          const complete = () => this.platformStore.completeRunnerJob({
             jobId,
             assistantText,
             artifacts,
@@ -5126,25 +5255,49 @@ export class BotCampApiGateway {
             hasSourceChanges,
             ...(appliedPaths !== undefined ? { appliedPaths } : {}),
             appliedAt,
+            ...(payload["wbs_probe_receipt"] !== undefined
+              ? { wbsProbeReceipt: payload["wbs_probe_receipt"] }
+              : {}),
             ...(parsedLeaseEpoch !== undefined
               ? { leaseEpoch: parsedLeaseEpoch }
               : {}),
           });
 
-          let memoryPulseOutcome: {
-            readonly overview: CliMemoryOverviewResponse | null;
-            readonly callbackMessage: PlatformMessageView | null;
-            readonly upsertedIntentsCount: number;
-          } | null = null;
-          if (!res.replayed && res.job.job_kind === "memory_pulse") {
-            memoryPulseOutcome =
-              this.cliMemoryService.handleMemoryPulseJobCompleted({
-                job: res.job,
-                assistantText,
-                artifacts,
-                rawReceipt: payload["memory_pulse_receipt"],
+          // Commit the job, notebook and callback together. A stale lease or
+          // mismatched replay must never turn the legitimate job into a failure.
+          const commitMemoryPulse = () => {
+            let applyingReceipt = false;
+            try {
+              return this.platformStore.runAtomicTransaction(() => {
+                const res = complete();
+                if (res.replayed) return { res, memoryPulseOutcome: null };
+                applyingReceipt = true;
+                const memoryPulseOutcome = this.cliMemoryService.handleMemoryPulseJobCompleted({
+                  job: res.job,
+                  assistantText,
+                  artifacts,
+                  rawReceipt: payload["memory_pulse_receipt"],
+                });
+                return { res, memoryPulseOutcome };
               });
-          }
+            } catch (error) {
+              if (!applyingReceipt) throw error;
+              const failed = this.platformStore.failRunnerJob({
+                jobId,
+                leaseEpoch: parsedLeaseEpoch ?? existingJob.lease_epoch,
+                errorMessage: MEMORY_PULSE_SAVE_FAILED,
+              });
+              this.cliMemoryService.handleMemoryPulseJobFailed({
+                job: failed.job,
+                errorMessage: MEMORY_PULSE_SAVE_FAILED,
+              });
+              throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 422, MEMORY_PULSE_SAVE_FAILED);
+            }
+          };
+          const { res, memoryPulseOutcome } = existingJob.job_kind === "memory_pulse"
+            ? commitMemoryPulse()
+            : { res: complete(), memoryPulseOutcome: null };
+          memoryPulseOutcome?.publish();
 
           if (!res.replayed) {
             if (res.message) {
@@ -5221,14 +5374,23 @@ export class BotCampApiGateway {
               });
             }
             if (res.screeningSession) {
+              const completedScreeningSession = res.screeningSession;
               this.platformEvents.publish({
                 type: "screening.session.updated",
                 actorHandle: res.job.bot_handle,
                 targetActorIds: res.memberActorIds,
                 payload: Object.freeze({
                   action: "evaluated",
-                  session: res.screeningSession,
+                  session: completedScreeningSession,
                 }),
+                transformForSubscriber: (subscriberActorId) =>
+                  Object.freeze({
+                    action: "evaluated",
+                    session: this.platformStore.redactScreeningSessionForViewer(
+                      completedScreeningSession,
+                      subscriberActorId,
+                    ),
+                  }),
               });
               const scrBot = res.screeningSession.assistant_bot;
               const scrTail = scrBot.villager?.catchphrase ?? "";

@@ -377,8 +377,9 @@ describe("BotCamp v1.6 + v2.0 (`v20-craft-shell` & `v20-craft-workbench`): 2-Col
     expect(railSrc).toContain('data-testid="open-guide-btn"');
     expect(railSrc).toContain("<span>新手引导 · 3 步上手</span>");
     expect(railSrc).toContain('data-testid="rail-settings-btn"');
-    expect(railSrc).toContain("{!minimalistMode ? (");
-    expect(railSrc).toContain("<span>工作室</span>");
+    expect(railSrc).toContain('data-testid="rail-plaza"');
+    expect(railSrc).not.toContain('data-testid="rail-camp"');
+    expect(railSrc).not.toContain("<span>工作室</span>");
   });
 
   it("8) styles the v2.0 Warm-Stone surfaces (home stage, 2-column frosted Welcome Studio, 56% paper workbench, calm sidebar) with mobile rules intact", () => {

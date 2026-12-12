@@ -1,4 +1,17 @@
+import type { V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
+  A2AAgentCard,
+  A2ACallerChargeAuthView,
+  A2ADagRunView,
+  A2ADirectorySearchParams,
+  A2AEscrowChallengeView,
+  A2AHandoffProposalView,
+  A2AMilestoneEvidenceView,
+  A2AMoney,
+  A2ANegotiationSessionView,
+  A2ATraceSpanView,
+  ReverseMcpToolCallInput,
+  ReverseMcpToolCallResult,
   AccountExportBundle,
   ActorGatekeeperPatchInput,
   ActorView,
@@ -34,6 +47,7 @@ import type {
   CircleMineralTone,
   CirclePairingView,
   CircleSummaryView,
+  ClientAcceptanceLinkStatus,
   CliBatchIntentScheduleInput,
   CliDiscoveredIntentView,
   CliIntentPatchInput,
@@ -50,18 +64,36 @@ import type {
   CloudSyncReplicateResult,
   CloudSyncStatusView,
   CollabExecutionMode,
+  CommercialChangeOrderView,
+  CommercialDealMilestoneView,
+  CommercialEscrowAssetView,
+  CommercialPricingRuleView,
+  CommercialRoiSummaryView,
+  CommercialRulesListResponse,
   ConfigureCloudUpstreamInput,
   ConnectorCapabilitiesMatrixResponse,
   ContentModality,
+  CreateA2ADagRunInput,
   CreateCircleRequest,
+  CreateCommercialChangeOrderInput,
+  DecideA2AConclusionCardInput,
+  DecideHandoffProposalInput,
   DistributionFeedbackKind,
   DistributionMilestoneNotice,
+  DraftCommercialProposalInput,
+  DraftCommercialProposalResponse,
+  EvaluatePastedInquiryInput,
+  EvaluatePastedInquiryResponse,
   FeedPaginationAction,
+  HostReferenceAssetSummary,
+  IntakeLinksOverviewResponse,
+  IssueA2APassportResponse,
   MessageAttachment,
   MessageView,
   OarRuntimeFamily,
   OnboardingActionKind,
   OnboardingStateView,
+  OwnerTaskClientAcceptanceView,
   PlatformGlobalSearchResult,
   PlatformPermissionProfile,
   PlatformRunnerControlResponse,
@@ -72,7 +104,26 @@ import type {
   PlatformUploadView,
   PostArtifact,
   ProfileListItem,
+  PublicClientAcceptanceLandingView,
+  PublicIntakeGuestLandingView,
+  PublicIntakeGuestReceiptPollView,
+  PublicIntakeGuestSubmitInput,
+  PublicIntakeGuestSubmitResponse,
+  PublicIntakeGuestTurnResponse,
+  PublishOverflowLeadInput,
+  StartA2ANegotiationInput,
+  SubmitChangeOrderDecisionInput,
+  SubmitHandoffProposalInput,
+  SubmitPublicDealMilestoneActionInput,
+  UpdateOwnerDealMilestoneInput,
+  UploadTaskEscrowAssetInput,
+  UpsertHostReferenceAssetInput,
+  PublicIntakeLinkStatus,
+  PublicIntakeLinkView,
+  PublicIntakeOwnerSessionView,
+  PublicIntakeServiceMenuItem,
   ReactionSummary,
+  RecompileTaskProposalInput,
   RunnerControlAction,
   RunnerPairExchangeResult,
   RunnerPairIntentCreated,
@@ -87,13 +138,18 @@ import type {
   SocialPostScreeningInput,
   SocialPostView,
   SocialProfileDetail,
+  SubmitClientAcceptanceDecisionInput,
+  SubmitClientAcceptanceDecisionResponse,
   SwitchableAccount,
   TaskToBotPromoteMode,
   TaskToBotPromoteResponse,
+  TaskCommercialCompilationView,
   TemplateInstantiateResponse,
   TemplatePreviewResponse,
   ThreadSummary,
   UpdateCirclePatchInput,
+  UpsertCommercialRuleInput,
+  UpsertIntakeLinkInput,
   VillagerAvatarSpec,
   WorkspaceTask,
   WorkspaceTaskReview,
@@ -208,11 +264,25 @@ export function buildUploadRawUrl(rawUrl: string): string {
 
 export class ApiHttpError extends Error {
   readonly status: number;
+  readonly code: string | null;
+  readonly details: Readonly<Record<string, unknown>> | null;
+  readonly escrowChallenge: A2AEscrowChallengeView | null;
 
-  constructor(message: string, status: number) {
+  constructor(
+    message: string,
+    status: number,
+    extras?: {
+      readonly code?: string | null;
+      readonly details?: Readonly<Record<string, unknown>> | null;
+      readonly escrowChallenge?: A2AEscrowChallengeView | null;
+    },
+  ) {
     super(message);
     this.name = "ApiHttpError";
     this.status = status;
+    this.code = extras?.code ?? null;
+    this.details = extras?.details ?? null;
+    this.escrowChallenge = extras?.escrowChallenge ?? null;
   }
 }
 
@@ -228,9 +298,15 @@ async function apiRequest<T>(
     readonly body?: unknown;
     readonly skipAuth?: boolean;
     readonly sessionToken?: string | null;
+    readonly extraHeaders?: Readonly<Record<string, string>>;
   },
 ): Promise<T> {
   const headers: Record<string, string> = {};
+  if (options?.extraHeaders) {
+    for (const [key, val] of Object.entries(options.extraHeaders)) {
+      headers[key] = val;
+    }
+  }
   if (options?.body !== undefined) {
     headers["content-type"] = "application/json";
   }
@@ -253,18 +329,62 @@ async function apiRequest<T>(
   const text = await response.text();
   const parsed = text.trim().length > 0 ? (JSON.parse(text) as unknown) : {};
   if (!response.ok) {
-    const errObj =
-      parsed !== null &&
-      typeof parsed === "object" &&
-      "error" in parsed &&
-      typeof (parsed as { error?: { message?: unknown } }).error?.message ===
-        "string"
-        ? (parsed as { error: { message: string } }).error.message
+    const parsedRecord =
+      parsed !== null && typeof parsed === "object"
+        ? (parsed as Record<string, unknown>)
+        : null;
+    const errorInner =
+      parsedRecord &&
+      parsedRecord["error"] !== null &&
+      typeof parsedRecord["error"] === "object"
+        ? (parsedRecord["error"] as Record<string, unknown>)
+        : null;
+    const errMsg =
+      errorInner && typeof errorInner["message"] === "string"
+        ? errorInner["message"]
         : `请求失败 (${String(response.status)})`;
-    throw new ApiHttpError(errObj, response.status);
+    const errCode =
+      errorInner && typeof errorInner["code"] === "string"
+        ? errorInner["code"]
+        : null;
+    const errDetails =
+      errorInner &&
+      errorInner["details"] !== null &&
+      typeof errorInner["details"] === "object"
+        ? (errorInner["details"] as Readonly<Record<string, unknown>>)
+        : parsedRecord;
+    const rawChallenge =
+      (errDetails &&
+      typeof errDetails === "object" &&
+      errDetails["escrow_challenge"] !== null &&
+      typeof errDetails["escrow_challenge"] === "object"
+        ? errDetails["escrow_challenge"]
+        : parsedRecord &&
+            parsedRecord["escrow_challenge"] !== null &&
+            typeof parsedRecord["escrow_challenge"] === "object"
+          ? parsedRecord["escrow_challenge"]
+          : null) as A2AEscrowChallengeView | null;
+    throw new ApiHttpError(errMsg, response.status, {
+      code: errCode,
+      details: errDetails,
+      escrowChallenge: rawChallenge,
+    });
   }
   return parsed as T;
 }
+
+export const v55Api = {
+  links(): Promise<V55RoomLink[]> {
+    return apiRequest("/v1/platform/collaboration?view=links");
+  },
+  home(cursor?: string): Promise<V55Home> {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    return apiRequest(`/v1/platform/collaboration${query}`);
+  },
+  act(action: V55Action): Promise<V55Home> {
+    return apiRequest("/v1/platform/collaboration", { method: "POST", body: action });
+  },
+};
 
 export const platformApi = {
   // ─── Auth & Multi-Account ────────────────────────────────────────────────
@@ -1772,5 +1892,731 @@ export const platformApi = {
       method: "POST",
       body: input,
     });
+  },
+
+  // ─── Zero-Login Public AI Intake Gatekeeper & Commercial ROI Wedge ──────
+  getPublicIntakeLanding(
+    slug: string,
+    options?: { readonly preview?: boolean },
+  ): Promise<PublicIntakeGuestLandingView> {
+    const suffix = options?.preview ? "?preview=1" : "";
+    return apiRequest(
+      `/v1/platform/public-intake/${encodeURIComponent(slug)}${suffix}`,
+      { skipAuth: true },
+    );
+  },
+
+  getPublicIntakeReceipt(
+    slug: string,
+    sessionId: string,
+    guestToken: string,
+  ): Promise<PublicIntakeGuestReceiptPollView> {
+    return apiRequest(
+      `/v1/platform/public-intake/${encodeURIComponent(slug)}/sessions/${encodeURIComponent(sessionId)}/receipt`,
+      {
+        skipAuth: true,
+        extraHeaders: { "x-guest-token": guestToken },
+      },
+    );
+  },
+
+  startPublicIntakeSession(
+    slug: string,
+    params?: {
+      readonly guest_display_name?: string;
+      readonly initial_message?: string;
+    },
+  ): Promise<PublicIntakeGuestTurnResponse> {
+    return apiRequest(
+      `/v1/platform/public-intake/${encodeURIComponent(slug)}/sessions`,
+      {
+        method: "POST",
+        body: params ?? {},
+        skipAuth: true,
+      },
+    );
+  },
+
+  sendPublicIntakeMessage(
+    slug: string,
+    sessionId: string,
+    guestToken: string,
+    params: {
+      readonly body: string;
+      readonly client_message_id?: string;
+    },
+  ): Promise<PublicIntakeGuestTurnResponse> {
+    return apiRequest(
+      `/v1/platform/public-intake/${encodeURIComponent(slug)}/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: "POST",
+        body: params,
+        skipAuth: true,
+        extraHeaders: { "x-guest-token": guestToken },
+      },
+    );
+  },
+
+  submitPublicIntakeContact(
+    slug: string,
+    sessionId: string,
+    guestToken: string,
+    input: PublicIntakeGuestSubmitInput,
+  ): Promise<PublicIntakeGuestSubmitResponse> {
+    return apiRequest(
+      `/v1/platform/public-intake/${encodeURIComponent(slug)}/sessions/${encodeURIComponent(sessionId)}/submit`,
+      {
+        method: "POST",
+        body: input,
+        skipAuth: true,
+        extraHeaders: { "x-guest-token": guestToken },
+      },
+    );
+  },
+
+  getIntakeLinksOverview(): Promise<IntakeLinksOverviewResponse> {
+    return apiRequest("/v1/platform/intake-links/overview");
+  },
+
+  upsertIntakeLink(input?: UpsertIntakeLinkInput): Promise<{
+    readonly link: PublicIntakeLinkView;
+    readonly public_path: string;
+  }> {
+    return apiRequest("/v1/platform/intake-links", {
+      method: "POST",
+      body: input ?? {},
+    });
+  },
+
+  updateIntakeLink(
+    linkId: string,
+    patch: {
+      readonly public_title?: string;
+      readonly public_welcome?: string;
+      readonly criteria_summary?: string;
+      readonly questions_to_ask?: string;
+      readonly reject_rules?: string;
+      readonly service_menu?: readonly PublicIntakeServiceMenuItem[];
+      readonly sample_deliverable_preview?: string;
+      readonly availability_label?: string;
+      readonly response_sla_label?: string;
+      readonly quick_prompts?: readonly string[];
+      readonly status?: PublicIntakeLinkStatus;
+      readonly reset_slug?: boolean;
+    },
+  ): Promise<{ readonly link: PublicIntakeLinkView }> {
+    return apiRequest(
+      `/v1/platform/intake-links/${encodeURIComponent(linkId)}`,
+      {
+        method: "PATCH",
+        body: patch,
+      },
+    );
+  },
+
+  updateIntakeSessionStatus(
+    sessionId: string,
+    patch: {
+      readonly host_action_status?:
+        | "unread"
+        | "shortlisted"
+        | "proposal_drafted"
+        | "archived";
+    },
+  ): Promise<{ readonly session: PublicIntakeOwnerSessionView }> {
+    return apiRequest(
+      `/v1/platform/intake-sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: "PATCH",
+        body: patch,
+      },
+    );
+  },
+
+  getCommercialRoiSummary(params?: {
+    readonly window_days?: number;
+    readonly hourly_rate_cny?: number;
+  }): Promise<CommercialRoiSummaryView> {
+    const qs = new URLSearchParams();
+    if (params?.window_days !== undefined) {
+      qs.set("window_days", String(params.window_days));
+    }
+    if (params?.hourly_rate_cny !== undefined) {
+      qs.set("hourly_rate_cny", String(params.hourly_rate_cny));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest(`/v1/platform/commercial/roi-summary${suffix}`);
+  },
+
+  evaluatePastedInquiry(
+    input: EvaluatePastedInquiryInput,
+  ): Promise<EvaluatePastedInquiryResponse> {
+    return apiRequest("/v1/platform/commercial/evaluate-inquiry", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  draftCommercialProposal(
+    input: DraftCommercialProposalInput,
+  ): Promise<DraftCommercialProposalResponse> {
+    return apiRequest("/v1/platform/commercial/draft-proposal", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  // ─── External Client Zero-Login Scope & Quote Acceptance (SHA-256 Bound) ──
+  getPublicClientAcceptance(
+    token: string,
+  ): Promise<PublicClientAcceptanceLandingView> {
+    return apiRequest(
+      `/v1/platform/public-acceptance/${encodeURIComponent(token)}`,
+      { skipAuth: true },
+    );
+  },
+
+  submitPublicClientAcceptanceDecision(
+    token: string,
+    input: SubmitClientAcceptanceDecisionInput,
+  ): Promise<SubmitClientAcceptanceDecisionResponse> {
+    return apiRequest(
+      `/v1/platform/public-acceptance/${encodeURIComponent(token)}/decision`,
+      {
+        method: "POST",
+        body: input,
+        skipAuth: true,
+      },
+    );
+  },
+
+  getTaskClientAcceptance(taskId: string): Promise<{
+    readonly acceptance: OwnerTaskClientAcceptanceView | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/client-acceptance`,
+    );
+  },
+
+  upsertTaskClientAcceptanceLink(
+    taskId: string,
+    params?: { readonly reset_token?: boolean; readonly status?: ClientAcceptanceLinkStatus },
+  ): Promise<{
+    readonly acceptance: OwnerTaskClientAcceptanceView;
+    readonly public_path: string;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/client-acceptance`,
+      {
+        method: "POST",
+        body: params ?? {},
+      },
+    );
+  },
+
+  // ─── Structured Commercial Rules (MEMORY.md Synced) & Proposal Compiler ──
+  listCommercialRules(): Promise<CommercialRulesListResponse> {
+    return apiRequest("/v1/platform/commercial/rules");
+  },
+
+  upsertCommercialRule(input: UpsertCommercialRuleInput): Promise<{
+    readonly rule: CommercialPricingRuleView;
+    readonly overview: CommercialRulesListResponse;
+  }> {
+    return apiRequest("/v1/platform/commercial/rules", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  deleteCommercialRule(ruleId: string): Promise<{
+    readonly deleted: boolean;
+    readonly overview: CommercialRulesListResponse;
+  }> {
+    return apiRequest(
+      `/v1/platform/commercial/rules/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  getTaskCommercialCompilation(taskId: string): Promise<{
+    readonly compilation: TaskCommercialCompilationView | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/commercial-compilation`,
+    );
+  },
+
+  recompileTaskProposal(
+    taskId: string,
+    input: RecompileTaskProposalInput,
+  ): Promise<{
+    readonly task: WorkspaceTask;
+    readonly compilation: TaskCommercialCompilationView;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/recompile-proposal`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  // ─── V53 Deal-OS: Change Orders Δ, Milestones, 402 Escrow Vault, WBS Probe & Plaza Overflow ──
+  createTaskChangeOrder(
+    taskId: string,
+    input: CreateCommercialChangeOrderInput,
+  ): Promise<{
+    readonly change_order: CommercialChangeOrderView;
+    readonly acceptance: OwnerTaskClientAcceptanceView | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/change-orders`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  submitPublicChangeOrderDecision(
+    token: string,
+    changeOrderId: string,
+    input: SubmitChangeOrderDecisionInput,
+  ): Promise<{
+    readonly change_order: CommercialChangeOrderView;
+    readonly effective_contract_total_minor: number | null;
+    readonly milestones: readonly CommercialDealMilestoneView[];
+  }> {
+    return apiRequest(
+      `/v1/platform/public-acceptance/${encodeURIComponent(token)}/change-orders/${encodeURIComponent(changeOrderId)}/decision`,
+      {
+        method: "POST",
+        body: input,
+        skipAuth: true,
+      },
+    );
+  },
+
+  updateOwnerDealMilestone(
+    taskId: string,
+    milestoneId: string,
+    input: UpdateOwnerDealMilestoneInput,
+  ): Promise<{
+    readonly milestone: CommercialDealMilestoneView;
+    readonly milestones: readonly CommercialDealMilestoneView[];
+    readonly escrow_assets: readonly CommercialEscrowAssetView[];
+    readonly paid_verified_total_minor: number;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/milestones/${encodeURIComponent(milestoneId)}`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  submitPublicDealMilestoneAction(
+    token: string,
+    milestoneId: string,
+    input: SubmitPublicDealMilestoneActionInput,
+  ): Promise<{
+    readonly milestone: CommercialDealMilestoneView;
+    readonly milestones: readonly CommercialDealMilestoneView[];
+    readonly escrow_assets: readonly CommercialEscrowAssetView[];
+  }> {
+    return apiRequest(
+      `/v1/platform/public-acceptance/${encodeURIComponent(token)}/milestones/${encodeURIComponent(milestoneId)}/action`,
+      {
+        method: "POST",
+        body: input,
+        skipAuth: true,
+      },
+    );
+  },
+
+  uploadTaskEscrowAsset(
+    taskId: string,
+    input: UploadTaskEscrowAssetInput,
+  ): Promise<{
+    readonly asset: CommercialEscrowAssetView;
+    readonly escrow_assets: readonly CommercialEscrowAssetView[];
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/escrow-assets`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  downloadPublicEscrowAsset(
+    token: string,
+    assetId: string,
+  ): Promise<{
+    readonly asset: CommercialEscrowAssetView;
+    readonly content_text?: string | null;
+    readonly content_base64?: string | null;
+    readonly handover_certificate_code: string | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/public-acceptance/${encodeURIComponent(token)}/escrow-assets/${encodeURIComponent(assetId)}/download`,
+      { skipAuth: true },
+    );
+  },
+
+  triggerTaskWbsProbe(
+    taskId: string,
+    input?: { readonly reference_asset_ids?: readonly string[] },
+  ): Promise<{
+    readonly queued: boolean;
+    readonly job_id: string | null;
+    readonly wbs_probe_status: string;
+    readonly compilation: TaskCommercialCompilationView | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/workspace/tasks/${encodeURIComponent(taskId)}/wbs-probe`,
+      {
+        method: "POST",
+        body: input ?? {},
+      },
+    );
+  },
+
+  listHostReferenceAssets(): Promise<{
+    readonly assets: readonly HostReferenceAssetSummary[];
+  }> {
+    return apiRequest("/v1/platform/commercial/reference-assets");
+  },
+
+  upsertHostReferenceAsset(
+    input: UpsertHostReferenceAssetInput,
+  ): Promise<{
+    readonly asset: HostReferenceAssetSummary;
+    readonly assets: readonly HostReferenceAssetSummary[];
+  }> {
+    return apiRequest("/v1/platform/commercial/reference-assets", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  deleteHostReferenceAsset(assetId: string): Promise<{
+    readonly deleted: boolean;
+    readonly assets: readonly HostReferenceAssetSummary[];
+  }> {
+    return apiRequest(
+      `/v1/platform/commercial/reference-assets/${encodeURIComponent(assetId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  publishOverflowLeadToPlaza(
+    input: PublishOverflowLeadInput,
+  ): Promise<{
+    readonly post: SocialPostView;
+  }> {
+    return apiRequest("/v1/platform/commercial/overflow-leads", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  // ─── V54 A2A Five Pillars: Bilateral Negotiation, Agent Cards, Reverse MCP Proposals, DAG & Passports ──
+  startA2ANegotiation(
+    input: StartA2ANegotiationInput,
+  ): Promise<{
+    readonly session: A2ANegotiationSessionView;
+  }> {
+    return apiRequest("/v1/platform/a2a/negotiations", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  listA2ANegotiations(): Promise<{
+    readonly sessions: readonly A2ANegotiationSessionView[];
+  }> {
+    return apiRequest("/v1/platform/a2a/negotiations");
+  },
+
+  getA2ANegotiation(sessionId: string): Promise<{
+    readonly session: A2ANegotiationSessionView;
+  }> {
+    return apiRequest(
+      `/v1/platform/a2a/negotiations/${encodeURIComponent(sessionId)}`,
+    );
+  },
+
+  decideA2AConclusionCard(
+    sessionId: string,
+    input: DecideA2AConclusionCardInput,
+  ): Promise<{
+    readonly session: A2ANegotiationSessionView;
+    readonly drafted_proposal?: DraftCommercialProposalResponse | null;
+  }> {
+    return apiRequest(
+      `/v1/platform/a2a/negotiations/${encodeURIComponent(sessionId)}/decision`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  searchA2AAgentDirectory(
+    params?: A2ADirectorySearchParams,
+  ): Promise<{
+    readonly cards: readonly A2AAgentCard[];
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set("q", params.q);
+    if (params?.skill_id) qs.set("skill_id", params.skill_id);
+    if (params?.tag) qs.set("tag", params.tag);
+    if (params?.online_only !== undefined) {
+      qs.set("online_only", params.online_only ? "1" : "0");
+    }
+    if (params?.permission_profile) {
+      qs.set("permission_profile", params.permission_profile);
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest(`/v1/a2a/directory${suffix}`);
+  },
+
+  getBotAgentCard(botHandleOrId: string): Promise<A2AAgentCard> {
+    return apiRequest(
+      `/v1/a2a/bots/${encodeURIComponent(botHandleOrId)}/agent-card.json`,
+      { skipAuth: true },
+    );
+  },
+
+  listHandoffProposals(params?: {
+    readonly task_id?: string;
+    readonly status?: string;
+  }): Promise<{
+    readonly proposals: readonly A2AHandoffProposalView[];
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.task_id) qs.set("task_id", params.task_id);
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest(`/v1/platform/a2a/proposals${suffix}`);
+  },
+
+  submitHandoffProposal(
+    input: SubmitHandoffProposalInput,
+  ): Promise<{
+    readonly proposal: A2AHandoffProposalView;
+  }> {
+    return apiRequest("/v1/platform/a2a/proposals", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  decideHandoffProposal(
+    proposalId: string,
+    input: DecideHandoffProposalInput,
+  ): Promise<{
+    readonly proposal: A2AHandoffProposalView;
+  }> {
+    return apiRequest(
+      `/v1/platform/a2a/proposals/${encodeURIComponent(proposalId)}/decision`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  upsertA2APreauthorization(input: {
+    readonly source_bot_handle?: string | null;
+    readonly target_bot_handle: string;
+    readonly allowed_paths?: readonly string[];
+    readonly max_tokens?: number;
+    readonly enabled?: boolean;
+  }): Promise<{
+    readonly preauthorization_id: string;
+    readonly enabled: boolean;
+  }> {
+    return apiRequest("/v1/platform/a2a/preauthorizations", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  createA2ADagRun(
+    input: CreateA2ADagRunInput,
+  ): Promise<{
+    readonly run: A2ADagRunView;
+  }> {
+    return apiRequest("/v1/platform/a2a/dags", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  listTaskA2ADagRuns(taskId: string): Promise<{
+    readonly runs: readonly A2ADagRunView[];
+  }> {
+    return apiRequest(
+      `/v1/platform/a2a/dags?root_task_id=${encodeURIComponent(taskId)}`,
+    );
+  },
+
+  getA2ADagRun(runId: string): Promise<{
+    readonly run: A2ADagRunView;
+  }> {
+    return apiRequest(`/v1/platform/a2a/dags/${encodeURIComponent(runId)}`);
+  },
+
+  reconcileA2ADagRun(
+    runId: string,
+    action?: "reconcile" | "cancel" | "trigger_fallback",
+  ): Promise<{
+    readonly run: A2ADagRunView;
+  }> {
+    return apiRequest(
+      `/v1/platform/a2a/dags/${encodeURIComponent(runId)}/reconcile`,
+      {
+        method: "POST",
+        body: { action: action ?? "reconcile" },
+      },
+    );
+  },
+
+  getA2ATraceGraph(traceId: string): Promise<{
+    readonly trace_id: string;
+    readonly spans: readonly A2ATraceSpanView[];
+  }> {
+    return apiRequest(
+      `/v1/platform/a2a/traces/${encodeURIComponent(traceId)}`,
+    );
+  },
+
+  issueAgentPassport(input: {
+    readonly bot_handle: string;
+    readonly audience?: string;
+    readonly ttl_seconds?: number;
+    readonly include_obo_grant?: boolean;
+  }): Promise<IssueA2APassportResponse> {
+    return apiRequest("/v1/a2a/passports/issue", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  revokeAgentPassport(input: {
+    readonly jti?: string;
+    readonly bot_handle?: string;
+    readonly bump_owner_epoch?: boolean;
+  }): Promise<{
+    readonly revoked: true;
+    readonly revocation_epoch: number;
+  }> {
+    return apiRequest("/v1/a2a/passports/revoke", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  getGatewayAgentCard(): Promise<A2AAgentCard> {
+    return apiRequest("/.well-known/agent-card.json", { skipAuth: true });
+  },
+
+  callA2AJsonRpc<T = unknown>(
+    request: {
+      readonly jsonrpc: "2.0";
+      readonly id: string | number;
+      readonly method: string;
+      readonly params?: Readonly<Record<string, unknown>>;
+    },
+    botHandleOrId?: string,
+  ): Promise<{
+    readonly jsonrpc: "2.0";
+    readonly id: string | number | null;
+    readonly result?: T;
+    readonly error?: {
+      readonly code: number;
+      readonly message: string;
+      readonly data?: Readonly<Record<string, unknown>>;
+    };
+  }> {
+    const path = botHandleOrId
+      ? `/v1/a2a/bots/${encodeURIComponent(botHandleOrId)}/rpc`
+      : "/a2a";
+    return apiRequest(path, {
+      method: "POST",
+      body: request,
+    });
+  },
+
+  callReverseMcpTool(
+    reverseToken: string,
+    input: ReverseMcpToolCallInput,
+    leaseEpoch?: number,
+  ): Promise<ReverseMcpToolCallResult> {
+    return apiRequest("/v1/mcp/reverse", {
+      method: "POST",
+      body: input,
+      skipAuth: true,
+      extraHeaders: {
+        authorization: `Bearer ${reverseToken}`,
+        ...(leaseEpoch !== undefined
+          ? { "x-lease-epoch": String(leaseEpoch) }
+          : {}),
+      },
+    });
+  },
+
+  authorizeCallerPays(input: {
+    readonly target_bot_handle: string;
+    readonly max_charge: A2AMoney;
+    readonly max_tokens: number;
+    readonly ttl_seconds?: number;
+  }): Promise<{
+    readonly authorization: A2ACallerChargeAuthView;
+  }> {
+    return apiRequest("/v1/a2a/caller-pays/authorize", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  verifyMilestoneEvidence(
+    milestoneId: string,
+    input: {
+      readonly task_id: string;
+      readonly artifact_sha256: string;
+      readonly checks?: readonly {
+        readonly check_id: string;
+        readonly label?: string;
+        readonly kind?: "objective_hash" | "objective_test" | "subjective_review";
+        readonly result: "pass" | "fail" | "unknown";
+        readonly evidence_sha256?: string;
+      }[];
+    },
+  ): Promise<{
+    readonly evidence: A2AMilestoneEvidenceView;
+  }> {
+    return apiRequest(
+      `/v1/a2a/settlement/milestones/${encodeURIComponent(milestoneId)}/verify-evidence`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  },
+
+  getEscrowSettlementChallenge(assetId: string): Promise<{
+    readonly challenge: A2AEscrowChallengeView;
+  }> {
+    return apiRequest(
+      `/v1/a2a/settlement/escrow/${encodeURIComponent(assetId)}/challenge`,
+      { skipAuth: true },
+    );
   },
 };

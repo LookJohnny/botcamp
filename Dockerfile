@@ -32,6 +32,7 @@ COPY apps ./apps
 COPY services ./services
 COPY packages ./packages
 COPY packages-optional ./packages-optional
+COPY docs/a2a-openapi-v1.json ./docs/
 
 RUN pnpm build
 

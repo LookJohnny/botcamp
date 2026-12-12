@@ -8419,6 +8419,14 @@ export class BotOrchestrator {
           action: "evaluated",
           session: applied.session,
         }),
+        transformForSubscriber: (subscriberActorId) =>
+          Object.freeze({
+            action: "evaluated",
+            session: this.store.redactScreeningSessionForViewer(
+              applied.session,
+              subscriberActorId,
+            ),
+          }),
       });
       this.updateCampAfterScreeningEval({
         bot,

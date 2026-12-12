@@ -175,6 +175,39 @@ export interface CliMemoryPulseReceipt {
   readonly updated_at: string;
 }
 
+/** Keep Runner completion summaries and API receipt verification byte-for-byte identical. */
+export function buildCliMemoryCallbackSummaryZh(params: {
+  readonly family: string;
+  readonly pulseMode: CliMemoryPulseMode;
+  readonly intents: readonly CliDiscoveredIntent[];
+  readonly newCount: number;
+  readonly inspectedCount: number;
+  readonly channel: "workspace_file" | "assistant_stdout";
+  readonly unchanged?: boolean;
+}): string {
+  const explicitOpen = params.intents.filter(
+    (i) => i.kind === "explicit" && i.status !== "completed" && i.status !== "dismissed",
+  ).length;
+  const latentOpen = params.intents.filter(
+    (i) => i.kind === "latent" && i.status !== "completed" && i.status !== "dismissed",
+  ).length;
+  const lead =
+    params.pulseMode === "feedback"
+      ? `已按你说的改好小本本（${BOTCAMP_MEMORY_FILENAME}）`
+      : `已顺手帮你整理好小本本（${BOTCAMP_MEMORY_FILENAME}）`;
+  const top = params.intents
+    .filter((i) => i.status === "new" || i.status === "active")
+    .slice(0, 3)
+    .map((i) => `「${i.title}」`)
+    .join("、");
+  return [
+    ...(params.unchanged === true ? ["这次没发现什么新变化。"] : []),
+    `${lead}：手头在忙 ${String(explicitOpen)} 件、帮你留心 ${String(latentOpen)} 件。`,
+    `这次新记下 ${String(params.newCount)} 件，${params.family} 翻看了 ${String(params.inspectedCount)} 处电脑上的助手记录${params.channel === "assistant_stdout" ? "（内容从助手回复里带回）" : ""}。`,
+    ...(top.length > 0 ? [`可以先看看：${top}。`] : []),
+  ].join("");
+}
+
 // ---------------------------------------------------------------------------
 // Secret redaction (pure, dependency-free safety net)
 // ---------------------------------------------------------------------------

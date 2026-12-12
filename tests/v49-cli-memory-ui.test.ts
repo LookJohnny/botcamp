@@ -6,6 +6,7 @@ import {
   CLI_MEMORY_CADENCE_OPTIONS,
   buildCliIntentSchedulePayload,
   countUnscheduledActionableIntents,
+  describeCliMemoryPulse,
   filterCliDiscoveredIntents,
   formatCliCadenceSummaryZh,
   formatCliFamilyLabel,
@@ -160,6 +161,40 @@ describe("v4.9 CLI-Native Living Memory (BOTCAMP_MEMORY.md), First-Run Auto-Conn
   const clientRoot = path.join(repoRoot, "apps/web/src/client");
   const componentsRoot = path.join(clientRoot, "components");
   const read = (filePath: string): string => fs.readFileSync(filePath, "utf8");
+
+  it("distinguishes a queued request from work in progress and keeps retry visible with existing notes", () => {
+    const job = {
+      ...SAMPLE_OVERVIEW,
+      active_pulse_cli_family: "claude",
+      active_pulse_started_at: new Date(2026, 11, 10, 8, 15).toISOString(),
+      active_pulse_error: "本次结果未能保存，请重新整理。",
+    };
+    expect(describeCliMemoryPulse(job)).toBeNull();
+    expect(describeCliMemoryPulse(job, true)).toMatchObject({ busy: true, button: "提交中" });
+    expect(describeCliMemoryPulse({ ...job, active_pulse_status: "queued" })).toMatchObject({
+      title: "已排队，等待 Claude Code 接收", detail: expect.stringContaining("08:15"),
+      busy: true, button: "排队中",
+    });
+    expect(describeCliMemoryPulse({ ...job, active_pulse_status: "running" })).toMatchObject({
+      title: "Claude Code 正在整理小本本", detail: expect.stringContaining("08:15"),
+      busy: true, button: "整理中",
+    });
+    expect(describeCliMemoryPulse({ ...job, active_pulse_status: "failed" })).toMatchObject({
+      title: "Claude Code 整理失败", detail: job.active_pulse_error,
+      busy: false, button: "重试整理",
+    });
+    expect(describeCliMemoryPulse({
+      ...SAMPLE_OVERVIEW, active_pulse_status: "running", active_pulse_started_at: "invalid",
+    })).toMatchObject({ title: "本机助手 正在整理小本本", detail: "" });
+    const im = read(path.join(componentsRoot, "ImStage.tsx"));
+    const modal = read(path.join(componentsRoot, "CliMemoryHubModal.tsx"));
+    expect(im).toContain('data-testid="cli-thread-pulse-status"');
+    expect(modal).toContain('data-testid="cli-memory-retry-btn"');
+    for (const source of [im, modal]) {
+      expect(source).toContain("describeCliMemoryPulse(");
+      expect(source).not.toMatch(/马上就好|点一下「顺手整理一下」/);
+    }
+  });
 
   it("1) enforces zero localStorage and zero literal http:/https: strings across every file in apps/web/src/client/", () => {
     const allFiles = collectClientFiles(clientRoot, [".ts", ".tsx", ".css"]);

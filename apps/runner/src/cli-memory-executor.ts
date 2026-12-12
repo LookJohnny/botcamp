@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import {
   BOTCAMP_MEMORY_INDEX_START,
   LEGACY_BOTCAMP_MEMORY_FILENAME,
   buildCliIntentId,
+  buildCliMemoryCallbackSummaryZh,
   extractBotcampMemorySections,
   isOarRuntimeFamily,
   mergeCliDiscoveredIntents,
@@ -20,15 +21,157 @@ import {
   type CliMemoryPulseJobPayload,
   type CliMemoryPulseMode,
   type CliMemoryPulseReceipt,
+  type HostCapabilityFingerprint,
   type OarRuntimeFamily,
 } from "@botcamp/contracts";
 import {
+  extractCanonicalStackTagsFromText,
+  readRegularFileRejectingAncestorSymlinks,
+  scrubLocalPathsAndSecrets,
+} from "./reference-assets.js";
+
+export type { HostCapabilityFingerprint };
+
+export interface CliMemoryPulseReceiptWithFingerprint
+  extends CliMemoryPulseReceipt {
+  readonly host_capability_fingerprint?: HostCapabilityFingerprint;
+}
+
+const MAX_HOST_CAPABILITY_FINGERPRINT_BYTES = 1800; // Strictly < 2KB (2048 bytes)
+
+const DOMAIN_FOLLOWUP_QUESTION_BANK = Object.freeze({
+  software_ai: Object.freeze([
+    "一期期望上线时间节点与核心必达业务验收场景是什么？",
+    "是否需要对接现有企业系统（如企微/钉钉/CRM/支付接口）？",
+    "期望交付形态（私有化部署源码移交或托管运维）及预算区间？",
+  ]),
+  design_creative: Object.freeze([
+    "本次视觉设计需覆盖哪些核心终端载体与延展物料清单？",
+    "是否有既有品牌 VI 手册或明确偏好的视觉参考方向？",
+    "期望初稿提案时间节点与预算区间？",
+  ]),
+  consulting_retainer: Object.freeze([
+    "本次咨询陪跑最希望解决的核心业务瓶颈或考核目标是什么？",
+    "预计参与访谈与落地的核心业务团队规模及期望周期？",
+  ]),
+  agency_ops: Object.freeze([
+    "当前重点运营渠道（小红书/抖音/私域等）及月度内容频次预期？",
+    "核心转化考核指标（线索量/GMV/品牌曝光）与合作周期预算？",
+  ]),
+});
+
+/**
+ * Builds a `< 2KB`, PII/secret/path-scrubbed `HostCapabilityFingerprint` derived from
+ * the owner's `MEMORY.md` working context, active intents, and optional local reference stack tags.
+ */
+export function buildHostCapabilityFingerprint(params: {
+  readonly memoryMarkdown: string;
+  readonly intents: readonly CliDiscoveredIntent[];
+  readonly referenceStackTags?: readonly string[];
+  readonly updatedAt: string;
+}): HostCapabilityFingerprint {
+  const withoutIndex = params.memoryMarkdown.replace(
+    /<!--\s*BOTCAMP_MEMORY_INDEX_START\s*-->[\s\S]*?(?:<!--\s*BOTCAMP_MEMORY_INDEX_END\s*-->|$)/gi,
+    "",
+  );
+  // Strip any host floor price clause before deriving capability metadata
+  const safeContext = withoutIndex.replace(
+    /(?:最低起接|起接门槛|起接底价|报价底线|底价|保留价|min[_-]?price[_-]?floor|price[_-]?floor|reserve[_-]?price)[^\n]*/gi,
+    "",
+  );
+  const combinedCorpus = [
+    safeContext,
+    ...params.intents
+      .filter((i) => i.status !== "dismissed")
+      .slice(0, 30)
+      .map((i) => `${i.title} ${i.summary}`),
+  ].join("\n");
+
+  const detectedStackTags = extractCanonicalStackTagsFromText(
+    combinedCorpus,
+    params.referenceStackTags ?? [],
+    10,
+  );
+  const stackTags =
+    detectedStackTags.length > 0
+      ? detectedStackTags
+      : Object.freeze(["AI辅助交付", "定制方案协作"]);
+
+  const isDesign = /(?:品牌与UI设计|\bfigma\b|视觉设计|品牌设计|\bvi\b|vi设计|画册|ui设计)/i.test(
+    `${stackTags.join(" ")} ${combinedCorpus}`,
+  );
+  const isConsulting = /(?:商业咨询SOP|战略顾问|业务诊断|常年顾问)/i.test(
+    `${stackTags.join(" ")} ${combinedCorpus}`,
+  );
+  const isOps = /(?:增长与内容运营|代运营|小红书|抖音|私域增长)/i.test(
+    `${stackTags.join(" ")} ${combinedCorpus}`,
+  );
+
+  const rawQuestions = isDesign
+    ? DOMAIN_FOLLOWUP_QUESTION_BANK.design_creative
+    : isConsulting
+      ? DOMAIN_FOLLOWUP_QUESTION_BANK.consulting_retainer
+      : isOps
+        ? DOMAIN_FOLLOWUP_QUESTION_BANK.agency_ops
+        : DOMAIN_FOLLOWUP_QUESTION_BANK.software_ai;
+
+  const followupQuestions = rawQuestions
+    .map((q) => scrubLocalPathsAndSecrets(q, 72))
+    .filter((q) => q.length >= 4)
+    .slice(0, 3);
+
+  let minWeeks = isDesign ? 2 : isConsulting || isOps ? 4 : 3;
+  let maxWeeks = isDesign ? 5 : isConsulting || isOps ? 12 : 8;
+  const weekRangeMatch = /(\d{1,2})\s*(?:[-~—至到])\s*(\d{1,2})\s*周/.exec(
+    safeContext,
+  );
+  if (weekRangeMatch?.[1] && weekRangeMatch[2]) {
+    const parsedMin = Number(weekRangeMatch[1]);
+    const parsedMax = Number(weekRangeMatch[2]);
+    if (
+      Number.isInteger(parsedMin) &&
+      Number.isInteger(parsedMax) &&
+      parsedMin >= 1 &&
+      parsedMax >= parsedMin &&
+      parsedMax <= 52
+    ) {
+      minWeeks = parsedMin;
+      maxWeeks = parsedMax;
+    }
+  }
+
+  let candidate: HostCapabilityFingerprint = Object.freeze({
+    stack_tags: Object.freeze([...stackTags]),
+    domain_followup_questions: Object.freeze(followupQuestions),
+    typical_delivery_weeks_range: Object.freeze([minWeeks, maxWeeks] as const),
+    updated_at: params.updatedAt,
+  });
+
+  if (
+    Buffer.byteLength(JSON.stringify(candidate), "utf8") >
+    MAX_HOST_CAPABILITY_FINGERPRINT_BYTES
+  ) {
+    candidate = Object.freeze({
+      stack_tags: Object.freeze(stackTags.slice(0, 6)),
+      domain_followup_questions: Object.freeze(followupQuestions.slice(0, 2)),
+      typical_delivery_weeks_range: Object.freeze([minWeeks, maxWeeks] as const),
+      updated_at: params.updatedAt,
+    });
+  }
+
+  return candidate;
+}
+import {
+  CLI_MEMORY_UNCHANGED_MARKER,
   OarTurnAbortedError,
+  OarTurnOutputLimitError,
+  OarTurnTimeoutError,
   buildCliMemoryMaintenancePrompt,
   discoverLocalCliMemoryPointers,
   runLiveOarTurn,
   type CliMemoryPointer,
   type ControlledOarLaunchConfig,
+  type LiveOarTurnResult,
   type OarRuntime,
 } from "@botcamp/oar-host";
 import type {
@@ -113,11 +256,48 @@ export function parseMemoryPulsePayload(
   });
 }
 
+function hasAncestorSymlink(rawAbsPath: string): boolean {
+  let resolved = path.resolve(rawAbsPath);
+  if (process.platform === "darwin") {
+    for (const alias of ["/var/", "/tmp/", "/etc/"] as const) {
+      if (resolved.startsWith(alias) && fs.existsSync(`/private${alias.slice(0, -1)}`)) {
+        resolved = `/private${resolved}`;
+        break;
+      }
+    }
+  }
+  const parsed = path.parse(resolved);
+  const parts = resolved
+    .slice(parsed.root.length)
+    .split(path.sep)
+    .filter((p) => p.length > 0);
+  let cursor = parsed.root;
+  for (const part of parts) {
+    cursor = path.join(cursor, part);
+    try {
+      const lst = fs.lstatSync(cursor);
+      if (lst.isSymbolicLink()) {
+        return true;
+      }
+    } catch {
+      // Missing path segment cannot itself be an existing symlink
+      break;
+    }
+  }
+  return false;
+}
+
 function isWritableDirectory(dir: string): boolean {
   try {
+    if (hasAncestorSymlink(dir)) {
+      return false;
+    }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const st = fs.statSync(dir);
-    if (!st.isDirectory()) {
+    if (hasAncestorSymlink(dir)) {
+      return false;
+    }
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink()) {
       return false;
     }
     fs.accessSync(dir, fs.constants.W_OK);
@@ -129,6 +309,8 @@ function isWritableDirectory(dir: string): boolean {
 
 export interface ResolveBotcampMemoryFilePathOptions {
   readonly explicitPath?: string;
+  /** Identity from the claimed job. Pass null for legacy jobs without an owner. */
+  readonly ownerActorId?: string | null;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly homeDir?: string;
   readonly workspacesBaseDir: string;
@@ -156,12 +338,17 @@ export function migrateLegacyBotcampMemoryFile(targetPath: string): boolean {
   if (legacyContent === null) {
     return false;
   }
+  return publishNewFileAtomicSync(targetPath, legacyContent);
+}
+
+/** Publish a complete, private file without replacing a concurrent writer's file. */
+function publishNewFileAtomicSync(targetPath: string, content: string): boolean {
   const tmp = path.join(
     path.dirname(targetPath),
-    `.${BOTCAMP_MEMORY_FILENAME}.${String(process.pid)}.${randomUUID()}.migrate.tmp`,
+    `.${path.basename(targetPath)}.${String(process.pid)}.${randomUUID()}.tmp`,
   );
   try {
-    fs.writeFileSync(tmp, legacyContent, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
     fs.linkSync(tmp, targetPath);
     return true;
   } catch {
@@ -175,9 +362,67 @@ export function migrateLegacyBotcampMemoryFile(targetPath: string): boolean {
   }
 }
 
+function memoryOwnerKey(ownerActorId: string | null | undefined): string {
+  if (ownerActorId == null) {
+    return "legacy";
+  }
+  if (typeof ownerActorId !== "string" || !ownerActorId.trim()) {
+    throw new Error("小本本任务缺少有效的账号标识。");
+  }
+  return createHash("sha256").update(JSON.stringify(ownerActorId)).digest("hex");
+}
+
+function hasMemoryOwner(file: string, key: string): boolean {
+  const marker = `${file}.owner`;
+  if (!fs.lstatSync(marker, { throwIfNoEntry: false })) {
+    return key === "legacy";
+  }
+  return readRegularTextFileNoFollow(marker, 64) === key;
+}
+
+/**
+ * Reserve the primary path before staging anything. The sidecar stays outside the
+ * notebook so hand edits and the exact artifact digest used for recovery still work.
+ * A pre-upgrade file has no verifiable owner and must never seed an identified job.
+ */
+function resolveOwnerMemoryPath(
+  primary: string,
+  ownerActorId: string | null | undefined,
+  migrateLegacy: boolean,
+): string {
+  const ownerKey = memoryOwnerKey(ownerActorId);
+  const exists = (file: string): boolean =>
+    fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+  const canUse = (file: string, hasLegacyFile: boolean): boolean => {
+    const marker = `${file}.owner`;
+    // Plain path lookups must not reserve an unused default file.
+    if (ownerActorId !== undefined && !hasLegacyFile && !exists(file) && !exists(marker)) {
+      publishNewFileAtomicSync(marker, ownerKey);
+    }
+    // A concurrent Runner may have won the first-use race. Invalid markers fail closed.
+    return hasMemoryOwner(file, ownerKey);
+  };
+
+  const legacyPath = path.join(path.dirname(primary), LEGACY_BOTCAMP_MEMORY_FILENAME);
+  if (canUse(primary, migrateLegacy && exists(legacyPath))) {
+    if (migrateLegacy && ownerKey === "legacy") {
+      migrateLegacyBotcampMemoryFile(primary);
+    }
+    return primary;
+  }
+
+  // Keep MEMORY.md as the basename for local read-only reference probes.
+  const dir = path.join(path.dirname(primary), `.${path.basename(primary)}.owners`, ownerKey);
+  const scoped = path.join(dir, BOTCAMP_MEMORY_FILENAME);
+  if (!isWritableDirectory(dir) || !canUse(scoped, false)) {
+    throw new Error("无法确认小本本的账号归属，请检查本机记忆目录。");
+  }
+  return scoped;
+}
+
 /**
  * Resolves the persistent 「我的小本本」 path:
- * explicit option → `BOTCAMP_MEMORY_FILE_PATH` → `~/.botcamp/MEMORY.md`,
+ * explicit option → `BOTCAMP_MEMORY_FILE_PATH` → `BOTCAMP_MEMORY_FILE` → `~/.botcamp/MEMORY.md`,
  * falling back to `<workspacesBaseDir>/.botcamp-memory/MEMORY.md` when the
  * preferred location is unwritable (or occupied by a directory). Default locations
  * auto-migrate a sibling legacy `BOTCAMP_MEMORY.md` (see {@link migrateLegacyBotcampMemoryFile}).
@@ -186,7 +431,8 @@ export function resolveBotcampMemoryFilePath(
   options: ResolveBotcampMemoryFilePathOptions,
 ): string {
   const env = options.env ?? process.env;
-  const fromEnv = env[BOTCAMP_MEMORY_FILE_PATH_ENV]?.trim() ?? "";
+  const fromEnv =
+    env[BOTCAMP_MEMORY_FILE_PATH_ENV]?.trim() || env["BOTCAMP_MEMORY_FILE"]?.trim() || "";
   const explicit = options.explicitPath?.trim() ?? "";
   const isDefaultLocation = explicit.length === 0 && fromEnv.length === 0;
   const preferred = !isDefaultLocation
@@ -205,56 +451,48 @@ export function resolveBotcampMemoryFilePath(
     }
   })();
   if (preferredOk) {
-    if (isDefaultLocation) {
-      migrateLegacyBotcampMemoryFile(preferred);
-    }
-    return preferred;
+    return resolveOwnerMemoryPath(preferred, options.ownerActorId, isDefaultLocation);
   }
   const fallbackDir = path.join(path.resolve(options.workspacesBaseDir), ".botcamp-memory");
-  fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+  if (!isWritableDirectory(fallbackDir)) {
+    throw new Error("无法安全写入本机记忆目录。");
+  }
   const fallbackPath = path.join(fallbackDir, BOTCAMP_MEMORY_FILENAME);
-  migrateLegacyBotcampMemoryFile(fallbackPath);
-  return fallbackPath;
+  return resolveOwnerMemoryPath(fallbackPath, options.ownerActorId, true);
 }
 
-/** Reads a regular (non-symlink) UTF-8 file up to `maxBytes`; returns null otherwise. */
+/**
+ * Reads a regular (non-symlink) UTF-8 file up to `maxBytes` while rejecting any
+ * symlink in its ancestor directory chain; returns null otherwise.
+ */
 function readRegularTextFileNoFollow(absPath: string, maxBytes: number): string | null {
-  let fd: number;
-  try {
-    const st = fs.lstatSync(absPath);
-    if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes) {
-      return null;
-    }
-    fd = fs.openSync(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  } catch {
+  if (hasAncestorSymlink(absPath)) {
     return null;
   }
   try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > maxBytes) {
+    const lst = fs.lstatSync(absPath);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > maxBytes) {
       return null;
     }
-    const buf = Buffer.alloc(st.size);
-    let offset = 0;
-    while (offset < st.size) {
-      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
-      if (n <= 0) {
-        break;
-      }
-      offset += n;
+    if (lst.size === 0) {
+      return "";
     }
-    return buf.subarray(0, offset).toString("utf8");
   } catch {
     return null;
-  } finally {
-    fs.closeSync(fd);
   }
+  return readRegularFileRejectingAncestorSymlinks(absPath, maxBytes);
 }
 
-/** Atomic same-directory write (`tmp` + `rename`) with owner-only permissions. */
+/** Atomic same-directory write (`tmp` + `rename`) with owner-only permissions and zero ancestor symlinks. */
 export function writeFileAtomicSync(absPath: string, content: string): void {
   const dir = path.dirname(absPath);
+  if (hasAncestorSymlink(absPath)) {
+    throw new Error("Refusing to write memory file through a symlinked path.");
+  }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (hasAncestorSymlink(absPath)) {
+    throw new Error("Refusing to write memory file through a symlinked directory.");
+  }
   const tmp = path.join(
     dir,
     `.${path.basename(absPath)}.${String(process.pid)}.${randomUUID()}.tmp`,
@@ -396,38 +634,6 @@ function displayPathForHome(absPath: string, homeDir: string): string {
   return absPath;
 }
 
-function buildCallbackSummaryZh(params: {
-  readonly family: string;
-  readonly pulseMode: CliMemoryPulseMode;
-  readonly intents: readonly CliDiscoveredIntent[];
-  readonly newCount: number;
-  readonly inspectedCount: number;
-  readonly channel: "workspace_file" | "assistant_stdout";
-  readonly unchanged?: boolean;
-}): string {
-  const explicitOpen = params.intents.filter(
-    (i) => i.kind === "explicit" && i.status !== "completed" && i.status !== "dismissed",
-  ).length;
-  const latentOpen = params.intents.filter(
-    (i) => i.kind === "latent" && i.status !== "completed" && i.status !== "dismissed",
-  ).length;
-  const lead =
-    params.pulseMode === "feedback"
-      ? `已按你说的改好小本本（${BOTCAMP_MEMORY_FILENAME}）`
-      : `已顺手帮你整理好小本本（${BOTCAMP_MEMORY_FILENAME}）`;
-  const top = params.intents
-    .filter((i) => i.status === "new" || i.status === "active")
-    .slice(0, 3)
-    .map((i) => `「${i.title}」`)
-    .join("、");
-  return [
-    ...(params.unchanged === true ? ["这次没发现什么新变化。"] : []),
-    `${lead}：手头在忙 ${String(explicitOpen)} 件、帮你留心 ${String(latentOpen)} 件。`,
-    `这次新记下 ${String(params.newCount)} 件，${params.family} 翻看了 ${String(params.inspectedCount)} 处电脑上的助手记录${params.channel === "assistant_stdout" ? "（内容从助手回复里带回）" : ""}。`,
-    ...(top.length > 0 ? [`可以先看看：${top}。`] : []),
-  ].join("");
-}
-
 // ---------------------------------------------------------------------------
 // Executor
 // ---------------------------------------------------------------------------
@@ -436,6 +642,32 @@ export interface MemoryPulseCompleteReceipt {
   readonly ok: boolean;
   readonly status: number;
   readonly errorMessage?: string;
+}
+
+// Only forward known outcome categories. A native failure reason can include local transcripts.
+function checkMemoryTurn(result: LiveOarTurnResult): void {
+  if (result.turnKind === "ended" && result.turnOutcome === "completed") {
+    return;
+  }
+  const family = result.runtimeId;
+  if (result.turnKind === "rejected" || result.turnKind === "handled") {
+    throw new Error(`${family} 未开始整理，请检查助手是否可用后重试。`);
+  }
+  if (result.turnOutcome === "aborted") {
+    throw new Error(`${family} 中途停止了整理，未保存草稿，请重试。`);
+  }
+  switch (result.failureClass) {
+    case "auth":
+      throw new Error(`${family} 登录失效，请重新登录后再整理。`);
+    case "quota":
+    case "billing":
+      throw new Error(`${family} 额度不足，请检查账户额度或换一个助手。`);
+    case "rate_limited":
+    case "overloaded":
+      throw new Error(`${family} 当前繁忙，请稍后重试。`);
+    default:
+      throw new Error(`${family} 执行失败，未保存草稿。请检查本机助手后重试。`);
+  }
 }
 
 export interface MemoryPulseExecutionContext {
@@ -449,14 +681,16 @@ export interface MemoryPulseExecutionContext {
   readonly memoryFilePath?: string;
   /** Home directory used for the default memory path and CLI pointer discovery. */
   readonly homeDir?: string;
+  /** Resolve any reference probe against the same notebook used to seed this turn. */
+  readonly referenceStackTags?: readonly string[] | ((memoryFilePath: string) => readonly string[]);
   readonly processEnv?: Readonly<Record<string, string | undefined>>;
   readonly now?: () => Date;
-  readonly sendProgress: (summary: string, partialText?: string) => Promise<void>;
+  readonly sendProgress: (summary: string) => Promise<void>;
   readonly postComplete: (
     payload: Readonly<Record<string, unknown>>,
   ) => Promise<MemoryPulseCompleteReceipt>;
   readonly postFail: (errorMessage: string) => Promise<void>;
-  readonly postStopped: (partialText: string) => Promise<void>;
+  readonly postStopped: () => Promise<void>;
   readonly onRuntimeTurnSucceeded?: (runtimeFamily: OarRuntimeFamily) => void;
 }
 
@@ -474,22 +708,39 @@ export async function executeMemoryPulseJob(
   const family = job.oar_runtime_family;
   const homeDir = path.resolve(ctx.homeDir ?? os.homedir());
   let workspacePrepared = false;
-  let latestPartialText = "";
 
   try {
     const payload = parseMemoryPulsePayload(job.memory_pulse_payload_json);
     const memoryFilePath = resolveBotcampMemoryFilePath({
       ...(ctx.memoryFilePath !== undefined ? { explicitPath: ctx.memoryFilePath } : {}),
+      ownerActorId: job.owner_actor_id ?? null,
       env: ctx.processEnv ?? process.env,
       homeDir,
       workspacesBaseDir: ctx.workspacesBaseDir,
     });
+    const referenceStackTags = typeof ctx.referenceStackTags === "function"
+      ? ctx.referenceStackTags(memoryFilePath)
+      : ctx.referenceStackTags;
 
-    // 1. Load the existing sovereign memory (disk is authoritative, payload supplements)
+    // 1. Load the existing sovereign memory (disk is authoritative for user notes, while server-authoritative
+    //    BOTCAMP_COMMERCIAL_RULES protected block from payload is merged in so local CLI runs always see active pricing rules)
     const diskMarkdown = readRegularTextFileNoFollow(memoryFilePath, MAX_MEMORY_FILE_BYTES);
     const payloadMarkdown = payload.existing_memory_markdown ?? "";
-    const baseMarkdown =
+    const commercialBlockRe =
+      /(?:^|\n)(?:##\s*商业报价与合同红线[^\n]*\n+)?[ \t]*<!--\s*BOTCAMP_COMMERCIAL_RULES_START\s*-->[\s\S]*?<!--\s*BOTCAMP_COMMERCIAL_RULES_END\s*-->[ \t]*/i;
+    let baseMarkdown =
       diskMarkdown !== null && diskMarkdown.trim().length > 0 ? diskMarkdown : payloadMarkdown;
+    if (baseMarkdown !== payloadMarkdown) {
+      const serverCommercialMatch = commercialBlockRe.exec(payloadMarkdown);
+      if (serverCommercialMatch) {
+        const cleanBlock = serverCommercialMatch[0].replace(/^\n+/, "");
+        if (commercialBlockRe.test(baseMarkdown)) {
+          baseMarkdown = baseMarkdown.replace(commercialBlockRe, `\n${cleanBlock}`);
+        } else {
+          baseMarkdown = `${baseMarkdown.trimEnd()}\n\n${cleanBlock}\n`;
+        }
+      }
+    }
     const baseParsed = parseBotcampMemoryMarkdown(baseMarkdown);
     const supplementIntents =
       baseMarkdown === payloadMarkdown
@@ -539,14 +790,14 @@ export async function executeMemoryPulseJob(
       runtimeFamily: family,
       pulseMode: payload.pulse_mode,
       memoryFilePath: stagedMemoryPath,
-      existingMemoryMarkdown: seedMarkdown,
+      existingMemoryMarkdown: baseMarkdown.trim().length > 0 ? seedMarkdown : "",
       discoveredPointers: pointers,
       ...(payload.user_feedback_text !== undefined
         ? { userFeedbackText: payload.user_feedback_text }
         : {}),
       dismissedIntentIds: dismissedIds,
       completedIntentIds: completedIds,
-    });
+    }) + "\n- 电脑可能由多人共用。只整理当前账号的记录，只读写本次工作区里的小本本，不要查找或引用其他账号的小本本。";
 
     await ctx.sendProgress(
       `小本本（${BOTCAMP_MEMORY_FILENAME}）已备好，找到 ${String(inspectedSources.length)} 处电脑上的助手记录，正在请 ${family} ${payload.pulse_mode === "feedback" ? "按你说的改一改" : "顺手整理一下"}…`,
@@ -562,7 +813,8 @@ export async function executeMemoryPulseJob(
       ...(family === "claude" ? { claudePermissionMode: "acceptEdits" as const } : {}),
       env: ctx.launchEnv,
     };
-    let pendingProgress = Promise.resolve();
+    // Streaming can produce thousands of deltas. Never queue a separate HTTP call per delta.
+    let pendingProgress: Promise<void> | null = null;
     const turnResult = await runLiveOarTurn({
       runtimeFamily: family,
       prompt,
@@ -571,18 +823,30 @@ export async function executeMemoryPulseJob(
       signal: ctx.signal,
       ...(ctx.customRuntime !== undefined ? { customRuntime: ctx.customRuntime } : {}),
       onProgress: (evt) => {
-        if (evt.partialText !== undefined && evt.partialText.length > 0) {
-          latestPartialText = evt.partialText;
+        if (pendingProgress === null) {
+          pendingProgress = ctx.sendProgress(evt.summary)
+            .catch(() => undefined)
+            .finally(() => {
+              pendingProgress = null;
+            });
         }
-        pendingProgress = pendingProgress.then(() =>
-          ctx.sendProgress(evt.summary),
-        );
       },
+    }).catch((error: unknown) => {
+      if (
+        error instanceof OarTurnAbortedError ||
+        error instanceof OarTurnTimeoutError ||
+        error instanceof OarTurnOutputLimitError
+      ) {
+        throw error;
+      }
+      // Startup errors can embed native CLI diagnostics, which must stay on this device.
+      throw new Error(`${family} 未能完成本次整理。请检查本机助手的安装和登录状态后重试。`);
     });
     await pendingProgress;
     if (ctx.signal.aborted) {
-      throw new OarTurnAbortedError(family, latestPartialText);
+      throw new OarTurnAbortedError(family);
     }
+    checkMemoryTurn(turnResult);
 
     // 5. Read back the CLI-updated memory (workspace file first, then stdout)
     const editedMarkdown = readRegularTextFileNoFollow(stagedMemoryPath, MAX_MEMORY_FILE_BYTES);
@@ -611,9 +875,14 @@ export async function executeMemoryPulseJob(
     }
     let unchanged = false;
     if (candidate === null) {
-      if (baseMarkdown.trim().length === 0) {
+      if (
+        payload.pulse_mode !== "discover" ||
+        baseMarkdown.trim().length === 0 ||
+        editedMarkdown !== seedMarkdown ||
+        turnResult.assistantText.trim() !== CLI_MEMORY_UNCHANGED_MARKER
+      ) {
         throw new Error(
-          `${family} 这次没有改小本本（${BOTCAMP_MEMORY_FILENAME}），回复里也没找到能看懂的小本本内容。`,
+          `${family} 没有返回可用的整理结果。请检查助手能否读取本地记录并写入 ${BOTCAMP_MEMORY_FILENAME} 后重试。`,
         );
       }
       // The CLI found nothing to change: keep (and re-normalize) the existing memory.
@@ -629,9 +898,14 @@ export async function executeMemoryPulseJob(
       candidateParsed.intents.length > 0
         ? candidateParsed.intents
         : extractIntentsFromHumanSections(candidateParsed.cleanMarkdown, family, updatedAt)
-    ).map((i) =>
-      i.source_cli_family === "unknown" ? Object.freeze({ ...i, source_cli_family: family }) : i,
-    );
+    ).map((i): CliDiscoveredIntent => ({
+      ...i,
+      source_cli_family: i.source_cli_family === "unknown" ? family : i.source_cli_family,
+      // The CLI can suggest a time, never create or relink a schedule. The merge below
+      // restores existing links and sticky user statuses from the original notebook.
+      linked_schedule_id: null,
+      status: i.status === "scheduled" ? "new" : i.status,
+    }));
     if (candidateIntents.length === 0 && candidateParsed.cleanMarkdown.trim().length === 0) {
       throw new Error(`${family} 交回来的小本本（${BOTCAMP_MEMORY_FILENAME}）是空的，原来的内容已原样保留。`);
     }
@@ -665,11 +939,14 @@ export async function executeMemoryPulseJob(
       doubleParsed.intents.length === mergedIntents.length ? doubleRedacted : serialized;
     const finalIntents = parseBotcampMemoryMarkdown(finalMarkdown).intents;
 
-    // 7. Atomically persist 「我的小本本」
+    // 7. A long-running turn must not commit to a path whose binding has changed.
+    if (!hasMemoryOwner(memoryFilePath, memoryOwnerKey(job.owner_actor_id))) {
+      throw new Error("小本本的账号归属已变更，未写入本次整理结果。");
+    }
     writeFileAtomicSync(memoryFilePath, finalMarkdown);
 
     const existingIds = new Set(existingIntents.map((i) => i.intent_id));
-    const callbackSummary = buildCallbackSummaryZh({
+    const callbackSummary = buildCliMemoryCallbackSummaryZh({
       family,
       pulseMode: payload.pulse_mode,
       intents: finalIntents,
@@ -678,7 +955,13 @@ export async function executeMemoryPulseJob(
       channel,
       unchanged,
     });
-    const receipt: CliMemoryPulseReceipt = Object.freeze({
+    const hostCapabilityFingerprint = buildHostCapabilityFingerprint({
+      memoryMarkdown: finalMarkdown,
+      intents: finalIntents,
+      ...(referenceStackTags !== undefined ? { referenceStackTags } : {}),
+      updatedAt,
+    });
+    const receipt: CliMemoryPulseReceiptWithFingerprint = Object.freeze({
       memory_markdown: finalMarkdown,
       memory_file_path: memoryFilePath,
       source_cli_family: family,
@@ -687,6 +970,7 @@ export async function executeMemoryPulseJob(
       pulse_mode: payload.pulse_mode,
       callback_summary_zh: callbackSummary,
       updated_at: updatedAt,
+      host_capability_fingerprint: hostCapabilityFingerprint,
     });
 
     // Local persistence SUCCEEDED: never invert into `/fail` if receipt delivery fails.
@@ -726,20 +1010,18 @@ export async function executeMemoryPulseJob(
     return Object.freeze({ claimed: true, jobId: job.job_id, status: "completed" as const });
   } catch (error) {
     if (error instanceof OarTurnAbortedError || ctx.signal.aborted) {
-      const partial =
-        error instanceof OarTurnAbortedError && error.partialText.length > 0
-          ? error.partialText
-          : latestPartialText;
       try {
-        await ctx.postStopped(redactSensitiveDiagnostics(partial));
+        await ctx.postStopped();
       } catch {
         // Ignore report failure if API went offline
       }
       return Object.freeze({ claimed: true, jobId: job.job_id, status: "stopped" as const });
     }
-    const safeError = redactSensitiveDiagnostics(
-      error instanceof Error ? error.message : String(error),
-    );
+    const safeError = error instanceof OarTurnTimeoutError
+      ? `${family} 整理超时（${String(Math.ceil(error.timeoutMs / 1000))} 秒），请稍后重试。`
+      : error instanceof OarTurnOutputLimitError
+        ? `${family} 返回的内容过多，未保存不完整的结果。请重试或更换助手。`
+        : redactSensitiveDiagnostics(error instanceof Error ? error.message : String(error));
     try {
       await ctx.postFail(safeError);
     } catch {

@@ -50,11 +50,11 @@ Once live, any client can connect or synchronize with your Cloud Server:
 You can also run BotCamp without Docker using Node.js >= 24 (`botcamp server` automatically defaults `BOTCAMP_CLEAN_WORKSPACE=true` and `BOTCAMP_DISABLE_DEMO_SEED=true`):
 
 ```bash
-# Build portable release tarball (out/release/BotCamp-1.0.0-portable.tar.gz)
+# Build portable release tarball (out/release/BotCamp-1.7.0-portable.tar.gz)
 bash scripts/build-portable-release.sh
 
-# Install the portable CLI (`botcamp start|server|runner|worker`)
-bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.0.0-portable.tar.gz
+# Install the portable CLI (`botcamp start|server|runner|worker|collab`)
+bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.7.0-portable.tar.gz
 
 # Start a local workstation stack or standalone clean production server
 botcamp start

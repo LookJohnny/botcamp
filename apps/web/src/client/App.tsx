@@ -1,5 +1,6 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiHttpError,
   clearStoredSession,
   getStoredApiBaseUrl,
   getStoredSessionToken,
@@ -8,21 +9,6 @@ import {
   setStoredSession,
 } from "./api.js";
 import { readFileAsBase64 } from "./utils.js";
-import {
-  OFFICE_INBOX_KEY,
-  STUDIO_ROOM_SHORT,
-  createInboxCard,
-  isInboxCard,
-  isReviewTask,
-  loadJsonList,
-  saveJsonList,
-  type StudioPipelineExecutionRequest,
-  type StudioPipelineExecutionResult,
-} from "./office/office-model.js";
-import {
-  StudioTasksContext,
-  StudioViewerHandleContext,
-} from "./components/CampMiniPiP.js";
 import { CampSharePosterModal } from "./components/CampSharePosterModal.js";
 import {
   CliMemoryHubModal,
@@ -48,15 +34,16 @@ import {
 } from "./components/GoldenPathModals.js";
 import { ImStage, type OnboardingCoachState } from "./components/ImStage.js";
 import { InspectorDrawer } from "./components/InspectorDrawer.js";
+import { IntakeGatekeeperModal } from "./components/IntakeGatekeeperModal.js";
 import { Modals, type ActiveModalState } from "./components/Modals.js";
 import {
   NewTaskHomeStage,
   type HomeStartTaskParams,
 } from "./components/NewTaskHomeStage.js";
 import { CreateCircleModal, PlazaStage } from "./components/PlazaStage.js";
-import { formatSpecialistArchetypeLabel } from "./components/VillagerSprite.js";
-import { VillagerCustomizerModal } from "./components/VillagerCustomizerModal.js";
+import { OpportunityHome } from "./components/OpportunityHome.js";
 import { WorkspaceStage } from "./components/WorkspaceStage.js";
+import { needsFollowup } from "./components/WorkspaceInbox.js";
 import type {
   ActiveTyper,
   ActorGatekeeperPatchInput,
@@ -64,8 +51,6 @@ import type {
   AiProvidersResponse,
   BotMemoryRuleKind,
   BotScenarioTemplateView,
-  CampHarvestCollectAllResult,
-  CampOverviewView,
   CircleDetailView,
   CircleMineralTone,
   CircleSummaryView,
@@ -78,14 +63,18 @@ import type {
   CliMemoryOverviewResponse,
   CloudSyncStatusView,
   CollabExecutionMode,
+  CommercialRoiSummaryView,
   ContentModality,
   CreateCircleRequest,
   DirectoryTab,
   DistributionFeedbackKind,
   DistributionMilestoneNotice,
+  DraftCommercialProposalInput,
+  DraftCommercialProposalResponse,
   DrawerState,
   FeedPaginationAction,
   ImFolderTab,
+  IntakeLinksOverviewResponse,
   LocalRuntimeInspection,
   MessageAttachment,
   MessageView,
@@ -137,12 +126,6 @@ import {
   type LocalOutboundMessage,
 } from "./ux-state.js";
 
-const OfficeStage = lazy(() =>
-  import("./components/OfficeStage.js").then((m) => ({
-    default: m.OfficeStage,
-  })),
-);
-
 /**
  * v1.6 Automatic Existing-Tab Upgrade (+ v2.0 one-time shell refresh).
  *
@@ -186,6 +169,27 @@ function markFirstRunDone(): void {
 
 const SHOWCASE_THREAD_ID = "thr_v15_product_showcase";
 const NEW_TASK_HELPER_HANDLES: readonly string[] = ["doc_helper", "data_helper"];
+
+// Only a local demo server can opt in. Share concurrent boot requests and
+// remember a permission denial for the lifetime of this server connection.
+export function createAccountDirectory(hostname: string) {
+  let allowed = ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
+  let pending: Promise<readonly SwitchableAccount[]> | null = null;
+  return async (): Promise<readonly SwitchableAccount[]> => {
+    if (!allowed) return [];
+    pending ??= platformApi.listAccounts()
+      .then(({ humans }) => humans)
+      .catch((err: unknown) => {
+        if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
+          allowed = false;
+        }
+        return [];
+      })
+      .finally(() => { pending = null; });
+    return pending;
+  };
+}
+
 const INACTIVE_COACH_STATE: OnboardingCoachState = {
   active: false,
   openedDeliverable: false,
@@ -332,6 +336,7 @@ export function App() {
   const [setupWizardOpen, setSetupWizardOpen] = useState(false);
 
   const initialNavRef = useRef(loadNavPosition());
+  // Keep the guide accessible from the rail without covering today's opportunities.
   const [firstRunOpen, setFirstRunOpen] = useState<boolean>(() => {
     try {
       return window.sessionStorage.getItem("bc_v16_first_run_done") !== "1";
@@ -344,15 +349,19 @@ export function App() {
   const [imHomeMode, setImHomeMode] = useState<boolean>(
     () => !initialNavRef.current.selectedThreadId,
   );
+  // File objects stay in this tab and are never serialized into thread drafts.
+  const [homeTaskDraft, setHomeTaskDraft] = useState<{
+    actorId: string;
+    draft: HomeStartTaskParams;
+  } | null>(null);
+  const [sendingHomeTask, setSendingHomeTask] = useState<HomeStartTaskParams | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [coachBarState, setCoachBarState] =
     useState<OnboardingCoachState>(INACTIVE_COACH_STATE);
-  const [section, setSection] = useState<RailSection>(() =>
-    resolveSectionAfterMinimalistToggle(
-      initialNavRef.current.section,
-      loadMinimalistMode(),
-    ),
-  );
+  const [opportunitiesOpen, setOpportunitiesOpen] = useState(true);
+  const [collaborationId, setCollaborationId] = useState<string | null>(null);
+  const [section, setSection] = useState<RailSection>("plaza");
+  const showingOpportunities = section === "plaza" && opportunitiesOpen;
   const [imFolder, setImFolder] = useState<ImFolderTab>(
     () => initialNavRef.current.imFolder,
   );
@@ -478,17 +487,17 @@ export function App() {
     useState<CliMemoryHubTab>("intents");
   const cliMemoryRequestSeqRef = useRef(0);
   const cliMemoryBootstrappedKeysRef = useRef<Set<string>>(new Set());
-  const [campOverview, setCampOverview] = useState<CampOverviewView | null>(
-    null,
-  );
-  const [campLoading, setCampLoading] = useState(false);
-  const [campPipOpen, setCampPipOpen] = useState(false);
-  const [visitingHostHandle, setVisitingHostHandle] = useState<string | null>(
-    null,
-  );
-  const [customizerBotHandle, setCustomizerBotHandle] = useState<string | null>(
-    null,
-  );
+  const [commercialRoi, setCommercialRoi] =
+    useState<CommercialRoiSummaryView | null>(null);
+  const [intakeOverview, setIntakeOverview] =
+    useState<IntakeLinksOverviewResponse | null>(null);
+  const [intakeModalState, setIntakeModalState] = useState<{
+    readonly open: boolean;
+    readonly tab: "link_setup" | "paste_triage";
+    readonly initialSessionId?: string | null;
+  }>({ open: false, tab: "link_setup", initialSessionId: null });
+  const commercialRoiReqSeqRef = useRef(0);
+  const intakeOverviewReqSeqRef = useRef(0);
   const [drawer, setDrawer] = useState<DrawerState>({ kind: "closed" });
   const [profileDetail, setProfileDetail] =
     useState<SocialProfileDetail | null>(null);
@@ -529,6 +538,9 @@ export function App() {
   const [debouncedPlazaSearch, setDebouncedPlazaSearch] = useState<string>("");
   const [isBootingAuth, setIsBootingAuth] = useState<boolean>(true);
   const [openCirclePairingsSignal, setOpenCirclePairingsSignal] = useState(0);
+  const [clientAcceptanceRefreshNonce, setClientAcceptanceRefreshNonce] =
+    useState(0);
+  const [a2aRefreshNonce, setA2aRefreshNonce] = useState(0);
   const [blockedHandles, setBlockedHandles] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -538,7 +550,6 @@ export function App() {
   const activeSseCleanupRef = useRef<(() => void) | null>(null);
   const postDispatchTimersRef = useRef<Set<number>>(new Set());
   const messageReqSeqByThreadRef = useRef<Map<string, number>>(new Map());
-  const campRequestSeqRef = useRef<number>(0);
   const circleRequestSeqRef = useRef<number>(0);
   const feedRequestSeqRef = useRef<number>(0);
   const feedNextCursorRef = useRef<{
@@ -547,6 +558,7 @@ export function App() {
   }>({ filterKey: "", cursor: null });
   const focusedPostRequestSeqRef = useRef<number>(0);
   const profileRequestSeqRef = useRef<number>(0);
+  const workspaceReqSeqRef = useRef<number>(0);
   const ownStewardFilteredPostsRef = useRef<Map<string, SocialPostView>>(
     new Map(),
   );
@@ -564,7 +576,6 @@ export function App() {
 
   const selectedThreadRef = useRef<string | null>(null);
   const imHomeModeRef = useRef<boolean>(imHomeMode);
-  const minimalistModeRef = useRef<boolean>(minimalistMode);
   const apiBaseUrlRef = useRef<string>(apiBaseUrl);
   const sectionRef = useRef<RailSection>(section);
   const meRef = useRef<ActorView | null>(me);
@@ -577,7 +588,6 @@ export function App() {
   const seenCommentIdsRef = useRef<Map<string, Set<string>>>(new Map());
   selectedThreadRef.current = selectedThreadId;
   imHomeModeRef.current = imHomeMode;
-  minimalistModeRef.current = minimalistMode;
   apiBaseUrlRef.current = apiBaseUrl;
   sectionRef.current = section;
   meRef.current = me;
@@ -588,6 +598,11 @@ export function App() {
   feedPostsRef.current = feedPosts;
   circleDetailRef.current = circleDetail;
 
+  const getActiveSessionGeneration = useCallback(
+    () => sessionGenerationRef.current,
+    [],
+  );
+
   const clearAllPostDispatchTimers = useCallback(() => {
     for (const timerId of postDispatchTimersRef.current) {
       window.clearTimeout(timerId);
@@ -597,7 +612,14 @@ export function App() {
 
   useEffect(() => {
     return () => {
-      clearAllPostDispatchTimers();
+      if (toastTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    toastClickRef.current = null;
+    setToastClickable(false);
+    setToast(null);
+    clearAllPostDispatchTimers();
     };
   }, [clearAllPostDispatchTimers]);
 
@@ -609,16 +631,26 @@ export function App() {
       activeSseCleanupRef.current = null;
       cleanup();
     }
+    if (toastTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    toastClickRef.current = null;
+    setToastClickable(false);
+    setToast(null);
     clearAllPostDispatchTimers();
     messageReqSeqByThreadRef.current.clear();
     ownStewardFilteredPostsRef.current.clear();
     seenCommentIdsRef.current.clear();
-    campRequestSeqRef.current += 1;
     circleRequestSeqRef.current += 1;
     feedRequestSeqRef.current += 1;
     focusedPostRequestSeqRef.current += 1;
     profileRequestSeqRef.current += 1;
+    workspaceReqSeqRef.current += 1;
     cliMemoryRequestSeqRef.current += 1;
+    cliMemoryBootstrappedKeysRef.current.clear();
+    commercialRoiReqSeqRef.current += 1;
+    intakeOverviewReqSeqRef.current += 1;
     feedNextCursorRef.current = { filterKey: "", cursor: null };
     lastSeenServerEpochRef.current = null;
     lastAppliedSseSeqRef.current = 0;
@@ -628,8 +660,19 @@ export function App() {
   }, [clearAllPostDispatchTimers]);
 
   const clearAccountScopedClientState = useCallback(() => {
+    if (toastTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    toastClickRef.current = null;
+    setToastClickable(false);
+    setToast(null);
     meRef.current = null;
     setMe(null);
+    setSwitchableHumans([]);
+    setHomeTaskDraft(null);
+    setSendingHomeTask(null);
+    setCollaborationId(null);
     setProfiles([]);
     setProfileDetail(null);
     setProfileLoading(false);
@@ -645,6 +688,9 @@ export function App() {
     setSelectedWorkspaceTaskId(null);
     setCliMemoryOverview(null);
     setCliMemoryModalOpen(false);
+    setCommercialRoi(null);
+    setIntakeOverview(null);
+    setIntakeModalState({ open: false, tab: "link_setup" });
     setStopRequestedTaskIds(new Set());
     setPreviewVariantByTask({});
     setFeedPosts([]);
@@ -660,10 +706,6 @@ export function App() {
     setSelectedCircleId(null);
     setCircleDetail(null);
     setCircleLoading(false);
-    setCampOverview(null);
-    setCampLoading(false);
-    setCampPipOpen(false);
-    setCustomizerBotHandle(null);
     setScreeningSessions([]);
     setScreeningCounts(null);
     setOnboardingState(null);
@@ -678,7 +720,6 @@ export function App() {
     setDrawer({ kind: "closed" });
     setStudioSharePosterOpen(false);
     setStudioSharePosterPost(null);
-    setVisitingHostHandle(null);
     setDismissedPostIds(new Set());
     setBlockedHandles(new Set());
     setFocusedPlazaPostId(null);
@@ -1188,10 +1229,10 @@ export function App() {
 
   // Auto-close right InspectorDrawer when entering 3D Studio so the 3D canvas never gets squished
   useEffect(() => {
-    if (section === "camp" && drawer.kind !== "closed") {
-      setDrawer({ kind: "closed" });
+    if (section === "camp") {
+      setSection("workspace");
     }
-  }, [section, drawer.kind]);
+  }, [section]);
 
   useEffect(() => {
     saveNavPosition({
@@ -1239,6 +1280,10 @@ export function App() {
   }, []);
 
   const handleSelectThread = useCallback((nextThreadId: string) => {
+    selectedThreadRef.current = nextThreadId;
+    imHomeModeRef.current = false;
+    sectionRef.current = "im";
+    mobileImViewRef.current = "chat";
     setSelectedThreadId((prev) => {
       if (prev && prev !== nextThreadId) {
         setPreviousThreadId(prev);
@@ -1279,13 +1324,11 @@ export function App() {
       saveMinimalistMode(next);
       if (next) {
         setSection((curr) => resolveSectionAfterMinimalistToggle(curr, true));
-        setCampPipOpen(false);
-        setVisitingHostHandle(null);
         showToast(
-          "已开启「简洁专注模式」：隐藏工作室小窗、守护条与角色动效，所有消息、草稿、任务与审批完整保留",
+          "已开启「简洁专注模式」：隐藏守护条与角色动效，所有消息、草稿、任务与审批完整保留",
         );
       } else {
-        showToast("已恢复完整视图（含工作室小窗与角色反馈），既有进度完好保留");
+        showToast("已恢复完整视图，既有进度完好保留");
       }
       return next;
     });
@@ -1338,9 +1381,7 @@ export function App() {
         return { ...prev, [threadId]: merged };
       });
 
-      const isImVisible =
-        sectionRef.current === "im" ||
-        (sectionRef.current === "camp" && minimalistModeRef.current);
+      const isImVisible = sectionRef.current === "im";
       const isThreadActivelyVisible =
         isImVisible &&
         !imHomeModeRef.current &&
@@ -1648,28 +1689,29 @@ export function App() {
     [],
   );
 
+  const readAccounts = useMemo(() => createAccountDirectory(
+    apiBaseUrl ? new URL(apiBaseUrl).hostname : (typeof window === "undefined" ? "" : window.location.hostname),
+  ), [apiBaseUrl]);
   const refreshAccounts = useCallback(
     async (expectedGen = sessionGenerationRef.current) => {
-      try {
-        const res = await platformApi.listAccounts();
-        if (sessionGenerationRef.current === expectedGen) {
-          setSwitchableHumans(res.humans);
-        }
-        return res;
-      } catch {
-        if (sessionGenerationRef.current === expectedGen) {
-          setSwitchableHumans([]);
-        }
-        return { humans: [], bots: [] };
-      }
+      if (sessionGenerationRef.current !== expectedGen) return [];
+      const humans = await readAccounts();
+      if (sessionGenerationRef.current === expectedGen) setSwitchableHumans(humans);
+      return humans;
     },
-    [],
+    [readAccounts],
   );
 
   const refreshWorkspace = useCallback(
     async (expectedGen = sessionGenerationRef.current) => {
+      const reqId = ++workspaceReqSeqRef.current;
       const res = await platformApi.listWorkspaceTasks();
-      if (sessionGenerationRef.current !== expectedGen) return;
+      if (
+        sessionGenerationRef.current !== expectedGen ||
+        workspaceReqSeqRef.current !== reqId
+      ) {
+        return;
+      }
       setWorkspaceTasks(res.items);
       setStopRequestedTaskIds((prev) => {
         if (prev.size === 0) return prev;
@@ -1728,40 +1770,6 @@ export function App() {
     [],
   );
 
-  const refreshCampOverview = useCallback(
-    async (
-      threadOverride?: string | null,
-      expectedGen = sessionGenerationRef.current,
-    ) => {
-      const reqId = ++campRequestSeqRef.current;
-      try {
-        const tid =
-          threadOverride !== undefined
-            ? threadOverride
-            : selectedThreadRef.current;
-        const data = await platformApi.getCampOverview(tid);
-        if (
-          sessionGenerationRef.current !== expectedGen ||
-          campRequestSeqRef.current !== reqId
-        ) {
-          return;
-        }
-        if (
-          threadOverride !== undefined &&
-          threadOverride !== null &&
-          selectedThreadRef.current !== null &&
-          selectedThreadRef.current !== threadOverride
-        ) {
-          return;
-        }
-        setCampOverview(data);
-      } catch {
-        // Ignore transient camp overview fetch errors
-      }
-    },
-    [],
-  );
-
   const refreshCliMemoryOverview = useCallback(
     async (
       expectedGen = sessionGenerationRef.current,
@@ -1784,23 +1792,71 @@ export function App() {
     [],
   );
 
+  const refreshCommercialRoi = useCallback(
+    async (
+      expectedGen = sessionGenerationRef.current,
+    ): Promise<CommercialRoiSummaryView | null> => {
+      const reqId = ++commercialRoiReqSeqRef.current;
+      try {
+        const data = await platformApi.getCommercialRoiSummary();
+        if (
+          sessionGenerationRef.current !== expectedGen ||
+          commercialRoiReqSeqRef.current !== reqId
+        ) {
+          return null;
+        }
+        setCommercialRoi(data);
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  const refreshIntakeOverview = useCallback(
+    async (
+      expectedGen = sessionGenerationRef.current,
+    ): Promise<IntakeLinksOverviewResponse | null> => {
+      const reqId = ++intakeOverviewReqSeqRef.current;
+      try {
+        const data = await platformApi.getIntakeLinksOverview();
+        if (
+          sessionGenerationRef.current !== expectedGen ||
+          intakeOverviewReqSeqRef.current !== reqId
+        ) {
+          return null;
+        }
+        setIntakeOverview(data);
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
   const loadAllForActiveSession = useCallback(
     async (
       expectedGen = sessionGenerationRef.current,
       expectedToken: string | null = getStoredSessionToken(),
+      onAuthenticated?: () => void,
     ) => {
       const isEpochValid = (): boolean =>
         sessionGenerationRef.current === expectedGen &&
         (expectedToken === null || getStoredSessionToken() === expectedToken);
 
       if (!isEpochValid()) return;
-      setCampLoading(true);
       try {
         const prevHandle = meRef.current?.handle ?? null;
         const meRes = await platformApi.getMe();
         if (!isEpochValid()) return;
         meRef.current = meRes.actor;
         setMe(meRes.actor);
+        onAuthenticated?.();
+
+        void refreshCommercialRoi(expectedGen).catch(() => undefined);
+        void refreshIntakeOverview(expectedGen).catch(() => undefined);
 
         const [threadList, onboarding, , , , , loadedScreening] =
           await Promise.all([
@@ -1819,7 +1875,6 @@ export function App() {
             refreshAiProviders(expectedGen),
             refreshRunnerStatus(expectedGen),
             refreshCloudSyncStatus(expectedGen),
-            refreshCampOverview(null, expectedGen),
             refreshAccounts(expectedGen),
             refreshBlocks(expectedGen),
             refreshCliMemoryOverview(expectedGen),
@@ -1858,6 +1913,11 @@ export function App() {
           threadList.some((t) => t.thread_id === selectedThreadRef.current)
             ? selectedThreadRef.current
             : null;
+        if (restoredThreadId && initialNavRef.current.section === "im" &&
+            currentActorDrafts[restoredThreadId]?.trim() && !window.location.search) {
+          setSection("im");
+          setImHomeMode(false);
+        }
         const showcaseThreadId =
           threadList.find((t) => t.thread_id === "thr_v15_product_showcase")
             ?.thread_id ?? null;
@@ -1876,9 +1936,7 @@ export function App() {
           await refreshMessages(preferredThread, expectedGen);
         }
       } finally {
-        if (sessionGenerationRef.current === expectedGen) {
-          setCampLoading(false);
-        }
+        // Session bootstrap completed
       }
     },
     [
@@ -1892,10 +1950,11 @@ export function App() {
       refreshAiProviders,
       refreshRunnerStatus,
       refreshCloudSyncStatus,
-      refreshCampOverview,
       refreshAccounts,
       refreshBlocks,
       refreshCliMemoryOverview,
+      refreshCommercialRoi,
+      refreshIntakeOverview,
       refreshMessages,
     ],
   );
@@ -1957,35 +2016,18 @@ export function App() {
               }
               return;
             }
+            if (!isBootCurrent()) return;
             clearStoredSession();
-            if (isBootCurrent()) {
-              setSessionToken(null);
-              clearAccountScopedClientState();
-            }
+            setSessionToken(null);
+            clearAccountScopedClientState();
           }
         }
 
-        let accountsData: {
-          readonly humans: readonly SwitchableAccount[];
-          readonly bots: readonly SwitchableAccount[];
-        } = { humans: [], bots: [] };
-        try {
-          accountsData = await platformApi.listAccounts();
-          if (!isBootCurrent()) return;
-          setSwitchableHumans(accountsData.humans);
-        } catch {
-          // Production mode disables unauthenticated account enumeration; prompt sign-in cleanly.
-          if (!isBootCurrent()) return;
-          setSwitchableHumans([]);
-          setIsBootingAuth(false);
-          setModal({ kind: "register" });
-          return;
-        }
+        const humans = await refreshAccounts(bootGen);
+        if (!isBootCurrent()) return;
 
         // Auto sign-in to default demo human account (@alice) for instant zero-wall launch
-        const defaultHuman =
-          accountsData.humans.find((h) => h.handle === "alice") ??
-          accountsData.humans[0];
+        const defaultHuman = humans.find((h) => h.handle === "alice") ?? humans[0];
         if (!defaultHuman) {
           if (isBootCurrent()) {
             setIsBootingAuth(false);
@@ -2015,7 +2057,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [serverSwitchNonce, beginNewSessionEpoch, clearAccountScopedClientState]);
+  }, [serverSwitchNonce, beginNewSessionEpoch, clearAccountScopedClientState, refreshAccounts]);
 
   const applyDeepLinksFromLocation = useCallback(
     (forceReparse = false) => {
@@ -2048,6 +2090,7 @@ export function App() {
       setFirstRunOpen(false);
       setManualFirstRunOpen(false);
       setImHomeMode(false);
+      setOpportunitiesOpen(false);
       setSection("plaza");
 
       if (rawCircle) {
@@ -2065,26 +2108,46 @@ export function App() {
       }
 
       if (rawHost) {
-        setVisitingHostHandle(rawHost);
         if (!rawCircle && !rawPost) {
-          if (rawHost.toLowerCase() === currentActor.handle.toLowerCase()) {
-            setDrawer({ kind: "closed" });
-            setSection("camp");
-            void refreshCampOverview();
-          } else {
-            setDrawer({ kind: "profile", handle: rawHost });
-          }
+          setDrawer({ kind: "profile", handle: rawHost });
         }
       }
     },
-    [joinedCircles, discoverCircles, refreshCampOverview],
+    [joinedCircles, discoverCircles],
   );
 
-  // Deep-link URL routing (`?circle=...`, `?post=...`, `?host=...`) once initial session bootstrap finishes
+  // Deep-link URL routing (`?circle=...`, `?post=...`, `?host=...`, `?setup_intake=1`) once initial session bootstrap finishes
   useEffect(() => {
     if (!sessionToken || !me) return;
+    if (typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        if (url.searchParams.get("setup_intake") === "1") {
+          const refSlug = url.searchParams.get("ref")?.trim() ?? "";
+          if (refSlug) {
+            try {
+              window.sessionStorage.setItem("bc_plg_ref_slug", refSlug);
+            } catch {
+              // Ignore restricted storage contexts
+            }
+          }
+          url.searchParams.delete("setup_intake");
+          url.searchParams.delete("ref");
+          const nextSearch = url.searchParams.toString();
+          const nextRelative = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
+          window.history.replaceState(window.history.state, "", nextRelative);
+          markFirstRunDone();
+          setFirstRunOpen(false);
+          setManualFirstRunOpen(false);
+          setIntakeModalState({ open: true, tab: "link_setup" });
+          void refreshIntakeOverview();
+        }
+      } catch {
+        // Ignore malformed URLs in non-browser hosts
+      }
+    }
     applyDeepLinksFromLocation(false);
-  }, [sessionToken, me, applyDeepLinksFromLocation]);
+  }, [sessionToken, me, applyDeepLinksFromLocation, refreshIntakeOverview]);
 
   const applyDeepLinksFromLocationRef = useRef(applyDeepLinksFromLocation);
   applyDeepLinksFromLocationRef.current = applyDeepLinksFromLocation;
@@ -2103,8 +2166,10 @@ export function App() {
               ? 0
               : Math.max(0, overlayHistoryDepthRef.current - 1);
           setDrawer(target.drawer);
-          if (target.section !== sectionRef.current) {
-            setSection(target.section);
+          const nextTargetSection: RailSection =
+            target.section === "camp" ? "workspace" : target.section;
+          if (nextTargetSection !== sectionRef.current) {
+            setSection(nextTargetSection);
           }
           if (isMobile) {
             setMobileImView(target.mobileImView);
@@ -2237,58 +2302,70 @@ export function App() {
     refreshCircleDetail,
   ]);
 
-  // Load messages and refresh camp highlight when selectedThreadId changes
+  // Load messages when selectedThreadId changes
   useEffect(() => {
     if (!sessionToken || !selectedThreadId) return;
     if (!threads.some((t) => t.thread_id === selectedThreadId)) return;
     void refreshMessages(selectedThreadId).catch(() => {});
-    void refreshCampOverview(selectedThreadId).catch(() => {});
-  }, [
-    sessionToken,
-    selectedThreadId,
-    threads,
-    refreshMessages,
-    refreshCampOverview,
-  ]);
+  }, [sessionToken, selectedThreadId, threads, refreshMessages]);
 
-  // Load profile drawer detail when opened
-  useEffect(() => {
-    if (drawer.kind !== "profile") {
-      setProfileDetail(null);
-      setProfileLoading(false);
-      return;
-    }
-    let cancelled = false;
-    const expectedGen = sessionGenerationRef.current;
-    const reqId = ++profileRequestSeqRef.current;
-    const requestedHandle = drawer.handle;
-    setProfileLoading(true);
-    void platformApi
-      .getProfile(requestedHandle)
-      .then((detail) => {
+  const refreshDrawerProfileDetail = useCallback(
+    async (
+      requestedHandle: string,
+      expectedGen = sessionGenerationRef.current,
+      options?: { readonly background?: boolean },
+    ): Promise<void> => {
+      if (sessionGenerationRef.current !== expectedGen) return;
+      const reqId = ++profileRequestSeqRef.current;
+      let hadMatchingDetail = false;
+      setProfileDetail((prev) => {
+        const matches =
+          prev !== null &&
+          prev.actor.handle.toLowerCase() === requestedHandle.toLowerCase();
+        hadMatchingDetail = matches;
+        return matches ? prev : null;
+      });
+      if (!options?.background || !hadMatchingDetail) {
+        setProfileLoading(true);
+      }
+      try {
+        const detail = await platformApi.getProfile(requestedHandle);
         if (
-          !cancelled &&
           sessionGenerationRef.current === expectedGen &&
           profileRequestSeqRef.current === reqId &&
           drawerRef.current.kind === "profile" &&
-          drawerRef.current.handle === requestedHandle
+          drawerRef.current.handle.toLowerCase() ===
+            requestedHandle.toLowerCase()
         ) {
           setProfileDetail(detail);
         }
-      })
-      .finally(() => {
+      } catch {
+        // Keep loading cleanup centralized in finally
+      } finally {
         if (
-          !cancelled &&
           sessionGenerationRef.current === expectedGen &&
           profileRequestSeqRef.current === reqId
         ) {
           setProfileLoading(false);
         }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [drawer]);
+      }
+    },
+    [],
+  );
+
+  // Load profile drawer detail when opened
+  useEffect(() => {
+    if (drawer.kind !== "profile" || !sessionToken) {
+      profileRequestSeqRef.current += 1;
+      setProfileDetail(null);
+      setProfileLoading(false);
+      return;
+    }
+    void refreshDrawerProfileDetail(
+      drawer.handle,
+      sessionGenerationRef.current,
+    );
+  }, [drawer, sessionToken, me?.actor_id, refreshDrawerProfileDetail]);
 
   // ─── Real-Time EventSource (`/v1/platform/events?ticket=...&last_epoch=...`) ───
 
@@ -2325,12 +2402,42 @@ export function App() {
     };
     activeSseCleanupRef.current = cleanupStreamNow;
 
+    const normalizeRealtimeEventObject = (
+      parsedJson: unknown,
+    ): PlatformRealtimeEvent => {
+      if (
+        typeof parsedJson === "object" &&
+        parsedJson !== null &&
+        !Array.isArray(parsedJson)
+      ) {
+        return parsedJson as PlatformRealtimeEvent;
+      }
+      return {
+        id: "",
+        seq: -1,
+        type: "",
+        timestamp: "",
+        actor_handle: null,
+        payload: {},
+      };
+    };
+
+    const extractRealtimePayloadRecord = (
+      rawPayload: unknown,
+    ): Record<string, unknown> =>
+      typeof rawPayload === "object" &&
+      rawPayload !== null &&
+      !Array.isArray(rawPayload)
+        ? (rawPayload as Record<string, unknown>)
+        : {};
+
     const processNonConnectedFrame = (
-      evt: PlatformRealtimeEvent,
+      evtInput: unknown,
       rawEvt: MessageEvent<string>,
     ): void => {
       if (!isStreamCurrent()) return;
-      const payload = (evt.payload ?? {}) as Record<string, unknown>;
+      const evt = normalizeRealtimeEventObject(evtInput);
+      const payload = extractRealtimePayloadRecord(evt.payload);
       const parsedLastEventId =
         typeof rawEvt.lastEventId === "string" &&
         /^\d+$/.test(rawEvt.lastEventId)
@@ -2359,11 +2466,14 @@ export function App() {
           void refreshFeed(undefined, undefined, undefined, {
             expectedGen: streamGen,
           });
-          void refreshWorkspace(streamGen);
+          void refreshWorkspace(streamGen).catch(() => undefined);
           void refreshCircles(streamGen);
           void refreshProfiles(streamGen);
           void refreshCloudSyncStatus(streamGen);
-          void refreshCampOverview(undefined, streamGen);
+          void refreshCommercialRoi(streamGen).catch(() => undefined);
+          void refreshIntakeOverview(streamGen).catch(() => undefined);
+          setClientAcceptanceRefreshNonce((n) => n + 1);
+          setA2aRefreshNonce((n) => n + 1);
           if (selectedCircleIdRef.current) {
             void refreshCircleDetail(
               selectedCircleIdRef.current,
@@ -2432,9 +2542,7 @@ export function App() {
               }
               return next;
             });
-            const isImVisible =
-              sectionRef.current === "im" ||
-              (sectionRef.current === "camp" && minimalistModeRef.current);
+            const isImVisible = sectionRef.current === "im";
             if (
               isImVisible &&
               !imHomeModeRef.current &&
@@ -2490,7 +2598,7 @@ export function App() {
             ) {
               void refreshThreads(streamGen);
               if (updateKind !== "edited" && updateKind !== "retracted") {
-                void refreshWorkspace(streamGen);
+                void refreshWorkspace(streamGen).catch(() => undefined);
               }
             }
           }
@@ -2753,8 +2861,9 @@ export function App() {
         }
 
         if (evt.type === "workspace.task.updated") {
-          void refreshWorkspace(streamGen);
-          void refreshCampOverview(undefined, streamGen);
+          void refreshWorkspace(streamGen).catch(() => undefined);
+          void refreshCommercialRoi(streamGen).catch(() => undefined);
+          setClientAcceptanceRefreshNonce((n) => n + 1);
           const tid = selectedThreadRef.current;
           if (tid) {
             void refreshMessages(tid, streamGen);
@@ -2788,31 +2897,20 @@ export function App() {
           }
           void refreshRunnerStatus(streamGen);
           void refreshAiProviders(streamGen);
+          void refreshCommercialRoi(streamGen).catch(() => undefined);
           const currentDrawer = drawerRef.current;
           if (currentDrawer.kind === "profile") {
-            const targetHandle = currentDrawer.handle;
-            const reqId = ++profileRequestSeqRef.current;
-            void platformApi
-              .getProfile(targetHandle)
-              .then((detail) => {
-                if (
-                  isStreamCurrent() &&
-                  profileRequestSeqRef.current === reqId &&
-                  drawerRef.current.kind === "profile" &&
-                  drawerRef.current.handle === targetHandle
-                ) {
-                  setProfileDetail(detail);
-                }
-              })
-              .catch(() => {
-                // Ignore transient drawer refresh errors
-              });
+            void refreshDrawerProfileDetail(currentDrawer.handle, streamGen, {
+              background: true,
+            });
           }
           return;
         }
 
         if (evt.type === "screening.session.updated") {
           void refreshScreeningSessions(streamGen);
+          void refreshCommercialRoi(streamGen).catch(() => undefined);
+          void refreshIntakeOverview(streamGen).catch(() => undefined);
           void refreshThreads(streamGen);
           void refreshFeed(undefined, undefined, undefined, {
             expectedGen: streamGen,
@@ -2826,26 +2924,22 @@ export function App() {
               streamGen,
             );
           }
-          void refreshCampOverview(undefined, streamGen);
           return;
         }
 
         if (evt.type === "onboarding.updated") {
           void refreshOnboarding(streamGen);
           void refreshProfiles(streamGen);
-          void refreshCampOverview(undefined, streamGen);
           return;
         }
 
         if (evt.type === "camp.updated") {
-          void refreshCampOverview(undefined, streamGen);
           return;
         }
 
         if (evt.type === "profile.updated") {
           void refreshProfiles(streamGen);
           void refreshAccounts(streamGen);
-          void refreshCampOverview(undefined, streamGen);
           return;
         }
 
@@ -2861,17 +2955,28 @@ export function App() {
             typeof incomingOverview === "object" &&
             "intents" in incomingOverview
           ) {
+            cliMemoryRequestSeqRef.current += 1;
             setCliMemoryOverview(incomingOverview);
           } else {
             void refreshCliMemoryOverview(streamGen);
           }
-          void refreshThreads(streamGen);
-          void refreshProfiles(streamGen);
-          void refreshWorkspace(streamGen);
+          void refreshThreads(streamGen).catch(() => undefined);
+          void refreshProfiles(streamGen).catch(() => undefined);
+          void refreshWorkspace(streamGen).catch(() => undefined);
           const activeTid = selectedThreadRef.current;
           if (activeTid) {
             void refreshMessages(activeTid, streamGen);
           }
+          return;
+        }
+
+        const evtType = typeof evt.type === "string" ? evt.type : "";
+        const rawEvtType = typeof rawEvt.type === "string" ? rawEvt.type : "";
+        if (evtType.startsWith("a2a.") || rawEvtType.startsWith("a2a.")) {
+          setA2aRefreshNonce((n) => n + 1);
+          void refreshWorkspace(streamGen).catch(() => undefined);
+          void refreshCommercialRoi(streamGen).catch(() => undefined);
+          return;
         }
       };
 
@@ -2899,13 +3004,13 @@ export function App() {
             payloadSeq >= 0 ? payloadSeq : 0,
           );
           epochReloadInFlight = false;
+          setClientAcceptanceRefreshNonce((n) => n + 1);
+          setA2aRefreshNonce((n) => n + 1);
           const pending = bufferedFramesDuringReset;
           bufferedFramesDuringReset = [];
           for (const rawBuffered of pending) {
             try {
-              const parsed = JSON.parse(
-                rawBuffered.data,
-              ) as PlatformRealtimeEvent;
+              const parsed: unknown = JSON.parse(rawBuffered.data);
               processNonConnectedFrame(parsed, rawBuffered);
             } catch {
               // Ignore malformed buffered frame
@@ -2927,15 +3032,16 @@ export function App() {
 
     const handleRealtimeEvent = (rawEvt: MessageEvent<string>): void => {
       if (!isStreamCurrent()) return;
-      let evt: PlatformRealtimeEvent;
+      let parsedJson: unknown;
       try {
-        evt = JSON.parse(rawEvt.data) as PlatformRealtimeEvent;
+        parsedJson = JSON.parse(rawEvt.data);
       } catch {
         return;
       }
       backoffAttempt = 0;
 
-      const payload = (evt.payload ?? {}) as Record<string, unknown>;
+      const evt = normalizeRealtimeEventObject(parsedJson);
+      const payload = extractRealtimePayloadRecord(evt.payload);
       if (evt.type === "connected" || rawEvt.type === "connected") {
         const rawTop = evt as unknown as Record<string, unknown>;
         const incomingEpoch =
@@ -2963,6 +3069,8 @@ export function App() {
 
         if (epochChanged || resetRequired) {
           bufferedFramesDuringReset = [];
+          setClientAcceptanceRefreshNonce((n) => n + 1);
+          setA2aRefreshNonce((n) => n + 1);
           runEpochResetReload(incomingEpoch, payloadSeq, 0);
           return;
         }
@@ -2973,12 +3081,15 @@ export function App() {
         if (previousEpoch === null && lastAppliedSseSeqRef.current === 0) {
           lastAppliedSseSeqRef.current = payloadSeq >= 0 ? payloadSeq : 0;
         }
+        setClientAcceptanceRefreshNonce((n) => n + 1);
+        setA2aRefreshNonce((n) => n + 1);
         if (needsInitialSseCatchupRef.current) {
           needsInitialSseCatchupRef.current = false;
           void Promise.all([
             refreshThreads(streamGen),
             refreshWorkspace(streamGen),
             refreshCircles(streamGen),
+            refreshCommercialRoi(streamGen),
             ...(selectedThreadRef.current
               ? [refreshMessages(selectedThreadRef.current, streamGen)]
               : []),
@@ -3021,6 +3132,30 @@ export function App() {
       "camp.updated",
       "profile.updated",
       "cli.memory.updated",
+      "a2a.negotiation.created",
+      "a2a.negotiation.updated",
+      "a2a.negotiation.decided",
+      "a2a.conclusion.updated",
+      "a2a.handoff_proposal.created",
+      "a2a.handoff_proposal.updated",
+      "a2a.handoff_proposal.decided",
+      "a2a.proposal.created",
+      "a2a.proposal.updated",
+      "a2a.proposal.decided",
+      "a2a.preauthorization.updated",
+      "a2a.dag.created",
+      "a2a.dag.updated",
+      "a2a.dag.reconciled",
+      "a2a.dag.completed",
+      "a2a.dag.canceled",
+      "a2a.trace.updated",
+      "a2a.task.created",
+      "a2a.task.updated",
+      "a2a.task.escalated",
+      "a2a.passport.issued",
+      "a2a.passport.revoked",
+      "a2a.settlement.updated",
+      "a2a.settlement.verified",
     ];
 
     const scheduleReconnectWithBackoff = (): void => {
@@ -3122,10 +3257,10 @@ export function App() {
     refreshScreeningSessions,
     refreshOnboarding,
     refreshProfiles,
+    refreshDrawerProfileDetail,
     refreshAccounts,
     refreshRunnerStatus,
     refreshCloudSyncStatus,
-    refreshCampOverview,
     recordIncomingComment,
     mapPostAcrossViews,
     purgeUnavailablePostAcrossViews,
@@ -3192,6 +3327,35 @@ export function App() {
     }
   };
 
+  const activateAccount = async (
+    authOpId: number,
+    res: Awaited<ReturnType<typeof platformApi.login>>,
+    welcome: string,
+  ) => {
+    if (authTransitionSeqRef.current !== authOpId) return;
+    const nextGen = beginNewSessionEpoch();
+    setStoredSession(res.session_token, res.actor.handle);
+    setSessionToken(null);
+    clearAccountScopedClientState();
+    setIsBootingAuth(false);
+    try {
+      // /auth/me confirms the session. Loading the rest of the workspace can
+      // take longer or fail independently of authentication.
+      await loadAllForActiveSession(nextGen, res.session_token, () => {
+        if (authTransitionSeqRef.current !== authOpId) return;
+        setSessionToken(res.session_token);
+        setModal((current) => current === modal &&
+          (current.kind === "register" || current.kind === "password_login")
+          ? { kind: "none" } : current);
+        showToast(welcome);
+      });
+    } catch (err) {
+      if (authTransitionSeqRef.current !== authOpId || sessionGenerationRef.current !== nextGen) return;
+      if (!meRef.current) throw err;
+      showToast("已登录，部分内容加载失败，请刷新后重试。");
+    }
+  };
+
   const handleRegisterAccount = async (params: {
     readonly handle: string;
     readonly display_name: string;
@@ -3202,22 +3366,7 @@ export function App() {
     const authOpId = ++authTransitionSeqRef.current;
     try {
       const res = await platformApi.register(params);
-      if (authTransitionSeqRef.current !== authOpId) {
-        return;
-      }
-      const nextGen = beginNewSessionEpoch();
-      setStoredSession(res.session_token, res.actor.handle);
-      clearAccountScopedClientState();
-      setIsBootingAuth(false);
-      await loadAllForActiveSession(nextGen, res.session_token);
-      if (
-        authTransitionSeqRef.current !== authOpId ||
-        sessionGenerationRef.current !== nextGen
-      ) {
-        return;
-      }
-      setSessionToken(res.session_token);
-      showToast(`欢迎加入 BotCamp，${res.actor.display_name} (@${res.actor.handle})！`);
+      await activateAccount(authOpId, res, `欢迎加入 BotCamp，${res.actor.display_name} (@${res.actor.handle})！`);
     } catch (err) {
       if (authTransitionSeqRef.current === authOpId) {
         showToast(err instanceof Error ? err.message : "注册失败");
@@ -3233,22 +3382,7 @@ export function App() {
     const authOpId = ++authTransitionSeqRef.current;
     try {
       const res = await platformApi.login({ handle, password });
-      if (authTransitionSeqRef.current !== authOpId) {
-        return;
-      }
-      const nextGen = beginNewSessionEpoch();
-      setStoredSession(res.session_token, res.actor.handle);
-      clearAccountScopedClientState();
-      setIsBootingAuth(false);
-      await loadAllForActiveSession(nextGen, res.session_token);
-      if (
-        authTransitionSeqRef.current !== authOpId ||
-        sessionGenerationRef.current !== nextGen
-      ) {
-        return;
-      }
-      setSessionToken(res.session_token);
-      showToast(`欢迎回来，${res.actor.display_name}！`);
+      await activateAccount(authOpId, res, `欢迎回来，${res.actor.display_name}！`);
     } catch (err) {
       if (authTransitionSeqRef.current === authOpId) {
         showToast(err instanceof Error ? err.message : "密码校验失败");
@@ -3257,38 +3391,66 @@ export function App() {
     }
   };
 
-  const handleStartDirectChat = async (targetHandle: string): Promise<void> => {
+  const openDirectChatReturningThreadId = async (
+    targetHandle: string,
+    expectedGen = sessionGenerationRef.current,
+  ): Promise<string | null> => {
+    const opGen = expectedGen;
+    if (sessionGenerationRef.current !== opGen) return null;
     try {
       const res = await platformApi.openDirectThread(targetHandle);
-      await refreshThreads();
-      setSection("im");
-      openThreadInChat(res.thread.thread_id);
-      setMobileImView("chat");
-      await refreshMessages(res.thread.thread_id);
+      if (sessionGenerationRef.current !== opGen) return null;
+      await refreshThreads(opGen);
+      if (sessionGenerationRef.current !== opGen) return null;
+      handleSelectThread(res.thread.thread_id);
+      await refreshMessages(res.thread.thread_id, opGen);
+      if (sessionGenerationRef.current !== opGen) return null;
+      return res.thread.thread_id;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "发起私聊失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "发起私聊失败");
+      }
+      return null;
     }
+  };
+
+  const handleStartDirectChat = async (
+    targetHandle: string,
+    expectedGen = sessionGenerationRef.current,
+  ): Promise<void> => {
+    await openDirectChatReturningThreadId(targetHandle, expectedGen);
   };
 
   const handleToggleFollow = async (
     handle: string,
     isFollowing: boolean,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       if (isFollowing) {
         await platformApi.unfollow(handle);
+        if (sessionGenerationRef.current !== opGen) return;
         showToast(`已取消关注 @${handle}`);
       } else {
         await platformApi.follow(handle);
+        if (sessionGenerationRef.current !== opGen) return;
         showToast(`已关注 @${handle}`);
       }
-      await Promise.all([refreshProfiles(), refreshFeed()]);
-      if (drawer.kind === "profile" && drawer.handle === handle) {
-        const updated = await platformApi.getProfile(handle);
-        setProfileDetail(updated);
+      await Promise.all([
+        refreshProfiles(opGen),
+        refreshFeed(undefined, undefined, undefined, { expectedGen: opGen }),
+      ]);
+      if (sessionGenerationRef.current !== opGen) return;
+      if (
+        drawerRef.current.kind === "profile" &&
+        drawerRef.current.handle.toLowerCase() === handle.toLowerCase()
+      ) {
+        await refreshDrawerProfileDetail(handle, opGen);
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "关注操作失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "关注操作失败");
+      }
     }
   };
 
@@ -3296,6 +3458,7 @@ export function App() {
     taskId: string,
     rethrow = false,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const targetTask = workspaceTasks.find((t) => t.task_id === taskId);
       const res = await platformApi.approveTask(taskId, {
@@ -3303,15 +3466,21 @@ export function App() {
           ? { expected_revision: targetTask.revision }
           : {}),
       });
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
-      if (selectedThreadId) await refreshMessages(selectedThreadId);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (sessionGenerationRef.current !== opGen) return;
+      const activeTid = selectedThreadRef.current;
+      if (activeTid) await refreshMessages(activeTid, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast(
         res.disk_apply_queued
           ? "⏳ 已提交批准，本机 Runner 正在预检并写入本地目录..."
           : "已确认批准，任务转为已交付！",
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "批准失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "批准失败");
+      }
       if (rethrow) throw err;
     }
   };
@@ -3319,11 +3488,26 @@ export function App() {
   const handleReviseTask = async (
     taskId: string,
     feedbackOrPayload: ReviseTaskInput,
+    expectedGen = sessionGenerationRef.current,
+    abortOnStaleGen = false,
   ): Promise<void> => {
+    const opGen = expectedGen;
+    const ensureCurrentGen = (): boolean => {
+      if (sessionGenerationRef.current === opGen) return true;
+      if (abortOnStaleGen) {
+        throw new DOMException("Session superseded", "AbortError");
+      }
+      return false;
+    };
+    if (!ensureCurrentGen()) return;
     try {
       const res = await platformApi.reviseTask(taskId, feedbackOrPayload);
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
-      if (selectedThreadId) await refreshMessages(selectedThreadId);
+      if (!ensureCurrentGen()) return;
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (!ensureCurrentGen()) return;
+      const activeTid = selectedThreadRef.current;
+      if (activeTid) await refreshMessages(activeTid, opGen);
+      if (!ensureCurrentGen()) return;
       const pinCount =
         typeof feedbackOrPayload === "object" && feedbackOrPayload.annotations
           ? feedbackOrPayload.annotations.length
@@ -3334,7 +3518,15 @@ export function App() {
           : `🔄 已提交修订意见，正在生成 v${String(res.task.revision)}...`,
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "提交修订意见失败");
+      if (sessionGenerationRef.current !== opGen) {
+        if (abortOnStaleGen) {
+          throw new DOMException("Session superseded", "AbortError");
+        }
+        return;
+      }
+      if (!(err instanceof Error && err.name === "AbortError")) {
+        showToast(err instanceof Error ? err.message : "提交修订意见失败");
+      }
       throw err;
     }
   };
@@ -3343,13 +3535,21 @@ export function App() {
     taskId: string,
     targetRevision?: number,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const res = await platformApi.rollbackTask(taskId, targetRevision);
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (sessionGenerationRef.current !== opGen) return;
       const refreshTargets = new Set<string>();
-      if (selectedThreadId) refreshTargets.add(selectedThreadId);
+      if (selectedThreadRef.current) {
+        refreshTargets.add(selectedThreadRef.current);
+      }
       if (res.task?.thread_id) refreshTargets.add(res.task.thread_id);
-      await Promise.all([...refreshTargets].map((tid) => refreshMessages(tid)));
+      await Promise.all(
+        [...refreshTargets].map((tid) => refreshMessages(tid, opGen)),
+      );
+      if (sessionGenerationRef.current !== opGen) return;
       showToast(
         targetRevision !== undefined
           ? `⏪ 已回滚恢复至 v${String(targetRevision)} 版本快照（当前最新 v${String(res.task.revision)}）`
@@ -3358,7 +3558,9 @@ export function App() {
             : `⏪ 已回滚恢复至历史快照（当前最新 v${String(res.task.revision)}）`,
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "回滚版本快照失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "回滚版本快照失败");
+      }
     }
   };
 
@@ -3388,10 +3590,12 @@ export function App() {
     handle: string,
     currentlyBlocked: boolean,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const lower = handle.toLowerCase();
       if (currentlyBlocked) {
         await platformApi.unblockActor(handle);
+        if (sessionGenerationRef.current !== opGen) return;
         setBlockedHandles((prev) => {
           const next = new Set(prev);
           next.delete(lower);
@@ -3405,6 +3609,7 @@ export function App() {
         showToast(`已解除对 @${handle} 的拉黑屏蔽`);
       } else {
         await platformApi.blockActor(handle);
+        if (sessionGenerationRef.current !== opGen) return;
         setBlockedHandles((prev) => {
           const next = new Set(prev);
           next.add(lower);
@@ -3417,27 +3622,40 @@ export function App() {
         );
         showToast(`已拉黑屏蔽 @${handle}，不再接收对方的私信或互动`);
       }
-      await Promise.all([refreshFeed(), refreshThreads(), refreshProfiles()]);
+      await Promise.all([
+        refreshFeed(undefined, undefined, undefined, { expectedGen: opGen }),
+        refreshThreads(opGen),
+        refreshProfiles(opGen),
+      ]);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "拉黑操作失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "拉黑操作失败");
+      }
     }
   };
 
   const handleDeleteCustomBot = async (botHandle: string): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       await platformApi.deleteBot(botHandle);
-      if (drawer.kind === "profile" && drawer.handle === botHandle) {
+      if (sessionGenerationRef.current !== opGen) return;
+      if (
+        drawerRef.current.kind === "profile" &&
+        drawerRef.current.handle === botHandle
+      ) {
         setDrawer({ kind: "closed" });
       }
       await Promise.all([
-        refreshProfiles(),
-        refreshOnboarding(),
-        refreshCampOverview(),
-        refreshThreads(),
+        refreshProfiles(opGen),
+        refreshOnboarding(opGen),
+        refreshThreads(opGen),
       ]);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast(`已删除自定义助理 @${botHandle}`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "删除助理失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "删除助理失败");
+      }
     }
   };
 
@@ -3471,6 +3689,7 @@ export function App() {
   };
 
   const handleStopTask = async (taskId: string): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     setStopRequestedTaskIds((prev) => {
       const next = new Set(prev);
       next.add(taskId);
@@ -3478,6 +3697,7 @@ export function App() {
     });
     try {
       const res = await platformApi.stopTask(taskId);
+      if (sessionGenerationRef.current !== opGen) return;
       if (res.stopped_immediately) {
         setStopRequestedTaskIds((prev) => {
           const next = new Set(prev);
@@ -3485,20 +3705,25 @@ export function App() {
           return next;
         });
       }
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
-      if (selectedThreadId) await refreshMessages(selectedThreadId);
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (sessionGenerationRef.current !== opGen) return;
+      const activeTid = selectedThreadRef.current;
+      if (activeTid) await refreshMessages(activeTid, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast(
         res.stopped_immediately
           ? "⏹ 已确认停止（未启动的排队任务已中止）"
           : "⏸ 已请求停止·待设备确认（已吊销短期令牌，待执行端退出回执）",
       );
     } catch (err) {
-      setStopRequestedTaskIds((prev) => {
-        const next = new Set(prev);
-        next.delete(taskId);
-        return next;
-      });
-      showToast(err instanceof Error ? err.message : "停止任务失败");
+      if (sessionGenerationRef.current === opGen) {
+        setStopRequestedTaskIds((prev) => {
+          const next = new Set(prev);
+          next.delete(taskId);
+          return next;
+        });
+        showToast(err instanceof Error ? err.message : "停止任务失败");
+      }
     }
   };
 
@@ -3539,6 +3764,7 @@ export function App() {
     taskId: string,
     rethrow = false,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const targetTask = workspaceTasks.find((t) => t.task_id === taskId);
       await platformApi.acceptTask(taskId, {
@@ -3546,26 +3772,61 @@ export function App() {
           ? { expected_revision: targetTask.revision }
           : {}),
       });
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
-      if (selectedThreadId) await refreshMessages(selectedThreadId);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (sessionGenerationRef.current !== opGen) return;
+      const activeTid = selectedThreadRef.current;
+      if (activeTid) await refreshMessages(activeTid, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast("已正式验收任务产物！");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "验收失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "验收失败");
+      }
       if (rethrow) throw err;
     }
   };
 
-  const handleReopenTask = async (taskId: string): Promise<void> => {
+  const handleReopenTask = async (
+    taskId: string,
+    expectedGen = sessionGenerationRef.current,
+    rethrow = false,
+  ): Promise<void> => {
+    const opGen = expectedGen;
+    const ensureCurrentGen = (): boolean => {
+      if (sessionGenerationRef.current === opGen) return true;
+      if (rethrow) {
+        throw new DOMException("Session superseded", "AbortError");
+      }
+      return false;
+    };
+    if (!ensureCurrentGen()) return;
     try {
       const res = await platformApi.reopenTask(taskId);
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
+      if (!ensureCurrentGen()) return;
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (!ensureCurrentGen()) return;
       const refreshTargets = new Set<string>();
-      if (selectedThreadId) refreshTargets.add(selectedThreadId);
+      if (selectedThreadRef.current) {
+        refreshTargets.add(selectedThreadRef.current);
+      }
       if (res.task?.thread_id) refreshTargets.add(res.task.thread_id);
-      await Promise.all([...refreshTargets].map((tid) => refreshMessages(tid)));
+      await Promise.all(
+        [...refreshTargets].map((tid) => refreshMessages(tid, opGen)),
+      );
+      if (!ensureCurrentGen()) return;
       showToast("🔓 已基于已验收成果开启新一轮可修订版本");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "开启新修订失败");
+      if (sessionGenerationRef.current !== opGen) {
+        if (rethrow) {
+          throw new DOMException("Session superseded", "AbortError");
+        }
+        return;
+      }
+      if (!(err instanceof Error && err.name === "AbortError")) {
+        showToast(err instanceof Error ? err.message : "开启新修订失败");
+      }
+      if (rethrow) throw err;
     }
   };
 
@@ -3592,29 +3853,45 @@ export function App() {
     accept = true,
     rethrow = false,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       setPreviewVariantByTask((prev) => ({ ...prev, [taskId]: variantId }));
       await platformApi.selectTaskVariant(taskId, {
         variant_id: variantId,
         accept,
       });
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
-      if (selectedThreadId) await refreshMessages(selectedThreadId);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (sessionGenerationRef.current !== opGen) return;
+      const activeTid = selectedThreadRef.current;
+      if (activeTid) await refreshMessages(activeTid, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast("已采用所选方案");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "采用方案失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "采用方案失败");
+      }
       if (rethrow) throw err;
     }
   };
 
   const handlePublishTaskToFeed = async (taskId: string): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       await platformApi.publishTaskToFeed(taskId);
-      await Promise.all([refreshWorkspace(), refreshFeed()]);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([
+        refreshWorkspace(opGen),
+        refreshFeed(undefined, undefined, undefined, { expectedGen: opGen }),
+      ]);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast("📢 成果已一键发布到动态广场！");
+      setOpportunitiesOpen(false);
       setSection("plaza");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "发布到广场失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "发布到广场失败");
+      }
     }
   };
 
@@ -3649,13 +3926,18 @@ export function App() {
     taskId: string,
     reviewerBotHandle?: string,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const res = await platformApi.handoffTaskForReview(
         taskId,
         reviewerBotHandle ? { reviewer_bot_handle: reviewerBotHandle } : {},
       );
-      await Promise.all([refreshWorkspace(), refreshThreads()]);
-      if (selectedThreadId) await refreshMessages(selectedThreadId);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([refreshWorkspace(opGen), refreshThreads(opGen)]);
+      if (sessionGenerationRef.current !== opGen) return;
+      const activeTid = selectedThreadRef.current;
+      if (activeTid) await refreshMessages(activeTid, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       if (res.review.status === "failed") {
         showToast(res.review.summary || "复核未能启动");
       } else {
@@ -3664,7 +3946,9 @@ export function App() {
         );
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "发起交接复核失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "发起交接复核失败");
+      }
     }
   };
 
@@ -3695,7 +3979,9 @@ export function App() {
     file: File,
     threadId: string,
   ): Promise<PlatformUploadView> => {
+    const uploadGen = sessionGenerationRef.current;
     const contentBase64 = await readFileAsBase64(file);
+    if (sessionGenerationRef.current !== uploadGen) throw new Error("账号已切换，已取消上传");
     const res = await platformApi.uploadFile({
       filename: file.name,
       ...(file.type ? { mime_type: file.type } : {}),
@@ -3886,12 +4172,15 @@ export function App() {
   };
 
   const handleFirstRunSkip = (): void => {
+    const wasManual = manualFirstRunOpen;
     markFirstRunDone();
     setManualFirstRunOpen(false);
     setFirstRunOpen(false);
-    setSection("im");
-    setImHomeMode(true);
-    setMobileImView("chat");
+    if (!wasManual) {
+      setSection("im");
+      setImHomeMode(true);
+      setMobileImView("chat");
+    }
   };
 
   const handleFirstRunViewShowcase = (): void => {
@@ -3899,10 +4188,22 @@ export function App() {
     setManualFirstRunOpen(false);
     setFirstRunOpen(false);
     const showcase = threads.find((t) => t.thread_id === SHOWCASE_THREAD_ID);
+    const matchedShowcaseTask =
+      workspaceTasks.find((t) => t.thread_id === SHOWCASE_THREAD_ID) ?? null;
     if (showcase) {
       handleSelectThread(showcase.thread_id);
       void refreshMessages(showcase.thread_id);
       setCoachBarState({ ...INACTIVE_COACH_STATE, active: true });
+      if (matchedShowcaseTask) {
+        const firstFilename = matchedShowcaseTask.artifacts[0]?.filename;
+        setSelectedWorkspaceTaskId(matchedShowcaseTask.task_id);
+        setDrawer({
+          kind: "workspace_task",
+          taskId: matchedShowcaseTask.task_id,
+          ...(firstFilename ? { initialArtifactFilename: firstFilename } : {}),
+        });
+        markCoachStep("openedDeliverable");
+      }
     } else {
       setSection("im");
       setImHomeMode(true);
@@ -3952,35 +4253,52 @@ export function App() {
   };
 
   const handleInquireProfile = async (handle: string): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const res = await platformApi.inquireProfile(handle);
-      await Promise.all([refreshThreads(), refreshScreeningSessions()]);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([
+        refreshThreads(opGen),
+        refreshScreeningSessions(opGen),
+      ]);
+      if (sessionGenerationRef.current !== opGen) return;
       setDrawer({ kind: "closed" });
       setSection("im");
       openThreadInChat(res.thread.thread_id);
       setMobileImView("chat");
-      await refreshMessages(res.thread.thread_id);
+      await refreshMessages(res.thread.thread_id, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast(`👋 已进入 @${handle} 的 AI 助理迎宾接待室！`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "发起主页迎宾咨询失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "发起主页迎宾咨询失败");
+      }
     }
   };
 
   const handleTakeoverScreening = async (sessionId: string): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const res = await platformApi.takeoverScreeningSession(sessionId);
+      if (sessionGenerationRef.current !== opGen) return;
       await Promise.all([
-        refreshScreeningSessions(),
-        refreshThreads(),
-        refreshFeed(),
+        refreshScreeningSessions(opGen),
+        refreshThreads(opGen),
+        refreshFeed(undefined, undefined, undefined, { expectedGen: opGen }),
+        refreshCommercialRoi(opGen),
+        refreshIntakeOverview(opGen),
       ]);
+      if (sessionGenerationRef.current !== opGen) return;
       setSection("im");
       openThreadInChat(res.thread.thread_id);
       setMobileImView("chat");
-      await refreshMessages(res.thread.thread_id);
+      await refreshMessages(res.thread.thread_id, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast("🤝 已本人接手直聊！AI 助理已退居幕后不再打扰");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "一键接手失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "一键接手失败");
+      }
     }
   };
 
@@ -3988,39 +4306,64 @@ export function App() {
     sessionId: string,
     politeNote?: string,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const res = await platformApi.declineScreeningSession(
         sessionId,
         politeNote ? { polite_note: politeNote } : undefined,
       );
-      await Promise.all([refreshScreeningSessions(), refreshThreads()]);
-      if (selectedThreadId === res.thread.thread_id) {
-        await refreshMessages(res.thread.thread_id);
+      if (sessionGenerationRef.current !== opGen) return;
+      await Promise.all([
+        refreshScreeningSessions(opGen),
+        refreshThreads(opGen),
+        refreshCommercialRoi(opGen),
+        refreshIntakeOverview(opGen),
+      ]);
+      if (sessionGenerationRef.current !== opGen) return;
+      if (selectedThreadRef.current === res.thread.thread_id) {
+        await refreshMessages(res.thread.thread_id, opGen);
       }
+      if (sessionGenerationRef.current !== opGen) return;
       showToast("已发送礼貌婉拒留言并归档该对接记录");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "婉拒归档失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "婉拒归档失败");
+      }
     }
   };
 
   const handleUpdateMyGatekeeper = async (
     patch: ActorGatekeeperPatchInput,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       const res = await platformApi.updateMe({ gatekeeper: patch });
+      if (sessionGenerationRef.current !== opGen) return;
+      meRef.current = res.actor;
       setMe(res.actor);
-      await Promise.all([refreshProfiles(), refreshOnboarding()]);
-      if (drawer.kind === "profile" && drawer.handle === res.actor.handle) {
-        const updated = await platformApi.getProfile(res.actor.handle);
-        setProfileDetail(updated);
+      await Promise.all([
+        refreshProfiles(opGen),
+        refreshOnboarding(opGen),
+        refreshIntakeOverview(opGen),
+      ]);
+      if (sessionGenerationRef.current !== opGen) return;
+      if (
+        drawerRef.current.kind === "profile" &&
+        drawerRef.current.handle.toLowerCase() ===
+          res.actor.handle.toLowerCase()
+      ) {
+        await refreshDrawerProfileDetail(res.actor.handle, opGen);
       }
+      if (sessionGenerationRef.current !== opGen) return;
       showToast(
         res.actor.gatekeeper?.enabled
           ? "🛡️ 已开启个人主页 AI 助理迎宾初筛！"
           : "已关闭个人主页 AI 助理迎宾初筛",
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "更新迎宾设置失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "更新迎宾设置失败");
+      }
     }
   };
 
@@ -4030,6 +4373,7 @@ export function App() {
   };
 
   const handleGoPublishScreeningPost = (botHandle?: string | null): void => {
+    setOpportunitiesOpen(false);
     setSection("plaza");
     setSocialTab("for_you");
     setAutoOpenScreeningSignal((prev) => ({
@@ -4045,6 +4389,7 @@ export function App() {
 
   const handleSelectCircle = useCallback(
     (circleId: string | null): void => {
+      setOpportunitiesOpen(false);
       setSection("plaza");
       selectedCircleIdRef.current = circleId;
       setSelectedCircleId(circleId);
@@ -4066,6 +4411,7 @@ export function App() {
     const res = await platformApi.createCircle(req);
     await refreshCircles();
     setCreateCircleModalOpen(false);
+    setOpportunitiesOpen(false);
     setSection("plaza");
     setSelectedCircleId(res.circle.circle_id);
     setCircleModalityFilter("all");
@@ -4312,472 +4658,26 @@ export function App() {
       "广场供需动态";
     const originText = post.circle ? ` · 来自「${post.circle.title}」` : "";
     const dueDiligencePrompt = `尽调评估：《${headline}》（作者 @${post.author.handle}${originText}）—— 请梳理核心条件、潜在风险盲点，并给出一份可直接发给对方的追问核实清单。\n\n原帖内容摘录：\n${post.body.slice(0, 480)}`;
-    try {
-      if (typeof window !== "undefined" && window.sessionStorage) {
-        const existingCards = loadJsonList(
-          window.sessionStorage,
-          OFFICE_INBOX_KEY,
-          isInboxCard,
-        );
-        const cardText = `尽调评估：《${headline}》(@${post.author.handle})`;
-        if (!existingCards.some((c) => c.text === cardText)) {
-          saveJsonList(window.sessionStorage, OFFICE_INBOX_KEY, [
-            createInboxCard(cardText),
-            ...existingCards,
-          ]);
-        }
-      }
-    } catch {
-      // Ignore restricted storage contexts
-    }
-
-    if (!minimalistMode) {
-      setSection("camp");
-      void handleSendLiveTaskFromCamp("data_helper", dueDiligencePrompt);
-      showToast("已送入 3D 工作室，评估专家正在生成尽调报告");
-    } else {
-      void handleStartNewTaskThread({
-        body: dueDiligencePrompt,
-        collabMode: "single",
-        title: `尽调：${headline}`,
-      });
-      showToast("已创建尽调评估任务，助手正在生成清单");
-    }
-  };
-
-  const isBotReadyForDirectExecution = (botHandle: string): boolean => {
-    const lower = botHandle.toLowerCase();
-    if (lower === "doc_helper" || lower === "data_helper" || lower === "guide") {
-      return true;
-    }
-    const botProfile = profiles.find(
-      (p) => p.actor.handle.toLowerCase() === lower,
-    )?.actor;
-    if (!botProfile) return false;
-    if (botProfile.bot_engine === "builtin") {
-      return true;
-    }
-    if (botProfile.bot_engine === "local_oar" && botProfile.connector_id) {
-      const rtList =
-        runnerStatus?.local_oar_runtimes ??
-        aiProviders?.local_oar_runtimes ??
-        [];
-      return rtList.some(
-        (r) =>
-          r.connector_id === botProfile.connector_id &&
-          r.state === "available" &&
-          r.authenticated,
-      );
-    }
-    if (botProfile.bot_engine === "cloud_api" && botProfile.cloud_provider_id) {
-      return Boolean(
-        aiProviders?.providers.some(
-          (p) => p.provider_id === botProfile.cloud_provider_id && p.has_api_key,
-        ),
-      );
-    }
-    return false;
-  };
-
-  const handleSendLiveTaskFromCamp = async (
-    botHandle: string,
-    text: string,
-  ): Promise<WorkspaceTask | null> => {
-    const dispatchGen = sessionGenerationRef.current;
-    try {
-      const readyDirect = isBotReadyForDirectExecution(botHandle);
-      let targetThreadId: string;
-      let effectiveBody = text.trim();
-      const useDeliverableMode = botHandle.toLowerCase() !== "guide";
-
-      const hasDocHelperProfile = profiles.some(
-        (p) => p.actor.handle.toLowerCase() === "doc_helper",
-      );
-      if (readyDirect || !hasDocHelperProfile) {
-        const { thread } = await platformApi.openDirectThread(botHandle);
-        if (sessionGenerationRef.current !== dispatchGen) return null;
-        targetThreadId = thread.thread_id;
-      } else {
-        const groupRes = await platformApi.createGroupThread({
-          title: deriveNewTaskTitle(text, `${botHandle} 专项任务`),
-          description: "由智能体工作室空间指令卡派发：联合方案主笔生成可批注成果",
-          member_handles: [botHandle, "doc_helper"],
-          avatar_emoji: "📋",
-        });
-        if (sessionGenerationRef.current !== dispatchGen) return null;
-        targetThreadId = groupRes.thread.thread_id;
-        if (!effectiveBody.startsWith("@") && !effectiveBody.startsWith("/")) {
-          effectiveBody = `@doc_helper ${effectiveBody}`;
-        }
-      }
-
-      const sent = await platformApi.sendMessage(targetThreadId, {
-        body: effectiveBody,
-        ...(useDeliverableMode ? { collab_execution_mode: "split_roles" } : {}),
-      });
-      if (sessionGenerationRef.current !== dispatchGen) return null;
-      setMessagesByThread((prev) => {
-        const cur = prev[targetThreadId] ?? [];
-        if (cur.some((m) => m.message_id === sent.message.message_id)) {
-          return prev;
-        }
-        return {
-          ...prev,
-          [targetThreadId]: [...cur, sent.message].sort((a, b) => a.seq - b.seq),
-        };
-      });
-      const msgScopeKey = `${String(dispatchGen)}::${targetThreadId}`;
-      const msgReqSeq =
-        (messageReqSeqByThreadRef.current.get(msgScopeKey) ?? 0) + 1;
-      messageReqSeqByThreadRef.current.set(msgScopeKey, msgReqSeq);
-
-      const [msgRes, wsRes] = await Promise.all([
-        platformApi.listMessages(targetThreadId),
-        platformApi.listWorkspaceTasks(),
-        refreshCampOverview(targetThreadId, dispatchGen),
-        refreshThreads(dispatchGen),
-      ]);
-      if (sessionGenerationRef.current !== dispatchGen) return null;
-      if (messageReqSeqByThreadRef.current.get(msgScopeKey) === msgReqSeq) {
-        setMessagesByThread((prev) => ({
-          ...prev,
-          [targetThreadId]: mergeThreadSnapshotWithLiveMessages(
-            msgRes.messages,
-            prev[targetThreadId],
-          ),
-        }));
-      }
-      setWorkspaceTasks(wsRes.items);
-      const createdTask =
-        msgRes.tasks[0] ??
-        wsRes.items.find((t) => t.thread_id === targetThreadId) ??
-        null;
-
-      const delayedTimerId = window.setTimeout(() => {
-        postDispatchTimersRef.current.delete(delayedTimerId);
-        if (sessionGenerationRef.current !== dispatchGen) return;
-        void refreshCampOverview(targetThreadId, dispatchGen);
-        void refreshWorkspace(dispatchGen);
-      }, 2400);
-      postDispatchTimersRef.current.add(delayedTimerId);
-
-      return createdTask;
-    } catch (err) {
-      if (sessionGenerationRef.current === dispatchGen) {
-        showToast(err instanceof Error ? err.message : "现场派单发送失败");
-      }
-      return null;
-    }
-  };
-
-  const handleExecuteStudioPipeline = async (
-    req: StudioPipelineExecutionRequest,
-  ): Promise<StudioPipelineExecutionResult | null> => {
-    const { goalText, nodes, preferCompareTwo, onStageProgress } = req;
-    if (nodes.length === 0) return null;
-    const pipelineGen = sessionGenerationRef.current;
-
-    const pauseRelay = (ms: number): Promise<void> =>
-      new Promise((resolve) => {
-        const timerId = window.setTimeout(() => {
-          postDispatchTimersRef.current.delete(timerId);
-          resolve();
-        }, ms);
-        postDispatchTimersRef.current.add(timerId);
-      });
-
-    try {
-      // 1) Stage 1 running: physically walk Node 1 specialist to their Studio room
-      const stage1 = nodes[0];
-      if (stage1) {
-        onStageProgress?.({
-          activeStepIndex: 0,
-          completedThroughIndex: -1,
-          statusText: `01 ${stage1.roleLabel} · @${stage1.botHandle} 正在${STUDIO_ROOM_SHORT[stage1.zone]}准备资料与初稿...`,
-        });
-        await platformApi
-          .dispatchCampDemo({
-            bot_handle: stage1.botHandle,
-            zone: stage1.zone,
-          })
-          .catch(() => undefined);
-        if (sessionGenerationRef.current !== pipelineGen) return null;
-      }
-
-      // 2) Create dedicated multi-specialist project thread & execute real WorkspaceTask synthesis
-      const uniqueHandles: string[] = [];
-      for (const n of nodes) {
-        if (
-          !uniqueHandles.some(
-            (h) => h.toLowerCase() === n.botHandle.toLowerCase(),
-          )
-        ) {
-          uniqueHandles.push(n.botHandle);
-        }
-      }
-      const hasDocHelperProfile = profiles.some(
-        (p) => p.actor.handle.toLowerCase() === "doc_helper",
-      );
-      const hasReadyDeliverableHelper = uniqueHandles.some(
-        (h) =>
-          h.toLowerCase() === "doc_helper" ||
-          h.toLowerCase() === "data_helper" ||
-          isBotReadyForDirectExecution(h),
-      );
-      const memberHandles =
-        hasReadyDeliverableHelper || !hasDocHelperProfile
-          ? uniqueHandles
-          : [...uniqueHandles, "doc_helper"];
-
-      const groupRes = await platformApi.createGroupThread({
-        title: deriveNewTaskTitle(goalText, "工作室流水线项目"),
-        description:
-          "由智能体工作室多站流水线创建：多专家接力产出结构化成果并完成交叉审校",
-        member_handles: memberHandles,
-        avatar_emoji: "⚡",
-      });
-      if (sessionGenerationRef.current !== pipelineGen) return null;
-      const threadId = groupRes.thread.thread_id;
-
-      const collabMode: CollabExecutionMode =
-        preferCompareTwo || nodes.length === 2
-          ? "compare_two"
-          : nodes.length >= 3
-            ? "split_roles"
-            : "single";
-
-      const leadDraftHandle =
-        nodes.find(
-          (n) =>
-            n.botHandle.toLowerCase() === "doc_helper" ||
-            n.botHandle.toLowerCase() === "data_helper",
-        )?.botHandle ??
-        nodes.find((n) => isBotReadyForDirectExecution(n.botHandle))
-          ?.botHandle ??
-        nodes[0]?.botHandle ??
-        "doc_helper";
-
-      const trimmedGoal = goalText.trim();
-      const effectiveBody =
-        collabMode === "single" && !trimmedGoal.startsWith("/")
-          ? `@${leadDraftHandle} /task ${trimmedGoal}`
-          : !trimmedGoal.startsWith("@") && !trimmedGoal.startsWith("/")
-            ? `@${leadDraftHandle} ${trimmedGoal}`
-            : trimmedGoal;
-
-      await platformApi.sendMessage(threadId, {
-        body: effectiveBody,
-        ...(collabMode !== "single"
-          ? { collab_execution_mode: collabMode }
-          : {}),
-      });
-      if (sessionGenerationRef.current !== pipelineGen) return null;
-
-      const firstScopeKey = `${String(pipelineGen)}::${threadId}`;
-      const firstReqSeq =
-        (messageReqSeqByThreadRef.current.get(firstScopeKey) ?? 0) + 1;
-      messageReqSeqByThreadRef.current.set(firstScopeKey, firstReqSeq);
-
-      const firstMsgRes = await platformApi.listMessages(threadId);
-      if (sessionGenerationRef.current !== pipelineGen) return null;
-      if (messageReqSeqByThreadRef.current.get(firstScopeKey) === firstReqSeq) {
-        setMessagesByThread((prev) => ({
-          ...prev,
-          [threadId]: mergeThreadSnapshotWithLiveMessages(
-            firstMsgRes.messages,
-            prev[threadId],
-          ),
-        }));
-      }
-      let latestTask: WorkspaceTask | null = firstMsgRes.tasks[0] ?? null;
-
-      // 3) Advance through Stage 2 (and Stage 3+ reviewer handoff) on the Studio floor
-      const stage2 = nodes[1];
-      if (stage2) {
-        await pauseRelay(320);
-        if (sessionGenerationRef.current !== pipelineGen) return null;
-        onStageProgress?.({
-          activeStepIndex: 1,
-          completedThroughIndex: 0,
-          statusText: `02 ${stage2.roleLabel} · @${stage2.botHandle} 已接棒进入${STUDIO_ROOM_SHORT[stage2.zone]}深化方案...`,
-        });
-        await platformApi
-          .dispatchCampDemo({
-            bot_handle: stage2.botHandle,
-            zone: stage2.zone,
-          })
-          .catch(() => undefined);
-        if (sessionGenerationRef.current !== pipelineGen) return null;
-      }
-
-      const reviewerStage =
-        nodes.length >= 3
-          ? nodes[nodes.length - 1]
-          : nodes.find((n, idx) => idx > 0 && n.zone === "round_table");
-
-      if (reviewerStage) {
-        const revIdx = nodes.indexOf(reviewerStage);
-        if (revIdx >= 2) {
-          await pauseRelay(320);
-          if (sessionGenerationRef.current !== pipelineGen) return null;
-          onStageProgress?.({
-            activeStepIndex: revIdx,
-            completedThroughIndex: revIdx - 1,
-            statusText: `0${String(revIdx + 1)} ${reviewerStage.roleLabel} · @${reviewerStage.botHandle} 正在${STUDIO_ROOM_SHORT[reviewerStage.zone]}执行交叉审校...`,
-          });
-          await platformApi
-            .dispatchCampDemo({
-              bot_handle: reviewerStage.botHandle,
-              zone: reviewerStage.zone,
-            })
-            .catch(() => undefined);
-          if (sessionGenerationRef.current !== pipelineGen) return null;
-        }
-
-        if (
-          latestTask &&
-          latestTask.assigned_bot.handle.toLowerCase() !==
-            reviewerStage.botHandle.toLowerCase() &&
-          reviewerStage.botHandle.toLowerCase() !== "doc_helper" &&
-          reviewerStage.botHandle.toLowerCase() !== "data_helper" &&
-          isBotReadyForDirectExecution(reviewerStage.botHandle)
-        ) {
-          try {
-            const handoffRes = await platformApi.handoffTaskForReview(
-              latestTask.task_id,
-              {
-                reviewer_bot_handle: reviewerStage.botHandle,
-                instructions: `请围绕「${goalText}」执行${reviewerStage.roleLabel}交叉核查`,
-              },
-            );
-            if (sessionGenerationRef.current !== pipelineGen) return null;
-            latestTask = handoffRes.task;
-          } catch {
-            // Keep primary delivered task if reviewer bot is offline or already reviewed
-          }
-        }
-      }
-
-      await pauseRelay(240);
-      if (sessionGenerationRef.current !== pipelineGen) return null;
-      const finalScopeKey = `${String(pipelineGen)}::${threadId}`;
-      const finalReqSeq =
-        (messageReqSeqByThreadRef.current.get(finalScopeKey) ?? 0) + 1;
-      messageReqSeqByThreadRef.current.set(finalScopeKey, finalReqSeq);
-
-      const [wsRes, finalMsgRes] = await Promise.all([
-        platformApi.listWorkspaceTasks(),
-        platformApi.listMessages(threadId),
-        refreshThreads(pipelineGen),
-        refreshCampOverview(threadId, pipelineGen),
-      ]);
-      if (sessionGenerationRef.current !== pipelineGen) return null;
-      setWorkspaceTasks(wsRes.items);
-      if (messageReqSeqByThreadRef.current.get(finalScopeKey) === finalReqSeq) {
-        setMessagesByThread((prev) => ({
-          ...prev,
-          [threadId]: mergeThreadSnapshotWithLiveMessages(
-            finalMsgRes.messages,
-            prev[threadId],
-          ),
-        }));
-      }
-
-      const resolvedTask =
-        (latestTask
-          ? wsRes.items.find((t) => t.task_id === latestTask?.task_id)
-          : null) ??
-        finalMsgRes.tasks[0] ??
-        wsRes.items.find((t) => t.thread_id === threadId) ??
-        latestTask;
-
-      const finalIdx = Math.max(0, nodes.length - 1);
-      onStageProgress?.({
-        activeStepIndex: finalIdx,
-        completedThroughIndex: finalIdx - 1,
-        waitingDecision: true,
-        statusText: resolvedTask
-          ? `⚡ 待主理人拍板 · 《${resolvedTask.title}》v${String(resolvedTask.revision)} 已就绪`
-          : "⚡ 待主理人拍板 · 流水线成果已汇合",
-      });
-
-      return {
-        threadId,
-        task: resolvedTask ?? null,
-      };
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "启动工作室流水线失败");
-      throw err;
-    }
-  };
-
-  const handleCollectAllCampHarvests =
-    async (): Promise<CampHarvestCollectAllResult | null> => {
-      try {
-        const res = await platformApi.collectAllCampHarvests();
-        await refreshCampOverview();
-        return res;
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "一键采摘失败");
-        return null;
-      }
-    };
-
-  const handleCollectAllCampHarvestsFromPip = async (): Promise<void> => {
-    const res = await handleCollectAllCampHarvests();
-    if (res) {
-      showToast(res.celebration_text);
-    }
-  };
-
-  const handleJumpToThreadFromCamp = (
-    threadId: string,
-    taskId?: string,
-  ): void => {
-    setSection("im");
-    openThreadInChat(threadId);
-    setMobileImView("chat");
-    const matchedTask =
-      (taskId
-        ? workspaceTasks.find((t) => t.task_id === taskId)
-        : null) ??
-      workspaceTasks.find((t) => t.thread_id === threadId) ??
-      null;
-    const resolvedTaskId = taskId ?? matchedTask?.task_id ?? null;
-    if (resolvedTaskId) {
-      const firstFilename = matchedTask?.artifacts[0]?.filename;
-      setDrawer({
-        kind: "workspace_task",
-        taskId: resolvedTaskId,
-        ...(firstFilename ? { initialArtifactFilename: firstFilename } : {}),
-      });
-    }
-    void refreshThreads();
-    void refreshMessages(threadId);
-  };
-
-  const handleChatFromCamp = (
-    botHandle: string,
-    activeThreadId?: string | null,
-  ): void => {
-    if (
-      activeThreadId &&
-      threads.some((t) => t.thread_id === activeThreadId)
-    ) {
-      handleJumpToThreadFromCamp(activeThreadId);
-      return;
-    }
-    void handleStartDirectChat(botHandle);
+    void handleStartNewTaskThread({
+      body: dueDiligencePrompt,
+      collabMode: "single",
+      title: `尽调：${headline}`,
+    }).catch(() => undefined);
+    showToast("已创建尽调评估任务，助手正在生成核实清单");
   };
 
   const handleVisitHostCamp = (hostHandle: string): void => {
-    // v3.0: guest studio visits were removed with the outdoor camp. Your own
-    // studio opens the office; anyone else's opens their profile.
-    setVisitingHostHandle(null);
     if (me && hostHandle.toLowerCase() === me.handle.toLowerCase()) {
-      setDrawer({ kind: "closed" });
-      setSection("camp");
-      void refreshCampOverview();
+      if (
+        drawer.kind === "profile" &&
+        drawer.handle.toLowerCase() === me.handle.toLowerCase()
+      ) {
+        setDrawer({ kind: "closed" });
+        setSection("workspace");
+        setWorkspaceSubTab("screening");
+      } else {
+        setDrawer({ kind: "profile", handle: me.handle });
+      }
     } else {
       setDrawer({ kind: "profile", handle: hostHandle });
     }
@@ -4789,16 +4689,20 @@ export function App() {
     readonly ruleText: string;
     readonly sessionId: string;
   }): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     try {
       await platformApi.addBotPlaybookRule(params.botHandle, {
         rule_kind: params.ruleKind,
         rule_text: params.ruleText,
         source_session_id: params.sessionId,
       });
-      await refreshCampOverview();
-      showToast("✨ 已记入小助理《避坑小本本》(+10 工作室动态)！");
+      if (sessionGenerationRef.current === opGen) {
+        showToast("✨ 已记入《避坑小本本》长期规则！");
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "保存经验规则失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "保存经验规则失败");
+      }
       throw err;
     }
   };
@@ -4876,7 +4780,7 @@ export function App() {
           [params.threadId]: [...cur, res.message].sort((a, b) => a.seq - b.seq),
         };
       });
-      void refreshThreads(sendGen);
+      void refreshThreads(sendGen).catch(() => undefined);
     } catch (err) {
       const errMsg =
         err instanceof Error ? err.message : "发送失败，请重试";
@@ -4944,20 +4848,24 @@ export function App() {
     botHandle: string,
     prefillPrompt: string,
   ): Promise<void> => {
+    const opGen = sessionGenerationRef.current;
     setSetupWizardOpen(false);
     try {
       const res = await platformApi.openDirectThread(botHandle);
-      await refreshThreads();
-      setSection("im");
-      openThreadInChat(res.thread.thread_id);
-      setMobileImView("chat");
+      if (sessionGenerationRef.current !== opGen) return;
+      await refreshThreads(opGen);
+      if (sessionGenerationRef.current !== opGen) return;
+      handleSelectThread(res.thread.thread_id);
       handleChangeDraft(res.thread.thread_id, prefillPrompt);
-      await refreshMessages(res.thread.thread_id);
+      await refreshMessages(res.thread.thread_id, opGen);
+      if (sessionGenerationRef.current !== opGen) return;
       showToast(
         `已打开 @${botHandle} 会话并预填低影响验证任务，确认内容后按 Enter 发送`,
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "打开验证会话失败");
+      if (sessionGenerationRef.current === opGen) {
+        showToast(err instanceof Error ? err.message : "打开验证会话失败");
+      }
     }
   };
 
@@ -4973,6 +4881,13 @@ export function App() {
     readonly attachments?: readonly MessageAttachment[];
     readonly files?: readonly File[];
   }): Promise<string | null> => {
+    const taskGen = sessionGenerationRef.current;
+    if (!meRef.current) {
+      const authErr = new Error("请先登录账号后再创建任务");
+      showToast(authErr.message);
+      throw authErr;
+    }
+    let threadId: string;
     try {
       const res = await platformApi.createGroupThread({
         title: deriveNewTaskTitle(params.title ?? params.body, "新任务"),
@@ -4980,79 +4895,326 @@ export function App() {
         member_handles: NEW_TASK_HELPER_HANDLES,
         avatar_emoji: "📝",
       });
-      const threadId = res.thread.thread_id;
-      const uploadedAttachments: MessageAttachment[] = [];
-      for (const file of (params.files ?? []).slice(0, 6)) {
-        try {
-          const up = await handleUploadFile(file, threadId);
-          uploadedAttachments.push({
-            kind: up.is_image ? "image" : "file",
-            title: up.filename,
-            filename: up.filename,
-            upload_id: up.upload_id,
-            mime_type: up.mime_type,
-            byte_length: up.byte_length,
-            sha256: up.sha256,
-            url: up.url,
-          });
-        } catch (err) {
-          showToast(
-            err instanceof Error ? err.message : `上传「${file.name}」失败`,
-          );
-        }
-      }
-      const attachments = [...(params.attachments ?? []), ...uploadedAttachments];
-      await refreshThreads();
-      handleSelectThread(threadId);
-      await refreshMessages(threadId);
-      try {
-        await handleSendMessageOptimistic({
-          threadId,
-          body: params.body,
-          ...(attachments.length > 0 ? { attachments } : {}),
-          ...(params.collabMode !== "single"
-            ? { collab_execution_mode: params.collabMode }
-            : {}),
-        });
-      } catch {
-        showToast("消息暂未发出，已保留在对话里，可点「重试」再发一次");
-      }
-      return threadId;
+      threadId = res.thread.thread_id;
+      if (sessionGenerationRef.current !== taskGen) return null;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "创建新任务失败，请重试");
-      return null;
+      if (sessionGenerationRef.current !== taskGen) return null;
+      const createErr =
+        err instanceof Error ? err : new Error("创建新任务失败，请重试");
+      showToast(createErr.message);
+      throw createErr;
     }
+
+    const uploadedAttachments: MessageAttachment[] = [];
+    for (const file of (params.files ?? []).slice(0, 6)) {
+      try {
+        const up = await handleUploadFile(file, threadId);
+        if (sessionGenerationRef.current !== taskGen) return null;
+        uploadedAttachments.push({
+          kind: up.is_image ? "image" : "file",
+          title: up.filename,
+          filename: up.filename,
+          upload_id: up.upload_id,
+          mime_type: up.mime_type,
+          byte_length: up.byte_length,
+          sha256: up.sha256,
+          url: up.url,
+        });
+      } catch (err) {
+        if (sessionGenerationRef.current !== taskGen) return null;
+        const uploadErr =
+          err instanceof Error
+            ? err
+            : new Error(`上传「${file.name}」失败，已保留你的草稿和附件`);
+        showToast(uploadErr.message);
+        throw uploadErr;
+      }
+    }
+
+    const attachments = [...(params.attachments ?? []), ...uploadedAttachments];
+    try {
+      await handleSendMessageOptimistic({
+        threadId,
+        body: params.body,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(params.collabMode !== "single"
+          ? { collab_execution_mode: params.collabMode }
+          : {}),
+      });
+    } catch (err) {
+      if (sessionGenerationRef.current !== taskGen) return null;
+      const sendErr =
+        err instanceof Error
+          ? err
+          : new Error("消息发送失败，已保留你的草稿和附件，请重试");
+      showToast(sendErr.message);
+      throw sendErr;
+    }
+
+    if (sessionGenerationRef.current !== taskGen) return null;
+    // The send is acknowledged. A failed follow-up read must not invite a duplicate send.
+    handleSelectThread(threadId);
+    void refreshMessages(threadId, taskGen).catch(() => undefined);
+    void refreshCommercialRoi(taskGen).catch(() => undefined);
+    return threadId;
   };
 
   const handleFirstRunSubmitTask = async (
     params: FirstRunSubmitParams,
   ): Promise<void> => {
-    const threadId = await handleStartNewTaskThread({
-      body: params.body,
-      collabMode: params.collabMode,
-      title: params.title,
-      attachments: params.attachments,
-    });
-    if (!threadId) return;
-    markFirstRunDone();
-    setManualFirstRunOpen(false);
-    setFirstRunOpen(false);
-    setCoachBarState({ ...INACTIVE_COACH_STATE, active: true });
-    showToast("🚀 已交给助手开工，成果卡生成后可直接打开划词批注");
+    try {
+      const threadId = await handleStartNewTaskThread({
+        body: params.body,
+        collabMode: params.collabMode,
+        title: params.title,
+        attachments: params.attachments,
+      });
+      if (!threadId) return;
+      markFirstRunDone();
+      setManualFirstRunOpen(false);
+      setFirstRunOpen(false);
+      setCoachBarState({ ...INACTIVE_COACH_STATE, active: true });
+      showToast("🚀 已交给助手开工，成果卡生成后可直接打开划词批注");
+    } catch {
+      // Toast already surfaced; keep onboarding draft intact
+    }
   };
 
   const handleHomeStartTask = async (
     params: HomeStartTaskParams,
   ): Promise<void> => {
-    const threadId = await handleStartNewTaskThread({
-      body: params.body,
-      collabMode: params.collabMode,
-      files: params.files,
-    });
-    if (threadId) {
+    if (sendingHomeTask || !me || me.actor_id !== meRef.current?.actor_id) return;
+    setSendingHomeTask(params);
+    try {
+      const threadId = await handleStartNewTaskThread(params);
+      if (!threadId) return;
+      // Keep any edits made after submission, including after a page switch.
+      setHomeTaskDraft((current) => current === homeTaskDraft ? null : current);
       showToast("🚀 已创建新任务并交给助手，成果卡生成后会出现在对话里");
+    } finally {
+      setSendingHomeTask((current) => current === params ? null : current);
     }
   };
+
+  const handleOpenIntakeModal = useCallback(
+    (
+      tab: "link_setup" | "paste_triage" = "link_setup",
+      initialSessionId: string | null = null,
+    ): void => {
+      setIntakeModalState({ open: true, tab, initialSessionId });
+      void refreshIntakeOverview();
+    },
+    [refreshIntakeOverview],
+  );
+
+  const handleOpenIntakeFollowup = useCallback(
+    (intakeSessionId: string): void => {
+      setIntakeModalState({
+        open: true,
+        tab: "paste_triage",
+        initialSessionId: intakeSessionId,
+      });
+      void refreshIntakeOverview();
+    },
+    [refreshIntakeOverview],
+  );
+
+  const handleOverflowLeadPublished = useCallback((): void => {
+    const opGen = sessionGenerationRef.current;
+    void Promise.all([
+      refreshFeed(undefined, undefined, undefined, { expectedGen: opGen }),
+      refreshIntakeOverview(opGen),
+      refreshCommercialRoi(opGen),
+    ]).catch(() => undefined);
+  }, [refreshFeed, refreshIntakeOverview, refreshCommercialRoi]);
+
+  const handlePublishTaskToDealSpace = useCallback(
+    async (targetTask: WorkspaceTask): Promise<void> => {
+      const opGen = sessionGenerationRef.current;
+      try {
+        const res = await platformApi.upsertTaskClientAcceptanceLink(
+          targetTask.task_id,
+          { status: "active" },
+        );
+        if (sessionGenerationRef.current !== opGen) return;
+        const sharePath =
+          res.acceptance.deal_path || `/?deal=${res.acceptance.token}`;
+        const fullUrl =
+          typeof window !== "undefined"
+            ? `${window.location.origin}${sharePath}`
+            : sharePath;
+        let copiedOk = false;
+        try {
+          if (
+            sessionGenerationRef.current === opGen &&
+            typeof navigator !== "undefined" &&
+            navigator.clipboard?.writeText
+          ) {
+            await navigator.clipboard.writeText(fullUrl);
+            copiedOk = sessionGenerationRef.current === opGen;
+          }
+        } catch {
+          copiedOk = false;
+        }
+        if (sessionGenerationRef.current !== opGen) return;
+        if (
+          !copiedOk &&
+          typeof document !== "undefined" &&
+          Boolean(document.body)
+        ) {
+          const ta = document.createElement("textarea");
+          try {
+            ta.value = fullUrl;
+            ta.setAttribute("readonly", "true");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            ta.style.pointerEvents = "none";
+            document.body.appendChild(ta);
+            ta.select();
+            copiedOk = document.execCommand("copy");
+          } catch {
+            copiedOk = false;
+          } finally {
+            ta.value = "";
+            if (ta.parentNode) {
+              ta.parentNode.removeChild(ta);
+            }
+          }
+        }
+        if (sessionGenerationRef.current !== opGen) return;
+        setClientAcceptanceRefreshNonce((n) => n + 1);
+        setSelectedWorkspaceTaskId(targetTask.task_id);
+        const firstFilename = targetTask.artifacts[0]?.filename;
+        setDrawer({
+          kind: "workspace_task",
+          taskId: targetTask.task_id,
+          ...(firstFilename ? { initialArtifactFilename: firstFilename } : {}),
+        });
+        void refreshCommercialRoi(opGen).catch(() => undefined);
+        const isLoopback = (() => {
+          if (typeof window === "undefined") return false;
+          const raw = window.location.hostname.trim().toLowerCase();
+          const h =
+            raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+          return (
+            h === "localhost" ||
+            h.endsWith(".localhost") ||
+            h === "::1" ||
+            h === "0:0:0:0:0:0:0:1" ||
+            /^127(?:\.\d{1,3}){3}$/.test(h)
+          );
+        })();
+        if (isLoopback) {
+          showToast(
+            "⚠️ 已开启客户合作空间（当前为本机回环地址，外发微信请用右侧工作台「一键导出/打印高清报价确认单」）",
+          );
+        } else if (copiedOk) {
+          showToast(
+            `🚀 已开启并复制客户专属合作空间链接 (${sharePath})，发给客户即可在线选配签署与履约`,
+          );
+        } else {
+          showToast(`🚀 客户合作空间已开启：${sharePath}`);
+        }
+      } catch (err) {
+        if (sessionGenerationRef.current === opGen) {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : "开启客户专属合作空间失败，请稍后重试",
+          );
+        }
+      }
+    },
+    [refreshCommercialRoi, showToast],
+  );
+
+  const handleUpdateIntakeSessionStatus = useCallback(
+    async (
+      sessionId: string,
+      hostActionStatus:
+        | "unread"
+        | "shortlisted"
+        | "proposal_drafted"
+        | "archived",
+    ): Promise<void> => {
+      const opGen = sessionGenerationRef.current;
+      try {
+        await platformApi.updateIntakeSessionStatus(sessionId, {
+          host_action_status: hostActionStatus,
+        });
+        if (sessionGenerationRef.current !== opGen) return;
+        await Promise.all([
+          refreshIntakeOverview(opGen),
+          refreshCommercialRoi(opGen),
+        ]);
+      } catch (err) {
+        if (sessionGenerationRef.current === opGen) {
+          showToast(err instanceof Error ? err.message : "更新线索跟进状态失败");
+        }
+        throw err;
+      }
+    },
+    [refreshIntakeOverview, refreshCommercialRoi, showToast],
+  );
+
+  const handleDraftCommercialProposal = useCallback(
+    async (input: DraftCommercialProposalInput): Promise<void> => {
+      const draftGen = sessionGenerationRef.current;
+      try {
+        const res = await platformApi.draftCommercialProposal(input);
+        if (sessionGenerationRef.current !== draftGen) return;
+        await Promise.all([
+          refreshWorkspace(draftGen),
+          refreshThreads(draftGen),
+          refreshScreeningSessions(draftGen),
+          refreshCommercialRoi(draftGen),
+          refreshIntakeOverview(draftGen),
+        ]);
+        if (sessionGenerationRef.current !== draftGen) return;
+        setIntakeModalState((prev) =>
+          prev.open ? { ...prev, open: false } : prev,
+        );
+        handleSelectThread(res.thread_id);
+        await refreshMessages(res.thread_id, draftGen);
+        if (sessionGenerationRef.current !== draftGen) return;
+        setSelectedWorkspaceTaskId(res.task_id);
+        const firstFilename = res.task?.artifacts?.[0]?.filename;
+        setDrawer({
+          kind: "workspace_task",
+          taskId: res.task_id,
+          ...(firstFilename ? { initialArtifactFilename: firstFilename } : {}),
+        });
+        const cliTag =
+          res.execution_channel === "local_oar" && res.used_cli_family
+            ? ` · 已排入本机 ${formatCliFamilyLabel(res.used_cli_family)} 深化`
+            : "";
+        const ruleTag =
+          res.applied_memory_rules_count > 0
+            ? ` · 已编译套用 ${String(res.applied_memory_rules_count)} 条商业红线`
+            : "";
+        showToast(
+          `⚡ 商业合作方案已编译${cliTag}${ruleTag}，已在右侧纸面工作台打开`,
+        );
+      } catch (err) {
+        if (sessionGenerationRef.current === draftGen) {
+          showToast(
+            err instanceof Error ? err.message : "生成商业报价/方案草稿失败",
+          );
+        }
+        throw err;
+      }
+    },
+    [
+      refreshWorkspace,
+      refreshThreads,
+      refreshScreeningSessions,
+      refreshCommercialRoi,
+      refreshIntakeOverview,
+      handleSelectThread,
+      refreshMessages,
+      showToast,
+    ],
+  );
 
   const totalUnreadCount = useMemo(
     () => threads.reduce((sum, t) => sum + t.unread_count, 0),
@@ -5062,20 +5224,6 @@ export function App() {
     () => workspaceTasks.filter((t) => t.needs_user_decision),
     [workspaceTasks],
   );
-  const studioReviewCount = useMemo(
-    () => workspaceTasks.filter(isReviewTask).length,
-    [workspaceTasks],
-  );
-  const syncedCampOverview = useMemo<CampOverviewView | null>(() => {
-    if (!campOverview) return null;
-    return {
-      ...campOverview,
-      prosperity: {
-        ...campOverview.prosperity,
-        uncollected_count: studioReviewCount,
-      },
-    };
-  }, [campOverview, studioReviewCount]);
   const availableBots = useMemo(
     () => profiles.map((p) => p.actor).filter((a) => a.kind === "bot"),
     [profiles],
@@ -5089,17 +5237,13 @@ export function App() {
     }
     return map;
   }, [feedPosts]);
-  const matchedScreeningCount = useMemo(
-    () =>
-      screeningSessions.filter(
-        (s) =>
-          Boolean(me && s.host.handle === me.handle) &&
-          (s.status === "matched" ||
-            s.status === "borderline" ||
-            (s.status as string) === "pending_host_confirm"),
-      ).length,
-    [screeningSessions, me],
-  );
+  const matchedScreeningCount = useMemo(() => {
+    const internalCount = screeningSessions.filter(
+      (s) => Boolean(me && s.host.handle === me.handle) && needsFollowup(s),
+    ).length;
+    const externalCount = (intakeOverview?.sessions ?? []).filter(needsFollowup).length;
+    return internalCount + externalCount;
+  }, [screeningSessions, intakeOverview?.sessions, me]);
   const selectedThread = useMemo(
     () => threads.find((t) => t.thread_id === selectedThreadId) ?? null,
     [threads, selectedThreadId],
@@ -5125,6 +5269,7 @@ export function App() {
   }, [sessionToken, savedThreadId, messagesByThread, refreshMessages]);
 
   const handleOpenSavedMessages = useCallback((): void => {
+    const opGen = sessionGenerationRef.current;
     setSection("im");
     setImHomeMode(false);
     setMobileImView("chat");
@@ -5136,7 +5281,9 @@ export function App() {
       void platformApi
         .openDirectThread(me.handle)
         .then(async (res) => {
-          await refreshThreads();
+          if (sessionGenerationRef.current !== opGen) return;
+          await refreshThreads(opGen);
+          if (sessionGenerationRef.current !== opGen) return;
           handleSelectThread(res.thread.thread_id);
         })
         .catch(() => undefined);
@@ -5176,20 +5323,21 @@ export function App() {
         name: nonGenericOwned.display_name,
       };
     }
-    const campSpecialist = (campOverview?.villagers ?? []).find(
-      (v) =>
-        v.handle !== "guide" &&
-        v.handle !== "doc_helper" &&
-        v.handle !== "data_helper",
+    const fallbackSpecialist = availableBots.find(
+      (b) =>
+        b.handle !== "guide" &&
+        b.handle !== "doc_helper" &&
+        b.handle !== "data_helper",
     );
     return {
       villager:
-        campSpecialist?.villager ??
-        campOverview?.villagers[0]?.villager ??
+        fallbackSpecialist?.villager ??
+        availableBots[0]?.villager ??
+        me?.villager ??
         null,
-      name: campSpecialist?.display_name,
+      name: fallbackSpecialist?.display_name ?? availableBots[0]?.display_name,
     };
-  }, [studioSharePosterPost, availableBots, me, campOverview]);
+  }, [studioSharePosterPost, availableBots, me]);
 
   // Global Cmd+K / Ctrl+K quick search & universal Escape overlay dismissal
   useEffect(() => {
@@ -5197,15 +5345,16 @@ export function App() {
     const onboardingVisible =
       !unauthenticatedNow &&
       (manualFirstRunOpen ||
-        (firstRunOpen &&
+        (firstRunOpen && section === "im" && imHomeMode &&
           onboardingState !== null &&
           !onboardingState.is_all_completed));
     const anyModalOpen =
       unauthenticatedNow ||
+      intakeModalState.open ||
+      cliMemoryModalOpen ||
       studioSharePosterOpen ||
       cloudSyncOpen ||
       createCircleModalOpen ||
-      customizerBotHandle !== null ||
       goldenModal.kind !== "none" ||
       setupWizardOpen ||
       modal.kind !== "none" ||
@@ -5246,6 +5395,14 @@ export function App() {
       }
 
       if (ev.key === "Escape" && !ev.defaultPrevented) {
+        if (intakeModalState.open) {
+          setIntakeModalState((prev) => ({ ...prev, open: false }));
+          return;
+        }
+        if (cliMemoryModalOpen) {
+          setCliMemoryModalOpen(false);
+          return;
+        }
         if (studioSharePosterOpen) {
           setStudioSharePosterOpen(false);
           setStudioSharePosterPost(null);
@@ -5257,10 +5414,6 @@ export function App() {
         }
         if (createCircleModalOpen) {
           setCreateCircleModalOpen(false);
-          return;
-        }
-        if (customizerBotHandle !== null) {
-          setCustomizerBotHandle(null);
           return;
         }
         if (goldenModal.kind !== "none") {
@@ -5281,10 +5434,6 @@ export function App() {
           handleFirstRunSkip();
           return;
         }
-        if (campPipOpen) {
-          setCampPipOpen(false);
-          return;
-        }
         if (drawer.kind !== "closed") {
           handleCloseDrawer();
         }
@@ -5295,18 +5444,19 @@ export function App() {
   }, [
     sessionToken,
     section,
+    intakeModalState.open,
+    cliMemoryModalOpen,
     studioSharePosterOpen,
     cloudSyncOpen,
     createCircleModalOpen,
-    customizerBotHandle,
     goldenModal.kind,
     setupWizardOpen,
     modal.kind,
     me,
     manualFirstRunOpen,
     firstRunOpen,
+    imHomeMode,
     onboardingState,
-    campPipOpen,
     drawer.kind,
     handleFirstRunSkip,
     handleCloseDrawer,
@@ -5320,29 +5470,29 @@ export function App() {
       workspaceTasks.find((t) => t.thread_id === SHOWCASE_THREAD_ID) ?? null,
     [workspaceTasks],
   );
-  const recentUserTask = useMemo(() => {
-    const candidates = workspaceTasks.filter(
-      (t) =>
-        t.thread_id !== SHOWCASE_THREAD_ID &&
-        t.artifacts.length > 0 &&
-        Boolean(t.thread_id),
-    );
-    if (candidates.length === 0) return null;
-    return (
-      [...candidates].sort((a, b) =>
-        b.updated_at.localeCompare(a.updated_at),
-      )[0] ?? null
-    );
-  }, [workspaceTasks]);
-  const recentUserThread = useMemo(
-    () =>
-      recentUserTask?.thread_id
-        ? (threads.find((t) => t.thread_id === recentUserTask.thread_id) ?? null)
-        : null,
-    [threads, recentUserTask],
-  );
-  const homeDeliverableTask = showcaseTask ?? recentUserTask;
-  const homeDeliverableThread = showcaseThread ?? recentUserThread;
+  const recentUserDeliverablePair = useMemo(() => {
+    const threadById = new Map(threads.map((t) => [t.thread_id, t] as const));
+    const candidates = workspaceTasks
+      .filter(
+        (t) =>
+          Boolean(t.thread_id) &&
+          t.thread_id !== SHOWCASE_THREAD_ID &&
+          t.artifacts.length > 0 &&
+          threadById.has(t.thread_id as string),
+      )
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    const latestTask = candidates[0] ?? null;
+    if (!latestTask || !latestTask.thread_id) return null;
+    const pairedThread = threadById.get(latestTask.thread_id) ?? null;
+    if (!pairedThread) return null;
+    return { task: latestTask, thread: pairedThread };
+  }, [workspaceTasks, threads]);
+  const homeDeliverableTask = recentUserDeliverablePair
+    ? recentUserDeliverablePair.task
+    : showcaseTask;
+  const homeDeliverableThread = recentUserDeliverablePair
+    ? recentUserDeliverablePair.thread
+    : showcaseThread;
   const activeDrawerTask = useMemo(
     () =>
       drawer.kind === "workspace_task"
@@ -5362,20 +5512,24 @@ export function App() {
     ? runnerStatus.runner_online && !runnerStatus.paused
     : (aiProviders?.runner_online ?? false);
 
+  const cliMemoryActorId = me?.actor_id;
   // First-run / per-session automatic CLI connect & memory pulse bootstrap when Runner comes online
   useEffect(() => {
-    if (!sessionToken || !me || !isRunnerOnlineForCliMemory) return undefined;
-    const bootScopeKey = `${apiBaseUrl}::${me.actor_id}`;
+    if (!sessionToken || !cliMemoryActorId || !isRunnerOnlineForCliMemory) return undefined;
+    const bootScopeKey = `${apiBaseUrl}::${cliMemoryActorId}`;
     if (cliMemoryBootstrappedKeysRef.current.has(bootScopeKey)) {
       return undefined;
     }
     cliMemoryBootstrappedKeysRef.current.add(bootScopeKey);
     const expectedGen = sessionGenerationRef.current;
+    let settled = false;
     let cancelled = false;
     void platformApi
       .bootstrapCliMemory()
       .then(async (res) => {
         if (cancelled || sessionGenerationRef.current !== expectedGen) return;
+        settled = true;
+        cliMemoryRequestSeqRef.current += 1;
         setCliMemoryOverview(res.overview);
         if (
           res.auto_adopted_bots.length > 0 ||
@@ -5385,24 +5539,23 @@ export function App() {
           await Promise.all([
             refreshThreads(expectedGen),
             refreshProfiles(expectedGen),
-            refreshCampOverview(undefined, expectedGen),
           ]);
         }
       })
       .catch(() => {
-        cliMemoryBootstrappedKeysRef.current.delete(bootScopeKey);
+        if (!cancelled && !settled) cliMemoryBootstrappedKeysRef.current.delete(bootScopeKey);
       });
     return () => {
       cancelled = true;
+      if (!settled) cliMemoryBootstrappedKeysRef.current.delete(bootScopeKey);
     };
   }, [
     sessionToken,
-    me,
+    cliMemoryActorId,
     isRunnerOnlineForCliMemory,
     apiBaseUrl,
     refreshThreads,
     refreshProfiles,
-    refreshCampOverview,
   ]);
 
   const cliMemoryBadgeCount = useMemo(
@@ -5417,6 +5570,35 @@ export function App() {
     cliMemoryOverview?.active_pulse_status === "queued" ||
     cliMemoryOverview?.active_pulse_status === "running";
 
+  // A sleeping desktop can miss the final SSE event. Poll only while a job
+  // is pending and avoid overlapping fallback reads after reconnecting.
+  useEffect(() => {
+    if (!sessionToken || !cliMemoryPulseActive) return;
+    const generation = sessionGenerationRef.current;
+    let pending = false;
+    const reconcile = async () => {
+      if (pending || generation !== sessionGenerationRef.current) return;
+      pending = true;
+      try {
+        const next = await refreshCliMemoryOverview(generation);
+        if (next && next.active_pulse_status !== "running" && next.active_pulse_status !== "queued") {
+          void refreshThreads(generation).catch(() => undefined);
+          if (next.memory_thread_id && next.memory_thread_id === selectedThreadRef.current) {
+            void refreshMessages(next.memory_thread_id, generation).catch(() => undefined);
+          }
+        }
+      } finally {
+        pending = false;
+      }
+    };
+    const timer = window.setInterval(() => void reconcile(), 5000);
+    window.addEventListener("focus", reconcile);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", reconcile);
+    };
+  }, [sessionToken, cliMemoryPulseActive, refreshCliMemoryOverview, refreshMessages, refreshThreads]);
+
   const handleOpenCliMemoryHub = useCallback(
     (tab: CliMemoryHubTab = "intents"): void => {
       setCliMemoryModalTab(tab);
@@ -5427,14 +5609,20 @@ export function App() {
   );
 
   const handleTriggerCliMemoryPulseQuick = useCallback(async (): Promise<void> => {
+    const generation = sessionGenerationRef.current;
     try {
       const res =
         cliMemoryOverview && cliMemoryOverview.bootstrapped
           ? await platformApi.triggerCliMemoryPulse({ mode: "discover" })
           : await platformApi.bootstrapCliMemory({ force_pulse: true });
+      if (generation !== sessionGenerationRef.current) return;
+      cliMemoryRequestSeqRef.current += 1;
       setCliMemoryOverview(res.overview);
-      showToast("正在让电脑上的助手顺手翻看记录整理小本本");
+      showToast("pulse_enqueued" in res && !res.pulse_enqueued
+        ? "暂无可用的助手，请连接后重试"
+        : "已提交整理请求");
     } catch (err) {
+      if (generation !== sessionGenerationRef.current) return;
       showToast(
         err instanceof Error ? err.message : "没能连上电脑上的助手，请确认设备在线",
       );
@@ -5625,10 +5813,15 @@ export function App() {
         clis.find((c) => !c.bot_actor_id.startsWith("detected_")) ??
         null;
 
+      const opGen = sessionGenerationRef.current;
       if (intent.status === "new") {
         void platformApi
           .updateCliMemoryIntent(intent.intent_id, { status: "active" })
-          .then((res) => setCliMemoryOverview(res.overview))
+          .then((res) => {
+            if (sessionGenerationRef.current === opGen) {
+              setCliMemoryOverview(res.overview);
+            }
+          })
           .catch(() => undefined);
       }
 
@@ -5636,15 +5829,17 @@ export function App() {
         const directRes = await platformApi.openDirectThread(
           matchedCli.bot_handle,
         );
-        await refreshThreads();
-        setSection("im");
-        openThreadInChat(directRes.thread.thread_id);
-        setMobileImView("chat");
-        await refreshMessages(directRes.thread.thread_id);
+        if (sessionGenerationRef.current !== opGen) return;
+        await refreshThreads(opGen);
+        if (sessionGenerationRef.current !== opGen) return;
+        handleSelectThread(directRes.thread.thread_id);
+        await refreshMessages(directRes.thread.thread_id, opGen);
+        if (sessionGenerationRef.current !== opGen) return;
         await handleSendMessageOptimistic({
           threadId: directRes.thread.thread_id,
           body: promptText,
         });
+        if (sessionGenerationRef.current !== opGen) return;
         showToast(
           `已交给 ${formatCliFamilyLabel(String(matchedCli.oar_runtime_family))} 去办「${intent.title}」`,
         );
@@ -5661,7 +5856,7 @@ export function App() {
       cliMemoryOverview?.connected_clis,
       cliMemoryOverview?.memory_thread_id,
       refreshThreads,
-      openThreadInChat,
+      handleSelectThread,
       refreshMessages,
       handleSendMessageOptimistic,
       handleOpenCliMemoryThread,
@@ -5694,8 +5889,14 @@ export function App() {
     );
   }
 
-  const isImSectionActive =
-    section === "im" || (section === "camp" && minimalistMode);
+  const openCollaboration = (projectId: string) => {
+    stripDeepLinkParamsFromUrl(["circle", "host", "post"]);
+    setCollaborationId(projectId);
+    setOpportunitiesOpen(true);
+    setDrawer({ kind: "closed" });
+    setSection("plaza");
+  };
+  const isImSectionActive = section === "im";
   const mobileShellModeClass = isImSectionActive
     ? mobileImView === "chat"
       ? "mobile-im-chat-active"
@@ -5770,13 +5971,13 @@ export function App() {
 
   const isWorkbenchOpen = drawer.kind === "workspace_task";
   const isUnauthenticated = me === null && sessionToken === null;
+  const activeHomeDraft = homeTaskDraft && homeTaskDraft.actorId === me?.actor_id ? homeTaskDraft.draft : null;
   const sidebarScopeKey = `${apiBaseUrl}::${sessionToken ?? "anon"}::${me?.actor_id ?? "none"}`;
+  const renderSessionGen = sessionGenerationRef.current;
 
   return (
-    <StudioViewerHandleContext.Provider value={me?.handle ?? null}>
-    <StudioTasksContext.Provider value={workspaceTasks}>
     <div
-      className={`bc-shell ${mobileShellModeClass} ${minimalistMode ? "bc-minimalist-mode" : ""} ${sidebarCollapsed && section !== "camp" ? "bc-sidebar-collapsed" : ""} ${isWorkbenchOpen ? "bc-shell-workbench-open" : ""}`}
+      className={`bc-shell ${mobileShellModeClass} ${minimalistMode ? "bc-minimalist-mode" : ""} ${sidebarCollapsed ? "bc-sidebar-collapsed" : ""} ${isWorkbenchOpen ? "bc-shell-workbench-open" : ""}`}
       data-section={section}
       data-workbench-open={isWorkbenchOpen ? "true" : "false"}
       data-im-home={isImSectionActive && imHomeMode ? "true" : "false"}
@@ -5798,46 +5999,37 @@ export function App() {
       <GlobalRail
         section={section}
         onSelectSection={(next) => {
-          if (next === "camp" && minimalistMode) {
-            return;
-          }
+          const resolvedNext: RailSection =
+            next === "camp" ? "workspace" : next;
           if (
-            next !== section ||
+            resolvedNext !== section ||
             (typeof window !== "undefined" && window.innerWidth <= 900)
           ) {
             setDrawer({ kind: "closed" });
           }
-          if (section === "plaza" && next !== "plaza") {
+          if (section === "plaza" && resolvedNext !== "plaza") {
             stripDeepLinkParamsFromUrl(["circle", "post", "host"]);
-          } else if (section === "camp" && next !== "camp") {
-            stripDeepLinkParamsFromUrl(["host"]);
           }
-          if (section === "im" && next !== "im" && selectedThreadId) {
+          if (section === "im" && resolvedNext !== "im" && selectedThreadId) {
             setPreviousThreadId(selectedThreadId);
           }
-          if (next === "im") {
+          if (resolvedNext === "im") {
             if (isImSectionActive && mobileImView === "chat") {
               setMobileImView("threads");
             } else if (!isImSectionActive) {
-              setMobileImView(selectedThreadId ? "chat" : "threads");
+              setMobileImView(selectedThreadId || (imHomeMode && activeHomeDraft) ? "chat" : "threads");
             }
           }
-          if (
-            next === "camp" &&
-            section === "camp" &&
-            visitingHostHandle !== null
-          ) {
-            setVisitingHostHandle(null);
+          if (resolvedNext === "plaza") {
+            stripDeepLinkParamsFromUrl(["circle", "post", "host"]);
+            setCollaborationId(null);
+            setOpportunitiesOpen(true);
           }
-          setSection(next);
-          if (next === "camp") {
-            void refreshCampOverview();
-          }
+          setSection(resolvedNext);
         }}
         totalUnreadCount={totalUnreadCount}
         pendingDecisionCount={pendingTasks.length}
         matchedScreeningCount={matchedScreeningCount}
-        campUncollectedCount={studioReviewCount}
         onboardingCompletedCount={onboardingState?.completed_count ?? 0}
         onboardingAllCompleted={onboardingState?.is_all_completed ?? false}
         onOpenGuide={() => handleOpenGuide(1)}
@@ -5892,9 +6084,8 @@ export function App() {
           me ? () => handleOpenStudioSharePoster(null) : undefined
         }
         studioSharePosterVisibleInStage={
-          (section === "camp" && !minimalistMode) ||
-          (drawer.kind === "profile" &&
-            Boolean(me && drawer.handle.toLowerCase() === me.handle.toLowerCase()))
+          drawer.kind === "profile" &&
+          Boolean(me && drawer.handle.toLowerCase() === me.handle.toLowerCase())
         }
         minimalistMode={minimalistMode}
         reducedMotionHint={reducedMotionHint}
@@ -5905,9 +6096,10 @@ export function App() {
         cliMemoryPulseActive={cliMemoryPulseActive}
       />
 
-      {/* Pane 2: Dynamic Context Sidebar (hidden on full-screen Camp, Docking Center & unauthenticated login wall) */}
-      {!isUnauthenticated && section !== "camp" && section !== "workspace" ? (
+      {/* Pane 2: Dynamic Context Sidebar (hidden on Docking Center & unauthenticated login wall) */}
+      {!isUnauthenticated && section !== "workspace" && !showingOpportunities ? (
         <ContextSidebar
+          onOpenCollaboration={openCollaboration}
           key={sidebarScopeKey}
           sessionScopeKey={sidebarScopeKey}
           section={section}
@@ -5932,6 +6124,7 @@ export function App() {
           }}
           onJumpToSearchMessage={handleJumpToSearchMessage}
           onJumpToSearchPost={(postId) => {
+            setOpportunitiesOpen(false);
             setSection("plaza");
             setSelectedCircleId(null);
             setFocusedPlazaPostId(postId);
@@ -6025,55 +6218,16 @@ export function App() {
             ? "正在校验会话登录状态…"
             : "请先登录或注册 BotCamp 账号"}
         </main>
-      ) : section === "camp" && !minimalistMode ? (
-        <Suspense
-          fallback={
-            <main className="bc-office-stage" data-testid="office-stage">
-              <div className="bc-office-empty">正在加载工作室场景…</div>
-            </main>
-          }
-        >
-          <OfficeStage
-            villagers={campOverview?.villagers ?? []}
-            viewerHandle={me?.handle ?? null}
-            loading={campLoading}
-            onRefresh={() => void refreshCampOverview()}
-            onSendLiveTask={handleSendLiveTaskFromCamp}
-            onChatWithBot={handleChatFromCamp}
-            onJumpToThread={handleJumpToThreadFromCamp}
-            onOpenSetup={openSetupWizardFresh}
-            onOpenStudioSharePoster={
-              me ? () => handleOpenStudioSharePoster(null) : undefined
-            }
-            workspaceTasks={workspaceTasks}
-            onExecuteStudioPipeline={handleExecuteStudioPipeline}
-            onAcceptTask={(taskId) => {
-              markCoachStep("revisedOrAdopted");
-              return handleAcceptTask(taskId, true);
-            }}
-            onApproveTask={(taskId) => handleApproveTask(taskId, true)}
-            onSelectTaskVariant={(taskId, variantId) => {
-              markCoachStep("revisedOrAdopted");
-              return handleSelectTaskVariant(taskId, variantId, true, true);
-            }}
-            onReviseTask={(taskId, payload) => {
-              markCoachStep("revisedOrAdopted");
-              return handleReviseTask(taskId, payload);
-            }}
-            onOpenScheduleFromTaskModal={(targetTask) => {
-              markCoachStep("savedHabit");
-              setGoldenModal({ kind: "schedule_task", task: targetTask });
-            }}
-            onOpenPromoteTaskModal={(targetTask) => {
-              markCoachStep("savedHabit");
-              setGoldenModal({ kind: "promote_task", task: targetTask });
-            }}
-          />
-        </Suspense>
-      ) : (section === "im" || (section === "camp" && minimalistMode)) &&
-        imHomeMode ? (
+      ) : section === "im" && imHomeMode ? (
         <NewTaskHomeStage
           me={me}
+          draft={activeHomeDraft}
+          onDraftChange={(draft) => {
+            if (me && me.actor_id === meRef.current?.actor_id) {
+              setHomeTaskDraft(draft ? { actorId: me.actor_id, draft } : null);
+            }
+          }}
+          sending={sendingHomeTask !== null}
           runnerOnline={runnerOnlineNow}
           localRuntimes={localRuntimesNow}
           sidebarCollapsed={sidebarCollapsed}
@@ -6095,8 +6249,25 @@ export function App() {
           onOpenAccountSwitch={() => setModal({ kind: "register" })}
           savedNotes={savedNotes}
           onOpenSavedMessages={handleOpenSavedMessages}
+          commercialRoi={commercialRoi}
+          intakeOverview={intakeOverview}
+          screeningSessions={screeningSessions}
+          onOpenIntakeModal={handleOpenIntakeModal}
+          onOpenIntakeFollowup={handleOpenIntakeFollowup}
+          onOverflowLeadPublished={handleOverflowLeadPublished}
+          onJumpToScreeningCenter={handleJumpToScreeningCenter}
+          onDraftCommercialProposal={handleDraftCommercialProposal}
+          onInspectTask={(taskId) => {
+            const matched = workspaceTasks.find((t) => t.task_id === taskId);
+            if (matched?.thread_id) {
+              handleSelectThread(matched.thread_id);
+            }
+            setSelectedWorkspaceTaskId(taskId);
+            setDrawer({ kind: "workspace_task", taskId });
+          }}
+          onNotifyToast={(msg) => showToast(msg)}
         />
-      ) : section === "im" || (section === "camp" && minimalistMode) ? (
+      ) : section === "im" ? (
         <ImStage
           me={me}
           thread={selectedThread}
@@ -6229,7 +6400,7 @@ export function App() {
             setGoldenModal({ kind: "instantiate_template", template })
           }
           reusableTemplatesByPostId={reusableTemplatesByPostId}
-          onJumpToPlazaPost={() => setSection("plaza")}
+          onJumpToPlazaPost={() => { setOpportunitiesOpen(false); setSection("plaza"); }}
           onToggleWorkspaceDrawer={() => {
             if (drawer.kind === "workspace_task") {
               handleCloseDrawer();
@@ -6265,15 +6436,6 @@ export function App() {
           onTakeoverScreening={handleTakeoverScreening}
           onDeclineScreening={handleDeclineScreening}
           onJumpToScreeningCenter={handleJumpToScreeningCenter}
-          campOverview={syncedCampOverview}
-          campPipOpen={campPipOpen}
-          onToggleCampPip={() => setCampPipOpen((prev) => !prev)}
-          onExpandCamp={() => {
-            setCampPipOpen(false);
-            setSection("camp");
-            void refreshCampOverview();
-          }}
-          onCollectAllCampHarvests={handleCollectAllCampHarvestsFromPip}
           onMobileBackToThreads={handleMobileBackToThreads}
           onToggleThreadPrefs={(tid, patch) =>
             void handleToggleThreadPrefs(tid, patch)
@@ -6290,10 +6452,24 @@ export function App() {
           onDelegateCliIntent={handleDelegateCliIntent}
           onUpdateCliIntentStatus={handleUpdateCliIntentStatus}
           onUpdateCliIntentTier={handleUpdateCliIntentTier}
+          onPublishTaskToDealSpace={handlePublishTaskToDealSpace}
           onBatchScheduleCliIntents={handleBatchScheduleCliIntents}
+        />
+      ) : showingOpportunities ? (
+        <OpportunityHome
+          initialProjectId={collaborationId}
+          {...(!switchableHumans.length && { onOpenAccountSwitch: () => setModal({ kind: "register" }) })}
+          key={sidebarScopeKey}
+          me={me}
+          apiBaseUrl={apiBaseUrl}
+          joinedCircles={joinedCircles}
+          onOpenSetup={openSetupWizardFresh}
+          onOpenPlaza={() => setOpportunitiesOpen(false)}
+          onNotifyToast={showToast}
         />
       ) : section === "plaza" ? (
         <PlazaStage
+          onOpenOpportunities={() => { setCollaborationId(null); setOpportunitiesOpen(true); }}
           me={me}
           tab={socialTab}
           onSelectTab={(nextTab) => {
@@ -6440,6 +6616,7 @@ export function App() {
                   {
                     durationMs: 7000,
                     onClick: () => {
+                      setOpportunitiesOpen(false);
                       setSection("plaza");
                       selectedCircleIdRef.current = targetCircleId;
                       setSelectedCircleId(targetCircleId);
@@ -6580,6 +6757,16 @@ export function App() {
           onOpenCreateCircleModal={() => setCreateCircleModalOpen(true)}
           savedNotes={savedNotes}
           onOpenSavedMessages={handleOpenSavedMessages}
+          intakePublicPath={intakeOverview?.active_link?.public_path ?? null}
+          onOpenIntakeModal={handleOpenIntakeModal}
+          onIntakeLinkCreated={() => {
+            const opGen = sessionGenerationRef.current;
+            void Promise.all([
+              refreshIntakeOverview(opGen),
+              refreshCommercialRoi(opGen),
+            ]).catch(() => undefined);
+          }}
+          onNotifyToast={(msg) => showToast(msg)}
         />
       ) : section === "directory" ? (
         <DirectoryStage
@@ -6593,49 +6780,64 @@ export function App() {
           onToggleFollow={(handle, f) => void handleToggleFollow(handle, f)}
           onOpenProfile={(handle) => setDrawer({ kind: "profile", handle })}
           onCreateBot={async (params) => {
+            const opGen = sessionGenerationRef.current;
             try {
               const res = await platformApi.createBot(params);
+              if (sessionGenerationRef.current !== opGen) return;
               await Promise.all([
-                refreshProfiles(),
-                refreshOnboarding(),
-                refreshCampOverview(),
+                refreshProfiles(opGen),
+                refreshOnboarding(opGen),
               ]);
+              if (sessionGenerationRef.current !== opGen) return;
               showToast(
                 `✨ 已免费领养专属助理「${res.bot.display_name}」(@${res.bot.handle})！`,
               );
-              await handleStartDirectChat(res.bot.handle);
+              await handleStartDirectChat(res.bot.handle, opGen);
             } catch (err) {
-              showToast(err instanceof Error ? err.message : "领养助理失败");
+              if (sessionGenerationRef.current === opGen) {
+                showToast(err instanceof Error ? err.message : "领养助理失败");
+              }
               throw err;
             }
           }}
-          onOpenVillagerCustomizer={(botHandle) => {
-            void refreshCampOverview();
-            setCustomizerBotHandle(botHandle);
-          }}
           onSaveProviderKey={async (providerId, patch) => {
+            const opGen = sessionGenerationRef.current;
             try {
               await platformApi.updateAiProvider(providerId, patch);
-              await refreshAiProviders();
+              if (sessionGenerationRef.current !== opGen) return;
+              await refreshAiProviders(opGen);
+              if (sessionGenerationRef.current !== opGen) return;
               showToast("🔑 模型密钥配置已安全保存（掩码脱敏回显）");
             } catch (err) {
-              showToast(err instanceof Error ? err.message : "保存模型配置失败");
+              if (sessionGenerationRef.current === opGen) {
+                showToast(
+                  err instanceof Error ? err.message : "保存模型配置失败",
+                );
+              }
               throw err;
             }
           }}
           onCreateCustomProvider={async (params) => {
+            const opGen = sessionGenerationRef.current;
             try {
               await platformApi.createAiProvider(params);
-              await refreshAiProviders();
+              if (sessionGenerationRef.current !== opGen) return;
+              await refreshAiProviders(opGen);
+              if (sessionGenerationRef.current !== opGen) return;
               showToast("已新增自定义云端模型接口");
             } catch (err) {
-              showToast(err instanceof Error ? err.message : "新增接口失败");
+              if (sessionGenerationRef.current === opGen) {
+                showToast(err instanceof Error ? err.message : "新增接口失败");
+              }
               throw err;
             }
           }}
           onDeleteProvider={async (providerId) => {
+            const opGen = sessionGenerationRef.current;
             await platformApi.deleteAiProvider(providerId);
-            await refreshAiProviders();
+            if (sessionGenerationRef.current !== opGen) return;
+            await refreshAiProviders(opGen);
+            if (sessionGenerationRef.current !== opGen) return;
             showToast("已删除该模型接口");
           }}
           onTestProvider={(providerId, overrides) =>
@@ -6655,6 +6857,7 @@ export function App() {
         />
       ) : (
         <WorkspaceStage
+          onOpenCollaboration={openCollaboration}
           me={me}
           subTab={workspaceSubTab}
           onSelectSubTab={setWorkspaceSubTab}
@@ -6705,15 +6908,6 @@ export function App() {
             setSection("im");
             setMobileImView("chat");
           }}
-          campOverview={syncedCampOverview}
-          campPipOpen={campPipOpen}
-          onToggleCampPip={() => setCampPipOpen((prev) => !prev)}
-          onExpandCamp={() => {
-            setCampPipOpen(false);
-            setSection("camp");
-            void refreshCampOverview();
-          }}
-          onCollectAllCampHarvests={handleCollectAllCampHarvestsFromPip}
           minimalistMode={minimalistMode}
           runnerOnline={
             runnerStatus
@@ -6722,6 +6916,66 @@ export function App() {
           }
           stopRequestedTaskIds={stopRequestedTaskIds}
           onNotifyToast={(msg) => showToast(msg)}
+          commercialRoi={commercialRoi}
+          intakeOverview={intakeOverview}
+          localRuntimes={localRuntimesNow}
+          onOpenIntakeModal={handleOpenIntakeModal}
+          onOpenIntakeFollowup={handleOpenIntakeFollowup}
+          onOverflowLeadPublished={handleOverflowLeadPublished}
+          onDraftCommercialProposal={handleDraftCommercialProposal}
+          onUpdateIntakeSessionStatus={handleUpdateIntakeSessionStatus}
+          availableBots={availableBots}
+          a2aRefreshNonce={a2aRefreshNonce}
+          getSessionGeneration={getActiveSessionGeneration}
+          onA2ADealProposalDrafted={async (
+            drafted: DraftCommercialProposalResponse,
+            originSessionGen?: number,
+            isOriginStageActive?: () => boolean,
+          ) => {
+            const opGen = originSessionGen ?? sessionGenerationRef.current;
+            const isEligibleForNavigation = (): boolean =>
+              sessionGenerationRef.current === opGen &&
+              sectionRef.current === "workspace" &&
+              (isOriginStageActive ? isOriginStageActive() : true);
+            if (!isEligibleForNavigation()) {
+              return false;
+            }
+            const draftedTask = drafted.task;
+            if (draftedTask) {
+              workspaceReqSeqRef.current += 1;
+              setWorkspaceTasks((prev) =>
+                prev.some((t) => t.task_id === draftedTask.task_id)
+                  ? prev.map((t) =>
+                      t.task_id === draftedTask.task_id ? draftedTask : t,
+                    )
+                  : [draftedTask, ...prev],
+              );
+            }
+            await Promise.all([
+              refreshWorkspace(opGen),
+              refreshThreads(opGen),
+              refreshCommercialRoi(opGen),
+              refreshIntakeOverview(opGen),
+              refreshMessages(drafted.thread_id, opGen),
+            ]).catch(() => undefined);
+            if (!isEligibleForNavigation()) {
+              return false;
+            }
+            handleSelectThread(drafted.thread_id);
+            setSelectedWorkspaceTaskId(drafted.task_id);
+            const firstFilename = draftedTask?.artifacts?.[0]?.filename;
+            setDrawer({
+              kind: "workspace_task",
+              taskId: drafted.task_id,
+              ...(firstFilename
+                ? { initialArtifactFilename: firstFilename }
+                : {}),
+            });
+            showToast(
+              "✅ 已确认双边 A2A 接洽意向并自动编译合作方案，已在工作台打开",
+            );
+            return true;
+          }}
         />
       )}
 
@@ -6744,15 +6998,15 @@ export function App() {
           setModal({ kind: "bind_project_dir", thread: targetThread })
         }
         onInsertBotCommand={(botHandle, cmd) => {
-          void handleStartDirectChat(botHandle).then(() => {
-            const target = threads.find(
-              (t) =>
-                t.thread_kind === "direct" && t.peer_actor?.handle === botHandle,
-            );
-            if (target) {
-              handleChangeDraft(target.thread_id, `${cmd} `);
-            }
-          });
+          const opGen = sessionGenerationRef.current;
+          void openDirectChatReturningThreadId(botHandle, opGen).then(
+            (openedThreadId) => {
+              if (!openedThreadId || sessionGenerationRef.current !== opGen) {
+                return;
+              }
+              handleChangeDraft(openedThreadId, `${cmd} `);
+            },
+          );
         }}
         onApproveTask={(taskId) => void handleApproveTask(taskId)}
         onAcceptTask={(taskId) => {
@@ -6764,34 +7018,36 @@ export function App() {
           return handleSelectTaskVariant(taskId, variantId);
         }}
         onReviseTask={(taskId, payload) => {
+          const boundGen = renderSessionGen;
+          if (sessionGenerationRef.current !== boundGen) {
+            return Promise.reject(
+              new DOMException("Session superseded", "AbortError"),
+            );
+          }
           markCoachStep("revisedOrAdopted");
-          return handleReviseTask(taskId, payload);
+          return handleReviseTask(taskId, payload, boundGen, true);
         }}
         onRollbackTask={(taskId, targetRev) =>
           handleRollbackTask(taskId, targetRev)
         }
-        onReopenTask={(taskId) => handleReopenTask(taskId)}
+        onReopenTask={(taskId) =>
+          handleReopenTask(taskId, renderSessionGen, true)
+        }
         onStopTask={(taskId) => void handleStopTask(taskId)}
         onHandoffTask={(taskId, reviewerHandle) =>
           handleHandoffTask(taskId, reviewerHandle)
         }
         onPublishTaskToFeed={(taskId) => void handlePublishTaskToFeed(taskId)}
         onOpenPromoteTaskModal={(targetTask) => {
-          markCoachStep("savedHabit");
           setGoldenModal({ kind: "promote_task", task: targetTask });
         }}
         onOpenScheduleFromTaskModal={(targetTask) => {
-          markCoachStep("savedHabit");
           setGoldenModal({ kind: "schedule_task", task: targetTask });
         }}
         onTestBot={(handle) => platformApi.testBot(handle)}
         availableBots={availableBots}
         onUpdateMyGatekeeper={handleUpdateMyGatekeeper}
         onInquireProfile={handleInquireProfile}
-        onOpenVillagerCustomizer={(botHandle) => {
-          void refreshCampOverview();
-          setCustomizerBotHandle(botHandle);
-        }}
         onVisitHostCamp={handleVisitHostCamp}
         onOpenStudioSharePoster={
           me ? () => handleOpenStudioSharePoster(null) : undefined
@@ -6811,27 +7067,49 @@ export function App() {
             : null
         }
         onPreviewTaskVariant={handlePreviewTaskVariant}
-      />
-
-      {/* Cozy Camp Villager Customizer Workshop Modal */}
-      <VillagerCustomizerModal
-        open={customizerBotHandle !== null}
-        initialBotHandle={customizerBotHandle}
-        villagers={campOverview?.villagers ?? []}
-        catalog={campOverview?.catalog ?? null}
-        onClose={() => setCustomizerBotHandle(null)}
-        onSaved={(handle, villager) => {
-          void Promise.all([refreshCampOverview(), refreshProfiles()]);
-          if (drawer.kind === "profile" && drawer.handle === handle) {
-            void platformApi
-              .getProfile(handle)
-              .then((detail) => setProfileDetail(detail))
-              .catch(() => undefined);
+        clientAcceptanceRefreshNonce={clientAcceptanceRefreshNonce}
+        onTaskRecompiled={(updatedTask, originOwnerHandle) => {
+          const activeHandle = meRef.current?.handle ?? null;
+          if (
+            originOwnerHandle !== undefined &&
+            originOwnerHandle !== activeHandle
+          ) {
+            return;
           }
-          showToast(
-            `已保存专家形象配置 · ${formatSpecialistArchetypeLabel(villager)}`,
+          if (
+            updatedTask.authority_owner_handle &&
+            activeHandle &&
+            updatedTask.authority_owner_handle.toLowerCase() !==
+              activeHandle.toLowerCase()
+          ) {
+            return;
+          }
+          workspaceReqSeqRef.current += 1;
+          setWorkspaceTasks((prev) =>
+            prev.some((t) => t.task_id === updatedTask.task_id)
+              ? prev.map((t) =>
+                  t.task_id === updatedTask.task_id ? updatedTask : t,
+                )
+              : [updatedTask, ...prev],
           );
+          setClientAcceptanceRefreshNonce((n) => n + 1);
+          const opGen = sessionGenerationRef.current;
+          void Promise.all([
+            refreshWorkspace(opGen),
+            refreshCommercialRoi(opGen),
+          ]).catch(() => undefined);
         }}
+        onCommercialRulesChanged={() => {
+          markCoachStep("savedHabit");
+          const opGen = sessionGenerationRef.current;
+          void Promise.all([
+            refreshCliMemoryOverview(opGen),
+            refreshCommercialRoi(opGen),
+          ]).catch(() => undefined);
+        }}
+        a2aRefreshNonce={a2aRefreshNonce}
+        onA2AChanged={() => setA2aRefreshNonce((n) => n + 1)}
+        onNotifyToast={(msg) => showToast(msg)}
       />
 
       {/* Modals */}
@@ -6840,49 +7118,65 @@ export function App() {
         me={me}
         profiles={profiles}
         threads={threads}
-        onClose={() =>
-          setModal((prev) =>
-            me === null &&
-            (prev.kind === "register" || prev.kind === "password_login")
-              ? { kind: "register" }
-              : { kind: "none" },
-          )
-        }
+        onClose={() => setModal((prev) => {
+          // A submit handler can finish after the session or modal has changed.
+          if (prev !== modal) return prev;
+          if (!meRef.current && (prev.kind === "register" || prev.kind === "password_login")) {
+            return { kind: "register" };
+          }
+          return { kind: "none" };
+        })}
         onRegister={handleRegisterAccount}
         onPasswordLogin={handlePasswordLogin}
         onStartDirectChat={handleStartDirectChat}
         onCreateGroup={async (params) => {
+          const opGen = sessionGenerationRef.current;
           const res = await platformApi.createGroupThread(params);
-          await refreshThreads();
-          setSection("im");
-          openThreadInChat(res.thread.thread_id);
-          setMobileImView("chat");
-          await refreshMessages(res.thread.thread_id);
+          if (sessionGenerationRef.current !== opGen) return;
+          await refreshThreads(opGen);
+          if (sessionGenerationRef.current !== opGen) return;
+          handleSelectThread(res.thread.thread_id);
+          await refreshMessages(res.thread.thread_id, opGen);
+          if (sessionGenerationRef.current !== opGen) return;
           showToast(`👥 已创建人机协作群「${res.thread.title}」`);
         }}
         onCreateChannel={async (params) => {
+          const opGen = sessionGenerationRef.current;
           const res = await platformApi.createChannelThread(params);
-          await refreshThreads();
-          setSection("im");
-          openThreadInChat(res.thread.thread_id);
-          setMobileImView("chat");
+          if (sessionGenerationRef.current !== opGen) return;
+          await refreshThreads(opGen);
+          if (sessionGenerationRef.current !== opGen) return;
+          handleSelectThread(res.thread.thread_id);
           showToast(`📢 已创建公开频道「${res.thread.title}」`);
         }}
         onInviteMembers={async (threadId, handles) => {
+          const opGen = sessionGenerationRef.current;
           await platformApi.addMembers(threadId, handles);
-          await Promise.all([refreshThreads(), refreshMessages(threadId)]);
+          if (sessionGenerationRef.current !== opGen) return;
+          await Promise.all([
+            refreshThreads(opGen),
+            refreshMessages(threadId, opGen),
+          ]);
+          if (sessionGenerationRef.current !== opGen) return;
           showToast(`已邀请 ${handles.map((h) => `@${h}`).join("、")} 加入群聊`);
         }}
         onForwardPost={async ({ postId, threadId, commentBody }) => {
+          const opGen = sessionGenerationRef.current;
           const res = await platformApi.forwardPost(postId, {
             thread_id: threadId,
             comment_body: commentBody,
           });
-          await Promise.all([refreshThreads(), refreshFeed()]);
-          setSection("im");
-          openThreadInChat(res.thread_id);
-          setMobileImView("chat");
-          await refreshMessages(res.thread_id);
+          if (sessionGenerationRef.current !== opGen) return;
+          await Promise.all([
+            refreshThreads(opGen),
+            refreshFeed(undefined, undefined, undefined, {
+              expectedGen: opGen,
+            }),
+          ]);
+          if (sessionGenerationRef.current !== opGen) return;
+          handleSelectThread(res.thread_id);
+          await refreshMessages(res.thread_id, opGen);
+          if (sessionGenerationRef.current !== opGen) return;
           showToast("↗ 已转发至聊天，正在跳转实时查看回复！");
         }}
         onSaveProjectDir={handleSaveProjectDir}
@@ -6908,7 +7202,7 @@ export function App() {
         open={
           !isUnauthenticated &&
           (manualFirstRunOpen ||
-            (firstRunOpen &&
+            (firstRunOpen && section === "im" && imHomeMode &&
               onboardingState !== null &&
               !onboardingState.is_all_completed))
         }
@@ -6925,10 +7219,24 @@ export function App() {
         cliMemoryPendingCount={cliMemoryBadgeCount}
         cliMemoryPulseActive={cliMemoryPulseActive}
         onOpenCliMemoryHub={() => handleOpenCliMemoryHub("intents")}
+        onOpenIntakeSetup={() => {
+          markFirstRunDone();
+          setManualFirstRunOpen(false);
+          setFirstRunOpen(false);
+          handleOpenIntakeModal("link_setup");
+        }}
+        onOpenInquiryTriage={() => {
+          markFirstRunDone();
+          setManualFirstRunOpen(false);
+          setFirstRunOpen(false);
+          handleOpenIntakeModal("paste_triage");
+        }}
       />
 
       {/* 我的小本本 · 记事贴与定时提醒 (MEMORY.md) */}
       <CliMemoryHubModal
+        key={`${apiBaseUrl}:${me?.actor_id ?? me?.handle ?? "anon"}`}
+        ownerScopeKey={`${apiBaseUrl}:${me?.actor_id ?? me?.handle ?? "anon"}`}
         open={cliMemoryModalOpen}
         initialTab={cliMemoryModalTab}
         overview={cliMemoryOverview}
@@ -6945,6 +7253,14 @@ export function App() {
           setCliMemoryModalOpen(false);
           openSetupWizardFresh();
         }}
+        onCommercialRulesChanged={async () => {
+          markCoachStep("savedHabit");
+          const opGen = sessionGenerationRef.current;
+          await Promise.all([
+            refreshCliMemoryOverview(opGen),
+            refreshCommercialRoi(opGen),
+          ]);
+        }}
         onToast={(msg) => showToast(msg)}
       />
 
@@ -6957,7 +7273,7 @@ export function App() {
         onClose={() => setSetupWizardOpen(false)}
         onSkipToReadingAndChat={() => {
           setSetupWizardOpen(false);
-          if (section === "directory" || section === "camp") {
+          if (section === "directory") {
             setSection("im");
           }
           showToast(
@@ -6983,10 +7299,10 @@ export function App() {
         onClose={() => setGoldenModal({ kind: "none" })}
         onTaskPromoted={async (res, mode) => {
           setGoldenModal({ kind: "none" });
+          markCoachStep("savedHabit");
           await Promise.all([
             refreshProfiles(),
             refreshOnboarding(),
-            refreshCampOverview(),
           ]);
           showToast(
             res.summary_zh ||
@@ -7002,6 +7318,7 @@ export function App() {
           }
         }}
         onScheduleActivated={async (schedule) => {
+          markCoachStep("savedHabit");
           await refreshWorkspace();
           showToast(`⏰ 定时任务「${schedule.title}」已正式开启！`);
         }}
@@ -7042,7 +7359,6 @@ export function App() {
             refreshFeed(),
             refreshCircles(),
             refreshWorkspace(),
-            refreshCampOverview(),
           ]);
         }}
         onDirectServerChange={handleDirectServerChange}
@@ -7054,11 +7370,62 @@ export function App() {
         hostActor={studioSharePosterPost ? studioSharePosterPost.author : me}
         guardianVillager={studioPosterGuardian.villager}
         guardianName={studioPosterGuardian.name}
+        intakePublicPath={intakeOverview?.active_link?.public_path ?? null}
         onClose={() => {
           setStudioSharePosterOpen(false);
           setStudioSharePosterPost(null);
         }}
         onToast={(msg) => showToast(msg)}
+      />
+
+      <IntakeGatekeeperModal
+        open={intakeModalState.open}
+        initialTab={intakeModalState.tab}
+        initialSessionId={intakeModalState.initialSessionId ?? null}
+        localCliReady={
+          runnerOnlineNow &&
+          localRuntimesNow.some(
+            (r) =>
+              r.state === "available" &&
+              r.authenticated &&
+              r.model_ready !== false,
+          )
+        }
+        me={me}
+        overview={intakeOverview}
+        onClose={() =>
+          setIntakeModalState((prev) => ({
+            ...prev,
+            open: false,
+            initialSessionId: null,
+          }))
+        }
+        onPublishedOverflowPost={() => {
+          handleOverflowLeadPublished();
+        }}
+        onSavedLink={() => {
+          const opGen = sessionGenerationRef.current;
+          void Promise.all([
+            refreshIntakeOverview(opGen),
+            refreshCommercialRoi(opGen),
+            platformApi.getMe().then((res) => {
+              if (sessionGenerationRef.current !== opGen) return;
+              meRef.current = res.actor;
+              setMe(res.actor);
+            }),
+          ]).catch(() => undefined);
+          if (sessionGenerationRef.current === opGen) {
+            showToast("🔗 免登录 AI 门神接待外链已生效，可直接复制发给微信或邮件客户");
+          }
+        }}
+        onEvaluatedSession={() => {
+          const opGen = sessionGenerationRef.current;
+          void Promise.all([
+            refreshIntakeOverview(opGen),
+            refreshCommercialRoi(opGen),
+          ]).catch(() => undefined);
+        }}
+        onDraftProposal={handleDraftCommercialProposal}
       />
 
       {toast ? (
@@ -7100,7 +7467,5 @@ export function App() {
         </div>
       ) : null}
     </div>
-    </StudioTasksContext.Provider>
-    </StudioViewerHandleContext.Provider>
   );
 }

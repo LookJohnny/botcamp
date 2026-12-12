@@ -79,8 +79,9 @@ describe("BotCamp v1.1 Step C2 (TASK-V11-STEP2): Cozy Camp Village Animal-Crossi
       path.join(componentsRoot, "GlobalRail.tsx"),
       "utf8",
     );
-    expect(globalRail).toContain('data-testid="rail-camp"');
-    expect(globalRail).toContain("<span>工作室</span>");
+    expect(globalRail).toContain('data-testid="rail-plaza"');
+    expect(globalRail).not.toContain('data-testid="rail-camp"');
+    expect(globalRail).not.toContain("<span>工作室</span>");
 
     const campStage = fs.readFileSync(
       path.join(componentsRoot, "OfficeStage.tsx"),
@@ -130,20 +131,20 @@ describe("BotCamp v1.1 Step C2 (TASK-V11-STEP2): Cozy Camp Village Animal-Crossi
       path.join(componentsRoot, "ImStage.tsx"),
       "utf8",
     );
-    expect(imStage).toContain('data-testid="toggle-camp-pip-btn"');
-    expect(imStage).toContain("CampMiniPiP");
+    expect(imStage).not.toContain('data-testid="toggle-camp-pip-btn"');
+    expect(imStage).not.toContain("CampMiniPiP");
 
     const workspaceStage = fs.readFileSync(
       path.join(componentsRoot, "WorkspaceStage.tsx"),
       "utf8",
     );
-    expect(workspaceStage).toContain('data-testid="toggle-camp-pip-btn"');
-    expect(workspaceStage).toContain("CampMiniPiP");
+    expect(workspaceStage).not.toContain('data-testid="toggle-camp-pip-btn"');
+    expect(workspaceStage).not.toContain("CampMiniPiP");
 
     const appSource = fs.readFileSync(path.join(clientRoot, "App.tsx"), "utf8");
     expect(appSource).toContain('"camp.updated"');
-    expect(appSource).toContain("OfficeStage");
-    expect(appSource).toContain("VillagerCustomizerModal");
+    expect(appSource).not.toContain("OfficeStage");
+    expect(appSource).not.toContain("VillagerCustomizerModal");
 
     const stylesSource = fs.readFileSync(
       path.join(clientRoot, "styles.css"),
@@ -173,15 +174,18 @@ describe("BotCamp v1.1 Step C2 (TASK-V11-STEP2): Cozy Camp Village Animal-Crossi
     const combinedJs = jsAssets
       .map((name) => fs.readFileSync(path.join(assetsDir, name), "utf8"))
       .join("\n");
-    for (const marker of [
+    for (const keptMarker of ["rail-plaza", "adopt-villager-prompt-input"]) {
+      expect(combinedJs).toContain(keptMarker);
+    }
+    for (const removedGameMarker of [
       "rail-camp",
       "office-canvas",
       "villager-customizer-modal",
       "camp-mini-pip",
       "office-review-panel",
-      "adopt-villager-prompt-input",
     ]) {
-      expect(combinedJs).toContain(marker);
+      expect(combinedJs).not.toContain(removedGameMarker);
     }
+    expect(jsAssets.some((name) => name.includes("vendor-three"))).toBe(false);
   });
 });

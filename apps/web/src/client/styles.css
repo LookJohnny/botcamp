@@ -16525,3 +16525,18 @@ button {
     max-width: 150px;
   }
 }
+
+/* Private project threads and joint results. No global profile lookup is required. */
+.bc-project-links { margin: 12px 8px; color: var(--text-primary); }
+.bc-project-links h3 { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin: 0 6px 6px; }
+.bc-project-links button {
+  border: 0; background: transparent; color: inherit; cursor: pointer; border-radius: 8px;
+  display: grid; grid-template-columns: 18px minmax(0,1fr) 16px; text-align: left;
+  align-items: center; gap: 8px; padding: 8px; width: 100%;
+}
+.bc-project-links button:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
+.bc-project-links strong, .bc-project-links small {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bc-project-links strong { font-weight: 550; font-size: 13px; }
+.bc-project-links small { color: var(--text-secondary); font-size: 12px; margin-top: 3px; }

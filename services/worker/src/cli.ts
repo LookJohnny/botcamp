@@ -1,5 +1,4 @@
-import path from "node:path";
-import { pathToFileURL } from "node:url";
+import fs from "node:fs";
 import { StagingLifecycleGcWorker } from "./index.js";
 
 const DEFAULT_SWEEP_INTERVAL_MS = 15_000;
@@ -120,9 +119,11 @@ function main(): void {
   }
 }
 
-const invokedEntry = process.argv[1]
-  ? pathToFileURL(path.resolve(process.argv[1])).href
-  : "";
-if (invokedEntry === import.meta.url) {
+// macOS may launch through /var or /tmp while Node resolves the module under /private.
+// Early Node 24 releases need the real-path fallback.
+const isMain = import.meta.main ?? (
+  process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename
+);
+if (isMain) {
   main();
 }

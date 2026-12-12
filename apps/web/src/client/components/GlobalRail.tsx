@@ -1,6 +1,5 @@
 import {
   Bot,
-  Boxes,
   BrainCircuit,
   Check,
   Clock,
@@ -40,7 +39,6 @@ export interface GlobalRailProps {
   readonly totalUnreadCount: number;
   readonly pendingDecisionCount: number;
   readonly matchedScreeningCount?: number;
-  readonly campUncollectedCount?: number;
   readonly onboardingCompletedCount?: number;
   readonly onboardingAllCompleted?: boolean;
   readonly onOpenGuide: () => void;
@@ -79,7 +77,6 @@ export function GlobalRail({
   totalUnreadCount,
   pendingDecisionCount,
   matchedScreeningCount = 0,
-  campUncollectedCount = 0,
   onboardingCompletedCount = 0,
   onboardingAllCompleted = false,
   onOpenGuide,
@@ -189,7 +186,7 @@ export function GlobalRail({
           data-testid="rail-plaza"
           aria-label="广场"
           onClick={() => onSelectSection("plaza")}
-          title="发现广场：合作需求、精选模板与经验分享"
+          title="发现合作机会，查看邀请和进行中的项目"
         >
           <Compass size={18} strokeWidth={1.65} />
           <span>广场</span>
@@ -201,7 +198,7 @@ export function GlobalRail({
           data-testid="rail-workspace"
           aria-label="待办"
           onClick={() => onSelectSection("workspace")}
-          title="对接中心：查看需要你处理的事项与人选"
+          title="查看待处理的合作邀请、咨询与交付"
         >
           <Inbox size={18} strokeWidth={1.65} />
           <span>待办</span>
@@ -211,25 +208,6 @@ export function GlobalRail({
             </span>
           ) : null}
         </button>
-
-        {!minimalistMode ? (
-          <button
-            type="button"
-            className={`bc-rail-btn bc-rail-camp-btn ${section === "camp" ? "active" : ""}`}
-            data-testid="rail-camp"
-            aria-label="工作室"
-            onClick={() => onSelectSection("camp")}
-            title="工作室：把任务交给你的助手团队，审阅并归档成果"
-          >
-            <Boxes size={18} strokeWidth={1.65} />
-            <span>工作室</span>
-            {campUncollectedCount > 0 ? (
-              <span className="bc-rail-badge camp" aria-hidden="true">
-                {String(campUncollectedCount)}
-              </span>
-            ) : null}
-          </button>
-        ) : null}
       </nav>
 
       <div className="bc-rail-spacer" />
@@ -340,303 +318,312 @@ export function GlobalRail({
             </div>
 
             <div className="bc-rail-settings-list">
-              {onOpenSetupWizard ? (
-                <button
-                  type="button"
-                  className="bc-rail-menu-item"
-                  data-testid="open-setup-wizard-btn"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenSetupWizard();
-                  }}
-                >
-                  <span
-                    className="bc-rail-menu-label"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-                  >
-                    <Link2 size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>连接电脑上的助手</span>
-                  </span>
-                  <span
-                    className="bc-rail-menu-pill"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+              <div className="bc-wedge-settings-group">
+                <div className="bc-wedge-settings-group-title">核心能力与助手</div>
+                {onOpenSetupWizard ? (
+                  <button
+                    type="button"
+                    className="bc-rail-menu-item"
+                    data-testid="open-setup-wizard-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenSetupWizard();
+                    }}
                   >
                     <span
-                      className={`bc-status-dot ${assistantsConnected ? "ready" : "missing"}`}
-                    />
-                    {assistantsConnected ? "已连接" : "去连接"}
-                  </span>
-                </button>
-              ) : null}
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <Link2 size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>连接电脑上的助手</span>
+                    </span>
+                    <span
+                      className="bc-rail-menu-pill"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                    >
+                      <span
+                        className={`bc-status-dot ${assistantsConnected ? "ready" : "missing"}`}
+                      />
+                      {assistantsConnected ? "已连接" : "去连接"}
+                    </span>
+                  </button>
+                ) : null}
 
-              <button
-                type="button"
-                className={`bc-rail-menu-item ${
-                  section === "directory" ? "active" : ""
-                }`}
-                data-testid="rail-directory"
-                onClick={() => {
-                  setSettingsMenuOpen(false);
-                  onSelectSection("directory");
-                }}
-              >
-                <span
-                  className="bc-rail-menu-label"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-                >
-                  <Bot size={15} strokeWidth={1.75} aria-hidden="true" />
-                  <span>助手库与创建</span>
-                </span>
-                <span className="bc-rail-menu-pill">人脉助理</span>
-              </button>
-
-              {onOpenAiEngines ? (
                 <button
                   type="button"
-                  className="bc-rail-menu-item"
-                  data-testid="rail-ai-providers-btn"
+                  className={`bc-rail-menu-item ${
+                    section === "directory" ? "active" : ""
+                  }`}
+                  data-testid="rail-directory"
                   onClick={() => {
                     setSettingsMenuOpen(false);
-                    onOpenAiEngines();
+                    onSelectSection("directory");
                   }}
                 >
                   <span
                     className="bc-rail-menu-label"
                     style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
                   >
-                    <KeyRound size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>模型服务商 (API Key)</span>
+                    <Bot size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>助手库与创建</span>
                   </span>
-                  <span className="bc-rail-menu-pill">密钥配置</span>
+                  <span className="bc-rail-menu-pill">人脉助理</span>
                 </button>
-              ) : null}
 
-              <button
-                type="button"
-                className="bc-rail-menu-item"
-                data-testid="runner-indicator"
-                title={runnerTooltip}
-                onClick={() => {
-                  setSettingsMenuOpen(false);
-                  onOpenRunnerControl();
-                }}
-              >
-                <span
-                  className="bc-rail-menu-label"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-                >
-                  <Laptop size={15} strokeWidth={1.75} aria-hidden="true" />
-                  <span>本机设备运行状态</span>
-                </span>
-                <span
-                  className="bc-rail-menu-pill"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                {onOpenCliMemoryHub ? (
+                  <button
+                    type="button"
+                    className="bc-rail-menu-item"
+                    data-testid="open-cli-memory-menu-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenCliMemoryHub();
+                    }}
+                  >
+                    <span
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <BrainCircuit size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>我的小本本 · 记事贴</span>
+                    </span>
+                    <span className="bc-rail-menu-pill">
+                      {cliMemoryBadgeCount > 0
+                        ? `${String(cliMemoryBadgeCount)} 张待定`
+                        : "MEMORY.md"}
+                    </span>
+                  </button>
+                ) : null}
+
+                {onOpenSchedulesManager ? (
+                  <button
+                    type="button"
+                    className="bc-rail-menu-item"
+                    data-testid="open-schedules-manager-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenSchedulesManager();
+                    }}
+                  >
+                    <span
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <Clock size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>定时任务管理</span>
+                    </span>
+                    <span className="bc-rail-menu-pill">试跑/暂停</span>
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="bc-wedge-settings-group">
+                <div className="bc-wedge-settings-group-title">界面与上手引导</div>
+                <button
+                  type="button"
+                  className="bc-rail-menu-item"
+                  data-testid="theme-toggle"
+                  onClick={() => {
+                    onToggleTheme();
+                  }}
                 >
                   <span
-                    className={`bc-status-dot ${
-                      runnerPaused ? "warn" : runnerOnline ? "ready" : "missing"
-                    }`}
-                  />
-                  {runnerPaused ? "已暂停" : runnerOnline ? "在线" : "离线"}
-                </span>
-              </button>
+                    className="bc-rail-menu-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  >
+                    {theme === "daylight" ? (
+                      <Sun size={15} strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                      <Moon size={15} strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                    <span>外观</span>
+                  </span>
+                  <span className="bc-rail-menu-pill">
+                    {theme === "daylight" ? "亮色" : "深色"}
+                  </span>
+                </button>
 
-              <button
-                type="button"
-                className="bc-rail-menu-item"
-                data-testid="theme-toggle"
-                onClick={() => {
-                  onToggleTheme();
-                }}
-              >
-                <span
-                  className="bc-rail-menu-label"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                {onToggleMinimalistMode ? (
+                  <button
+                    type="button"
+                    className={`bc-rail-menu-item ${minimalistMode ? "active" : ""}`}
+                    data-testid="toggle-minimalist-mode-btn"
+                    aria-pressed={minimalistMode}
+                    onClick={() => {
+                      onToggleMinimalistMode();
+                    }}
+                  >
+                    <span
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <Minimize2 size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>简洁专注模式</span>
+                    </span>
+                    <span
+                      className="bc-rail-menu-pill"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                    >
+                      <span
+                        className={`bc-status-dot ${minimalistMode ? "ready" : "missing"}`}
+                      />
+                      {minimalistMode
+                        ? "已开启"
+                        : reducedMotionHint
+                          ? "推荐开启"
+                          : "关闭"}
+                    </span>
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  className="bc-rail-menu-item"
+                  data-testid="open-guide-btn"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenGuide();
+                  }}
                 >
-                  {theme === "daylight" ? (
-                    <Sun size={15} strokeWidth={1.75} aria-hidden="true" />
+                  <span
+                    className="bc-rail-menu-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  >
+                    <Compass size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>新手引导 · 3 步上手</span>
+                  </span>
+                  {!onboardingAllCompleted ? (
+                    <span className="bc-rail-menu-pill">
+                      {String(onboardingCompletedCount)}/3
+                    </span>
                   ) : (
-                    <Moon size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span className="bc-rail-menu-pill">已上手</span>
                   )}
-                  <span>外观</span>
-                </span>
-                <span className="bc-rail-menu-pill">
-                  {theme === "daylight" ? "亮色" : "深色"}
-                </span>
-              </button>
+                </button>
+              </div>
 
-              {onToggleMinimalistMode ? (
+              <div className="bc-wedge-settings-group">
+                <div className="bc-wedge-settings-group-title">连接诊断与账户安全</div>
                 <button
                   type="button"
-                  className={`bc-rail-menu-item ${minimalistMode ? "active" : ""}`}
-                  data-testid="toggle-minimalist-mode-btn"
-                  aria-pressed={minimalistMode}
+                  className="bc-rail-menu-item"
+                  data-testid="runner-indicator"
+                  title={runnerTooltip}
                   onClick={() => {
-                    onToggleMinimalistMode();
+                    setSettingsMenuOpen(false);
+                    onOpenRunnerControl();
                   }}
                 >
                   <span
                     className="bc-rail-menu-label"
                     style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
                   >
-                    <Minimize2 size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>简洁专注模式</span>
+                    <Laptop size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>本机设备运行状态</span>
                   </span>
                   <span
                     className="bc-rail-menu-pill"
                     style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
                   >
                     <span
-                      className={`bc-status-dot ${minimalistMode ? "ready" : "missing"}`}
+                      className={`bc-status-dot ${
+                        runnerPaused ? "warn" : runnerOnline ? "ready" : "missing"
+                      }`}
                     />
-                    {minimalistMode
-                      ? "已开启"
-                      : reducedMotionHint
-                        ? "推荐开启"
-                        : "关闭"}
+                    {runnerPaused ? "已暂停" : runnerOnline ? "在线" : "离线"}
                   </span>
                 </button>
-              ) : null}
 
-              <button
-                type="button"
-                className="bc-rail-menu-item"
-                data-testid="open-guide-btn"
-                onClick={() => {
-                  setSettingsMenuOpen(false);
-                  onOpenGuide();
-                }}
-              >
-                <span
-                  className="bc-rail-menu-label"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-                >
-                  <Compass size={15} strokeWidth={1.75} aria-hidden="true" />
-                  <span>新手引导 · 3 步上手</span>
-                </span>
-                {!onboardingAllCompleted ? (
-                  <span className="bc-rail-menu-pill">
-                    {String(onboardingCompletedCount)}/3
-                  </span>
-                ) : (
-                  <span className="bc-rail-menu-pill">已上手</span>
-                )}
-              </button>
-
-              {onOpenCloudSync ? (
-                <button
-                  type="button"
-                  className="bc-rail-menu-item"
-                  data-testid="open-cloud-sync-btn"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenCloudSync();
-                  }}
-                >
-                  <span
-                    className="bc-rail-menu-label"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-                  >
-                    <Cloud size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>云端同步与服务器</span>
-                  </span>
-                  <span
-                    className="bc-rail-menu-pill"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                {onOpenAiEngines ? (
+                  <button
+                    type="button"
+                    className="bc-rail-menu-item"
+                    data-testid="rail-ai-providers-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenAiEngines();
+                    }}
                   >
                     <span
-                      className={`bc-status-dot ${cloudSyncConnected ? "ready" : "missing"}`}
-                    />
-                    {cloudSyncConnected ? "已连接云端同步" : "本机独立模式"}
-                  </span>
-                </button>
-              ) : null}
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <KeyRound size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>模型服务商 (API Key)</span>
+                    </span>
+                    <span className="bc-rail-menu-pill">密钥配置</span>
+                  </button>
+                ) : null}
 
-              {onOpenCliMemoryHub ? (
-                <button
-                  type="button"
-                  className="bc-rail-menu-item"
-                  data-testid="open-cli-memory-menu-btn"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenCliMemoryHub();
-                  }}
-                >
-                  <span
-                    className="bc-rail-menu-label"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                {onOpenCloudSync ? (
+                  <button
+                    type="button"
+                    className="bc-rail-menu-item"
+                    data-testid="open-cloud-sync-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenCloudSync();
+                    }}
                   >
-                    <BrainCircuit size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>我的小本本 · 记事贴</span>
-                  </span>
-                  <span className="bc-rail-menu-pill">
-                    {cliMemoryBadgeCount > 0
-                      ? `${String(cliMemoryBadgeCount)} 张待定`
-                      : "MEMORY.md"}
-                  </span>
-                </button>
-              ) : null}
+                    <span
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <Cloud size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>云端同步与服务器</span>
+                    </span>
+                    <span
+                      className="bc-rail-menu-pill"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                    >
+                      <span
+                        className={`bc-status-dot ${cloudSyncConnected ? "ready" : "missing"}`}
+                      />
+                      {cloudSyncConnected ? "已连接云端同步" : "本机独立模式"}
+                    </span>
+                  </button>
+                ) : null}
 
-              {onOpenSchedulesManager ? (
-                <button
-                  type="button"
-                  className="bc-rail-menu-item"
-                  data-testid="open-schedules-manager-btn"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenSchedulesManager();
-                  }}
-                >
-                  <span
-                    className="bc-rail-menu-label"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                {onOpenGovernanceExport ? (
+                  <button
+                    type="button"
+                    className="bc-rail-menu-item"
+                    data-testid="open-governance-export-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenGovernanceExport();
+                    }}
                   >
-                    <Clock size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>定时任务管理</span>
-                  </span>
-                  <span className="bc-rail-menu-pill">试跑/暂停</span>
-                </button>
-              ) : null}
+                    <span
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <Download size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>套餐配额与导出数据</span>
+                    </span>
+                  </button>
+                ) : null}
 
-              {onOpenGovernanceExport ? (
-                <button
-                  type="button"
-                  className="bc-rail-menu-item"
-                  data-testid="open-governance-export-btn"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenGovernanceExport();
-                  }}
-                >
-                  <span
-                    className="bc-rail-menu-label"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                {onOpenAccountSecurity && me ? (
+                  <button
+                    type="button"
+                    className="bc-rail-menu-item"
+                    data-testid="open-account-security-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenAccountSecurity();
+                    }}
                   >
-                    <Download size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>套餐配额与导出数据</span>
-                  </span>
-                </button>
-              ) : null}
-
-              {onOpenAccountSecurity && me ? (
-                <button
-                  type="button"
-                  className="bc-rail-menu-item"
-                  data-testid="open-account-security-btn"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenAccountSecurity();
-                  }}
-                >
-                  <span
-                    className="bc-rail-menu-label"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-                  >
-                    <Lock size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>账号安全（改密 / 退出设备）</span>
-                  </span>
-                </button>
-              ) : null}
+                    <span
+                      className="bc-rail-menu-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                    >
+                      <Lock size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>账号安全（改密 / 退出设备）</span>
+                    </span>
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
         </>

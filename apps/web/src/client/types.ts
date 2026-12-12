@@ -7,6 +7,76 @@ import {
   resolveOarRuntimeCatalogEntry,
   type OarRuntimeCatalogEntry,
   type OarRuntimeFamily,
+  type IndustryTemplateKind,
+  type CommercialPricingMode,
+  type WbsProbeStatus,
+  type HostReferenceAssetSummary,
+  type UpsertHostReferenceAssetInput,
+  type CommercialWbsModuleIR,
+  type CommercialTechnicalRiskIR,
+  type CommercialHostOnlyPricingIntel,
+  type CommercialProposalDomainIR,
+  type HostCapabilityFingerprint,
+  type CommercialProposalTierOption,
+  type CommercialProposalAddonOption,
+  type CommercialChangeOrderReasonKind,
+  type CommercialChangeOrderSettlementPolicy,
+  type CommercialChangeOrderStatus,
+  type CommercialChangeOrderDeltaItem,
+  type CommercialChangeOrderView,
+  type CreateCommercialChangeOrderInput,
+  type SubmitChangeOrderDecisionInput,
+  type DealMilestoneDeliveryStatus,
+  type DealMilestonePaymentStatus,
+  type DealMilestonePaymentChannel,
+  type CommercialDealMilestoneView,
+  type UpdateOwnerDealMilestoneInput,
+  type SubmitPublicDealMilestoneActionInput,
+  type EscrowUnlockPolicy,
+  type CommercialEscrowAssetView,
+  type UploadTaskEscrowAssetInput,
+  type VerifiedCommercialProofView,
+  type OverflowLeadMetaView,
+  type PublishOverflowLeadInput,
+  type A2AMoney,
+  type A2ANegotiationSessionState,
+  type A2ANegotiationStopReason,
+  type A2ANegotiationTurnKind,
+  type A2ANegotiationStructuredOffer,
+  type A2ANegotiationTurnView,
+  type A2AOwnerConclusionCardView,
+  type A2ANegotiationSessionView,
+  type StartA2ANegotiationInput,
+  type DecideA2AConclusionCardInput,
+  type A2AAgentSkill,
+  type A2AAgentCard,
+  type A2AWireTaskState,
+  type A2ATaskView,
+  type A2ATaskEventView,
+  type A2ADirectorySearchParams,
+  type ReverseMcpToolName,
+  type ReverseMcpToolCallInput,
+  type ReverseMcpToolCallResult,
+  type A2AHandoffScope,
+  type A2APolicyDecisionKind,
+  type A2APolicyDecisionView,
+  type A2AHandoffProposalView,
+  type SubmitHandoffProposalInput,
+  type DecideHandoffProposalInput,
+  type A2ADagNodeState,
+  type A2ADagJoinMode,
+  type A2ADagNodeAttemptView,
+  type A2ADagNodeView,
+  type A2ADagRunView,
+  type CreateA2ADagRunInput,
+  type A2ATraceSpanView,
+  type A2AAgentPassportClaims,
+  type A2AOboDelegationClaims,
+  type IssueA2APassportResponse,
+  type A2ACallerChargeAuthView,
+  type A2AMilestoneEvidenceView,
+  type A2ASettlementReceiptView,
+  type A2AEscrowChallengeView,
 } from "@botcamp/contracts";
 
 export {
@@ -18,6 +88,76 @@ export {
   resolveOarRuntimeCatalogEntry,
   type OarRuntimeCatalogEntry,
   type OarRuntimeFamily,
+  type IndustryTemplateKind,
+  type CommercialPricingMode,
+  type WbsProbeStatus,
+  type HostReferenceAssetSummary,
+  type UpsertHostReferenceAssetInput,
+  type CommercialWbsModuleIR,
+  type CommercialTechnicalRiskIR,
+  type CommercialHostOnlyPricingIntel,
+  type CommercialProposalDomainIR,
+  type HostCapabilityFingerprint,
+  type CommercialProposalTierOption,
+  type CommercialProposalAddonOption,
+  type CommercialChangeOrderReasonKind,
+  type CommercialChangeOrderSettlementPolicy,
+  type CommercialChangeOrderStatus,
+  type CommercialChangeOrderDeltaItem,
+  type CommercialChangeOrderView,
+  type CreateCommercialChangeOrderInput,
+  type SubmitChangeOrderDecisionInput,
+  type DealMilestoneDeliveryStatus,
+  type DealMilestonePaymentStatus,
+  type DealMilestonePaymentChannel,
+  type CommercialDealMilestoneView,
+  type UpdateOwnerDealMilestoneInput,
+  type SubmitPublicDealMilestoneActionInput,
+  type EscrowUnlockPolicy,
+  type CommercialEscrowAssetView,
+  type UploadTaskEscrowAssetInput,
+  type VerifiedCommercialProofView,
+  type OverflowLeadMetaView,
+  type PublishOverflowLeadInput,
+  type A2AMoney,
+  type A2ANegotiationSessionState,
+  type A2ANegotiationStopReason,
+  type A2ANegotiationTurnKind,
+  type A2ANegotiationStructuredOffer,
+  type A2ANegotiationTurnView,
+  type A2AOwnerConclusionCardView,
+  type A2ANegotiationSessionView,
+  type StartA2ANegotiationInput,
+  type DecideA2AConclusionCardInput,
+  type A2AAgentSkill,
+  type A2AAgentCard,
+  type A2AWireTaskState,
+  type A2ATaskView,
+  type A2ATaskEventView,
+  type A2ADirectorySearchParams,
+  type ReverseMcpToolName,
+  type ReverseMcpToolCallInput,
+  type ReverseMcpToolCallResult,
+  type A2AHandoffScope,
+  type A2APolicyDecisionKind,
+  type A2APolicyDecisionView,
+  type A2AHandoffProposalView,
+  type SubmitHandoffProposalInput,
+  type DecideHandoffProposalInput,
+  type A2ADagNodeState,
+  type A2ADagJoinMode,
+  type A2ADagNodeAttemptView,
+  type A2ADagNodeView,
+  type A2ADagRunView,
+  type CreateA2ADagRunInput,
+  type A2ATraceSpanView,
+  type A2AAgentPassportClaims,
+  type A2AOboDelegationClaims,
+  type IssueA2APassportResponse,
+  type A2ACallerChargeAuthView,
+  type A2AMilestoneEvidenceView,
+  type A2ASettlementReceiptView,
+  type A2AEscrowChallengeView,
 };
 
 export type ActorKind = "human" | "bot";
@@ -199,6 +339,7 @@ export interface SocialProfileDetail extends ProfileListItem {
   readonly gatekeeper?: ActorGatekeeperView | null;
   readonly recent_posts: readonly SocialPostView[];
   readonly bot_runtime_status: BotRuntimeStatus | null;
+  readonly verified_commercial_proof?: VerifiedCommercialProofView | null;
 }
 
 export interface ThreadMemberView extends ActorView {
@@ -263,6 +404,8 @@ export interface ScreeningSessionView {
   readonly applicant_summary: string;
   readonly reason_summary: string;
   readonly qa_highlights: readonly string[];
+  readonly scorecard?: LeadQualificationScorecard | null;
+  readonly linked_proposal_task_id?: string | null;
   readonly handed_off_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -656,6 +799,8 @@ export interface SocialPostView {
   readonly is_following_author: boolean;
   readonly recent_comments: readonly SocialCommentView[];
   readonly edited_at?: string | null;
+  readonly author_commercial_proof?: VerifiedCommercialProofView | null;
+  readonly overflow_lead_meta?: OverflowLeadMetaView | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -1823,6 +1968,9 @@ export interface CliMemoryOverviewResponse {
   readonly last_pulsed_at: string | null;
   readonly active_pulse_job_id: string | null;
   readonly active_pulse_status: CliMemoryActivePulseStatus;
+  readonly active_pulse_cli_family?: string | null;
+  readonly active_pulse_started_at?: string | null;
+  readonly active_pulse_error?: string | null;
   readonly connected_clis: readonly CliConnectedRuntimeBotView[];
   readonly pulse_schedule: CliMemoryPulseScheduleView;
   readonly intents: readonly CliDiscoveredIntentView[];
@@ -1891,4 +2039,592 @@ export interface CliIntentScheduleInput {
 export interface CliBatchIntentScheduleInput extends CliIntentScheduleInput {
   readonly intent_ids?: readonly string[];
   readonly kind_filter?: CliIntentKind | "all";
+}
+
+// ─── Commercial True-Demand Wedge: Public AI Gatekeeper, Scorecard & ROI ───
+
+export type CriterionVerificationState =
+  | "confirmed"
+  | "inferred"
+  | "unknown"
+  | "contradicted";
+
+export type LeadQualificationCriterionKey =
+  | "problem_impact"
+  | "delivery_fit"
+  | "budget_fit"
+  | "authority"
+  | "timeline"
+  | "next_step";
+
+export interface LeadQualificationCriterion {
+  readonly key: LeadQualificationCriterionKey;
+  readonly label_zh: string;
+  readonly weight: number;
+  readonly state: CriterionVerificationState;
+  readonly evidence_excerpt: string;
+}
+
+export interface LeadQualificationScorecard {
+  readonly fit_score: number | null;
+  readonly completeness_pct: number;
+  readonly verified_count: number;
+  readonly total_criteria_count: number;
+  readonly hard_disqualifier: string | null;
+  readonly original_budget_text: string | null;
+  readonly fx_rate_note: string | null;
+  readonly missing_questions: readonly string[];
+  readonly criteria: readonly LeadQualificationCriterion[];
+}
+
+export type PublicIntakeLinkStatus = "active" | "paused" | "revoked";
+export type PublicIntakeGuestContactKind = "wechat" | "email" | "phone";
+export type PublicIntakePhase =
+  | "collecting"
+  | "ready_to_submit"
+  | "polite_closed"
+  | "submitted";
+
+export type PublicIntakeTrack =
+  | "consultative"
+  | "vip_fast_track"
+  | "paid_discovery";
+
+export interface PublicIntakeServiceMenuItem {
+  readonly id: string;
+  readonly title: string;
+  readonly deliverable_summary: string;
+  readonly timeline_label: string;
+  readonly budget_band_label: string;
+}
+
+export interface PublicIntakeBuyerDealBriefView {
+  readonly captured_scope: string;
+  readonly stated_budget_and_timeline: string;
+  readonly matched_service_title: string;
+  readonly recommended_next_steps: readonly string[];
+  readonly response_sla_label: string;
+}
+
+export interface PublicIntakeLinkView {
+  readonly link_id: string;
+  readonly slug: string;
+  readonly public_path: string;
+  readonly host_actor_id: string;
+  readonly source_kind: "profile" | "post";
+  readonly source_post_id: string | null;
+  readonly public_title: string;
+  readonly public_welcome: string;
+  readonly criteria_summary: string;
+  readonly questions_to_ask: string;
+  readonly reject_rules: string;
+  readonly service_menu?: readonly PublicIntakeServiceMenuItem[];
+  readonly sample_deliverable_preview?: string;
+  readonly availability_label?: string;
+  readonly response_sla_label?: string;
+  readonly quick_prompts?: readonly string[];
+  readonly referred_by_slug?: string | null;
+  readonly status: PublicIntakeLinkStatus;
+  readonly views_count: number;
+  readonly sessions_count: number;
+  readonly matched_count: number;
+  readonly shielded_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface PublicIntakeGuestLandingView {
+  readonly slug: string;
+  readonly status: PublicIntakeLinkStatus;
+  readonly host: {
+    readonly display_name: string;
+    readonly handle: string;
+    readonly role_title: string;
+    readonly avatar_emoji: string;
+    readonly avatar_hue: number;
+  };
+  readonly assistant: {
+    readonly display_name: string;
+    readonly avatar_emoji: string;
+    readonly avatar_hue: number;
+  };
+  readonly public_title: string;
+  readonly public_welcome: string;
+  readonly quick_prompts: readonly string[];
+  readonly service_menu?: readonly PublicIntakeServiceMenuItem[];
+  readonly sample_deliverable_preview?: string;
+  readonly availability_label?: string;
+  readonly response_sla_label?: string;
+  readonly source_post_summary?: string | null;
+}
+
+export interface PublicIntakeBubbleMessage {
+  readonly message_id: string;
+  readonly sender_role: "guest" | "assistant";
+  readonly sender_name: string;
+  readonly body: string;
+  readonly created_at: string;
+}
+
+export interface PublicIntakeGuestTurnResponse {
+  readonly intake_session_id: string;
+  readonly guest_token?: string;
+  readonly messages: readonly PublicIntakeBubbleMessage[];
+  readonly reply_message: PublicIntakeBubbleMessage;
+  readonly intake_phase: PublicIntakePhase;
+  readonly followup_remaining: number;
+  readonly submitted: boolean;
+}
+
+export interface PublicIntakeGuestSubmitInput {
+  readonly guest_display_name: string;
+  readonly guest_org?: string;
+  readonly contact_kind: PublicIntakeGuestContactKind;
+  readonly contact_value: string;
+  readonly final_note?: string;
+  readonly intake_track?: PublicIntakeTrack;
+  readonly preferred_contact_window?: string;
+  readonly budget_status_note?: string;
+  readonly allow_peer_overflow_referral?: boolean;
+}
+
+export interface PublicIntakeGuestSubmitResponse {
+  readonly submitted: true;
+  readonly receipt_id: string;
+  readonly intake_session_id: string;
+  readonly host_display_name: string;
+  readonly plg_referral_slug: string;
+  readonly buyer_brief?: PublicIntakeBuyerDealBriefView;
+  readonly ready_acceptance_path?: string | null;
+  readonly ready_proposal_revision?: number | null;
+}
+
+export interface PublicIntakeGuestReceiptPollView {
+  readonly intake_session_id: string;
+  readonly submitted: boolean;
+  readonly receipt_id: string | null;
+  readonly host_display_name: string;
+  readonly buyer_brief: PublicIntakeBuyerDealBriefView;
+  readonly ready_acceptance_path: string | null;
+  readonly ready_proposal_revision: number | null;
+}
+
+export type PublicIntakeSourceChannel = "public_link" | "pasted_inquiry";
+
+export interface PublicIntakeOwnerSessionView {
+  readonly intake_session_id: string;
+  readonly link_id: string;
+  readonly slug: string;
+  readonly source_channel: PublicIntakeSourceChannel;
+  readonly guest_display_name: string;
+  readonly guest_org: string;
+  readonly guest_contact_kind: PublicIntakeGuestContactKind | null;
+  readonly guest_contact_value: string;
+  readonly status: ScreeningSessionStatus;
+  readonly status_label_zh: string;
+  readonly match_score: number | null;
+  readonly applicant_summary: string;
+  readonly reason_summary: string;
+  readonly qa_highlights: readonly string[];
+  readonly scorecard: LeadQualificationScorecard;
+  readonly messages: readonly PublicIntakeBubbleMessage[];
+  readonly submitted_at: string | null;
+  readonly host_action_status:
+    | "unread"
+    | "shortlisted"
+    | "proposal_drafted"
+    | "archived";
+  readonly linked_proposal_task_id: string | null;
+  readonly linked_thread_id: string | null;
+  readonly intake_track?: PublicIntakeTrack;
+  readonly preferred_contact_window?: string;
+  readonly allow_peer_overflow_referral?: boolean;
+  readonly continuation_path?: string | null;
+  readonly round_count?: number;
+  readonly is_sample?: boolean;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface PublicIntakeFunnelMetricsView {
+  readonly total_views: number;
+  readonly total_sessions: number;
+  readonly shielded_mismatched_count: number;
+  readonly high_intent_matched_count: number;
+  readonly borderline_count: number;
+  readonly submitted_contact_count: number;
+  readonly proposals_drafted_count: number;
+  readonly estimated_saved_minutes: number;
+}
+
+export interface IntakeLinksOverviewResponse {
+  readonly active_link: PublicIntakeLinkView | null;
+  readonly links: readonly PublicIntakeLinkView[];
+  readonly funnel: PublicIntakeFunnelMetricsView;
+  readonly sessions: readonly PublicIntakeOwnerSessionView[];
+}
+
+export interface UpsertIntakeLinkInput {
+  readonly source_kind?: "profile" | "post";
+  readonly source_post_id?: string | null;
+  readonly slug?: string;
+  readonly public_title?: string;
+  readonly public_welcome?: string;
+  readonly criteria_summary?: string;
+  readonly questions_to_ask?: string;
+  readonly reject_rules?: string;
+  readonly service_menu?: readonly PublicIntakeServiceMenuItem[];
+  readonly sample_deliverable_preview?: string;
+  readonly availability_label?: string;
+  readonly response_sla_label?: string;
+  readonly quick_prompts?: readonly string[];
+  readonly referred_by_slug?: string | null;
+  readonly status?: PublicIntakeLinkStatus;
+}
+
+export interface CommercialCurrencyBucketView {
+  readonly currency: string;
+  readonly identified_budget_minor: number;
+  readonly identified_deals_count: number;
+  readonly quoted_total_minor: number;
+  readonly quoted_deals_count: number;
+  readonly client_locked_minor: number;
+  readonly client_locked_deals_count: number;
+  readonly pending_revision_minor: number;
+  readonly pending_revision_deals_count: number;
+  readonly change_orders_locked_minor?: number;
+  readonly paid_verified_minor?: number;
+}
+
+export interface CommercialPipelineLedgerView {
+  readonly primary_currency: string;
+  readonly by_currency: readonly CommercialCurrencyBucketView[];
+  readonly cny_identified_budget_minor: number;
+  readonly cny_quoted_proposals_minor: number;
+  readonly cny_client_locked_contracts_minor: number;
+  readonly cny_change_orders_locked_minor?: number;
+  readonly cny_paid_verified_minor?: number;
+  readonly unpriced_qualified_inquiries_count: number;
+  readonly collecting_followup_count?: number;
+  readonly client_locked_deals_count: number;
+  readonly amendment_awaiting_resign_count: number;
+  readonly pending_change_orders_count?: number;
+  readonly pending_revision_deals_count: number;
+  readonly escrow_released_deals_count?: number;
+  readonly active_commercial_rules_count: number;
+  readonly observed_turnaround: {
+    readonly inquiry_to_quote_median_minutes: number | null;
+    readonly quote_to_acceptance_median_hours: number | null;
+    readonly sample_size: number;
+  };
+}
+
+export interface CommercialRoiSummaryView {
+  readonly window_days: number;
+  readonly total_inquiries: number;
+  readonly external_link_inquiries: number;
+  readonly pasted_inquiries: number;
+  readonly intercepted_invalid_count: number;
+  readonly qualified_high_intent_count: number;
+  readonly borderline_review_count: number;
+  readonly proposals_generated_count: number;
+  readonly approved_deliverables_count: number;
+  readonly client_accepted_proposals_count?: number;
+  readonly estimated_saved_minutes: number;
+  readonly net_released_hours: number;
+  readonly hourly_rate_cny: number;
+  readonly estimated_capacity_value_cny: number;
+  readonly valuation_basis: "capacity_estimate";
+  readonly local_cli_runs_count: number;
+  readonly connected_cli_families: readonly string[];
+  readonly platform_inference_markup_cny: 0;
+  readonly estimated_api_cost_avoided_cny: number;
+  readonly billing_mode: "byo_cli_zero_markup";
+  readonly pipeline?: CommercialPipelineLedgerView;
+}
+
+export type ClientAcceptanceLinkStatus = "active" | "revoked";
+
+export type ClientAcceptanceReceiptState =
+  | "awaiting_client"
+  | "accepted_current"
+  | "revision_requested"
+  | "stale_version";
+
+export interface ClientAcceptanceArtifactSnapshot {
+  readonly filename: string;
+  readonly language: string;
+  readonly content: string;
+}
+
+export interface ClientAcceptanceHistoryEntry {
+  readonly event_id: string;
+  readonly kind: "accepted" | "revision_requested";
+  readonly revision: number;
+  readonly content_sha256: string;
+  readonly signer_name: string;
+  readonly signer_org: string;
+  readonly signer_contact: string;
+  readonly note: string;
+  readonly receipt_code: string | null;
+  readonly selected_tier_id?: string | null;
+  readonly selected_addon_ids?: readonly string[];
+  readonly locked_total_minor?: number | null;
+  readonly locked_delivery_weeks?: number | null;
+  readonly created_at: string;
+  readonly is_current_version: boolean;
+}
+
+export interface PublicClientAcceptanceLandingView {
+  readonly token: string;
+  readonly deal_path?: string;
+  readonly task_id: string;
+  readonly title: string;
+  readonly host: {
+    readonly display_name: string;
+    readonly handle: string;
+    readonly role_title: string;
+    readonly avatar_emoji: string;
+    readonly avatar_hue: number;
+  };
+  readonly current_revision: number;
+  readonly current_content_sha256: string;
+  readonly artifacts: readonly ClientAcceptanceArtifactSnapshot[];
+  readonly acceptance_state: ClientAcceptanceReceiptState;
+  readonly latest_receipt: ClientAcceptanceHistoryEntry | null;
+  readonly views_count: number;
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers?: readonly CommercialProposalTierOption[];
+  readonly addons?: readonly CommercialProposalAddonOption[];
+  readonly default_tier_id?: string | null;
+  readonly quoted_total_minor?: number | null;
+  readonly quoted_currency?: string | null;
+  readonly delivery_weeks?: number | null;
+  readonly payment_splits_pct?: readonly number[];
+  readonly first_milestone_summary?: string | null;
+  readonly kickoff_next_step_note?: string | null;
+  readonly prefilled_signer?: {
+    readonly signer_name: string;
+    readonly signer_org: string;
+    readonly signer_contact_hint: string;
+  } | null;
+  readonly intake_brief_summary?: string | null;
+  readonly owner_referral_slug?: string | null;
+  readonly max_free_revisions?: number;
+  readonly post_lock_revisions_used?: number;
+  readonly effective_contract_total_minor?: number | null;
+  readonly paid_verified_total_minor?: number;
+  readonly change_orders?: readonly CommercialChangeOrderView[];
+  readonly milestones?: readonly CommercialDealMilestoneView[];
+  readonly escrow_assets?: readonly CommercialEscrowAssetView[];
+  readonly prior_locked_receipt?: {
+    readonly revision: number;
+    readonly quoted_total_minor: number | null;
+    readonly quoted_currency: string | null;
+    readonly receipt_code: string | null;
+    readonly signed_at: string;
+  } | null;
+  readonly updated_at: string;
+}
+
+export interface SubmitClientAcceptanceDecisionInput {
+  readonly decision: "accept_scope" | "request_revision";
+  readonly expected_revision: number;
+  readonly expected_content_sha256: string;
+  readonly signer_name: string;
+  readonly signer_org?: string;
+  readonly signer_contact: string;
+  readonly note?: string;
+  readonly selected_tier_id?: string | null;
+  readonly selected_addon_ids?: readonly string[];
+}
+
+export interface SubmitClientAcceptanceDecisionResponse {
+  readonly acceptance_state: ClientAcceptanceReceiptState;
+  readonly receipt: ClientAcceptanceHistoryEntry;
+  readonly host_display_name: string;
+  readonly current_revision: number;
+  readonly current_content_sha256: string;
+  readonly milestones?: readonly CommercialDealMilestoneView[];
+}
+
+export interface OwnerTaskClientAcceptanceView {
+  readonly link_id: string;
+  readonly token: string;
+  readonly public_path: string;
+  readonly deal_path?: string;
+  readonly task_id: string;
+  readonly status: ClientAcceptanceLinkStatus;
+  readonly current_revision: number;
+  readonly current_content_sha256: string;
+  readonly acceptance_state: ClientAcceptanceReceiptState;
+  readonly views_count: number;
+  readonly latest_receipt: ClientAcceptanceHistoryEntry | null;
+  readonly history: readonly ClientAcceptanceHistoryEntry[];
+  readonly max_free_revisions?: number;
+  readonly post_lock_revisions_used?: number;
+  readonly effective_contract_total_minor?: number | null;
+  readonly paid_verified_total_minor?: number;
+  readonly change_orders?: readonly CommercialChangeOrderView[];
+  readonly milestones?: readonly CommercialDealMilestoneView[];
+  readonly escrow_assets?: readonly CommercialEscrowAssetView[];
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface EvaluatePastedInquiryInput {
+  readonly inquiry_text: string;
+  readonly intake_session_id?: string;
+  readonly append_mode?: "append_round" | "replace_text";
+  readonly guest_display_name?: string;
+  readonly guest_org?: string;
+  readonly guest_contact_value?: string;
+  readonly criteria_summary?: string;
+  readonly questions_to_ask?: string;
+  readonly reject_rules?: string;
+  readonly is_sample?: boolean;
+}
+
+export interface EvaluatePastedInquiryResponse {
+  readonly session: PublicIntakeOwnerSessionView;
+  readonly scorecard: LeadQualificationScorecard;
+  readonly recommended_action: "draft_proposal" | "ask_followup" | "polite_decline";
+  readonly suggested_followup_reply: string;
+  readonly continuation_path?: string | null;
+  readonly deduplicated?: boolean;
+  readonly round_count?: number;
+}
+
+export interface DraftCommercialProposalInput {
+  readonly screening_session_id?: string;
+  readonly intake_session_id?: string;
+  readonly raw_inquiry_text?: string;
+  readonly client_name?: string;
+  readonly deliverable_kind?: "quote_proposal" | "due_diligence_memo";
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly reference_asset_ids?: readonly string[];
+  readonly custom_instruction?: string;
+  readonly quoted_total_minor?: number | null;
+  readonly quoted_currency?: string;
+  readonly delivery_weeks?: number;
+}
+
+export interface DraftCommercialProposalResponse {
+  readonly thread_id: string;
+  readonly task_id: string;
+  readonly task: WorkspaceTask;
+  readonly execution_channel: "local_oar" | "builtin";
+  readonly used_cli_family: string | null;
+  readonly applied_memory_rules_count: number;
+  readonly compilation?: TaskCommercialCompilationView;
+}
+
+// ─── Structured Commercial Policy & Deterministic Proposal Compiler ─────────
+
+export type CommercialRuleCategory =
+  | "payment_schedule"
+  | "min_price_floor"
+  | "delivery_duration"
+  | "revision_cap"
+  | "warranty_sla"
+  | "tax_invoice"
+  | "scope_exclusion"
+  | "handover_condition";
+
+export type CommercialRuleVisibility =
+  | "client_contract_clause"
+  | "internal_guardrail_only";
+
+export interface CommercialPricingRuleView {
+  readonly rule_id: string;
+  readonly category: CommercialRuleCategory;
+  readonly title: string;
+  readonly clause_text: string;
+  readonly visibility: CommercialRuleVisibility;
+  readonly enabled: boolean;
+  readonly effect: Readonly<Record<string, unknown>>;
+  readonly source_task_id: string | null;
+  readonly memory_synced: boolean;
+  readonly updated_at: string;
+}
+
+export interface CommercialRulesListResponse {
+  readonly rules: readonly CommercialPricingRuleView[];
+  readonly memory_file_path: string;
+  readonly memory_file_sha256: string | null;
+  readonly memory_synced: boolean;
+}
+
+export interface UpsertCommercialRuleInput {
+  readonly rule_id?: string;
+  readonly category: CommercialRuleCategory;
+  readonly title: string;
+  readonly clause_text: string;
+  readonly visibility?: CommercialRuleVisibility;
+  readonly enabled?: boolean;
+  readonly effect?: Readonly<Record<string, unknown>>;
+  readonly source_task_id?: string | null;
+}
+
+export interface ProposalCompilationDiagnostic {
+  readonly code:
+    | "below_min_price_floor"
+    | "unpriced_budget"
+    | "hard_disqualifier_override"
+    | "peer_reference_budget_anchor";
+  readonly severity: "warning" | "info";
+  readonly message_zh: string;
+}
+
+export interface TaskCommercialCompilationView {
+  readonly task_id: string;
+  readonly deliverable_kind: "quote_proposal" | "due_diligence_memo";
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers?: readonly CommercialProposalTierOption[];
+  readonly addons?: readonly CommercialProposalAddonOption[];
+  readonly default_tier_id?: string | null;
+  readonly domain_ir?: CommercialProposalDomainIR | null;
+  readonly narrative_blocks?: readonly string[];
+  readonly wbs_probe_status?: WbsProbeStatus;
+  readonly quoted_total_minor: number | null;
+  readonly quoted_currency: string;
+  readonly delivery_weeks: number;
+  readonly payment_splits_pct: readonly number[];
+  readonly max_free_revisions: number;
+  readonly warranty_days: number;
+  readonly handover_policy: "after_100pct_payment" | "on_final_acceptance";
+  readonly tax_policy_label: string;
+  readonly applied_rules: readonly {
+    readonly rule_id: string;
+    readonly category: CommercialRuleCategory;
+    readonly title: string;
+    readonly effect_summary: string;
+    readonly visibility: CommercialRuleVisibility;
+  }[];
+  readonly internal_assessment: {
+    readonly fit_score: number | null;
+    readonly completeness_pct: number;
+    readonly hard_disqualifier: string | null;
+    readonly owner_private_note: string;
+    readonly host_only_pricing_intel?: CommercialHostOnlyPricingIntel | null;
+  } | null;
+  readonly diagnostics: readonly ProposalCompilationDiagnostic[];
+}
+
+export interface RecompileTaskProposalInput {
+  readonly quoted_total_minor?: number | null;
+  readonly quoted_currency?: string;
+  readonly delivery_weeks?: number;
+  readonly disabled_rule_ids?: readonly string[];
+  readonly payment_splits_pct_override?: readonly number[];
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers?: readonly CommercialProposalTierOption[];
+  readonly addons?: readonly CommercialProposalAddonOption[];
+  readonly default_tier_id?: string | null;
+  readonly narrative_blocks?: readonly string[];
+  readonly force_supersede_base_contract?: boolean;
 }

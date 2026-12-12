@@ -163,7 +163,11 @@ function main(): void {
   // 1. Validate & copy standalone Node 24 runtime binary
   assertMacOsSelfContainedNodeBinary(nodeBinaryPath);
   const destNode = path.join(runtimeBinOut, "node");
-  fs.copyFileSync(nodeBinaryPath, destNode);
+  if (process.platform === "darwin") {
+    execFileSync("/bin/cp", ["-c", nodeBinaryPath, destNode]);
+  } else {
+    fs.copyFileSync(nodeBinaryPath, destNode);
+  }
   fs.chmodSync(destNode, 0o755);
 
   // 2. Copy root legal notices & package manifest
@@ -254,12 +258,15 @@ function main(): void {
   const pnpmDestRoot = path.join(appOut, "node_modules", ".pnpm");
   fs.mkdirSync(pnpmDestRoot, { recursive: true });
 
-  for (const virtualDir of virtualDirs) {
-    fs.cpSync(
-      path.join(pnpmSrcRoot, virtualDir),
-      path.join(pnpmDestRoot, virtualDir),
-      { recursive: true, verbatimSymlinks: true },
-    );
+  // Use APFS clones for the entire dependency tree. The staging copy is pruned
+  // and signed independently of the workspace, including its native modules.
+  if (process.platform === "darwin" && virtualDirs.size > 0) {
+    const sources = Array.from(virtualDirs, (dir) => path.join(pnpmSrcRoot, dir));
+    execFileSync("/bin/cp", ["-cR", ...sources, pnpmDestRoot]);
+  } else {
+    for (const virtualDir of virtualDirs) {
+      copyDirectoryRequired(path.join(pnpmSrcRoot, virtualDir), path.join(pnpmDestRoot, virtualDir));
+    }
   }
   pruneNonTargetPlatformFiles(pnpmDestRoot);
 

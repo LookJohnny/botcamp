@@ -1,5 +1,6 @@
-import { Check, Copy, Download, Sparkles, X } from "lucide-react";
+import { Check, Copy, Download, Link2, Sparkles, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { platformApi } from "../api.js";
 import type {
   ActorView,
   SocialPostCategory,
@@ -17,6 +18,7 @@ export interface CampSharePosterModalProps {
   readonly hostActor?: ActorView | null | undefined;
   readonly guardianVillager?: VillagerAvatarSpec | null | undefined;
   readonly guardianName?: string | undefined;
+  readonly intakePublicPath?: string | null | undefined;
   readonly onClose: () => void;
   readonly onToast?: ((msg: string) => void) | undefined;
 }
@@ -62,6 +64,21 @@ function sanitizePosterText(raw: string): string {
 function buildPassCode(postId: string): string {
   const clean = postId.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
   return `BC-${(clean.slice(-6) || "STUDIO").padStart(6, "0")}`;
+}
+
+function extractIntakeSlugFromPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  const qIndex = trimmed.indexOf("?");
+  const query =
+    qIndex >= 0
+      ? trimmed.slice(qIndex + 1)
+      : trimmed.includes("intake=")
+        ? trimmed
+        : "";
+  if (!query) return null;
+  const slug = new URLSearchParams(query).get("intake");
+  return slug && slug.trim() ? slug.trim() : null;
 }
 
 function roundRectPath(
@@ -391,48 +408,476 @@ function drawCanvasMascotBadge(
   ctx.restore();
 }
 
-function drawPassStampGrid(
+// ─── Clean-Room ISO/IEC 18004 Byte-Mode QR Code Matrix Generator (Versions 2–9, L/M) ───
+
+export type QrErrorCorrectionLevel = "L" | "M";
+
+export interface IsoQrCodeMatrix {
+  readonly version: number;
+  readonly ecLevel: QrErrorCorrectionLevel;
+  readonly maskPattern: 0;
+  readonly size: number;
+  readonly modules: readonly (readonly boolean[])[];
+}
+
+interface IsoQrVersionSpec {
+  readonly version: number;
+  readonly ecLevel: QrErrorCorrectionLevel;
+  readonly totalDataCodewords: number;
+  readonly ecCodewordsPerBlock: number;
+  readonly group1Blocks: number;
+  readonly group1DataCodewords: number;
+  readonly group2Blocks: number;
+  readonly group2DataCodewords: number;
+}
+
+const ISO_QR_VERSION_SPECS: readonly IsoQrVersionSpec[] = Object.freeze([
+  // Preferred Version 2–6 (EC Level M first for 15% error resilience)
+  { version: 2, ecLevel: "M", totalDataCodewords: 28, ecCodewordsPerBlock: 16, group1Blocks: 1, group1DataCodewords: 28, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 3, ecLevel: "M", totalDataCodewords: 44, ecCodewordsPerBlock: 26, group1Blocks: 1, group1DataCodewords: 44, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 4, ecLevel: "M", totalDataCodewords: 64, ecCodewordsPerBlock: 18, group1Blocks: 2, group1DataCodewords: 32, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 5, ecLevel: "M", totalDataCodewords: 86, ecCodewordsPerBlock: 24, group1Blocks: 2, group1DataCodewords: 43, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 6, ecLevel: "M", totalDataCodewords: 108, ecCodewordsPerBlock: 16, group1Blocks: 4, group1DataCodewords: 27, group2Blocks: 0, group2DataCodewords: 0 },
+  // Version 2–6 (EC Level L for longer URLs up to 134 bytes within V6)
+  { version: 2, ecLevel: "L", totalDataCodewords: 34, ecCodewordsPerBlock: 10, group1Blocks: 1, group1DataCodewords: 34, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 3, ecLevel: "L", totalDataCodewords: 55, ecCodewordsPerBlock: 15, group1Blocks: 1, group1DataCodewords: 55, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 4, ecLevel: "L", totalDataCodewords: 80, ecCodewordsPerBlock: 20, group1Blocks: 1, group1DataCodewords: 80, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 5, ecLevel: "L", totalDataCodewords: 108, ecCodewordsPerBlock: 26, group1Blocks: 1, group1DataCodewords: 108, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 6, ecLevel: "L", totalDataCodewords: 136, ecCodewordsPerBlock: 18, group1Blocks: 2, group1DataCodewords: 68, group2Blocks: 0, group2DataCodewords: 0 },
+  // Extended fallback Version 7–16 (with BCH(18,6) Version Info and 16-bit Byte-mode length header for V10+, lossless up to 586 UTF-8 bytes)
+  { version: 7, ecLevel: "M", totalDataCodewords: 124, ecCodewordsPerBlock: 18, group1Blocks: 4, group1DataCodewords: 31, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 7, ecLevel: "L", totalDataCodewords: 156, ecCodewordsPerBlock: 20, group1Blocks: 2, group1DataCodewords: 78, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 8, ecLevel: "M", totalDataCodewords: 154, ecCodewordsPerBlock: 22, group1Blocks: 2, group1DataCodewords: 38, group2Blocks: 2, group2DataCodewords: 39 },
+  { version: 8, ecLevel: "L", totalDataCodewords: 194, ecCodewordsPerBlock: 24, group1Blocks: 2, group1DataCodewords: 97, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 9, ecLevel: "M", totalDataCodewords: 182, ecCodewordsPerBlock: 22, group1Blocks: 3, group1DataCodewords: 36, group2Blocks: 2, group2DataCodewords: 37 },
+  { version: 9, ecLevel: "L", totalDataCodewords: 232, ecCodewordsPerBlock: 30, group1Blocks: 2, group1DataCodewords: 116, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 10, ecLevel: "L", totalDataCodewords: 274, ecCodewordsPerBlock: 18, group1Blocks: 2, group1DataCodewords: 68, group2Blocks: 2, group2DataCodewords: 69 },
+  { version: 11, ecLevel: "L", totalDataCodewords: 324, ecCodewordsPerBlock: 20, group1Blocks: 4, group1DataCodewords: 81, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 12, ecLevel: "L", totalDataCodewords: 370, ecCodewordsPerBlock: 24, group1Blocks: 2, group1DataCodewords: 92, group2Blocks: 2, group2DataCodewords: 93 },
+  { version: 13, ecLevel: "L", totalDataCodewords: 428, ecCodewordsPerBlock: 26, group1Blocks: 4, group1DataCodewords: 107, group2Blocks: 0, group2DataCodewords: 0 },
+  { version: 14, ecLevel: "L", totalDataCodewords: 461, ecCodewordsPerBlock: 30, group1Blocks: 3, group1DataCodewords: 115, group2Blocks: 1, group2DataCodewords: 116 },
+  { version: 15, ecLevel: "L", totalDataCodewords: 523, ecCodewordsPerBlock: 22, group1Blocks: 5, group1DataCodewords: 87, group2Blocks: 1, group2DataCodewords: 88 },
+  { version: 16, ecLevel: "L", totalDataCodewords: 589, ecCodewordsPerBlock: 24, group1Blocks: 5, group1DataCodewords: 98, group2Blocks: 1, group2DataCodewords: 99 },
+]);
+
+const QR_ALIGNMENT_CENTERS: Readonly<Record<number, readonly number[]>> =
+  Object.freeze({
+    2: [6, 18],
+    3: [6, 22],
+    4: [6, 26],
+    5: [6, 30],
+    6: [6, 34],
+    7: [6, 22, 38],
+    8: [6, 24, 42],
+    9: [6, 26, 46],
+    10: [6, 28, 50],
+    11: [6, 30, 54],
+    12: [6, 32, 58],
+    13: [6, 34, 62],
+    14: [6, 26, 46, 66],
+    15: [6, 26, 48, 70],
+    16: [6, 26, 50, 74],
+  });
+
+const GF256_TABLES = (() => {
+  const exp = new Uint8Array(512);
+  const log = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i += 1) {
+    exp[i] = x;
+    log[x] = i;
+    x <<= 1;
+    if ((x & 0x100) !== 0) {
+      x ^= 0x11d;
+    }
+  }
+  for (let i = 255; i < 512; i += 1) {
+    exp[i] = exp[i - 255] ?? 0;
+  }
+  return { exp, log };
+})();
+
+function gf256Mul(a: number, b: number): number {
+  if (a === 0 || b === 0) {
+    return 0;
+  }
+  const logA = GF256_TABLES.log[a] ?? 0;
+  const logB = GF256_TABLES.log[b] ?? 0;
+  return GF256_TABLES.exp[logA + logB] ?? 0;
+}
+
+function buildReedSolomonGenerator(degree: number): Uint8Array {
+  let poly = new Uint8Array([1]);
+  for (let i = 0; i < degree; i += 1) {
+    const root = GF256_TABLES.exp[i] ?? 1;
+    const next = new Uint8Array(poly.length + 1);
+    for (let j = 0; j < poly.length; j += 1) {
+      const coeff = poly[j] ?? 0;
+      next[j] = (next[j] ?? 0) ^ coeff;
+      next[j + 1] = (next[j + 1] ?? 0) ^ gf256Mul(coeff, root);
+    }
+    poly = next;
+  }
+  return poly;
+}
+
+function computeReedSolomonRemainder(
+  dataBlock: Uint8Array,
+  ecDegree: number,
+): Uint8Array {
+  const gen = buildReedSolomonGenerator(ecDegree);
+  const rem = new Uint8Array(ecDegree);
+  for (let i = 0; i < dataBlock.length; i += 1) {
+    const factor = (dataBlock[i] ?? 0) ^ (rem[0] ?? 0);
+    for (let j = 0; j < ecDegree - 1; j += 1) {
+      rem[j] = rem[j + 1] ?? 0;
+    }
+    rem[ecDegree - 1] = 0;
+    for (let j = 0; j < ecDegree; j += 1) {
+      rem[j] = (rem[j] ?? 0) ^ gf256Mul(gen[j + 1] ?? 0, factor);
+    }
+  }
+  return rem;
+}
+
+function computeQrFormatBchBits(
+  ecLevel: QrErrorCorrectionLevel,
+  maskPattern: number,
+): number {
+  // ISO/IEC 18004 Table 12: Level L = 01 (1), Level M = 00 (0)
+  const ecIndicator = ecLevel === "L" ? 0b01 : 0b00;
+  const data5 = ((ecIndicator & 0b11) << 3) | (maskPattern & 0b111);
+  let rem = data5 << 10;
+  for (let bit = 14; bit >= 10; bit -= 1) {
+    if (((rem >>> bit) & 1) !== 0) {
+      rem ^= 0x537 << (bit - 10);
+    }
+  }
+  return (((data5 << 10) | (rem & 0x3ff)) ^ 0x5412) & 0x7fff;
+}
+
+function computeQrVersionBchBits(version: number): number {
+  let rem = version << 12;
+  for (let bit = 17; bit >= 12; bit -= 1) {
+    if (((rem >>> bit) & 1) !== 0) {
+      rem ^= 0x1f25 << (bit - 12);
+    }
+  }
+  return ((version << 12) | (rem & 0xfff)) & 0x3ffff;
+}
+
+export const MAX_ISO_QR_UTF8_BYTES = 586;
+
+/**
+ * Encodes an arbitrary UTF-8 string (such as the gatekeeper direct link) into a standard
+ * ISO/IEC 18004 Byte-mode QR Code matrix (Version 2–6 preferred, extended up to Version 16 / 586 bytes,
+ * GF(256) Reed-Solomon L/M, 3× 7×7 Finder Patterns, Timing Patterns, Alignment Patterns, Mask 0, BCH Format/Version Info).
+ * Never silently truncates payloads: throws `RangeError` if `rawPayload` exceeds `MAX_ISO_QR_UTF8_BYTES`.
+ */
+export function encodeIso18004QrMatrix(rawPayload: string): IsoQrCodeMatrix {
+  const cleanPayload = rawPayload.trim() || "BotCamp";
+  const payloadBytes = new TextEncoder().encode(cleanPayload);
+
+  // Byte mode uses 4-bit mode (0100) + 8-bit count in V1–V9 (12 bits) or 16-bit count in V10–V26 (20 bits)
+  const spec = ISO_QR_VERSION_SPECS.find((candidate) => {
+    const headerBits = candidate.version >= 10 ? 20 : 12;
+    return payloadBytes.length * 8 + headerBits <= candidate.totalDataCodewords * 8;
+  });
+
+  if (!spec) {
+    throw new RangeError(
+      `QR payload (${String(payloadBytes.length)} UTF-8 bytes) exceeds maximum supported ISO/IEC 18004 capacity (${String(MAX_ISO_QR_UTF8_BYTES)} bytes).`,
+    );
+  }
+
+  // 1. Build Byte-mode data bitstream
+  const totalDataBits = spec.totalDataCodewords * 8;
+  const countBitWidth = spec.version >= 10 ? 16 : 8;
+  const bits: number[] = [];
+  const pushBits = (val: number, width: number): void => {
+    for (let i = width - 1; i >= 0; i -= 1) {
+      bits.push((val >>> i) & 1);
+    }
+  };
+
+  pushBits(0b0100, 4); // Mode indicator: Byte mode
+  pushBits(payloadBytes.length, countBitWidth); // Character count indicator (8 bits for V1–V9, 16 bits for V10–V26)
+  for (let i = 0; i < payloadBytes.length; i += 1) {
+    pushBits(payloadBytes[i] ?? 0, 8);
+  }
+
+  // Terminator (up to 4 zero bits) + byte alignment
+  const terminatorLen = Math.min(4, Math.max(0, totalDataBits - bits.length));
+  pushBits(0, terminatorLen);
+  while (bits.length % 8 !== 0) {
+    bits.push(0);
+  }
+
+  const dataCodewords = new Uint8Array(spec.totalDataCodewords);
+  const encodedByteCount = Math.min(
+    spec.totalDataCodewords,
+    Math.floor(bits.length / 8),
+  );
+  for (let i = 0; i < encodedByteCount; i += 1) {
+    let byteVal = 0;
+    for (let b = 0; b < 8; b += 1) {
+      byteVal = (byteVal << 1) | (bits[i * 8 + b] ?? 0);
+    }
+    dataCodewords[i] = byteVal;
+  }
+  const padBytes = [0xec, 0x11] as const;
+  for (let i = encodedByteCount; i < spec.totalDataCodewords; i += 1) {
+    dataCodewords[i] = padBytes[(i - encodedByteCount) % 2] ?? 0xec;
+  }
+
+  // 2. Split into RS blocks, compute GF(256) EC codewords, and interleave
+  const dataBlocks: Uint8Array[] = [];
+  const ecBlocks: Uint8Array[] = [];
+  let readOffset = 0;
+  for (let b = 0; b < spec.group1Blocks; b += 1) {
+    const slice = dataCodewords.slice(
+      readOffset,
+      readOffset + spec.group1DataCodewords,
+    );
+    readOffset += spec.group1DataCodewords;
+    dataBlocks.push(slice);
+    ecBlocks.push(computeReedSolomonRemainder(slice, spec.ecCodewordsPerBlock));
+  }
+  for (let b = 0; b < spec.group2Blocks; b += 1) {
+    const slice = dataCodewords.slice(
+      readOffset,
+      readOffset + spec.group2DataCodewords,
+    );
+    readOffset += spec.group2DataCodewords;
+    dataBlocks.push(slice);
+    ecBlocks.push(computeReedSolomonRemainder(slice, spec.ecCodewordsPerBlock));
+  }
+
+  const interleaved: number[] = [];
+  const maxBlockDataLen = Math.max(
+    spec.group1DataCodewords,
+    spec.group2DataCodewords,
+  );
+  for (let col = 0; col < maxBlockDataLen; col += 1) {
+    for (const block of dataBlocks) {
+      if (col < block.length) {
+        interleaved.push(block[col] ?? 0);
+      }
+    }
+  }
+  for (let col = 0; col < spec.ecCodewordsPerBlock; col += 1) {
+    for (const ecBlock of ecBlocks) {
+      interleaved.push(ecBlock[col] ?? 0);
+    }
+  }
+
+  // 3. Allocate matrix & place function patterns
+  const size = 17 + 4 * spec.version;
+  const grid: boolean[][] = Array.from({ length: size }, () =>
+    Array.from({ length: size }, () => false),
+  );
+  const isFunction: boolean[][] = Array.from({ length: size }, () =>
+    Array.from({ length: size }, () => false),
+  );
+
+  const setFunctionCell = (r: number, c: number, dark: boolean): void => {
+    if (r < 0 || r >= size || c < 0 || c >= size) {
+      return;
+    }
+    const gridRow = grid[r];
+    const fnRow = isFunction[r];
+    if (gridRow && fnRow) {
+      gridRow[c] = dark;
+      fnRow[c] = true;
+    }
+  };
+
+  // 3a. Three 7×7 Finder Patterns + 1-module white separators
+  for (const [topR, leftC] of [
+    [0, 0],
+    [0, size - 7],
+    [size - 7, 0],
+  ] as const) {
+    for (let dr = -1; dr <= 7; dr += 1) {
+      for (let dc = -1; dc <= 7; dc += 1) {
+        const inFinder = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const isDark =
+          inFinder &&
+          (dr === 0 ||
+            dr === 6 ||
+            dc === 0 ||
+            dc === 6 ||
+            (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+        setFunctionCell(topR + dr, leftC + dc, isDark);
+      }
+    }
+  }
+
+  // 3b. 5×5 Alignment Patterns
+  const alignCenters = QR_ALIGNMENT_CENTERS[spec.version] ?? [];
+  for (const cy of alignCenters) {
+    for (const cx of alignCenters) {
+      const overlapsFinder =
+        (cy === 6 && cx === 6) ||
+        (cy === 6 && cx === size - 7) ||
+        (cy === size - 7 && cx === 6);
+      if (overlapsFinder) {
+        continue;
+      }
+      for (let dy = -2; dy <= 2; dy += 1) {
+        for (let dx = -2; dx <= 2; dx += 1) {
+          const chebyshev = Math.max(Math.abs(dy), Math.abs(dx));
+          setFunctionCell(cy + dy, cx + dx, chebyshev === 2 || chebyshev === 0);
+        }
+      }
+    }
+  }
+
+  // 3c. Horizontal & Vertical Timing Patterns (row 6, col 6)
+  for (let i = 8; i <= size - 9; i += 1) {
+    const dark = i % 2 === 0;
+    if (!(isFunction[6]?.[i] ?? false)) {
+      setFunctionCell(6, i, dark);
+    }
+    if (!(isFunction[i]?.[6] ?? false)) {
+      setFunctionCell(i, 6, dark);
+    }
+  }
+
+  // 3d. Dark module + Format Information BCH(15,5) for Mask 0
+  setFunctionCell(size - 8, 8, true);
+  const formatBits = computeQrFormatBchBits(spec.ecLevel, 0);
+  const formatBit = (idx: number): boolean => ((formatBits >>> idx) & 1) !== 0;
+
+  // Copy 1 around Top-Left finder
+  for (let i = 0; i <= 5; i += 1) {
+    setFunctionCell(i, 8, formatBit(i));
+  }
+  setFunctionCell(7, 8, formatBit(6));
+  setFunctionCell(8, 8, formatBit(7));
+  setFunctionCell(8, 7, formatBit(8));
+  for (let i = 9; i <= 14; i += 1) {
+    setFunctionCell(8, 14 - i, formatBit(i));
+  }
+
+  // Copy 2 across Top-Right & Bottom-Left finders
+  for (let i = 0; i <= 7; i += 1) {
+    setFunctionCell(8, size - 1 - i, formatBit(i));
+  }
+  for (let i = 8; i <= 14; i += 1) {
+    setFunctionCell(size - 15 + i, 8, formatBit(i));
+  }
+
+  // 3e. Version Information BCH(18,6) if version >= 7
+  if (spec.version >= 7) {
+    const verBits = computeQrVersionBchBits(spec.version);
+    for (let i = 0; i < 18; i += 1) {
+      const bit = ((verBits >>> i) & 1) !== 0;
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFunctionCell(a, b, bit);
+      setFunctionCell(b, a, bit);
+    }
+  }
+
+  // 4. Zigzag data + EC codeword placement with Mask 0 ((row + col) % 2 === 0)
+  let bitCursor = 0;
+  const totalStreamBits = interleaved.length * 8;
+  let upward = true;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) {
+      right = 5;
+    }
+    for (let step = 0; step < size; step += 1) {
+      const row = upward ? size - 1 - step : step;
+      for (let pairOffset = 0; pairOffset < 2; pairOffset += 1) {
+        const col = right - pairOffset;
+        if (isFunction[row]?.[col] ?? false) {
+          continue;
+        }
+        let dark = false;
+        if (bitCursor < totalStreamBits) {
+          const byteVal = interleaved[bitCursor >>> 3] ?? 0;
+          dark = ((byteVal >>> (7 - (bitCursor & 7))) & 1) !== 0;
+          bitCursor += 1;
+        }
+        // Apply ISO/IEC 18004 Mask Pattern 0: (row + col) mod 2 === 0
+        if ((row + col) % 2 === 0) {
+          dark = !dark;
+        }
+        const gridRow = grid[row];
+        if (gridRow) {
+          gridRow[col] = dark;
+        }
+      }
+    }
+    upward = !upward;
+  }
+
+  return Object.freeze({
+    version: spec.version,
+    ecLevel: spec.ecLevel,
+    maskPattern: 0 as const,
+    size,
+    modules: Object.freeze(grid.map((row) => Object.freeze([...row]))),
+  });
+}
+
+export function buildQrSvgPathData(
+  qr: IsoQrCodeMatrix,
+  quietZoneModules = 4,
+): { readonly viewBoxSize: number; readonly pathD: string } {
+  const q = Math.max(2, Math.round(quietZoneModules));
+  const viewBoxSize = qr.size + q * 2;
+  const segments: string[] = [];
+  for (let r = 0; r < qr.size; r += 1) {
+    const row = qr.modules[r];
+    if (!row) continue;
+    for (let c = 0; c < qr.size; c += 1) {
+      if (row[c]) {
+        segments.push(`M${String(c + q)} ${String(r + q)}h1v1h-1z`);
+      }
+    }
+  }
+  return Object.freeze({
+    viewBoxSize,
+    pathD: segments.join(""),
+  });
+}
+
+function drawIsoQrCodeBox(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   size: number,
-  seed: string,
+  qrPayload: string,
 ): void {
+  const qr = encodeIso18004QrMatrix(qrPayload);
+  const quietZone = 4;
+  const totalModules = qr.size + quietZone * 2;
+  const cell = size / totalModules;
+
   ctx.save();
-  roundRectPath(ctx, x, y, size, size, 12);
-  ctx.fillStyle = "#fffef9";
+  roundRectPath(ctx, x, y, size, size, 10);
+  ctx.fillStyle = "#ffffff";
   ctx.fill();
   ctx.strokeStyle = "#c9b389";
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 1.8;
   ctx.stroke();
 
-  const cols = 7;
-  const pad = 10;
-  const cell = (size - pad * 2) / cols;
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  ctx.fillStyle = "#3b6e4c";
-  for (let r = 0; r < cols; r += 1) {
-    for (let c = 0; c < cols; c += 1) {
-      const isCorner =
-        (r < 2 && c < 2) || (r < 2 && c >= cols - 2) || (r >= cols - 2 && c < 2);
-      const isCenter = r === 3 && c === 3;
-      const bit = ((hash >>> ((r * cols + c) % 24)) & 1) === 1;
-      if (isCorner || isCenter || bit) {
-        roundRectPath(
-          ctx,
-          x + pad + c * cell + 1,
-          y + pad + r * cell + 1,
-          cell - 2,
-          cell - 2,
-          2,
-        );
-        ctx.fill();
-      }
+  ctx.fillStyle = "#14261c";
+  for (let r = 0; r < qr.size; r += 1) {
+    const row = qr.modules[r];
+    if (!row) continue;
+    const py0 = Math.round(y + (r + quietZone) * cell);
+    const py1 = Math.round(y + (r + quietZone + 1) * cell);
+    const h = Math.max(1, py1 - py0);
+    for (let c = 0; c < qr.size; c += 1) {
+      if (!row[c]) continue;
+      const px0 = Math.round(x + (c + quietZone) * cell);
+      const px1 = Math.round(x + (c + quietZone + 1) * cell);
+      const w = Math.max(1, px1 - px0);
+      ctx.fillRect(px0, py0, w, h);
     }
   }
   ctx.restore();
@@ -447,7 +892,9 @@ function renderPosterToCanvas(params: {
   readonly postSummary: string;
   readonly tags: readonly string[];
   readonly passCode: string;
+  readonly qrPayload: string;
   readonly isScreening: boolean;
+  readonly isZeroLoginIntake?: boolean;
   readonly inquiryCount: number;
   readonly matchedCount: number;
 }): HTMLCanvasElement {
@@ -666,21 +1113,28 @@ function renderPosterToCanvas(params: {
   // 7. Ticket Stub Footer
   ctx.fillStyle = "#8a6d49";
   ctx.font = `700 13px ${fontStack}`;
-  ctx.fillText(`STUDIO PASS · ${params.passCode}`, 76, 794);
+  ctx.fillText(`STUDIO PASS · ${params.passCode}`, 76, 792, 444);
 
   ctx.fillStyle = "#3a2718";
   ctx.font = `800 20px ${fontStack}`;
-  ctx.fillText(`${params.hostName} (@${params.hostHandle})`, 76, 826);
+  ctx.fillText(`${params.hostName} (@${params.hostHandle})`, 76, 824, 444);
 
   ctx.fillStyle = "#2b6e42";
   ctx.font = `700 16px ${fontStack}`;
-  ctx.fillText("BotCamp · 以人为主的 AI 工作室协作平台", 76, 862);
+  ctx.fillText("BotCamp · 以人为主的 AI 工作室协作平台", 76, 858, 444);
 
   ctx.fillStyle = "#7a644c";
   ctx.font = `500 13px ${fontStack}`;
-  ctx.fillText("在 BotCamp 搜索主理人句柄或点击工作室入口即可直达对接", 76, 889);
+  ctx.fillText(
+    params.isZeroLoginIntake
+      ? "微信长按识别右侧二维码，免注册即由 AI 商务助理先行对接"
+      : "微信长按识别右侧二维码，直达主理人智能体工作室沟通需求",
+    76,
+    886,
+    444,
+  );
 
-  drawPassStampGrid(ctx, 548, 782, 100, `${params.passCode}:${params.hostHandle}`);
+  drawIsoQrCodeBox(ctx, 534, 772, 122, params.qrPayload);
 
   return canvas;
 }
@@ -691,10 +1145,20 @@ export function CampSharePosterModal({
   hostActor = null,
   guardianVillager = null,
   guardianName,
+  intakePublicPath = null,
   onClose,
   onToast,
 }: CampSharePosterModalProps) {
   const [copied, setCopied] = useState(false);
+  const [copiedDirectUrl, setCopiedDirectUrl] = useState(false);
+  const [resolvedOverviewLink, setResolvedOverviewLink] = useState<{
+    readonly hostActorId: string;
+    readonly publicPath: string;
+  } | null>(null);
+  const [verifiedPropOwner, setVerifiedPropOwner] = useState<{
+    readonly path: string;
+    readonly ownerHandleLower: string;
+  } | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -702,6 +1166,9 @@ export function CampSharePosterModal({
   useEffect(() => {
     if (!open) {
       setCopied(false);
+      setCopiedDirectUrl(false);
+      setResolvedOverviewLink(null);
+      setVerifiedPropOwner(null);
       setFeedback(null);
       return;
     }
@@ -750,6 +1217,55 @@ export function CampSharePosterModal({
   }, [open, onClose]);
 
   const effectiveHost = hostActor ?? post?.author ?? null;
+  const effectiveHostId = effectiveHost?.actor_id ?? "";
+
+  useEffect(() => {
+    if (!open || !effectiveHostId) {
+      return;
+    }
+    let cancelled = false;
+    const trimmedPropPath = intakePublicPath?.trim() || "";
+    const propSlug = extractIntakeSlugFromPath(trimmedPropPath);
+
+    if (propSlug) {
+      platformApi
+        .getPublicIntakeLanding(propSlug)
+        .then((landing) => {
+          if (!cancelled) {
+            setVerifiedPropOwner({
+              path: trimmedPropPath,
+              ownerHandleLower: landing.host.handle.toLowerCase(),
+            });
+          }
+        })
+        .catch(() => {
+          // Ignore network/404 during ownership check
+        });
+    }
+
+    platformApi
+      .getIntakeLinksOverview()
+      .then((res) => {
+        if (
+          !cancelled &&
+          res.active_link &&
+          res.active_link.status === "active"
+        ) {
+          setResolvedOverviewLink({
+            hostActorId: res.active_link.host_actor_id,
+            publicPath: res.active_link.public_path,
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore when unauthenticated
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, intakePublicPath, effectiveHostId]);
+
   if (!open || !effectiveHost) {
     return null;
   }
@@ -861,6 +1377,51 @@ export function CampSharePosterModal({
     typeof window !== "undefined" && window.location?.pathname
       ? window.location.pathname
       : "/";
+  const cleanBasePrefix =
+    basePathname === "/" ? "" : basePathname.replace(/\/+$/u, "");
+  const trimmedPropIntakePath = intakePublicPath?.trim() || "";
+  const propSlug = extractIntakeSlugFromPath(trimmedPropIntakePath);
+  const propBelongsToDifferentSignedInOwner = Boolean(
+    trimmedPropIntakePath &&
+      resolvedOverviewLink &&
+      resolvedOverviewLink.publicPath === trimmedPropIntakePath &&
+      resolvedOverviewLink.hostActorId !== effectiveHost.actor_id,
+  );
+  const propVerifiedForCurrentHost =
+    verifiedPropOwner && verifiedPropOwner.path === trimmedPropIntakePath
+      ? verifiedPropOwner.ownerHandleLower === hostHandle.toLowerCase()
+      : (resolvedOverviewLink !== null &&
+          resolvedOverviewLink.publicPath.trim() === trimmedPropIntakePath &&
+          resolvedOverviewLink.hostActorId === effectiveHost.actor_id) ||
+        Boolean(
+          propSlug &&
+            hostHandle &&
+            propSlug.toLowerCase() === hostHandle.toLowerCase(),
+        );
+  const safePropIntakePath =
+    trimmedPropIntakePath &&
+    !propBelongsToDifferentSignedInOwner &&
+    propVerifiedForCurrentHost
+      ? trimmedPropIntakePath
+      : "";
+  const safeResolvedIntakePath =
+    resolvedOverviewLink &&
+    resolvedOverviewLink.hostActorId === effectiveHost.actor_id
+      ? resolvedOverviewLink.publicPath.trim()
+      : "";
+
+  const rawCandidateIntakePath =
+    safePropIntakePath ||
+    safeResolvedIntakePath ||
+    (hostHandle ? `${cleanBasePrefix}/?intake=${encodeURIComponent(hostHandle)}` : "");
+  const normalizedIntakePath = rawCandidateIntakePath
+    ? rawCandidateIntakePath.startsWith("/")
+      ? rawCandidateIntakePath
+      : rawCandidateIntakePath.startsWith("?")
+        ? `${cleanBasePrefix}/${rawCandidateIntakePath}`
+        : `/${rawCandidateIntakePath}`
+    : "";
+
   const shareParams = new URLSearchParams();
   if (post?.circle) {
     shareParams.set("circle", post.circle.circle_id);
@@ -872,18 +1433,35 @@ export function CampSharePosterModal({
     shareParams.set("host", hostHandle);
   }
   const shareQuery = shareParams.toString();
-  const shareUrl =
+  const legacyInternalUrl =
     typeof window !== "undefined" && window.location?.origin
       ? `${window.location.origin}${basePathname}${shareQuery ? `?${shareQuery}` : ""}`
       : "";
+  const shareUrl = normalizedIntakePath
+    ? typeof window !== "undefined" && window.location?.origin
+      ? `${window.location.origin}${normalizedIntakePath}`
+      : normalizedIntakePath
+    : legacyInternalUrl;
 
-  const inviteText = `【BotCamp 工作室邀请】${hostName} 派了接待专家「${effectiveGuardianName}」在线接待：${postTitle} —— 欢迎点击链接直接咨询：${shareUrl || `通行口令 ${passCode}`}`;
+  const isLoopbackShareOrigin =
+    typeof window !== "undefined" &&
+    Boolean(window.location?.hostname) &&
+    (window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1" ||
+      window.location.hostname === "[::1]");
 
-  const handleCopyInvite = async (): Promise<void> => {
+  const inviteText = normalizedIntakePath
+    ? `【BotCamp 商务接待邀请】${hostName} 派了接待专家「${effectiveGuardianName}」在线接待：${postTitle}（免注册点开即由 AI 商务助理先行对接）—— 点击直达：${shareUrl || `通行口令 ${passCode}`}`
+    : `【BotCamp 工作室邀请】${hostName} 派了接待专家「${effectiveGuardianName}」在线接待：${postTitle} —— 欢迎点击链接直接咨询：${shareUrl || `通行口令 ${passCode}`}`;
+
+  const copyStringToClipboard = async (value: string): Promise<boolean> => {
     let ok = false;
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(inviteText);
+      if (
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        await navigator.clipboard.writeText(value);
         ok = true;
       }
     } catch {
@@ -893,7 +1471,7 @@ export function CampSharePosterModal({
     if (!ok) {
       try {
         const ta = document.createElement("textarea");
-        ta.value = inviteText;
+        ta.value = value;
         ta.setAttribute("readonly", "true");
         ta.style.position = "fixed";
         ta.style.opacity = "0";
@@ -905,18 +1483,65 @@ export function CampSharePosterModal({
         ok = false;
       }
     }
+    return ok;
+  };
+
+  const handleCopyDirectUrl = async (): Promise<void> => {
+    if (!shareUrl) return;
+    const ok = await copyStringToClipboard(shareUrl);
+    setCopiedDirectUrl(true);
+    const msg = ok
+      ? "🔗 已复制免注册 AI 商务门神直达外链！"
+      : "🔗 已准备好免注册外链，可直接分享给外部客户！";
+    setFeedback(msg);
+    onToast?.(msg);
+    window.setTimeout(() => setCopiedDirectUrl(false), 2200);
+  };
+
+  const handleCopyInvite = async (): Promise<void> => {
+    const ok = await copyStringToClipboard(inviteText);
 
     setCopied(true);
     const msg = ok
-      ? "📋 已复制微信/社群邀请口令！"
+      ? "📋 已复制免注册微信/社群邀请口令！"
       : "📋 已准备好邀请口令，可直接分享给好友！";
     setFeedback(msg);
     onToast?.(msg);
     window.setTimeout(() => setCopied(false), 2200);
   };
 
+  const qrPayload = shareUrl || normalizedIntakePath || passCode;
+  const qrRenderState = (() => {
+    try {
+      const matrix = encodeIso18004QrMatrix(qrPayload);
+      return {
+        ok: true as const,
+        matrix,
+        svg: buildQrSvgPathData(matrix, 4),
+        errorMessage: null,
+      };
+    } catch (err) {
+      return {
+        ok: false as const,
+        matrix: null,
+        svg: null,
+        errorMessage:
+          err instanceof Error
+            ? err.message
+            : "当前链接长度超出二维码容量上限，请直接复制外链分享",
+      };
+    }
+  })();
+
   const handleDownloadPoster = (): void => {
     if (downloading) return;
+    if (!qrRenderState.ok) {
+      const overMsg =
+        "当前分享链接超出二维码编码容量上限，为避免截断链接，请直接点击右侧复制邀请口令或免登录外链";
+      setFeedback(overMsg);
+      onToast?.(overMsg);
+      return;
+    }
     setDownloading(true);
     try {
       const canvas = renderPosterToCanvas({
@@ -928,9 +1553,11 @@ export function CampSharePosterModal({
         postSummary,
         tags: previewTags,
         passCode,
+        qrPayload,
         isScreening: Boolean(
           post?.screening?.enabled || effectiveHost.gatekeeper?.enabled,
         ),
+        isZeroLoginIntake: Boolean(normalizedIntakePath),
         inquiryCount: post?.screening?.inquiry_count ?? 0,
         matchedCount: post?.screening?.matched_count ?? 0,
       });
@@ -1209,8 +1836,10 @@ export function CampSharePosterModal({
                       borderRadius: 99,
                       background: "#eef8ec",
                       border: "1px solid #a9d5b2",
-                      color: "#24683b",
-                      whiteSpace: "nowrap",
+                      color: "#1e5b32",
+                      whiteSpace: "normal",
+                      overflowWrap: "anywhere",
+                      maxWidth: "100%",
                     }}
                   >
                     {tag.startsWith("#") ? tag : `#${tag}`}
@@ -1266,35 +1895,149 @@ export function CampSharePosterModal({
               </div>
             </div>
 
-            {/* Pure inline SVG woven pass stamp (zero external URLs) */}
-            <svg
-              width="52"
-              height="52"
-              viewBox="0 0 52 52"
-              aria-hidden="true"
+            {/* Pure inline ISO/IEC 18004 scannable SVG QR code (zero external URLs, zero truncation) */}
+            <div
               style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 3,
                 flexShrink: 0,
-                borderRadius: 10,
-                border: "1.5px solid #cbb388",
-                background: "#fffef8",
               }}
             >
-              <rect x="6" y="6" width="12" height="12" rx="2" fill="#3a754e" />
-              <rect x="9" y="9" width="6" height="6" rx="1" fill="#fffef8" />
-              <rect x="34" y="6" width="12" height="12" rx="2" fill="#3a754e" />
-              <rect x="37" y="9" width="6" height="6" rx="1" fill="#fffef8" />
-              <rect x="6" y="34" width="12" height="12" rx="2" fill="#3a754e" />
-              <rect x="9" y="37" width="6" height="6" rx="1" fill="#fffef8" />
-              <rect x="22" y="10" width="6" height="6" rx="1.5" fill="#d9973b" />
-              <rect x="22" y="22" width="8" height="8" rx="2" fill="#3a754e" />
-              <rect x="10" y="23" width="6" height="6" rx="1.5" fill="#5da675" />
-              <rect x="36" y="23" width="6" height="6" rx="1.5" fill="#5da675" />
-              <rect x="23" y="36" width="6" height="6" rx="1.5" fill="#d9973b" />
-              <rect x="34" y="34" width="12" height="12" rx="2.5" fill="#e8f5e7" stroke="#5da675" strokeWidth="1.5" />
-              <circle cx="40" cy="40" r="3" fill="#3a754e" />
-            </svg>
+              {qrRenderState.ok && qrRenderState.matrix && qrRenderState.svg ? (
+                <>
+                  <svg
+                    width="76"
+                    height="76"
+                    viewBox={`0 0 ${String(qrRenderState.svg.viewBoxSize)} ${String(qrRenderState.svg.viewBoxSize)}`}
+                    shapeRendering="crispEdges"
+                    role="img"
+                    aria-label="微信扫码直达工作室二维码"
+                    data-testid="camp-share-poster-qr-svg"
+                    data-qr-version={String(qrRenderState.matrix.version)}
+                    data-qr-ec-level={qrRenderState.matrix.ecLevel}
+                    style={{
+                      flexShrink: 0,
+                      borderRadius: 8,
+                      border: "1.5px solid #cbb388",
+                      background: "#ffffff",
+                    }}
+                  >
+                    <rect
+                      x="0"
+                      y="0"
+                      width={qrRenderState.svg.viewBoxSize}
+                      height={qrRenderState.svg.viewBoxSize}
+                      fill="#ffffff"
+                    />
+                    <path d={qrRenderState.svg.pathD} fill="#14261c" />
+                  </svg>
+                  <span
+                    style={{
+                      fontSize: "9.5px",
+                      fontWeight: 700,
+                      color: "#5c4632",
+                      lineHeight: 1.2,
+                    }}
+                  >
+                    微信长按扫码
+                  </span>
+                </>
+              ) : (
+                <div
+                  role="alert"
+                  data-testid="camp-share-poster-qr-overcapacity"
+                  style={{
+                    width: 84,
+                    padding: "6px 5px",
+                    borderRadius: 8,
+                    border: "1.5px solid #d97706",
+                    background: "#fffbeb",
+                    color: "#92400e",
+                    fontSize: "10px",
+                    fontWeight: 700,
+                    textAlign: "center",
+                    lineHeight: 1.3,
+                  }}
+                >
+                  链接过长未截断，请直接复制外链
+                </div>
+              )}
+            </div>
           </div>
         </div>
+
+        {/* Zero-Login External Gatekeeper Direct Link Bar */}
+        {normalizedIntakePath && shareUrl ? (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              padding: "8px 11px",
+              borderRadius: 10,
+              background: "rgba(16, 185, 129, 0.08)",
+              border: "1px solid rgba(16, 185, 129, 0.28)",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontSize: "11.5px",
+                  fontWeight: 700,
+                  color: "var(--accent-green)",
+                }}
+              >
+                <Link2 size={13} />
+                <span>免注册点开即由 AI 商务助理先行对接</span>
+              </span>
+              <button
+                type="button"
+                className="bc-btn sm"
+                data-testid="copy-camp-direct-intake-url-btn"
+                onClick={() => void handleCopyDirectUrl()}
+              >
+                {copiedDirectUrl ? <Check size={13} /> : <Copy size={13} />}
+                <span>{copiedDirectUrl ? "已复制外链" : "仅复制免登录外链"}</span>
+              </button>
+            </div>
+            <div
+              style={{
+                fontFamily:
+                  "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                fontSize: "11.5px",
+                color: "var(--text-primary)",
+                overflowWrap: "anywhere",
+                wordBreak: "break-all",
+              }}
+            >
+              {shareUrl}
+            </div>
+            {isLoopbackShareOrigin ? (
+              <div
+                style={{
+                  fontSize: "11px",
+                  color: "var(--accent-amber)",
+                  lineHeight: 1.4,
+                }}
+              >
+                当前为本机地址，适合本机验证；连接云端同步域名后即可直接发给外部微信/邮件客户
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* Shareable Invite Text Snippet Preview */}
         <div
@@ -1347,8 +2090,8 @@ export function CampSharePosterModal({
             disabled={downloading}
             style={{
               flex: 1,
-              background: "linear-gradient(135deg, #4da66d 0%, #3a8d59 100%)",
-              borderColor: "#357f50",
+              background: "linear-gradient(135deg, #1f6f43 0%, #155732 100%)",
+              borderColor: "#14532d",
               color: "#ffffff",
             }}
             onClick={handleDownloadPoster}
@@ -1363,7 +2106,12 @@ export function CampSharePosterModal({
             type="button"
             className="bc-btn primary"
             data-testid="copy-camp-invite-btn"
-            style={{ flex: 1 }}
+            style={{
+              flex: 1,
+              background: "#1d4ed8",
+              borderColor: "#1e40af",
+              color: "#ffffff",
+            }}
             onClick={() => void handleCopyInvite()}
           >
             {copied ? <Check size={15} /> : <Copy size={15} />}

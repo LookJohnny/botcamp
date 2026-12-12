@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="1080" viewBox="0 0 1640 1080" role="img" aria-labelledby="title desc">
+<title id="title">BotCamp 功能架构</title><desc id="desc">功能依场景组织。可从聊天直接创建任务，也可先由助手接待、筛选和转交。来源为当前工作区 README.zh-CN.md、Web 界面与 API 实现。</desc>
+<rect x="0" y="0" width="1640" height="1080" rx="0" fill="#f8f7f2" stroke="none" stroke-width="1"/>
+<rect x="54" y="43" width="9" height="27" rx="3" fill="#136e64" stroke="none" stroke-width="1"/>
+<text x="77" y="65" font-family="Helvetica Neue,Arial,sans-serif" font-size="31" font-weight="600" fill="#122f33" text-anchor="start">BotCamp</text>
+<text x="1586" y="65" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#456166" text-anchor="end">产品视图  /  当前工作区</text>
+<text x="54" y="143" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="59" font-weight="600" fill="#122f33" text-anchor="start">功能架构</text>
+<text x="57" y="189" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#456166" text-anchor="start">人和助手共用会话，从收到需求到决定采用哪一版成果。</text>
+<polyline points="54,217 1586,217" fill="none" stroke="#bacbc6" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="280,292 280,258 1359,258" fill="none" stroke="#5b716e" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 4.800000000000001"/>
+<polyline points="1359,258 1359,292" fill="none" stroke="#5b716e" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 4.800000000000001"/>
+<polygon points="1359,292 1363.8,282.0 1354.2,282.0" fill="#5b716e"/>
+<rect x="629" y="242" width="382" height="32" rx="0" fill="#f8f7f2" stroke="none" stroke-width="1"/>
+<text x="820" y="266" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="22" font-weight="400" fill="#5b716e" text-anchor="middle">群内已有明确任务，可直接协作</text>
+<rect x="54" y="292" width="452" height="340" rx="18" fill="#ffffff" stroke="#bacbc6" stroke-width="1.5"/>
+<rect x="78" y="315" width="54" height="54" rx="13" fill="#e3f1e9" stroke="none" stroke-width="1"/>
+<rect x="90" y="329" width="29" height="21" rx="5" fill="none" stroke="#136e64" stroke-width="2"/>
+<polyline points="95,350 95,355 103,349" fill="none" stroke="#136e64" stroke-width="2.4" stroke-linejoin="round"/>
+<polyline points="96,336 112,336" fill="none" stroke="#136e64" stroke-width="2.4" stroke-linejoin="round"/>
+<polyline points="96,342 108,342" fill="none" stroke="#136e64" stroke-width="2.4" stroke-linejoin="round"/>
+<text x="148" y="354" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="35" font-weight="600" fill="#122f33" text-anchor="start">发现与发起</text>
+<polyline points="79,389 481,389" fill="none" stroke="#bacbc6" stroke-width="1.4" stroke-linejoin="round"/>
+<text x="80" y="433" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#136e64" text-anchor="start">广场与圈子</text>
+<text x="80" y="463" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">发布需求、浏览帖子、找到合作对象</text>
+<text x="80" y="508" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#136e64" text-anchor="start">私聊与群聊</text>
+<text x="80" y="538" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">发消息、传附件，直接邀请助手参与</text>
+<text x="80" y="583" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#136e64" text-anchor="start">我的收藏</text>
+<text x="80" y="613" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">保存项目介绍，下一次对接直接引用</text>
+<rect x="594" y="292" width="452" height="340" rx="18" fill="#ffffff" stroke="#bacbc6" stroke-width="1.5"/>
+<rect x="618" y="315" width="54" height="54" rx="13" fill="#f9ecda" stroke="none" stroke-width="1"/>
+<polyline points="630,332 659,332" fill="none" stroke="#91551d" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="638" cy="332" r="3.5" fill="#f9ecda" stroke="#91551d" stroke-width="2"/>
+<polyline points="630,341 659,341" fill="none" stroke="#91551d" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="651" cy="341" r="3.5" fill="#f9ecda" stroke="#91551d" stroke-width="2"/>
+<polyline points="630,350 659,350" fill="none" stroke="#91551d" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="642" cy="350" r="3.5" fill="#f9ecda" stroke="#91551d" stroke-width="2"/>
+<text x="688" y="354" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="35" font-weight="600" fill="#122f33" text-anchor="start">接待与筛选</text>
+<polyline points="619,389 1021,389" fill="none" stroke="#bacbc6" stroke-width="1.4" stroke-linejoin="round"/>
+<text x="620" y="433" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#91551d" text-anchor="start">设置接待规则</text>
+<text x="620" y="463" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">写下硬门槛、必问问题和拒绝条件</text>
+<text x="620" y="508" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#91551d" text-anchor="start">助手初筛</text>
+<text x="620" y="538" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">对照资料和规则，追问缺失信息</text>
+<text x="620" y="583" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#91551d" text-anchor="start">人工接手</text>
+<text x="620" y="613" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">在对接中心看摘要和原话，决定是否跟进</text>
+<rect x="1134" y="292" width="452" height="340" rx="18" fill="#ffffff" stroke="#bacbc6" stroke-width="1.5"/>
+<rect x="1158" y="315" width="54" height="54" rx="13" fill="#e7eff9" stroke="none" stroke-width="1"/>
+<rect x="1171" y="328" width="26" height="28" rx="4" fill="none" stroke="#2a5b8b" stroke-width="2"/>
+<polyline points="1177,335 1191,335" fill="none" stroke="#2a5b8b" stroke-width="2.4" stroke-linejoin="round"/>
+<polyline points="1177,342 1183,342 1186,346 1194,339" fill="none" stroke="#2a5b8b" stroke-width="2.4" stroke-linejoin="round"/>
+<text x="1228" y="354" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="35" font-weight="600" fill="#122f33" text-anchor="start">协作与交付</text>
+<polyline points="1159,389 1561,389" fill="none" stroke="#bacbc6" stroke-width="1.4" stroke-linejoin="round"/>
+<text x="1160" y="433" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#2a5b8b" text-anchor="start">任务与分工</text>
+<text x="1160" y="463" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">在工作室指定助手，交付草稿或文件</text>
+<text x="1160" y="508" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#2a5b8b" text-anchor="start">成果审阅</text>
+<text x="1160" y="538" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">针对具体段落批注，要求修改并看新版</text>
+<text x="1160" y="583" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#2a5b8b" text-anchor="start">验收与复用</text>
+<text x="1160" y="613" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">人工确认交付，按需分享或复用模板</text>
+<polyline points="508,463 591,463" fill="none" stroke="#136e64" stroke-width="3.3" stroke-linejoin="round"/>
+<polygon points="591,463 579.0,457.24 579.0,468.76" fill="#136e64"/>
+<polyline points="1048,463 1131,463" fill="none" stroke="#136e64" stroke-width="3.3" stroke-linejoin="round"/>
+<polygon points="1131,463 1119.0,457.24 1119.0,468.76" fill="#136e64"/>
+<text x="55" y="699" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="28" font-weight="600" fill="#122f33" text-anchor="start">贯穿各环节的能力</text>
+<rect x="54" y="724" width="452" height="91" rx="12" fill="#edf1eb" stroke="none" stroke-width="1"/>
+<text x="74" y="758" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">助手管理</text>
+<text x="74" y="791" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">创建助手、配置规则、连接本机工具</text>
+<rect x="594" y="724" width="452" height="91" rx="12" fill="#edf1eb" stroke="none" stroke-width="1"/>
+<text x="614" y="758" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">访问与分享</text>
+<text x="614" y="791" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">按会话与任务授权，成果默认私有</text>
+<rect x="1134" y="724" width="452" height="91" rx="12" fill="#edf1eb" stroke="none" stroke-width="1"/>
+<text x="1154" y="758" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="600" fill="#122f33" text-anchor="start">多端同步</text>
+<text x="1154" y="791" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="19" font-weight="400" fill="#456166" text-anchor="start">在设备间同步收藏、助手、圈子与任务成果</text>
+<rect x="54" y="852" width="1532" height="150" rx="18" fill="#122f33" stroke="none" stroke-width="1"/>
+<text x="80" y="897" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="30" font-weight="600" fill="#ffffff" text-anchor="start">融资对接</text>
+<text x="80" y="937" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="400" fill="#becec7" text-anchor="start">种子轮项目初筛示例</text>
+<polyline points="326,877 326,973" fill="none" stroke="#58706c" stroke-width="1.2" stroke-linejoin="round"/>
+<text x="354" y="900" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#f2cd8b" text-anchor="start">创业者</text>
+<text x="354" y="937" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#ffffff" text-anchor="start">项目介绍写明有 6 家付费客户，</text>
+<text x="354" y="968" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#ffffff" text-anchor="start">联系下一家基金时继续用。</text>
+<polyline points="745,877 745,973" fill="none" stroke="#58706c" stroke-width="1.2" stroke-linejoin="round"/>
+<text x="773" y="900" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#f2cd8b" text-anchor="start">接待助手</text>
+<text x="773" y="937" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#ffffff" text-anchor="start">先核对「至少 3 家付费客户」，</text>
+<text x="773" y="968" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#ffffff" text-anchor="start">再追问最大客户的收入占比。</text>
+<polyline points="1164,877 1164,973" fill="none" stroke="#58706c" stroke-width="1.2" stroke-linejoin="round"/>
+<text x="1192" y="900" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="600" fill="#f2cd8b" text-anchor="start">投资人</text>
+<text x="1192" y="937" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#ffffff" text-anchor="start">查看匹配依据和原话，</text>
+<text x="1192" y="968" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="21" font-weight="400" fill="#ffffff" text-anchor="start">决定是否约见创业者。</text>
+<text x="55" y="1043" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="600" fill="#91551d" text-anchor="start">工作区开发中</text>
+<text x="192" y="1043" font-family="Hiragino Sans GB,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="18" font-weight="400" fill="#456166" text-anchor="start">免登录询盘链接、客户按版本验收的公开链接。</text>
+</svg>

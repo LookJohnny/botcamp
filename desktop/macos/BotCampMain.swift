@@ -111,8 +111,8 @@ private func shortOriginKey(for url: URL?) -> String {
   return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
 }
 
-private func loadDesktopConfig(in dataDir: URL) -> DesktopConfig {
-  if let envOverride = ProcessInfo.processInfo.environment["BOTCAMP_REMOTE_SERVER_URL"],
+private func loadDesktopConfig(in dataDir: URL, useEnvironment: Bool = true) -> DesktopConfig {
+  if useEnvironment, let envOverride = ProcessInfo.processInfo.environment["BOTCAMP_REMOTE_SERVER_URL"],
      let validEnvURL = normalizeRemoteServerURL(envOverride) {
     return DesktopConfig(remoteServerURL: validEnvURL.absoluteString)
   }
@@ -191,10 +191,16 @@ private func canBindLoopbackPort(_ port: UInt16) -> UInt16? {
 }
 
 private func chooseAvailableLoopbackPort(preferred: UInt16 = 4020) -> UInt16 {
-  if !isLoopbackPortOccupied(preferred), let bound = canBindLoopbackPort(preferred) {
+  if preferred != 0, !isLoopbackPortOccupied(preferred), let bound = canBindLoopbackPort(preferred) {
     return bound
   }
   return canBindLoopbackPort(0) ?? preferred
+}
+
+private func defaultDataDirectory() -> URL {
+  let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+  return base.appendingPathComponent("BotCamp", isDirectory: true)
 }
 
 private func resolveDataDirectory() -> URL {
@@ -202,21 +208,58 @@ private func resolveDataDirectory() -> URL {
      !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
     return URL(fileURLWithPath: override, isDirectory: true)
   }
-  let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-    ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-  return base.appendingPathComponent("BotCamp", isDirectory: true)
+  return defaultDataDirectory()
 }
 
-private func acquireSingleInstanceLock(in dataDir: URL) -> Int32? {
-  try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-  let lockPath = dataDir.appendingPathComponent("desktop.lock").path
-  let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
-  if fd < 0 { return nil }
-  if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-    close(fd)
-    return nil
+private enum DesktopInstance {
+  static let bundleID = "io.botcamp.desktop"
+
+  // HOME, TMPDIR and the workspace can all differ between copies of the same app.
+  // Keep the inode in place. The kernel drops the lock even on an abnormal exit.
+  static let userLockPath = "/private/tmp/\(bundleID).\(getuid()).lock"
+
+  static func lock(_ path: String) throws -> FileHandle? {
+    let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_uid == getuid(),
+          info.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EACCES) }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 { return handle }
+    if errno == EWOULDBLOCK { return nil }
+    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
   }
-  return fd
+
+  static func runningApp() -> NSRunningApplication? {
+    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+      $0.processIdentifier != getpid() && !$0.isTerminated && $0.isFinishedLaunching &&
+        $0.activationPolicy == .regular
+    }
+  }
+
+  static func claim() throws -> [FileHandle]? {
+    guard let userLock = try lock(userLockPath), runningApp() == nil else { return nil }
+    // Older builds only take the workspace lock. Continue to interoperate with them.
+    let dataDir = resolveDataDirectory()
+    try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+    guard let workspaceLock = try lock(dataDir.appendingPathComponent("desktop.lock").path) else {
+      return nil
+    }
+    return [userLock, workspaceLock]
+  }
+
+  static func reopen() {
+    guard let app = runningApp() else { return } // A concurrent winner is still starting.
+    app.unhide()
+    app.activate(options: [.activateAllWindows])
+    // Address the running process directly. Opening a bundle URL can start another copy.
+    let event = NSAppleEventDescriptor(
+      eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
+      targetDescriptor: NSAppleEventDescriptor(processIdentifier: app.processIdentifier),
+      returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+    )
+    _ = try? event.sendEvent(options: [.noReply, .neverInteract], timeout: 1)
+  }
 }
 
 private func loadOrCreateDesktopRunnerSecret(in dataDir: URL) throws -> String {
@@ -271,10 +314,12 @@ final class RuntimeSupervisor {
   private var children: [Process] = []
   private var logHandles: [FileHandle] = []
   private var stdinPipes: [Pipe] = []
+  private let isSelfTest: Bool
 
-  init(remoteServerURL: URL? = nil) throws {
-    self.port = chooseAvailableLoopbackPort(preferred: 4020)
-    self.dataDir = resolveDataDirectory()
+  init(remoteServerURL: URL? = nil, selfTestDirectory: URL? = nil) throws {
+    self.isSelfTest = selfTestDirectory != nil
+    self.port = chooseAvailableLoopbackPort(preferred: isSelfTest ? 0 : 4020)
+    self.dataDir = selfTestDirectory ?? resolveDataDirectory()
     self.localBaseURL = URL(string: "http://127.0.0.1:\(self.port)")!
     self.remoteServerURL = remoteServerURL
 
@@ -307,8 +352,11 @@ final class RuntimeSupervisor {
     }
 
     let isCloudMode = (remoteServerURL != nil)
-    var env = ProcessInfo.processInfo.environment
-    let home = NSHomeDirectory()
+    // Keep the embedded services' home, memory and Runner state in the fixture too.
+    let home = isSelfTest ? dataDir.path : NSHomeDirectory()
+    var env = isSelfTest
+      ? ["HOME": home, "CFFIXED_USER_HOME": home, "TMPDIR": home, "BOTCAMP_DESKTOP_DATA_DIR": home]
+      : ProcessInfo.processInfo.environment
     var nvmBinDirs: [String] = []
     let nvmNodesRoot = "\(home)/.nvm/versions/node"
     if let versions = try? fm.contentsOfDirectory(atPath: nvmNodesRoot) {
@@ -537,16 +585,35 @@ final class RuntimeSupervisor {
 
 private func runHeadlessSelfTest() -> Int32 {
   do {
+    let fm = FileManager.default
+    let requested = resolveDataDirectory().resolvingSymlinksInPath().standardizedFileURL
+    let desktop = defaultDataDirectory().resolvingSymlinksInPath().standardizedFileURL
+    // Only a dedicated override may receive the test writes. Also protect
+    // existing configs in custom workspaces, including aliases of the default.
+    let isolated = requested.path.caseInsensitiveCompare(desktop.path) == .orderedSame
+      || fm.fileExists(atPath: desktopConfigFileURL(in: requested).path)
+    let dataDir = isolated
+      ? fm.temporaryDirectory.appendingPathComponent("botcamp-self-test-\(UUID().uuidString)", isDirectory: true)
+      : requested
+    if isolated {
+      try fm.createDirectory(at: dataDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    }
+    defer {
+      if isolated {
+        do { try fm.removeItem(at: dataDir) }
+        catch { fputs("Self-test cleanup failed: \(error.localizedDescription)\n", stderr) }
+      }
+    }
+
     // Verify DesktopConfig persistence & URL normalization round-trip
-    let dataDir = resolveDataDirectory()
     try saveDesktopConfig(DesktopConfig(remoteServerURL: "https://cloud.botcamp.example.com/"), in: dataDir)
-    let loadedCloud = loadDesktopConfig(in: dataDir)
+    let loadedCloud = loadDesktopConfig(in: dataDir, useEnvironment: false)
     guard loadedCloud.remoteServerURL == "https://cloud.botcamp.example.com" else {
       fputs("Self-test failed: DesktopConfig cloud URL normalization mismatch (\(loadedCloud.remoteServerURL ?? "nil"))\n", stderr)
       return 1
     }
     try saveDesktopConfig(DesktopConfig(remoteServerURL: nil), in: dataDir)
-    let loadedLocal = loadDesktopConfig(in: dataDir)
+    let loadedLocal = loadDesktopConfig(in: dataDir, useEnvironment: false)
     guard loadedLocal.remoteServerURL == nil else {
       fputs("Self-test failed: DesktopConfig local reset mismatch\n", stderr)
       return 1
@@ -558,9 +625,9 @@ private func runHeadlessSelfTest() -> Int32 {
       return 1
     }
 
-    let supervisor = try RuntimeSupervisor(remoteServerURL: nil)
-    try supervisor.start()
+    let supervisor = try RuntimeSupervisor(selfTestDirectory: dataDir)
     defer { supervisor.stopAll() }
+    try supervisor.start()
 
     let rootURL = URL(string: "\(supervisor.activeWorkspaceURL.absoluteString)/") ?? supervisor.activeWorkspaceURL
     let accountsURL = supervisor.activeWorkspaceURL.appendingPathComponent("v1/platform/auth/accounts")
@@ -596,26 +663,54 @@ private func runHeadlessSelfTest() -> Int32 {
   }
 }
 
+private struct BlobExport {
+  let filename: String
+  let data: Data
+
+  init?(_ body: Any) {
+    guard let payload = body as? [String: String],
+          let name = payload["filename"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !name.isEmpty, !name.contains("/"), !name.contains("\0"), name != ".", name != "..",
+          let base64 = payload["base64"],
+          let decoded = Data(base64Encoded: base64), !decoded.isEmpty else { return nil }
+    filename = name
+    data = decoded
+  }
+}
+
+private struct PendingDownload {
+  let destination: URL
+  let temporary: URL
+
+  init(destination: URL) {
+    self.destination = destination
+    // WebKit needs a nonexistent file. A sibling keeps the final rename atomic.
+    temporary = destination.deletingLastPathComponent()
+      .appendingPathComponent(".botcamp-\(UUID().uuidString).download")
+  }
+
+  func finish() throws {
+    guard Darwin.rename(temporary.path, destination.path) == 0 else {
+      let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+      discard()
+      throw error
+    }
+  }
+
+  func discard() {
+    unlink(temporary.path)
+  }
+}
+
 final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandler {
   private var supervisor: RuntimeSupervisor?
   private var window: NSWindow?
   private var webView: WKWebView?
-  private var lockFd: Int32?
   private var modeStatusMenuItem: NSMenuItem?
+  private var pendingDownloads: [ObjectIdentifier: PendingDownload] = [:]
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     let dataDir = resolveDataDirectory()
-    guard let acquiredFd = acquireSingleInstanceLock(in: dataDir) else {
-      let currentPid = ProcessInfo.processInfo.processIdentifier
-      for running in NSRunningApplication.runningApplications(withBundleIdentifier: "io.botcamp.desktop")
-        where running.processIdentifier != currentPid {
-        running.activate(options: [.activateAllWindows])
-      }
-      NSApp.terminate(nil)
-      return
-    }
-    self.lockFd = acquiredFd
-
     let config = loadDesktopConfig(in: dataDir)
     let remoteURL = normalizeRemoteServerURL(config.remoteServerURL)
 
@@ -642,13 +737,19 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     true
   }
 
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    guard let window else { return true }
+    sender.unhide(nil)
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    window.makeKeyAndOrderFront(nil)
+    sender.activate(ignoringOtherApps: true)
+    return false
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
+    for pending in pendingDownloads.values { pending.discard() }
+    pendingDownloads.removeAll()
     supervisor?.stopAll()
-    if let fd = lockFd {
-      flock(fd, LOCK_UN)
-      close(fd)
-      lockFd = nil
-    }
   }
 
   private func modeIndicatorTitle(for remoteURL: URL?) -> String {
@@ -778,16 +879,33 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
         if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.botcampSaveBlob) return;
         ev.preventDefault();
         var filename = el.getAttribute("download") || "botcamp-export";
-        fetch(href).then(function(r) { return r.blob(); }).then(function(blob) {
+        fetch(href).then(function(r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.blob();
+        }).then(function(blob) {
           var reader = new FileReader();
-          reader.onloadend = function() {
-            var res = String(reader.result || "");
-            var comma = res.indexOf(",");
-            var b64 = comma >= 0 ? res.slice(comma + 1) : res;
-            window.webkit.messageHandlers.botcampSaveBlob.postMessage({ filename: filename, base64: b64 });
+          reader.onload = function() {
+            if (!(typeof reader.result === "string" && reader.result.includes(","))) {
+              window.alert("导出失败，文件数据格式无效。");
+              return;
+            }
+            var b64 = reader.result.slice(reader.result.indexOf(",") + 1);
+            if (!b64.trim()) {
+              window.alert("导出失败，文件内容为空。");
+              return;
+            }
+            try {
+              window.webkit.messageHandlers.botcampSaveBlob.postMessage({ filename: filename, base64: b64 });
+            } catch {
+              window.alert("导出失败，无法打开保存对话框。");
+            }
           };
+          reader.onerror = function() { window.alert("导出失败，无法读取文件。请重试。"); };
+          reader.onabort = function() { window.alert("文件读取已中止，未保存导出文件。"); };
           reader.readAsDataURL(blob);
-        }).catch(function() {});
+        }).catch(function() {
+          window.alert("导出失败，无法获取文件内容。请重试。");
+        });
       }, true);
     })();
     """
@@ -921,6 +1039,16 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     }
   }
 
+  private func reportDownloadError(_ detail: String) {
+    NSLog("BotCamp download failed: %@", detail)
+    guard let window else { return }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "无法保存文件"
+    alert.informativeText = detail
+    alert.beginSheetModal(for: window)
+  }
+
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
     guard isTrustedFrame(message.frameInfo) else {
       return
@@ -931,18 +1059,20 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
       saveSessionSnapshot(dict, in: sup.dataDir, remoteURL: sup.remoteServerURL)
       return
     }
-    if message.name == "botcampSaveBlob",
-       let payload = message.body as? [String: Any],
-       let filename = payload["filename"] as? String,
-       let base64 = payload["base64"] as? String,
-       let data = Data(base64Encoded: base64, options: [.ignoreUnknownCharacters]) {
-      let panel = NSSavePanel()
-      panel.nameFieldStringValue = filename
-      panel.canCreateDirectories = true
-      panel.beginSheetModal(for: window ?? NSWindow()) { response in
-        if response == .OK, let destURL = panel.url {
-          try? data.write(to: destURL, options: .atomic)
-        }
+    guard message.name == "botcampSaveBlob" else { return }
+    guard let blob = BlobExport(message.body), let window else {
+      reportDownloadError("导出的文件名或内容无效，请重新导出。")
+      return
+    }
+    let panel = NSSavePanel()
+    panel.nameFieldStringValue = blob.filename
+    panel.canCreateDirectories = true
+    panel.beginSheetModal(for: window) { response in
+      guard response == .OK, let destURL = panel.url else { return }
+      do {
+        try blob.data.write(to: destURL, options: .atomic)
+      } catch {
+        self.reportDownloadError(error.localizedDescription)
       }
     }
   }
@@ -1078,16 +1208,39 @@ final class BotCampAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, W
     suggestedFilename: String,
     completionHandler: @escaping (URL?) -> Void
   ) {
+    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+      completionHandler(nil)
+      reportDownloadError("下载失败，服务器返回 HTTP \(http.statusCode)。")
+      return
+    }
+    guard let window else { completionHandler(nil); return }
     let panel = NSSavePanel()
     panel.nameFieldStringValue = suggestedFilename
     panel.canCreateDirectories = true
-    panel.beginSheetModal(for: window ?? NSWindow()) { result in
+    panel.beginSheetModal(for: window) { result in
       if result == .OK, let dest = panel.url {
-        try? FileManager.default.removeItem(at: dest)
-        completionHandler(dest)
+        let pending = PendingDownload(destination: dest)
+        self.pendingDownloads[ObjectIdentifier(download)] = pending
+        completionHandler(pending.temporary)
       } else {
         completionHandler(nil)
       }
+    }
+  }
+
+  func downloadDidFinish(_ download: WKDownload) {
+    guard let pending = pendingDownloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+    do {
+      try pending.finish()
+    } catch {
+      reportDownloadError(error.localizedDescription)
+    }
+  }
+
+  func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+    pendingDownloads.removeValue(forKey: ObjectIdentifier(download))?.discard()
+    if (error as? URLError)?.code != .cancelled {
+      reportDownloadError(error.localizedDescription)
     }
   }
 
@@ -1179,8 +1332,24 @@ if CommandLine.arguments.contains("--self-test") {
   exit(runHeadlessSelfTest())
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-let delegate = BotCampAppDelegate()
-app.delegate = delegate
-app.run()
+do {
+  // Claim before AppKit activation, loading a workspace or spawning any services.
+  guard let locks = try DesktopInstance.claim() else {
+    if CommandLine.arguments.contains("--require-new-instance") {
+      fputs("BotCamp is already running. Skipping desktop smoke test.\n", stderr)
+      exit(EX_TEMPFAIL)
+    }
+    DesktopInstance.reopen()
+    exit(EXIT_SUCCESS)
+  }
+  withExtendedLifetime(locks) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let delegate = BotCampAppDelegate()
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+  }
+} catch {
+  fputs("BotCamp could not lock the desktop workspace: \(error.localizedDescription)\n", stderr)
+  exit(EXIT_FAILURE)
+}

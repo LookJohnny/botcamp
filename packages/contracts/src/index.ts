@@ -7,6 +7,8 @@ export * from "./distribution.js";
 export * from "./cloud-sync.js";
 export * from "./oar-runtimes.js";
 export * from "./cli-memory.js";
+export * from "./commercial-deal-os.js";
+export * from "./a2a.js";
 
 export type PackageLayer = "app" | "service" | "package";
 
@@ -36,3 +38,7 @@ export const CONTRACTS_PACKAGE = definePackageBoundary({
   responsibility:
     "Frozen /v1 API contracts, event envelopes, error codes, capability evidence, permission profiles, and scoped data-plane schemas.",
 });
+
+export * from "./v55-discovery.js";
+export * from "./v55.js";
+export * from "./v55-shelf.js";

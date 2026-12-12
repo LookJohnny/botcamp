@@ -14,6 +14,7 @@ import {
   type CliMemoryOverviewResponse,
   type MessageAttachment,
 } from "./types.js";
+import { formatShortTime } from "./utils.js";
 
 export type CliIntentFilterTab = "all" | "explicit" | "latent" | "scheduled";
 
@@ -93,6 +94,38 @@ export function formatCliFamilyLabel(rawFamilyOrConnector: string): string {
     if (entry?.displayName) return entry.displayName;
   }
   return candidate.charAt(0).toUpperCase() + candidate.slice(1);
+}
+
+/** Keep the conversation and all notebook tabs on the same job state. */
+export function describeCliMemoryPulse(
+  overview: CliMemoryOverviewResponse | null | undefined,
+  submitting = false,
+) {
+  const phase = submitting ? "submitting" : overview?.active_pulse_status;
+  if (phase === "submitting") {
+    return { phase, title: "正在提交整理请求", detail: "", button: "提交中", busy: true };
+  }
+  if (phase !== "queued" && phase !== "running" && phase !== "failed") return null;
+  const family = overview?.active_pulse_cli_family?.trim();
+  const assistant = family ? formatCliFamilyLabel(family) : "本机助手";
+  if (phase === "failed") {
+    return {
+      phase,
+      title: `${assistant} 整理失败`,
+      detail: overview?.active_pulse_error?.trim() || "请检查助手是否在线后重试。",
+      button: "重试整理",
+      busy: false,
+    };
+  }
+  // The timestamp is the job creation time, including time spent in the queue.
+  const time = formatShortTime(overview?.active_pulse_started_at ?? "");
+  return {
+    phase,
+    title: phase === "queued" ? `已排队，等待 ${assistant} 接收` : `${assistant} 正在整理小本本`,
+    detail: time ? `${time} 提交` : "",
+    button: phase === "queued" ? "排队中" : "整理中",
+    busy: true,
+  };
 }
 
 export function stripBotcampMemoryIndexBlock(markdown: string): string {

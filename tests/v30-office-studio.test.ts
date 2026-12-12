@@ -134,11 +134,13 @@ describe("BotCamp v3.0 Office Studio: one indoor office where space equals the w
     expect(renderer).not.toContain("shadowMap");
 
     const app = fs.readFileSync(path.join(clientRoot, "App.tsx"), "utf8");
-    expect(app).toContain("<OfficeStage");
+    expect(app).not.toContain("<OfficeStage");
     expect(app).not.toContain("CampIslandStage");
 
     const rail = fs.readFileSync(path.join(clientRoot, "components/GlobalRail.tsx"), "utf8");
-    expect(rail).toContain("<span>工作室</span>");
+    expect(rail).toContain('data-testid="rail-plaza"');
+    expect(rail).not.toContain('data-testid="rail-camp"');
+    expect(rail).not.toContain("<span>工作室</span>");
 
     const stage = fs.readFileSync(path.join(clientRoot, "components/OfficeStage.tsx"), "utf8");
     for (const anchor of [
@@ -631,9 +633,8 @@ describe("BotCamp v3.0 Office Studio: one indoor office where space equals the w
     expect(pipSrc).toContain("StudioTasksContext");
 
     const appSrc = fs.readFileSync(path.join(clientRoot, "App.tsx"), "utf8");
-    expect(appSrc).toContain("const OfficeStage = lazy(");
-    expect(appSrc).toContain("<Suspense");
-    expect(appSrc).toContain("StudioTasksContext.Provider");
+    expect(appSrc).not.toContain("const OfficeStage = lazy(");
+    expect(appSrc).not.toContain("StudioTasksContext.Provider");
     expect(appSrc).not.toContain("隐藏营地");
     expect(appSrc).not.toContain("工坊星火");
 

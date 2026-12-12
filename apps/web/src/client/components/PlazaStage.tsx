@@ -14,7 +14,12 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { platformApi } from "../api.js";
 import type {
+  A2AMoney,
+  A2ANegotiationSessionView,
+  A2ANegotiationStopReason,
+  A2ANegotiationTurnKind,
   ActorView,
   CircleDetailView,
   CircleMineralTone,
@@ -51,6 +56,887 @@ const NON_RECEPTIONIST_BOT_HANDLES = new Set([
   "claude_reviewer",
   "codex_fixer",
 ]);
+
+function formatA2ANegotiationMoney(
+  money: A2AMoney | null | undefined,
+): string | null {
+  if (!money || !Number.isFinite(money.amount_minor)) {
+    return null;
+  }
+  const major = money.amount_minor / 100;
+  const code = money.currency.toUpperCase();
+  if (code === "CNY" || code === "RMB") {
+    return `¥${major.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}`;
+  }
+  if (code === "USD") {
+    return `$${major.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+  }
+  return `${code} ${major.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+}
+
+function formatA2ATurnKindLabel(kind: A2ANegotiationTurnKind): string {
+  switch (kind) {
+    case "offer":
+      return "公开报价";
+    case "counter":
+      return "结构化还价";
+    case "clarify":
+      return "边界追问";
+    case "accept":
+      return "条款达成";
+    case "decline":
+      return "不匹配婉拒";
+    case "escalate":
+      return "转主理人拍板";
+  }
+}
+
+function formatA2AStopReasonLabel(
+  reason: A2ANegotiationStopReason | null,
+): string | null {
+  switch (reason) {
+    case "matched":
+      return "双方条款达成一致";
+    case "mismatched":
+      return "预算或交付边界未重合";
+    case "escalate_to_human":
+      return "关键分歧转双方主理人拍板";
+    case "turn_limit":
+      return "达到有界轮次上限自动收敛";
+    case "token_limit":
+      return "触发 Token 预算护栏自动熔断";
+    case "duplicate_semantic":
+      return "连续重复语义防环自动收敛";
+    case "timeout":
+      return "会话超时自动收敛";
+    case "revoked":
+      return "授权已撤回中止";
+    default:
+      return null;
+  }
+}
+
+interface PlazaA2ANegotiationModalProps {
+  readonly open: boolean;
+  readonly post: SocialPostView | null;
+  readonly me: ActorView | null;
+  readonly availableBots: readonly ActorView[];
+  readonly onClose: () => void;
+  readonly onNotifyToast?: (message: string) => void;
+}
+
+function PlazaA2ANegotiationModal({
+  open,
+  post,
+  me,
+  availableBots,
+  onClose,
+  onNotifyToast,
+}: PlazaA2ANegotiationModalProps) {
+  const ownedDelegateBots = useMemo(
+    () =>
+      availableBots.filter(
+        (b) => b.kind === "bot" && me !== null && b.owner_handle === me.handle,
+      ),
+    [availableBots, me],
+  );
+
+  const [delegateBotHandle, setDelegateBotHandle] = useState("");
+  const [publicBrief, setPublicBrief] = useState("");
+  const [currency, setCurrency] = useState<"CNY" | "USD">("CNY");
+  const [initialBudgetYuan, setInitialBudgetYuan] = useState("");
+  const [deliveryDaysText, setDeliveryDaysText] = useState("");
+  const [privateCeilingYuan, setPrivateCeilingYuan] = useState("");
+  const [privateNotes, setPrivateNotes] = useState("");
+  const [maxTurns, setMaxTurns] = useState<3 | 4 | 5>(4);
+  const [submitting, setSubmitting] = useState(false);
+  const [decidingConclusion, setDecidingConclusion] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [session, setSession] = useState<A2ANegotiationSessionView | null>(
+    null,
+  );
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const requestGenRef = useRef(0);
+  const ownedDelegateBotsRef = useRef(ownedDelegateBots);
+  ownedDelegateBotsRef.current = ownedDelegateBots;
+  const targetPostId = post?.post_id ?? null;
+  const viewerActorKey = me ? `${me.actor_id}:${me.handle}` : "";
+
+  useEffect(() => {
+    requestGenRef.current += 1;
+    setSubmitting(false);
+    setDecidingConclusion(false);
+    setDelegateBotHandle(
+      open && targetPostId !== null
+        ? (ownedDelegateBotsRef.current[0]?.handle ?? "")
+        : "",
+    );
+    setPublicBrief("");
+    setCurrency("CNY");
+    setInitialBudgetYuan("");
+    setDeliveryDaysText("");
+    setPrivateCeilingYuan("");
+    setPrivateNotes("");
+    setMaxTurns(4);
+    setErrorMsg(null);
+    setSession(null);
+  }, [open, targetPostId, viewerActorKey]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (
+      delegateBotHandle !== "" &&
+      !ownedDelegateBots.some((b) => b.handle === delegateBotHandle)
+    ) {
+      setDelegateBotHandle(ownedDelegateBots[0]?.handle ?? "");
+    }
+  }, [open, delegateBotHandle, ownedDelegateBots]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    return attachModalFocusTrap(dialogRef.current);
+  }, [open]);
+
+  if (!open || !post) {
+    return null;
+  }
+
+  const gatekeeperName =
+    post.screening?.bot?.display_name ||
+    `${post.author.display_name} 的守门助手`;
+  const postTitleFallback =
+    post.title.trim() ||
+    post.body.trim().split("\n")[0]?.slice(0, 38) ||
+    `${post.author.display_name} 的合作动态`;
+
+  const parseMoneyInput = (rawText: string): A2AMoney | null | "invalid" => {
+    const trimmed = rawText.trim().replace(/[,，\s]/g, "");
+    if (trimmed.length === 0) {
+      return null;
+    }
+    const val = Number(trimmed);
+    if (!Number.isFinite(val) || val <= 0 || val > 100_000_000) {
+      return "invalid";
+    }
+    return {
+      amount_minor: Math.round(val * 100),
+      currency,
+    };
+  };
+
+  const handleLaunchNegotiation = async (): Promise<void> => {
+    if (submitting) return;
+    setErrorMsg(null);
+
+    const parsedInitial = parseMoneyInput(initialBudgetYuan);
+    if (parsedInitial === "invalid") {
+      setErrorMsg("请填写大于 0 的有效公开初始报价金额。");
+      return;
+    }
+    const parsedCeiling = parseMoneyInput(privateCeilingYuan);
+    if (parsedCeiling === "invalid") {
+      setErrorMsg("请填写大于 0 的有效最高预算底牌金额。");
+      return;
+    }
+    if (
+      parsedInitial !== null &&
+      parsedCeiling !== null &&
+      parsedCeiling.amount_minor < parsedInitial.amount_minor
+    ) {
+      setErrorMsg("最高预算底牌不能低于公开初始报价。");
+      return;
+    }
+
+    let parsedDays: number | undefined;
+    if (deliveryDaysText.trim().length > 0) {
+      const daysNum = Number(deliveryDaysText.trim());
+      if (!Number.isInteger(daysNum) || daysNum < 1 || daysNum > 365) {
+        setErrorMsg("期望交付周期需为 1–365 的整数天数。");
+        return;
+      }
+      parsedDays = daysNum;
+    }
+
+    const effectiveBrief =
+      publicBrief.trim() ||
+      `围绕《${postTitleFallback}》接洽合作范围、里程碑交付周期与报价方案。`;
+
+    const gen = requestGenRef.current + 1;
+    requestGenRef.current = gen;
+    setSubmitting(true);
+    try {
+      const res = await platformApi.startA2ANegotiation({
+        ...(delegateBotHandle.trim()
+          ? { delegate_bot_handle: delegateBotHandle.trim() }
+          : {}),
+        target_host_handle: post.author.handle,
+        ...(post.screening?.bot?.handle
+          ? { target_bot_handle: post.screening.bot.handle }
+          : {}),
+        source_post_id: post.post_id,
+        topic_title: postTitleFallback,
+        public_brief: effectiveBrief,
+        ...(parsedInitial !== null
+          ? { public_initial_budget: parsedInitial }
+          : {}),
+        ...(parsedCeiling !== null
+          ? { private_max_budget_ceiling: parsedCeiling }
+          : {}),
+        ...(privateNotes.trim()
+          ? { private_non_disclosable_notes: privateNotes.trim() }
+          : {}),
+        ...(parsedDays !== undefined
+          ? { target_delivery_days: parsedDays }
+          : {}),
+        max_turns: maxTurns,
+        auto_run_to_conclusion: true,
+      });
+      if (requestGenRef.current !== gen) return;
+      setSession(res.session);
+      onNotifyToast?.("双边 Agent 自动接洽已完成，结论卡已生成");
+    } catch (err) {
+      if (requestGenRef.current !== gen) return;
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : "发起双边 Agent 自动接洽失败，请稍后重试",
+      );
+    } finally {
+      if (requestGenRef.current === gen) {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  const handleConclusionDecision = async (
+    decision: "accept" | "reject",
+  ): Promise<void> => {
+    if (!session || decidingConclusion) return;
+    const gen = requestGenRef.current + 1;
+    requestGenRef.current = gen;
+    setDecidingConclusion(true);
+    setErrorMsg(null);
+    try {
+      const res = await platformApi.decideA2AConclusionCard(
+        session.session_id,
+        {
+          decision,
+          auto_draft_deal_proposal: decision === "accept",
+        },
+      );
+      if (requestGenRef.current !== gen) return;
+      setSession(res.session);
+      onNotifyToast?.(
+        decision === "accept"
+          ? "已确认接洽结论卡，已同步推进合作方案"
+          : "已婉拒归档本次接洽结论卡",
+      );
+    } catch (err) {
+      if (requestGenRef.current !== gen) return;
+      setErrorMsg(
+        err instanceof Error ? err.message : "提交结论卡决策失败，请重试",
+      );
+    } finally {
+      if (requestGenRef.current === gen) {
+        setDecidingConclusion(false);
+      }
+    }
+  };
+
+  const conclusionCard = session?.my_conclusion_card ?? null;
+  const agreedPriceText = formatA2ANegotiationMoney(
+    conclusionCard?.agreed_offer?.proposed_price,
+  );
+
+  return (
+    <div
+      className="bc-modal-backdrop bc-editorial-modal-backdrop"
+      onClick={onClose}
+      role="presentation"
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="bc-create-circle-modal bc-minimal-circle-modal"
+        data-testid="plaza-a2a-negotiation-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="plaza-a2a-modal-heading"
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          maxWidth: 620,
+          width: "calc(100vw - 28px)",
+          maxHeight: "88vh",
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        <div
+          className="bc-minimal-modal-head"
+          style={{ alignItems: "flex-start", gap: 10 }}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <h2
+                id="plaza-a2a-modal-heading"
+                className="bc-minimal-modal-title"
+              >
+                双边 Agent 自主接洽与防泄密博弈
+              </h2>
+              <span
+                data-testid="plaza-a2a-firewall-badge"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  background: "rgba(16, 185, 129, 0.14)",
+                  color: "var(--bc-success, #059669)",
+                  border: "1px solid rgba(16, 185, 129, 0.34)",
+                }}
+              >
+                🔒 底牌防泄密网关已生效
+              </span>
+            </div>
+            <span
+              style={{
+                fontSize: 12,
+                color: "var(--bc-text-muted, #64748b)",
+              }}
+            >
+              目标主理人：@{post.author.handle} · 对端守门：{gatekeeperName}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="bc-minimal-icon-btn"
+            onClick={onClose}
+            aria-label="关闭双边接洽弹窗"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div
+          className="bc-minimal-modal-body"
+          style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          {!session ? (
+            <>
+              <div className="bc-minimal-field">
+                <label
+                  className="bc-minimal-label"
+                  htmlFor="plaza-a2a-delegate-select"
+                >
+                  我的代理助手（Delegate Agent）
+                </label>
+                <select
+                  id="plaza-a2a-delegate-select"
+                  className="bc-field-input bc-minimal-input"
+                  data-testid="plaza-a2a-delegate-bot-select"
+                  value={delegateBotHandle}
+                  onChange={(e) => setDelegateBotHandle(e.target.value)}
+                >
+                  {ownedDelegateBots.map((bot) => (
+                    <option key={bot.handle} value={bot.handle}>
+                      {bot.display_name} (@{bot.handle})
+                    </option>
+                  ))}
+                  <option value="">
+                    {ownedDelegateBots.length > 0
+                      ? "由平台默认指派我的代理助手"
+                      : "我的专属代理助手（自动托管派单）"}
+                  </option>
+                </select>
+              </div>
+
+              <div className="bc-minimal-field">
+                <label
+                  className="bc-minimal-label"
+                  htmlFor="plaza-a2a-brief-input"
+                >
+                  公开合作诉求与范围（可发送给对方守门助手）
+                </label>
+                <textarea
+                  id="plaza-a2a-brief-input"
+                  rows={3}
+                  className="bc-field-input bc-minimal-textarea"
+                  data-testid="plaza-a2a-public-brief-input"
+                  placeholder={`例如：围绕《${postTitleFallback}》，希望确认一期核心交付模块、验收标准与排期窗口…`}
+                  value={publicBrief}
+                  onChange={(e) => setPublicBrief(e.target.value)}
+                />
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 110px 130px",
+                  gap: 8,
+                }}
+              >
+                <div className="bc-minimal-field">
+                  <label
+                    className="bc-minimal-label"
+                    htmlFor="plaza-a2a-initial-offer"
+                  >
+                    公开初始报价（选填）
+                  </label>
+                  <input
+                    id="plaza-a2a-initial-offer"
+                    type="number"
+                    min={1}
+                    step="100"
+                    className="bc-field-input bc-minimal-input"
+                    data-testid="plaza-a2a-initial-budget-input"
+                    placeholder="如 30000"
+                    value={initialBudgetYuan}
+                    onChange={(e) => setInitialBudgetYuan(e.target.value)}
+                  />
+                </div>
+                <div className="bc-minimal-field">
+                  <label
+                    className="bc-minimal-label"
+                    htmlFor="plaza-a2a-currency"
+                  >
+                    币种
+                  </label>
+                  <select
+                    id="plaza-a2a-currency"
+                    className="bc-field-input bc-minimal-input"
+                    data-testid="plaza-a2a-currency-select"
+                    value={currency}
+                    onChange={(e) =>
+                      setCurrency(e.target.value === "USD" ? "USD" : "CNY")
+                    }
+                  >
+                    <option value="CNY">CNY (元)</option>
+                    <option value="USD">USD ($)</option>
+                  </select>
+                </div>
+                <div className="bc-minimal-field">
+                  <label
+                    className="bc-minimal-label"
+                    htmlFor="plaza-a2a-days"
+                  >
+                    目标周期（天）
+                  </label>
+                  <input
+                    id="plaza-a2a-days"
+                    type="number"
+                    min={1}
+                    max={365}
+                    className="bc-field-input bc-minimal-input"
+                    data-testid="plaza-a2a-delivery-days-input"
+                    placeholder="如 21"
+                    value={deliveryDaysText}
+                    onChange={(e) => setDeliveryDaysText(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div
+                data-testid="plaza-a2a-private-vault-box"
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  border: "1px solid rgba(245, 158, 11, 0.42)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <label
+                  className="bc-minimal-label"
+                  htmlFor="plaza-a2a-private-ceiling"
+                  style={{ fontWeight: 600 }}
+                >
+                  🔒 仅我方助手知晓的最高预算底牌（出站防火墙硬隔离，绝不发给对方）
+                </label>
+                <input
+                  id="plaza-a2a-private-ceiling"
+                  type="number"
+                  min={1}
+                  step="100"
+                  className="bc-field-input bc-minimal-input"
+                  data-testid="plaza-a2a-private-ceiling-input"
+                  placeholder="如 50000（仅用于我方代理评估对方还价，出站硬拦截零外泄）"
+                  value={privateCeilingYuan}
+                  onChange={(e) => setPrivateCeilingYuan(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="bc-field-input bc-minimal-input"
+                  data-testid="plaza-a2a-private-notes-input"
+                  placeholder="选填：私密谈判底线备注（如：可接受分两期验收，绝不向对端透露此备注）"
+                  value={privateNotes}
+                  onChange={(e) => setPrivateNotes(e.target.value)}
+                />
+              </div>
+
+              <div className="bc-minimal-field">
+                <span className="bc-minimal-label">
+                  最大自动博弈轮次（有界状态机防死循环 + Token 预算熔断）
+                </span>
+                <div
+                  data-testid="plaza-a2a-max-turns-group"
+                  style={{ display: "flex", gap: 8 }}
+                >
+                  {([3, 4, 5] as const).map((turnOpt) => {
+                    const active = maxTurns === turnOpt;
+                    return (
+                      <button
+                        key={turnOpt}
+                        type="button"
+                        className="bc-minimal-inquire-pill"
+                        data-testid={`plaza-a2a-max-turns-${String(turnOpt)}`}
+                        aria-pressed={active}
+                        onClick={() => setMaxTurns(turnOpt)}
+                        style={
+                          active
+                            ? {
+                                fontWeight: 700,
+                                borderColor: "var(--bc-accent, #2563eb)",
+                                background: "rgba(37, 99, 235, 0.14)",
+                              }
+                            : undefined
+                        }
+                      >
+                        最多 {String(turnOpt)} 轮
+                        {turnOpt === 4 ? "（推荐）" : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              data-testid="plaza-a2a-session-result"
+            >
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: "rgba(148, 163, 184, 0.12)",
+                  fontSize: 12,
+                }}
+              >
+                <span>
+                  🤖 @{session.delegate.bot_handle} ↔ @
+                  {session.gatekeeper.bot_handle} · 已博弈{" "}
+                  <strong>
+                    {String(session.turns_used)}/{String(session.max_turns)}
+                  </strong>{" "}
+                  轮
+                </span>
+                <span>
+                  Token 消耗：{String(session.tokens_used)}/
+                  {String(session.token_limit)}
+                  {session.stop_reason
+                    ? ` · ${formatA2AStopReasonLabel(session.stop_reason) ?? session.stop_reason}`
+                    : ""}
+                </span>
+              </div>
+
+              <div
+                data-testid="plaza-a2a-turns-list"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  maxHeight: 280,
+                  overflowY: "auto",
+                  paddingRight: 2,
+                }}
+              >
+                {session.turns.map((turn) => {
+                  const isDelegate = turn.sender_side === "delegate";
+                  const turnPriceText = formatA2ANegotiationMoney(
+                    turn.offer.proposed_price,
+                  );
+                  return (
+                    <div
+                      key={turn.turn_id}
+                      data-testid="plaza-a2a-turn-bubble"
+                      style={{
+                        alignSelf: isDelegate ? "flex-end" : "flex-start",
+                        maxWidth: "88%",
+                        padding: "9px 12px",
+                        borderRadius: 10,
+                        border: isDelegate
+                          ? "1px solid rgba(37, 99, 235, 0.32)"
+                          : "1px solid rgba(148, 163, 184, 0.34)",
+                        background: isDelegate
+                          ? "rgba(37, 99, 235, 0.09)"
+                          : "rgba(148, 163, 184, 0.1)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          fontSize: 11,
+                        }}
+                      >
+                        <strong>
+                          #{String(turn.seq)}{" "}
+                          {isDelegate ? "我方代理" : "对端守门"} ·{" "}
+                          {turn.sender_bot_display_name}
+                        </strong>
+                        <span
+                          style={{
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "rgba(15, 23, 42, 0.08)",
+                          }}
+                        >
+                          {formatA2ATurnKindLabel(turn.kind)}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                        {turn.public_message}
+                      </div>
+
+                      {turnPriceText !== null ||
+                      turn.offer.delivery_days !== null ||
+                      turn.offer.scope_items.length > 0 ? (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: 6,
+                            fontSize: 11,
+                            color: "var(--bc-text-muted, #475569)",
+                          }}
+                        >
+                          {turnPriceText !== null ? (
+                            <span>报价：{turnPriceText}</span>
+                          ) : null}
+                          {turn.offer.delivery_days !== null ? (
+                            <span>
+                              周期：{String(turn.offer.delivery_days)} 天
+                            </span>
+                          ) : null}
+                          {turn.offer.scope_items.length > 0 ? (
+                            <span>
+                              范围：{turn.offer.scope_items.slice(0, 3).join("、")}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      <div
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--bc-success, #059669)",
+                        }}
+                      >
+                        {turn.reserve_firewall_scrubbed
+                          ? "🛡️ 出站防泄密网关已拦截并擦除敏感底牌字样"
+                          : "🛡️ 出站防泄密校验通过（零底牌外泄）"}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {conclusionCard ? (
+                <div
+                  data-testid="plaza-a2a-conclusion-card"
+                  style={{
+                    padding: "11px 13px",
+                    borderRadius: 10,
+                    border: "1px solid rgba(16, 185, 129, 0.38)",
+                    background: "rgba(16, 185, 129, 0.08)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <strong style={{ fontSize: 13 }}>
+                      {conclusionCard.terminal_outcome === "matched"
+                        ? "✅ 主理人结论卡：双方条款初步匹配"
+                        : conclusionCard.terminal_outcome === "mismatched"
+                          ? "⚠️ 主理人结论卡：条件暂未重合"
+                          : "🧑‍⚖️ 主理人结论卡：建议人工介入拍板"}
+                    </strong>
+                    <span style={{ fontSize: 11, opacity: 0.78 }}>
+                      条款指纹 #{conclusionCard.shared_terms_sha256.slice(0, 10)}
+                    </span>
+                  </div>
+
+                  <div style={{ fontSize: 13, lineHeight: 1.55 }}>
+                    {conclusionCard.summary_zh}
+                  </div>
+
+                  {agreedPriceText !== null ||
+                  conclusionCard.agreed_offer?.delivery_days ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 10,
+                        fontSize: 12,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {agreedPriceText !== null ? (
+                        <span>拟定金额：{agreedPriceText}</span>
+                      ) : null}
+                      {conclusionCard.agreed_offer?.delivery_days ? (
+                        <span>
+                          拟定周期：
+                          {String(conclusionCard.agreed_offer.delivery_days)} 天
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {conclusionCard.unresolved_items.length > 0 ? (
+                    <div style={{ fontSize: 11.5, opacity: 0.86 }}>
+                      待拍板事项：{conclusionCard.unresolved_items.join("；")}
+                    </div>
+                  ) : null}
+
+                  {conclusionCard.decision === "pending" ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 8,
+                        marginTop: 2,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="bc-minimal-primary-btn"
+                        data-testid="plaza-a2a-accept-conclusion-btn"
+                        disabled={decidingConclusion}
+                        onClick={() => void handleConclusionDecision("accept")}
+                      >
+                        {decidingConclusion
+                          ? "处理中…"
+                          : "✅ 确认意向并生成合作方案"}
+                      </button>
+                      <button
+                        type="button"
+                        className="bc-minimal-ghost-btn"
+                        data-testid="plaza-a2a-reject-conclusion-btn"
+                        disabled={decidingConclusion}
+                        onClick={() => void handleConclusionDecision("reject")}
+                      >
+                        婉拒归档
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>
+                      当前状态：
+                      {conclusionCard.decision === "accepted"
+                        ? "✅ 已确认意向（可在工作台查看正式合作方案）"
+                        : "已婉拒归档"}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          {errorMsg ? (
+            <div className="bc-minimal-error" role="alert">
+              {errorMsg}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="bc-minimal-modal-foot">
+          {session ? (
+            <button
+              type="button"
+              className="bc-minimal-ghost-btn"
+              data-testid="plaza-a2a-reset-btn"
+              disabled={decidingConclusion}
+              onClick={() => {
+                if (decidingConclusion) return;
+                requestGenRef.current += 1;
+                setSubmitting(false);
+                setDecidingConclusion(false);
+                setSession(null);
+                setErrorMsg(null);
+              }}
+            >
+              重新调整底牌再谈一轮
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="bc-minimal-ghost-btn"
+            onClick={onClose}
+          >
+            关闭
+          </button>
+          {!session ? (
+            <button
+              type="button"
+              className="bc-minimal-primary-btn"
+              data-testid="plaza-a2a-start-btn"
+              disabled={submitting}
+              onClick={() => void handleLaunchNegotiation()}
+            >
+              {submitting
+                ? "双边 Agent 自动博弈中…"
+                : "🚀 启动双边 Agent 自动接洽"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function isDisallowedReceptionistBot(bot: ActorView): boolean {
   const handle = bot.handle.toLowerCase();
@@ -318,6 +1204,7 @@ export function CreateCircleModal({
 }
 
 export interface PlazaStageProps {
+  readonly onOpenOpportunities?: () => void;
   readonly me: ActorView | null;
   readonly tab: SocialFeedTab;
   readonly onSelectTab?: (tab: SocialFeedTab) => void;
@@ -444,11 +1331,87 @@ export interface PlazaStageProps {
   readonly onOpenCreateCircleModal?: () => void;
   readonly savedNotes?: readonly MessageView[] | undefined;
   readonly onOpenSavedMessages?: (() => void) | undefined;
+  readonly intakePublicPath?: string | null | undefined;
+  readonly onOpenIntakeModal?:
+    | ((tab?: "link_setup" | "paste_triage") => void)
+    | undefined;
+  readonly onIntakeLinkCreated?: (() => void) | undefined;
+  readonly onNotifyToast?: ((msg: string) => void) | undefined;
+}
+
+async function copyPlazaTextWithFallback(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback
+  }
+  if (typeof document === "undefined") return false;
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "true");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 type CircleSpaceTab = "stream" | "essence" | "pairings";
+type PlazaCommercialStreamFilter =
+  | "all"
+  | "overflow_leads"
+  | "certified_supply";
+
+function isCertifiedSupplyPost(post: SocialPostView): boolean {
+  if (post.overflow_lead_meta) {
+    return false;
+  }
+  // Exclude demand, hiring, rental, event, and alert posts so demand posts never appear under certified supply
+  if (
+    post.post_category === "hiring" ||
+    post.post_category === "rental" ||
+    post.post_category === "event" ||
+    post.distribution?.content_modality === "demand" ||
+    post.distribution?.content_modality === "event" ||
+    post.distribution?.content_modality === "alert"
+  ) {
+    return false;
+  }
+  const proof = post.author_commercial_proof;
+  const hasAuthoritativeCommercialProof = Boolean(
+    proof &&
+      (proof.certified_service_titles.length > 0 ||
+        proof.verified_locked_deals_count > 0),
+  );
+  if (!hasAuthoritativeCommercialProof) {
+    return false;
+  }
+  const isServiceOrSupplyClassification =
+    post.post_category === "service" ||
+    post.distribution?.content_modality === "supply";
+  if (isServiceOrSupplyClassification) {
+    return true;
+  }
+  // Allow certified service package posts published without an explicit non-service category
+  return Boolean(
+    (proof?.certified_service_titles.length ?? 0) > 0 &&
+      (post.post_category === undefined ||
+        post.post_category === "general" ||
+        post.post_category === "tech"),
+  );
+}
 
 export function PlazaStage({
+  onOpenOpportunities,
   me,
   tab,
   onSelectTab,
@@ -507,7 +1470,14 @@ export function PlazaStage({
   onOpenCreateCircleModal,
   savedNotes = [],
   onOpenSavedMessages,
+  intakePublicPath = null,
+  onOpenIntakeModal,
+  onIntakeLinkCreated,
+  onNotifyToast,
 }: PlazaStageProps) {
+  const [generatingPostIntakeId, setGeneratingPostIntakeId] = useState<
+    string | null
+  >(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const discoveryTopbarRef = useRef<HTMLElement | null>(null);
@@ -532,6 +1502,8 @@ export function PlazaStage({
     onSearchQueryChange?.(nextVal);
   };
   const [aiScreeningOnly, setAiScreeningOnly] = useState<boolean>(false);
+  const [commercialStreamFilter, setCommercialStreamFilter] =
+    useState<PlazaCommercialStreamFilter>("all");
 
   const [inquiringPostId, setInquiringPostId] = useState<string | null>(null);
   const [connectingPairingId, setConnectingPairingId] = useState<string | null>(
@@ -550,6 +1522,9 @@ export function PlazaStage({
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const [headerMoreTopPx, setHeaderMoreTopPx] = useState<number | null>(null);
   const [posterPost, setPosterPost] = useState<SocialPostView | null>(null);
+  const [a2aTargetPost, setA2aTargetPost] = useState<SocialPostView | null>(
+    null,
+  );
   const [localDismissedIds, setLocalDismissedIds] = useState<
     Record<string, boolean>
   >({});
@@ -1108,6 +2083,20 @@ export function PlazaStage({
         seenExtraTags.add(lower);
         return true;
       });
+    const commercialProof = post.author_commercial_proof ?? null;
+    const showCommercialProofBadge = Boolean(
+      commercialProof &&
+        (commercialProof.verified_locked_deals_count > 0 ||
+          commercialProof.certified_service_titles.length > 0),
+    );
+    const responseTimingLabel = commercialProof
+      ? commercialProof.response_sla_label?.trim() ||
+        (commercialProof.median_quote_turnaround_minutes !== null &&
+        commercialProof.median_quote_turnaround_minutes > 0
+          ? `约 ${String(commercialProof.median_quote_turnaround_minutes)} 分钟响应出单`
+          : null)
+      : null;
+    const overflowMeta = post.overflow_lead_meta ?? null;
 
     return (
       <article
@@ -1119,45 +2108,146 @@ export function PlazaStage({
         data-testid={`plaza-post-${post.post_id}`}
       >
         <header className="bc-minimal-post-header">
-          <button
-            type="button"
-            className="bc-minimal-post-author"
+          <div
             style={{
-              background: "transparent",
-              border: 0,
-              padding: 0,
-              font: "inherit",
-              textAlign: "left",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              minWidth: 0,
             }}
-            aria-label={`查看 ${post.author.display_name} (@${post.author.handle}) 的个人资料`}
-            onClick={() => onOpenProfile(post.author.handle)}
           >
-            <Avatar
-              hue={post.author.avatar_hue}
-              emoji={post.author.avatar_emoji}
-              label={post.author.display_name}
-              size={32}
-              kind={post.author.kind}
-              onlineState={post.author.online_state}
-              villager={null}
-            />
-            <span className="bc-minimal-author-name">
-              {post.author.display_name}
-            </span>
-            <span className="bc-minimal-meta-dot">·</span>
-            <span className="bc-minimal-post-time">
-              {formatShortTime(post.created_at)}
-            </span>
-            {post.edited_at ? (
-              <span
-                className="bc-post-edited-label"
-                data-testid={`post-edited-badge-${post.post_id}`}
-                title={`编辑于 ${formatShortTime(post.edited_at)}`}
-              >
-                已编辑
+            <button
+              type="button"
+              className="bc-minimal-post-author"
+              style={{
+                background: "transparent",
+                border: 0,
+                padding: 0,
+                font: "inherit",
+                textAlign: "left",
+              }}
+              aria-label={`查看 ${post.author.display_name} (@${post.author.handle}) 的个人资料`}
+              onClick={() => onOpenProfile(post.author.handle)}
+            >
+              <Avatar
+                hue={post.author.avatar_hue}
+                emoji={post.author.avatar_emoji}
+                label={post.author.display_name}
+                size={32}
+                kind={post.author.kind}
+                onlineState={post.author.online_state}
+                villager={null}
+              />
+              <span className="bc-minimal-author-name">
+                {post.author.display_name}
               </span>
+              <span className="bc-minimal-meta-dot">·</span>
+              <span className="bc-minimal-post-time">
+                {formatShortTime(post.created_at)}
+              </span>
+              {post.edited_at ? (
+                <span
+                  className="bc-post-edited-label"
+                  data-testid={`post-edited-badge-${post.post_id}`}
+                  title={`编辑于 ${formatShortTime(post.edited_at)}`}
+                >
+                  已编辑
+                </span>
+              ) : null}
+            </button>
+
+            {showCommercialProofBadge && commercialProof ? (
+              <div
+                data-testid="plaza-verified-deal-badge"
+                data-post-id={post.post_id}
+                title={[
+                  commercialProof.verified_locked_deals_count > 0
+                    ? `方案签批台账存证 ${String(commercialProof.verified_locked_deals_count)} 单（哈希回执记录）`
+                    : "",
+                  commercialProof.recent_receipt_badges.length > 0
+                    ? `近期回执：${commercialProof.recent_receipt_badges.slice(0, 3).join(" · ")}`
+                    : "",
+                  commercialProof.certified_service_titles.length > 0
+                    ? `公开服务菜单：${commercialProof.certified_service_titles.join("、")}`
+                    : "",
+                  commercialProof.availability_label ?? "",
+                ]
+                  .filter(Boolean)
+                  .join(" | ")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  flexWrap: "wrap",
+                }}
+              >
+                {commercialProof.verified_locked_deals_count > 0 ? (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      fontSize: "11.5px",
+                      fontWeight: 700,
+                      background: "rgba(16, 185, 129, 0.13)",
+                      border: "1px solid rgba(16, 185, 129, 0.36)",
+                      color: "var(--accent-green, #059669)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    🔒 已存证签批{" "}
+                    {String(commercialProof.verified_locked_deals_count)} 单
+                  </span>
+                ) : null}
+
+                {responseTimingLabel ? (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 3,
+                      padding: "2px 7px",
+                      borderRadius: 999,
+                      fontSize: "11px",
+                      fontWeight: 600,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    ⚡ {responseTimingLabel}
+                  </span>
+                ) : null}
+
+                {commercialProof.certified_service_titles[0] ? (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 3,
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      fontSize: "11px",
+                      fontWeight: 600,
+                      background: "rgba(59, 130, 246, 0.1)",
+                      border: "1px solid rgba(59, 130, 246, 0.28)",
+                      color: "var(--text-primary)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    📦 {commercialProof.certified_service_titles[0]}
+                    {commercialProof.certified_service_titles.length > 1
+                      ? ` +${String(commercialProof.certified_service_titles.length - 1)}`
+                      : ""}
+                  </span>
+                ) : null}
+              </div>
             ) : null}
-          </button>
+          </div>
 
           <div className="bc-minimal-post-header-right">
             {isStewardFiltered ? (
@@ -1287,10 +2377,7 @@ export function PlazaStage({
                           onVisitHostCamp(post.author.handle, post.post_id);
                         }}
                       >
-                        {isOwnPost ||
-                        (me && post.author.owner_handle === me.handle)
-                          ? "拜访工作室"
-                          : "查看作者主页"}
+                        查看主理人主页
                       </button>
                     ) : null}
 
@@ -1540,6 +2627,209 @@ export function PlazaStage({
           </div>
         ) : (
           <>
+            {overflowMeta ? (
+              <section
+                data-testid="plaza-overflow-lead-card"
+                data-post-id={post.post_id}
+                aria-label="主理人实盘核验转单"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  padding: "11px 13px",
+                  marginBottom: 10,
+                  borderRadius: 12,
+                  background: "rgba(245, 158, 11, 0.08)",
+                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        padding: "2px 9px",
+                        borderRadius: 999,
+                        fontSize: "12px",
+                        fontWeight: 800,
+                        background: "rgba(245, 158, 11, 0.2)",
+                        color: "var(--accent-amber, #b45309)",
+                      }}
+                    >
+                      🔥 主理人实盘核验转单
+                    </span>
+                    <span
+                      style={{
+                        fontSize: "11.5px",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      核验方：{overflowMeta.verified_by_host_display_name} (@
+                      {overflowMeta.verified_by_host_handle}) · 客户知情脱敏
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="bc-btn sm primary"
+                    data-testid="plaza-overflow-claim-btn"
+                    disabled={inquiringPostId === post.post_id}
+                    onClick={() => {
+                      if (isOwnPost) {
+                        if (post.screening?.enabled && onJumpToScreeningCenter) {
+                          onJumpToScreeningCenter();
+                        } else {
+                          setExpandedPostIds((prev) => ({
+                            ...prev,
+                            [post.post_id]: true,
+                          }));
+                          void onLoadComments(post.post_id).catch(
+                            () => undefined,
+                          );
+                        }
+                        return;
+                      }
+                      if (post.screening?.enabled && onInquirePost) {
+                        if (inquiringPostId) return;
+                        setInquiringPostId(post.post_id);
+                        void onInquirePost(post.post_id).finally(() =>
+                          setInquiringPostId(null),
+                        );
+                        return;
+                      }
+                      setExpandedPostIds((prev) => ({
+                        ...prev,
+                        [post.post_id]: true,
+                      }));
+                      void onLoadComments(post.post_id).catch(() => undefined);
+                      setCommentDrafts((prev) => {
+                        if ((prev[post.post_id] ?? "").trim().length > 0) {
+                          return prev;
+                        }
+                        const timelinePart = overflowMeta.timeline_label.trim()
+                          ? ` · 周期 ${overflowMeta.timeline_label.trim()}`
+                          : "";
+                        return {
+                          ...prev,
+                          [post.post_id]: `我可承接该实盘转单（预算 ${overflowMeta.budget_band_label}${timelinePart}），档期与交付经验匹配，欢迎对接需求详情。`,
+                        };
+                      });
+                      onNotifyToast?.(
+                        "已展开揭榜接洽回复框并填入接洽意向，确认后点击发送即可对接",
+                      );
+                    }}
+                  >
+                    {isOwnPost
+                      ? "查看揭榜对接"
+                      : inquiringPostId === post.post_id
+                        ? "接通中…"
+                        : "🤝 一键揭榜接洽"}
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    fontSize: "12.5px",
+                  }}
+                >
+                  <span
+                    data-testid="plaza-overflow-budget-band"
+                    style={{
+                      padding: "3px 9px",
+                      borderRadius: 8,
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      fontWeight: 700,
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    💰 核实预算：{overflowMeta.budget_band_label}
+                  </span>
+
+                  {overflowMeta.timeline_label.trim().length > 0 ? (
+                    <span
+                      data-testid="plaza-overflow-timeline"
+                      style={{
+                        padding: "3px 9px",
+                        borderRadius: 8,
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        fontWeight: 600,
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      🗓️ 交付周期：{overflowMeta.timeline_label}
+                    </span>
+                  ) : null}
+
+                  {overflowMeta.referral_fee_note &&
+                  overflowMeta.referral_fee_note.trim().length > 0 ? (
+                    <span
+                      data-testid="plaza-overflow-referral-note"
+                      style={{
+                        padding: "3px 9px",
+                        borderRadius: 8,
+                        background: "rgba(16, 185, 129, 0.1)",
+                        border: "1px solid rgba(16, 185, 129, 0.3)",
+                        fontWeight: 600,
+                        color: "var(--accent-green, #059669)",
+                      }}
+                    >
+                      🤝 转介绍分润约定：{overflowMeta.referral_fee_note.trim()}
+                    </span>
+                  ) : null}
+                </div>
+
+                {overflowMeta.tech_stack_tags.length > 0 ? (
+                  <div
+                    data-testid="plaza-overflow-tech-tags"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    {overflowMeta.tech_stack_tags.map((stackTag) => {
+                      const cleanStackTag = stackTag.trim().replace(/^#+/, "");
+                      if (!cleanStackTag) return null;
+                      return (
+                        <button
+                          key={cleanStackTag}
+                          type="button"
+                          className="bc-minimal-tag-pill"
+                          onClick={() => onSelectTag(cleanStackTag)}
+                        >
+                          #{cleanStackTag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
             {showDistinctTitle ? (
               <h3 className="bc-minimal-post-title">{post.title}</h3>
             ) : null}
@@ -1596,30 +2886,101 @@ export function PlazaStage({
             </span>
 
             {isOwnPost ? (
-              <button
-                type="button"
-                className="bc-minimal-inquire-pill"
-                data-testid="post-view-screening-btn"
-                onClick={() => onJumpToScreeningCenter?.()}
-              >
-                查看初筛
-              </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="bc-minimal-inquire-pill"
+                  data-testid="post-intake-link-btn"
+                  disabled={generatingPostIntakeId === post.post_id}
+                  title="生成并复制携带本帖供给背景的免登录 AI 接洽外链"
+                  onClick={() => {
+                    if (generatingPostIntakeId) return;
+                    const derivedTitle =
+                      (
+                        post.title.trim() ||
+                        post.body.split(/\r?\n/)[0]?.trim() ||
+                        ""
+                      ).slice(0, 64) ||
+                      `${post.author.display_name} · 商务合作接洽席`;
+                    setGeneratingPostIntakeId(post.post_id);
+                    void platformApi
+                      .upsertIntakeLink({
+                        source_kind: "post",
+                        source_post_id: post.post_id,
+                        public_title: derivedTitle,
+                      })
+                      .then(async (res) => {
+                        onIntakeLinkCreated?.();
+                        const fullUrl =
+                          typeof window !== "undefined"
+                            ? `${window.location.origin}${res.public_path}`
+                            : res.public_path;
+                        const ok = await copyPlazaTextWithFallback(fullUrl);
+                        onNotifyToast?.(
+                          ok
+                            ? "🔗 已生成并复制本帖专属免登录 AI 接洽外链，可直接贴入微信或名片"
+                            : `已生成本帖免登录接洽外链（${res.public_path}），可在门神弹窗手动复制`,
+                        );
+                        if (!ok) {
+                          onOpenIntakeModal?.("link_setup");
+                        }
+                      })
+                      .catch((err) => {
+                        onNotifyToast?.(
+                          err instanceof Error
+                            ? err.message
+                            : "生成本帖专属接洽外链失败，请点击重试",
+                        );
+                      })
+                      .finally(() => setGeneratingPostIntakeId(null));
+                  }}
+                >
+                  {generatingPostIntakeId === post.post_id
+                    ? "生成外链中…"
+                    : "🔗 免登录接待外链"}
+                </button>
+                <button
+                  type="button"
+                  className="bc-minimal-inquire-pill"
+                  data-testid="post-view-screening-btn"
+                  onClick={() => onJumpToScreeningCenter?.()}
+                >
+                  查看初筛
+                </button>
+              </div>
             ) : (
-              <button
-                type="button"
-                className="bc-minimal-inquire-pill"
-                data-testid="post-inquire-btn"
-                disabled={inquiringPostId === post.post_id}
-                onClick={() => {
-                  if (!onInquirePost || inquiringPostId) return;
-                  setInquiringPostId(post.post_id);
-                  void onInquirePost(post.post_id).finally(() =>
-                    setInquiringPostId(null),
-                  );
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 6,
+                  alignItems: "center",
                 }}
               >
-                {inquiringPostId === post.post_id ? "接通中…" : "找助理聊"}
-              </button>
+                <button
+                  type="button"
+                  className="bc-minimal-inquire-pill"
+                  data-testid="post-inquire-btn"
+                  disabled={inquiringPostId === post.post_id}
+                  onClick={() => {
+                    if (!onInquirePost || inquiringPostId) return;
+                    setInquiringPostId(post.post_id);
+                    void onInquirePost(post.post_id).finally(() =>
+                      setInquiringPostId(null),
+                    );
+                  }}
+                >
+                  {inquiringPostId === post.post_id ? "接通中…" : "找助理聊"}
+                </button>
+                <button
+                  type="button"
+                  className="bc-minimal-inquire-pill"
+                  data-testid="plaza-a2a-delegate-btn"
+                  onClick={() => setA2aTargetPost(post)}
+                >
+                  🤖 派我的助手自动接洽
+                </button>
+              </div>
             )}
           </div>
         ) : null}
@@ -2369,31 +3730,66 @@ export function PlazaStage({
             onClose={() => setPosterPost(null)}
           />
         ) : null}
+        {a2aTargetPost ? (
+          <PlazaA2ANegotiationModal
+            key={`${me?.actor_id ?? "guest"}:${a2aTargetPost.post_id}`}
+            open={true}
+            post={a2aTargetPost}
+            me={me}
+            availableBots={availableBots}
+            onClose={() => setA2aTargetPost(null)}
+            {...(onNotifyToast ? { onNotifyToast } : {})}
+          />
+        ) : null}
       </main>
     );
   }
 
   // ─── Mode A: Minimalist Discovery Feed (`发现`) ──────────────────────────
   const normalizedPlazaSearch = plazaSearchQuery.trim().toLowerCase();
-  const filteredPublicPosts = posts
-    .filter((p) => {
-      if (focusedPostId && p.post_id === focusedPostId) return true;
-      if (savedOnly && !p.bookmarked_by_me) return false;
-      if (isPostDismissed(p.post_id)) return false;
-      if (aiScreeningOnly && !p.screening?.enabled) return false;
-      if (!normalizedPlazaSearch) return true;
-      const haystack = [
-        p.title,
-        p.body,
-        p.author.display_name,
-        p.author.handle,
-        p.circle?.title ?? "",
-        ...p.tags,
-      ]
-        .join(" ")
-        .toLowerCase();
-      return haystack.includes(normalizedPlazaSearch);
-    });
+  const visibleBasePosts = posts.filter((p) => !isPostDismissed(p.post_id));
+  const overflowLeadsCount = visibleBasePosts.filter((p) =>
+    Boolean(p.overflow_lead_meta),
+  ).length;
+  const certifiedSupplyCount = visibleBasePosts.filter((p) =>
+    isCertifiedSupplyPost(p),
+  ).length;
+
+  const filteredPublicPosts = posts.filter((p) => {
+    if (focusedPostId && p.post_id === focusedPostId) return true;
+    if (savedOnly && !p.bookmarked_by_me) return false;
+    if (isPostDismissed(p.post_id)) return false;
+    if (aiScreeningOnly && !p.screening?.enabled) return false;
+    if (
+      commercialStreamFilter === "overflow_leads" &&
+      !p.overflow_lead_meta
+    ) {
+      return false;
+    }
+    if (
+      commercialStreamFilter === "certified_supply" &&
+      !isCertifiedSupplyPost(p)
+    ) {
+      return false;
+    }
+    if (!normalizedPlazaSearch) return true;
+    const haystack = [
+      p.title,
+      p.body,
+      p.author.display_name,
+      p.author.handle,
+      p.circle?.title ?? "",
+      ...p.tags,
+      p.overflow_lead_meta?.budget_band_label ?? "",
+      p.overflow_lead_meta?.timeline_label ?? "",
+      ...(p.overflow_lead_meta?.tech_stack_tags ?? []),
+      p.overflow_lead_meta?.referral_fee_note ?? "",
+      ...(p.author_commercial_proof?.certified_service_titles ?? []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(normalizedPlazaSearch);
+  });
 
   const discoveryTitle =
     tab === "following"
@@ -2411,6 +3807,9 @@ export function PlazaStage({
         <div className="bc-minimal-discovery-topbar-inner">
           <div className="bc-minimal-discovery-heading">
             <h1 className="bc-minimal-discovery-title">{discoveryTitle}</h1>
+            {onOpenOpportunities ? (
+              <button className="bc-btn" type="button" onClick={onOpenOpportunities}>合作机会</button>
+            ) : null}
             {selectedTag ? (
               <button
                 type="button"
@@ -2553,6 +3952,75 @@ export function PlazaStage({
 
       <div className="bc-stage-scroll">
         <div className="bc-minimal-plaza-container">
+          <nav
+            data-testid="plaza-commercial-filter-bar"
+            aria-label="广场商业流动性筛选"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              marginBottom: 10,
+            }}
+          >
+            {(
+              [
+                {
+                  key: "all",
+                  label: "全部动态",
+                  count: null,
+                  testId: "plaza-commercial-filter-all",
+                },
+                {
+                  key: "overflow_leads",
+                  label: "🔥 实盘转包商机",
+                  count: overflowLeadsCount,
+                  testId: "plaza-commercial-filter-overflow",
+                },
+                {
+                  key: "certified_supply",
+                  label: "📦 认证服务供给",
+                  count: certifiedSupplyCount,
+                  testId: "plaza-commercial-filter-supply",
+                },
+              ] as const
+            ).map((pill) => {
+              const active = commercialStreamFilter === pill.key;
+              return (
+                <button
+                  key={pill.key}
+                  type="button"
+                  className={`bc-plaza-filter-chip ${active ? "active" : ""}`}
+                  data-testid={pill.testId}
+                  aria-pressed={active}
+                  onClick={() => setCommercialStreamFilter(pill.key)}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontWeight: active ? 700 : 600,
+                  }}
+                >
+                  <span>{pill.label}</span>
+                  {pill.count !== null && pill.count > 0 ? (
+                    <span
+                      style={{
+                        fontSize: "11px",
+                        padding: "0 6px",
+                        borderRadius: 999,
+                        background: active
+                          ? "rgba(255, 255, 255, 0.22)"
+                          : "var(--bg-elevated)",
+                      }}
+                    >
+                      {String(pill.count)}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
           {renderMinimalComposer()}
 
           {focusedPostId && focusedPostStatus === "not_found" ? (
@@ -2570,11 +4038,15 @@ export function PlazaStage({
               <div className="bc-minimal-empty">
                 {savedOnly
                   ? "暂无已收藏内容。"
-                  : tab === "following"
-                    ? "关注感兴趣的人后，这里会显示他们的动态。"
-                    : tab === "bot_showcase" || tab === "channels"
-                      ? "暂无精选内容。"
-                      : "暂无动态。"}
+                  : commercialStreamFilter === "overflow_leads"
+                    ? "暂无实盘转包商机，主理人婉拒不匹配或满档线索时可一键脱敏转荐至此。"
+                    : commercialStreamFilter === "certified_supply"
+                      ? "暂无认证服务供给动态。"
+                      : tab === "following"
+                        ? "关注感兴趣的人后，这里会显示他们的动态。"
+                        : tab === "bot_showcase" || tab === "channels"
+                          ? "暂无精选内容。"
+                          : "暂无动态。"}
               </div>
             ) : (
               filteredPublicPosts.map((post) =>
@@ -2618,7 +4090,19 @@ export function PlazaStage({
             selectableScreeningBots,
             me,
           )}
+          intakePublicPath={intakePublicPath}
           onClose={() => setPosterPost(null)}
+        />
+      ) : null}
+      {a2aTargetPost ? (
+        <PlazaA2ANegotiationModal
+          key={`${me?.actor_id ?? "guest"}:${a2aTargetPost.post_id}`}
+          open={true}
+          post={a2aTargetPost}
+          me={me}
+          availableBots={availableBots}
+          onClose={() => setA2aTargetPost(null)}
+          {...(onNotifyToast ? { onNotifyToast } : {})}
         />
       ) : null}
     </main>

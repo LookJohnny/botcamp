@@ -2,12 +2,17 @@ import {
   ArrowRight,
   Bookmark,
   BrainCircuit,
+  ClipboardPaste,
+  FileCheck2,
   FileText,
   Globe,
-  MessageSquareText,
+  Link2,
+  Scale,
+  ShieldCheck,
   Sparkles,
   Table2,
   Terminal,
+  X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -174,6 +179,10 @@ export interface FirstRunSubmitParams {
   readonly attachments: readonly MessageAttachment[];
 }
 
+const DEFAULT_COMMERCIAL_FIRST_TASK_TITLE = "起草客户合作方案与阶段付款核定单";
+const DEFAULT_COMMERCIAL_FIRST_TASK_PROMPT =
+  "请基于客户项目诉求起草一份结构化《客户合作方案与报价核定单》：明确交付范围与不含项边界、分阶段里程碑付款比例、免费修订轮次以及验收移交条件，便于核对后生成免登录签批外链发给客户确认。";
+
 export interface FirstRunOnboardingModalProps {
   readonly open: boolean;
   readonly initialStep?: FirstRunStep;
@@ -187,6 +196,8 @@ export interface FirstRunOnboardingModalProps {
   readonly cliMemoryPendingCount?: number | undefined;
   readonly cliMemoryPulseActive?: boolean | undefined;
   readonly onOpenCliMemoryHub?: (() => void) | undefined;
+  readonly onOpenIntakeSetup?: (() => void) | undefined;
+  readonly onOpenInquiryTriage?: (() => void) | undefined;
 }
 
 function SkeletonLine({ width }: { readonly width: string }) {
@@ -207,10 +218,12 @@ function SkeletonLine({ width }: { readonly width: string }) {
 function WelcomePreviewCard({
   step,
   starter,
+  sampleAttachments,
   collabMode,
 }: {
   readonly step: FirstRunStep;
   readonly starter: FirstRunStarter | null;
+  readonly sampleAttachments: readonly MessageAttachment[];
   readonly collabMode: CollabExecutionMode;
 }) {
   if (step === 1) {
@@ -220,19 +233,19 @@ function WelcomePreviewCard({
       readonly caption: string;
     }[] = [
       {
-        icon: MessageSquareText,
-        title: "一句话交代任务、右侧纸面划词改稿",
-        caption: "拖入文档或表格说清目标，生成的稿件选中哪句改哪句",
+        icon: ShieldCheck,
+        title: "01 免登录门神接洽 (/?intake=)",
+        caption: "对外展示服务包与响应承诺，自动核清客户预算、交期与决策人，过滤无效打扰",
       },
       {
-        icon: Sparkles,
-        title: "圈子发合作、专属 AI 助理先问清来意",
-        caption: "按你的门槛自动接待咨询与婉拒推销，合适再推到「待办」",
+        icon: Scale,
+        title: "02 规则编译报价单 (同步 MEMORY.md)",
+        caption: "按你的付款比例、交付周数与不含项红线生成精确分期表，右侧纸面可划词微调",
       },
       {
-        icon: Bookmark,
-        title: "常用介绍存「我的收藏」、多端云同步随时调用",
-        caption: "发帖与派活时一键引用常用资料，换设备也能无缝接着用",
+        icon: FileCheck2,
+        title: "03 防篡改客户签批 (/?accept=)",
+        caption: "绑定版本与正文 SHA-256 指纹，外部客户零注册在线签署确认或提修改意见",
       },
     ];
     return (
@@ -258,7 +271,7 @@ function WelcomePreviewCard({
             letterSpacing: "0.04em",
           }}
         >
-          工作方式
+          商业接洽与锁单闭环
         </div>
         <ol
           className="bc-welcome-flow"
@@ -331,8 +344,9 @@ function WelcomePreviewCard({
   }
 
   if (step === 2) {
-    const filename = starter?.previewFilename ?? "我的第一份成果.md";
-    const title = starter?.title ?? "你的第一件事";
+    const filename =
+      starter?.previewFilename ?? "客户合作方案与报价核定单.md";
+    const title = starter?.title ?? DEFAULT_COMMERCIAL_FIRST_TASK_TITLE;
     const isCompare = collabMode === "compare_two";
     return (
       <div
@@ -406,13 +420,13 @@ function WelcomePreviewCard({
             className="bc-welcome-paper-subhead"
             style={{ fontSize: "11.5px", fontWeight: 600, color: "var(--text-secondary)", marginTop: 4 }}
           >
-            核心亮点
+            里程碑与交付边界
           </div>
           <SkeletonLine width="85%" />
           <SkeletonLine width="60%" />
           <SkeletonLine width="70%" />
         </div>
-        {starter && starter.sampleAttachments.length > 0 ? (
+        {sampleAttachments.length > 0 ? (
           <div
             className="bc-welcome-paper-sources"
             style={{
@@ -430,7 +444,7 @@ function WelcomePreviewCard({
             >
               参考资料
             </span>
-            {starter.sampleAttachments.map((att) => (
+            {sampleAttachments.map((att) => (
               <span
                 key={att.title}
                 className="bc-welcome-source-chip"
@@ -489,13 +503,13 @@ function WelcomePreviewCard({
           }}
         >
           <FileText size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>客户产品一页纸介绍.md</span>
+          <span>客户合作方案与报价核定单.md</span>
         </span>
         <span
           className="bc-welcome-paper-mode"
           style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)" }}
         >
-          v2
+          v2 · SHA-256 已就绪
         </span>
       </div>
       <div
@@ -506,7 +520,7 @@ function WelcomePreviewCard({
           className="bc-welcome-paper-subhead"
           style={{ fontSize: "11.5px", fontWeight: 600, color: "var(--text-secondary)" }}
         >
-          一句话价值主张
+          阶段付款与移交边界
         </div>
         <p
           className="bc-welcome-paper-text"
@@ -521,7 +535,7 @@ function WelcomePreviewCard({
               borderRadius: 4,
             }}
           >
-            帮助业务团队在不改造现有系统的前提下，3 天上线资料整理与客户跟进工作流。
+            阶段一启动款按 60% 结算，含 1 轮免费修订；100% 尾款结清后移交完整源码。
           </mark>
         </p>
         <SkeletonLine width="80%" />
@@ -556,7 +570,7 @@ function WelcomePreviewCard({
           }}
         >
           <ArrowRight size={12} strokeWidth={1.9} aria-hidden="true" />
-          <span>自动生成 v2</span>
+          <span>自动生成 v2 · 一键沉淀进长期报价红线</span>
         </div>
       </div>
       <div
@@ -575,7 +589,7 @@ function WelcomePreviewCard({
         }}
       >
         <Bookmark size={12} strokeWidth={1.9} aria-hidden="true" />
-        <span>以后交给它</span>
+        <span>生成免登录签批外链 (/?accept=) 发给甲方</span>
       </div>
     </div>
   );
@@ -594,15 +608,21 @@ export function FirstRunOnboardingModal({
   cliMemoryPendingCount = 0,
   cliMemoryPulseActive = false,
   onOpenCliMemoryHub,
+  onOpenIntakeSetup,
+  onOpenInquiryTriage,
 }: FirstRunOnboardingModalProps) {
   const [step, setStep] = useState<FirstRunStep>(initialStep);
-  const [starterIndex, setStarterIndex] = useState<number | null>(0);
+  const [starterIndex, setStarterIndex] = useState<number | null>(null);
   const [taskText, setTaskText] = useState<string>(
-    FIRST_RUN_STARTERS[0]?.prompt ?? "",
+    DEFAULT_COMMERCIAL_FIRST_TASK_PROMPT,
   );
-  const [collabMode, setCollabMode] = useState<CollabExecutionMode>(
-    FIRST_RUN_STARTERS[0]?.defaultMode ?? "single",
+  const [selectedTaskTitle, setSelectedTaskTitle] = useState<string>(
+    DEFAULT_COMMERCIAL_FIRST_TASK_TITLE,
   );
+  const [selectedSampleAttachments, setSelectedSampleAttachments] = useState<
+    readonly MessageAttachment[]
+  >([]);
+  const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -637,7 +657,8 @@ export function FirstRunOnboardingModal({
     if (!starter) return;
     setStarterIndex(index);
     setTaskText(starter.prompt);
-    setCollabMode(starter.defaultMode);
+    setSelectedTaskTitle(starter.title);
+    setSelectedSampleAttachments(starter.sampleAttachments);
   };
 
   const handleSubmit = async (): Promise<void> => {
@@ -645,14 +666,11 @@ export function FirstRunOnboardingModal({
     if (!body || submitting) return;
     setSubmitting(true);
     try {
-      const usesStarterPrompt =
-        activeStarter !== null && body === activeStarter.prompt.trim();
       await onSubmitTask({
         body,
         collabMode,
-        title: activeStarter ? activeStarter.title : body.slice(0, 18),
-        attachments:
-          activeStarter && usesStarterPrompt ? activeStarter.sampleAttachments : [],
+        title: selectedTaskTitle.trim() || body.slice(0, 18),
+        attachments: selectedSampleAttachments,
       });
     } finally {
       setSubmitting(false);
@@ -703,10 +721,10 @@ export function FirstRunOnboardingModal({
             {step === 1 ? (
               <section className="bc-first-run-body">
                 <h2 className="bc-first-run-title">
-                  欢迎来到 BotCamp · 把写稿、对接与资料整理交给专属 AI 助理
+                  30 秒激活 AI 商务接洽、规则编译报价与客户签批工作台
                 </h2>
                 <p className="bc-first-run-subtitle">
-                  无需任何复杂配置，开箱即可完成日常工作与合作接待：一句话交代任务并在右侧纸面划词改稿，去圈子发合作让专属助理先问清来意，还能把常用介绍存进「我的收藏」随时一键引用。
+                  一条免登录门神链接（/?intake=）先核清客户预算与交付周期 → 按「我的小本本」商业红线确定性编译报价单 → 生成防篡改签批链接（/?accept=）锁定合同范围与版本。
                 </p>
 
                 <div
@@ -719,10 +737,10 @@ export function FirstRunOnboardingModal({
                     </span>
                     <div className="bc-first-run-assistant-main">
                       <div className="bc-first-run-assistant-name">
-                        写作与表格小助理（小文 / 小数）
+                        确定性报价方案编译器 &amp; 双栏纸面工作台
                       </div>
                       <div className="bc-first-run-assistant-desc">
-                        一句话生成方案、表格或网页草稿，右侧纸面划词即可逐句修改
+                        按首付分期比例、交付周期与不含项红线自动生成里程碑报价表，右侧纸面支持划词逐句修订
                       </div>
                     </div>
                     <span
@@ -736,14 +754,14 @@ export function FirstRunOnboardingModal({
 
                   <div className="bc-first-run-assistant-card builtin ready">
                     <span className="bc-first-run-assistant-icon" aria-hidden="true">
-                      <Bookmark size={15} strokeWidth={1.75} />
+                      <ShieldCheck size={15} strokeWidth={1.75} />
                     </span>
                     <div className="bc-first-run-assistant-main">
                       <div className="bc-first-run-assistant-name">
-                        圈子 AI 代接待 &amp;「我的收藏」知识夹
+                        免登录 AI 商务门神 (/?intake=) &amp; SHA-256 客户签批台账 (/?accept=)
                       </div>
                       <div className="bc-first-run-assistant-desc">
-                        发合作帖由助理按门槛先问清预算与来意；常用介绍存收藏，多端云同步一键调用
+                        外部微信与邮件客户零注册在线咨询并签署锁定方案版本；商业红线同步沉淀至「我的小本本」
                       </div>
                     </div>
                     <span
@@ -853,6 +871,96 @@ export function FirstRunOnboardingModal({
                   挑一件小事马上试跑（点选模板或直接输入你的目标）
                 </h2>
 
+                {onOpenIntakeSetup || onOpenInquiryTriage ? (
+                  <div
+                    data-testid="first-run-commercial-quick-actions"
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    {onOpenIntakeSetup ? (
+                      <button
+                        type="button"
+                        className="bc-btn bc-wedge-btn-primary"
+                        data-testid="first-run-open-intake-setup-btn"
+                        style={{ justifyContent: "center" }}
+                        onClick={onOpenIntakeSetup}
+                      >
+                        <Link2 size={14} strokeWidth={1.85} aria-hidden="true" />
+                        <span>🔗 配置免登录 AI 门神外链</span>
+                      </button>
+                    ) : null}
+                    {onOpenInquiryTriage ? (
+                      <button
+                        type="button"
+                        className="bc-btn bc-wedge-btn-secondary"
+                        data-testid="first-run-open-inquiry-triage-btn"
+                        style={{ justifyContent: "center" }}
+                        onClick={onOpenInquiryTriage}
+                      >
+                        <ClipboardPaste size={14} strokeWidth={1.85} aria-hidden="true" />
+                        <span>📋 粘贴首条客户询盘秒核</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <textarea
+                  className="bc-first-run-task-input"
+                  data-testid="first-run-task-input"
+                  rows={3}
+                  value={taskText}
+                  placeholder="输入客户方案、尽调清单或合作协议起草目标，生成的文稿可在右侧纸面划词微调…"
+                  onChange={(e) => {
+                    setTaskText(e.target.value);
+                    if (
+                      activeStarter &&
+                      e.target.value.trim() !== activeStarter.prompt.trim()
+                    ) {
+                      setStarterIndex(null);
+                    }
+                  }}
+                />
+
+                {selectedSampleAttachments.length > 0 ? (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      fontSize: "11.5px",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <span>已附带参考资料（修改上方提示词仍完整保留）：</span>
+                    {selectedSampleAttachments.map((att) => (
+                      <span
+                        key={att.title}
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {att.title}
+                      </span>
+                    ))}
+                    <button
+                      type="button"
+                      className="bc-btn sm ghost"
+                      style={{ padding: "2px 6px", fontSize: "11px" }}
+                      onClick={() => setSelectedSampleAttachments([])}
+                    >
+                      <X size={11} />
+                      <span>移除示例附件</span>
+                    </button>
+                  </div>
+                ) : null}
+
                 <div className="bc-first-run-starter-grid">
                   {FIRST_RUN_STARTERS.map((starter, index) => {
                     const Icon = starter.icon;
@@ -872,29 +980,12 @@ export function FirstRunOnboardingModal({
                           {starter.description}
                         </div>
                         <div className="bc-first-run-starter-mode">
-                          默认：{modeLabel(starter.defaultMode)}
+                          点击填入演练模板
                         </div>
                       </button>
                     );
                   })}
                 </div>
-
-                <textarea
-                  className="bc-first-run-task-input"
-                  data-testid="first-run-task-input"
-                  rows={3}
-                  value={taskText}
-                  placeholder="直接写下你想交给助手的事，例如：把会议纪要整理成三条行动项..."
-                  onChange={(e) => {
-                    setTaskText(e.target.value);
-                    if (
-                      activeStarter &&
-                      e.target.value.trim() !== activeStarter.prompt.trim()
-                    ) {
-                      setStarterIndex(null);
-                    }
-                  }}
-                />
 
                 <div className="bc-first-run-mode-row" role="radiogroup" aria-label="协作方式">
                   {FIRST_RUN_MODE_OPTIONS.map((opt) => (
@@ -958,20 +1049,20 @@ export function FirstRunOnboardingModal({
             {step === 3 ? (
               <section className="bc-first-run-body">
                 <h2 className="bc-first-run-title">
-                  划词改稿、圈子代接待与「我的收藏」三步闭环
+                  划词锁价、沉淀商业红线与免登录客户签批三步闭环
                 </h2>
                 <ol className="bc-first-run-gesture-list">
                   <li>
-                    <strong>右侧纸面划词改稿</strong>
-                    <span>打开成果后划选任意句子或点表格单元格，写下想怎么改，或对比方案 A / B 一键采用</span>
+                    <strong>右侧 56% 纸面划词改稿与核定报价重编</strong>
+                    <span>打开方案后划选任意条款直接批注，或输入核定报价总金额与周期一键重算精确分期金额表</span>
                   </li>
                   <li>
-                    <strong>圈子发合作 · 专属 AI 助理先问清来意</strong>
-                    <span>在广场圈子发需求时开启「AI 代接待」，助理按你的门槛先问清预算与交期，合适再推到「待办」</span>
+                    <strong>一键沉淀进长期商业红线库（同步 MEMORY.md）</strong>
+                    <span>将首付比例、免费改稿轮次、源码移交条件或内部起接底价存为长期规则，后续新单自动编译套用</span>
                   </li>
                   <li>
-                    <strong>常用介绍存「我的收藏」· 多端云同步随时调用</strong>
-                    <span>把项目介绍、合作说明存进「我的收藏」，发帖与派活时点「📚 引用我的收藏」一键插入</span>
+                    <strong>生成免登录客户签批外链 (/?accept=) 防扯皮锁单</strong>
+                    <span>绑定方案版本与正文 SHA-256 指纹发给微信或邮件客户，正文改动 1 字旧签批自动归档重签</span>
                   </li>
                 </ol>
                 <footer className="bc-first-run-footer">
@@ -1014,7 +1105,8 @@ export function FirstRunOnboardingModal({
           <aside className="bc-welcome-studio-preview" aria-hidden="true">
             <WelcomePreviewCard
               step={step}
-              starter={activeStarter ?? FIRST_RUN_STARTERS[0] ?? null}
+              starter={activeStarter}
+              sampleAttachments={selectedSampleAttachments}
               collabMode={collabMode}
             />
           </aside>

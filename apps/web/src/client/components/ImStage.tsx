@@ -28,7 +28,6 @@ import {
   Sparkles,
   Square,
   Star,
-  Trees,
   Undo2,
   UserPlus,
   X,
@@ -40,6 +39,7 @@ import {
   CLI_EVENT_CATEGORY_ORDER,
   buildCleanDocAttachmentExcerpt,
   buildCliMemoryPulseReceiptSummary,
+  describeCliMemoryPulse,
   filterCliEventGroups,
   formatCliFamilyLabel,
   isBotcampMemoryAttachment,
@@ -53,7 +53,6 @@ import { resolveOverviewEventsAndPreferences } from "../intent-generative-ui.js"
 import type {
   ActiveTyper,
   ActorView,
-  CampOverviewView,
   CliBatchIntentScheduleInput,
   CliDiscoveredIntentView,
   CliEntryTier,
@@ -88,7 +87,6 @@ import {
   type LocalOutboundMessage,
 } from "../ux-state.js";
 import { Avatar } from "./Avatar.js";
-import { CampMiniPiP } from "./CampMiniPiP.js";
 import { EventTaskPostCard } from "./IntentTaskPostCard.js";
 import { MarkdownBody } from "./MarkdownBody.js";
 import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
@@ -266,11 +264,6 @@ export interface ImStageProps {
   readonly onTakeoverScreening?: (sessionId: string) => Promise<void>;
   readonly onDeclineScreening?: (sessionId: string) => Promise<void>;
   readonly onJumpToScreeningCenter?: () => void;
-  readonly campOverview?: CampOverviewView | null;
-  readonly campPipOpen?: boolean;
-  readonly onToggleCampPip?: () => void;
-  readonly onExpandCamp?: () => void;
-  readonly onCollectAllCampHarvests?: () => Promise<void>;
   readonly minimalistMode?: boolean;
   readonly stopRequestedTaskIds?: ReadonlySet<string>;
   readonly localOutboundMessages?: readonly LocalOutboundMessage[];
@@ -322,6 +315,9 @@ export interface ImStageProps {
     | undefined;
   readonly onBatchScheduleCliIntents?:
     | ((payload: CliBatchIntentScheduleInput) => Promise<void> | void)
+    | undefined;
+  readonly onPublishTaskToDealSpace?:
+    | ((task: WorkspaceTask) => Promise<void> | void)
     | undefined;
 }
 
@@ -458,11 +454,6 @@ export function ImStage({
   onTakeoverScreening,
   onDeclineScreening,
   onJumpToScreeningCenter,
-  campOverview = null,
-  campPipOpen = false,
-  onToggleCampPip,
-  onExpandCamp,
-  onCollectAllCampHarvests,
   minimalistMode = false,
   stopRequestedTaskIds,
   localOutboundMessages = [],
@@ -490,6 +481,7 @@ export function ImStage({
   onUpdateCliIntentStatus,
   onUpdateCliIntentTier,
   onBatchScheduleCliIntents,
+  onPublishTaskToDealSpace,
 }: ImStageProps) {
   const [replyTarget, setReplyTarget] = useState<MessageView | null>(null);
   const [sending, setSending] = useState(false);
@@ -536,6 +528,9 @@ export function ImStage({
   const [selectingVariantTaskId, setSelectingVariantTaskId] = useState<
     string | null
   >(null);
+  const [publishingDealTaskId, setPublishingDealTaskId] = useState<
+    string | null
+  >(null);
   const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
   const [collabMenuOpen, setCollabMenuOpen] = useState(false);
   const [hoverMoreMsgId, setHoverMoreMsgId] = useState<string | null>(null);
@@ -546,6 +541,7 @@ export function ImStage({
     string | null
   >(null);
   const [cliChatLogOpen, setCliChatLogOpen] = useState(false);
+  const [requestingPulse, setRequestingPulse] = useState(false);
   const [expandedDocAttKeys, setExpandedDocAttKeys] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -780,8 +776,14 @@ export function ImStage({
     othersTyping.length > 0
       ? `${othersTyping.map((t) => t.display_name).join("、")} 正在输入...`
       : screeningSession
-        ? `${screeningSession.status_label_zh}${
-            screeningSession.match_score !== null
+        ? `${
+            !isScreeningHost && screeningSession.status === "matched"
+              ? "已通过初筛 · 等待对方主理人接手"
+              : !isScreeningHost && screeningSession.status === "borderline"
+                ? "对方主理人正在确认中"
+                : screeningSession.status_label_zh
+          }${
+            isScreeningHost && screeningSession.match_score !== null
               ? ` · 匹配度 ${String(screeningSession.match_score)} 分`
               : ""
           }`
@@ -1187,6 +1189,33 @@ export function ImStage({
               </button>
             ) : null}
 
+            {onPublishTaskToDealSpace &&
+            !isBlockedNonOwnerApproval &&
+            task.artifacts.length > 0 &&
+            (task.status === "delivered" ||
+              task.status === "accepted" ||
+              task.status === "waiting_approval") ? (
+              <button
+                type="button"
+                className="bc-btn sm"
+                data-testid="publish-deal-space-btn"
+                disabled={publishingDealTaskId === task.task_id}
+                onClick={() => {
+                  if (publishingDealTaskId === task.task_id) return;
+                  setPublishingDealTaskId(task.task_id);
+                  void Promise.resolve(onPublishTaskToDealSpace(task)).finally(
+                    () => setPublishingDealTaskId(null),
+                  );
+                }}
+              >
+                <span>
+                  {publishingDealTaskId === task.task_id
+                    ? "开启合作空间中…"
+                    : "🚀 发布至客户合作空间 (/?deal=)"}
+                </span>
+              </button>
+            ) : null}
+
             {isRunningTask && !isBubbleStreaming ? (
               <button
                 type="button"
@@ -1471,9 +1500,16 @@ export function ImStage({
       item.status === "scheduled" || Boolean(item.linked_schedule_id),
   ).length;
   const cliThreadTotalActiveCount = cliThreadAllTodos.length;
-  const isCliPulseRunning =
-    cliMemoryOverview?.active_pulse_status === "queued" ||
-    cliMemoryOverview?.active_pulse_status === "running";
+  const pulse = describeCliMemoryPulse(cliMemoryOverview, requestingPulse);
+  const triggerPulse = async () => {
+    if (!onTriggerCliMemoryPulse || pulse?.busy) return;
+    setRequestingPulse(true);
+    try {
+      await onTriggerCliMemoryPulse();
+    } finally {
+      setRequestingPulse(false);
+    }
+  };
 
   const pulseCallbackMessages = messages.filter((m) =>
     isCliMemoryPulseCallbackMessage(m, isCliMemoryThread),
@@ -1710,24 +1746,6 @@ export function ImStage({
             >
               <Compass size={14} strokeWidth={1.75} />
               <span>使用引导</span>
-            </button>
-          ) : null}
-          {!minimalistMode ? (
-            <button
-              type="button"
-              className={`bc-btn sm ghost bc-camp-pip-toggle bc-chat-header-pip-btn ${campPipOpen ? "active" : ""}`}
-              data-testid="toggle-camp-pip-btn"
-              style={{ whiteSpace: "nowrap" }}
-              title="开启或收起右上角工作室实况小窗"
-              onClick={() => onToggleCampPip?.()}
-            >
-              <Trees size={14} strokeWidth={1.75} />
-              <span>
-                工作室小窗
-                {(campOverview?.prosperity.uncollected_count ?? 0) > 0
-                  ? ` · ${String(campOverview?.prosperity.uncollected_count ?? 0)}`
-                  : ""}
-              </span>
             </button>
           ) : null}
 
@@ -1989,20 +2007,31 @@ export function ImStage({
           <div className="bc-cli-memory-thread-summary">
             <span
               className={`bc-status-dot ${
-                isCliPulseRunning
-                  ? "warn"
-                  : runnerOnline
-                    ? "ready"
-                    : "missing"
+                pulse?.phase === "failed"
+                  ? "missing"
+                  : pulse?.busy
+                    ? "warn"
+                    : runnerOnline
+                      ? "ready"
+                      : "missing"
               }`}
               aria-hidden="true"
             />
             <BrainCircuit size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>
-              {isCliPulseRunning
-                ? "正在顺手翻看记录整理小本本..."
-                : `我的小本本 · ${String(cliThreadAllEvents.length)} 个事件 / 共 ${String(cliThreadTotalActiveCount)} 项待办 / 到点自动盯 ${String(cliThreadScheduledCount)} 项`}
-            </span>
+            {pulse ? (
+              <span
+                className={`bc-cli-pulse-status ${pulse.phase}`}
+                data-testid="cli-thread-pulse-status"
+                role={pulse.phase === "failed" ? "alert" : "status"}
+              >
+                <strong>{pulse.title}</strong>
+                {pulse.detail ? <span>{pulse.detail}</span> : null}
+              </span>
+            ) : (
+              <span>
+                我的小本本 · {cliThreadAllEvents.length} 个事件 / 共 {cliThreadTotalActiveCount} 项待办 / 到点自动盯 {cliThreadScheduledCount} 项
+              </span>
+            )}
           </div>
           <div className="bc-cli-memory-thread-actions">
             <button
@@ -2034,13 +2063,13 @@ export function ImStage({
             {onTriggerCliMemoryPulse ? (
               <button
                 type="button"
-                className="bc-btn sm ghost"
+                className={pulse?.phase === "failed" ? "bc-btn sm primary" : "bc-btn sm ghost"}
                 data-testid="cli-thread-pulse-now-btn"
-                disabled={isCliPulseRunning}
-                onClick={() => void Promise.resolve(onTriggerCliMemoryPulse())}
+                disabled={pulse?.busy}
+                onClick={() => void triggerPulse()}
               >
                 <RefreshCw size={13} strokeWidth={1.8} />
-                <span>顺手整理一下</span>
+                <span>{pulse?.button ?? "顺手整理一下"}</span>
               </button>
             ) : null}
           </div>
@@ -2055,24 +2084,6 @@ export function ImStage({
             onCloseCoachBar();
           }}
           {...(onReopenOnboarding ? { onReopen: onReopenOnboarding } : {})}
-        />
-      ) : null}
-
-      {!minimalistMode ? (
-        <CampMiniPiP
-          open={campPipOpen}
-          overview={campOverview}
-          activeThreadId={thread.thread_id}
-          preferredBotHandles={thread.members
-            .filter((m) => m.kind === "bot")
-            .map((m) => m.handle)}
-          onClose={() => onToggleCampPip?.()}
-          onExpandCamp={() => onExpandCamp?.()}
-          onCollectAllHarvests={async () => {
-            if (onCollectAllCampHarvests) {
-              await onCollectAllCampHarvests();
-            }
-          }}
         />
       ) : null}
 
@@ -2243,7 +2254,7 @@ export function ImStage({
             <div className="bc-screening-bar-top">
               <span className={`bc-scr-status-pill ${screeningSession.status}`}>
                 {screeningSession.status === "matched"
-                  ? isScreeningApplicant
+                  ? !isScreeningHost || isScreeningApplicant
                     ? "✅ 已通过初筛 · 等待对方主理人接手"
                     : "✅ 高度匹配 · 推荐本人接手"
                   : screeningSession.status === "mismatched"
@@ -2253,12 +2264,12 @@ export function ImStage({
                       : screeningSession.status === "declined"
                         ? "🗂️ 已礼貌婉拒归档"
                         : screeningSession.status === "borderline"
-                          ? isScreeningApplicant
+                          ? !isScreeningHost || isScreeningApplicant
                             ? "⏳ 对方主理人正在确认中"
                             : "🤔 部分匹配 · 待人工确认"
                           : "⏳ AI 助理正在了解情况"}
               </span>
-              {screeningSession.match_score !== null ? (
+              {isScreeningHost && screeningSession.match_score !== null ? (
                 <span className="bc-scr-score-chip">
                   匹配度 {String(screeningSession.match_score)} 分
                 </span>
@@ -2267,7 +2278,7 @@ export function ImStage({
                 {screeningSession.source_post_title || screeningSession.title}
               </span>
             </div>
-            {screeningSession.reason_summary ? (
+            {isScreeningHost && screeningSession.reason_summary ? (
               <div className="bc-screening-bar-reason">
                 {screeningSession.reason_summary}
               </div>
@@ -3315,7 +3326,7 @@ export function ImStage({
               className="bc-cli-feed-shell"
               data-testid="cli-memory-intent-feed"
             >
-              {topPulseSummary && !effectiveCliChatOpen ? (
+              {topPulseSummary && !pulse && !effectiveCliChatOpen ? (
                 <div
                   className="bc-cli-pulse-receipt"
                   data-testid="cli-memory-top-pulse-receipt"
@@ -3418,16 +3429,18 @@ export function ImStage({
                     color="var(--text-muted)"
                   />
                   <div className="bc-cli-feed-empty-title">
-                    {isCliPulseRunning
-                      ? "正在顺手翻看记录整理小本本，马上就好…"
-                      : cliThreadAllEvents.length > 0
-                        ? "这个分类下还没有待办事件"
+                    {cliThreadAllEvents.length > 0
+                      ? "这个分类下还没有待办事件"
+                      : pulse?.busy
+                        ? "整理结果会显示在这里"
                         : "小本本里还没有待办事件"}
                   </div>
                   <div className="bc-cli-feed-empty-desc">
                     {cliThreadAllEvents.length > 0
                       ? "可以切回「全部事件」看看其他事项，或者在下面随手说一句让助手记上。"
-                      : "点一下「顺手整理一下」让电脑上的助手帮你翻看最近忙的事，或者直接在下面输入框说一句。"}
+                      : pulse?.busy
+                        ? "可以先处理其他事情，整理完成后这里会自动更新。"
+                        : "在下方输入想记下的事，或让助手整理最近的记录。"}
                   </div>
                   <div className="bc-cli-feed-empty-actions">
                     {cliThreadAllEvents.length > 0 &&
@@ -3440,19 +3453,14 @@ export function ImStage({
                         <span>看全部事件</span>
                       </button>
                     ) : null}
-                    {onTriggerCliMemoryPulse ? (
+                    {onTriggerCliMemoryPulse && !pulse?.busy && (!pulse || !onOpenCliMemoryHub) ? (
                       <button
                         type="button"
                         className="bc-btn sm primary"
-                        disabled={isCliPulseRunning}
-                        onClick={() =>
-                          void Promise.resolve(onTriggerCliMemoryPulse())
-                        }
+                        onClick={() => void triggerPulse()}
                       >
                         <RefreshCw size={13} />
-                        <span>
-                          {isCliPulseRunning ? "正在整理…" : "顺手整理一下"}
-                        </span>
+                        <span>{pulse?.button ?? "顺手整理一下"}</span>
                       </button>
                     ) : null}
                   </div>

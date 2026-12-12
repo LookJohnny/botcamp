@@ -20,20 +20,52 @@ import { extractFts5Tokens, tokenizeForFts5 } from "@botcamp/content";
 import {
   API_ERROR_CODES,
   BotCampApiError,
+  isOarRuntimeFamily,
   type OarRuntimeFamily,
+  type V55Provider,
   type CircleBadgeView,
   type CircleMemberRole,
   type CircleMineralTone,
   type CirclePairingView,
   type CircleSubFilterFacet,
   type CircleSummaryView,
+  type CommercialChangeOrderDeltaItem,
+  type CommercialChangeOrderReasonKind,
+  type CommercialChangeOrderSettlementPolicy,
+  type CommercialChangeOrderStatus,
+  type CommercialChangeOrderView,
+  type CommercialDealMilestoneView,
+  type CommercialEscrowAssetView,
+  type CommercialHostOnlyPricingIntel,
+  type CommercialPricingMode,
+  type CommercialProposalAddonOption,
+  type CommercialProposalDomainIR,
+  type CommercialProposalTierOption,
+  type CommercialTechnicalRiskIR,
+  type CommercialWbsModuleIR,
   type ContentModality,
   type CreateCircleRequest,
+  type CreateCommercialChangeOrderInput,
+  type DealMilestoneDeliveryStatus,
+  type DealMilestonePaymentChannel,
+  type DealMilestonePaymentStatus,
   type DistributionFeedbackKind,
   type DistributionMilestoneNotice,
+  type EscrowUnlockPolicy,
   type FeedPaginationAction,
+  type HostReferenceAssetSummary,
+  type IndustryTemplateKind,
+  type OverflowLeadMetaView,
   type PostDistributionMeta,
+  type PublishOverflowLeadInput,
+  type SubmitChangeOrderDecisionInput,
+  type SubmitPublicDealMilestoneActionInput,
   type SyncCustomBotItem,
+  type UpdateOwnerDealMilestoneInput,
+  type UpsertHostReferenceAssetInput,
+  type UploadTaskEscrowAssetInput,
+  type VerifiedCommercialProofView,
+  type WbsProbeStatus,
 } from "@botcamp/contracts";
 import {
   CloudSyncService,
@@ -41,6 +73,8 @@ import {
   decodeStrictBase64Payload,
   sanitizeUploadFilename,
 } from "./cloud-sync-service.js";
+import { A2AKernelService, initA2ASchema } from "./a2a/index.js";
+import { V55Execution } from "./a2a/v55-execution.js";
 import {
   CIRCLE_STEWARD_PRESETS,
   DistributionService,
@@ -253,11 +287,19 @@ import {
 } from "./onboarding-and-templates.js";
 import {
   SCREENING_STATUS_LABELS,
+  buildLeadQualificationScorecard,
   evaluateScreeningHeuristically,
+  evaluateScreeningTurnHeuristically,
+  extractStructuredLeadBudget,
   findMatchingFaqAnswers,
   formatBotMemoriesPromptBlock,
+  hasPeerReferenceBudgetAnchor,
   parseScreeningEvalOutput,
   stripScreeningEvalForDisplay,
+  type CriterionVerificationState,
+  type LeadQualificationCriterion,
+  type LeadQualificationCriterionKey,
+  type LeadQualificationScorecard,
   type MatchedFaqAnswer,
   type ParsedScreeningEval,
   type ScreeningEvalStatus,
@@ -445,11 +487,13 @@ export {
   buildGuideDemoMessages,
   buildGuideGeneralHelpReply,
   buildGuideWelcomeMessage,
+  buildLeadQualificationScorecard,
   computeBotMastery,
   computeCampProsperity,
   defaultActivityKindForZone,
   defaultZoneForActivityKind,
   evaluateScreeningHeuristically,
+  evaluateScreeningTurnHeuristically,
   findMatchingFaqAnswers,
   formatBotMemoriesPromptBlock,
   generateVillagerSpecFromPrompt,
@@ -494,6 +538,10 @@ export {
   type CampVisitorFunnelStatus,
   type CampZoneId,
   type CampZoneMeta,
+  type CriterionVerificationState,
+  type LeadQualificationCriterion,
+  type LeadQualificationCriterionKey,
+  type LeadQualificationScorecard,
   type MatchedFaqAnswer,
   type OnboardingActionKind,
   type ParsedConversationalBotIntent,
@@ -804,11 +852,602 @@ export interface ScreeningSessionView {
   readonly applicant_summary: string;
   readonly reason_summary: string;
   readonly qa_highlights: readonly string[];
+  readonly scorecard?: LeadQualificationScorecard | null;
+  readonly linked_proposal_task_id?: string | null;
   readonly handed_off_at: string | null;
   readonly auto_screening_active?: boolean;
   readonly followup_count?: number;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+export type PublicIntakeLinkStatus = "active" | "paused" | "revoked";
+export type PublicIntakeGuestContactKind = "wechat" | "email" | "phone";
+export type PublicIntakePhase =
+  | "collecting"
+  | "ready_to_submit"
+  | "polite_closed"
+  | "submitted";
+export type PublicIntakeTrack =
+  | "consultative"
+  | "vip_fast_track"
+  | "paid_discovery";
+export type PublicIntakeSourceChannel = "public_link" | "pasted_inquiry";
+export type PublicIntakeHostActionStatus =
+  | "unread"
+  | "shortlisted"
+  | "proposal_drafted"
+  | "archived";
+
+export interface PublicIntakeServiceMenuItem {
+  readonly id: string;
+  readonly title: string;
+  readonly deliverable_summary: string;
+  readonly timeline_label: string;
+  readonly budget_band_label: string;
+}
+
+export interface PublicIntakeBuyerDealBriefView {
+  readonly captured_scope: string;
+  readonly stated_budget_and_timeline: string;
+  readonly matched_service_title: string;
+  readonly recommended_next_steps: readonly string[];
+  readonly response_sla_label: string;
+}
+
+export interface PublicIntakeLinkView {
+  readonly link_id: string;
+  readonly slug: string;
+  readonly public_path: string;
+  readonly host_actor_id: string;
+  readonly source_kind: "profile" | "post";
+  readonly source_post_id: string | null;
+  readonly public_title: string;
+  readonly public_welcome: string;
+  readonly criteria_summary: string;
+  readonly questions_to_ask: string;
+  readonly reject_rules: string;
+  readonly service_menu: readonly PublicIntakeServiceMenuItem[];
+  readonly sample_deliverable_preview: string;
+  readonly availability_label: string;
+  readonly response_sla_label: string;
+  readonly quick_prompts: readonly string[];
+  readonly referred_by_slug: string | null;
+  readonly status: PublicIntakeLinkStatus;
+  readonly views_count: number;
+  readonly sessions_count: number;
+  readonly matched_count: number;
+  readonly shielded_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface PublicIntakeGuestLandingView {
+  readonly slug: string;
+  readonly status: PublicIntakeLinkStatus;
+  readonly host: {
+    readonly display_name: string;
+    readonly handle: string;
+    readonly role_title: string;
+    readonly avatar_emoji: string;
+    readonly avatar_hue: number;
+  };
+  readonly assistant: {
+    readonly display_name: string;
+    readonly avatar_emoji: string;
+    readonly avatar_hue: number;
+  };
+  readonly public_title: string;
+  readonly public_welcome: string;
+  readonly quick_prompts: readonly string[];
+  readonly service_menu: readonly PublicIntakeServiceMenuItem[];
+  readonly sample_deliverable_preview: string;
+  readonly availability_label: string;
+  readonly response_sla_label: string;
+  readonly source_post_summary: string | null;
+}
+
+export interface PublicIntakeBubbleMessage {
+  readonly message_id: string;
+  readonly sender_role: "guest" | "assistant";
+  readonly sender_name: string;
+  readonly body: string;
+  readonly created_at: string;
+}
+
+export interface PublicIntakeGuestTurnResponse {
+  readonly intake_session_id: string;
+  readonly guest_token?: string;
+  readonly messages: readonly PublicIntakeBubbleMessage[];
+  readonly reply_message: PublicIntakeBubbleMessage;
+  readonly intake_phase: PublicIntakePhase;
+  readonly followup_remaining: number;
+  readonly submitted: boolean;
+  readonly guest_display_name?: string;
+  readonly guest_org?: string;
+}
+
+export interface PublicIntakeGuestSubmitInput {
+  readonly guest_display_name: string;
+  readonly guest_org?: string;
+  readonly contact_kind: PublicIntakeGuestContactKind;
+  readonly contact_value: string;
+  readonly final_note?: string;
+  readonly intake_track?: PublicIntakeTrack;
+  readonly preferred_contact_window?: string;
+  readonly budget_status_note?: string;
+  readonly allow_peer_overflow_referral?: boolean;
+}
+
+export interface PublicIntakeGuestSubmitResponse {
+  readonly submitted: true;
+  readonly receipt_id: string;
+  readonly intake_session_id: string;
+  readonly host_display_name: string;
+  readonly plg_referral_slug: string;
+  readonly buyer_brief: PublicIntakeBuyerDealBriefView;
+  readonly ready_acceptance_path: string | null;
+  readonly ready_proposal_revision: number | null;
+}
+
+export interface PublicIntakeGuestReceiptPollView {
+  readonly intake_session_id: string;
+  readonly submitted: boolean;
+  readonly receipt_id: string | null;
+  readonly host_display_name: string;
+  readonly buyer_brief: PublicIntakeBuyerDealBriefView;
+  readonly ready_acceptance_path: string | null;
+  readonly ready_proposal_revision: number | null;
+}
+
+export interface PublicIntakeOwnerSessionView {
+  readonly intake_session_id: string;
+  readonly link_id: string;
+  readonly slug: string;
+  readonly source_channel: PublicIntakeSourceChannel;
+  readonly guest_display_name: string;
+  readonly guest_org: string;
+  readonly guest_contact_kind: PublicIntakeGuestContactKind | null;
+  readonly guest_contact_value: string;
+  readonly status: ScreeningSessionStatus;
+  readonly status_label_zh: string;
+  readonly match_score: number | null;
+  readonly applicant_summary: string;
+  readonly reason_summary: string;
+  readonly qa_highlights: readonly string[];
+  readonly scorecard: LeadQualificationScorecard;
+  readonly messages: readonly PublicIntakeBubbleMessage[];
+  readonly submitted_at: string | null;
+  readonly host_action_status: PublicIntakeHostActionStatus;
+  readonly linked_proposal_task_id: string | null;
+  readonly linked_thread_id: string | null;
+  readonly intake_track: PublicIntakeTrack;
+  readonly preferred_contact_window: string;
+  readonly allow_peer_overflow_referral?: boolean;
+  readonly continuation_path?: string | null;
+  readonly round_count?: number;
+  readonly is_sample: boolean;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface PublicIntakeFunnelMetricsView {
+  readonly total_views: number;
+  readonly total_sessions: number;
+  readonly shielded_mismatched_count: number;
+  readonly high_intent_matched_count: number;
+  readonly borderline_count: number;
+  readonly submitted_contact_count: number;
+  readonly proposals_drafted_count: number;
+  readonly estimated_saved_minutes: number;
+}
+
+export interface IntakeLinksOverviewResponse {
+  readonly active_link: PublicIntakeLinkView | null;
+  readonly links: readonly PublicIntakeLinkView[];
+  readonly funnel: PublicIntakeFunnelMetricsView;
+  readonly sessions: readonly PublicIntakeOwnerSessionView[];
+}
+
+export interface UpsertIntakeLinkInput {
+  readonly source_kind?: "profile" | "post";
+  readonly source_post_id?: string | null;
+  readonly slug?: string;
+  readonly public_title?: string;
+  readonly public_welcome?: string;
+  readonly criteria_summary?: string;
+  readonly questions_to_ask?: string;
+  readonly reject_rules?: string;
+  readonly service_menu?: readonly PublicIntakeServiceMenuItem[];
+  readonly sample_deliverable_preview?: string;
+  readonly availability_label?: string;
+  readonly response_sla_label?: string;
+  readonly quick_prompts?: readonly string[];
+  readonly referred_by_slug?: string | null;
+  readonly status?: PublicIntakeLinkStatus;
+}
+
+export interface CommercialCurrencyBucketView {
+  readonly currency: string;
+  readonly identified_budget_minor: number;
+  readonly identified_deals_count: number;
+  readonly quoted_total_minor: number;
+  readonly quoted_deals_count: number;
+  readonly client_locked_minor: number;
+  readonly client_locked_deals_count: number;
+  readonly pending_revision_minor: number;
+  readonly pending_revision_deals_count: number;
+  readonly change_orders_locked_minor?: number;
+  readonly paid_verified_minor?: number;
+}
+
+export interface CommercialPipelineLedgerView {
+  readonly primary_currency: string;
+  readonly by_currency: readonly CommercialCurrencyBucketView[];
+  readonly cny_identified_budget_minor: number;
+  readonly cny_quoted_proposals_minor: number;
+  readonly cny_client_locked_contracts_minor: number;
+  readonly cny_change_orders_locked_minor?: number;
+  readonly cny_paid_verified_minor?: number;
+  readonly unpriced_qualified_inquiries_count: number;
+  readonly collecting_followup_count?: number;
+  readonly client_locked_deals_count: number;
+  readonly amendment_awaiting_resign_count: number;
+  readonly pending_change_orders_count?: number;
+  readonly pending_revision_deals_count: number;
+  readonly escrow_released_deals_count?: number;
+  readonly active_commercial_rules_count: number;
+  readonly observed_turnaround: {
+    readonly inquiry_to_quote_median_minutes: number | null;
+    readonly quote_to_acceptance_median_hours: number | null;
+    readonly sample_size: number;
+  };
+}
+
+export interface CommercialRoiSummaryView {
+  readonly window_days: number;
+  readonly total_inquiries: number;
+  readonly external_link_inquiries: number;
+  readonly pasted_inquiries: number;
+  readonly intercepted_invalid_count: number;
+  readonly qualified_high_intent_count: number;
+  readonly borderline_review_count: number;
+  readonly proposals_generated_count: number;
+  readonly approved_deliverables_count: number;
+  readonly client_accepted_proposals_count: number;
+  readonly estimated_saved_minutes: number;
+  readonly net_released_hours: number;
+  readonly hourly_rate_cny: number;
+  readonly estimated_capacity_value_cny: number;
+  readonly valuation_basis: "capacity_estimate";
+  readonly local_cli_runs_count: number;
+  readonly connected_cli_families: readonly string[];
+  readonly platform_inference_markup_cny: 0;
+  readonly estimated_api_cost_avoided_cny: number;
+  readonly billing_mode: "byo_cli_zero_markup";
+  readonly pipeline: CommercialPipelineLedgerView;
+}
+
+export type ClientAcceptanceLinkStatus = "active" | "revoked";
+
+export type ClientAcceptanceReceiptState =
+  | "awaiting_client"
+  | "accepted_current"
+  | "revision_requested"
+  | "stale_version";
+
+export interface ClientAcceptanceArtifactSnapshot {
+  readonly filename: string;
+  readonly language: string;
+  readonly content: string;
+}
+
+export interface ClientAcceptanceHistoryEntry {
+  readonly event_id: string;
+  readonly kind: "accepted" | "revision_requested";
+  readonly revision: number;
+  readonly content_sha256: string;
+  readonly signer_name: string;
+  readonly signer_org: string;
+  readonly signer_contact: string;
+  readonly note: string;
+  readonly receipt_code: string | null;
+  readonly selected_tier_id?: string | null;
+  readonly selected_addon_ids?: readonly string[];
+  readonly locked_total_minor?: number | null;
+  readonly locked_delivery_weeks?: number | null;
+  readonly created_at: string;
+  readonly is_current_version: boolean;
+}
+
+export interface PublicClientAcceptanceLandingView {
+  readonly token: string;
+  readonly deal_path?: string;
+  readonly task_id: string;
+  readonly title: string;
+  readonly host: {
+    readonly display_name: string;
+    readonly handle: string;
+    readonly role_title: string;
+    readonly avatar_emoji: string;
+    readonly avatar_hue: number;
+  };
+  readonly current_revision: number;
+  readonly current_content_sha256: string;
+  readonly artifacts: readonly ClientAcceptanceArtifactSnapshot[];
+  readonly acceptance_state: ClientAcceptanceReceiptState;
+  readonly latest_receipt: ClientAcceptanceHistoryEntry | null;
+  readonly views_count: number;
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers?: readonly CommercialProposalTierOption[];
+  readonly addons?: readonly CommercialProposalAddonOption[];
+  readonly default_tier_id?: string | null;
+  readonly quoted_total_minor: number | null;
+  readonly quoted_currency: string | null;
+  readonly delivery_weeks?: number | null;
+  readonly payment_splits_pct?: readonly number[];
+  readonly first_milestone_summary: string | null;
+  readonly kickoff_next_step_note: string | null;
+  readonly prefilled_signer?: {
+    readonly signer_name: string;
+    readonly signer_org: string;
+    readonly signer_contact_hint: string;
+  } | null;
+  readonly intake_brief_summary?: string | null;
+  readonly owner_referral_slug?: string | null;
+  readonly max_free_revisions?: number;
+  readonly post_lock_revisions_used?: number;
+  readonly effective_contract_total_minor?: number | null;
+  readonly paid_verified_total_minor?: number;
+  readonly change_orders?: readonly CommercialChangeOrderView[];
+  readonly milestones?: readonly CommercialDealMilestoneView[];
+  readonly escrow_assets?: readonly CommercialEscrowAssetView[];
+  readonly prior_locked_receipt: {
+    readonly revision: number;
+    readonly quoted_total_minor: number | null;
+    readonly quoted_currency: string | null;
+    readonly receipt_code: string | null;
+    readonly signed_at: string;
+  } | null;
+  readonly updated_at: string;
+}
+
+export interface SubmitClientAcceptanceDecisionInput {
+  readonly decision: "accept_scope" | "request_revision";
+  readonly expected_revision: number;
+  readonly expected_content_sha256: string;
+  readonly signer_name: string;
+  readonly signer_org?: string;
+  readonly signer_contact: string;
+  readonly note?: string;
+  readonly selected_tier_id?: string | null;
+  readonly selected_addon_ids?: readonly string[];
+}
+
+export interface SubmitClientAcceptanceDecisionResponse {
+  readonly acceptance_state: ClientAcceptanceReceiptState;
+  readonly receipt: ClientAcceptanceHistoryEntry;
+  readonly host_display_name: string;
+  readonly current_revision: number;
+  readonly current_content_sha256: string;
+  readonly milestones?: readonly CommercialDealMilestoneView[];
+}
+
+export interface OwnerTaskClientAcceptanceView {
+  readonly link_id: string;
+  readonly token: string;
+  readonly public_path: string;
+  readonly deal_path?: string;
+  readonly task_id: string;
+  readonly status: ClientAcceptanceLinkStatus;
+  readonly current_revision: number;
+  readonly current_content_sha256: string;
+  readonly acceptance_state: ClientAcceptanceReceiptState;
+  readonly views_count: number;
+  readonly latest_receipt: ClientAcceptanceHistoryEntry | null;
+  readonly history: readonly ClientAcceptanceHistoryEntry[];
+  readonly max_free_revisions?: number;
+  readonly post_lock_revisions_used?: number;
+  readonly effective_contract_total_minor?: number | null;
+  readonly paid_verified_total_minor?: number;
+  readonly change_orders?: readonly CommercialChangeOrderView[];
+  readonly milestones?: readonly CommercialDealMilestoneView[];
+  readonly escrow_assets?: readonly CommercialEscrowAssetView[];
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface ClientAcceptanceLinkRow {
+  readonly link_id: string;
+  readonly token: string;
+  readonly host_actor_id: string;
+  readonly task_id: string;
+  readonly status: ClientAcceptanceLinkStatus;
+  readonly views_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface ClientAcceptanceEventRow {
+  readonly event_id: string;
+  readonly link_id: string;
+  readonly task_id: string;
+  readonly host_actor_id: string;
+  readonly kind: "accepted" | "revision_requested";
+  readonly revision: number;
+  readonly content_sha256: string;
+  readonly signer_name: string;
+  readonly signer_org: string;
+  readonly signer_contact: string;
+  readonly note: string;
+  readonly receipt_code: string | null;
+  readonly selected_tier_id?: string | null;
+  readonly selected_addon_ids_json?: string;
+  readonly locked_total_minor?: number | null;
+  readonly locked_delivery_weeks?: number | null;
+  readonly created_at: string;
+}
+
+export type CommercialRuleCategory =
+  | "payment_schedule"
+  | "min_price_floor"
+  | "delivery_duration"
+  | "revision_cap"
+  | "warranty_sla"
+  | "tax_invoice"
+  | "scope_exclusion"
+  | "handover_condition";
+
+export type CommercialRuleVisibility =
+  | "client_contract_clause"
+  | "internal_guardrail_only";
+
+export interface CommercialPricingRuleView {
+  readonly rule_id: string;
+  readonly category: CommercialRuleCategory;
+  readonly title: string;
+  readonly clause_text: string;
+  readonly visibility: CommercialRuleVisibility;
+  readonly enabled: boolean;
+  readonly effect: Readonly<Record<string, unknown>>;
+  readonly source_task_id: string | null;
+  readonly memory_synced: boolean;
+  readonly updated_at: string;
+}
+
+export interface CommercialRulesListResponse {
+  readonly rules: readonly CommercialPricingRuleView[];
+  readonly memory_file_path: string;
+  readonly memory_file_sha256: string | null;
+  readonly memory_synced: boolean;
+}
+
+export interface UpsertCommercialRuleInput {
+  readonly rule_id?: string;
+  readonly category: CommercialRuleCategory;
+  readonly title: string;
+  readonly clause_text: string;
+  readonly visibility?: CommercialRuleVisibility;
+  readonly enabled?: boolean;
+  readonly effect?: Readonly<Record<string, unknown>>;
+  readonly source_task_id?: string | null;
+}
+
+export interface ProposalCompilationDiagnostic {
+  readonly code:
+    | "below_min_price_floor"
+    | "unpriced_budget"
+    | "hard_disqualifier_override"
+    | "peer_reference_budget_anchor";
+  readonly severity: "warning" | "info";
+  readonly message_zh: string;
+}
+
+export interface TaskCommercialCompilationView {
+  readonly task_id: string;
+  readonly deliverable_kind: "quote_proposal" | "due_diligence_memo";
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers?: readonly CommercialProposalTierOption[];
+  readonly addons?: readonly CommercialProposalAddonOption[];
+  readonly default_tier_id?: string | null;
+  readonly domain_ir?: CommercialProposalDomainIR | null;
+  readonly narrative_blocks?: readonly string[];
+  readonly wbs_probe_status?: WbsProbeStatus;
+  readonly quoted_total_minor: number | null;
+  readonly quoted_currency: string;
+  readonly delivery_weeks: number;
+  readonly payment_splits_pct: readonly number[];
+  readonly max_free_revisions: number;
+  readonly warranty_days: number;
+  readonly handover_policy: "after_100pct_payment" | "on_final_acceptance";
+  readonly tax_policy_label: string;
+  readonly applied_rules: readonly {
+    readonly rule_id: string;
+    readonly category: CommercialRuleCategory;
+    readonly title: string;
+    readonly effect_summary: string;
+    readonly visibility: CommercialRuleVisibility;
+  }[];
+  readonly internal_assessment: {
+    readonly fit_score: number | null;
+    readonly completeness_pct: number;
+    readonly hard_disqualifier: string | null;
+    readonly owner_private_note: string;
+    readonly host_only_pricing_intel?: CommercialHostOnlyPricingIntel | null;
+  } | null;
+  readonly diagnostics: readonly ProposalCompilationDiagnostic[];
+}
+
+export interface RecompileTaskProposalInput {
+  readonly quoted_total_minor?: number | null;
+  readonly quoted_currency?: string;
+  readonly delivery_weeks?: number;
+  readonly disabled_rule_ids?: readonly string[];
+  readonly payment_splits_pct_override?: readonly number[];
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers?: readonly CommercialProposalTierOption[];
+  readonly addons?: readonly CommercialProposalAddonOption[];
+  readonly default_tier_id?: string | null;
+  readonly narrative_blocks?: readonly string[];
+  readonly force_supersede_base_contract?: boolean;
+}
+
+export interface EvaluatePastedInquiryInput {
+  readonly inquiry_text: string;
+  readonly intake_session_id?: string;
+  readonly append_mode?: "append_round" | "replace_text";
+  readonly guest_display_name?: string;
+  readonly guest_org?: string;
+  readonly guest_contact_value?: string;
+  readonly criteria_summary?: string;
+  readonly questions_to_ask?: string;
+  readonly reject_rules?: string;
+  readonly is_sample?: boolean;
+}
+
+export interface EvaluatePastedInquiryResponse {
+  readonly session: PublicIntakeOwnerSessionView;
+  readonly scorecard: LeadQualificationScorecard;
+  readonly recommended_action:
+    | "draft_proposal"
+    | "ask_followup"
+    | "polite_decline";
+  readonly suggested_followup_reply: string;
+  readonly continuation_path?: string | null;
+  readonly deduplicated?: boolean;
+  readonly round_count?: number;
+}
+
+export interface DraftCommercialProposalInput {
+  readonly screening_session_id?: string;
+  readonly intake_session_id?: string;
+  readonly raw_inquiry_text?: string;
+  readonly client_name?: string;
+  readonly deliverable_kind?: "quote_proposal" | "due_diligence_memo";
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers?: readonly CommercialProposalTierOption[];
+  readonly addons?: readonly CommercialProposalAddonOption[];
+  readonly default_tier_id?: string | null;
+  readonly narrative_blocks?: readonly string[];
+  readonly reference_asset_ids?: readonly string[];
+  readonly custom_instruction?: string;
+  readonly quoted_total_minor?: number | null;
+  readonly quoted_currency?: string;
+  readonly delivery_weeks?: number;
+}
+
+export interface DraftCommercialProposalResponse {
+  readonly thread_id: string;
+  readonly task_id: string;
+  readonly task: WorkspaceTaskView;
+  readonly execution_channel: "local_oar" | "builtin";
+  readonly used_cli_family: string | null;
+  readonly applied_memory_rules_count: number;
+  readonly compilation: TaskCommercialCompilationView;
 }
 
 export interface ScreeningSessionCountsView {
@@ -863,7 +1502,10 @@ export type RunnerBotJobKind =
   | "execute"
   | "apply_changes"
   | "rollback_changes"
-  | "memory_pulse";
+  | "memory_pulse"
+  | "commercial_wbs_probe"
+  | "v55_text"
+  | "a2a_execute";
 
 export interface PatchManifestEntry {
   readonly relative_path: string;
@@ -945,6 +1587,7 @@ export interface SocialProfileDetailView extends ProfileListItemView {
   readonly gatekeeper: ActorGatekeeperView | null;
   readonly recent_posts: readonly PlatformSocialPostView[];
   readonly bot_runtime_status: BotRuntimeStatusView | null;
+  readonly verified_commercial_proof?: VerifiedCommercialProofView | null;
 }
 
 export interface PlatformBlockedActorView {
@@ -1400,6 +2043,8 @@ export interface PlatformSocialPostView {
   readonly is_following_author: boolean;
   readonly recent_comments: readonly PlatformSocialCommentView[];
   readonly edited_at: string | null;
+  readonly author_commercial_proof?: VerifiedCommercialProofView | null;
+  readonly overflow_lead_meta?: OverflowLeadMetaView | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -1504,6 +2149,8 @@ export interface CloudLlmProviderSecretRecord extends CloudLlmProviderView {
 }
 
 export interface RunnerBotJobView {
+  readonly v55_expires_at?: string;
+  readonly v55_provider?: V55Provider;
   readonly job_id: string;
   readonly job_kind: RunnerBotJobKind;
   readonly task_id: string | null;
@@ -1521,11 +2168,16 @@ export interface RunnerBotJobView {
   readonly expected_diff_sha256: string | null;
   readonly patch_manifest_json: string | null;
   readonly memory_pulse_payload_json: string | null;
+  readonly wbs_probe_payload_json?: string | null;
   readonly delegation_depth: number;
   readonly review_id: string | null;
   readonly input_files_json: string;
   readonly task_grant_token?: string | null;
   readonly task_grant_expires_at?: string | null;
+  readonly reverse_mcp_token?: string | null;
+  readonly dag_node_id?: string | null;
+  readonly trace_id?: string | null;
+  readonly span_id?: string | null;
   readonly input_file_manifests?: readonly RunnerInputFileManifestEntry[];
   readonly status: RunnerBotJobStatus;
   readonly claimed_by_device_id: string | null;
@@ -1595,6 +2247,7 @@ interface ActorRow {
   readonly gatekeeper_welcome_tip?: string;
   readonly gatekeeper_rules?: string;
   readonly villager_spec_json?: string | null;
+  readonly a2a_card_visibility?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -1689,8 +2342,12 @@ interface RunnerBotJobRow {
   readonly expected_diff_sha256?: string | null;
   readonly patch_manifest_json?: string | null;
   readonly memory_pulse_payload_json?: string | null;
+  readonly wbs_probe_payload_json?: string | null;
   readonly delegation_depth?: number;
   readonly review_id?: string | null;
+  readonly a2a_dag_node_id?: string | null;
+  readonly a2a_trace_id?: string | null;
+  readonly a2a_span_id?: string | null;
   readonly input_files_json?: string;
   readonly status: RunnerBotJobStatus;
   readonly claimed_by_device_id: string | null;
@@ -1818,6 +2475,7 @@ interface PostRow {
   readonly screening_questions?: string;
   readonly screening_reject_rules?: string;
   readonly sanitized_template_id?: string | null;
+  readonly overflow_lead_meta_json?: string | null;
   readonly edited_at?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -1844,7 +2502,237 @@ interface ScreeningSessionRow {
   readonly applicant_summary: string;
   readonly reason_summary: string;
   readonly qa_highlights_json: string;
+  readonly linked_proposal_task_id?: string | null;
   readonly handed_off_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface PublicIntakeLinkRow {
+  readonly link_id: string;
+  readonly slug: string;
+  readonly host_actor_id: string;
+  readonly source_kind: "profile" | "post";
+  readonly source_post_id: string | null;
+  readonly public_title: string;
+  readonly public_welcome: string;
+  readonly criteria_summary: string;
+  readonly questions_to_ask: string;
+  readonly reject_rules: string;
+  readonly service_menu_json?: string;
+  readonly sample_deliverable_preview?: string;
+  readonly availability_label?: string;
+  readonly response_sla_label?: string;
+  readonly quick_prompts_json?: string;
+  readonly referred_by_slug?: string | null;
+  readonly status: PublicIntakeLinkStatus;
+  readonly views_count: number;
+  readonly sessions_count: number;
+  readonly matched_count: number;
+  readonly shielded_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface PublicIntakeSessionRow {
+  readonly intake_session_id: string;
+  readonly link_id: string;
+  readonly slug: string;
+  readonly host_actor_id: string;
+  readonly source_channel: PublicIntakeSourceChannel;
+  readonly guest_token_sha256: string;
+  readonly guest_display_name: string;
+  readonly guest_org: string;
+  readonly guest_contact_kind: PublicIntakeGuestContactKind | null;
+  readonly guest_contact_value: string;
+  readonly status: ScreeningSessionStatus;
+  readonly match_score: number | null;
+  readonly applicant_summary: string;
+  readonly reason_summary: string;
+  readonly qa_highlights_json: string;
+  readonly scorecard_json: string;
+  readonly messages_json: string;
+  readonly followup_count: number;
+  readonly counted_matched?: number;
+  readonly counted_shielded?: number;
+  readonly submitted_at: string | null;
+  readonly host_action_status: PublicIntakeHostActionStatus;
+  readonly linked_proposal_task_id: string | null;
+  readonly linked_thread_id: string | null;
+  readonly intake_track?: PublicIntakeTrack;
+  readonly preferred_contact_window?: string;
+  readonly budget_status_note?: string;
+  readonly allow_peer_overflow_referral?: number;
+  readonly continuation_token?: string | null;
+  readonly last_inquiry_sha256?: string | null;
+  readonly round_count?: number;
+  readonly is_sample?: number;
+  readonly sample_text_sha256?: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CommercialPricingRuleRow {
+  readonly rule_id: string;
+  readonly owner_actor_id: string;
+  readonly category: CommercialRuleCategory;
+  readonly title: string;
+  readonly clause_text: string;
+  readonly visibility: CommercialRuleVisibility;
+  readonly enabled: number;
+  readonly effect_json: string;
+  readonly source_task_id: string | null;
+  readonly memory_synced: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CommercialDealLedgerRow {
+  readonly deal_id: string;
+  readonly host_actor_id: string;
+  readonly source_screening_session_id: string | null;
+  readonly source_intake_session_id: string | null;
+  readonly proposal_task_id: string | null;
+  readonly is_sample: number;
+  readonly inquiry_status: string;
+  readonly identified_currency: string | null;
+  readonly identified_budget_minor: number | null;
+  readonly quoted_currency: string | null;
+  readonly quoted_total_minor: number | null;
+  readonly locked_accepted_revision: number | null;
+  readonly locked_accepted_sha256: string | null;
+  readonly locked_accepted_currency: string | null;
+  readonly locked_accepted_minor: number | null;
+  readonly locked_accepted_receipt_code: string | null;
+  readonly locked_accepted_at: string | null;
+  readonly inquiry_created_at: string | null;
+  readonly first_quoted_at: string | null;
+  readonly first_accepted_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface TaskCommercialCompilationRow {
+  readonly task_id: string;
+  readonly host_actor_id: string;
+  readonly source_screening_session_id: string | null;
+  readonly source_intake_session_id: string | null;
+  readonly client_name: string;
+  readonly contact_line: string;
+  readonly applicant_summary: string;
+  readonly public_scope_summary: string;
+  readonly public_questions_to_ask?: string;
+  readonly qa_highlights_json: string;
+  readonly deliverable_kind: "quote_proposal" | "due_diligence_memo";
+  readonly industry_template_kind?: IndustryTemplateKind;
+  readonly pricing_mode?: CommercialPricingMode;
+  readonly tiers_json?: string;
+  readonly addons_json?: string;
+  readonly default_tier_id?: string | null;
+  readonly domain_ir_json?: string | null;
+  readonly narrative_blocks_json?: string;
+  readonly wbs_probe_status?: WbsProbeStatus;
+  readonly quoted_total_minor: number | null;
+  readonly quoted_currency: string;
+  readonly delivery_weeks: number;
+  readonly payment_splits_pct_json: string;
+  readonly payment_splits_override_json?: string | null;
+  readonly is_sample?: number;
+  readonly max_free_revisions: number;
+  readonly warranty_days: number;
+  readonly handover_policy: "after_100pct_payment" | "on_final_acceptance";
+  readonly tax_policy_label: string;
+  readonly disabled_rule_ids_json: string;
+  readonly applied_rules_json: string;
+  readonly internal_assessment_json: string | null;
+  readonly scorecard_snapshot_json: string;
+  readonly diagnostics_json: string;
+  readonly first_milestone_summary: string | null;
+  readonly kickoff_next_step_note: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CommercialReferenceAssetRow {
+  readonly asset_id: string;
+  readonly owner_actor_id: string;
+  readonly alias: string;
+  readonly local_path: string;
+  readonly local_dir_hint: string;
+  readonly stack_tags_json: string;
+  readonly enabled: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CommercialChangeOrderRow {
+  readonly change_order_id: string;
+  readonly change_order_code: string;
+  readonly task_id: string;
+  readonly host_actor_id: string;
+  readonly base_locked_revision: number;
+  readonly base_locked_receipt_code: string;
+  readonly sequence_no: number;
+  readonly reason_kind: CommercialChangeOrderReasonKind;
+  readonly title: string;
+  readonly delta_items_json: string;
+  readonly delta_amount_minor: number;
+  readonly currency: string;
+  readonly delta_delivery_weeks: number;
+  readonly settlement_policy: CommercialChangeOrderSettlementPolicy;
+  readonly content_sha256: string;
+  readonly status: CommercialChangeOrderStatus;
+  readonly signer_name: string | null;
+  readonly signer_org: string | null;
+  readonly signer_contact: string | null;
+  readonly note: string | null;
+  readonly receipt_code: string | null;
+  readonly signed_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CommercialDealMilestoneRow {
+  readonly milestone_id: string;
+  readonly task_id: string;
+  readonly host_actor_id: string;
+  readonly source_change_order_id: string | null;
+  readonly sequence_order: number;
+  readonly stage_code: string;
+  readonly title: string;
+  readonly deliverable_summary: string;
+  readonly split_pct: number | null;
+  readonly amount_minor: number;
+  readonly currency: string;
+  readonly planned_week_range: string;
+  readonly preview_note_md: string;
+  readonly delivery_status: DealMilestoneDeliveryStatus;
+  readonly payment_status: DealMilestonePaymentStatus;
+  readonly payment_channel: DealMilestonePaymentChannel | null;
+  readonly payment_reference: string | null;
+  readonly client_accepted_at: string | null;
+  readonly client_acceptance_receipt_code: string | null;
+  readonly paid_verified_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CommercialEscrowAssetRow {
+  readonly asset_id: string;
+  readonly task_id: string;
+  readonly host_actor_id: string;
+  readonly milestone_id: string | null;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly byte_size: number;
+  readonly blob_sha256: string;
+  readonly content_text: string | null;
+  readonly content_base64: string | null;
+  readonly file_manifest_preview_json: string;
+  readonly unlock_policy: EscrowUnlockPolicy;
+  readonly unlocked_at: string | null;
+  readonly handover_certificate_code: string | null;
+  readonly download_count: number;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -3595,9 +4483,13 @@ function mapRunnerBotJobRow(row: RunnerBotJobRow): RunnerBotJobView {
     expected_diff_sha256: row.expected_diff_sha256 ?? null,
     patch_manifest_json: row.patch_manifest_json ?? null,
     memory_pulse_payload_json: row.memory_pulse_payload_json ?? null,
+    wbs_probe_payload_json: row.wbs_probe_payload_json ?? null,
     delegation_depth:
       typeof row.delegation_depth === "number" ? row.delegation_depth : 0,
     review_id: row.review_id ?? null,
+    ...(row.a2a_dag_node_id ? { dag_node_id: row.a2a_dag_node_id } : {}),
+    ...(row.a2a_trace_id ? { trace_id: row.a2a_trace_id } : {}),
+    ...(row.a2a_span_id ? { span_id: row.a2a_span_id } : {}),
     input_files_json: row.input_files_json ?? "[]",
     status: row.status,
     claimed_by_device_id: row.claimed_by_device_id,
@@ -4504,6 +5396,28 @@ export class PlatformStore {
   readonly billing: BillingAndEntitlementsSandbox;
   readonly distribution: DistributionService;
   readonly cloudSync: CloudSyncService;
+  readonly a2a: A2AKernelService;
+  readonly v55Execution: V55Execution;
+  private a2aRuntimeHooks: {
+    readonly resolveSessionActorId?: (params: {
+      readonly bearerToken: string | null;
+      readonly headers: Readonly<Record<string, string | undefined>>;
+      readonly method: string;
+    }) => string | null;
+    readonly isRunnerOnlineForOwner?: (
+      ownerActorId: string,
+      oarRuntimeFamily?: string | null,
+    ) => boolean;
+    readonly publishEvent?: (event: {
+      readonly type: string;
+      readonly actorHandle: string | null;
+      readonly targetActorIds: readonly string[] | null;
+      readonly payload: Readonly<Record<string, unknown>>;
+    }) => void;
+    readonly getCliMemoryPrivateText?: (ownerActorId: string) => string;
+    readonly fetchImpl?: typeof fetch;
+    readonly settlementWebhookSecret?: string;
+  } = {};
   private readonly db: DatabaseSync;
   private readonly stmtCache = new Map<string, StatementSync>();
   private readonly sessionLastTouchMs = new Map<string, number>();
@@ -4559,6 +5473,7 @@ export class PlatformStore {
       PRAGMA temp_store = MEMORY;
     `);
     this.initSchema();
+    this.v55Execution = new V55Execution(this);
     this.ledger = new BcTaskLedger({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
@@ -4691,6 +5606,8 @@ export class PlatformStore {
       runInTransaction: (fn) => this.runInTransaction(fn),
       host: {
         deploymentMode: this.deploymentMode,
+        resolveActiveDealRoomsCap: (actorId) =>
+          this.resolveEffectiveDealOsCapsForActor(actorId).activeDealRoomsCap,
         ensureSavedMessagesThreadId: (actorId) =>
           this.ensureSavedMessagesThread(actorId).thread_id,
         createSyncedBot: ({ ownerActorId, item }) =>
@@ -4761,6 +5678,206 @@ export class PlatformStore {
         options?.onSyncApplied?.(actorId, summary);
       },
     });
+    const getRuntimeHooks = () => this.a2aRuntimeHooks;
+    this.a2a = new A2AKernelService({
+      db: this.db,
+      runInTransaction: (fn) => this.runInTransaction(fn),
+      host: {
+        deploymentMode: this.deploymentMode,
+        getServerInstanceId: () => this.cloudSync.getServerInstanceId(),
+        resolveSessionActorId: (reqAuth) => {
+          if (this.a2aRuntimeHooks.resolveSessionActorId) {
+            return this.a2aRuntimeHooks.resolveSessionActorId(reqAuth);
+          }
+          if (reqAuth.bearerToken) {
+            return (
+              this.resolveActorBySessionToken(reqAuth.bearerToken)?.actor_id ??
+              null
+            );
+          }
+          return null;
+        },
+        isRunnerOnlineForOwner: (ownerActorId, oarRuntimeFamily) =>
+          this.a2aRuntimeHooks.isRunnerOnlineForOwner
+            ? this.a2aRuntimeHooks.isRunnerOnlineForOwner(
+                ownerActorId,
+                oarRuntimeFamily,
+              )
+            : false,
+        enqueueA2ARunnerJob: (jobParams) => {
+          const family: OarRuntimeFamily = isOarRuntimeFamily(
+            jobParams.oarRuntimeFamily,
+          )
+            ? jobParams.oarRuntimeFamily
+            : "codex";
+          const job = this.enqueueRunnerBotJob({
+            jobKind: "a2a_execute",
+            taskId: jobParams.taskId,
+            botActorId: jobParams.botActorId,
+            botHandle: jobParams.botHandle,
+            oarRuntimeFamily: family,
+            permissionProfile: jobParams.permissionProfile,
+            prompt: jobParams.prompt,
+            sourceProjectDir: jobParams.sourceProjectDir,
+            ownerActorId: jobParams.ownerActorId,
+            a2aDagNodeId: jobParams.dagNodeId,
+            a2aTraceId: jobParams.traceId,
+            a2aSpanId: jobParams.spanId,
+          });
+          return { jobId: job.job_id };
+        },
+        requestStopRunnerJob: (jobId) => {
+          const row = this.db
+            .prepare(
+              "SELECT status, owner_actor_id FROM runner_bot_jobs WHERE job_id = ?",
+            )
+            .get(jobId) as
+            | { readonly status: string; readonly owner_actor_id: string | null }
+            | undefined;
+          if (!row) return;
+          if (row.status === "queued") {
+            const nowIso = new Date().toISOString();
+            this.db
+              .prepare(
+                "UPDATE runner_bot_jobs SET status = 'stopped', terminal_action = 'stopped', updated_at = ? WHERE job_id = ? AND status = 'queued'",
+              )
+              .run(nowIso, jobId);
+            this.revokeTaskScopedGrantsForJob(jobId);
+          } else if (row.status === "claimed" || row.status === "running") {
+            const nowIso = new Date().toISOString();
+            this.db
+              .prepare(
+                "UPDATE runner_bot_jobs SET status = 'stop_requested', updated_at = ? WHERE job_id = ?",
+              )
+              .run(nowIso, jobId);
+            this.revokeTaskScopedGrantsForJob(jobId);
+          }
+        },
+        draftCommercialProposalForNegotiation: (negParams) => {
+          const drafted = this.draftCommercialProposal({
+            hostActorId: negParams.hostActorId,
+            input: {
+              client_name: negParams.clientName,
+              raw_inquiry_text: negParams.rawInquiryText,
+              ...(negParams.quotedTotalMinor !== null
+                ? { quoted_total_minor: negParams.quotedTotalMinor }
+                : {}),
+              quoted_currency: negParams.quotedCurrency,
+              delivery_weeks: negParams.deliveryWeeks,
+            },
+            cliMemoryMarkdown:
+              this.a2aRuntimeHooks.getCliMemoryPrivateText?.(
+                negParams.hostActorId,
+              ) ?? "",
+          });
+          const {
+            user_message: _um,
+            bot_message: _bm,
+            member_actor_ids: _ma,
+            updated_screening_session: _us,
+            updated_intake_session: _ui,
+            ...publicResp
+          } = drafted;
+          return publicResp;
+        },
+        verifySettlementMilestonePaid: (settleParams) => {
+          const p = settleParams.provider.toLowerCase();
+          const channel: DealMilestonePaymentChannel =
+            p === "stripe" || p === "stripe_checkout"
+              ? "stripe_checkout"
+              : p === "wechat" || p === "wechat_pay"
+                ? "wechat_pay"
+                : p === "alipay"
+                  ? "alipay"
+                  : "offline_bank_wire";
+          this.updateOwnerDealMilestone({
+            taskId: settleParams.taskId,
+            milestoneId: settleParams.milestoneId,
+            actorId: settleParams.hostActorId,
+            input: {
+              mark_paid_verified: true,
+              payment_channel: channel,
+              payment_reference: settleParams.paymentId,
+            },
+          });
+        },
+        revertSettlementMilestoneOnDisputeOrRefund: (revParams) => {
+          const msRow = this.db
+            .prepare(
+              "SELECT payment_status, payment_reference FROM commercial_deal_milestones WHERE milestone_id = ? AND task_id = ?",
+            )
+            .get(revParams.milestoneId, revParams.taskId) as
+            | {
+                readonly payment_status: string;
+                readonly payment_reference: string | null;
+              }
+            | undefined;
+          if (!msRow) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.NOT_FOUND,
+              404,
+              `Milestone "${revParams.milestoneId}" not found on task "${revParams.taskId}".`,
+            );
+          }
+          if (
+            msRow.payment_reference &&
+            msRow.payment_reference.trim().length > 0 &&
+            msRow.payment_reference.trim().toLowerCase() !==
+              revParams.paymentReference.trim().toLowerCase()
+          ) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.INVALID_STATE_TRANSITION,
+              409,
+              `Cannot revert milestone "${revParams.milestoneId}" paid by a different payment_reference.`,
+            );
+          }
+          const nowIso = new Date().toISOString();
+          this.db
+            .prepare(
+              `UPDATE commercial_deal_milestones
+               SET payment_status = 'unpaid',
+                   paid_verified_at = NULL,
+                   updated_at = ?
+               WHERE milestone_id = ? AND task_id = ?`,
+            )
+            .run(nowIso, revParams.milestoneId, revParams.taskId);
+          this.db
+            .prepare(
+              `UPDATE commercial_escrow_assets
+               SET unlocked_at = NULL, updated_at = ?
+               WHERE task_id = ?
+                 AND (
+                   unlock_policy = 'after_100pct_payment'
+                   OR (
+                     unlock_policy = 'after_linked_milestone_paid'
+                     AND (milestone_id = ? OR milestone_id IS NULL)
+                   )
+                 )`,
+            )
+            .run(nowIso, revParams.taskId, revParams.milestoneId);
+        },
+        publishEvent: (ev) => {
+          this.a2aRuntimeHooks.publishEvent?.(ev);
+        },
+        getCliMemoryPrivateText: (ownerActorId) =>
+          this.a2aRuntimeHooks.getCliMemoryPrivateText?.(ownerActorId) ?? "",
+        get fetchImpl() {
+          return (
+            getRuntimeHooks().fetchImpl ??
+            options?.cloudSyncFetch ??
+            undefined
+          );
+        },
+        get settlementWebhookSecret() {
+          return (
+            getRuntimeHooks().settlementWebhookSecret ??
+            options?.billingWebhookSecret ??
+            process.env["BOTCAMP_A2A_WEBHOOK_SECRET"] ??
+            undefined
+          );
+        },
+      },
+    });
 
     // Always seed immutable built-in provider templates (even when autoSeed=false in prod)
     this.ensureDefaultCloudProviders();
@@ -4789,6 +5906,29 @@ export class PlatformStore {
 
   getDatabaseHandle(): DatabaseSync {
     return this.db;
+  }
+
+  configureA2ARuntimeHooks(hooks: {
+    readonly resolveSessionActorId?: (params: {
+      readonly bearerToken: string | null;
+      readonly headers: Readonly<Record<string, string | undefined>>;
+      readonly method: string;
+    }) => string | null;
+    readonly isRunnerOnlineForOwner?: (
+      ownerActorId: string,
+      oarRuntimeFamily?: string | null,
+    ) => boolean;
+    readonly publishEvent?: (event: {
+      readonly type: string;
+      readonly actorHandle: string | null;
+      readonly targetActorIds: readonly string[] | null;
+      readonly payload: Readonly<Record<string, unknown>>;
+    }) => void;
+    readonly getCliMemoryPrivateText?: (ownerActorId: string) => string;
+    readonly fetchImpl?: typeof fetch;
+    readonly settlementWebhookSecret?: string;
+  }): void {
+    this.a2aRuntimeHooks = { ...this.a2aRuntimeHooks, ...hooks };
   }
 
   runAtomicTransaction<T>(fn: () => T): T {
@@ -6191,9 +7331,9 @@ export class PlatformStore {
     if (this.inTransaction) {
       return fn();
     }
+    this.db.exec("BEGIN IMMEDIATE;");
     this.inTransaction = true;
     this.pendingPostCommitBlobUnlinks = new Set<string>();
-    this.db.exec("BEGIN IMMEDIATE;");
     let committed = false;
     try {
       const result = fn();
@@ -6512,7 +7652,7 @@ export class PlatformStore {
 
       CREATE TABLE IF NOT EXISTS runner_bot_jobs (
         job_id TEXT PRIMARY KEY,
-        job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse')),
+        job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse', 'commercial_wbs_probe', 'a2a_execute', 'v55_text')),
         task_id TEXT REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
         thread_id TEXT REFERENCES im_threads(thread_id) ON DELETE CASCADE,
         bot_message_id TEXT REFERENCES im_messages(message_id) ON DELETE CASCADE,
@@ -6528,9 +7668,13 @@ export class PlatformStore {
         expected_diff_sha256 TEXT DEFAULT NULL,
         patch_manifest_json TEXT DEFAULT NULL,
         memory_pulse_payload_json TEXT DEFAULT NULL,
+        wbs_probe_payload_json TEXT DEFAULT NULL,
         input_files_json TEXT NOT NULL DEFAULT '[]',
         delegation_depth INTEGER NOT NULL DEFAULT 0,
         review_id TEXT DEFAULT NULL,
+        a2a_dag_node_id TEXT DEFAULT NULL,
+        a2a_trace_id TEXT DEFAULT NULL,
+        a2a_span_id TEXT DEFAULT NULL,
         status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'claimed', 'running', 'stop_requested', 'stopped', 'completed', 'failed')),
         claimed_by_device_id TEXT,
         owner_actor_id TEXT DEFAULT NULL,
@@ -6582,6 +7726,7 @@ export class PlatformStore {
         applicant_summary TEXT NOT NULL DEFAULT '',
         reason_summary TEXT NOT NULL DEFAULT '',
         qa_highlights_json TEXT NOT NULL DEFAULT '[]',
+        linked_proposal_task_id TEXT DEFAULT NULL,
         handed_off_at TEXT DEFAULT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -6590,6 +7735,325 @@ export class PlatformStore {
       CREATE INDEX IF NOT EXISTS idx_screening_sessions_applicant ON screening_sessions(applicant_actor_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_screening_sessions_post ON screening_sessions(source_post_id, applicant_actor_id);
       CREATE INDEX IF NOT EXISTS idx_screening_sessions_thread ON screening_sessions(thread_id);
+
+      CREATE TABLE IF NOT EXISTS public_intake_links (
+        link_id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        source_kind TEXT NOT NULL DEFAULT 'profile' CHECK (source_kind IN ('profile', 'post')),
+        source_post_id TEXT DEFAULT NULL REFERENCES social_posts(post_id) ON DELETE SET NULL,
+        public_title TEXT NOT NULL DEFAULT '',
+        public_welcome TEXT NOT NULL DEFAULT '',
+        criteria_summary TEXT NOT NULL DEFAULT '',
+        questions_to_ask TEXT NOT NULL DEFAULT '',
+        reject_rules TEXT NOT NULL DEFAULT '',
+        service_menu_json TEXT NOT NULL DEFAULT '[]',
+        sample_deliverable_preview TEXT NOT NULL DEFAULT '',
+        availability_label TEXT NOT NULL DEFAULT '',
+        response_sla_label TEXT NOT NULL DEFAULT '',
+        quick_prompts_json TEXT NOT NULL DEFAULT '[]',
+        referred_by_slug TEXT DEFAULT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'revoked')),
+        views_count INTEGER NOT NULL DEFAULT 0,
+        sessions_count INTEGER NOT NULL DEFAULT 0,
+        matched_count INTEGER NOT NULL DEFAULT 0,
+        shielded_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_intake_links_host ON public_intake_links(host_actor_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_public_intake_links_slug ON public_intake_links(slug);
+
+      CREATE TABLE IF NOT EXISTS public_intake_sessions (
+        intake_session_id TEXT PRIMARY KEY,
+        link_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        source_channel TEXT NOT NULL DEFAULT 'public_link' CHECK (source_channel IN ('public_link', 'pasted_inquiry')),
+        guest_token_sha256 TEXT NOT NULL DEFAULT '',
+        guest_display_name TEXT NOT NULL DEFAULT '',
+        guest_org TEXT NOT NULL DEFAULT '',
+        guest_contact_kind TEXT DEFAULT NULL CHECK (guest_contact_kind IS NULL OR guest_contact_kind IN ('wechat', 'email', 'phone')),
+        guest_contact_value TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'collecting' CHECK (status IN ('collecting', 'matched', 'borderline', 'mismatched', 'handed_off', 'declined')),
+        match_score INTEGER DEFAULT NULL,
+        applicant_summary TEXT NOT NULL DEFAULT '',
+        reason_summary TEXT NOT NULL DEFAULT '',
+        qa_highlights_json TEXT NOT NULL DEFAULT '[]',
+        scorecard_json TEXT NOT NULL DEFAULT '{}',
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        followup_count INTEGER NOT NULL DEFAULT 0,
+        counted_matched INTEGER NOT NULL DEFAULT 0,
+        counted_shielded INTEGER NOT NULL DEFAULT 0,
+        submitted_at TEXT DEFAULT NULL,
+        host_action_status TEXT NOT NULL DEFAULT 'unread' CHECK (host_action_status IN ('unread', 'shortlisted', 'proposal_drafted', 'archived')),
+        linked_proposal_task_id TEXT DEFAULT NULL,
+        linked_thread_id TEXT DEFAULT NULL,
+        intake_track TEXT NOT NULL DEFAULT 'consultative' CHECK (intake_track IN ('consultative', 'vip_fast_track', 'paid_discovery')),
+        preferred_contact_window TEXT NOT NULL DEFAULT '',
+        budget_status_note TEXT NOT NULL DEFAULT '',
+        allow_peer_overflow_referral INTEGER NOT NULL DEFAULT 0,
+        continuation_token TEXT DEFAULT NULL,
+        last_inquiry_sha256 TEXT DEFAULT NULL,
+        round_count INTEGER NOT NULL DEFAULT 1,
+        is_sample INTEGER NOT NULL DEFAULT 0,
+        sample_text_sha256 TEXT DEFAULT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_intake_sessions_host ON public_intake_sessions(host_actor_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_public_intake_sessions_link ON public_intake_sessions(link_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_public_intake_sessions_slug ON public_intake_sessions(slug, intake_session_id);
+
+      CREATE TABLE IF NOT EXISTS commercial_pricing_rules (
+        rule_id TEXT PRIMARY KEY,
+        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        category TEXT NOT NULL CHECK (category IN (
+          'payment_schedule',
+          'min_price_floor',
+          'delivery_duration',
+          'revision_cap',
+          'warranty_sla',
+          'tax_invoice',
+          'scope_exclusion',
+          'handover_condition'
+        )),
+        title TEXT NOT NULL,
+        clause_text TEXT NOT NULL,
+        visibility TEXT NOT NULL DEFAULT 'client_contract_clause' CHECK (visibility IN ('client_contract_clause', 'internal_guardrail_only')),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        effect_json TEXT NOT NULL DEFAULT '{}',
+        source_task_id TEXT DEFAULT NULL,
+        memory_synced INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_commercial_pricing_rules_owner ON commercial_pricing_rules(owner_actor_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS commercial_deal_ledger (
+        deal_id TEXT PRIMARY KEY,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        source_screening_session_id TEXT UNIQUE DEFAULT NULL,
+        source_intake_session_id TEXT UNIQUE DEFAULT NULL,
+        proposal_task_id TEXT UNIQUE DEFAULT NULL,
+        is_sample INTEGER NOT NULL DEFAULT 0,
+        inquiry_status TEXT NOT NULL DEFAULT 'collecting',
+        identified_currency TEXT DEFAULT NULL,
+        identified_budget_minor INTEGER DEFAULT NULL,
+        quoted_currency TEXT DEFAULT NULL,
+        quoted_total_minor INTEGER DEFAULT NULL,
+        locked_accepted_revision INTEGER DEFAULT NULL,
+        locked_accepted_sha256 TEXT DEFAULT NULL,
+        locked_accepted_currency TEXT DEFAULT NULL,
+        locked_accepted_minor INTEGER DEFAULT NULL,
+        locked_accepted_receipt_code TEXT DEFAULT NULL,
+        locked_accepted_at TEXT DEFAULT NULL,
+        inquiry_created_at TEXT DEFAULT NULL,
+        first_quoted_at TEXT DEFAULT NULL,
+        first_accepted_at TEXT DEFAULT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_commercial_deal_ledger_host ON commercial_deal_ledger(host_actor_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_commercial_deal_ledger_task ON commercial_deal_ledger(proposal_task_id);
+
+      CREATE TABLE IF NOT EXISTS task_commercial_compilations (
+        task_id TEXT PRIMARY KEY REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        source_screening_session_id TEXT DEFAULT NULL,
+        source_intake_session_id TEXT DEFAULT NULL,
+        client_name TEXT NOT NULL DEFAULT '',
+        contact_line TEXT NOT NULL DEFAULT '',
+        applicant_summary TEXT NOT NULL DEFAULT '',
+        public_scope_summary TEXT NOT NULL DEFAULT '',
+        public_questions_to_ask TEXT NOT NULL DEFAULT '',
+        qa_highlights_json TEXT NOT NULL DEFAULT '[]',
+        deliverable_kind TEXT NOT NULL DEFAULT 'quote_proposal' CHECK (deliverable_kind IN ('quote_proposal', 'due_diligence_memo')),
+        industry_template_kind TEXT NOT NULL DEFAULT 'software_ai',
+        pricing_mode TEXT NOT NULL DEFAULT 'single',
+        tiers_json TEXT NOT NULL DEFAULT '[]',
+        addons_json TEXT NOT NULL DEFAULT '[]',
+        default_tier_id TEXT DEFAULT NULL,
+        domain_ir_json TEXT DEFAULT NULL,
+        narrative_blocks_json TEXT NOT NULL DEFAULT '[]',
+        wbs_probe_status TEXT NOT NULL DEFAULT 'none',
+        quoted_total_minor INTEGER DEFAULT NULL,
+        quoted_currency TEXT NOT NULL DEFAULT 'CNY',
+        delivery_weeks INTEGER NOT NULL DEFAULT 4,
+        payment_splits_pct_json TEXT NOT NULL DEFAULT '[50,30,20]',
+        payment_splits_override_json TEXT DEFAULT NULL,
+        is_sample INTEGER NOT NULL DEFAULT 0,
+        max_free_revisions INTEGER NOT NULL DEFAULT 2,
+        warranty_days INTEGER NOT NULL DEFAULT 14,
+        handover_policy TEXT NOT NULL DEFAULT 'on_final_acceptance' CHECK (handover_policy IN ('after_100pct_payment', 'on_final_acceptance')),
+        tax_policy_label TEXT NOT NULL DEFAULT '',
+        disabled_rule_ids_json TEXT NOT NULL DEFAULT '[]',
+        applied_rules_json TEXT NOT NULL DEFAULT '[]',
+        internal_assessment_json TEXT DEFAULT NULL,
+        scorecard_snapshot_json TEXT NOT NULL DEFAULT '{}',
+        diagnostics_json TEXT NOT NULL DEFAULT '[]',
+        first_milestone_summary TEXT DEFAULT NULL,
+        kickoff_next_step_note TEXT DEFAULT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_commercial_compilations_host ON task_commercial_compilations(host_actor_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS task_commercial_compilation_revisions (
+        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        industry_template_kind TEXT NOT NULL DEFAULT 'software_ai',
+        pricing_mode TEXT NOT NULL DEFAULT 'single',
+        tiers_json TEXT NOT NULL DEFAULT '[]',
+        addons_json TEXT NOT NULL DEFAULT '[]',
+        default_tier_id TEXT DEFAULT NULL,
+        domain_ir_json TEXT DEFAULT NULL,
+        narrative_blocks_json TEXT NOT NULL DEFAULT '[]',
+        wbs_probe_status TEXT NOT NULL DEFAULT 'none',
+        quoted_total_minor INTEGER DEFAULT NULL,
+        quoted_currency TEXT NOT NULL DEFAULT 'CNY',
+        delivery_weeks INTEGER NOT NULL DEFAULT 4,
+        payment_splits_pct_json TEXT NOT NULL DEFAULT '[50,30,20]',
+        payment_splits_override_json TEXT DEFAULT NULL,
+        max_free_revisions INTEGER NOT NULL DEFAULT 2,
+        warranty_days INTEGER NOT NULL DEFAULT 14,
+        handover_policy TEXT NOT NULL DEFAULT 'on_final_acceptance' CHECK (handover_policy IN ('after_100pct_payment', 'on_final_acceptance')),
+        tax_policy_label TEXT NOT NULL DEFAULT '',
+        disabled_rule_ids_json TEXT NOT NULL DEFAULT '[]',
+        applied_rules_json TEXT NOT NULL DEFAULT '[]',
+        diagnostics_json TEXT NOT NULL DEFAULT '[]',
+        first_milestone_summary TEXT DEFAULT NULL,
+        kickoff_next_step_note TEXT DEFAULT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, revision)
+      );
+
+      CREATE TABLE IF NOT EXISTS client_acceptance_links (
+        link_id TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL UNIQUE REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+        views_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_client_acceptance_links_host ON client_acceptance_links(host_actor_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_client_acceptance_links_token ON client_acceptance_links(token);
+      CREATE INDEX IF NOT EXISTS idx_client_acceptance_links_task ON client_acceptance_links(task_id);
+
+      CREATE TABLE IF NOT EXISTS client_acceptance_events (
+        event_id TEXT PRIMARY KEY,
+        link_id TEXT NOT NULL REFERENCES client_acceptance_links(link_id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('accepted', 'revision_requested')),
+        revision INTEGER NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        signer_name TEXT NOT NULL DEFAULT '',
+        signer_org TEXT NOT NULL DEFAULT '',
+        signer_contact TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        receipt_code TEXT DEFAULT NULL,
+        selected_tier_id TEXT DEFAULT NULL,
+        selected_addon_ids_json TEXT NOT NULL DEFAULT '[]',
+        locked_total_minor INTEGER DEFAULT NULL,
+        locked_currency TEXT DEFAULT NULL,
+        locked_delivery_weeks INTEGER DEFAULT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_client_acceptance_events_link ON client_acceptance_events(link_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_client_acceptance_events_task ON client_acceptance_events(task_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS commercial_reference_assets (
+        asset_id TEXT PRIMARY KEY,
+        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        alias TEXT NOT NULL,
+        local_path TEXT NOT NULL DEFAULT '',
+        local_dir_hint TEXT NOT NULL DEFAULT '',
+        stack_tags_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_commercial_reference_assets_owner ON commercial_reference_assets(owner_actor_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS commercial_change_orders (
+        change_order_id TEXT PRIMARY KEY,
+        change_order_code TEXT NOT NULL,
+        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        base_locked_revision INTEGER NOT NULL,
+        base_locked_receipt_code TEXT NOT NULL,
+        sequence_no INTEGER NOT NULL,
+        reason_kind TEXT NOT NULL CHECK (reason_kind IN ('scope_addition', 'exceeded_free_revisions', 'schedule_expedite', 'spec_reduction')),
+        title TEXT NOT NULL,
+        delta_items_json TEXT NOT NULL DEFAULT '[]',
+        delta_amount_minor INTEGER NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'CNY',
+        delta_delivery_weeks INTEGER NOT NULL DEFAULT 0,
+        settlement_policy TEXT NOT NULL DEFAULT 'upfront_100pct' CHECK (settlement_policy IN ('upfront_100pct', 'split_50_50', 'append_to_final_milestone')),
+        content_sha256 TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'awaiting_client' CHECK (status IN ('draft', 'awaiting_client', 'accepted_locked', 'declined', 'revoked')),
+        signer_name TEXT DEFAULT NULL,
+        signer_org TEXT DEFAULT NULL,
+        signer_contact TEXT DEFAULT NULL,
+        note TEXT DEFAULT NULL,
+        receipt_code TEXT DEFAULT NULL,
+        signed_at TEXT DEFAULT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_commercial_change_orders_task ON commercial_change_orders(task_id, sequence_no ASC);
+      CREATE INDEX IF NOT EXISTS idx_commercial_change_orders_host ON commercial_change_orders(host_actor_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS commercial_deal_milestones (
+        milestone_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        source_change_order_id TEXT DEFAULT NULL REFERENCES commercial_change_orders(change_order_id) ON DELETE SET NULL,
+        sequence_order INTEGER NOT NULL DEFAULT 0,
+        stage_code TEXT NOT NULL,
+        title TEXT NOT NULL,
+        deliverable_summary TEXT NOT NULL DEFAULT '',
+        split_pct INTEGER DEFAULT NULL,
+        amount_minor INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'CNY',
+        planned_week_range TEXT NOT NULL DEFAULT '',
+        preview_note_md TEXT NOT NULL DEFAULT '',
+        delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'in_progress', 'preview_submitted', 'client_accepted')),
+        payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid', 'client_proof_submitted', 'paid_verified')),
+        payment_channel TEXT DEFAULT NULL CHECK (payment_channel IS NULL OR payment_channel IN ('offline_bank_wire', 'stripe_checkout', 'wechat_pay', 'alipay')),
+        payment_reference TEXT DEFAULT NULL,
+        client_accepted_at TEXT DEFAULT NULL,
+        client_acceptance_receipt_code TEXT DEFAULT NULL,
+        paid_verified_at TEXT DEFAULT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_commercial_deal_milestones_task ON commercial_deal_milestones(task_id, sequence_order ASC, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_commercial_deal_milestones_host ON commercial_deal_milestones(host_actor_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS commercial_escrow_assets (
+        asset_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
+        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        milestone_id TEXT DEFAULT NULL REFERENCES commercial_deal_milestones(milestone_id) ON DELETE SET NULL,
+        filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        blob_sha256 TEXT NOT NULL,
+        content_text TEXT DEFAULT NULL,
+        content_base64 TEXT DEFAULT NULL,
+        file_manifest_preview_json TEXT NOT NULL DEFAULT '[]',
+        unlock_policy TEXT NOT NULL DEFAULT 'after_100pct_payment' CHECK (unlock_policy IN ('after_100pct_payment', 'after_linked_milestone_paid', 'on_final_acceptance', 'manual_host_release')),
+        unlocked_at TEXT DEFAULT NULL,
+        handover_certificate_code TEXT DEFAULT NULL,
+        download_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_commercial_escrow_assets_task ON commercial_escrow_assets(task_id, created_at ASC);
 
       CREATE TABLE IF NOT EXISTS platform_onboarding_progress (
         actor_id TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
@@ -6693,6 +8157,7 @@ export class PlatformStore {
       { name: "gatekeeper_welcome_tip", definition: "TEXT NOT NULL DEFAULT ''" },
       { name: "gatekeeper_rules", definition: "TEXT NOT NULL DEFAULT ''" },
       { name: "villager_spec_json", definition: "TEXT DEFAULT NULL" },
+      { name: "a2a_card_visibility", definition: "TEXT NOT NULL DEFAULT 'auto'" },
     ]);
     ensureColumns("social_posts", [
       { name: "post_category", definition: "TEXT NOT NULL DEFAULT 'general'" },
@@ -6702,6 +8167,7 @@ export class PlatformStore {
       { name: "screening_questions", definition: "TEXT NOT NULL DEFAULT ''" },
       { name: "screening_reject_rules", definition: "TEXT NOT NULL DEFAULT ''" },
       { name: "sanitized_template_id", definition: "TEXT DEFAULT NULL" },
+      { name: "overflow_lead_meta_json", definition: "TEXT DEFAULT NULL" },
       { name: "edited_at", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureColumns("im_threads", [
@@ -6746,9 +8212,13 @@ export class PlatformStore {
       { name: "expected_diff_sha256", definition: "TEXT DEFAULT NULL" },
       { name: "patch_manifest_json", definition: "TEXT DEFAULT NULL" },
       { name: "memory_pulse_payload_json", definition: "TEXT DEFAULT NULL" },
+      { name: "wbs_probe_payload_json", definition: "TEXT DEFAULT NULL" },
       { name: "input_files_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
       { name: "delegation_depth", definition: "INTEGER NOT NULL DEFAULT 0" },
       { name: "review_id", definition: "TEXT DEFAULT NULL" },
+      { name: "a2a_dag_node_id", definition: "TEXT DEFAULT NULL" },
+      { name: "a2a_trace_id", definition: "TEXT DEFAULT NULL" },
+      { name: "a2a_span_id", definition: "TEXT DEFAULT NULL" },
       { name: "lease_epoch", definition: "INTEGER NOT NULL DEFAULT 0" },
       { name: "lease_expires_at", definition: "TEXT DEFAULT NULL" },
       { name: "terminal_action", definition: "TEXT DEFAULT NULL" },
@@ -6987,7 +8457,7 @@ export class PlatformStore {
       }
     }
 
-    // Losslessly widen `runner_bot_jobs.job_kind` CHECK constraint from 3 values to include `'memory_pulse'`
+    // Preserve existing jobs and grants when widening the Runner job kind constraint.
     const rjJobKindSchema = this.db
       .prepare(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'runner_bot_jobs'",
@@ -6996,23 +8466,20 @@ export class PlatformStore {
     if (
       rjJobKindSchema?.sql &&
       /job_kind[^,\n)]*IN\s*\(/i.test(rjJobKindSchema.sql) &&
-      !rjJobKindSchema.sql.includes("'memory_pulse'")
+      (!rjJobKindSchema.sql.includes("'memory_pulse'") ||
+        !rjJobKindSchema.sql.includes("'commercial_wbs_probe'") ||
+        !rjJobKindSchema.sql.includes("'a2a_execute'") ||
+        !rjJobKindSchema.sql.includes("'v55_text'"))
     ) {
-      const migName = "runner_bot_jobs__v49_mem_mig";
+      const migName = "runner_bot_jobs__v54_a2a_mig";
       const renamedSql = rjJobKindSchema.sql.replace(
         /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`]?runner_bot_jobs["'`]?/i,
         `CREATE TABLE ${migName}`,
       );
-      const widenedExact = renamedSql.replace(
-        /job_kind\s+IN\s*\(\s*'execute'\s*,\s*'apply_changes'\s*,\s*'rollback_changes'\s*\)/gi,
-        "job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse')",
+      const finalCreateSql = renamedSql.replace(
+        /job_kind\s+IN\s*\([^)]*\)/gi,
+        "job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse', 'commercial_wbs_probe', 'a2a_execute', 'v55_text')",
       );
-      const finalCreateSql = widenedExact.includes("'memory_pulse'")
-        ? widenedExact
-        : widenedExact.replace(
-            /(job_kind\s+IN\s*\([^)]*)\)/gi,
-            "$1, 'memory_pulse')",
-          );
       const dependentObjects = this.db
         .prepare(
           "SELECT sql FROM sqlite_master WHERE tbl_name = 'runner_bot_jobs' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
@@ -7137,10 +8604,124 @@ export class PlatformStore {
       { name: "terminal_action", definition: "TEXT DEFAULT NULL" },
       { name: "terminal_receipt_sha256", definition: "TEXT DEFAULT NULL" },
       { name: "memory_pulse_payload_json", definition: "TEXT DEFAULT NULL" },
+      { name: "wbs_probe_payload_json", definition: "TEXT DEFAULT NULL" },
+      { name: "a2a_dag_node_id", definition: "TEXT DEFAULT NULL" },
+      { name: "a2a_trace_id", definition: "TEXT DEFAULT NULL" },
+      { name: "a2a_span_id", definition: "TEXT DEFAULT NULL" },
     ]);
+    ensureColumns("screening_sessions", [
+      { name: "linked_proposal_task_id", definition: "TEXT DEFAULT NULL" },
+    ]);
+    ensureColumns("public_intake_links", [
+      { name: "service_menu_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "sample_deliverable_preview", definition: "TEXT NOT NULL DEFAULT ''" },
+      { name: "availability_label", definition: "TEXT NOT NULL DEFAULT ''" },
+      { name: "response_sla_label", definition: "TEXT NOT NULL DEFAULT ''" },
+      { name: "quick_prompts_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "referred_by_slug", definition: "TEXT DEFAULT NULL" },
+    ]);
+    ensureColumns("public_intake_sessions", [
+      { name: "intake_track", definition: "TEXT NOT NULL DEFAULT 'consultative'" },
+      { name: "preferred_contact_window", definition: "TEXT NOT NULL DEFAULT ''" },
+      { name: "budget_status_note", definition: "TEXT NOT NULL DEFAULT ''" },
+      { name: "allow_peer_overflow_referral", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "continuation_token", definition: "TEXT DEFAULT NULL" },
+      { name: "last_inquiry_sha256", definition: "TEXT DEFAULT NULL" },
+      { name: "round_count", definition: "INTEGER NOT NULL DEFAULT 1" },
+      { name: "is_sample", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "sample_text_sha256", definition: "TEXT DEFAULT NULL" },
+    ]);
+    ensureColumns("task_commercial_compilations", [
+      { name: "public_questions_to_ask", definition: "TEXT NOT NULL DEFAULT ''" },
+      { name: "payment_splits_override_json", definition: "TEXT DEFAULT NULL" },
+      { name: "is_sample", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "industry_template_kind", definition: "TEXT NOT NULL DEFAULT 'software_ai'" },
+      { name: "pricing_mode", definition: "TEXT NOT NULL DEFAULT 'single'" },
+      { name: "tiers_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "addons_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "default_tier_id", definition: "TEXT DEFAULT NULL" },
+      { name: "domain_ir_json", definition: "TEXT DEFAULT NULL" },
+      { name: "narrative_blocks_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "wbs_probe_status", definition: "TEXT NOT NULL DEFAULT 'none'" },
+    ]);
+    ensureColumns("task_commercial_compilation_revisions", [
+      { name: "industry_template_kind", definition: "TEXT NOT NULL DEFAULT 'software_ai'" },
+      { name: "pricing_mode", definition: "TEXT NOT NULL DEFAULT 'single'" },
+      { name: "tiers_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "addons_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "default_tier_id", definition: "TEXT DEFAULT NULL" },
+      { name: "domain_ir_json", definition: "TEXT DEFAULT NULL" },
+      { name: "narrative_blocks_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "wbs_probe_status", definition: "TEXT NOT NULL DEFAULT 'none'" },
+    ]);
+    ensureColumns("client_acceptance_events", [
+      { name: "selected_tier_id", definition: "TEXT DEFAULT NULL" },
+      { name: "selected_addon_ids_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "locked_total_minor", definition: "INTEGER DEFAULT NULL" },
+      { name: "locked_currency", definition: "TEXT DEFAULT NULL" },
+      { name: "locked_delivery_weeks", definition: "INTEGER DEFAULT NULL" },
+    ]);
+    this.db.exec(`
+      UPDATE client_acceptance_events
+      SET locked_currency = COALESCE(
+        (
+          SELECT r.quoted_currency
+          FROM task_commercial_compilation_revisions r
+          WHERE r.task_id = client_acceptance_events.task_id
+            AND r.revision = client_acceptance_events.revision
+          LIMIT 1
+        ),
+        (
+          SELECT COALESCE(d.locked_accepted_currency, d.quoted_currency)
+          FROM commercial_deal_ledger d
+          WHERE d.proposal_task_id = client_acceptance_events.task_id
+          LIMIT 1
+        ),
+        (
+          SELECT c.quoted_currency
+          FROM task_commercial_compilations c
+          WHERE c.task_id = client_acceptance_events.task_id
+          LIMIT 1
+        )
+      )
+      WHERE kind = 'accepted' AND locked_currency IS NULL;
+    `);
+    const hasCliStateTable =
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_cli_memory_state'",
+        )
+        .get() !== undefined;
+    if (hasCliStateTable) {
+      ensureColumns("platform_cli_memory_state", [
+        {
+          name: "commercial_rules_memory_synced",
+          definition: "INTEGER NOT NULL DEFAULT 1",
+        },
+      ]);
+    }
+    // Backfill legacy pre-migration `task_commercial_compilations` rows for `is_sample` and `payment_splits_override_json`
+    // preserving exact saved deal payment splits unconditionally across schema upgrades!
+    this.db.exec(`
+      UPDATE task_commercial_compilations
+      SET is_sample = 1
+      WHERE COALESCE(is_sample, 0) = 0
+        AND (
+          source_intake_session_id IN (
+            SELECT intake_session_id FROM public_intake_sessions WHERE COALESCE(is_sample, 0) = 1
+          )
+          OR task_id IN (
+            SELECT proposal_task_id FROM commercial_deal_ledger WHERE is_sample = 1 AND proposal_task_id IS NOT NULL
+          )
+        );
+      UPDATE task_commercial_compilations
+      SET payment_splits_override_json = payment_splits_pct_json
+      WHERE payment_splits_override_json IS NULL;
+    `);
     ensureGoldenPathsSchema(this.db);
     ensureColumns("platform_paired_device_credentials", [
       { name: "revoked_at", definition: "TEXT DEFAULT NULL" },
+      { name: "last_seen_at", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureColumns("platform_bot_schedules", [
       { name: "cron_expr", definition: "TEXT DEFAULT NULL" },
@@ -7173,6 +8754,9 @@ export class PlatformStore {
     const hasScrFollowupCol = scrColInfo.some(
       (c) => c.name === "followup_count",
     );
+    const hasScrLinkedProposalCol = scrColInfo.some(
+      (c) => c.name === "linked_proposal_task_id",
+    );
     if (scrBotCol && scrBotCol.notnull === 1) {
       this.db.exec("PRAGMA foreign_keys = OFF;");
       this.db.exec("BEGIN IMMEDIATE;");
@@ -7199,6 +8783,7 @@ export class PlatformStore {
             applicant_summary TEXT NOT NULL DEFAULT '',
             reason_summary TEXT NOT NULL DEFAULT '',
             qa_highlights_json TEXT NOT NULL DEFAULT '[]',
+            linked_proposal_task_id TEXT DEFAULT NULL,
             handed_off_at TEXT DEFAULT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -7208,7 +8793,7 @@ export class PlatformStore {
             assistant_bot_actor_id, assistant_bot_snapshot_json, auto_screening_active, followup_count,
             thread_id, title, criteria_summary, reject_rules, questions_to_ask,
             status, status_label_zh, match_score, applicant_summary, reason_summary,
-            qa_highlights_json, handed_off_at, created_at, updated_at
+            qa_highlights_json, linked_proposal_task_id, handed_off_at, created_at, updated_at
           )
           SELECT
             session_id, source_kind, source_post_id, host_actor_id, applicant_actor_id,
@@ -7218,7 +8803,9 @@ export class PlatformStore {
             ${hasScrFollowupCol ? "COALESCE(followup_count, 0)" : "0"},
             thread_id, title, criteria_summary, reject_rules, questions_to_ask,
             status, status_label_zh, match_score, applicant_summary, reason_summary,
-            qa_highlights_json, handed_off_at, created_at, updated_at
+            qa_highlights_json,
+            ${hasScrLinkedProposalCol ? "linked_proposal_task_id" : "NULL"},
+            handed_off_at, created_at, updated_at
           FROM screening_sessions;
           DROP TABLE screening_sessions;
           ALTER TABLE screening_sessions__history_mig RENAME TO screening_sessions;
@@ -7246,8 +8833,15 @@ export class PlatformStore {
           definition: "INTEGER NOT NULL DEFAULT 1",
         },
         { name: "followup_count", definition: "INTEGER NOT NULL DEFAULT 0" },
+        { name: "linked_proposal_task_id", definition: "TEXT DEFAULT NULL" },
       ]);
     }
+    ensureColumns("public_intake_sessions", [
+      { name: "counted_matched", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "counted_shielded", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "linked_proposal_task_id", definition: "TEXT DEFAULT NULL" },
+      { name: "linked_thread_id", definition: "TEXT DEFAULT NULL" },
+    ]);
     // Backfill normalized_rule_text for existing bot playbook memories and create dedup index
     const unnormalizedMemories = this.db
       .prepare(
@@ -7381,6 +8975,7 @@ export class PlatformStore {
         AND handle IN ('doc_helper', 'data_helper', 'screening_helper', 'guide', 'agy_architect', 'agy_reviewer', 'claude_reviewer')
         AND owner_actor_id = 'act_alice';
     `);
+    initA2ASchema(this.db);
     this.stmtCache.clear();
     const unigramMigrated = this.db
       .prepare(
@@ -7411,6 +9006,8 @@ export class PlatformStore {
     } else {
       this.needsFtsUnigramV14Migration = false;
     }
+
+    this.backfillDealMilestonesForSignedContractsIfMissing();
 
     if (!this.needsFtsUnigramV14Migration) {
       this.backfillFtsIndexesIfEmpty();
@@ -9609,6 +11206,9 @@ export class PlatformStore {
       gatekeeper: blockedEitherWay ? null : publicActor.gatekeeper,
       recent_posts: Object.freeze(recentPosts),
       bot_runtime_status: botRuntimeStatus,
+      verified_commercial_proof: blockedEitherWay
+        ? null
+        : this.getVerifiedCommercialProofForActor(target.actor_id),
     });
   }
 
@@ -10077,6 +11677,25 @@ export class PlatformStore {
               (item): item is string =>
                 typeof item === "string" && item.trim().length > 0,
             );
+            const isHostViewer = viewerActorId === sr.host_actor_id;
+            const applicantConversationText = isHostViewer
+              ? this.getScreeningApplicantMessages(
+                  sr.thread_id,
+                  sr.applicant_actor_id,
+                ).join("\n")
+              : "";
+            const computedScorecard = isHostViewer
+              ? buildLeadQualificationScorecard({
+                  criteriaSummary: sr.criteria_summary,
+                  questionsToAsk: sr.questions_to_ask,
+                  rejectRules: sr.reject_rules,
+                  conversationText: applicantConversationText,
+                  evalStatus: sr.status,
+                  matchScore: sr.match_score,
+                  qaHighlights: highlights,
+                  reasonSummary: sr.reason_summary,
+                })
+              : null;
             const view: ScreeningSessionView = Object.freeze({
               session_id: sr.session_id,
               source_kind: sr.source_kind,
@@ -10090,15 +11709,21 @@ export class PlatformStore {
               assistant_bot: assistantBot,
               title: sr.title,
               criteria_summary: sr.criteria_summary,
-              reject_rules: sr.reject_rules,
+              reject_rules: isHostViewer ? sr.reject_rules : "",
               questions_to_ask: sr.questions_to_ask,
               status: sr.status,
               status_label_zh:
                 sr.status_label_zh || SCREENING_STATUS_LABELS[sr.status],
-              match_score: sr.match_score,
+              match_score: isHostViewer ? sr.match_score : null,
               applicant_summary: sr.applicant_summary,
-              reason_summary: sr.reason_summary,
-              qa_highlights: Object.freeze(highlights),
+              reason_summary: isHostViewer ? sr.reason_summary : "",
+              qa_highlights: isHostViewer
+                ? Object.freeze(highlights)
+                : Object.freeze([]),
+              scorecard: computedScorecard,
+              linked_proposal_task_id: isHostViewer
+                ? (sr.linked_proposal_task_id ?? null)
+                : null,
               handed_off_at: sr.handed_off_at,
               auto_screening_active: (sr.auto_screening_active ?? 1) !== 0,
               followup_count: sr.followup_count ?? 0,
@@ -14946,6 +16571,15 @@ export class PlatformStore {
       : null;
 
     const distBundle = this.distribution.getPostDistributionBundle(row.post_id);
+    const authorCommercialProof = this.getVerifiedCommercialProofForActor(
+      row.author_actor_id,
+    );
+    const overflowLeadMeta = row.overflow_lead_meta_json
+      ? safeJsonParse<OverflowLeadMetaView | null>(
+          row.overflow_lead_meta_json,
+          null,
+        )
+      : null;
 
     return Object.freeze({
       post_id: row.post_id,
@@ -14972,6 +16606,8 @@ export class PlatformStore {
       is_following_author: isFollowingAuthor,
       recent_comments: Object.freeze(recentComments),
       edited_at: row.edited_at ?? null,
+      author_commercial_proof: authorCommercialProof,
+      overflow_lead_meta: overflowLeadMeta,
       created_at: row.created_at,
       updated_at: row.updated_at,
     });
@@ -17143,6 +18779,7 @@ export class PlatformStore {
 
   private hydrateScreeningSessionRow(
     row: ScreeningSessionRow,
+    viewerActorId?: string,
   ): ScreeningSessionView {
     const host = this.mapActorRow(this.requireActorRowById(row.host_actor_id));
     const applicant = this.mapActorRow(
@@ -17168,6 +18805,26 @@ export class PlatformStore {
     const highlights = safeJsonParse<string[]>(row.qa_highlights_json, []).filter(
       (item): item is string => typeof item === "string" && item.trim().length > 0,
     );
+    const isHostOrInternal =
+      viewerActorId === undefined || viewerActorId === row.host_actor_id;
+    const conversationText = isHostOrInternal
+      ? this.getScreeningApplicantMessages(
+          row.thread_id,
+          row.applicant_actor_id,
+        ).join("\n")
+      : "";
+    const scorecard = isHostOrInternal
+      ? buildLeadQualificationScorecard({
+          criteriaSummary: row.criteria_summary,
+          questionsToAsk: row.questions_to_ask,
+          rejectRules: row.reject_rules,
+          conversationText,
+          evalStatus: row.status,
+          matchScore: row.match_score,
+          qaHighlights: highlights,
+          reasonSummary: row.reason_summary,
+        })
+      : null;
 
     return Object.freeze({
       session_id: row.session_id,
@@ -17180,15 +18837,21 @@ export class PlatformStore {
       assistant_bot: assistantBot,
       title: row.title,
       criteria_summary: row.criteria_summary,
-      reject_rules: row.reject_rules,
+      reject_rules: isHostOrInternal ? row.reject_rules : "",
       questions_to_ask: row.questions_to_ask,
       status: row.status,
       status_label_zh:
         row.status_label_zh || SCREENING_STATUS_LABELS[row.status],
-      match_score: row.match_score,
+      match_score: isHostOrInternal ? row.match_score : null,
       applicant_summary: row.applicant_summary,
-      reason_summary: row.reason_summary,
-      qa_highlights: Object.freeze(highlights),
+      reason_summary: isHostOrInternal ? row.reason_summary : "",
+      qa_highlights: isHostOrInternal
+        ? Object.freeze(highlights)
+        : Object.freeze([]),
+      scorecard,
+      linked_proposal_task_id: isHostOrInternal
+        ? (row.linked_proposal_task_id ?? null)
+        : null,
       handed_off_at: row.handed_off_at,
       auto_screening_active: (row.auto_screening_active ?? 1) !== 0,
       followup_count: row.followup_count ?? 0,
@@ -17291,7 +18954,7 @@ export class PlatformStore {
     }
     const threadRow = this.requireThreadRow(row.thread_id);
     return Object.freeze({
-      session: this.hydrateScreeningSessionRow(row),
+      session: this.hydrateScreeningSessionRow(row, viewerActorId),
       thread: this.hydrateThreadSummary(threadRow, viewerActorId),
     });
   }
@@ -17373,7 +19036,9 @@ export class PlatformStore {
     const filteredRows = params.status
       ? baseRows.filter((r) => r.status === params.status)
       : baseRows;
-    const items = filteredRows.map((r) => this.hydrateScreeningSessionRow(r));
+    const items = filteredRows.map((r) =>
+      this.hydrateScreeningSessionRow(r, params.viewerActorId),
+    );
     const counts: ScreeningSessionCountsView = Object.freeze({
       total: baseRows.length,
       matched_count: matchedCount,
@@ -17397,6 +19062,24 @@ export class PlatformStore {
     });
   }
 
+  redactScreeningSessionForViewer(
+    session: ScreeningSessionView,
+    viewerActorId: string,
+  ): ScreeningSessionView {
+    if (viewerActorId === session.host.actor_id) {
+      return session;
+    }
+    return Object.freeze({
+      ...session,
+      reject_rules: "",
+      match_score: null,
+      reason_summary: "",
+      qa_highlights: Object.freeze([]),
+      scorecard: null,
+      linked_proposal_task_id: null,
+    });
+  }
+
   inquireSocialPost(params: {
     readonly postId: string;
     readonly applicantActorId: string;
@@ -17404,6 +19087,7 @@ export class PlatformStore {
     readonly clientMessageId?: string;
   }): {
     readonly session: ScreeningSessionView | null;
+    readonly hostSession?: ScreeningSessionView | null;
     readonly thread: PlatformThreadSummary;
     readonly created: boolean;
     readonly welcomeMessage: PlatformMessageView | null;
@@ -17514,7 +19198,14 @@ export class PlatformStore {
       );
       const threadRow = this.requireThreadRow(existingRow.thread_id);
       return Object.freeze({
-        session: this.hydrateScreeningSessionRow(refreshedRow),
+        session: this.hydrateScreeningSessionRow(
+          refreshedRow,
+          applicant.actor_id,
+        ),
+        hostSession: this.hydrateScreeningSessionRow(
+          refreshedRow,
+          host.actor_id,
+        ),
         thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
         created: false,
         welcomeMessage: null,
@@ -17648,7 +19339,14 @@ export class PlatformStore {
       });
       this.distribution.touchPostActivity(postRow.post_id);
       return Object.freeze({
-        session: this.hydrateScreeningSessionRow(createdSessionRow),
+        session: this.hydrateScreeningSessionRow(
+          createdSessionRow,
+          applicant.actor_id,
+        ),
+        hostSession: this.hydrateScreeningSessionRow(
+          createdSessionRow,
+          host.actor_id,
+        ),
         thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
         created: true,
         welcomeMessage: welcomeInserted.message,
@@ -17666,6 +19364,7 @@ export class PlatformStore {
     readonly clientMessageId?: string;
   }): {
     readonly session: ScreeningSessionView | null;
+    readonly hostSession?: ScreeningSessionView | null;
     readonly thread: PlatformThreadSummary;
     readonly created: boolean;
     readonly welcomeMessage: PlatformMessageView | null;
@@ -17800,7 +19499,14 @@ export class PlatformStore {
       );
       const threadRow = this.requireThreadRow(existingRow.thread_id);
       return Object.freeze({
-        session: this.hydrateScreeningSessionRow(refreshedRow),
+        session: this.hydrateScreeningSessionRow(
+          refreshedRow,
+          applicant.actor_id,
+        ),
+        hostSession: this.hydrateScreeningSessionRow(
+          refreshedRow,
+          host.actor_id,
+        ),
         thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
         created: false,
         welcomeMessage: null,
@@ -17914,7 +19620,14 @@ export class PlatformStore {
       const createdSessionRow = this.requireScreeningSessionRowById(sessionId);
       const threadRow = this.requireThreadRow(threadId);
       return Object.freeze({
-        session: this.hydrateScreeningSessionRow(createdSessionRow),
+        session: this.hydrateScreeningSessionRow(
+          createdSessionRow,
+          applicant.actor_id,
+        ),
+        hostSession: this.hydrateScreeningSessionRow(
+          createdSessionRow,
+          host.actor_id,
+        ),
         thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
         created: true,
         welcomeMessage: welcomeInserted.message,
@@ -20479,6 +22192,7 @@ export class PlatformStore {
     readonly actorId: string;
     readonly variantId: string;
     readonly accept?: boolean;
+    readonly forceSupersedeBaseContract?: boolean;
   }): {
     readonly task: WorkspaceTaskView;
     readonly refreshedMessage: PlatformMessageView | null;
@@ -20530,6 +22244,10 @@ export class PlatformStore {
       }
 
       const currentTask = this.hydrateWorkspaceTaskRow(currentRow);
+      this.assertTaskNotCurrentlyBaseLocked(
+        currentTask,
+        params.forceSupersedeBaseContract,
+      );
       const candidates = currentTask.variant_candidates ?? [];
       const chosen = candidates.find((c) => c.variant_id === cleanVariantId);
       if (!chosen) {
@@ -20921,6 +22639,14 @@ export class PlatformStore {
       summary: "任务产物已验收通过，可一键分享到动态广场或公开频道。",
       updatedAt: nowIso,
     });
+    // Cleanly cancel any unclaimed background refinement job once the host has accepted the deliverable
+    this.db
+      .prepare(
+        `UPDATE runner_bot_jobs
+         SET status = 'stopped', updated_at = ?
+         WHERE task_id = ? AND status = 'queued'`,
+      )
+      .run(nowIso, taskId);
 
     const updated = this.getWorkspaceTask(taskId);
     this.ensureHarvestForTaskDelivery(updated);
@@ -21743,6 +23469,7 @@ export class PlatformStore {
     readonly slashCommands?: readonly SlashCommandSpec[];
     readonly villagerPrompt?: string;
     readonly villager?: Partial<VillagerAvatarSpec>;
+    readonly a2aCardVisibility?: "auto" | "public" | "private";
     readonly skipOnboardingAdvance?: boolean;
   }): PublicActorView {
     const rawHandle = params.handle?.trim() ?? "";
@@ -21982,8 +23709,8 @@ export class PlatformStore {
            bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
            cloud_model, system_prompt, default_permission_profile,
            slash_commands_json, bot_template_id, bot_ask_questions,
-           bot_reject_rules, villager_spec_json, online_state, created_at, updated_at
-         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
+           bot_reject_rules, villager_spec_json, a2a_card_visibility, online_state, created_at, updated_at
+         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
       )
       .run(
         actorId,
@@ -22006,6 +23733,7 @@ export class PlatformStore {
         askQuestions,
         rejectRules,
         JSON.stringify(finalVillager),
+        params.a2aCardVisibility ?? "auto",
         nowIso,
         nowIso,
       );
@@ -22091,6 +23819,7 @@ export class PlatformStore {
       readonly slashCommands?: readonly SlashCommandSpec[];
       readonly villagerPrompt?: string;
       readonly villager?: Partial<VillagerAvatarSpec>;
+      readonly a2aCardVisibility?: "auto" | "public" | "private";
     },
   ): PublicActorView {
     const current = this.requireActorRowByHandle(rawHandle);
@@ -22267,7 +23996,7 @@ export class PlatformStore {
                cloud_model = ?, default_permission_profile = ?,
                slash_commands_json = ?, bot_template_id = ?,
                bot_ask_questions = ?, bot_reject_rules = ?,
-               villager_spec_json = ?, updated_at = ?
+               villager_spec_json = ?, a2a_card_visibility = ?, updated_at = ?
            WHERE actor_id = ?`,
         )
         .run(
@@ -22290,6 +24019,7 @@ export class PlatformStore {
           nextAskQuestions,
           nextRejectRules,
           nextVillagerJson,
+          patch.a2aCardVisibility ?? current.a2a_card_visibility ?? "auto",
           nowIso,
           current.actor_id,
         );
@@ -23888,6 +25618,7 @@ export class PlatformStore {
     readonly taskId: string;
     readonly actorId: string;
     readonly targetRevision?: number;
+    readonly forceSupersedeBaseContract?: boolean;
   }): {
     readonly task: WorkspaceTaskView;
     readonly target_revision: number;
@@ -23931,6 +25662,10 @@ export class PlatformStore {
     }
 
     const currentTask = this.hydrateWorkspaceTaskRow(current);
+    this.assertTaskNotCurrentlyBaseLocked(
+      currentTask,
+      params.forceSupersedeBaseContract,
+    );
     const currentRevision = currentTask.revision;
     if (
       params.targetRevision !== undefined &&
@@ -24193,6 +25928,157 @@ export class PlatformStore {
         updatedAt: nowIso,
       });
 
+      const targetCompRev = this.db
+        .prepare(
+          `SELECT * FROM task_commercial_compilation_revisions
+           WHERE task_id = ? AND revision = ?`,
+        )
+        .get(params.taskId, requestedTarget) as
+        | {
+            readonly industry_template_kind?: string;
+            readonly pricing_mode?: string;
+            readonly tiers_json?: string;
+            readonly addons_json?: string;
+            readonly default_tier_id?: string | null;
+            readonly domain_ir_json?: string | null;
+            readonly narrative_blocks_json?: string;
+            readonly wbs_probe_status?: string;
+            readonly quoted_total_minor: number | null;
+            readonly quoted_currency: string;
+            readonly delivery_weeks: number;
+            readonly payment_splits_pct_json: string;
+            readonly payment_splits_override_json: string | null;
+            readonly max_free_revisions: number;
+            readonly warranty_days: number;
+            readonly handover_policy: string;
+            readonly tax_policy_label: string;
+            readonly disabled_rule_ids_json: string;
+            readonly applied_rules_json: string;
+            readonly diagnostics_json: string;
+            readonly first_milestone_summary: string | null;
+            readonly kickoff_next_step_note: string | null;
+          }
+        | undefined;
+
+      if (targetCompRev) {
+        const revTemplate = targetCompRev.industry_template_kind ?? "software_ai";
+        const revPricingMode = targetCompRev.pricing_mode ?? "single";
+        const revTiersJson = targetCompRev.tiers_json ?? "[]";
+        const revAddonsJson = targetCompRev.addons_json ?? "[]";
+        const revDefaultTierId = targetCompRev.default_tier_id ?? null;
+        const revDomainIrJson = targetCompRev.domain_ir_json ?? null;
+        const revNarrativeJson = targetCompRev.narrative_blocks_json ?? "[]";
+        const revProbeStatus = targetCompRev.wbs_probe_status ?? "none";
+        this.db
+          .prepare(
+            `UPDATE task_commercial_compilations
+             SET industry_template_kind = ?,
+                 pricing_mode = ?,
+                 tiers_json = ?,
+                 addons_json = ?,
+                 default_tier_id = ?,
+                 domain_ir_json = ?,
+                 narrative_blocks_json = ?,
+                 wbs_probe_status = ?,
+                 quoted_total_minor = ?,
+                 quoted_currency = ?,
+                 delivery_weeks = ?,
+                 payment_splits_pct_json = ?,
+                 payment_splits_override_json = ?,
+                 max_free_revisions = ?,
+                 warranty_days = ?,
+                 handover_policy = ?,
+                 tax_policy_label = ?,
+                 disabled_rule_ids_json = ?,
+                 applied_rules_json = ?,
+                 diagnostics_json = ?,
+                 first_milestone_summary = ?,
+                 kickoff_next_step_note = ?,
+                 updated_at = ?
+             WHERE task_id = ?`,
+          )
+          .run(
+            revTemplate,
+            revPricingMode,
+            revTiersJson,
+            revAddonsJson,
+            revDefaultTierId,
+            revDomainIrJson,
+            revNarrativeJson,
+            revProbeStatus,
+            targetCompRev.quoted_total_minor,
+            targetCompRev.quoted_currency,
+            targetCompRev.delivery_weeks,
+            targetCompRev.payment_splits_pct_json,
+            targetCompRev.payment_splits_override_json,
+            targetCompRev.max_free_revisions,
+            targetCompRev.warranty_days,
+            targetCompRev.handover_policy,
+            targetCompRev.tax_policy_label,
+            targetCompRev.disabled_rule_ids_json,
+            targetCompRev.applied_rules_json,
+            targetCompRev.diagnostics_json,
+            targetCompRev.first_milestone_summary,
+            targetCompRev.kickoff_next_step_note,
+            nowIso,
+            params.taskId,
+          );
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO task_commercial_compilation_revisions (
+               task_id, revision,
+               industry_template_kind, pricing_mode, tiers_json, addons_json,
+               default_tier_id, domain_ir_json, narrative_blocks_json, wbs_probe_status,
+               quoted_total_minor, quoted_currency, delivery_weeks,
+               payment_splits_pct_json, payment_splits_override_json,
+               max_free_revisions, warranty_days, handover_policy, tax_policy_label,
+               disabled_rule_ids_json, applied_rules_json, diagnostics_json,
+               first_milestone_summary, kickoff_next_step_note, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            params.taskId,
+            nextRevision,
+            revTemplate,
+            revPricingMode,
+            revTiersJson,
+            revAddonsJson,
+            revDefaultTierId,
+            revDomainIrJson,
+            revNarrativeJson,
+            revProbeStatus,
+            targetCompRev.quoted_total_minor,
+            targetCompRev.quoted_currency,
+            targetCompRev.delivery_weeks,
+            targetCompRev.payment_splits_pct_json,
+            targetCompRev.payment_splits_override_json,
+            targetCompRev.max_free_revisions,
+            targetCompRev.warranty_days,
+            targetCompRev.handover_policy,
+            targetCompRev.tax_policy_label,
+            targetCompRev.disabled_rule_ids_json,
+            targetCompRev.applied_rules_json,
+            targetCompRev.diagnostics_json,
+            targetCompRev.first_milestone_summary,
+            targetCompRev.kickoff_next_step_note,
+            nowIso,
+          );
+        this.db
+          .prepare(
+            `UPDATE commercial_deal_ledger
+             SET quoted_total_minor = ?,
+                 quoted_currency = ?,
+                 updated_at = ?
+             WHERE proposal_task_id = ?`,
+          )
+          .run(
+            targetCompRev.quoted_total_minor,
+            targetCompRev.quoted_currency,
+            nowIso,
+            params.taskId,
+          );
+      }
+
       const latestBotMsgRow = this.db
         .prepare(
           `SELECT * FROM im_messages
@@ -24284,6 +26170,7 @@ export class PlatformStore {
     readonly taskId: string;
     readonly actorId: string;
     readonly reason?: string;
+    readonly forceSupersedeBaseContract?: boolean;
   }): {
     readonly task: WorkspaceTaskView;
     readonly memberActorIds: readonly string[] | null;
@@ -24310,6 +26197,10 @@ export class PlatformStore {
     this.assertCanReopenAcceptedWorkspaceTask(current, actor);
 
     const prevTask = this.hydrateWorkspaceTaskRow(current);
+    this.assertTaskNotCurrentlyBaseLocked(
+      prevTask,
+      params.forceSupersedeBaseContract,
+    );
     const prevRevision = prevTask.revision;
     const nextRevision = prevRevision + 1;
     const nowIso = new Date().toISOString();
@@ -24477,6 +26368,7 @@ export class PlatformStore {
     readonly annotations?: readonly ArtifactAnnotationItem[];
     readonly skipInsertingUserMessage?: boolean;
     readonly reopenAccepted?: boolean;
+    readonly forceSupersedeBaseContract?: boolean;
   }): {
     readonly task: WorkspaceTaskView;
     readonly revisionMessage: PlatformMessageView | null;
@@ -24543,6 +26435,10 @@ export class PlatformStore {
     }
 
     const prevTask = this.hydrateWorkspaceTaskRow(current);
+    this.assertTaskNotCurrentlyBaseLocked(
+      prevTask,
+      params.forceSupersedeBaseContract,
+    );
     const prevRevision = prevTask.revision;
     const prevArtifacts = prevTask.artifacts;
     const prevApplyStatus = prevTask.apply_status;
@@ -24891,11 +26787,15 @@ export class PlatformStore {
     readonly expectedDiffSha256?: string | null;
     readonly patchManifestJson?: string | null;
     readonly memoryPulsePayloadJson?: string | null;
+    readonly wbsProbePayloadJson?: string | null;
     readonly inputFilesJson?: string | null;
     readonly delegationDepth?: number;
     readonly reviewId?: string | null;
     readonly ownerActorId?: string | null;
     readonly targetDeviceId?: string | null;
+    readonly a2aDagNodeId?: string | null;
+    readonly a2aTraceId?: string | null;
+    readonly a2aSpanId?: string | null;
   }): RunnerBotJobView {
     const jobId = `rjob_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
     const nowIso = new Date().toISOString();
@@ -24957,10 +26857,11 @@ export class PlatformStore {
            target_comment_post_id, parent_comment_id,
            bot_actor_id, bot_handle, oar_runtime_family, permission_profile,
            prompt, source_project_dir, target_attempt_id, expected_diff_sha256,
-           patch_manifest_json, memory_pulse_payload_json, input_files_json, delegation_depth, review_id,
+           patch_manifest_json, memory_pulse_payload_json, wbs_probe_payload_json, input_files_json, delegation_depth, review_id,
+           a2a_dag_node_id, a2a_trace_id, a2a_span_id,
            status, claimed_by_device_id, owner_actor_id, target_device_id,
            error_message, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, NULL, ?, ?)`,
       )
       .run(
         jobId,
@@ -24980,9 +26881,13 @@ export class PlatformStore {
         params.expectedDiffSha256 ?? null,
         params.patchManifestJson ?? null,
         params.memoryPulsePayloadJson ?? null,
+        params.wbsProbePayloadJson ?? null,
         params.inputFilesJson ?? "[]",
         rawDepth,
         reviewId,
+        params.a2aDagNodeId ?? null,
+        params.a2aTraceId ?? null,
+        params.a2aSpanId ?? null,
         resolvedOwnerActorId,
         resolvedTargetDeviceId,
         nowIso,
@@ -25007,7 +26912,14 @@ export class PlatformStore {
   }
 
   getRunnerBotJob(jobId: string): RunnerBotJobView {
-    return this.requireRunnerBotJob(jobId);
+    const job = this.requireRunnerBotJob(jobId);
+    if (job.job_kind === "v55_text" &&
+        (job.status === "queued" || job.status === "claimed" || job.status === "running") &&
+        !this.v55Execution.activeGrant(job)) {
+      this.v55Execution.cancel(jobId);
+      return this.requireRunnerBotJob(jobId);
+    }
+    return job;
   }
 
   getRunnerBotJobOrNull(jobId: string): RunnerBotJobView | null {
@@ -25309,6 +27221,7 @@ export class PlatformStore {
     deviceId: string,
     ownerPrincipalId?: string,
     allowBotOwnerMatchForDevBootstrap = false,
+    supportsV55Text = false,
   ): {
     readonly job: RunnerBotJobView | null;
     readonly task: WorkspaceTaskView | null;
@@ -25319,13 +27232,17 @@ export class PlatformStore {
     const resolvedOwnerActorId = ownerPrincipalId
       ? this.resolveRunnerOwnerActorId(ownerPrincipalId)
       : null;
-    return this.runInTransaction(() => {
-      const row = resolvedOwnerActorId
+    const canClaimText = supportsV55Text && !allowBotOwnerMatchForDevBootstrap &&
+      !!ownerPrincipalId && resolvedOwnerActorId === ownerPrincipalId;
+    if (canClaimText) this.v55Execution.notePoll(deviceId);
+    const selectNextQueuedJob = (): RunnerBotJobRow | undefined =>
+      resolvedOwnerActorId
         ? allowBotOwnerMatchForDevBootstrap
           ? (this.db
               .prepare(
                 `SELECT j.* FROM runner_bot_jobs j
                  WHERE j.status = 'queued'
+                   AND j.job_kind <> 'v55_text'
                    AND (j.target_device_id IS NULL OR j.target_device_id = ?)
                  ORDER BY j.created_at ASC
                  LIMIT 1`,
@@ -25338,6 +27255,7 @@ export class PlatformStore {
                  LEFT JOIN platform_actors b ON b.actor_id = j.bot_actor_id
                  WHERE j.status = 'queued'
                    AND (j.target_device_id IS NULL OR j.target_device_id = ?)
+                   AND (j.job_kind <> 'v55_text' OR (? = 1 AND j.target_device_id IS NOT NULL))
                    AND (
                      COALESCE(j.owner_actor_id, t.requested_by_actor_id, b.owner_actor_id) = ?
                      OR (
@@ -25349,190 +27267,509 @@ export class PlatformStore {
                  ORDER BY j.created_at ASC
                  LIMIT 1`,
               )
-              .get(deviceId, resolvedOwnerActorId) as RunnerBotJobRow | undefined)
+              .get(deviceId, Number(canClaimText), resolvedOwnerActorId) as RunnerBotJobRow | undefined)
         : (this.db
             .prepare(
               `SELECT * FROM runner_bot_jobs
                WHERE status = 'queued'
+                 AND job_kind <> 'v55_text'
                  AND (target_device_id IS NULL OR target_device_id = ?)
                ORDER BY created_at ASC
                LIMIT 1`,
             )
             .get(deviceId) as RunnerBotJobRow | undefined);
-      if (!row) {
+
+    let lastExpiredJobId: string | null = null;
+    while (true) {
+      const candidate = selectNextQueuedJob();
+      if (!candidate) {
         return Object.freeze({ job: null, task: null, memberActorIds: null });
       }
-
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const leaseExpiresAt = new Date(
-        nowMs + DEFAULT_ATTEMPT_LEASE_TTL_MS,
-      ).toISOString();
-      const jobKind: RunnerBotJobKind = row.job_kind ?? "execute";
-      this.db
-        .prepare(
-          `UPDATE runner_bot_jobs
-           SET status = 'claimed',
-               claimed_by_device_id = ?,
-               lease_epoch = COALESCE(lease_epoch, 0) + 1,
-               lease_expires_at = ?,
-               updated_at = ?
-           WHERE job_id = ?`,
-        )
-        .run(deviceId, leaseExpiresAt, nowIso, row.job_id);
-
-      let task: WorkspaceTaskView | null = null;
-      if (row.review_id) {
-        this.db
-          .prepare(
-            `UPDATE workspace_task_reviews
-             SET status = 'running', summary = ?, updated_at = ?
-             WHERE review_id = ? AND status IN ('queued', 'running')`,
-          )
-          .run(
-            `本机 Runner (${deviceId}) 已领取只读复核任务，正在由 @${row.bot_handle} 审阅...`,
-            nowIso,
-            row.review_id,
-          );
-        if (row.task_id) {
-          task = this.getWorkspaceTaskOrNull(row.task_id);
-        }
-      } else if (row.task_id) {
-        const taskRow = this.db
-          .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-          .get(row.task_id) as WorkspaceTaskRow | undefined;
-        if (taskRow) {
-          const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
-            taskRow.logs_json,
-            [],
-          );
-          if (jobKind === "execute") {
-            const nextLogs: WorkspaceTaskLogEntry[] = [
-              ...logs,
-              {
-                timestamp: nowIso,
-                level: "info",
-                message: `本机 Runner (${deviceId}) 已领取任务，准备启动受控 ${row.oar_runtime_family} 会话。`,
-              },
-            ];
+      if ((candidate.job_kind ?? "execute") === "a2a_execute") {
+        if (
+          candidate.a2a_dag_node_id &&
+          this.a2a.dag.expireNodeRunIfPastDeadline(candidate.a2a_dag_node_id)
+        ) {
+          if (candidate.job_id === lastExpiredJobId) {
+            // Safety guard if an unlinked queued row failed to transition out of 'queued'
             this.db
               .prepare(
-                `UPDATE workspace_tasks
-                 SET status = 'running', status_label_zh = ?, summary = ?,
-                     active_job_id = ?, logs_json = ?, updated_at = ?
-                 WHERE task_id = ?`,
+                "UPDATE runner_bot_jobs SET status = 'stopped', terminal_action = 'stopped', updated_at = ? WHERE job_id = ? AND status = 'queued'",
+              )
+              .run(new Date().toISOString(), candidate.job_id);
+          }
+          lastExpiredJobId = candidate.job_id;
+          // Expired DAG run was marked failed & its queued jobs stopped; advance to next queued job without arbitrary batch limit!
+          continue;
+        }
+        const preGrant = candidate.a2a_dag_node_id
+          ? this.a2a.dag.getDagNodeEffectiveGrant(candidate.a2a_dag_node_id)
+          : null;
+        if (!candidate.a2a_dag_node_id || !preGrant || preGrant.hasCorruptedGrant) {
+          // Persist terminal quarantine so a corrupted job fails closed with 403 WITHOUT head-of-line blocking subsequent eligible jobs!
+          this.runInTransaction(() => {
+            const qNow = new Date().toISOString();
+            this.db
+              .prepare(
+                `UPDATE runner_bot_jobs
+                 SET status = 'failed',
+                     terminal_action = 'fail',
+                     error_message = ?,
+                     updated_at = ?
+                 WHERE job_id = ? AND status = 'queued'`,
               )
               .run(
-                WORKSPACE_TASK_STATUS_LABELS.running,
-                `本机 ${row.oar_runtime_family} 运行时正在隔离工作区执行中...`,
-                row.job_id,
-                JSON.stringify(nextLogs),
-                nowIso,
-                row.task_id,
+                "Quarantined: missing or corrupted A2A effective grant.",
+                qNow,
+                candidate.job_id,
               );
-          } else {
-            const actionText =
-              jobKind === "apply_changes"
-                ? "正在执行基线 SHA-256 冲突预检并写回本地工程目录..."
-                : "正在执行文件哈希校验并安全回滚本地工程目录变更...";
-            const nextLogs: WorkspaceTaskLogEntry[] = [
-              ...logs,
-              {
-                timestamp: nowIso,
-                level: "info",
-                message: `本机 Runner (${deviceId}) 已领取磁盘操作：${actionText}`,
-              },
-            ];
+            this.revokeTaskScopedGrantsForJob(candidate.job_id);
+            this.a2a.dag.quarantineCorruptedDagNode(
+              candidate.a2a_dag_node_id ?? null,
+              candidate.job_id,
+              "Quarantined: missing or corrupted A2A effective grant.",
+            );
+          });
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            `A2A Runner job "${candidate.job_id}" effective grant is missing or corrupted; quarantined and failing closed.`,
+          );
+        }
+        const candDagNodeId = candidate.a2a_dag_node_id;
+        if (
+          preGrant.activeRunnerJobId !== candidate.job_id ||
+          !this.a2a.dag.isRunnerJobClaimableForNode(
+            candDagNodeId,
+            candidate.job_id,
+          )
+        ) {
+          this.runInTransaction(() => {
+            const supMs = Date.now();
+            const supIso = new Date(supMs).toISOString();
+            if (
+              Date.parse(preGrant.deadlineAt) <= supMs ||
+              preGrant.runStatus === "canceled" ||
+              preGrant.runStatus === "failed" ||
+              preGrant.runStatus === "completed"
+            ) {
+              this.a2a.dag.expireNodeRunIfPastDeadline(candDagNodeId, supMs);
+            }
             this.db
               .prepare(
-                `UPDATE workspace_tasks
-                 SET apply_status = 'applying', summary = ?, logs_json = ?, updated_at = ?
-                 WHERE task_id = ?`,
+                "UPDATE runner_bot_jobs SET status = 'stopped', terminal_action = 'stopped', lease_epoch = COALESCE(lease_epoch, 0) + 1, updated_at = ? WHERE job_id = ? AND status = 'queued'",
               )
-              .run(actionText, JSON.stringify(nextLogs), nowIso, row.task_id);
+              .run(supIso, candidate.job_id);
+            this.revokeTaskScopedGrantsForJob(candidate.job_id);
+          });
+          lastExpiredJobId = candidate.job_id;
+          continue;
+        }
+      }
+      break;
+    }
+
+    return this.runInTransaction(() => {
+      let lastInnerSkippedJobId: string | null = null;
+      while (true) {
+        const row = selectNextQueuedJob();
+        if (!row) {
+          return Object.freeze({ job: null, task: null, memberActorIds: null });
+        }
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const jobKind: RunnerBotJobKind = row.job_kind ?? "execute";
+        let a2aClaimDeadlineAt: string | null = null;
+
+        const textGrant = jobKind === "v55_text"
+          ? this.v55Execution.activeGrant(mapRunnerBotJobRow(row)) : null;
+        if (jobKind === "v55_text") {
+          if (!textGrant) {
+            this.v55Execution.cancel(row.job_id);
+            continue;
           }
-          task = this.getWorkspaceTask(row.task_id);
+          a2aClaimDeadlineAt = textGrant.expiresAt;
+        }
+
+        if (jobKind === "a2a_execute") {
+          if (!row.a2a_dag_node_id) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+              403,
+              `A2A Runner job "${row.job_id}" is missing its bound DAG node grant link; failing closed before staging claim.`,
+            );
+          }
+          const preGrant = this.a2a.dag.getDagNodeEffectiveGrant(
+            row.a2a_dag_node_id,
+          );
+          if (!preGrant || preGrant.hasCorruptedGrant) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+              403,
+              `DAG node "${row.a2a_dag_node_id}" effective grant is missing or corrupted; failing closed before staging claim.`,
+            );
+          }
+          a2aClaimDeadlineAt = preGrant.deadlineAt;
+          if (
+            Date.parse(preGrant.deadlineAt) <= nowMs ||
+            preGrant.runStatus === "canceled" ||
+            preGrant.runStatus === "failed" ||
+            preGrant.runStatus === "completed" ||
+            preGrant.state !== "running" ||
+            preGrant.activeRunnerJobId !== row.job_id ||
+            !this.a2a.dag.isRunnerJobClaimableForNode(
+              row.a2a_dag_node_id,
+              row.job_id,
+            )
+          ) {
+            const rejectMs = Date.now();
+            const rejectIso = new Date(rejectMs).toISOString();
+            if (
+              Date.parse(preGrant.deadlineAt) <= rejectMs ||
+              preGrant.runStatus === "canceled" ||
+              preGrant.runStatus === "failed" ||
+              preGrant.runStatus === "completed"
+            ) {
+              this.a2a.dag.expireNodeRunIfPastDeadline(
+                row.a2a_dag_node_id,
+                rejectMs,
+              );
+            }
+            this.db
+              .prepare(
+                "UPDATE runner_bot_jobs SET status = 'stopped', terminal_action = 'stopped', lease_epoch = COALESCE(lease_epoch, 0) + 1, updated_at = ? WHERE job_id = ? AND status = 'queued'",
+              )
+              .run(rejectIso, row.job_id);
+            this.revokeTaskScopedGrantsForJob(row.job_id);
+            lastInnerSkippedJobId = row.job_id;
+            continue;
+          }
+        }
+
+        const useClaimSavepoint = jobKind === "a2a_execute";
+        if (useClaimSavepoint) {
+          this.db.exec("SAVEPOINT sp_claim_a2a_job");
+        }
+        try {
+          const leaseExpiresAt = new Date(
+            nowMs + DEFAULT_ATTEMPT_LEASE_TTL_MS,
+          ).toISOString();
+          const claimUpd = this.db
+            .prepare(
+              `UPDATE runner_bot_jobs
+               SET status = 'claimed',
+                   claimed_by_device_id = ?,
+                   lease_epoch = COALESCE(lease_epoch, 0) + 1,
+                   lease_expires_at = ?,
+                   updated_at = ?
+               WHERE job_id = ?
+                 AND status = 'queued'
+                 AND (? IS NULL OR __a2a_before_deadline(?) = 1)`,
+            )
+            .run(
+              deviceId,
+              leaseExpiresAt,
+              nowIso,
+              row.job_id,
+              a2aClaimDeadlineAt,
+              a2aClaimDeadlineAt,
+            );
+          if (Number(claimUpd.changes ?? 0) === 0) {
+            if (useClaimSavepoint) {
+              this.db.exec("ROLLBACK TO SAVEPOINT sp_claim_a2a_job");
+              this.db.exec("RELEASE SAVEPOINT sp_claim_a2a_job");
+            }
+            if (row.a2a_dag_node_id) {
+              this.a2a.dag.expireNodeRunIfPastDeadline(row.a2a_dag_node_id);
+            }
+            if (row.job_id === lastInnerSkippedJobId) {
+              this.db
+                .prepare(
+                  "UPDATE runner_bot_jobs SET status = 'stopped', terminal_action = 'stopped', lease_epoch = COALESCE(lease_epoch, 0) + 1, updated_at = ? WHERE job_id = ? AND status = 'queued'",
+                )
+                .run(new Date().toISOString(), row.job_id);
+              this.revokeTaskScopedGrantsForJob(row.job_id);
+            }
+            lastInnerSkippedJobId = row.job_id;
+            continue;
+          }
+
+          let task: WorkspaceTaskView | null = null;
+          if (row.review_id) {
+            this.db
+              .prepare(
+                `UPDATE workspace_task_reviews
+                 SET status = 'running', summary = ?, updated_at = ?
+                 WHERE review_id = ? AND status IN ('queued', 'running')`,
+              )
+              .run(
+                `本机 Runner (${deviceId}) 已领取只读复核任务，正在由 @${row.bot_handle} 审阅...`,
+                nowIso,
+                row.review_id,
+              );
+            if (row.task_id) {
+              task = this.getWorkspaceTaskOrNull(row.task_id);
+            }
+          } else if (row.task_id) {
+            const taskRow = this.db
+              .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+              .get(row.task_id) as WorkspaceTaskRow | undefined;
+            if (taskRow) {
+              const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
+                taskRow.logs_json,
+                [],
+              );
+              if (jobKind === "execute") {
+                const nextLogs: WorkspaceTaskLogEntry[] = [
+                  ...logs,
+                  {
+                    timestamp: nowIso,
+                    level: "info",
+                    message: `本机 Runner (${deviceId}) 已领取任务，准备启动受控 ${row.oar_runtime_family} 会话。`,
+                  },
+                ];
+                this.db
+                  .prepare(
+                    `UPDATE workspace_tasks
+                     SET status = 'running', status_label_zh = ?, summary = ?,
+                         active_job_id = ?, logs_json = ?, updated_at = ?
+                     WHERE task_id = ?`,
+                  )
+                  .run(
+                    WORKSPACE_TASK_STATUS_LABELS.running,
+                    `本机 ${row.oar_runtime_family} 运行时正在隔离工作区执行中...`,
+                    row.job_id,
+                    JSON.stringify(nextLogs),
+                    nowIso,
+                    row.task_id,
+                  );
+              } else if (jobKind === "commercial_wbs_probe") {
+                const nextLogs: WorkspaceTaskLogEntry[] = [
+                  ...logs,
+                  {
+                    timestamp: nowIso,
+                    level: "info",
+                    message: `本机 Runner (${deviceId}) 已领取只读 WBS 结构化探针任务（${row.oar_runtime_family}），不影响当前基准稿签批。`,
+                  },
+                ];
+                this.db
+                  .prepare(
+                    `UPDATE workspace_tasks
+                     SET logs_json = ?, updated_at = ?
+                     WHERE task_id = ?`,
+                  )
+                  .run(JSON.stringify(nextLogs), nowIso, row.task_id);
+              } else if (jobKind === "a2a_execute") {
+                const nextLogs: WorkspaceTaskLogEntry[] = [
+                  ...logs,
+                  {
+                    timestamp: nowIso,
+                    level: "info",
+                    message: `本机 Runner (${deviceId}) 已领取 A2A DAG 子节点任务（@${row.bot_handle} · ${row.oar_runtime_family}）。`,
+                  },
+                ];
+                this.db
+                  .prepare(
+                    `UPDATE workspace_tasks
+                     SET logs_json = ?, updated_at = ?
+                     WHERE task_id = ?`,
+                  )
+                  .run(JSON.stringify(nextLogs), nowIso, row.task_id);
+              } else {
+                const actionText =
+                  jobKind === "apply_changes"
+                    ? "正在执行基线 SHA-256 冲突预检并写回本地工程目录..."
+                    : "正在执行文件哈希校验并安全回滚本地工程目录变更...";
+                const nextLogs: WorkspaceTaskLogEntry[] = [
+                  ...logs,
+                  {
+                    timestamp: nowIso,
+                    level: "info",
+                    message: `本机 Runner (${deviceId}) 已领取磁盘操作：${actionText}`,
+                  },
+                ];
+                this.db
+                  .prepare(
+                    `UPDATE workspace_tasks
+                     SET apply_status = 'applying', summary = ?, logs_json = ?, updated_at = ?
+                     WHERE task_id = ?`,
+                  )
+                  .run(
+                    actionText,
+                    JSON.stringify(nextLogs),
+                    nowIso,
+                    row.task_id,
+                  );
+              }
+              task = this.getWorkspaceTask(row.task_id);
+            }
+          }
+
+          const rawInputEntries = safeJsonParse<RunnerInputFileEntry[]>(
+            row.input_files_json ?? "[]",
+            [],
+          );
+          const inputFileManifests: RunnerInputFileManifestEntry[] = [];
+          const allowedUploadIds: string[] = [];
+          for (const entry of rawInputEntries) {
+            if (!entry || typeof entry !== "object") {
+              continue;
+            }
+            const relPath =
+              typeof entry.relative_path === "string"
+                ? entry.relative_path.trim()
+                : "";
+            if (relPath.length === 0) {
+              continue;
+            }
+            const uploadId =
+              typeof entry.upload_id === "string" &&
+              entry.upload_id.trim().length > 0
+                ? entry.upload_id.trim()
+                : null;
+            if (uploadId !== null) {
+              allowedUploadIds.push(uploadId);
+              // Never inline raw upload bytes onto the device-credential control-plane /claim response!
+              inputFileManifests.push(
+                Object.freeze({
+                  upload_id: uploadId,
+                  relative_path: relPath,
+                  mime_type:
+                    typeof entry.mime_type === "string"
+                      ? entry.mime_type
+                      : "application/octet-stream",
+                  byte_length:
+                    typeof entry.byte_length === "number"
+                      ? entry.byte_length
+                      : 0,
+                  sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+                }),
+              );
+            } else if (
+              typeof entry.data_base64 === "string" &&
+              entry.data_base64.length > 0
+            ) {
+              inputFileManifests.push(
+                Object.freeze({
+                  upload_id: null,
+                  relative_path: relPath,
+                  mime_type:
+                    typeof entry.mime_type === "string"
+                      ? entry.mime_type
+                      : "application/octet-stream",
+                  byte_length:
+                    typeof entry.byte_length === "number"
+                      ? entry.byte_length
+                      : 0,
+                  sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+                  inline_data_base64: entry.data_base64,
+                }),
+              );
+            }
+          }
+
+          const issuedGrant = this.issueTaskScopedGrantForJob({
+            jobId: row.job_id,
+            taskId: row.task_id,
+            threadId: row.thread_id,
+            deviceId,
+            permissionProfile: row.permission_profile,
+            allowedUploadIds,
+          });
+
+          const baseClaimed = this.requireRunnerBotJob(row.job_id);
+          let reverseMcpToken: string | null = null;
+          let effA2aOwnerId: string | null = null;
+          if (baseClaimed.job_kind === "a2a_execute") {
+            effA2aOwnerId =
+              baseClaimed.owner_actor_id ??
+              resolvedOwnerActorId ??
+              this.getActorRowById(baseClaimed.bot_actor_id)?.owner_actor_id ??
+              "act_alice";
+            reverseMcpToken = this.a2a.mintReverseGrantForClaimedJob({
+              ownerActorId: effA2aOwnerId,
+              botActorId: baseClaimed.bot_actor_id,
+              botHandle: baseClaimed.bot_handle,
+              taskId:
+                baseClaimed.task_id ??
+                baseClaimed.dag_node_id ??
+                `a2ajob_${baseClaimed.job_id}`,
+              dagNodeId: baseClaimed.dag_node_id ?? null,
+              jobId: baseClaimed.job_id,
+              deviceId,
+              leaseEpoch: baseClaimed.lease_epoch,
+              leaseExpiresAt:
+                baseClaimed.lease_expires_at ?? issuedGrant.grant.expires_at,
+              grantId: issuedGrant.grant.grant_id,
+              permissionProfile: baseClaimed.permission_profile,
+            });
+          }
+          const claimed: RunnerBotJobView = Object.freeze({
+            ...baseClaimed,
+            ...(textGrant
+              ? { v55_expires_at: textGrant.expiresAt, v55_provider: textGrant.provider } : {}),
+            // Strip raw bytes from input_files_json so /claim strictly exposes manifests + scoped grant
+            input_files_json: "[]",
+            task_grant_token: issuedGrant.raw_token,
+            task_grant_expires_at: issuedGrant.grant.expires_at,
+            ...(reverseMcpToken ? { reverse_mcp_token: reverseMcpToken } : {}),
+            input_file_manifests: Object.freeze(inputFileManifests),
+          });
+          const safeClaimedTask =
+            baseClaimed.job_kind === "a2a_execute" &&
+            task !== null &&
+            effA2aOwnerId !== null &&
+            task.requested_by.actor_id !== effA2aOwnerId
+              ? null
+              : task;
+          const memberActorIds =
+            baseClaimed.job_kind === "a2a_execute" &&
+            safeClaimedTask === null &&
+            effA2aOwnerId
+              ? Object.freeze([effA2aOwnerId])
+              : this.getJobEventTargetActorIds(claimed);
+
+          // Final end-of-claim revalidation right before releasing savepoint & committing:
+          // guards against real-clock / Ed25519 minting crossing `deadline_at` or concurrent superseding!
+          if (
+            useClaimSavepoint &&
+            row.a2a_dag_node_id &&
+            ((a2aClaimDeadlineAt !== null &&
+              Date.parse(a2aClaimDeadlineAt) <= Date.now()) ||
+              !this.a2a.dag.isRunnerJobClaimableForNode(
+                row.a2a_dag_node_id,
+                row.job_id,
+              ))
+          ) {
+            this.db.exec("ROLLBACK TO SAVEPOINT sp_claim_a2a_job");
+            this.db.exec("RELEASE SAVEPOINT sp_claim_a2a_job");
+            this.a2a.dag.expireNodeRunIfPastDeadline(row.a2a_dag_node_id);
+            this.db
+              .prepare(
+                "UPDATE runner_bot_jobs SET status = 'stopped', terminal_action = 'stopped', lease_epoch = COALESCE(lease_epoch, 0) + 1, updated_at = ? WHERE job_id = ? AND status = 'queued'",
+              )
+              .run(new Date().toISOString(), row.job_id);
+            this.revokeTaskScopedGrantsForJob(row.job_id);
+            lastInnerSkippedJobId = row.job_id;
+            continue;
+          }
+
+          if (useClaimSavepoint) {
+            this.db.exec("RELEASE SAVEPOINT sp_claim_a2a_job");
+          }
+          return Object.freeze({
+            job: claimed,
+            task: safeClaimedTask,
+            memberActorIds,
+          });
+        } catch (err) {
+          if (useClaimSavepoint) {
+            this.db.exec("ROLLBACK TO SAVEPOINT sp_claim_a2a_job");
+            this.db.exec("RELEASE SAVEPOINT sp_claim_a2a_job");
+          }
+          throw err;
         }
       }
-
-      const rawInputEntries = safeJsonParse<RunnerInputFileEntry[]>(
-        row.input_files_json ?? "[]",
-        [],
-      );
-      const inputFileManifests: RunnerInputFileManifestEntry[] = [];
-      const allowedUploadIds: string[] = [];
-      for (const entry of rawInputEntries) {
-        if (!entry || typeof entry !== "object") {
-          continue;
-        }
-        const relPath =
-          typeof entry.relative_path === "string"
-            ? entry.relative_path.trim()
-            : "";
-        if (relPath.length === 0) {
-          continue;
-        }
-        const uploadId =
-          typeof entry.upload_id === "string" && entry.upload_id.trim().length > 0
-            ? entry.upload_id.trim()
-            : null;
-        if (uploadId !== null) {
-          allowedUploadIds.push(uploadId);
-          // Never inline raw upload bytes onto the device-credential control-plane /claim response!
-          inputFileManifests.push(
-            Object.freeze({
-              upload_id: uploadId,
-              relative_path: relPath,
-              mime_type:
-                typeof entry.mime_type === "string"
-                  ? entry.mime_type
-                  : "application/octet-stream",
-              byte_length:
-                typeof entry.byte_length === "number" ? entry.byte_length : 0,
-              sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
-            }),
-          );
-        } else if (
-          typeof entry.data_base64 === "string" &&
-          entry.data_base64.length > 0
-        ) {
-          inputFileManifests.push(
-            Object.freeze({
-              upload_id: null,
-              relative_path: relPath,
-              mime_type:
-                typeof entry.mime_type === "string"
-                  ? entry.mime_type
-                  : "application/octet-stream",
-              byte_length:
-                typeof entry.byte_length === "number" ? entry.byte_length : 0,
-              sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
-              inline_data_base64: entry.data_base64,
-            }),
-          );
-        }
-      }
-
-      const issuedGrant = this.issueTaskScopedGrantForJob({
-        jobId: row.job_id,
-        taskId: row.task_id,
-        threadId: row.thread_id,
-        deviceId,
-        permissionProfile: row.permission_profile,
-        allowedUploadIds,
-      });
-
-      const baseClaimed = this.requireRunnerBotJob(row.job_id);
-      const claimed: RunnerBotJobView = Object.freeze({
-        ...baseClaimed,
-        // Strip raw bytes from input_files_json so /claim strictly exposes manifests + scoped grant
-        input_files_json: "[]",
-        task_grant_token: issuedGrant.raw_token,
-        task_grant_expires_at: issuedGrant.grant.expires_at,
-        input_file_manifests: Object.freeze(inputFileManifests),
-      });
-      const memberActorIds = this.getJobEventTargetActorIds(claimed);
-      return Object.freeze({ job: claimed, task, memberActorIds });
     });
   }
 
@@ -25540,6 +27777,10 @@ export class PlatformStore {
     job: RunnerBotJobView,
     leaseEpoch?: number,
   ): void {
+    if (job.job_kind === "v55_text" && leaseEpoch === undefined) {
+      throw new BcLedgerError(BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE, 409,
+        "项目回执缺少执行租约。");
+    }
     if (leaseEpoch !== undefined && leaseEpoch !== job.lease_epoch) {
       throw new BcLedgerError(
         BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
@@ -25598,6 +27839,12 @@ export class PlatformStore {
       nowMs + DEFAULT_ATTEMPT_LEASE_TTL_MS,
     ).toISOString();
 
+    // A heartbeat is evidence of presence even when the device holds no leases.
+    this.prepareStmt(
+      `UPDATE platform_paired_device_credentials SET last_seen_at = ?
+       WHERE device_id = ? AND revoked_at IS NULL`,
+    ).run(nowIso, params.deviceId);
+
     if (params.activeJobs !== undefined) {
       let renewed = 0;
       for (const item of params.activeJobs) {
@@ -25642,11 +27889,30 @@ export class PlatformStore {
                   params.deviceId,
                   nowIso,
                 );
-        renewed += Number(res.changes ?? 0);
+        const changes = Number(res.changes ?? 0);
+        if (changes > 0) {
+          this.a2a.dag.onRunnerLeaseRenewed({
+            jobId,
+            nextLeaseExpiresAt,
+            nowIso,
+          });
+        }
+        renewed += changes;
       }
       return renewed;
     }
 
+    const eligibleRows = this.db
+      .prepare(
+        `SELECT job_id, job_kind FROM runner_bot_jobs
+         WHERE claimed_by_device_id = ?
+           AND status IN ('claimed', 'running', 'stop_requested')
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+      )
+      .all(params.deviceId, nowIso) as {
+      readonly job_id: string;
+      readonly job_kind: string;
+    }[];
     const res = this.db
       .prepare(
         `UPDATE runner_bot_jobs
@@ -25656,6 +27922,15 @@ export class PlatformStore {
            AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
       )
       .run(nextLeaseExpiresAt, nowIso, params.deviceId, nowIso);
+    for (const r of eligibleRows) {
+      if (r.job_kind === "a2a_execute") {
+        this.a2a.dag.onRunnerLeaseRenewed({
+          jobId: r.job_id,
+          nextLeaseExpiresAt,
+          nowIso,
+        });
+      }
+    }
     return Number(res.changes ?? 0);
   }
 
@@ -25763,6 +28038,37 @@ export class PlatformStore {
           .run(notice, nowIso, job.review_id);
         if (job.task_id) {
           task = this.getWorkspaceTaskOrNull(job.task_id);
+        }
+      } else if (job.job_kind === "commercial_wbs_probe") {
+        if (job.task_id) {
+          this.db
+            .prepare(
+              `UPDATE task_commercial_compilations
+               SET wbs_probe_status = 'fallback_baseline', updated_at = ?
+               WHERE task_id = ? AND wbs_probe_status = 'probing'`,
+            )
+            .run(nowIso, job.task_id);
+          task = this.getWorkspaceTaskOrNull(job.task_id);
+        }
+      } else if (job.job_kind === "a2a_execute") {
+        const expTerm = this.a2a.dag.onRunnerA2AJobTerminal({
+          jobId: job.job_id,
+          leaseEpoch: job.lease_epoch ?? 0,
+          status: "failed",
+          outputText: notice,
+          artifactSha256: null,
+        });
+        if (expTerm.expiredNodeId) {
+          this.a2a.dag.expireNodeRunIfPastDeadline(expTerm.expiredNodeId);
+        }
+        if (job.task_id) {
+          const candidateTask = this.getWorkspaceTaskOrNull(job.task_id);
+          task =
+            candidateTask &&
+            job.owner_actor_id &&
+            candidateTask.requested_by.actor_id === job.owner_actor_id
+              ? candidateTask
+              : null;
         }
       } else if (job.task_id) {
         const taskRow = this.db
@@ -26141,6 +28447,7 @@ export class PlatformStore {
         "任务在排队阶段已被手动停止（尚未派发至 Runner 执行，已立即确认停止）。";
       const stopped = this.markRunnerJobStopped({
         jobId: job.job_id,
+        ...(job.job_kind === "v55_text" ? { leaseEpoch: job.lease_epoch } : {}),
         summary: stopNotice,
       });
       return Object.freeze({
@@ -26181,6 +28488,21 @@ export class PlatformStore {
           )
           .run(stopNotice, nowIso, job.review_id);
         task = job.task_id ? this.getWorkspaceTaskOrNull(job.task_id) : null;
+      } else if (job.job_kind === "commercial_wbs_probe") {
+        if (job.task_id) {
+          this.db
+            .prepare(
+              `UPDATE task_commercial_compilations
+               SET wbs_probe_status = 'fallback_baseline', updated_at = ?
+               WHERE task_id = ? AND wbs_probe_status = 'probing'`,
+            )
+            .run(nowIso, job.task_id);
+          task = this.getWorkspaceTaskOrNull(job.task_id);
+        }
+      } else if (job.job_kind === "a2a_execute") {
+        if (job.task_id) {
+          task = this.getWorkspaceTaskOrNull(job.task_id);
+        }
       } else if (job.task_id) {
         const taskRow = this.db
           .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
@@ -26351,6 +28673,65 @@ export class PlatformStore {
         });
       }
 
+      if (job.job_kind === "a2a_execute") {
+        const stopTerm = this.a2a.dag.onRunnerA2AJobTerminal({
+          jobId: job.job_id,
+          leaseEpoch: job.lease_epoch,
+          status: "stopped",
+          outputText: params.summary ?? params.partialText ?? "Stopped by user",
+          artifactSha256: null,
+        });
+        const stopExpiredNodeId =
+          stopTerm.expiredNodeId ??
+          (job.dag_node_id &&
+          this.a2a.dag.isNodeRunPastDeadline(job.dag_node_id)
+            ? job.dag_node_id
+            : null);
+        if (stopExpiredNodeId) {
+          this.a2a.dag.expireNodeRunIfPastDeadline(stopExpiredNodeId);
+        }
+        const candTask = job.task_id
+          ? this.getWorkspaceTaskOrNull(job.task_id)
+          : null;
+        const safeTask =
+          candTask &&
+          job.owner_actor_id &&
+          candTask.requested_by.actor_id === job.owner_actor_id
+            ? candTask
+            : null;
+        return Object.freeze({
+          job: this.requireRunnerBotJob(job.job_id),
+          task: safeTask,
+          message: null,
+          refreshedTaskMessage: null,
+          memberActorIds:
+            safeTask === null && job.owner_actor_id
+              ? Object.freeze([job.owner_actor_id])
+              : this.getJobEventTargetActorIds(job),
+          replayed: false,
+        });
+      }
+
+      if (job.job_kind === "commercial_wbs_probe") {
+        if (job.task_id) {
+          this.db
+            .prepare(
+              `UPDATE task_commercial_compilations
+               SET wbs_probe_status = 'fallback_baseline', updated_at = ?
+               WHERE task_id = ? AND wbs_probe_status = 'probing'`,
+            )
+            .run(nowIso, job.task_id);
+        }
+        return Object.freeze({
+          job: this.requireRunnerBotJob(job.job_id),
+          task: job.task_id ? this.getWorkspaceTaskOrNull(job.task_id) : null,
+          message: null,
+          refreshedTaskMessage: null,
+          memberActorIds: this.getJobEventTargetActorIds(job),
+          replayed: false,
+        });
+      }
+
       const direct = this.stopWorkspaceTaskDirectly({
         taskId: job.task_id,
         messageId: job.bot_message_id,
@@ -26426,6 +28807,7 @@ export class PlatformStore {
     for (const active of activeJobs) {
       const res = this.markRunnerJobStopped({
         jobId: active.job_id,
+        ...(active.job_kind === "v55_text" ? { leaseEpoch: active.lease_epoch } : {}),
         summary,
         stopMarker: "_[已触发紧急停止]_",
       });
@@ -26443,6 +28825,7 @@ export class PlatformStore {
     readonly hasSourceChanges?: boolean;
     readonly appliedPaths?: readonly string[];
     readonly appliedAt?: string | null;
+    readonly wbsProbeReceipt?: unknown;
     readonly leaseEpoch?: number;
   }): {
     readonly job: RunnerBotJobView;
@@ -26457,9 +28840,21 @@ export class PlatformStore {
     readonly memberActorIds: readonly string[] | null;
     readonly replayed: boolean;
   } {
+    const preCheck = this.db
+      .prepare(
+        "SELECT job_kind, a2a_dag_node_id FROM runner_bot_jobs WHERE job_id = ?",
+      )
+      .get(params.jobId) as
+      | { readonly job_kind?: string; readonly a2a_dag_node_id?: string | null }
+      | undefined;
+    if (preCheck?.job_kind === "a2a_execute" && preCheck.a2a_dag_node_id) {
+      this.a2a.dag.expireNodeRunIfPastDeadline(preCheck.a2a_dag_node_id);
+    }
     const nowIso = new Date().toISOString();
+    let expiredDagNodeIdAfterPrep: string | null = null;
 
-    return this.runInTransaction(() => {
+    try {
+      return this.runInTransaction(() => {
       const rawRow = this.db
         .prepare("SELECT * FROM runner_bot_jobs WHERE job_id = ?")
         .get(params.jobId) as RunnerBotJobRow | undefined;
@@ -26531,7 +28926,9 @@ export class PlatformStore {
         );
       }
 
-      const commitComplete = (): void => {
+      const commitComplete = (a2aDeadlineAt?: string | null): void => {
+        const commitIso = new Date().toISOString();
+        const deadlineGuard = a2aDeadlineAt ?? null;
         const updateRes = this.db
           .prepare(
             `UPDATE runner_bot_jobs
@@ -26541,10 +28938,30 @@ export class PlatformStore {
                  updated_at = ?
              WHERE job_id = ?
                AND status IN ('claimed', 'running')
-               AND COALESCE(lease_epoch, 0) = ?`,
+               AND COALESCE(lease_epoch, 0) = ?
+               AND (? IS NULL OR __a2a_before_deadline(?) = 1)`,
           )
-          .run(receiptSha256, nowIso, job.job_id, job.lease_epoch);
+          .run(
+            receiptSha256,
+            commitIso,
+            job.job_id,
+            job.lease_epoch,
+            deadlineGuard,
+            deadlineGuard,
+          );
         if (Number(updateRes.changes ?? 0) === 0) {
+          if (
+            deadlineGuard !== null &&
+            Date.parse(deadlineGuard) <= Date.now() &&
+            job.dag_node_id
+          ) {
+            expiredDagNodeIdAfterPrep = job.dag_node_id;
+            throw new BcLedgerError(
+              BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+              409,
+              `A2A DAG deadline expired during Runner job "${job.job_id}" completion receipt write.`,
+            );
+          }
           throw new BotCampApiError(
             API_ERROR_CODES.INVALID_STATE_TRANSITION,
             409,
@@ -26553,6 +28970,24 @@ export class PlatformStore {
         }
         this.revokeTaskScopedGrantsForJob(job.job_id);
       };
+
+      if (job.job_kind === "v55_text") {
+        if (params.artifacts?.length || params.unifiedDiff || params.diffSha256 ||
+            params.hasSourceChanges || params.appliedPaths?.length || params.appliedAt) {
+          throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 422,
+            "项目执行只接受文本正文。");
+        }
+        const { deadline, safeText } = this.v55Execution.recordText(job, params.assistantText);
+        commitComplete(deadline);
+        return Object.freeze({
+          job: this.requireRunnerBotJob(job.job_id),
+          message: null, refreshedTaskMessage: null, noticeMessage: null,
+          comment: null, task: null, review: null, screeningSession: null,
+          assistantText: safeText,
+          memberActorIds: this.getJobEventTargetActorIds(job),
+          replayed: false,
+        });
+      }
 
       // 0. Single-hop depth=1 read-only review job completion (`review_id !== null`)
       if (job.review_id) {
@@ -26765,6 +29200,111 @@ export class PlatformStore {
         });
       }
 
+      // 2.6. Commercial WBS Read-Only Probe completion (`commercial_wbs_probe`):
+      //      Parse & sanitize `CommercialProposalDomainIR`, enrich compilation, and losslessly recompile
+      //      ONLY when the proposal has not yet been locked by client acceptance!
+      if (job.job_kind === "a2a_execute") {
+        const firstArt = params.artifacts?.[0];
+        const artSha = firstArt
+          ? createHash("sha256").update(firstArt.content, "utf8").digest("hex")
+          : null;
+        const dagTerm = this.a2a.dag.onRunnerA2AJobTerminal({
+          jobId: job.job_id,
+          leaseEpoch: params.leaseEpoch ?? job.lease_epoch,
+          status: "completed",
+          outputText: params.assistantText,
+          artifactSha256: artSha,
+        });
+        if (dagTerm.fenced) {
+          if (dagTerm.expiredNodeId) {
+            expiredDagNodeIdAfterPrep = dagTerm.expiredNodeId;
+          }
+          throw new BcLedgerError(
+            BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+            409,
+            `Stale or superseded A2A DAG attempt for Runner job "${job.job_id}" was fenced.`,
+          );
+        }
+        const a2aCompleteDeadlineAt = job.dag_node_id
+          ? this.a2a.dag.getNodeRunDeadlineAt(job.dag_node_id)
+          : null;
+        if (
+          a2aCompleteDeadlineAt !== null &&
+          Date.parse(a2aCompleteDeadlineAt) <= Date.now() &&
+          job.dag_node_id
+        ) {
+          expiredDagNodeIdAfterPrep = job.dag_node_id;
+          throw new BcLedgerError(
+            BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+            409,
+            `A2A DAG deadline expired before Runner job "${job.job_id}" completion receipt finalized.`,
+          );
+        }
+        commitComplete(a2aCompleteDeadlineAt);
+        const completedJobView = this.requireRunnerBotJob(job.job_id);
+        const candTask = job.task_id
+          ? this.getWorkspaceTaskOrNull(job.task_id)
+          : null;
+        if (
+          a2aCompleteDeadlineAt !== null &&
+          Date.parse(a2aCompleteDeadlineAt) <= Date.now() &&
+          job.dag_node_id
+        ) {
+          expiredDagNodeIdAfterPrep = job.dag_node_id;
+          throw new BcLedgerError(
+            BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+            409,
+            `A2A DAG deadline expired after Runner job "${job.job_id}" completion receipt write.`,
+          );
+        }
+        const safeTask =
+          candTask &&
+          job.owner_actor_id &&
+          candTask.requested_by.actor_id === job.owner_actor_id
+            ? candTask
+            : null;
+        return Object.freeze({
+          job: completedJobView,
+          message: null,
+          refreshedTaskMessage: null,
+          noticeMessage: null,
+          comment: null,
+          task: safeTask,
+          review: null,
+          screeningSession: null,
+          assistantText: redactSensitiveDiagnostics(params.assistantText).trim(),
+          memberActorIds:
+            safeTask === null && job.owner_actor_id
+              ? Object.freeze([job.owner_actor_id])
+              : this.getJobEventTargetActorIds(job),
+          replayed: false,
+        });
+      }
+
+      if (job.job_kind === "commercial_wbs_probe") {
+        commitComplete();
+        const probeHandled = this.completeCommercialWbsProbeJob({
+          job,
+          assistantText: params.assistantText,
+          artifacts: params.artifacts ?? [],
+          wbsProbeReceipt: params.wbsProbeReceipt,
+          nowIso,
+        });
+        return Object.freeze({
+          job: this.requireRunnerBotJob(job.job_id),
+          message: null,
+          refreshedTaskMessage: probeHandled.refreshedTaskMessage,
+          noticeMessage: null,
+          comment: null,
+          task: probeHandled.task,
+          review: null,
+          screeningSession: null,
+          assistantText: probeHandled.assistantText,
+          memberActorIds: this.getJobEventTargetActorIds(job),
+          replayed: false,
+        });
+      }
+
       // 3. Standard `execute` job completion
       const rawCleanText =
         redactSensitiveDiagnostics(params.assistantText).trim() ||
@@ -26898,7 +29438,13 @@ export class PlatformStore {
         memberActorIds,
         replayed: false,
       });
-    });
+      });
+    } catch (err) {
+      if (expiredDagNodeIdAfterPrep) {
+        this.a2a.dag.expireNodeRunIfPastDeadline(expiredDagNodeIdAfterPrep);
+      }
+      throw err;
+    }
   }
 
   failRunnerJob(params: {
@@ -26917,13 +29463,28 @@ export class PlatformStore {
     readonly memberActorIds: readonly string[] | null;
     readonly replayed: boolean;
   } {
+    const preCheckFail = this.db
+      .prepare(
+        "SELECT job_kind, a2a_dag_node_id FROM runner_bot_jobs WHERE job_id = ?",
+      )
+      .get(params.jobId) as
+      | { readonly job_kind?: string; readonly a2a_dag_node_id?: string | null }
+      | undefined;
+    if (
+      preCheckFail?.job_kind === "a2a_execute" &&
+      preCheckFail.a2a_dag_node_id
+    ) {
+      this.a2a.dag.expireNodeRunIfPastDeadline(preCheckFail.a2a_dag_node_id);
+    }
     const safeError =
       redactSensitiveDiagnostics(params.errorMessage).trim().slice(0, 500) ||
       "本地运行时执行失败";
     const conflictPaths = params.conflictPaths ?? [];
     const nowIso = new Date().toISOString();
+    let expiredDagNodeIdOnFail: string | null = null;
 
-    return this.runInTransaction(() => {
+    try {
+      return this.runInTransaction(() => {
       const rawRow = this.db
         .prepare("SELECT * FROM runner_bot_jobs WHERE job_id = ?")
         .get(params.jobId) as RunnerBotJobRow | undefined;
@@ -26981,7 +29542,12 @@ export class PlatformStore {
         );
       }
 
-      const commitFail = (errorText: string): void => {
+      const commitFail = (
+        errorText: string,
+        a2aDeadlineAt?: string | null,
+      ): void => {
+        const failIso = new Date().toISOString();
+        const deadlineGuard = a2aDeadlineAt ?? null;
         const updateRes = this.db
           .prepare(
             `UPDATE runner_bot_jobs
@@ -26992,10 +29558,31 @@ export class PlatformStore {
                  updated_at = ?
              WHERE job_id = ?
                AND status IN ('claimed', 'running', 'stop_requested')
-               AND COALESCE(lease_epoch, 0) = ?`,
+               AND COALESCE(lease_epoch, 0) = ?
+               AND (? IS NULL OR __a2a_before_deadline(?) = 1)`,
           )
-          .run(errorText, receiptSha256, nowIso, job.job_id, job.lease_epoch);
+          .run(
+            errorText,
+            receiptSha256,
+            failIso,
+            job.job_id,
+            job.lease_epoch,
+            deadlineGuard,
+            deadlineGuard,
+          );
         if (Number(updateRes.changes ?? 0) === 0) {
+          if (
+            deadlineGuard !== null &&
+            Date.parse(deadlineGuard) <= Date.now() &&
+            job.dag_node_id
+          ) {
+            expiredDagNodeIdOnFail = job.dag_node_id;
+            throw new BcLedgerError(
+              BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+              409,
+              `A2A DAG deadline expired during Runner job "${job.job_id}" failure receipt write.`,
+            );
+          }
           throw new BotCampApiError(
             API_ERROR_CODES.INVALID_STATE_TRANSITION,
             409,
@@ -27182,6 +29769,104 @@ export class PlatformStore {
         });
       }
 
+      // 2.5. Commercial WBS Read-Only Probe failure (`commercial_wbs_probe`):
+      //      Gracefully fall back to baseline without marking the delivered proposal task as failed!
+      if (job.job_kind === "a2a_execute") {
+        const dagTerm = this.a2a.dag.onRunnerA2AJobTerminal({
+          jobId: job.job_id,
+          leaseEpoch: params.leaseEpoch ?? job.lease_epoch,
+          status: "failed",
+          outputText: safeError,
+          artifactSha256: null,
+        });
+        if (dagTerm.fenced) {
+          if (dagTerm.expiredNodeId) {
+            expiredDagNodeIdOnFail = dagTerm.expiredNodeId;
+          }
+          throw new BcLedgerError(
+            BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+            409,
+            `Stale or superseded A2A DAG attempt for Runner job "${job.job_id}" was fenced.`,
+          );
+        }
+        const a2aFailDeadlineAt = job.dag_node_id
+          ? this.a2a.dag.getNodeRunDeadlineAt(job.dag_node_id)
+          : null;
+        if (
+          a2aFailDeadlineAt !== null &&
+          Date.parse(a2aFailDeadlineAt) <= Date.now() &&
+          job.dag_node_id
+        ) {
+          expiredDagNodeIdOnFail = job.dag_node_id;
+          throw new BcLedgerError(
+            BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+            409,
+            `A2A DAG deadline expired before Runner job "${job.job_id}" failure receipt finalized.`,
+          );
+        }
+        commitFail(safeError, a2aFailDeadlineAt);
+        const failedJobView = this.requireRunnerBotJob(job.job_id);
+        const candTask = job.task_id
+          ? this.getWorkspaceTaskOrNull(job.task_id)
+          : null;
+        if (
+          a2aFailDeadlineAt !== null &&
+          Date.parse(a2aFailDeadlineAt) <= Date.now() &&
+          job.dag_node_id
+        ) {
+          expiredDagNodeIdOnFail = job.dag_node_id;
+          throw new BcLedgerError(
+            BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE,
+            409,
+            `A2A DAG deadline expired after Runner job "${job.job_id}" failure receipt write.`,
+          );
+        }
+        const safeTask =
+          candTask &&
+          job.owner_actor_id &&
+          candTask.requested_by.actor_id === job.owner_actor_id
+            ? candTask
+            : null;
+        return Object.freeze({
+          job: failedJobView,
+          message: null,
+          refreshedTaskMessage: null,
+          noticeMessage: null,
+          comment: null,
+          task: safeTask,
+          review: null,
+          memberActorIds:
+            safeTask === null && job.owner_actor_id
+              ? Object.freeze([job.owner_actor_id])
+              : this.getJobEventTargetActorIds(job),
+          replayed: false,
+        });
+      }
+
+      if (job.job_kind === "commercial_wbs_probe") {
+        commitFail(safeError);
+        if (job.task_id) {
+          this.db
+            .prepare(
+              `UPDATE task_commercial_compilations
+               SET wbs_probe_status = 'fallback_baseline', updated_at = ?
+               WHERE task_id = ?`,
+            )
+            .run(nowIso, job.task_id);
+        }
+        return Object.freeze({
+          job: this.requireRunnerBotJob(job.job_id),
+          message: null,
+          refreshedTaskMessage: null,
+          noticeMessage: null,
+          comment: null,
+          task: job.task_id ? this.getWorkspaceTaskOrNull(job.task_id) : null,
+          review: null,
+          memberActorIds: this.getJobEventTargetActorIds(job),
+          replayed: false,
+        });
+      }
+
       // 3. Standard `execute` job failure
       commitFail(safeError);
 
@@ -27225,7 +29910,13 @@ export class PlatformStore {
         memberActorIds,
         replayed: false,
       });
-    });
+      });
+    } catch (err) {
+      if (expiredDagNodeIdOnFail) {
+        this.a2a.dag.expireNodeRunIfPastDeadline(expiredDagNodeIdOnFail);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -35121,6 +37812,7 @@ export class PlatformStore {
   }): {
     readonly pairing: CirclePairingView;
     readonly session: ScreeningSessionView | null;
+    readonly hostSession?: ScreeningSessionView | null;
     readonly thread: PlatformThreadSummary;
     readonly created: boolean;
     readonly welcomeMessage: PlatformMessageView | null;
@@ -35291,6 +37983,7 @@ export class PlatformStore {
       return Object.freeze({
         pairing: updatedPairing,
         session: inquireRes.session,
+        hostSession: inquireRes.hostSession ?? null,
         thread: inquireRes.thread,
         created: inquireRes.created,
         welcomeMessage: inquireRes.welcomeMessage,
@@ -35651,6 +38344,13866 @@ export class PlatformStore {
         createdAt: isoAt(18),
       });
     }
+  }
+
+  // ─── v5.2 Commercial True-Demand Wedge: Zero-Login Public Intake, Scorecard, ROI & Proposal ──
+
+  private normalizeAndValidateIntakeSlug(rawSlug: string): string {
+    const clean = rawSlug.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{1,60}[a-z0-9]$/.test(clean)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "门神链接标识（slug）需为 3–62 位小写字母、数字、连字符或下划线，且首尾为字母或数字。",
+      );
+    }
+    return clean;
+  }
+
+  private generateUniqueIntakeSlug(
+    hostHandle: string,
+    excludeLinkId?: string,
+  ): string {
+    const cleanBase =
+      hostHandle
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 36) || "host";
+    const preferred = `${cleanBase}-gate`;
+    const isTaken = (candidate: string): boolean => {
+      const row = this.db
+        .prepare("SELECT link_id FROM public_intake_links WHERE slug = ?")
+        .get(candidate) as { readonly link_id: string } | undefined;
+      return row !== undefined && row.link_id !== excludeLinkId;
+    };
+    if (!excludeLinkId && !isTaken(preferred)) {
+      return preferred;
+    }
+    for (let i = 0; i < 8; i += 1) {
+      const suffix = randomBytes(3).toString("hex");
+      const candidate = excludeLinkId
+        ? `${cleanBase}-gate-${suffix}`
+        : `gk_${cleanBase.slice(0, 18)}_${suffix}`;
+      if (!isTaken(candidate)) {
+        return candidate;
+      }
+    }
+    return `gk_${randomBytes(6).toString("hex")}`;
+  }
+
+  private normalizePublicIntakeServiceMenu(
+    rawMenu: unknown,
+    rejectRules = "",
+  ): readonly PublicIntakeServiceMenuItem[] {
+    if (!Array.isArray(rawMenu)) {
+      return Object.freeze([]);
+    }
+    const items: PublicIntakeServiceMenuItem[] = [];
+    const seenIds = new Set<string>();
+    for (let idx = 0; idx < rawMenu.length && items.length < 8; idx += 1) {
+      const entry = rawMenu[idx];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        continue;
+      }
+      const obj = entry as Record<string, unknown>;
+      const title = sliceByCodePoints(
+        this.sanitizeGuestFacingReplyBody(
+          typeof obj["title"] === "string" ? obj["title"] : "",
+          rejectRules,
+          "",
+        ),
+        80,
+      );
+      if (title.length === 0) {
+        continue;
+      }
+      const rawId =
+        typeof obj["id"] === "string" && obj["id"].trim().length > 0
+          ? sliceByCodePoints(obj["id"].trim(), 48)
+          : `svc_${String(idx + 1)}`;
+      const id = seenIds.has(rawId) ? `${rawId}_${String(idx + 1)}` : rawId;
+      seenIds.add(id);
+      const deliverableSummary = sliceByCodePoints(
+        this.sanitizeGuestFacingReplyBody(
+          typeof obj["deliverable_summary"] === "string"
+            ? obj["deliverable_summary"]
+            : "",
+          rejectRules,
+          "",
+        ),
+        240,
+      );
+      const timelineLabel = sliceByCodePoints(
+        this.sanitizeGuestFacingReplyBody(
+          typeof obj["timeline_label"] === "string"
+            ? obj["timeline_label"]
+            : "",
+          rejectRules,
+          "",
+        ),
+        60,
+      );
+      const budgetBandLabel = sliceByCodePoints(
+        this.sanitizeGuestFacingReplyBody(
+          typeof obj["budget_band_label"] === "string"
+            ? obj["budget_band_label"]
+            : "",
+          rejectRules,
+          "",
+        ),
+        60,
+      );
+      items.push(
+        Object.freeze({
+          id,
+          title,
+          deliverable_summary: deliverableSummary,
+          timeline_label: timelineLabel,
+          budget_band_label: budgetBandLabel,
+        }),
+      );
+    }
+    return Object.freeze(items);
+  }
+
+  private normalizePublicIntakeQuickPrompts(
+    rawPrompts: unknown,
+    rejectRules = "",
+  ): readonly string[] {
+    if (!Array.isArray(rawPrompts)) {
+      return Object.freeze([]);
+    }
+    const out: string[] = [];
+    for (const item of rawPrompts) {
+      if (typeof item !== "string") continue;
+      const clean = sliceByCodePoints(
+        this.sanitizeGuestFacingReplyBody(item, rejectRules, ""),
+        140,
+      );
+      if (clean.length >= 4 && !out.includes(clean)) {
+        out.push(clean);
+      }
+      if (out.length >= 6) break;
+    }
+    return Object.freeze(out);
+  }
+
+  private hydratePublicIntakeLinkRow(
+    row: PublicIntakeLinkRow,
+  ): PublicIntakeLinkView {
+    const serviceMenu = this.normalizePublicIntakeServiceMenu(
+      safeJsonParse<unknown[]>(row.service_menu_json, []),
+      row.reject_rules,
+    );
+    const customPrompts = this.normalizePublicIntakeQuickPrompts(
+      safeJsonParse<unknown[]>(row.quick_prompts_json, []),
+      row.reject_rules,
+    );
+    return Object.freeze({
+      link_id: row.link_id,
+      slug: row.slug,
+      public_path: `/?intake=${row.slug}`,
+      host_actor_id: row.host_actor_id,
+      source_kind: row.source_kind,
+      source_post_id: row.source_post_id,
+      public_title: row.public_title,
+      public_welcome: row.public_welcome,
+      criteria_summary: row.criteria_summary,
+      questions_to_ask: row.questions_to_ask,
+      reject_rules: row.reject_rules,
+      service_menu: serviceMenu,
+      sample_deliverable_preview: row.sample_deliverable_preview ?? "",
+      availability_label: row.availability_label ?? "",
+      response_sla_label: row.response_sla_label ?? "",
+      quick_prompts: customPrompts,
+      referred_by_slug: row.referred_by_slug ?? null,
+      status: row.status,
+      views_count: row.views_count,
+      sessions_count: row.sessions_count,
+      matched_count: row.matched_count,
+      shielded_count: row.shielded_count,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+  }
+
+  private requireActivePublicIntakeLinkBySlug(slug: string): PublicIntakeLinkRow {
+    const cleanSlug = slug.trim().toLowerCase();
+    const row = this.db
+      .prepare("SELECT * FROM public_intake_links WHERE slug = ?")
+      .get(cleanSlug) as PublicIntakeLinkRow | undefined;
+    if (!row) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Public intake link "${cleanSlug}" not found.`,
+      );
+    }
+    if (row.status !== "active") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        410,
+        "该商务接待链接已暂停或已失效。",
+      );
+    }
+    return row;
+  }
+
+  private verifyPublicIntakeGuestToken(
+    sessionRow: PublicIntakeSessionRow,
+    guestTokenRaw: string | undefined,
+  ): void {
+    const token = (guestTokenRaw ?? "").trim();
+    if (
+      token.length === 0 ||
+      sessionRow.guest_token_sha256.length !== 64 ||
+      !/^[0-9a-f]{64}$/i.test(sessionRow.guest_token_sha256)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.UNAUTHORIZED,
+        401,
+        "Missing or invalid x-guest-token header.",
+      );
+    }
+    const candidateHex = sha256HexUtf8(token);
+    const expectedBuf = Buffer.from(sessionRow.guest_token_sha256, "hex");
+    const candidateBuf = Buffer.from(candidateHex, "hex");
+    if (
+      expectedBuf.length !== candidateBuf.length ||
+      !timingSafeEqual(expectedBuf, candidateBuf)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.UNAUTHORIZED,
+        401,
+        "Guest session token mismatch.",
+      );
+    }
+  }
+
+  private sanitizeGuestFacingReplyBody(
+    rawReply: string,
+    rejectRules: string,
+    botRejectRules: string,
+  ): string {
+    let clean = stripScreeningEvalForDisplay(
+      this.sanitizePublicAcceptanceText(rawReply, null),
+    );
+    // Defense-in-depth: scrub any raw multi-char clause from reject_rules if ever present
+    const secretSegments = `${rejectRules}\n${botRejectRules}`
+      .split(/[，,；;。\r\n|｜]+/u)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 4);
+    for (const seg of secretSegments) {
+      if (clean.includes(seg)) {
+        clean = clean.split(seg).join("本次合作的具体范围要求");
+      }
+    }
+    return clean.trim();
+  }
+
+  private matchPublicServiceMenuTitle(
+    serviceMenu: readonly PublicIntakeServiceMenuItem[],
+    conversationText: string,
+    fallbackTitle: string,
+  ): string {
+    if (serviceMenu.length === 0) {
+      return fallbackTitle;
+    }
+    const lower = conversationText.toLowerCase();
+    for (const item of serviceMenu) {
+      const tokens = item.title
+        .split(/[\s·/、，,|｜-]+/u)
+        .map((t) => t.trim().toLowerCase())
+        .filter((t) => t.length >= 2);
+      if (tokens.some((tok) => lower.includes(tok))) {
+        return item.title;
+      }
+    }
+    return serviceMenu[0]?.title || fallbackTitle;
+  }
+
+  private cleanPublicQuestionLine(rawQuestion: string): string {
+    const stripped = rawQuestion
+      .replace(/^\s*(?:\d+[.)、:：]|[-*•])\s*/u, "")
+      .replace(/[？?。；;，,\s]+$/gu, "")
+      .trim();
+    if (stripped.length < 2) {
+      return "";
+    }
+    return `${stripped}？`;
+  }
+
+  /**
+   * Generates a 100% zero-leakage consultative guest-visible reply bubble for anonymous public-intake turns.
+   * Never passes private `reject_rules`, `criteria_summary`, `bot_reject_rules`, or `pitfall_avoid`
+   * rules into the guest-facing text generator, and never emits robotic `按主理人公开说明：标题` or `请确认：？`!
+   */
+  private buildZeroLeakagePublicGuestReply(params: {
+    readonly status: ScreeningSessionStatus;
+    readonly link: PublicIntakeLinkRow;
+    readonly host: ActorRow;
+    readonly assistantBot: ActorRow;
+    readonly guestDisplayName: string;
+    readonly guestTurns: readonly string[];
+    readonly memories: readonly ScreeningMemoryRuleInput[];
+    readonly intakePhase: PublicIntakePhase;
+  }): string {
+    const latestTurn =
+      params.guestTurns[params.guestTurns.length - 1] ?? "";
+    const fullGuestText = params.guestTurns.join("\n");
+    const isEnglish =
+      latestTurn.trim().length > 0 &&
+      !/[\u4e00-\u9fff]/u.test(latestTurn) &&
+      /[A-Za-z]{3,}/.test(latestTurn);
+
+    if (params.status === "mismatched" || params.status === "declined") {
+      return isEnglish
+        ? `Thank you for sharing transparently, ${params.guestDisplayName}! Based on ${params.host.display_name}'s current engagement focus and schedule capacity, this project isn't quite the right fit right now. Wishing your team a smooth launch!`
+        : `非常感谢您的坦诚沟通，${params.guestDisplayName}！对照「${params.host.display_name}」当前阶段的承接方向与档期安排，本次需求暂时还不太契合。为了不耽误您的宝贵推进时间，先礼貌向您说明，祝您项目一切顺利！`;
+    }
+
+    const serviceMenu = this.normalizePublicIntakeServiceMenu(
+      safeJsonParse<unknown[]>(params.link.service_menu_json, []),
+      params.link.reject_rules,
+    );
+    const matchedService =
+      serviceMenu.length > 0
+        ? this.matchPublicServiceMenuTitle(
+            serviceMenu,
+            fullGuestText,
+            params.link.public_title || `${params.host.display_name} 合作服务`,
+          )
+        : "";
+    const responseSla =
+      (params.link.response_sla_label ?? "").trim() ||
+      "工作日 24 小时内";
+
+    // Public-safe FAQ answer matching (strictly `faq_answer` only!)
+    const faqOnlyMemories = params.memories.filter(
+      (m) => m.rule_kind === "faq_answer",
+    );
+    const faqMatches = findMatchingFaqAnswers(latestTurn, faqOnlyMemories);
+    const faqClause =
+      faqMatches.length > 0 && faqMatches[0]?.answerText
+        ? `\n\n关于您提到的相关说明：${this.sanitizeGuestFacingReplyBody(
+            faqMatches[0].answerText,
+            params.link.reject_rules,
+            params.assistantBot.bot_reject_rules ?? "",
+          )}`
+        : "";
+
+    // Compute remaining public questions strictly from `link.questions_to_ask` (zero private criteria/reject rules!)
+    const publicScorecard = buildLeadQualificationScorecard({
+      criteriaSummary: "",
+      questionsToAsk: params.link.questions_to_ask,
+      rejectRules: "",
+      conversationText: fullGuestText,
+      evalStatus: "collecting",
+      matchScore: null,
+      qaHighlights: [],
+      reasonSummary: "",
+    });
+    const cleanMissingQuestions = publicScorecard.missing_questions
+      .map((q) =>
+        this.cleanPublicQuestionLine(
+          this.sanitizeGuestFacingReplyBody(
+            q,
+            params.link.reject_rules,
+            params.assistantBot.bot_reject_rules ?? "",
+          ),
+        ),
+      )
+      .filter((q) => q.length >= 3);
+
+    if (params.intakePhase === "ready_to_submit") {
+      if (isEnglish) {
+        return `Thank you for the clear context, ${params.guestDisplayName}! I've captured your project scope${matchedService ? ` (aligned with "${matchedService}")` : ""} and key requirements.${faqClause}\n\nPlease leave your name and contact details below — ${params.host.display_name} will review your brief and follow up directly.`;
+      }
+      const serviceAck = matchedService
+        ? `（对应服务方向：「${matchedService}」）`
+        : "";
+      return `非常感谢您的清晰同步，${params.guestDisplayName}！已为您整理好项目核心诉求与立项要点${serviceAck}。${faqClause}\n\n欢迎在下方填写您的称呼与直联方式（微信 / 邮箱 / 电话），${params.host.display_name} 将在${responseSla}直接与您对接合作方案。`;
+    }
+
+    const topQuestions = cleanMissingQuestions.slice(0, 2);
+    if (isEnglish) {
+      const qBlock =
+        topQuestions.length > 0
+          ? topQuestions.map((q, i) => `${String(i + 1)}. ${q}`).join("\n")
+          : "1. Could you share your target timeline and estimated budget range?";
+      return `Thanks for sharing your project background, ${params.guestDisplayName}!${matchedService ? ` That aligns well with "${matchedService}".` : ""}${faqClause}\n\nTo help ${params.host.display_name} prepare an accurate scope & schedule assessment, could you briefly confirm:\n${qBlock}`;
+    }
+
+    const serviceHint = matchedService
+      ? `您提到的方向与「${matchedService}」服务模块很贴近。`
+      : "";
+    const questionLines =
+      topQuestions.length > 0
+        ? topQuestions
+            .map((q, idx) => `${String(idx + 1)}. ${q}`)
+            .join("\n")
+        : "1. 方便确认下本次项目的目标交付周期与大致预算规划吗？";
+
+    return this.sanitizeGuestFacingReplyBody(
+      `感谢同步项目背景，${params.guestDisplayName}！${serviceHint}${faqClause}\n\n为了帮 ${params.host.display_name} 提前核准排期与合作方案，方便再简单确认以下细节吗：\n${questionLines}`,
+      params.link.reject_rules,
+      params.assistantBot.bot_reject_rules ?? "",
+    );
+  }
+
+  private buildPublicIntakeBuyerBrief(params: {
+    readonly link: PublicIntakeLinkRow;
+    readonly host: ActorRow;
+    readonly guestTurns: readonly string[];
+    readonly scorecard: LeadQualificationScorecard;
+    readonly budgetStatusNote?: string;
+    readonly preferredContactWindow?: string;
+  }): PublicIntakeBuyerDealBriefView {
+    const fullText = params.guestTurns.join("；").trim();
+    const capturedScope =
+      fullText.length > 0
+        ? sliceByCodePoints(
+            this.sanitizeGuestFacingReplyBody(
+              fullText,
+              params.link.reject_rules,
+              "",
+            ),
+            180,
+          )
+        : "已登记合作接洽意向，待与主理人直接对齐具体交付边界";
+
+    const timelineCriterion = params.scorecard.criteria.find(
+      (c) => c.key === "timeline",
+    );
+    const budgetPart =
+      params.scorecard.original_budget_text ||
+      (params.budgetStatusNote && params.budgetStatusNote.trim().length > 0
+        ? sliceByCodePoints(params.budgetStatusNote.trim(), 60)
+        : "预算区间待初次沟通核定");
+    const timelinePart =
+      timelineCriterion &&
+      (timelineCriterion.state === "confirmed" ||
+        timelineCriterion.state === "inferred") &&
+      timelineCriterion.evidence_excerpt.length > 0
+        ? sliceByCodePoints(timelineCriterion.evidence_excerpt, 60)
+        : params.preferredContactWindow &&
+            params.preferredContactWindow.trim().length > 0
+          ? `期望沟通时段：${sliceByCodePoints(params.preferredContactWindow.trim(), 50)}`
+          : "排期窗口待双方确认";
+
+    const serviceMenu = this.normalizePublicIntakeServiceMenu(
+      safeJsonParse<unknown[]>(params.link.service_menu_json, []),
+      params.link.reject_rules,
+    );
+    const fallbackServiceTitle =
+      params.link.public_title.trim() ||
+      `${params.host.display_name} 定制合作与顾问服务`;
+    const matchedServiceTitle = this.matchPublicServiceMenuTitle(
+      serviceMenu,
+      fullText,
+      fallbackServiceTitle,
+    );
+    const responseSlaLabel =
+      (params.link.response_sla_label ?? "").trim() ||
+      "工作日 24 小时内由主理人本人响应";
+
+    const nextSteps: string[] = [
+      `${params.host.display_name} 将审阅本立项摘要并在「${responseSlaLabel}」通过您预留的渠道直接联系`,
+      "双方确认具体里程碑范围、交付排期与分阶段付款比例",
+      "主理人出具结构化《合作方案与报价核定单》后，您可免登录在线核对并签批锁单",
+    ];
+
+    return Object.freeze({
+      captured_scope: capturedScope,
+      stated_budget_and_timeline: `${budgetPart} · ${timelinePart}`,
+      matched_service_title: matchedServiceTitle,
+      recommended_next_steps: Object.freeze(nextSteps),
+      response_sla_label: responseSlaLabel,
+    });
+  }
+
+  private resolveReadyAcceptanceForIntakeSession(
+    sessionRow: PublicIntakeSessionRow,
+  ): {
+    readonly ready_acceptance_path: string | null;
+    readonly ready_proposal_revision: number | null;
+  } {
+    if (!sessionRow.linked_proposal_task_id) {
+      return {
+        ready_acceptance_path: null,
+        ready_proposal_revision: null,
+      };
+    }
+    const acceptLink = this.db
+      .prepare(
+        `SELECT token, status FROM client_acceptance_links
+         WHERE task_id = ? AND status = 'active'
+         LIMIT 1`,
+      )
+      .get(sessionRow.linked_proposal_task_id) as
+      | { readonly token: string; readonly status: ClientAcceptanceLinkStatus }
+      | undefined;
+    if (!acceptLink) {
+      return {
+        ready_acceptance_path: null,
+        ready_proposal_revision: null,
+      };
+    }
+    const taskRow = this.db
+      .prepare("SELECT revision FROM workspace_tasks WHERE task_id = ?")
+      .get(sessionRow.linked_proposal_task_id) as
+      | { readonly revision: number }
+      | undefined;
+    return {
+      ready_acceptance_path: `/?accept=${encodeURIComponent(acceptLink.token)}`,
+      ready_proposal_revision: taskRow?.revision ?? 1,
+    };
+  }
+
+  private resolveHostActiveMinPriceFloorAugment(hostActorId: string): {
+    readonly criteriaAugment: string;
+    readonly rejectAugment: string;
+  } {
+    const activeFloorRule = this.db
+      .prepare(
+        `SELECT * FROM commercial_pricing_rules
+         WHERE owner_actor_id = ? AND category = 'min_price_floor' AND enabled = 1
+         ORDER BY updated_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(hostActorId) as CommercialPricingRuleRow | undefined;
+    if (!activeFloorRule) {
+      return { criteriaAugment: "", rejectAugment: "" };
+    }
+    const floorEff = this.parseCommercialRuleEffect(
+      "min_price_floor",
+      activeFloorRule.title,
+      activeFloorRule.clause_text,
+      safeJsonParse<Record<string, unknown>>(activeFloorRule.effect_json, {}),
+    );
+    const minMinor = floorEff["min_price_minor"];
+    if (typeof minMinor !== "number" || !Number.isFinite(minMinor) || minMinor <= 0) {
+      return { criteriaAugment: "", rejectAugment: "" };
+    }
+    const cur =
+      typeof floorEff["currency"] === "string"
+        ? floorEff["currency"].trim().toUpperCase()
+        : "CNY";
+    const majorAmt = Math.round(minMinor / 100);
+    if (cur === "USD") {
+      return {
+        criteriaAugment: `项目最低预算 $${String(majorAmt)}`,
+        rejectAugment: `预算低于 $${String(majorAmt)}婉拒`,
+      };
+    }
+    return {
+      criteriaAugment: `项目最低预算 ${String(majorAmt)}元`,
+      rejectAugment: `预算低于 ${String(majorAmt)}元婉拒`,
+    };
+  }
+
+  resolvePublicIntakeCloudPolishContext(params: {
+    readonly slug: string;
+    readonly sessionId: string;
+  }): {
+    readonly protocol: CloudLlmProtocol;
+    readonly baseUrl: string;
+    readonly apiKey: string;
+    readonly model: string;
+    readonly systemPrompt: string;
+    readonly userPrompt: string;
+    readonly chatMessages: readonly {
+      readonly role: "user" | "assistant";
+      readonly content: string;
+    }[];
+    readonly rejectRules: string;
+    readonly botRejectRules: string;
+  } | null {
+    const link = this.db
+      .prepare("SELECT * FROM public_intake_links WHERE slug = ? AND status = 'active'")
+      .get(params.slug.trim().toLowerCase()) as PublicIntakeLinkRow | undefined;
+    if (!link) return null;
+    const sessionRow = this.db
+      .prepare(
+        "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
+      )
+      .get(params.sessionId.trim(), link.link_id) as
+      | PublicIntakeSessionRow
+      | undefined;
+    if (
+      !sessionRow ||
+      sessionRow.status === "mismatched" ||
+      sessionRow.status === "declined" ||
+      sessionRow.submitted_at !== null
+    ) {
+      return null;
+    }
+    const host = this.getActorRowById(link.host_actor_id);
+    if (!host) return null;
+    const assistantBot =
+      (host.gatekeeper_bot_actor_id
+        ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+        : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+
+    const providerRow = this.db
+      .prepare(
+        `SELECT COALESCE(ac.protocol, p.protocol) AS protocol,
+                COALESCE(ac.base_url, p.base_url) AS base_url,
+                COALESCE(ac.default_model, p.default_model) AS default_model,
+                COALESCE(ac.api_key, p.api_key) AS api_key
+         FROM cloud_llm_providers p
+         LEFT JOIN cloud_llm_provider_actor_configs ac
+           ON ac.provider_id = p.provider_id AND ac.actor_id = ?
+         WHERE COALESCE(ac.api_key, p.api_key) IS NOT NULL
+           AND length(trim(COALESCE(ac.api_key, p.api_key))) > 0
+         ORDER BY CASE WHEN p.provider_id = ? THEN 0 ELSE 1 END, p.updated_at DESC
+         LIMIT 1`,
+      )
+      .get(host.actor_id, assistantBot.cloud_provider_id ?? "") as
+      | {
+          readonly protocol: CloudLlmProtocol;
+          readonly base_url: string;
+          readonly default_model: string;
+          readonly api_key: string;
+        }
+      | undefined;
+    if (!providerRow || !providerRow.api_key.trim()) {
+      return null;
+    }
+
+    const serviceMenu = this.normalizePublicIntakeServiceMenu(
+      safeJsonParse<unknown[]>(link.service_menu_json, []),
+      link.reject_rules,
+    );
+    const menuSummary =
+      serviceMenu.length > 0
+        ? serviceMenu
+            .map(
+              (s) =>
+                `- ${s.title}：${s.deliverable_summary}（周期：${s.timeline_label || "按需"}；参考区间：${s.budget_band_label || "按需"}）`,
+            )
+            .join("\n")
+        : "定制合作与专业顾问交付";
+    const messages = safeJsonParse<PublicIntakeBubbleMessage[]>(
+      sessionRow.messages_json,
+      [],
+    );
+    const guestHistory = messages
+      .filter((m) => m.sender_role === "guest")
+      .map((m) => m.body)
+      .join("\n");
+
+    // Build full bidirectional multi-turn `chatMessages` (excluding the trailing placeholder assistant bubble
+    // being polished so the sequence ends with the latest `user` message and avoids repeating questions!)
+    const messagesBeforePlaceholder =
+      messages.length > 0 &&
+      messages[messages.length - 1]?.sender_role === "assistant"
+        ? messages.slice(0, -1)
+        : messages;
+    const chatMessages: {
+      readonly role: "user" | "assistant";
+      readonly content: string;
+    }[] = [];
+    for (const m of messagesBeforePlaceholder) {
+      if (
+        (m.sender_role !== "guest" && m.sender_role !== "assistant") ||
+        typeof m.body !== "string" ||
+        m.body.trim().length === 0
+      ) {
+        continue;
+      }
+      const role: "user" | "assistant" =
+        m.sender_role === "guest" ? "user" : "assistant";
+      chatMessages.push(Object.freeze({ role, content: m.body.trim() }));
+    }
+    if (
+      chatMessages.length === 0 ||
+      chatMessages[chatMessages.length - 1]?.role !== "user"
+    ) {
+      chatMessages.push(
+        Object.freeze({
+          role: "user",
+          content: guestHistory || "您好，想咨询合作。",
+        }),
+      );
+    }
+
+    let capabilityHintLines: string[] = [];
+    const hasCliTable =
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_cli_memory_state'",
+        )
+        .get() !== undefined;
+    if (hasCliTable) {
+      const cliRow = this.db
+        .prepare(
+          "SELECT capability_fingerprint_json FROM platform_cli_memory_state WHERE owner_actor_id = ?",
+        )
+        .get(host.actor_id) as
+        | { readonly capability_fingerprint_json?: string | null }
+        | undefined;
+      if (cliRow?.capability_fingerprint_json) {
+        const fp = safeJsonParse<{
+          readonly stack_tags?: readonly string[];
+          readonly domain_followup_questions?: readonly string[];
+        } | null>(cliRow.capability_fingerprint_json, null);
+        if (fp) {
+          if (Array.isArray(fp.stack_tags) && fp.stack_tags.length > 0) {
+            capabilityHintLines.push(
+              `主理人擅长技术栈/交付领域：${fp.stack_tags.slice(0, 8).join("、")}`,
+            );
+          }
+          if (
+            Array.isArray(fp.domain_followup_questions) &&
+            fp.domain_followup_questions.length > 0
+          ) {
+            capabilityHintLines = [
+              ...capabilityHintLines,
+              `领域专业追问参考：${fp.domain_followup_questions.slice(0, 3).join("；")}`,
+            ];
+          }
+        }
+      }
+    }
+
+    const floorAug = this.resolveHostActiveMinPriceFloorAugment(host.actor_id);
+    const effectiveScrubRejectRules = [
+      link.reject_rules,
+      floorAug.rejectAugment,
+    ]
+      .filter(Boolean)
+      .join("；");
+
+    const systemPrompt = [
+      `你是「${host.display_name}」的高级商务接洽顾问「${assistantBot.display_name}」。`,
+      `公开服务定位：${link.public_title || host.display_name}`,
+      `公开服务菜单：\n${menuSummary}`,
+      ...capabilityHintLines,
+      ...(link.availability_label
+        ? [`当前档期状态：${link.availability_label}`]
+        : []),
+      ...(link.response_sla_label
+        ? [`响应服务承诺：${link.response_sla_label}`]
+        : []),
+      `对外温和了解要素：${link.questions_to_ask || "项目诉求、目标周期与预算规划"}`,
+      "请结合完整多轮对话上下文，用专业、温和、顾问式的中文简短回复访客（不超过 140 字）：切勿重复追问访客在前序轮次已回答过的问题；若还有未提及的关键要素最多礼貌追问 1-2 点；若要素已清晰则邀请对方在下方留下称呼与直联方式。严禁编造价格承诺，严禁输出任何评分或标签。",
+    ].join("\n");
+
+    return {
+      protocol: providerRow.protocol,
+      baseUrl: providerRow.base_url,
+      apiKey: providerRow.api_key.trim(),
+      model: assistantBot.cloud_model?.trim() || providerRow.default_model,
+      systemPrompt,
+      userPrompt: guestHistory || "您好，想咨询合作。",
+      chatMessages: Object.freeze(chatMessages),
+      rejectRules: effectiveScrubRejectRules,
+      botRejectRules: assistantBot.bot_reject_rules ?? "",
+    };
+  }
+
+  applyPolishedPublicIntakeAssistantReply(params: {
+    readonly sessionId: string;
+    readonly rawCloudReply: string;
+    readonly rejectRules: string;
+    readonly botRejectRules: string;
+  }): PublicIntakeBubbleMessage | null {
+    const clean = sliceByCodePoints(
+      this.sanitizeGuestFacingReplyBody(
+        params.rawCloudReply,
+        params.rejectRules,
+        params.botRejectRules,
+      ),
+      600,
+    );
+    if (clean.length < 8) {
+      return null;
+    }
+    return this.runInTransaction(() => {
+      const row = this.db
+        .prepare(
+          "SELECT messages_json FROM public_intake_sessions WHERE intake_session_id = ?",
+        )
+        .get(params.sessionId) as { readonly messages_json: string } | undefined;
+      if (!row) return null;
+      const msgs = safeJsonParse<PublicIntakeBubbleMessage[]>(
+        row.messages_json,
+        [],
+      );
+      if (msgs.length === 0) return null;
+      const lastIdx = msgs.length - 1;
+      const last = msgs[lastIdx];
+      if (!last || last.sender_role !== "assistant") {
+        return null;
+      }
+      const updatedBubble: PublicIntakeBubbleMessage = Object.freeze({
+        ...last,
+        body: clean,
+      });
+      const nextMsgs = [...msgs.slice(0, lastIdx), updatedBubble];
+      this.db
+        .prepare(
+          "UPDATE public_intake_sessions SET messages_json = ? WHERE intake_session_id = ?",
+        )
+        .run(JSON.stringify(nextMsgs), params.sessionId);
+      return updatedBubble;
+    });
+  }
+
+  private capPublicIntakeMessages(
+    messages: readonly PublicIntakeBubbleMessage[],
+  ): readonly PublicIntakeBubbleMessage[] {
+    const MAX_MESSAGES = 16;
+    if (messages.length <= MAX_MESSAGES) {
+      return Object.freeze([...messages]);
+    }
+    const first = messages[0];
+    const tail = messages.slice(-(MAX_MESSAGES - 1));
+    return Object.freeze(first ? [first, ...tail] : tail);
+  }
+
+  private listOwnerPlaybookMemoriesForScreening(
+    ownerActorId: string,
+    preferredBotActorId?: string | null,
+  ): readonly ScreeningMemoryRuleInput[] {
+    const rows = preferredBotActorId
+      ? (this.db
+          .prepare(
+            `SELECT rule_kind, rule_text FROM platform_bot_memories
+             WHERE owner_actor_id = ? AND (bot_actor_id = ? OR bot_actor_id IS NOT NULL)
+             ORDER BY CASE WHEN bot_actor_id = ? THEN 0 ELSE 1 END, created_at DESC
+             LIMIT 50`,
+          )
+          .all(
+            ownerActorId,
+            preferredBotActorId,
+            preferredBotActorId,
+          ) as { readonly rule_kind: ScreeningMemoryRuleKind; readonly rule_text: string }[])
+      : (this.db
+          .prepare(
+            `SELECT rule_kind, rule_text FROM platform_bot_memories
+             WHERE owner_actor_id = ?
+             ORDER BY created_at DESC
+             LIMIT 50`,
+          )
+          .all(ownerActorId) as {
+          readonly rule_kind: ScreeningMemoryRuleKind;
+          readonly rule_text: string;
+        }[]);
+    return Object.freeze(
+      rows.map((r) =>
+        Object.freeze({
+          rule_kind: r.rule_kind,
+          rule_text: r.rule_text,
+        }),
+      ),
+    );
+  }
+
+  private hydratePublicIntakeOwnerSessionRow(
+    row: PublicIntakeSessionRow,
+    linkLookup?: ReadonlyMap<string, PublicIntakeLinkRow>,
+  ): PublicIntakeOwnerSessionView {
+    const messages = safeJsonParse<PublicIntakeBubbleMessage[]>(
+      row.messages_json,
+      [],
+    ).filter(
+      (m): m is PublicIntakeBubbleMessage =>
+        Boolean(m) &&
+        typeof m === "object" &&
+        (m.sender_role === "guest" || m.sender_role === "assistant") &&
+        typeof m.body === "string",
+    );
+    const highlights = safeJsonParse<string[]>(row.qa_highlights_json, []).filter(
+      (s): s is string => typeof s === "string" && s.trim().length > 0,
+    );
+    const parsedScorecard = safeJsonParse<Partial<LeadQualificationScorecard>>(
+      row.scorecard_json,
+      {},
+    );
+    let scorecard: LeadQualificationScorecard;
+    if (
+      Array.isArray(parsedScorecard.criteria) &&
+      parsedScorecard.criteria.length === 6 &&
+      typeof parsedScorecard.completeness_pct === "number"
+    ) {
+      scorecard = parsedScorecard as LeadQualificationScorecard;
+    } else {
+      const linkRow =
+        linkLookup?.get(row.link_id) ??
+        (this.db
+          .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
+          .get(row.link_id) as PublicIntakeLinkRow | undefined);
+      const guestTextLines = messages
+        .filter((m) => m.sender_role === "guest")
+        .map((m) => m.body);
+      if (row.guest_org.trim().length > 0) {
+        guestTextLines.push(`主体机构：${row.guest_org.trim()}`);
+      }
+      if (row.guest_contact_value.trim().length > 0) {
+        guestTextLines.push(
+          `联系方式（${row.guest_contact_kind ?? "wechat"}）：${row.guest_contact_value.trim()}`,
+        );
+      }
+      const floorAug = this.resolveHostActiveMinPriceFloorAugment(
+        row.host_actor_id,
+      );
+      scorecard = buildLeadQualificationScorecard({
+        criteriaSummary: [linkRow?.criteria_summary ?? "", floorAug.criteriaAugment]
+          .filter(Boolean)
+          .join("；"),
+        questionsToAsk: linkRow?.questions_to_ask ?? "",
+        rejectRules: [linkRow?.reject_rules ?? "", floorAug.rejectAugment]
+          .filter(Boolean)
+          .join("；"),
+        conversationText: guestTextLines.join("\n"),
+        evalStatus: row.status,
+        matchScore: row.match_score,
+        qaHighlights: highlights,
+        reasonSummary: row.reason_summary,
+      });
+    }
+
+    const activeLinkRow =
+      row.slug && row.slug !== "pasted"
+        ? (linkLookup?.get(row.link_id) ??
+          (this.db
+            .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
+            .get(row.link_id) as PublicIntakeLinkRow | undefined))
+        : undefined;
+    const continuationPath =
+      row.continuation_token &&
+      row.continuation_token.trim().length > 0 &&
+      activeLinkRow?.status === "active"
+        ? `/?intake=${encodeURIComponent(activeLinkRow.slug)}&s=${encodeURIComponent(row.intake_session_id)}&t=${encodeURIComponent(row.continuation_token.trim())}`
+        : null;
+    const guestTurnCount = messages.filter(
+      (m) => m.sender_role === "guest",
+    ).length;
+    const roundCount =
+      typeof row.round_count === "number" && row.round_count >= 1
+        ? row.round_count
+        : Math.max(1, guestTurnCount);
+
+    return Object.freeze({
+      intake_session_id: row.intake_session_id,
+      link_id: row.link_id,
+      slug: row.slug,
+      source_channel: row.source_channel,
+      guest_display_name: row.guest_display_name || "外部访客",
+      guest_org: row.guest_org,
+      guest_contact_kind: row.guest_contact_kind,
+      guest_contact_value: row.guest_contact_value,
+      status: row.status,
+      status_label_zh: SCREENING_STATUS_LABELS[row.status],
+      match_score: row.match_score,
+      applicant_summary: row.applicant_summary,
+      reason_summary: row.reason_summary,
+      qa_highlights: Object.freeze(highlights),
+      scorecard,
+      messages: Object.freeze(messages),
+      submitted_at: row.submitted_at,
+      host_action_status: row.host_action_status,
+      linked_proposal_task_id: row.linked_proposal_task_id ?? null,
+      linked_thread_id: row.linked_thread_id ?? null,
+      intake_track:
+        row.intake_track === "vip_fast_track" ||
+        row.intake_track === "paid_discovery"
+          ? row.intake_track
+          : "consultative",
+      preferred_contact_window: row.preferred_contact_window ?? "",
+      allow_peer_overflow_referral: (row.allow_peer_overflow_referral ?? 0) === 1,
+      continuation_path: continuationPath,
+      round_count: roundCount,
+      is_sample: (row.is_sample ?? 0) === 1,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+  }
+
+  private computePublicIntakePhase(params: {
+    readonly status: ScreeningSessionStatus;
+    readonly followupCount: number;
+    readonly submittedAt: string | null;
+    readonly missingQuestionsCount: number;
+  }): PublicIntakePhase {
+    if (params.submittedAt !== null) {
+      return "submitted";
+    }
+    if (params.status === "mismatched" || params.status === "declined") {
+      return "polite_closed";
+    }
+    if (
+      params.status === "matched" ||
+      params.status === "handed_off" ||
+      params.followupCount >= 4 ||
+      (params.status === "borderline" && params.missingQuestionsCount === 0)
+    ) {
+      return "ready_to_submit";
+    }
+    return "collecting";
+  }
+
+  getPublicIntakeGuestLanding(
+    slug: string,
+    options?: { readonly preview?: boolean },
+  ): PublicIntakeGuestLandingView {
+    return this.runInTransaction(() => {
+      const link = this.requireActivePublicIntakeLinkBySlug(slug);
+      if (options?.preview !== true) {
+        this.db
+          .prepare(
+            "UPDATE public_intake_links SET views_count = views_count + 1 WHERE link_id = ?",
+          )
+          .run(link.link_id);
+      }
+
+      const host = this.requireActorRowById(link.host_actor_id);
+      const assistantBot =
+        (host.gatekeeper_bot_actor_id
+          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+
+      const hydratedLink = this.hydratePublicIntakeLinkRow(link);
+      const defaultQuickPrompts = Object.freeze([
+        "您好，我们有一个合作项目想先对一下需求范围、预算与排期",
+        "我们已明确项目预算与目标交付时间，想快速确认合作匹配度",
+        "想了解一下合作流程，并同步我们团队当前的业务诉求",
+      ]);
+      const quickPrompts =
+        hydratedLink.quick_prompts.length > 0
+          ? hydratedLink.quick_prompts
+          : defaultQuickPrompts;
+
+      let sourcePostSummary: string | null = null;
+      if (link.source_kind === "post" && link.source_post_id) {
+        const postRow = this.db
+          .prepare(
+            "SELECT title, body FROM social_posts WHERE post_id = ?",
+          )
+          .get(link.source_post_id) as
+          | { readonly title: string; readonly body: string }
+          | undefined;
+        if (postRow) {
+          sourcePostSummary = sliceByCodePoints(
+            this.sanitizeGuestFacingReplyBody(
+              `${postRow.title}：${postRow.body}`.replace(/\s+/g, " "),
+              link.reject_rules,
+              "",
+            ),
+            220,
+          );
+        }
+      }
+
+      return Object.freeze({
+        slug: link.slug,
+        status: link.status,
+        host: Object.freeze({
+          display_name: host.display_name,
+          handle: host.handle,
+          role_title: host.role_title || "主理人",
+          avatar_emoji: host.avatar_emoji,
+          avatar_hue: host.avatar_hue,
+        }),
+        assistant: Object.freeze({
+          display_name: assistantBot.display_name,
+          avatar_emoji: assistantBot.avatar_emoji,
+          avatar_hue: assistantBot.avatar_hue,
+        }),
+        public_title:
+          this.sanitizeGuestFacingReplyBody(
+            link.public_title,
+            link.reject_rules,
+            assistantBot.bot_reject_rules ?? "",
+          ) || `${host.display_name} 的 AI 商务接待台`,
+        public_welcome:
+          this.sanitizeGuestFacingReplyBody(
+            link.public_welcome,
+            link.reject_rules,
+            assistantBot.bot_reject_rules ?? "",
+          ) ||
+          `您好！我是 ${host.display_name} 的专属商务接洽顾问，先帮您对齐项目范围与档期，契合后第一时间直联主理人。`,
+        quick_prompts: quickPrompts,
+        service_menu: hydratedLink.service_menu,
+        sample_deliverable_preview: this.sanitizeGuestFacingReplyBody(
+          hydratedLink.sample_deliverable_preview,
+          link.reject_rules,
+          "",
+        ),
+        availability_label:
+          this.sanitizeGuestFacingReplyBody(
+            hydratedLink.availability_label,
+            link.reject_rules,
+            "",
+          ) || "本月开放合作档期预约",
+        response_sla_label:
+          this.sanitizeGuestFacingReplyBody(
+            hydratedLink.response_sla_label,
+            link.reject_rules,
+            "",
+          ) || "工作日 24 小时内主理人本人响应",
+        source_post_summary: sourcePostSummary,
+      });
+    });
+  }
+
+  startPublicIntakeGuestSession(params: {
+    readonly slug: string;
+    readonly guestDisplayName?: string;
+    readonly initialMessage?: string;
+  }): {
+    readonly response: PublicIntakeGuestTurnResponse;
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+  } {
+    const guestDisplayName = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.guestDisplayName ?? "").trim() ||
+        "外部访客",
+      80,
+    );
+    const initialMessage = redactSensitiveDiagnostics(
+      params.initialMessage ?? "",
+    ).trim();
+    if (initialMessage.length > 4000) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "initial_message must be at most 4000 characters.",
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
+      const host = this.requireActorRowById(link.host_actor_id);
+      const assistantBot =
+        (host.gatekeeper_bot_actor_id
+          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+
+      const nowIso = new Date().toISOString();
+      const intakeSessionId = `igk_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const guestToken = `gt_${randomBytes(24).toString("hex")}`;
+      const guestTokenSha256 = sha256HexUtf8(guestToken);
+
+      const safeWelcomeText = this.sanitizeGuestFacingReplyBody(
+        link.public_welcome.trim().length > 0
+          ? `${link.public_welcome.trim()}${
+              link.questions_to_ask.trim().length > 0
+                ? `\n\n为了高效为您对接，方便先简单聊聊：\n${link.questions_to_ask.trim()}`
+                : ""
+            }`
+          : `您好 ${guestDisplayName}！我是 ${host.display_name} 的商务助理。${
+              link.questions_to_ask.trim() ||
+              "方便先简单介绍下您的项目诉求、预算区间与期望交付时间吗？"
+            }`,
+        link.reject_rules,
+        assistantBot.bot_reject_rules ?? "",
+      );
+
+      const welcomeBubble: PublicIntakeBubbleMessage = Object.freeze({
+        message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+        sender_role: "assistant",
+        sender_name: assistantBot.display_name,
+        body: safeWelcomeText,
+        created_at: nowIso,
+      });
+
+      let messages: readonly PublicIntakeBubbleMessage[] = Object.freeze([
+        welcomeBubble,
+      ]);
+      let replyMessage: PublicIntakeBubbleMessage = welcomeBubble;
+      let status: ScreeningSessionStatus = "collecting";
+      let matchScore: number | null = null;
+      let applicantSummary = "";
+      let reasonSummary = "";
+      let qaHighlights: readonly string[] = Object.freeze([]);
+      let followupCount = 0;
+      let countedMatched = 0;
+      let countedShielded = 0;
+
+      const floorAug = this.resolveHostActiveMinPriceFloorAugment(host.actor_id);
+      const evalCriteriaSummary = [
+        link.criteria_summary,
+        floorAug.criteriaAugment,
+      ]
+        .filter(Boolean)
+        .join("；");
+      const evalRejectRules = [link.reject_rules, floorAug.rejectAugment]
+        .filter(Boolean)
+        .join("；");
+
+      if (initialMessage.length > 0) {
+        const guestBubble: PublicIntakeBubbleMessage = Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "guest",
+          sender_name: guestDisplayName,
+          body: initialMessage,
+          created_at: nowIso,
+        });
+
+        const memories = this.listOwnerPlaybookMemoriesForScreening(
+          host.actor_id,
+          assistantBot.actor_id,
+        );
+        const evaluated = evaluateScreeningTurnHeuristically({
+          sourceKind: link.source_kind,
+          title: link.public_title || `${host.display_name} 合作对接`,
+          hostDisplayName: host.display_name,
+          applicantDisplayName: guestDisplayName,
+          criteriaSummary: evalCriteriaSummary,
+          questionsToAsk: link.questions_to_ask,
+          rejectRules: evalRejectRules,
+          applicantMessages: [initialMessage],
+          memories,
+          hostBio: host.bio,
+          assistantBio: assistantBot.bio,
+          assistantSystemPrompt: assistantBot.system_prompt,
+          botRejectRules: assistantBot.bot_reject_rules ?? "",
+        });
+
+        status = evaluated.evalData.status;
+        matchScore = evaluated.evalData.score;
+        applicantSummary = evaluated.evalData.applicant_summary;
+        reasonSummary = evaluated.evalData.reason_summary;
+        qaHighlights = evaluated.evalData.highlights;
+        followupCount = 1;
+
+        const prelimScorecard = buildLeadQualificationScorecard({
+          criteriaSummary: evalCriteriaSummary,
+          questionsToAsk: link.questions_to_ask,
+          rejectRules: evalRejectRules,
+          conversationText: initialMessage,
+          evalStatus: status,
+          matchScore,
+          qaHighlights,
+          reasonSummary,
+        });
+        const prelimPhase = this.computePublicIntakePhase({
+          status,
+          followupCount,
+          submittedAt: null,
+          missingQuestionsCount: prelimScorecard.missing_questions.length,
+        });
+        const assistantBody = this.buildZeroLeakagePublicGuestReply({
+          status,
+          link,
+          host,
+          assistantBot,
+          guestDisplayName,
+          guestTurns: [initialMessage],
+          memories,
+          intakePhase: prelimPhase,
+        });
+
+        replyMessage = Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "assistant",
+          sender_name: assistantBot.display_name,
+          body: assistantBody,
+          created_at: nowIso,
+        });
+        messages = this.capPublicIntakeMessages([
+          welcomeBubble,
+          guestBubble,
+          replyMessage,
+        ]);
+
+        if (status === "matched") {
+          countedMatched = 1;
+        } else if (status === "mismatched") {
+          countedShielded = 1;
+        }
+      }
+
+      const scorecard = buildLeadQualificationScorecard({
+        criteriaSummary: evalCriteriaSummary,
+        questionsToAsk: link.questions_to_ask,
+        rejectRules: evalRejectRules,
+        conversationText: initialMessage,
+        evalStatus: status,
+        matchScore,
+        qaHighlights,
+        reasonSummary,
+      });
+
+      this.db
+        .prepare(
+          `UPDATE public_intake_links
+           SET sessions_count = sessions_count + 1,
+               matched_count = matched_count + ?,
+               shielded_count = shielded_count + ?,
+               updated_at = ?
+           WHERE link_id = ?`,
+        )
+        .run(countedMatched, countedShielded, nowIso, link.link_id);
+
+      this.db
+        .prepare(
+          `INSERT INTO public_intake_sessions (
+             intake_session_id, link_id, slug, host_actor_id, source_channel,
+             guest_token_sha256, guest_display_name, guest_org,
+             guest_contact_kind, guest_contact_value,
+             status, match_score, applicant_summary, reason_summary,
+             qa_highlights_json, scorecard_json, messages_json,
+             followup_count, counted_matched, counted_shielded,
+             submitted_at, host_action_status, linked_proposal_task_id, linked_thread_id,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'public_link', ?, ?, '', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'unread', NULL, NULL, ?, ?)`,
+        )
+        .run(
+          intakeSessionId,
+          link.link_id,
+          link.slug,
+          host.actor_id,
+          guestTokenSha256,
+          guestDisplayName,
+          status,
+          matchScore,
+          applicantSummary,
+          reasonSummary,
+          JSON.stringify(qaHighlights),
+          JSON.stringify(scorecard),
+          JSON.stringify(messages),
+          followupCount,
+          countedMatched,
+          countedShielded,
+          nowIso,
+          nowIso,
+        );
+
+      const intakePhase = this.computePublicIntakePhase({
+        status,
+        followupCount,
+        submittedAt: null,
+        missingQuestionsCount: scorecard.missing_questions.length,
+      });
+      const followupRemaining =
+        intakePhase === "polite_closed"
+          ? 0
+          : Math.max(0, 4 - followupCount);
+
+      return Object.freeze({
+        response: Object.freeze({
+          intake_session_id: intakeSessionId,
+          guest_token: guestToken,
+          messages,
+          reply_message: replyMessage,
+          intake_phase: intakePhase,
+          followup_remaining: followupRemaining,
+          submitted: false,
+        }),
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+      });
+    });
+  }
+
+  resumePublicIntakeGuestSession(params: {
+    readonly slug: string;
+    readonly sessionId: string;
+    readonly guestToken: string | undefined;
+  }): PublicIntakeGuestTurnResponse {
+    const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
+    const sessionRow = this.db
+      .prepare(
+        "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
+      )
+      .get(params.sessionId.trim(), link.link_id) as
+      | PublicIntakeSessionRow
+      | undefined;
+    if (!sessionRow) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Public intake session "${params.sessionId}" not found.`,
+      );
+    }
+    this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
+
+    const host = this.requireActorRowById(link.host_actor_id);
+    const assistantBot =
+      (host.gatekeeper_bot_actor_id
+        ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+        : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+
+    const floorAug = this.resolveHostActiveMinPriceFloorAugment(host.actor_id);
+    const scrubRejects = [link.reject_rules, floorAug.rejectAugment]
+      .filter(Boolean)
+      .join("；");
+
+    const rawMessages = safeJsonParse<PublicIntakeBubbleMessage[]>(
+      sessionRow.messages_json,
+      [],
+    ).filter(
+      (m): m is PublicIntakeBubbleMessage =>
+        Boolean(m) &&
+        typeof m === "object" &&
+        (m.sender_role === "guest" || m.sender_role === "assistant") &&
+        typeof m.body === "string",
+    );
+    const sanitizedMessages: PublicIntakeBubbleMessage[] = rawMessages.map((m) =>
+      m.sender_role === "assistant"
+        ? Object.freeze({
+            ...m,
+            body: this.sanitizeGuestFacingReplyBody(
+              m.body,
+              scrubRejects,
+              assistantBot.bot_reject_rules ?? "",
+            ),
+          })
+        : Object.freeze({ ...m }),
+    );
+    const lastAssistant = [...sanitizedMessages]
+      .reverse()
+      .find((m) => m.sender_role === "assistant");
+    const replyMessage: PublicIntakeBubbleMessage =
+      lastAssistant ??
+      Object.freeze({
+        message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+        sender_role: "assistant",
+        sender_name: assistantBot.display_name,
+        body: this.sanitizeGuestFacingReplyBody(
+          link.public_welcome ||
+            `您好！我是 ${host.display_name} 的专属商务接洽顾问，欢迎继续补充项目信息或留下联系方式。`,
+          scrubRejects,
+          assistantBot.bot_reject_rules ?? "",
+        ),
+        created_at: sessionRow.updated_at,
+      });
+
+    const publicScorecard = buildLeadQualificationScorecard({
+      criteriaSummary: "",
+      questionsToAsk: link.questions_to_ask,
+      rejectRules: "",
+      conversationText: sanitizedMessages
+        .filter((m) => m.sender_role === "guest")
+        .map((m) => m.body)
+        .join("\n"),
+      evalStatus: "collecting",
+      matchScore: null,
+      qaHighlights: [],
+      reasonSummary: "",
+    });
+    const submitted = sessionRow.submitted_at !== null;
+    const intakePhase = this.computePublicIntakePhase({
+      status: sessionRow.status,
+      followupCount: sessionRow.followup_count,
+      submittedAt: sessionRow.submitted_at,
+      missingQuestionsCount: publicScorecard.missing_questions.length,
+    });
+    const followupRemaining =
+      submitted || intakePhase === "polite_closed"
+        ? 0
+        : Math.max(0, 4 - sessionRow.followup_count);
+
+    const safeGuestName =
+      sessionRow.guest_display_name &&
+      sessionRow.guest_display_name !== "外部访客" &&
+      sessionRow.guest_display_name !== "微信/邮件导入客户"
+        ? sessionRow.guest_display_name
+        : undefined;
+    const safeGuestOrg =
+      sessionRow.guest_org && sessionRow.guest_org.trim().length > 0
+        ? sessionRow.guest_org.trim()
+        : undefined;
+
+    return Object.freeze({
+      intake_session_id: sessionRow.intake_session_id,
+      messages: Object.freeze(sanitizedMessages),
+      reply_message: replyMessage,
+      intake_phase: intakePhase,
+      followup_remaining: followupRemaining,
+      submitted,
+      ...(safeGuestName !== undefined ? { guest_display_name: safeGuestName } : {}),
+      ...(safeGuestOrg !== undefined ? { guest_org: safeGuestOrg } : {}),
+    });
+  }
+
+  sendPublicIntakeGuestMessage(params: {
+    readonly slug: string;
+    readonly sessionId: string;
+    readonly guestToken: string | undefined;
+    readonly body: string;
+    readonly clientMessageId?: string;
+  }): {
+    readonly response: PublicIntakeGuestTurnResponse;
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+  } {
+    const cleanBody = redactSensitiveDiagnostics(params.body ?? "").trim();
+    if (cleanBody.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Public intake message "body" must be a non-empty string.',
+      );
+    }
+    if (cleanBody.length > 4000) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Public intake message "body" must be at most 4000 characters.',
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
+      const sessionRow = this.db
+        .prepare(
+          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
+        )
+        .get(params.sessionId.trim(), link.link_id) as
+        | PublicIntakeSessionRow
+        | undefined;
+      if (!sessionRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Public intake session "${params.sessionId}" not found.`,
+        );
+      }
+
+      this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
+
+      const host = this.requireActorRowById(link.host_actor_id);
+      const assistantBot =
+        (host.gatekeeper_bot_actor_id
+          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+
+      const existingMessages = safeJsonParse<PublicIntakeBubbleMessage[]>(
+        sessionRow.messages_json,
+        [],
+      );
+      const nowIso = new Date().toISOString();
+      const floorAug = this.resolveHostActiveMinPriceFloorAugment(host.actor_id);
+      const evalCriteriaSummary = [
+        link.criteria_summary,
+        floorAug.criteriaAugment,
+      ]
+        .filter(Boolean)
+        .join("；");
+      const evalRejectRules = [link.reject_rules, floorAug.rejectAugment]
+        .filter(Boolean)
+        .join("；");
+
+      // Re-activation check: if guest previously hit `mismatched` (`polite_closed`) or already submitted
+      // (e.g., resumed from WeChat continuation link where contact was auto-extracted) AND sends a new
+      // substantive budget / timeline / scope adjustment, re-evaluate instead of deadlocking!
+      const hasSubstantiveReactivationSignal =
+        extractStructuredLeadBudget(cleanBody) !== null ||
+        (cleanBody.length >= 6 &&
+          /(?:预算|万|元|\$|usd|周|月|排期|上线|交付|调整|补充|更正|追加|升级|立项|需求)/iu.test(
+            cleanBody,
+          ));
+      const canReactivateClosedOrPastedSession =
+        hasSubstantiveReactivationSignal &&
+        (sessionRow.status === "mismatched" ||
+          (sessionRow.submitted_at !== null &&
+            sessionRow.source_channel === "pasted_inquiry"));
+
+      // If already submitted (via public_link form) or polite_closed (`mismatched`) without re-activation signal,
+      // reply politely while persisting at most bounded guest messages
+      if (
+        (sessionRow.submitted_at !== null || sessionRow.status === "mismatched") &&
+        !canReactivateClosedOrPastedSession
+      ) {
+        const closingText =
+          sessionRow.submitted_at !== null
+            ? `已收到您提交的联络信息，${host.display_name} 查看后会第一时间与您联系！`
+            : `再次感谢您的沟通与关注，祝您项目推进顺利！`;
+        const guestBubbleAfterClose: PublicIntakeBubbleMessage = Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "guest",
+          sender_name: sessionRow.guest_display_name || "外部访客",
+          body: cleanBody,
+          created_at: nowIso,
+        });
+        const closingBubble: PublicIntakeBubbleMessage = Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "assistant",
+          sender_name: assistantBot.display_name,
+          body: closingText,
+          created_at: nowIso,
+        });
+        const capped =
+          existingMessages.length < 16
+            ? this.capPublicIntakeMessages([
+                ...existingMessages,
+                guestBubbleAfterClose,
+                closingBubble,
+              ])
+            : this.capPublicIntakeMessages([...existingMessages, closingBubble]);
+        this.db
+          .prepare(
+            "UPDATE public_intake_sessions SET messages_json = ?, updated_at = ? WHERE intake_session_id = ?",
+          )
+          .run(JSON.stringify(capped), nowIso, sessionRow.intake_session_id);
+        const phase: PublicIntakePhase =
+          sessionRow.submitted_at !== null ? "submitted" : "polite_closed";
+        return Object.freeze({
+          response: Object.freeze({
+            intake_session_id: sessionRow.intake_session_id,
+            messages: capped,
+            reply_message: closingBubble,
+            intake_phase: phase,
+            followup_remaining: 0,
+            submitted: sessionRow.submitted_at !== null,
+          }),
+          hostActorId: host.actor_id,
+          hostHandle: host.handle,
+        });
+      }
+
+      // Note: Even when `sessionRow.followup_count >= 4`, we NEVER drop the guest's supplementary message!
+      // We persist the message, re-evaluate status & scorecard so the guest's 4th-question answer is captured,
+      // and keep `followup_remaining = 0` (`ready_to_submit` or `polite_closed`).
+      if (existingMessages.filter((m) => m.sender_role === "guest").length >= 10) {
+        const capBubble: PublicIntakeBubbleMessage = Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "assistant",
+          sender_name: assistantBot.display_name,
+          body: `核心情况已为您完整记录，请直接在下方填写联系方式提交给 ${host.display_name} 即可。`,
+          created_at: nowIso,
+        });
+        return Object.freeze({
+          response: Object.freeze({
+            intake_session_id: sessionRow.intake_session_id,
+            messages: existingMessages,
+            reply_message: capBubble,
+            intake_phase: "ready_to_submit",
+            followup_remaining: 0,
+            submitted: false,
+          }),
+          hostActorId: host.actor_id,
+          hostHandle: host.handle,
+        });
+      }
+
+      const guestBubble: PublicIntakeBubbleMessage = Object.freeze({
+        message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+        sender_role: "guest",
+        sender_name: sessionRow.guest_display_name || "外部访客",
+        body: cleanBody,
+        created_at: nowIso,
+      });
+
+      const guestTurns = [
+        ...existingMessages
+          .filter((m) => m.sender_role === "guest")
+          .map((m) => m.body),
+        cleanBody,
+      ];
+
+      const memories = this.listOwnerPlaybookMemoriesForScreening(
+        host.actor_id,
+        assistantBot.actor_id,
+      );
+      const evaluated = evaluateScreeningTurnHeuristically({
+        sourceKind: link.source_kind,
+        title: link.public_title || `${host.display_name} 合作对接`,
+        hostDisplayName: host.display_name,
+        applicantDisplayName: sessionRow.guest_display_name || "外部访客",
+        criteriaSummary: evalCriteriaSummary,
+        questionsToAsk: link.questions_to_ask,
+        rejectRules: evalRejectRules,
+        applicantMessages: guestTurns,
+        memories,
+        hostBio: host.bio,
+        assistantBio: assistantBot.bio,
+        assistantSystemPrompt: assistantBot.system_prompt,
+        botRejectRules: assistantBot.bot_reject_rules ?? "",
+      });
+
+      const nextFollowupCount = sessionRow.followup_count + 1;
+      let nextStatus: ScreeningSessionStatus = evaluated.evalData.status;
+      let nextReason = evaluated.evalData.reason_summary;
+      if (nextFollowupCount >= 4 && nextStatus === "collecting") {
+        nextStatus = "borderline";
+        nextReason =
+          nextReason ||
+          "已完成 4 轮自动信息核对，转入人工复核确认阶段。";
+      }
+      const nextScore = evaluated.evalData.score;
+      const nextApplicantSummary =
+        evaluated.evalData.applicant_summary || sessionRow.applicant_summary;
+      const nextHighlights =
+        evaluated.evalData.highlights.length > 0
+          ? evaluated.evalData.highlights
+          : safeJsonParse<string[]>(sessionRow.qa_highlights_json, []);
+
+      const nextScorecard = buildLeadQualificationScorecard({
+        criteriaSummary: evalCriteriaSummary,
+        questionsToAsk: link.questions_to_ask,
+        rejectRules: evalRejectRules,
+        conversationText: guestTurns.join("\n"),
+        evalStatus: nextStatus,
+        matchScore: nextScore,
+        qaHighlights: nextHighlights,
+        reasonSummary: nextReason,
+      });
+
+      const effectiveSubmittedAt =
+        sessionRow.source_channel === "pasted_inquiry"
+          ? null
+          : sessionRow.submitted_at;
+
+      const intakePhase = this.computePublicIntakePhase({
+        status: nextStatus,
+        followupCount: nextFollowupCount,
+        submittedAt: effectiveSubmittedAt,
+        missingQuestionsCount: nextScorecard.missing_questions.length,
+      });
+
+      const assistantBody = this.buildZeroLeakagePublicGuestReply({
+        status: nextStatus,
+        link,
+        host,
+        assistantBot,
+        guestDisplayName: sessionRow.guest_display_name || "外部访客",
+        guestTurns,
+        memories,
+        intakePhase,
+      });
+
+      const replyBubble: PublicIntakeBubbleMessage = Object.freeze({
+        message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+        sender_role: "assistant",
+        sender_name: assistantBot.display_name,
+        body: assistantBody,
+        created_at: nowIso,
+      });
+
+      const updatedMessages = this.capPublicIntakeMessages([
+        ...existingMessages,
+        guestBubble,
+        replyBubble,
+      ]);
+
+      const prevCountedMatched = sessionRow.counted_matched ?? 0;
+      const prevCountedShielded = sessionRow.counted_shielded ?? 0;
+      const deltaMatched =
+        nextStatus === "matched" && prevCountedMatched === 0 ? 1 : 0;
+      const deltaShielded =
+        nextStatus === "mismatched" && prevCountedShielded === 0 ? 1 : 0;
+
+      if (deltaMatched > 0 || deltaShielded > 0) {
+        this.db
+          .prepare(
+            `UPDATE public_intake_links
+             SET matched_count = matched_count + ?,
+                 shielded_count = shielded_count + ?,
+                 updated_at = ?
+             WHERE link_id = ?`,
+          )
+          .run(deltaMatched, deltaShielded, nowIso, link.link_id);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE public_intake_sessions
+           SET status = ?,
+               match_score = ?,
+               applicant_summary = ?,
+               reason_summary = ?,
+               qa_highlights_json = ?,
+               scorecard_json = ?,
+               messages_json = ?,
+               followup_count = ?,
+               round_count = COALESCE(round_count, 0) + 1,
+               counted_matched = ?,
+               counted_shielded = ?,
+               updated_at = ?
+           WHERE intake_session_id = ?`,
+        )
+        .run(
+          nextStatus,
+          nextScore,
+          nextApplicantSummary,
+          nextReason,
+          JSON.stringify(nextHighlights),
+          JSON.stringify(nextScorecard),
+          JSON.stringify(updatedMessages),
+          nextFollowupCount,
+          prevCountedMatched + deltaMatched,
+          prevCountedShielded + deltaShielded,
+          nowIso,
+          sessionRow.intake_session_id,
+        );
+
+      const followupRemaining =
+        intakePhase === "polite_closed"
+          ? 0
+          : Math.max(0, 4 - nextFollowupCount);
+
+      return Object.freeze({
+        response: Object.freeze({
+          intake_session_id: sessionRow.intake_session_id,
+          messages: updatedMessages,
+          reply_message: replyBubble,
+          intake_phase: intakePhase,
+          followup_remaining: followupRemaining,
+          submitted: false,
+        }),
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+      });
+    });
+  }
+
+  submitPublicIntakeGuestContact(params: {
+    readonly slug: string;
+    readonly sessionId: string;
+    readonly guestToken: string | undefined;
+    readonly input: PublicIntakeGuestSubmitInput;
+  }): {
+    readonly response: PublicIntakeGuestSubmitResponse;
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+  } {
+    const guestDisplayName = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.guest_display_name ?? "").trim(),
+      80,
+    );
+    if (guestDisplayName.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Submitting contact requires a non-empty "guest_display_name".',
+      );
+    }
+    const contactKind = params.input.contact_kind;
+    if (
+      contactKind !== "wechat" &&
+      contactKind !== "email" &&
+      contactKind !== "phone"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "contact_kind": expected "wechat", "email", or "phone".',
+      );
+    }
+    const contactValue = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.contact_value ?? "").trim(),
+      160,
+    );
+    if (contactValue.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Submitting contact requires a non-empty "contact_value".',
+      );
+    }
+    if (
+      contactKind === "email" &&
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactValue)
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "请填写格式正确的联系邮箱地址。",
+      );
+    }
+    if (
+      contactKind === "phone" &&
+      contactValue.replace(/\D/g, "").length < 6
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "请填写有效的联系电话号码。",
+      );
+    }
+    const guestOrg = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.guest_org ?? "").trim(),
+      120,
+    );
+    const finalNote = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.final_note ?? "").trim(),
+      1200,
+    );
+    const intakeTrack: PublicIntakeTrack =
+      params.input.intake_track === "vip_fast_track" ||
+      params.input.intake_track === "paid_discovery"
+        ? params.input.intake_track
+        : "consultative";
+    const preferredContactWindow = sliceByCodePoints(
+      redactSensitiveDiagnostics(
+        params.input.preferred_contact_window ?? "",
+      ).trim(),
+      120,
+    );
+    const budgetStatusNote = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.budget_status_note ?? "").trim(),
+      160,
+    );
+    const allowPeerOverflowReferral =
+      params.input.allow_peer_overflow_referral === true ? 1 : 0;
+
+    return this.runInTransaction(() => {
+      const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
+      const sessionRow = this.db
+        .prepare(
+          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
+        )
+        .get(params.sessionId.trim(), link.link_id) as
+        | PublicIntakeSessionRow
+        | undefined;
+      if (!sessionRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Public intake session "${params.sessionId}" not found.`,
+        );
+      }
+
+      this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
+
+      const host = this.requireActorRowById(link.host_actor_id);
+      const assistantBot =
+        (host.gatekeeper_bot_actor_id
+          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+      const nowIso = new Date().toISOString();
+
+      let messages = safeJsonParse<PublicIntakeBubbleMessage[]>(
+        sessionRow.messages_json,
+        [],
+      );
+      const submissionSummaryParts: string[] = [];
+      if (finalNote.length > 0) {
+        submissionSummaryParts.push(finalNote);
+      }
+      if (budgetStatusNote.length > 0) {
+        submissionSummaryParts.push(`预算状态：${budgetStatusNote}`);
+      }
+      if (preferredContactWindow.length > 0) {
+        submissionSummaryParts.push(`期望沟通时段：${preferredContactWindow}`);
+      }
+      if (submissionSummaryParts.length > 0) {
+        const noteBubble: PublicIntakeBubbleMessage = Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "guest",
+          sender_name: guestDisplayName,
+          body: submissionSummaryParts.join(" · "),
+          created_at: nowIso,
+        });
+        messages = [...this.capPublicIntakeMessages([...messages, noteBubble])];
+      }
+
+      const guestTextLines = messages
+        .filter((m) => m.sender_role === "guest")
+        .map((m) => m.body);
+      if (guestOrg.length > 0) {
+        guestTextLines.push(`我是 ${guestOrg} 的 ${guestDisplayName}`);
+      }
+      const contactLabelZh =
+        contactKind === "email"
+          ? "邮箱"
+          : contactKind === "phone"
+            ? "电话"
+            : "微信";
+      guestTextLines.push(`${contactLabelZh}：${contactValue}`);
+
+      const floorAug = this.resolveHostActiveMinPriceFloorAugment(host.actor_id);
+      const evalCriteriaSummary = [
+        link.criteria_summary,
+        floorAug.criteriaAugment,
+      ]
+        .filter(Boolean)
+        .join("；");
+      const evalRejectRules = [link.reject_rules, floorAug.rejectAugment]
+        .filter(Boolean)
+        .join("；");
+
+      const memories = this.listOwnerPlaybookMemoriesForScreening(
+        host.actor_id,
+        assistantBot.actor_id,
+      );
+      const reEvaluated = evaluateScreeningTurnHeuristically({
+        sourceKind: link.source_kind,
+        title: link.public_title || `${host.display_name} 合作对接`,
+        hostDisplayName: host.display_name,
+        applicantDisplayName: guestDisplayName,
+        criteriaSummary: evalCriteriaSummary,
+        questionsToAsk: link.questions_to_ask,
+        rejectRules: evalRejectRules,
+        applicantMessages: guestTextLines,
+        memories,
+        hostBio: host.bio,
+        assistantBio: assistantBot.bio,
+        assistantSystemPrompt: assistantBot.system_prompt,
+        botRejectRules: assistantBot.bot_reject_rules ?? "",
+      });
+
+      let nextStatus: ScreeningSessionStatus = reEvaluated.evalData.status;
+      if (nextStatus === "collecting") {
+        // Guest submitted direct contact (e.g. VIP fast-track) -> promote to `borderline` so it surfaces in host's actionable review queue!
+        nextStatus = "borderline";
+      }
+      const nextScore = reEvaluated.evalData.score;
+      const nextApplicantSummary =
+        reEvaluated.evalData.applicant_summary ||
+        sessionRow.applicant_summary ||
+        guestTextLines[0] ||
+        `${guestDisplayName} 合作接洽`;
+      const nextReasonSummary =
+        reEvaluated.evalData.reason_summary ||
+        sessionRow.reason_summary ||
+        (intakeTrack === "vip_fast_track"
+          ? "访客通过 VIP 绿色直通道提交立项诉求与直联方式，待主理人优先对接。"
+          : "访客已提交联系方式与项目背景，待主理人对接。");
+      const nextHighlights =
+        reEvaluated.evalData.highlights.length > 0
+          ? reEvaluated.evalData.highlights
+          : safeJsonParse<string[]>(sessionRow.qa_highlights_json, []);
+
+      const updatedScorecard = buildLeadQualificationScorecard({
+        criteriaSummary: evalCriteriaSummary,
+        questionsToAsk: link.questions_to_ask,
+        rejectRules: evalRejectRules,
+        conversationText: guestTextLines.join("\n"),
+        evalStatus: nextStatus,
+        matchScore: nextScore,
+        qaHighlights: nextHighlights,
+        reasonSummary: nextReasonSummary,
+      });
+
+      const prevCountedMatched = sessionRow.counted_matched ?? 0;
+      const prevCountedShielded = sessionRow.counted_shielded ?? 0;
+      const deltaMatched =
+        nextStatus === "matched" && prevCountedMatched === 0 ? 1 : 0;
+      const deltaShielded =
+        nextStatus === "mismatched" && prevCountedShielded === 0 ? 1 : 0;
+      if (deltaMatched > 0 || deltaShielded > 0) {
+        this.db
+          .prepare(
+            `UPDATE public_intake_links
+             SET matched_count = matched_count + ?,
+                 shielded_count = shielded_count + ?,
+                 updated_at = ?
+             WHERE link_id = ?`,
+          )
+          .run(deltaMatched, deltaShielded, nowIso, link.link_id);
+      }
+
+      const submittedAt = sessionRow.submitted_at ?? nowIso;
+      this.db
+        .prepare(
+          `UPDATE public_intake_sessions
+           SET guest_display_name = ?,
+               guest_org = ?,
+               guest_contact_kind = ?,
+               guest_contact_value = ?,
+               status = ?,
+               match_score = ?,
+               applicant_summary = ?,
+               reason_summary = ?,
+               qa_highlights_json = ?,
+               messages_json = ?,
+               scorecard_json = ?,
+               counted_matched = ?,
+               counted_shielded = ?,
+               intake_track = ?,
+               preferred_contact_window = ?,
+               budget_status_note = ?,
+               allow_peer_overflow_referral = MAX(COALESCE(allow_peer_overflow_referral, 0), ?),
+               submitted_at = ?,
+               updated_at = ?
+           WHERE intake_session_id = ?`,
+        )
+        .run(
+          guestDisplayName,
+          guestOrg,
+          contactKind,
+          contactValue,
+          nextStatus,
+          nextScore,
+          nextApplicantSummary,
+          nextReasonSummary,
+          JSON.stringify(nextHighlights),
+          JSON.stringify(messages),
+          JSON.stringify(updatedScorecard),
+          prevCountedMatched + deltaMatched,
+          prevCountedShielded + deltaShielded,
+          intakeTrack,
+          preferredContactWindow,
+          budgetStatusNote,
+          allowPeerOverflowReferral,
+          submittedAt,
+          nowIso,
+          sessionRow.intake_session_id,
+        );
+
+      const buyerBrief = this.buildPublicIntakeBuyerBrief({
+        link,
+        host,
+        guestTurns: messages
+          .filter((m) => m.sender_role === "guest")
+          .map((m) => m.body),
+        scorecard: updatedScorecard,
+        budgetStatusNote,
+        preferredContactWindow,
+      });
+      const readyAcceptance =
+        this.resolveReadyAcceptanceForIntakeSession(sessionRow);
+
+      return Object.freeze({
+        response: Object.freeze({
+          submitted: true as const,
+          receipt_id: `rcpt_${sessionRow.intake_session_id.replace(/^igk_/, "")}`,
+          intake_session_id: sessionRow.intake_session_id,
+          host_display_name: host.display_name,
+          plg_referral_slug: link.slug,
+          buyer_brief: buyerBrief,
+          ready_acceptance_path: readyAcceptance.ready_acceptance_path,
+          ready_proposal_revision: readyAcceptance.ready_proposal_revision,
+        }),
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+      });
+    });
+  }
+
+  getPublicIntakeGuestReceipt(params: {
+    readonly slug: string;
+    readonly sessionId: string;
+    readonly guestToken: string | undefined;
+  }): PublicIntakeGuestReceiptPollView {
+    const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
+    const sessionRow = this.db
+      .prepare(
+        "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
+      )
+      .get(params.sessionId.trim(), link.link_id) as
+      | PublicIntakeSessionRow
+      | undefined;
+    if (!sessionRow) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Public intake session "${params.sessionId}" not found.`,
+      );
+    }
+    this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
+
+    const host = this.requireActorRowById(link.host_actor_id);
+    const hydrated = this.hydratePublicIntakeOwnerSessionRow(sessionRow);
+    const guestTurns = hydrated.messages
+      .filter((m) => m.sender_role === "guest")
+      .map((m) => m.body);
+    const buyerBrief = this.buildPublicIntakeBuyerBrief({
+      link,
+      host,
+      guestTurns,
+      scorecard: hydrated.scorecard,
+      budgetStatusNote: sessionRow.budget_status_note ?? "",
+      preferredContactWindow: sessionRow.preferred_contact_window ?? "",
+    });
+    const readyAcceptance =
+      this.resolveReadyAcceptanceForIntakeSession(sessionRow);
+    const submitted = sessionRow.submitted_at !== null;
+
+    return Object.freeze({
+      intake_session_id: sessionRow.intake_session_id,
+      submitted,
+      receipt_id: submitted
+        ? `rcpt_${sessionRow.intake_session_id.replace(/^igk_/, "")}`
+        : null,
+      host_display_name: host.display_name,
+      buyer_brief: buyerBrief,
+      ready_acceptance_path: readyAcceptance.ready_acceptance_path,
+      ready_proposal_revision: readyAcceptance.ready_proposal_revision,
+    });
+  }
+
+  getIntakeLinksOverview(hostActorId: string): IntakeLinksOverviewResponse {
+    this.requireActorRowById(hostActorId);
+    const linkRows = this.db
+      .prepare(
+        `SELECT * FROM public_intake_links
+         WHERE host_actor_id = ?
+         ORDER BY CASE WHEN status = 'active' THEN 0 WHEN status = 'paused' THEN 1 ELSE 2 END,
+                  updated_at DESC`,
+      )
+      .all(hostActorId) as unknown as PublicIntakeLinkRow[];
+
+    const linkLookup = new Map<string, PublicIntakeLinkRow>();
+    for (const lr of linkRows) {
+      linkLookup.set(lr.link_id, lr);
+    }
+    const links = linkRows.map((lr) => this.hydratePublicIntakeLinkRow(lr));
+    const activeLink = links.find((l) => l.status === "active") ?? null;
+
+    // Apply the inbox's follow-up priority before capping the hydrated list.
+    const sessionRows = this.db
+      .prepare(
+        `SELECT * FROM public_intake_sessions
+         WHERE host_actor_id = ?
+         ORDER BY CASE
+           WHEN host_action_status = 'archived' THEN 3
+           WHEN is_sample = 1 OR host_action_status = 'proposal_drafted'
+             OR COALESCE(linked_proposal_task_id, '') <> ''
+             OR status NOT IN ('matched', 'borderline', 'collecting', 'pending_host_confirm') THEN 2
+           WHEN status = 'collecting' THEN 1
+           ELSE 0
+         END, updated_at DESC, intake_session_id
+         LIMIT 200`,
+      )
+      .all(hostActorId) as unknown as PublicIntakeSessionRow[];
+    const sessions = sessionRows.map((sr) =>
+      this.hydratePublicIntakeOwnerSessionRow(sr, linkLookup),
+    );
+    const counts = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total_sessions,
+           COUNT(*) FILTER (WHERE status IN ('mismatched', 'declined')) AS shielded_mismatched_count,
+           COUNT(*) FILTER (WHERE status IN ('matched', 'handed_off')) AS high_intent_matched_count,
+           COUNT(*) FILTER (WHERE status = 'borderline') AS borderline_count,
+           COUNT(*) FILTER (WHERE submitted_at IS NOT NULL OR TRIM(guest_contact_value) <> '')
+             AS submitted_contact_count,
+           COUNT(*) FILTER (WHERE linked_proposal_task_id IS NOT NULL OR host_action_status = 'proposal_drafted')
+             AS proposals_drafted_count
+         FROM public_intake_sessions
+         WHERE host_actor_id = ? AND is_sample = 0`,
+      )
+      .get(hostActorId) as Omit<PublicIntakeFunnelMetricsView, "total_views" | "estimated_saved_minutes">;
+    const totalViews = linkRows.reduce((acc, l) => acc + l.views_count, 0);
+    const estimatedSavedMinutes =
+      counts.shielded_mismatched_count * 12 +
+      counts.high_intent_matched_count * 15 +
+      counts.proposals_drafted_count * 25;
+
+    return Object.freeze({
+      active_link: activeLink,
+      links: Object.freeze(links),
+      funnel: Object.freeze({
+        total_views: totalViews,
+        ...counts,
+        estimated_saved_minutes: estimatedSavedMinutes,
+      }),
+      sessions: Object.freeze(sessions),
+    });
+  }
+
+  private syncHostGatekeeperFromIntakeLink(params: {
+    readonly hostActorId: string;
+    readonly publicWelcome?: string;
+    readonly criteriaSummary?: string;
+    readonly questionsToAsk?: string;
+    readonly rejectRules?: string;
+    readonly status: PublicIntakeLinkStatus;
+  }): void {
+    const host = this.requireActorRowById(params.hostActorId);
+    if (host.kind !== "human") {
+      return;
+    }
+    // Security invariant: NEVER copy private `reject_rules` or private numeric thresholds
+    // into public `gatekeeper.rules` (which is visible on public ActorView profiles)!
+    const welcomeTip =
+      (params.questionsToAsk ?? "").trim() ||
+      (params.publicWelcome ?? "").trim() ||
+      (host.gatekeeper_welcome_tip ?? "").trim();
+
+    this.updateMyProfile(params.hostActorId, {
+      gatekeeper: {
+        enabled: params.status === "active",
+        ...(welcomeTip.length > 0 ? { welcome_tip: welcomeTip } : {}),
+      },
+    });
+  }
+
+  upsertIntakeLink(
+    hostActorId: string,
+    input?: UpsertIntakeLinkInput,
+  ): {
+    readonly link: PublicIntakeLinkView;
+    readonly public_path: string;
+  } {
+    const host = this.requireActorRowById(hostActorId);
+    const sourceKind: "profile" | "post" =
+      input?.source_kind === "post" ? "post" : "profile";
+    const sourcePostId =
+      sourceKind === "post" && input?.source_post_id
+        ? input.source_post_id.trim() || null
+        : null;
+
+    if (sourceKind === "post" && sourcePostId !== null) {
+      const postRow = this.db
+        .prepare("SELECT author_actor_id FROM social_posts WHERE post_id = ?")
+        .get(sourcePostId) as { readonly author_actor_id: string } | undefined;
+      if (!postRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Post "${sourcePostId}" not found.`,
+        );
+      }
+      if (postRow.author_actor_id !== hostActorId) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          "只能为自己发布的需求帖创建免登录门神链接。",
+        );
+      }
+    }
+
+    const status: PublicIntakeLinkStatus =
+      input?.status ?? "active";
+    if (status !== "active" && status !== "paused" && status !== "revoked") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid intake link status "${String(status)}": expected active, paused, or revoked.`,
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const existing = (
+        sourceKind === "post" && sourcePostId !== null
+          ? this.db
+              .prepare(
+                `SELECT * FROM public_intake_links
+                 WHERE host_actor_id = ? AND source_kind = 'post' AND source_post_id = ?
+                 ORDER BY updated_at DESC LIMIT 1`,
+              )
+              .get(hostActorId, sourcePostId)
+          : this.db
+              .prepare(
+                `SELECT * FROM public_intake_links
+                 WHERE host_actor_id = ? AND source_kind = 'profile'
+                 ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`,
+              )
+              .get(hostActorId)
+      ) as PublicIntakeLinkRow | undefined;
+
+      if (status === "active" && (!existing || existing.status !== "active")) {
+        this.assertDealOsActiveIntakeLinksWithinCap(
+          hostActorId,
+          existing?.link_id ?? null,
+        );
+      }
+
+      let targetSlug: string;
+      if (input?.slug !== undefined && input.slug.trim().length > 0) {
+        targetSlug = this.normalizeAndValidateIntakeSlug(input.slug);
+        const slugOwner = this.db
+          .prepare("SELECT link_id FROM public_intake_links WHERE slug = ?")
+          .get(targetSlug) as { readonly link_id: string } | undefined;
+        if (slugOwner && slugOwner.link_id !== existing?.link_id) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.POLICY_VIOLATION,
+            409,
+            `门神外链标识 "${targetSlug}" 已被占用，请更换其他后缀。`,
+          );
+        }
+      } else if (existing) {
+        targetSlug = existing.slug;
+      } else {
+        targetSlug = this.generateUniqueIntakeSlug(host.handle);
+      }
+
+      const assistantBot =
+        (host.gatekeeper_bot_actor_id
+          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+
+      const publicTitle = sliceByCodePoints(
+        input?.public_title !== undefined
+          ? redactSensitiveDiagnostics(input.public_title).trim()
+          : existing?.public_title ||
+              `${host.display_name} 的合作对接接待台`,
+        120,
+      );
+      const publicWelcome = sliceByCodePoints(
+        input?.public_welcome !== undefined
+          ? redactSensitiveDiagnostics(input.public_welcome).trim()
+          : existing?.public_welcome ||
+              `您好！我是 ${host.display_name} 的 AI 商务助理，先花 1 分钟帮您对齐核心诉求与排期，契合后第一时间转交本人直接沟通。`,
+        600,
+      );
+      const criteriaSummary = sliceByCodePoints(
+        input?.criteria_summary !== undefined
+          ? redactSensitiveDiagnostics(input.criteria_summary).trim()
+          : existing?.criteria_summary ??
+              (host.gatekeeper_rules ?? "").trim() ??
+              host.bio,
+        600,
+      );
+      const questionsToAsk = sliceByCodePoints(
+        input?.questions_to_ask !== undefined
+          ? redactSensitiveDiagnostics(input.questions_to_ask).trim()
+          : existing?.questions_to_ask ||
+              (host.gatekeeper_welcome_tip ?? "").trim() ||
+              (assistantBot.bot_ask_questions ?? "").trim() ||
+              "1. 请简述您的项目背景与核心诉求？\n2. 您的目标预算范围与期望交付周期是？",
+        600,
+      );
+      const rejectRules = sliceByCodePoints(
+        input?.reject_rules !== undefined
+          ? redactSensitiveDiagnostics(input.reject_rules).trim()
+          : existing?.reject_rules ??
+              (assistantBot.bot_reject_rules ?? "").trim(),
+        600,
+      );
+      const serviceMenu =
+        input?.service_menu !== undefined
+          ? this.normalizePublicIntakeServiceMenu(
+              input.service_menu,
+              rejectRules,
+            )
+          : this.normalizePublicIntakeServiceMenu(
+              safeJsonParse<unknown[]>(existing?.service_menu_json, []),
+              rejectRules,
+            );
+      const sampleDeliverablePreview = sliceByCodePoints(
+        input?.sample_deliverable_preview !== undefined
+          ? redactSensitiveDiagnostics(input.sample_deliverable_preview).trim()
+          : existing?.sample_deliverable_preview ?? "",
+        3000,
+      );
+      const availabilityLabel = sliceByCodePoints(
+        input?.availability_label !== undefined
+          ? redactSensitiveDiagnostics(input.availability_label).trim()
+          : existing?.availability_label ?? "",
+        120,
+      );
+      const responseSlaLabel = sliceByCodePoints(
+        input?.response_sla_label !== undefined
+          ? redactSensitiveDiagnostics(input.response_sla_label).trim()
+          : existing?.response_sla_label ?? "",
+        120,
+      );
+      const quickPrompts =
+        input?.quick_prompts !== undefined
+          ? this.normalizePublicIntakeQuickPrompts(
+              input.quick_prompts,
+              rejectRules,
+            )
+          : this.normalizePublicIntakeQuickPrompts(
+              safeJsonParse<unknown[]>(existing?.quick_prompts_json, []),
+              rejectRules,
+            );
+      const referredBySlug =
+        input?.referred_by_slug !== undefined
+          ? input.referred_by_slug && input.referred_by_slug.trim().length > 0
+            ? sliceByCodePoints(input.referred_by_slug.trim().toLowerCase(), 64)
+            : null
+          : existing?.referred_by_slug ?? null;
+
+      const nowIso = new Date().toISOString();
+      let linkId: string;
+      if (existing) {
+        linkId = existing.link_id;
+        this.db
+          .prepare(
+            `UPDATE public_intake_links
+             SET slug = ?,
+                 public_title = ?,
+                 public_welcome = ?,
+                 criteria_summary = ?,
+                 questions_to_ask = ?,
+                 reject_rules = ?,
+                 service_menu_json = ?,
+                 sample_deliverable_preview = ?,
+                 availability_label = ?,
+                 response_sla_label = ?,
+                 quick_prompts_json = ?,
+                 referred_by_slug = ?,
+                 status = ?,
+                 updated_at = ?
+             WHERE link_id = ?`,
+          )
+          .run(
+            targetSlug,
+            publicTitle,
+            publicWelcome,
+            criteriaSummary,
+            questionsToAsk,
+            rejectRules,
+            JSON.stringify(serviceMenu),
+            sampleDeliverablePreview,
+            availabilityLabel,
+            responseSlaLabel,
+            JSON.stringify(quickPrompts),
+            referredBySlug,
+            status,
+            nowIso,
+            linkId,
+          );
+      } else {
+        linkId = `ilk_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+        this.db
+          .prepare(
+            `INSERT INTO public_intake_links (
+               link_id, slug, host_actor_id, source_kind, source_post_id,
+               public_title, public_welcome, criteria_summary, questions_to_ask, reject_rules,
+               service_menu_json, sample_deliverable_preview, availability_label, response_sla_label,
+               quick_prompts_json, referred_by_slug,
+               status, views_count, sessions_count, matched_count, shielded_count,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
+          )
+          .run(
+            linkId,
+            targetSlug,
+            hostActorId,
+            sourceKind,
+            sourcePostId,
+            publicTitle,
+            publicWelcome,
+            criteriaSummary,
+            questionsToAsk,
+            rejectRules,
+            JSON.stringify(serviceMenu),
+            sampleDeliverablePreview,
+            availabilityLabel,
+            responseSlaLabel,
+            JSON.stringify(quickPrompts),
+            referredBySlug,
+            status,
+            nowIso,
+            nowIso,
+          );
+      }
+
+      if (
+        sourceKind === "profile" &&
+        (input?.criteria_summary !== undefined ||
+          input?.questions_to_ask !== undefined ||
+          input?.reject_rules !== undefined ||
+          input?.public_welcome !== undefined ||
+          !existing)
+      ) {
+        this.syncHostGatekeeperFromIntakeLink({
+          hostActorId,
+          publicWelcome,
+          criteriaSummary,
+          questionsToAsk,
+          rejectRules,
+          status,
+        });
+      }
+
+      const savedRow = this.db
+        .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
+        .get(linkId) as unknown as PublicIntakeLinkRow;
+      const view = this.hydratePublicIntakeLinkRow(savedRow);
+      return Object.freeze({
+        link: view,
+        public_path: view.public_path,
+      });
+    });
+  }
+
+  updateIntakeLink(
+    hostActorId: string,
+    linkId: string,
+    patch: {
+      readonly public_title?: string;
+      readonly public_welcome?: string;
+      readonly criteria_summary?: string;
+      readonly questions_to_ask?: string;
+      readonly reject_rules?: string;
+      readonly service_menu?: readonly PublicIntakeServiceMenuItem[];
+      readonly sample_deliverable_preview?: string;
+      readonly availability_label?: string;
+      readonly response_sla_label?: string;
+      readonly quick_prompts?: readonly string[];
+      readonly status?: PublicIntakeLinkStatus;
+      readonly reset_slug?: boolean;
+    },
+  ): { readonly link: PublicIntakeLinkView } {
+    const host = this.requireActorRowById(hostActorId);
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
+        .get(linkId.trim()) as PublicIntakeLinkRow | undefined;
+      if (!existing) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Intake link "${linkId}" not found.`,
+        );
+      }
+      if (existing.host_actor_id !== hostActorId) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          "无权修改他人的门神接待外链。",
+        );
+      }
+
+      const nextStatus = patch.status ?? existing.status;
+      if (
+        nextStatus !== "active" &&
+        nextStatus !== "paused" &&
+        nextStatus !== "revoked"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid intake link status "${String(nextStatus)}".`,
+        );
+      }
+
+      if (nextStatus === "active" && existing.status !== "active") {
+        this.assertDealOsActiveIntakeLinksWithinCap(
+          hostActorId,
+          existing.link_id,
+        );
+      }
+
+      const nextSlug =
+        patch.reset_slug === true
+          ? this.generateUniqueIntakeSlug(host.handle, existing.link_id)
+          : existing.slug;
+      const nextTitle =
+        patch.public_title !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(patch.public_title).trim(),
+              120,
+            )
+          : existing.public_title;
+      const nextWelcome =
+        patch.public_welcome !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(patch.public_welcome).trim(),
+              600,
+            )
+          : existing.public_welcome;
+      const nextCriteria =
+        patch.criteria_summary !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(patch.criteria_summary).trim(),
+              600,
+            )
+          : existing.criteria_summary;
+      const nextQuestions =
+        patch.questions_to_ask !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(patch.questions_to_ask).trim(),
+              600,
+            )
+          : existing.questions_to_ask;
+      const nextRejectRules =
+        patch.reject_rules !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(patch.reject_rules).trim(),
+              600,
+            )
+          : existing.reject_rules;
+      const nextServiceMenu =
+        patch.service_menu !== undefined
+          ? this.normalizePublicIntakeServiceMenu(
+              patch.service_menu,
+              nextRejectRules,
+            )
+          : this.normalizePublicIntakeServiceMenu(
+              safeJsonParse<unknown[]>(existing.service_menu_json, []),
+              nextRejectRules,
+            );
+      const nextSamplePreview =
+        patch.sample_deliverable_preview !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(
+                patch.sample_deliverable_preview,
+              ).trim(),
+              3000,
+            )
+          : existing.sample_deliverable_preview ?? "";
+      const nextAvailability =
+        patch.availability_label !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(patch.availability_label).trim(),
+              120,
+            )
+          : existing.availability_label ?? "";
+      const nextResponseSla =
+        patch.response_sla_label !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(patch.response_sla_label).trim(),
+              120,
+            )
+          : existing.response_sla_label ?? "";
+      const nextQuickPrompts =
+        patch.quick_prompts !== undefined
+          ? this.normalizePublicIntakeQuickPrompts(
+              patch.quick_prompts,
+              nextRejectRules,
+            )
+          : this.normalizePublicIntakeQuickPrompts(
+              safeJsonParse<unknown[]>(existing.quick_prompts_json, []),
+              nextRejectRules,
+            );
+
+      const nowIso = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE public_intake_links
+           SET slug = ?,
+               public_title = ?,
+               public_welcome = ?,
+               criteria_summary = ?,
+               questions_to_ask = ?,
+               reject_rules = ?,
+               service_menu_json = ?,
+               sample_deliverable_preview = ?,
+               availability_label = ?,
+               response_sla_label = ?,
+               quick_prompts_json = ?,
+               status = ?,
+               updated_at = ?
+           WHERE link_id = ?`,
+        )
+        .run(
+          nextSlug,
+          nextTitle,
+          nextWelcome,
+          nextCriteria,
+          nextQuestions,
+          nextRejectRules,
+          JSON.stringify(nextServiceMenu),
+          nextSamplePreview,
+          nextAvailability,
+          nextResponseSla,
+          JSON.stringify(nextQuickPrompts),
+          nextStatus,
+          nowIso,
+          existing.link_id,
+        );
+
+      if (existing.source_kind === "profile") {
+        this.syncHostGatekeeperFromIntakeLink({
+          hostActorId,
+          publicWelcome: nextWelcome,
+          criteriaSummary: nextCriteria,
+          questionsToAsk: nextQuestions,
+          rejectRules: nextRejectRules,
+          status: nextStatus,
+        });
+      }
+
+      const updatedRow = this.db
+        .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
+        .get(existing.link_id) as unknown as PublicIntakeLinkRow;
+      return Object.freeze({
+        link: this.hydratePublicIntakeLinkRow(updatedRow),
+      });
+    });
+  }
+
+  updateIntakeSessionHostStatus(
+    hostActorId: string,
+    sessionId: string,
+    hostActionStatus: PublicIntakeHostActionStatus,
+  ): { readonly session: PublicIntakeOwnerSessionView } {
+    if (
+      hostActionStatus !== "unread" &&
+      hostActionStatus !== "shortlisted" &&
+      hostActionStatus !== "proposal_drafted" &&
+      hostActionStatus !== "archived"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid host_action_status "${String(hostActionStatus)}".`,
+      );
+    }
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+        )
+        .get(sessionId.trim()) as PublicIntakeSessionRow | undefined;
+      if (!existing) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Intake session "${sessionId}" not found.`,
+        );
+      }
+      if (existing.host_actor_id !== hostActorId) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          "无权操作他人的商务接待会话。",
+        );
+      }
+      const nowIso = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE public_intake_sessions
+           SET host_action_status = ?, updated_at = ?
+           WHERE intake_session_id = ?`,
+        )
+        .run(hostActionStatus, nowIso, existing.intake_session_id);
+
+      const updated = this.db
+        .prepare(
+          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+        )
+        .get(existing.intake_session_id) as unknown as PublicIntakeSessionRow;
+      return Object.freeze({
+        session: this.hydratePublicIntakeOwnerSessionRow(updated),
+      });
+    });
+  }
+
+  evaluatePastedCommercialInquiry(
+    hostActorId: string,
+    input: EvaluatePastedInquiryInput,
+  ): EvaluatePastedInquiryResponse {
+    const host = this.requireActorRowById(hostActorId);
+    const inquiryText = redactSensitiveDiagnostics(
+      input.inquiry_text ?? "",
+    ).trim();
+    if (inquiryText.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Evaluating pasted inquiry requires a non-empty "inquiry_text".',
+      );
+    }
+    if (inquiryText.length > 16_000) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        '"inquiry_text" must be at most 16000 characters.',
+      );
+    }
+    const appendMode: "append_round" | "replace_text" =
+      input.append_mode === "replace_text" ? "replace_text" : "append_round";
+    const targetIntakeSessionId = (input.intake_session_id ?? "").trim();
+
+    return this.runInTransaction(() => {
+      let existingTargetRow: PublicIntakeSessionRow | undefined;
+      if (targetIntakeSessionId.length > 0) {
+        existingTargetRow = this.db
+          .prepare(
+            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+          )
+          .get(targetIntakeSessionId) as PublicIntakeSessionRow | undefined;
+        if (!existingTargetRow) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.NOT_FOUND,
+            404,
+            `Intake session "${targetIntakeSessionId}" not found.`,
+          );
+        }
+        if (existingTargetRow.host_actor_id !== hostActorId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "无权追评或修改他人的商务询盘会话。",
+          );
+        }
+      }
+
+      let activeLink = this.db
+        .prepare(
+          `SELECT * FROM public_intake_links
+           WHERE host_actor_id = ?
+           ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC
+           LIMIT 1`,
+        )
+        .get(hostActorId) as PublicIntakeLinkRow | undefined;
+      if (!activeLink && input.is_sample !== true) {
+        this.upsertIntakeLink(hostActorId, { status: "active" });
+        activeLink = this.db
+          .prepare(
+            `SELECT * FROM public_intake_links
+             WHERE host_actor_id = ? AND status = 'active'
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(hostActorId) as PublicIntakeLinkRow | undefined;
+      }
+
+      const inquirySha256 = sha256HexUtf8(inquiryText);
+
+      // SHA-256 anti-double-click deduplication:
+      // 1) Appending identical round text to an existing `intake_session_id`
+      // 2) Re-submitting identical initial pasted inquiry within 60 seconds without `intake_session_id`
+      let recentDuplicateRow: PublicIntakeSessionRow | undefined =
+        existingTargetRow &&
+        appendMode === "append_round" &&
+        existingTargetRow.last_inquiry_sha256 === inquirySha256
+          ? existingTargetRow
+          : undefined;
+      if (!recentDuplicateRow && !existingTargetRow && input.is_sample !== true) {
+        const incomingNameNorm = (input.guest_display_name ?? "")
+          .trim()
+          .toLowerCase();
+        const incomingOrgNorm = (input.guest_org ?? "").trim().toLowerCase();
+        const incomingContactNorm = (input.guest_contact_value ?? "")
+          .trim()
+          .toLowerCase();
+        const candidateDup = this.db
+          .prepare(
+            `SELECT * FROM public_intake_sessions
+             WHERE host_actor_id = ?
+               AND source_channel = 'pasted_inquiry'
+               AND COALESCE(is_sample, 0) = 0
+               AND last_inquiry_sha256 = ?
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(hostActorId, inquirySha256) as PublicIntakeSessionRow | undefined;
+        if (candidateDup) {
+          const candNameNorm = (candidateDup.guest_display_name ?? "")
+            .trim()
+            .toLowerCase();
+          const saveDefaultNameNorm = "微信/邮件导入客户";
+          const effectiveCandNameNorm =
+            candNameNorm === saveDefaultNameNorm ? "" : candNameNorm;
+          const candOrgNorm = (candidateDup.guest_org ?? "").trim().toLowerCase();
+          const candContactNorm = (candidateDup.guest_contact_value ?? "")
+            .trim()
+            .toLowerCase();
+          const sameClientIdentity =
+            incomingNameNorm === effectiveCandNameNorm &&
+            incomingOrgNorm === candOrgNorm &&
+            incomingContactNorm === candContactNorm;
+          const ageMs = Date.now() - Date.parse(candidateDup.updated_at);
+          if (
+            sameClientIdentity &&
+            Number.isFinite(ageMs) &&
+            ageMs >= 0 &&
+            ageMs <= 60_000
+          ) {
+            recentDuplicateRow = candidateDup;
+          }
+        }
+      }
+      if (recentDuplicateRow) {
+        const dedupView =
+          this.hydratePublicIntakeOwnerSessionRow(recentDuplicateRow);
+        const lastAssistantMsg = [...dedupView.messages]
+          .reverse()
+          .find((m) => m.sender_role === "assistant");
+        const existingRecAction:
+          | "draft_proposal"
+          | "ask_followup"
+          | "polite_decline" =
+          dedupView.status === "mismatched" ||
+          dedupView.scorecard.hard_disqualifier !== null
+            ? "polite_decline"
+            : dedupView.status === "matched" ||
+                (dedupView.scorecard.completeness_pct >= 65 &&
+                  dedupView.scorecard.missing_questions.length === 0)
+              ? "draft_proposal"
+              : "ask_followup";
+        return Object.freeze({
+          session: dedupView,
+          scorecard: dedupView.scorecard,
+          recommended_action: existingRecAction,
+          suggested_followup_reply: lastAssistantMsg?.body ?? "",
+          continuation_path: dedupView.continuation_path ?? null,
+          deduplicated: true,
+          round_count: dedupView.round_count ?? 1,
+        });
+      }
+
+      const assistantBot =
+        (host.gatekeeper_bot_actor_id
+          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
+          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+
+      const floorAug = this.resolveHostActiveMinPriceFloorAugment(hostActorId);
+      const baseCriteriaSummary = sliceByCodePoints(
+        (input.criteria_summary ?? "").trim() ||
+          activeLink?.criteria_summary ||
+          (host.gatekeeper_rules ?? "").trim() ||
+          host.bio ||
+          `${host.display_name} 商业合作对接`,
+        600,
+      );
+      const criteriaSummary = [baseCriteriaSummary, floorAug.criteriaAugment]
+        .filter(Boolean)
+        .join("；");
+      const questionsToAsk = sliceByCodePoints(
+        (input.questions_to_ask ?? "").trim() ||
+          activeLink?.questions_to_ask ||
+          (host.gatekeeper_welcome_tip ?? "").trim() ||
+          (assistantBot.bot_ask_questions ?? "").trim() ||
+          "1. 核心业务诉求与交付范围？\n2. 目标预算区间与期望交付周期？",
+        600,
+      );
+      const baseRejectRules = sliceByCodePoints(
+        (input.reject_rules ?? "").trim() ||
+          activeLink?.reject_rules ||
+          (assistantBot.bot_reject_rules ?? "").trim(),
+        600,
+      );
+      const rejectRules = [baseRejectRules, floorAug.rejectAugment]
+        .filter(Boolean)
+        .join("；");
+
+      const explicitNameInput = sliceByCodePoints(
+        redactSensitiveDiagnostics(input.guest_display_name ?? "").trim(),
+        80,
+      );
+      const preservedExistingName =
+        existingTargetRow?.guest_display_name &&
+        existingTargetRow.guest_display_name !== "微信/邮件导入客户" &&
+        existingTargetRow.guest_display_name !== "外部访客"
+          ? existingTargetRow.guest_display_name
+          : "";
+      const effectiveNamedCustomer = explicitNameInput || preservedExistingName;
+      const guestDisplayName = effectiveNamedCustomer || "微信/邮件导入客户";
+      const naturalGreetingPrefix =
+        effectiveNamedCustomer.length > 0 &&
+        effectiveNamedCustomer !== "微信/邮件导入客户" &&
+        effectiveNamedCustomer !== "外部访客"
+          ? `您好 ${effectiveNamedCustomer}，`
+          : "您好！";
+
+      const guestOrg =
+        sliceByCodePoints(
+          redactSensitiveDiagnostics(input.guest_org ?? "").trim(),
+          120,
+        ) || (existingTargetRow?.guest_org ?? "");
+      const isSample =
+        input.is_sample === true
+          ? 1
+          : existingTargetRow
+            ? (existingTargetRow.is_sample ?? 0)
+            : 0;
+      const sampleTextSha256 =
+        isSample === 1 ? inquirySha256 : null;
+      const explicitContact = sliceByCodePoints(
+        redactSensitiveDiagnostics(input.guest_contact_value ?? "").trim(),
+        160,
+      );
+
+      let contactKind: PublicIntakeGuestContactKind | null =
+        existingTargetRow?.guest_contact_kind ?? null;
+      let contactValue =
+        explicitContact || (existingTargetRow?.guest_contact_value ?? "");
+
+      const prevBubbles =
+        existingTargetRow && appendMode === "append_round"
+          ? safeJsonParse<PublicIntakeBubbleMessage[]>(
+              existingTargetRow.messages_json,
+              [],
+            )
+          : [];
+      const allGuestTurns = [
+        ...prevBubbles
+          .filter((m) => m.sender_role === "guest")
+          .map((m) => m.body),
+        inquiryText,
+      ];
+      const combinedInquiryText = allGuestTurns.join("\n");
+
+      if (explicitContact.length === 0) {
+        const emailMatch =
+          /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(inquiryText);
+        const phoneMatch = /(?<!\d)1[3-9]\d{9}(?!\d)/.exec(inquiryText);
+        const wxMatch =
+          /(?:微信|微信号|vx|wx|wechat)\s*[：:号是]\s*([A-Za-z][A-Za-z0-9_-]{4,24})/i.exec(
+            inquiryText,
+          );
+        if (emailMatch?.[0]) {
+          contactKind = "email";
+          contactValue = emailMatch[0];
+        } else if (wxMatch?.[1]) {
+          contactKind = "wechat";
+          contactValue = wxMatch[1];
+        } else if (phoneMatch?.[0]) {
+          contactKind = "phone";
+          contactValue = phoneMatch[0];
+        }
+      } else {
+        contactKind = contactValue.includes("@")
+          ? "email"
+          : /^[+\d\s()-]{7,20}$/.test(contactValue)
+            ? "phone"
+            : "wechat";
+      }
+
+      const memories = this.listOwnerPlaybookMemoriesForScreening(
+        host.actor_id,
+        assistantBot.actor_id,
+      );
+      const evaluated = evaluateScreeningTurnHeuristically({
+        sourceKind: "profile",
+        title: activeLink?.public_title || `${host.display_name} 合作询盘核验`,
+        hostDisplayName: host.display_name,
+        applicantDisplayName: guestDisplayName,
+        criteriaSummary,
+        questionsToAsk,
+        rejectRules,
+        applicantMessages: allGuestTurns,
+        memories,
+        hostBio: host.bio,
+        assistantBio: assistantBot.bio,
+        assistantSystemPrompt: assistantBot.system_prompt,
+        botRejectRules: assistantBot.bot_reject_rules ?? "",
+      });
+
+      const conversationForScorecard =
+        contactValue.length > 0 && !combinedInquiryText.includes(contactValue)
+          ? `${combinedInquiryText}\n联系方式（${contactKind ?? "wechat"}）：${contactValue}`
+          : combinedInquiryText;
+
+      const scorecard = buildLeadQualificationScorecard({
+        criteriaSummary,
+        questionsToAsk,
+        rejectRules,
+        conversationText: conversationForScorecard,
+        evalStatus: evaluated.evalData.status,
+        matchScore: evaluated.evalData.score,
+        qaHighlights: evaluated.evalData.highlights,
+        reasonSummary: evaluated.evalData.reason_summary,
+      });
+
+      const recommendedAction:
+        | "draft_proposal"
+        | "ask_followup"
+        | "polite_decline" =
+        evaluated.evalData.status === "mismatched" ||
+        scorecard.hard_disqualifier !== null
+          ? "polite_decline"
+          : evaluated.evalData.status === "matched" ||
+              (scorecard.completeness_pct >= 65 &&
+                scorecard.missing_questions.length === 0)
+            ? "draft_proposal"
+            : "ask_followup";
+
+      const serviceMenu = activeLink
+        ? this.normalizePublicIntakeServiceMenu(
+            safeJsonParse<unknown[]>(activeLink.service_menu_json, []),
+            rejectRules,
+          )
+        : Object.freeze([]);
+      const matchedMenuItem =
+        serviceMenu.length > 0
+          ? (serviceMenu.find((item) =>
+              item.title
+                .split(/[\s·/、，,|｜-]+/u)
+                .filter((t) => t.trim().length >= 2)
+                .some((t) =>
+                  combinedInquiryText.toLowerCase().includes(t.toLowerCase()),
+                ),
+            ) ?? serviceMenu[0])
+          : undefined;
+      const serviceAnchorHint =
+        matchedMenuItem &&
+        (matchedMenuItem.budget_band_label || matchedMenuItem.timeline_label)
+          ? `我们「${matchedMenuItem.title}」常规合作周期约 ${matchedMenuItem.timeline_label || "2-6 周"}${matchedMenuItem.budget_band_label ? `（参考预算区间 ${matchedMenuItem.budget_band_label}）` : ""}。`
+          : "";
+
+      let rawSuggestedFollowupReply: string;
+      if (recommendedAction === "polite_decline") {
+        rawSuggestedFollowupReply = `${naturalGreetingPrefix}非常感谢您的信任与沟通！对照我们团队当前阶段的承接重心与排期安排，本次项目暂时还不太契合。为免耽误您的推进节奏，先向您坦诚说明，祝项目顺利！`;
+      } else if (recommendedAction === "draft_proposal") {
+        rawSuggestedFollowupReply = `${naturalGreetingPrefix}感谢同步！您的项目诉求、预算规划与期望周期和我们团队非常契合。我们正在为您整理《客户合作方案与报价核定单》，稍后发您在线确认细节。`;
+      } else {
+        const cappedQuestions = scorecard.missing_questions.slice(0, 2);
+        const bulletQuestions =
+          cappedQuestions.length > 0
+            ? cappedQuestions
+                .map(
+                  (q, idx) =>
+                    `${String(idx + 1)}. ${/[？?]$/.test(q) ? q : `${q}？`}`,
+                )
+                .join("\n")
+            : "1. 方便确认下本次项目的目标预算区间与期望交付时间吗？";
+        rawSuggestedFollowupReply = `${naturalGreetingPrefix}感谢联系，已收到您的合作诉求！${serviceAnchorHint}为了给您评估准确的方案与排期，方便补充确认以下两点吗：\n${bulletQuestions}`;
+      }
+      const suggestedFollowupReply = this.sanitizeGuestFacingReplyBody(
+        rawSuggestedFollowupReply,
+        rejectRules,
+        assistantBot.bot_reject_rules ?? "",
+      );
+
+      const nowIso = new Date().toISOString();
+      const existingSampleRow =
+        !existingTargetRow && isSample === 1 && sampleTextSha256
+          ? (this.db
+              .prepare(
+                `SELECT * FROM public_intake_sessions
+                 WHERE host_actor_id = ? AND is_sample = 1 AND sample_text_sha256 = ?
+                 ORDER BY updated_at DESC LIMIT 1`,
+              )
+              .get(hostActorId, sampleTextSha256) as
+              | PublicIntakeSessionRow
+              | undefined)
+          : undefined;
+      const rowToUpdate = existingTargetRow ?? existingSampleRow;
+      const intakeSessionId =
+        rowToUpdate?.intake_session_id ??
+        `igk_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+
+      const newTurnBubbles: readonly PublicIntakeBubbleMessage[] = [
+        Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "guest",
+          sender_name: guestDisplayName,
+          body: inquiryText,
+          created_at: nowIso,
+        }),
+        Object.freeze({
+          message_id: `imsg_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          sender_role: "assistant",
+          sender_name: assistantBot.display_name,
+          body: suggestedFollowupReply,
+          created_at: nowIso,
+        }),
+      ];
+      const messages = this.capPublicIntakeMessages([
+        ...prevBubbles,
+        ...newTurnBubbles,
+      ]);
+      const nextRoundCount =
+        existingTargetRow && appendMode === "append_round"
+          ? (existingTargetRow.round_count ?? prevBubbles.filter((m) => m.sender_role === "guest").length ?? 1) + 1
+          : 1;
+
+      const linkId = activeLink?.link_id ?? rowToUpdate?.link_id ?? "pasted_direct";
+      const slug = activeLink?.slug ?? rowToUpdate?.slug ?? "pasted";
+      const continuationToken =
+        rowToUpdate?.continuation_token &&
+        rowToUpdate.continuation_token.trim().length > 0
+          ? rowToUpdate.continuation_token.trim()
+          : activeLink?.status === "active"
+            ? `gt_${randomBytes(24).toString("hex")}`
+            : null;
+      const guestTokenSha256 = continuationToken
+        ? sha256HexUtf8(continuationToken)
+        : (rowToUpdate?.guest_token_sha256 ?? "");
+
+      if (rowToUpdate) {
+        this.db
+          .prepare(
+            `UPDATE public_intake_sessions
+             SET link_id = ?, slug = ?, guest_token_sha256 = ?, continuation_token = ?,
+                 guest_display_name = ?, guest_org = ?,
+                 guest_contact_kind = ?, guest_contact_value = ?,
+                 status = ?, match_score = ?, applicant_summary = ?, reason_summary = ?,
+                 qa_highlights_json = ?, scorecard_json = ?, messages_json = ?,
+                 followup_count = ?, round_count = ?, last_inquiry_sha256 = ?,
+                 submitted_at = ?, updated_at = ?
+             WHERE intake_session_id = ?`,
+          )
+          .run(
+            linkId,
+            slug,
+            guestTokenSha256,
+            continuationToken,
+            guestDisplayName,
+            guestOrg,
+            contactKind,
+            contactValue,
+            evaluated.evalData.status,
+            evaluated.evalData.score,
+            evaluated.evalData.applicant_summary,
+            evaluated.evalData.reason_summary,
+            JSON.stringify(evaluated.evalData.highlights),
+            JSON.stringify(scorecard),
+            JSON.stringify(messages),
+            Math.min(4, nextRoundCount),
+            nextRoundCount,
+            inquirySha256,
+            contactValue.length > 0
+              ? (rowToUpdate.submitted_at ?? nowIso)
+              : rowToUpdate.submitted_at,
+            nowIso,
+            intakeSessionId,
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO public_intake_sessions (
+               intake_session_id, link_id, slug, host_actor_id, source_channel,
+               guest_token_sha256, continuation_token, last_inquiry_sha256, round_count,
+               guest_display_name, guest_org,
+               guest_contact_kind, guest_contact_value,
+               status, match_score, applicant_summary, reason_summary,
+               qa_highlights_json, scorecard_json, messages_json,
+               followup_count, counted_matched, counted_shielded,
+               submitted_at, host_action_status, linked_proposal_task_id, linked_thread_id,
+               intake_track, preferred_contact_window, budget_status_note, is_sample, sample_text_sha256,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'pasted_inquiry', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, 'unread', NULL, NULL, 'consultative', '', '', ?, ?, ?, ?)`,
+          )
+          .run(
+            intakeSessionId,
+            linkId,
+            slug,
+            hostActorId,
+            guestTokenSha256,
+            continuationToken,
+            inquirySha256,
+            guestDisplayName,
+            guestOrg,
+            contactKind,
+            contactValue,
+            evaluated.evalData.status,
+            evaluated.evalData.score,
+            evaluated.evalData.applicant_summary,
+            evaluated.evalData.reason_summary,
+            JSON.stringify(evaluated.evalData.highlights),
+            JSON.stringify(scorecard),
+            JSON.stringify(messages),
+            contactValue.length > 0 ? nowIso : null,
+            isSample,
+            sampleTextSha256,
+            nowIso,
+            nowIso,
+          );
+      }
+
+      // Immediately reconcile `commercial_deal_ledger` when non-sample inquiry updates budget/status!
+      if (isSample === 0) {
+        this.reconcileCommercialDealLedgerForOwner(
+          hostActorId,
+          new Date(Date.now() - 365 * 86_400_000).toISOString(),
+        );
+      }
+
+      const createdRow = this.db
+        .prepare(
+          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+        )
+        .get(intakeSessionId) as unknown as PublicIntakeSessionRow;
+      const sessionView = this.hydratePublicIntakeOwnerSessionRow(createdRow);
+
+      return Object.freeze({
+        session: sessionView,
+        scorecard,
+        recommended_action: recommendedAction,
+        suggested_followup_reply: suggestedFollowupReply,
+        continuation_path: sessionView.continuation_path ?? null,
+        deduplicated: false,
+        round_count: nextRoundCount,
+      });
+    });
+  }
+
+  getCommercialRoiSummary(params: {
+    readonly hostActorId: string;
+    readonly windowDays?: number;
+    readonly hourlyRateCny?: number;
+    readonly connectedCliFamilies?: readonly string[];
+  }): CommercialRoiSummaryView {
+    this.requireActorRowById(params.hostActorId);
+    const windowDays = Math.min(
+      365,
+      Math.max(1, Math.trunc(params.windowDays ?? 30)),
+    );
+    const hourlyRateCny = Math.min(
+      100_000,
+      Math.max(1, Math.round(params.hourlyRateCny ?? 300)),
+    );
+    const cutoffIso = new Date(
+      Date.now() - windowDays * 86_400_000,
+    ).toISOString();
+
+    const internalRows = this.db
+      .prepare(
+        `SELECT session_id, status, linked_proposal_task_id
+         FROM screening_sessions
+         WHERE host_actor_id = ? AND updated_at >= ?`,
+      )
+      .all(params.hostActorId, cutoffIso) as {
+      readonly session_id: string;
+      readonly status: ScreeningSessionStatus;
+      readonly linked_proposal_task_id: string | null;
+    }[];
+
+    const intakeRows = this.db
+      .prepare(
+        `SELECT intake_session_id, source_channel, status, linked_proposal_task_id
+         FROM public_intake_sessions
+         WHERE host_actor_id = ?
+           AND COALESCE(is_sample, 0) = 0
+           AND updated_at >= ?`,
+      )
+      .all(params.hostActorId, cutoffIso) as {
+      readonly intake_session_id: string;
+      readonly source_channel: PublicIntakeSourceChannel;
+      readonly status: ScreeningSessionStatus;
+      readonly linked_proposal_task_id: string | null;
+    }[];
+
+    let externalLinkInquiries = 0;
+    let pastedInquiries = 0;
+    let interceptedInvalidCount = 0;
+    let qualifiedHighIntentCount = 0;
+    let borderlineReviewCount = 0;
+    const proposalTaskIds = new Set<string>();
+
+    for (const r of internalRows) {
+      if (r.status === "mismatched" || r.status === "declined") {
+        interceptedInvalidCount += 1;
+      } else if (r.status === "matched" || r.status === "handed_off") {
+        qualifiedHighIntentCount += 1;
+      } else if (r.status === "borderline") {
+        borderlineReviewCount += 1;
+      }
+      if (r.linked_proposal_task_id) {
+        proposalTaskIds.add(r.linked_proposal_task_id);
+      }
+    }
+
+    for (const r of intakeRows) {
+      if (r.source_channel === "pasted_inquiry") {
+        pastedInquiries += 1;
+      } else {
+        externalLinkInquiries += 1;
+      }
+      if (r.status === "mismatched" || r.status === "declined") {
+        interceptedInvalidCount += 1;
+      } else if (r.status === "matched" || r.status === "handed_off") {
+        qualifiedHighIntentCount += 1;
+      } else if (r.status === "borderline") {
+        borderlineReviewCount += 1;
+      }
+      if (r.linked_proposal_task_id) {
+        proposalTaskIds.add(r.linked_proposal_task_id);
+      }
+    }
+
+    const totalInquiries =
+      internalRows.length + externalLinkInquiries + pastedInquiries;
+
+    const sampleTaskRows = this.db
+      .prepare(
+        `SELECT task_id
+         FROM task_commercial_compilations
+         WHERE host_actor_id = ? AND COALESCE(is_sample, 0) = 1
+         UNION
+         SELECT linked_proposal_task_id AS task_id
+         FROM public_intake_sessions
+         WHERE host_actor_id = ? AND COALESCE(is_sample, 0) = 1 AND linked_proposal_task_id IS NOT NULL
+         UNION
+         SELECT proposal_task_id AS task_id
+         FROM commercial_deal_ledger
+         WHERE host_actor_id = ? AND is_sample = 1 AND proposal_task_id IS NOT NULL`,
+      )
+      .all(
+        params.hostActorId,
+        params.hostActorId,
+        params.hostActorId,
+      ) as {
+      readonly task_id: string;
+    }[];
+    const sampleTaskIds = new Set(sampleTaskRows.map((r) => r.task_id));
+    for (const stId of sampleTaskIds) {
+      proposalTaskIds.delete(stId);
+    }
+
+    const taskRows = this.db
+      .prepare(
+        `SELECT task_id, title, status, apply_status, assigned_bot_actor_id
+         FROM workspace_tasks
+         WHERE requested_by_actor_id = ? AND updated_at >= ?`,
+      )
+      .all(params.hostActorId, cutoffIso) as {
+      readonly task_id: string;
+      readonly title: string;
+      readonly status: WorkspaceTaskStatus;
+      readonly apply_status: WorkspaceApplyStatus;
+      readonly assigned_bot_actor_id: string;
+    }[];
+
+    let approvedDeliverablesCount = 0;
+    for (const t of taskRows) {
+      if (sampleTaskIds.has(t.task_id)) {
+        continue;
+      }
+      if (t.status === "accepted" || t.apply_status === "applied") {
+        approvedDeliverablesCount += 1;
+      }
+      if (
+        /客户合作方案与报价核定单|客户合作尽调备忘录|商业尽调与风险核验备忘录|商业合作报价方案/u.test(
+          t.title,
+        )
+      ) {
+        proposalTaskIds.add(t.task_id);
+      }
+    }
+
+    const proposalsGeneratedCount = proposalTaskIds.size;
+    // Honest capacity formula: 12 min / invalid lead intercepted, 15 min / high-intent lead triaged, 25 min / proposal drafted
+    const estimatedSavedMinutes =
+      interceptedInvalidCount * 12 +
+      qualifiedHighIntentCount * 15 +
+      proposalsGeneratedCount * 25;
+    const netReleasedHours =
+      Math.round((estimatedSavedMinutes / 60) * 100) / 100;
+    const estimatedCapacityValueCny = Math.round(
+      (estimatedSavedMinutes / 60) * hourlyRateCny,
+    );
+
+    // Strictly count ONLY actually completed local CLI Runner jobs owned/claimed by this host!
+    const completedRunnerJobRows = this.db
+      .prepare(
+        `SELECT job_id, oar_runtime_family FROM runner_bot_jobs
+         WHERE status = 'completed'
+           AND (
+             owner_actor_id = ?
+             OR task_id IN (SELECT task_id FROM workspace_tasks WHERE requested_by_actor_id = ?)
+             OR claimed_by_device_id IN (
+               SELECT device_id FROM platform_paired_device_credentials
+               WHERE owner_actor_id = ?
+             )
+           )
+           AND created_at >= ?`,
+      )
+      .all(
+        params.hostActorId,
+        params.hostActorId,
+        params.hostActorId,
+        cutoffIso,
+      ) as {
+      readonly job_id: string;
+      readonly oar_runtime_family: string;
+    }[];
+
+    const cliFamilySet = new Set<string>();
+    for (const fam of params.connectedCliFamilies ?? []) {
+      if (fam && fam.trim().length > 0) {
+        cliFamilySet.add(fam.trim());
+      }
+    }
+    for (const rj of completedRunnerJobRows) {
+      if (rj.oar_runtime_family && rj.oar_runtime_family.trim().length > 0) {
+        cliFamilySet.add(rj.oar_runtime_family.trim());
+      }
+    }
+
+    const localCliRunsCount = completedRunnerJobRows.length;
+    const estimatedApiCostAvoidedCny =
+      Math.round(localCliRunsCount * 1.8 * 100) / 100;
+
+    // Count deliverables currently locked in `accepted_current` (live owner, settled/not in-flight, live revision & SHA-256 match)
+    const acceptanceLinkRows = this.db
+      .prepare(
+        `SELECT l.link_id, l.task_id
+         FROM client_acceptance_links l
+         JOIN workspace_tasks t ON t.task_id = l.task_id
+         WHERE (
+           l.host_actor_id = ?
+           OR t.requested_by_actor_id = ?
+           OR t.thread_id IN (
+             SELECT thread_id FROM im_members WHERE actor_id = ? AND role = 'owner'
+           )
+           OR t.assigned_bot_actor_id IN (
+             SELECT actor_id FROM platform_actors WHERE owner_actor_id = ?
+           )
+         )
+         AND (l.updated_at >= ? OR t.updated_at >= ?)`,
+      )
+      .all(
+        params.hostActorId,
+        params.hostActorId,
+        params.hostActorId,
+        params.hostActorId,
+        cutoffIso,
+        cutoffIso,
+      ) as {
+      readonly link_id: string;
+      readonly task_id: string;
+    }[];
+    let clientAcceptedProposalsCount = 0;
+    for (const al of acceptanceLinkRows) {
+      if (sampleTaskIds.has(al.task_id)) {
+        continue;
+      }
+      const latestEv = this.db
+        .prepare(
+          `SELECT kind, revision, content_sha256
+           FROM client_acceptance_events
+           WHERE link_id = ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(al.link_id) as
+        | {
+            readonly kind: "accepted" | "revision_requested";
+            readonly revision: number;
+            readonly content_sha256: string;
+          }
+        | undefined;
+      if (!latestEv || latestEv.kind !== "accepted") {
+        continue;
+      }
+      const taskRow = this.db
+        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+        .get(al.task_id) as WorkspaceTaskRow | undefined;
+      if (!taskRow) {
+        continue;
+      }
+      const taskView = this.hydrateWorkspaceTaskRow(taskRow);
+      const liveOwner = this.resolveLiveTaskClientAcceptanceOwner(
+        taskRow,
+        taskView,
+      );
+      if (!liveOwner || liveOwner.actor_id !== params.hostActorId) {
+        continue;
+      }
+      if (
+        this.isWorkspaceTaskClientAcceptanceInFlight(
+          taskView.task_id,
+          taskView.status,
+        )
+      ) {
+        continue;
+      }
+      const publicArtifacts = this.buildPublicClientAcceptanceArtifacts(
+        taskView,
+        { rejectSensitiveFilenames: false },
+      );
+      if (publicArtifacts.length === 0) {
+        continue;
+      }
+      const liveSha256 = this.computeWorkspaceTaskClientAcceptanceHash({
+        revision: taskView.revision,
+        artifacts: publicArtifacts,
+      });
+      if (
+        latestEv.revision === taskView.revision &&
+        latestEv.content_sha256 === liveSha256
+      ) {
+        clientAcceptedProposalsCount += 1;
+      }
+    }
+
+    const pipeline = this.buildCommercialPipelineLedger({
+      hostActorId: params.hostActorId,
+      cutoffIso,
+    });
+
+    return Object.freeze({
+      window_days: windowDays,
+      total_inquiries: totalInquiries,
+      external_link_inquiries: externalLinkInquiries,
+      pasted_inquiries: pastedInquiries,
+      intercepted_invalid_count: interceptedInvalidCount,
+      qualified_high_intent_count: qualifiedHighIntentCount,
+      borderline_review_count: borderlineReviewCount,
+      proposals_generated_count: proposalsGeneratedCount,
+      approved_deliverables_count: approvedDeliverablesCount,
+      client_accepted_proposals_count: clientAcceptedProposalsCount,
+      estimated_saved_minutes: estimatedSavedMinutes,
+      net_released_hours: netReleasedHours,
+      hourly_rate_cny: hourlyRateCny,
+      estimated_capacity_value_cny: estimatedCapacityValueCny,
+      valuation_basis: "capacity_estimate",
+      local_cli_runs_count: localCliRunsCount,
+      connected_cli_families: Object.freeze([...cliFamilySet].sort()),
+      platform_inference_markup_cny: 0,
+      estimated_api_cost_avoided_cny: estimatedApiCostAvoidedCny,
+      billing_mode: "byo_cli_zero_markup",
+      pipeline,
+    });
+  }
+
+  // ─── Structured Commercial Rules, Offline MEMORY.md Sync & Deterministic Proposal Compiler ──
+
+  private formatMinorCurrencyAmount(
+    amountMinor: number,
+    rawCurrency: string,
+  ): string {
+    const cur = (rawCurrency || "CNY").trim().toUpperCase();
+    const sym =
+      cur === "USD"
+        ? "$"
+        : cur === "EUR"
+          ? "€"
+          : cur === "GBP"
+            ? "£"
+            : "¥";
+    const major = amountMinor / 100;
+    if (amountMinor % 100 === 0) {
+      return `${sym}${Math.round(major).toLocaleString("en-US")}`;
+    }
+    return `${sym}${major.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+
+  private parseCommercialRuleEffect(
+    category: CommercialRuleCategory,
+    title: string,
+    clauseText: string,
+    rawEffect?: Readonly<Record<string, unknown>>,
+  ): Readonly<Record<string, unknown>> {
+    const src = `${title} ${clauseText}`;
+    const eff: Record<string, unknown> = { ...(rawEffect ?? {}) };
+
+    if (category === "payment_schedule") {
+      let splits: number[] | null = null;
+      const rawSplits =
+        eff["payment_splits_pct"] ?? eff["splits_pct"] ?? eff["splits"];
+      // Always strip raw unvalidated split keys first so invalid inputs (e.g. `[80, 80]`) are NEVER retained!
+      delete eff["payment_splits_pct"];
+      delete eff["splits_pct"];
+      delete eff["splits"];
+      if (
+        Array.isArray(rawSplits) &&
+        rawSplits.length >= 1 &&
+        rawSplits.length <= 8
+      ) {
+        const nums = rawSplits
+          .map((v) =>
+            typeof v === "number" && Number.isSafeInteger(v) ? v : Number.NaN,
+          )
+          .filter((n) => Number.isSafeInteger(n) && n > 0);
+        const sum = nums.reduce((a, b) => a + b, 0);
+        if (nums.length === rawSplits.length && sum === 100) {
+          splits = nums;
+        }
+      }
+      if (!splits) {
+        const slashMatch =
+          /(?<!\d)(\d{1,3})\s*[%％]?\s*[/／:：-]\s*(\d{1,3})\s*[%％]?(?:\s*[/／:：-]\s*(\d{1,3})\s*[%％]?)?(?:\s*[/／:：-]\s*(\d{1,3})\s*[%％]?)?(?!\d)/u.exec(
+            src,
+          );
+        if (slashMatch) {
+          const cand = [
+            slashMatch[1],
+            slashMatch[2],
+            slashMatch[3],
+            slashMatch[4],
+          ]
+            .filter((s): s is string => Boolean(s))
+            .map((s) => Number.parseInt(s, 10))
+            .filter((n) => Number.isFinite(n) && n > 0);
+          if (cand.reduce((a, b) => a + b, 0) === 100) {
+            splits = cand;
+          }
+        }
+      }
+      if (!splits) {
+        const pctMatches = [...src.matchAll(/(\d{1,3})\s*[%％]/gu)]
+          .map((m) => Number.parseInt(m[1] ?? "0", 10))
+          .filter((n) => n > 0 && n <= 100);
+        if (
+          pctMatches.length >= 2 &&
+          pctMatches.reduce((a, b) => a + b, 0) === 100
+        ) {
+          splits = pctMatches;
+        } else if (
+          pctMatches.length === 1 &&
+          (pctMatches[0] ?? 0) > 0 &&
+          (pctMatches[0] ?? 0) < 100
+        ) {
+          const first = pctMatches[0] ?? 50;
+          const rem = 100 - first;
+          if (/(?:三期|三阶段|中期)/u.test(src) && rem >= 20) {
+            const mid = Math.round(rem * 0.6);
+            splits = [first, mid, rem - mid];
+          } else {
+            splits = [first, rem];
+          }
+        } else if (pctMatches.length === 1 && pctMatches[0] === 100) {
+          splits = [100];
+        }
+      }
+      if (splits) {
+        eff["payment_splits_pct"] = splits;
+      }
+    } else if (category === "min_price_floor") {
+      if (
+        typeof eff["min_price_minor"] !== "number" ||
+        !Number.isFinite(eff["min_price_minor"]) ||
+        (eff["min_price_minor"] as number) <= 0
+      ) {
+        const parsedBudget = extractStructuredLeadBudget(src);
+        if (parsedBudget) {
+          eff["min_price_minor"] = parsedBudget.amount_minor;
+          eff["currency"] =
+            typeof eff["currency"] === "string" && eff["currency"].trim()
+              ? eff["currency"].trim().toUpperCase()
+              : parsedBudget.currency;
+        } else {
+          const usdFloor =
+            /\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKwW万])?|(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKwW万])?\s*(?:美元|\busd\b)/iu.exec(
+              src,
+            );
+          const cnyFloor =
+            /(?:¥|￥)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|[kKwW])?\s*(?:元|人民币|rmb|cny|块)?/iu.exec(
+              src,
+            );
+          if (usdFloor) {
+            const rawNum = Number.parseFloat(
+              (usdFloor[1] ?? usdFloor[3] ?? "0").replace(/,/g, ""),
+            );
+            const unit = (usdFloor[2] ?? usdFloor[4] ?? "").toLowerCase();
+            const mult =
+              unit === "万" || unit === "w" ? 10_000 : unit === "k" ? 1_000 : 1;
+            const minor = Math.round(rawNum * mult * 100);
+            if (Number.isSafeInteger(minor) && minor > 0) {
+              eff["min_price_minor"] = minor;
+              eff["currency"] = "USD";
+            }
+          } else if (cnyFloor?.[1]) {
+            const rawNum = Number.parseFloat(cnyFloor[1].replace(/,/g, ""));
+            const unit = (cnyFloor[2] ?? "").toLowerCase();
+            const mult =
+              unit === "万" || unit === "w" ? 10_000 : unit === "k" ? 1_000 : 1;
+            const minor = Math.round(rawNum * mult * 100);
+            if (Number.isSafeInteger(minor) && minor > 0) {
+              eff["min_price_minor"] = minor;
+              eff["currency"] = "CNY";
+            }
+          }
+        }
+      } else if (typeof eff["currency"] !== "string" || !eff["currency"].trim()) {
+        eff["currency"] = /(?:\$|美元|\busd\b)/iu.test(src) ? "USD" : "CNY";
+      }
+    } else if (category === "delivery_duration") {
+      if (
+        typeof eff["delivery_weeks"] !== "number" ||
+        !Number.isFinite(eff["delivery_weeks"]) ||
+        (eff["delivery_weeks"] as number) < 1
+      ) {
+        const wk = /(\d{1,3})\s*周/u.exec(src);
+        const mo = /(\d{1,2})\s*个?月/u.exec(src);
+        const dy = /(\d{1,3})\s*(?:个?工作日|天|日)/u.exec(src);
+        if (wk?.[1]) {
+          eff["delivery_weeks"] = Math.min(104, Math.max(1, Number.parseInt(wk[1], 10)));
+        } else if (mo?.[1]) {
+          eff["delivery_weeks"] = Math.min(104, Math.max(1, Number.parseInt(mo[1], 10) * 4));
+        } else if (dy?.[1]) {
+          eff["delivery_weeks"] = Math.min(
+            104,
+            Math.max(1, Math.round(Number.parseInt(dy[1], 10) / 7)),
+          );
+        }
+      }
+    } else if (category === "revision_cap") {
+      if (
+        typeof eff["max_free_revisions"] !== "number" ||
+        !Number.isFinite(eff["max_free_revisions"]) ||
+        (eff["max_free_revisions"] as number) < 0
+      ) {
+        if (/(?:不含免费(?:修改|改稿|修订)|零免费改稿|0\s*轮)/u.test(src)) {
+          eff["max_free_revisions"] = 0;
+        } else {
+          const rev = /(\d{1,2})\s*(?:轮|次)/u.exec(src);
+          if (rev?.[1]) {
+            eff["max_free_revisions"] = Math.min(
+              20,
+              Math.max(0, Number.parseInt(rev[1], 10)),
+            );
+          }
+        }
+      }
+    } else if (category === "warranty_sla") {
+      if (
+        typeof eff["warranty_days"] !== "number" ||
+        !Number.isFinite(eff["warranty_days"]) ||
+        (eff["warranty_days"] as number) < 0
+      ) {
+        const dy = /(\d{1,3})\s*(?:天|日)/u.exec(src);
+        const wk = /(\d{1,2})\s*周/u.exec(src);
+        const mo = /(\d{1,2})\s*个?月/u.exec(src);
+        if (dy?.[1]) {
+          eff["warranty_days"] = Math.min(365, Math.max(0, Number.parseInt(dy[1], 10)));
+        } else if (wk?.[1]) {
+          eff["warranty_days"] = Math.min(365, Math.max(0, Number.parseInt(wk[1], 10) * 7));
+        } else if (mo?.[1]) {
+          eff["warranty_days"] = Math.min(365, Math.max(0, Number.parseInt(mo[1], 10) * 30));
+        }
+      }
+    } else if (category === "handover_condition") {
+      if (
+        eff["handover_policy"] !== "after_100pct_payment" &&
+        eff["handover_policy"] !== "on_final_acceptance"
+      ) {
+        eff["handover_policy"] =
+          /(?:100\s*%|全款|尾款结清|结清全款|付清全款|全额款项)/iu.test(src)
+            ? "after_100pct_payment"
+            : "on_final_acceptance";
+      }
+    } else if (category === "tax_invoice") {
+      if (
+        typeof eff["tax_policy_label"] !== "string" ||
+        !(eff["tax_policy_label"] as string).trim()
+      ) {
+        eff["tax_policy_label"] = sliceByCodePoints(clauseText.trim() || title.trim(), 100);
+      }
+    }
+
+    return Object.freeze(eff);
+  }
+
+  private summarizeCommercialRuleEffectZh(
+    category: CommercialRuleCategory,
+    effect: Readonly<Record<string, unknown>>,
+    clauseText: string,
+  ): string {
+    if (
+      category === "payment_schedule" &&
+      Array.isArray(effect["payment_splits_pct"])
+    ) {
+      return `分阶段付款 ${(effect["payment_splits_pct"] as number[]).map((n) => `${String(n)}%`).join(" / ")}`;
+    }
+    if (
+      category === "min_price_floor" &&
+      typeof effect["min_price_minor"] === "number"
+    ) {
+      const cur =
+        typeof effect["currency"] === "string" ? effect["currency"] : "CNY";
+      return `内部起接底价 ${this.formatMinorCurrencyAmount(effect["min_price_minor"], cur)}`;
+    }
+    if (
+      category === "delivery_duration" &&
+      typeof effect["delivery_weeks"] === "number"
+    ) {
+      return `标准交付周期 ${String(effect["delivery_weeks"])} 周`;
+    }
+    if (
+      category === "revision_cap" &&
+      typeof effect["max_free_revisions"] === "number"
+    ) {
+      return `含最多 ${String(effect["max_free_revisions"])} 轮免费修订`;
+    }
+    if (
+      category === "warranty_sla" &&
+      typeof effect["warranty_days"] === "number"
+    ) {
+      return `${String(effect["warranty_days"])} 天质保支持`;
+    }
+    if (category === "handover_condition") {
+      return effect["handover_policy"] === "after_100pct_payment"
+        ? "收到 100% 合同全款后移交源码/源文件"
+        : "终验通过后移交正式成果";
+    }
+    if (
+      category === "tax_invoice" &&
+      typeof effect["tax_policy_label"] === "string"
+    ) {
+      return effect["tax_policy_label"];
+    }
+    return sliceByCodePoints(clauseText, 72);
+  }
+
+  private hydrateCommercialPricingRuleRow(
+    row: CommercialPricingRuleRow,
+  ): CommercialPricingRuleView {
+    const effect = safeJsonParse<Record<string, unknown>>(row.effect_json, {});
+    return Object.freeze({
+      rule_id: row.rule_id,
+      category: row.category,
+      title: row.title,
+      clause_text: row.clause_text,
+      visibility: row.visibility,
+      enabled: row.enabled === 1,
+      effect: Object.freeze(effect),
+      source_task_id: row.source_task_id ?? null,
+      memory_synced: row.memory_synced === 1,
+      updated_at: row.updated_at,
+    });
+  }
+
+  private resolveOwnerScopedDiskMemoryPath(ownerActorId: string): string | null {
+    const isDiskDb =
+      this.dbPath.trim().length > 0 && this.dbPath.trim() !== ":memory:";
+    if (!isDiskDb) {
+      return null;
+    }
+    const safeOwnerDir =
+      ownerActorId.trim().replace(/[^A-Za-z0-9_-]/g, "_") || "owner";
+    return path.join(
+      path.dirname(path.resolve(this.dbPath)),
+      "cli-memory",
+      safeOwnerDir,
+      "MEMORY.md",
+    );
+  }
+
+  private atomicWriteMarkdownFile(filePath: string, markdown: string): boolean {
+    try {
+      const dir = path.dirname(filePath);
+      fs.mkdirSync(dir, { recursive: true });
+      try {
+        const existingStat = fs.lstatSync(filePath);
+        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+          return false;
+        }
+      } catch {
+        // File does not exist yet — safe to create
+      }
+      const tmpFile = `${filePath}.tmp.${randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(tmpFile, markdown, "utf8");
+      fs.renameSync(tmpFile, filePath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private ensureCliMemoryStateSyncColumn(): void {
+    const cols = new Set(
+      (
+        this.db
+          .prepare("PRAGMA table_info(platform_cli_memory_state)")
+          .all() as { readonly name: string }[]
+      ).map((c) => c.name),
+    );
+    if (!cols.has("commercial_rules_memory_synced")) {
+      this.db.exec(
+        "ALTER TABLE platform_cli_memory_state ADD COLUMN commercial_rules_memory_synced INTEGER NOT NULL DEFAULT 1",
+      );
+    }
+  }
+
+  renderAuthoritativeCommercialRulesSection(
+    ownerActorId: string,
+  ): string | null {
+    const hasTable =
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commercial_pricing_rules'",
+        )
+        .get() !== undefined;
+    if (!hasTable) {
+      return null;
+    }
+    const ruleRows = this.db
+      .prepare(
+        `SELECT * FROM commercial_pricing_rules
+         WHERE owner_actor_id = ?
+         ORDER BY updated_at ASC, rowid ASC`,
+      )
+      .all(ownerActorId) as unknown as CommercialPricingRuleRow[];
+    const enabledRules = ruleRows.filter((r) => r.enabled === 1);
+    if (enabledRules.length === 0) {
+      return null;
+    }
+    const lines: string[] = [
+      "## 商业报价与合同红线",
+      "<!-- BOTCAMP_COMMERCIAL_RULES_START -->",
+    ];
+    for (const r of enabledRules) {
+      const eff = safeJsonParse<Record<string, unknown>>(r.effect_json, {});
+      const summary = this.summarizeCommercialRuleEffectZh(
+        r.category,
+        eff,
+        r.clause_text,
+      );
+      const visBadge =
+        r.visibility === "internal_guardrail_only"
+          ? "[🔒 仅内部过筛/核价护栏]"
+          : "[对外合同条款]";
+      lines.push(`- **${visBadge} ${r.title}**（${summary}）：${r.clause_text}`);
+    }
+    lines.push("<!-- BOTCAMP_COMMERCIAL_RULES_END -->");
+    return lines.join("\n");
+  }
+
+  reconcileCommercialRulesDiskSyncAfterPulse(params: {
+    readonly ownerActorId: string;
+    readonly finalMarkdown: string;
+    readonly runnerMemoryFilePath: string | null;
+    readonly incomingMatchedAuthoritative: boolean;
+  }): void {
+    // Security invariant: NEVER write to any Runner-supplied arbitrary path (`runnerMemoryFilePath`)!
+    // The API server ONLY writes to its deterministic owner-scoped `<dbDir>/cli-memory/<ownerActorId>/MEMORY.md`.
+    const ownerScopedDiskPath = this.resolveOwnerScopedDiskMemoryPath(
+      params.ownerActorId,
+    );
+    let serverMirrorOk = true;
+    if (ownerScopedDiskPath) {
+      serverMirrorOk = this.atomicWriteMarkdownFile(
+        ownerScopedDiskPath,
+        params.finalMarkdown,
+      );
+    }
+
+    const rawRunnerPath = (params.runnerMemoryFilePath ?? "").trim();
+    const runnerUsesOwnerScopedPath =
+      ownerScopedDiskPath !== null &&
+      rawRunnerPath.length > 0 &&
+      !rawRunnerPath.startsWith("~") &&
+      path.resolve(rawRunnerPath) === path.resolve(ownerScopedDiskPath);
+
+    const runnerSynced = runnerUsesOwnerScopedPath
+      ? serverMirrorOk
+      : params.incomingMatchedAuthoritative;
+    const effectiveSynced = serverMirrorOk && runnerSynced;
+
+    this.ensureCliMemoryStateSyncColumn();
+    this.db
+      .prepare(
+        "UPDATE platform_cli_memory_state SET commercial_rules_memory_synced = ? WHERE owner_actor_id = ?",
+      )
+      .run(effectiveSynced ? 1 : 0, params.ownerActorId);
+    this.db
+      .prepare(
+        "UPDATE commercial_pricing_rules SET memory_synced = ? WHERE owner_actor_id = ?",
+      )
+      .run(effectiveSynced ? 1 : 0, params.ownerActorId);
+  }
+
+  private syncCommercialRulesToMemoryStoreAndDisk(ownerActorId: string): {
+    readonly memory_file_path: string;
+    readonly memory_file_sha256: string | null;
+    readonly memory_synced: boolean;
+  } {
+    const renderedSection =
+      this.renderAuthoritativeCommercialRulesSection(ownerActorId);
+
+    // Ensure `platform_cli_memory_state` table exists (created if cliMemoryService hasn't initialized yet)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS platform_cli_memory_state (
+        owner_actor_id TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        auto_connect_enabled INTEGER NOT NULL DEFAULT 1,
+        bootstrapped INTEGER NOT NULL DEFAULT 0,
+        memory_thread_id TEXT DEFAULT NULL,
+        memory_file_path TEXT DEFAULT NULL,
+        memory_markdown TEXT NOT NULL DEFAULT '',
+        last_pulsed_at TEXT DEFAULT NULL,
+        active_pulse_job_id TEXT DEFAULT NULL,
+        active_pulse_status TEXT NOT NULL DEFAULT 'idle',
+        pulse_schedule_id TEXT NOT NULL DEFAULT 'cms_default',
+        pulse_schedule_enabled INTEGER NOT NULL DEFAULT 0,
+        pulse_cadence_kind TEXT NOT NULL DEFAULT 'daily',
+        pulse_run_time_local TEXT NOT NULL DEFAULT '09:00',
+        pulse_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        pulse_weekday INTEGER DEFAULT NULL,
+        pulse_interval_hours INTEGER DEFAULT NULL,
+        pulse_cron_expr TEXT DEFAULT NULL,
+        pulse_preferred_cli_family TEXT NOT NULL DEFAULT 'auto',
+        pulse_next_run_at TEXT DEFAULT NULL,
+        pulse_last_run_at TEXT DEFAULT NULL,
+        pulse_offline_deferred INTEGER NOT NULL DEFAULT 0,
+        commercial_rules_memory_synced INTEGER NOT NULL DEFAULT 1,
+        pending_feedback_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    this.ensureCliMemoryStateSyncColumn();
+
+    const nowIso = new Date().toISOString();
+    const stateRow = this.db
+      .prepare(
+        "SELECT bootstrapped, memory_file_path, memory_markdown FROM platform_cli_memory_state WHERE owner_actor_id = ?",
+      )
+      .get(ownerActorId) as
+      | {
+          readonly bootstrapped: number;
+          readonly memory_file_path: string | null;
+          readonly memory_markdown: string;
+        }
+      | undefined;
+
+    // Strictly owner-scoped server disk path (NEVER shared across different `owner_actor_id`s, NEVER writes arbitrary Runner paths!)
+    const ownerScopedDiskPath =
+      this.resolveOwnerScopedDiskMemoryPath(ownerActorId);
+    const existingRunnerPath = stateRow?.memory_file_path?.trim() || null;
+    const hasExternalRunnerPath =
+      stateRow?.bootstrapped === 1 &&
+      existingRunnerPath !== null &&
+      existingRunnerPath !== "~/.botcamp/MEMORY.md" &&
+      (!ownerScopedDiskPath ||
+        path.resolve(existingRunnerPath) !== path.resolve(ownerScopedDiskPath));
+
+    const resolvedMemoryPath = hasExternalRunnerPath
+      ? existingRunnerPath
+      : (ownerScopedDiskPath ?? existingRunnerPath ?? "~/.botcamp/MEMORY.md");
+
+    let baseMarkdown = stateRow?.memory_markdown ?? "";
+    if (ownerScopedDiskPath && baseMarkdown.trim().length === 0) {
+      try {
+        if (
+          fs.existsSync(ownerScopedDiskPath) &&
+          !fs.lstatSync(ownerScopedDiskPath).isSymbolicLink()
+        ) {
+          baseMarkdown = fs.readFileSync(ownerScopedDiskPath, "utf8");
+        }
+      } catch {
+        // Ignore initial disk read error
+      }
+    }
+
+    const blockRegex =
+      /(?:^|\r?\n(?:\r?\n)?)[ \t]*(?:##[ \t]+商业报价与合同红线[^\r\n]*\r?\n[ \t\r\n]*)?[ \t]*<!--\s*BOTCAMP_COMMERCIAL_RULES_START\s*-->[\s\S]*?<!--\s*BOTCAMP_COMMERCIAL_RULES_END\s*-->[ \t]*/giu;
+    const stripAllBlocks = (src: string): string => {
+      let cur = src;
+      for (let pass = 0; pass < 8; pass += 1) {
+        blockRegex.lastIndex = 0;
+        if (!blockRegex.test(cur)) break;
+        blockRegex.lastIndex = 0;
+        cur = cur.replace(blockRegex, "\n\n");
+      }
+      return cur;
+    };
+
+    let nextMarkdown: string;
+    if (!renderedSection) {
+      nextMarkdown = stripAllBlocks(baseMarkdown)
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (nextMarkdown.length > 0) {
+        nextMarkdown = `${nextMarkdown}\n`;
+      }
+    } else if (
+      /<!--\s*BOTCAMP_COMMERCIAL_RULES_START\s*-->/iu.test(baseMarkdown)
+    ) {
+      blockRegex.lastIndex = 0;
+      let inserted = false;
+      const firstPass = baseMarkdown.replace(blockRegex, () => {
+        if (!inserted) {
+          inserted = true;
+          return "\n\n__BOTCAMP_COMMERCIAL_BLOCK_PLACEHOLDER__\n\n";
+        }
+        return "\n\n";
+      });
+      nextMarkdown = `${stripAllBlocks(firstPass)
+        .replace("__BOTCAMP_COMMERCIAL_BLOCK_PLACEHOLDER__", renderedSection)
+        .replace(/\n{3,}/g, "\n\n")
+        .trim()}\n`;
+    } else if (baseMarkdown.trim().length === 0) {
+      nextMarkdown = `# 我的小本本 · MEMORY.md\n\n${renderedSection}\n`;
+    } else {
+      const idxPos = baseMarkdown.indexOf("<!-- BOTCAMP_MEMORY_INDEX_START -->");
+      if (idxPos >= 0) {
+        const head = baseMarkdown.slice(0, idxPos).trimEnd();
+        const tail = baseMarkdown.slice(idxPos).trim();
+        nextMarkdown = `${head}\n\n${renderedSection}\n\n${tail}\n`;
+      } else {
+        nextMarkdown = `${baseMarkdown.trimEnd()}\n\n${renderedSection}\n`;
+      }
+    }
+
+    let diskSynced = true;
+    if (ownerScopedDiskPath) {
+      diskSynced = this.atomicWriteMarkdownFile(
+        ownerScopedDiskPath,
+        nextMarkdown,
+      );
+    }
+    if (hasExternalRunnerPath) {
+      diskSynced = false;
+    }
+
+    if (stateRow) {
+      this.db
+        .prepare(
+          `UPDATE platform_cli_memory_state
+           SET memory_file_path = ?,
+               memory_markdown = ?,
+               commercial_rules_memory_synced = ?,
+               updated_at = ?
+           WHERE owner_actor_id = ?`,
+        )
+        .run(
+          resolvedMemoryPath,
+          nextMarkdown,
+          diskSynced ? 1 : 0,
+          nowIso,
+          ownerActorId,
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO platform_cli_memory_state (
+             owner_actor_id, bootstrapped, memory_file_path, memory_markdown,
+             commercial_rules_memory_synced, pulse_schedule_id, created_at, updated_at
+           ) VALUES (?, 0, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          ownerActorId,
+          resolvedMemoryPath,
+          nextMarkdown,
+          diskSynced ? 1 : 0,
+          `cms_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          nowIso,
+          nowIso,
+        );
+    }
+
+    this.db
+      .prepare(
+        "UPDATE commercial_pricing_rules SET memory_synced = ? WHERE owner_actor_id = ?",
+      )
+      .run(diskSynced ? 1 : 0, ownerActorId);
+
+    const sha256 =
+      nextMarkdown.length > 0 ? sha256HexUtf8(nextMarkdown) : null;
+    return {
+      memory_file_path: resolvedMemoryPath,
+      memory_file_sha256: sha256,
+      memory_synced: diskSynced,
+    };
+  }
+
+  listCommercialRules(ownerActorId: string): CommercialRulesListResponse {
+    this.requireActorRowById(ownerActorId);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM commercial_pricing_rules
+         WHERE owner_actor_id = ?
+         ORDER BY updated_at DESC, rowid DESC`,
+      )
+      .all(ownerActorId) as unknown as CommercialPricingRuleRow[];
+
+    let memoryPath =
+      this.resolveOwnerScopedDiskMemoryPath(ownerActorId) ??
+      "~/.botcamp/MEMORY.md";
+    let memorySha: string | null = null;
+    let memorySynced = true;
+    const hasCliTable =
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_cli_memory_state'",
+        )
+        .get() !== undefined;
+    if (hasCliTable) {
+      this.ensureCliMemoryStateSyncColumn();
+      const st = this.db
+        .prepare(
+          "SELECT memory_file_path, memory_markdown, commercial_rules_memory_synced FROM platform_cli_memory_state WHERE owner_actor_id = ?",
+        )
+        .get(ownerActorId) as
+        | {
+            readonly memory_file_path: string | null;
+            readonly memory_markdown: string;
+            readonly commercial_rules_memory_synced?: number;
+          }
+        | undefined;
+      if (st) {
+        if (st.memory_file_path && st.memory_file_path.trim().length > 0) {
+          memoryPath = st.memory_file_path;
+        }
+        if (st.memory_markdown.length > 0) {
+          memorySha = sha256HexUtf8(st.memory_markdown);
+        }
+        if (typeof st.commercial_rules_memory_synced === "number") {
+          memorySynced = st.commercial_rules_memory_synced === 1;
+        }
+      }
+    }
+    if (rows.length > 0 && !rows.every((r) => r.memory_synced === 1)) {
+      memorySynced = false;
+    }
+
+    return Object.freeze({
+      rules: Object.freeze(
+        rows.map((r) => this.hydrateCommercialPricingRuleRow(r)),
+      ),
+      memory_file_path: memoryPath,
+      memory_file_sha256: memorySha,
+      memory_synced: memorySynced,
+    });
+  }
+
+  upsertCommercialRule(
+    ownerActorId: string,
+    input: UpsertCommercialRuleInput,
+  ): {
+    readonly rule: CommercialPricingRuleView;
+    readonly overview: CommercialRulesListResponse;
+  } {
+    const owner = this.requireActorRowById(ownerActorId);
+    if (owner.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human hosts can manage commercial pricing rules.",
+      );
+    }
+
+    const validCategories = new Set<CommercialRuleCategory>([
+      "payment_schedule",
+      "min_price_floor",
+      "delivery_duration",
+      "revision_cap",
+      "warranty_sla",
+      "tax_invoice",
+      "scope_exclusion",
+      "handover_condition",
+    ]);
+    if (!validCategories.has(input.category)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid commercial rule category "${String(input.category)}".`,
+      );
+    }
+    const title = sliceByCodePoints(
+      redactSensitiveDiagnostics(input.title ?? "").trim(),
+      120,
+    );
+    const clauseText = sliceByCodePoints(
+      redactSensitiveDiagnostics(input.clause_text ?? "").trim(),
+      1000,
+    );
+    if (title.length === 0 || clauseText.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Commercial rule requires non-empty "title" and "clause_text".',
+      );
+    }
+
+    // Security invariant: `min_price_floor` is ALWAYS `internal_guardrail_only` so internal cost/price floors NEVER leak to client contracts!
+    const visibility: CommercialRuleVisibility =
+      input.category === "min_price_floor" ||
+      input.visibility === "internal_guardrail_only"
+        ? "internal_guardrail_only"
+        : "client_contract_clause";
+    const enabled = input.enabled !== false;
+    if (input.category === "payment_schedule" && input.effect) {
+      const explicitSplits =
+        input.effect["payment_splits_pct"] ??
+        input.effect["splits_pct"] ??
+        input.effect["splits"];
+      if (explicitSplits !== undefined) {
+        if (
+          !Array.isArray(explicitSplits) ||
+          explicitSplits.length < 1 ||
+          explicitSplits.length > 8
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "分阶段付款比例（payment_splits_pct）必须为 1–8 项的正整数数组且总和等于 100%。",
+          );
+        }
+        const checkedNums = explicitSplits.map((v) =>
+          typeof v === "number" && Number.isSafeInteger(v) ? v : Number.NaN,
+        );
+        const sum = checkedNums.reduce((a, b) => a + b, 0);
+        if (
+          checkedNums.some((n) => !Number.isSafeInteger(n) || n <= 0) ||
+          sum !== 100
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "分阶段付款比例（payment_splits_pct）各项必须为正整数且总和等于 100%。",
+          );
+        }
+      }
+    }
+    const normalizedEffect = this.parseCommercialRuleEffect(
+      input.category,
+      title,
+      clauseText,
+      input.effect,
+    );
+    if (
+      input.category === "payment_schedule" &&
+      !Array.isArray(normalizedEffect["payment_splits_pct"])
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "分阶段付款比例（payment_splits_pct）各项必须为正整数且总和等于 100%。",
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const nowIso = new Date().toISOString();
+      const requestedRuleId = (input.rule_id ?? "").trim();
+      let ruleId = requestedRuleId;
+      let existing: CommercialPricingRuleRow | undefined;
+      if (ruleId.length > 0) {
+        existing = this.db
+          .prepare("SELECT * FROM commercial_pricing_rules WHERE rule_id = ?")
+          .get(ruleId) as CommercialPricingRuleRow | undefined;
+        if (existing && existing.owner_actor_id !== ownerActorId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "无权修改他人的商业红线规则。",
+          );
+        }
+      }
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE commercial_pricing_rules
+             SET category = ?, title = ?, clause_text = ?, visibility = ?,
+                 enabled = ?, effect_json = ?, source_task_id = ?, updated_at = ?
+             WHERE rule_id = ?`,
+          )
+          .run(
+            input.category,
+            title,
+            clauseText,
+            visibility,
+            enabled ? 1 : 0,
+            JSON.stringify(normalizedEffect),
+            input.source_task_id ?? existing.source_task_id ?? null,
+            nowIso,
+            ruleId,
+          );
+      } else {
+        ruleId =
+          ruleId.length > 0
+            ? ruleId
+            : `cpr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+        this.db
+          .prepare(
+            `INSERT INTO commercial_pricing_rules (
+               rule_id, owner_actor_id, category, title, clause_text, visibility,
+               enabled, effect_json, source_task_id, memory_synced, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          )
+          .run(
+            ruleId,
+            ownerActorId,
+            input.category,
+            title,
+            clauseText,
+            visibility,
+            enabled ? 1 : 0,
+            JSON.stringify(normalizedEffect),
+            input.source_task_id ?? null,
+            nowIso,
+            nowIso,
+          );
+      }
+
+      this.syncCommercialRulesToMemoryStoreAndDisk(ownerActorId);
+
+      const savedRow = this.db
+        .prepare("SELECT * FROM commercial_pricing_rules WHERE rule_id = ?")
+        .get(ruleId) as unknown as CommercialPricingRuleRow;
+      const rule = this.hydrateCommercialPricingRuleRow(savedRow);
+      const overview = this.listCommercialRules(ownerActorId);
+      return Object.freeze({ rule, overview });
+    });
+  }
+
+  deleteCommercialRule(
+    ownerActorId: string,
+    ruleId: string,
+  ): {
+    readonly deleted: boolean;
+    readonly overview: CommercialRulesListResponse;
+  } {
+    this.requireActorRowById(ownerActorId);
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare("SELECT * FROM commercial_pricing_rules WHERE rule_id = ?")
+        .get(ruleId.trim()) as CommercialPricingRuleRow | undefined;
+      if (!existing) {
+        return Object.freeze({
+          deleted: false,
+          overview: this.listCommercialRules(ownerActorId),
+        });
+      }
+      if (existing.owner_actor_id !== ownerActorId) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          "无权删除他人的商业红线规则。",
+        );
+      }
+      this.db
+        .prepare("DELETE FROM commercial_pricing_rules WHERE rule_id = ?")
+        .run(existing.rule_id);
+      this.syncCommercialRulesToMemoryStoreAndDisk(ownerActorId);
+      return Object.freeze({
+        deleted: true,
+        overview: this.listCommercialRules(ownerActorId),
+      });
+    });
+  }
+
+  private buildMilestoneWeekRanges(
+    totalWeeks: number,
+    stageCount: number,
+  ): readonly string[] {
+    const W = Math.max(1, Math.round(totalWeeks));
+    const K = Math.max(1, stageCount);
+    if (K === 1) {
+      return Object.freeze([W === 1 ? "第 1 周" : `第 1–${String(W)} 周`]);
+    }
+    const ranges: string[] = [];
+    let cursor = 1;
+    for (let i = 0; i < K; i += 1) {
+      if (i === K - 1) {
+        const start = Math.min(cursor, W);
+        ranges.push(
+          start === W
+            ? `第 ${String(W)} 周`
+            : `第 ${String(start)}–${String(W)} 周`,
+        );
+      } else {
+        const remainingStages = K - i;
+        const remainingWeeks = Math.max(1, W - cursor + 1);
+        const span = Math.max(
+          1,
+          Math.floor(remainingWeeks / remainingStages),
+        );
+        const end = Math.min(W, cursor + span - 1);
+        ranges.push(
+          cursor === end
+            ? `第 ${String(cursor)} 周`
+            : `第 ${String(cursor)}–${String(end)} 周`,
+        );
+        cursor = Math.min(W, end + 1);
+      }
+    }
+    return Object.freeze(ranges);
+  }
+
+  private computeHamiltonStageSplits(
+    totalMinor: number,
+    splitsPct: readonly number[],
+  ): readonly number[] {
+    if (splitsPct.length === 0) {
+      return Object.freeze([]);
+    }
+    if (!Number.isFinite(totalMinor) || totalMinor <= 0) {
+      return Object.freeze(splitsPct.map(() => 0));
+    }
+    const safeTotal = Math.round(totalMinor);
+    const totalBig = BigInt(safeTotal);
+    const pctSum = splitsPct.reduce((acc, p) => acc + Math.max(0, Math.round(p)), 0);
+    const denomBig = BigInt(pctSum > 0 ? pctSum : 100);
+    const floors: number[] = [];
+    const remainders: { readonly index: number; readonly rem: number }[] = [];
+    let floorSum = 0;
+    for (let i = 0; i < splitsPct.length; i += 1) {
+      const pct = Math.max(0, Math.round(splitsPct[i] ?? 0));
+      const exactNumerBig = totalBig * BigInt(pct);
+      const fl = Number(exactNumerBig / denomBig);
+      const rem = Number(exactNumerBig % denomBig);
+      floors.push(fl);
+      floorSum += fl;
+      remainders.push({ index: i, rem });
+    }
+    let remainderUnits = Math.max(0, safeTotal - floorSum);
+    remainders.sort((a, b) =>
+      b.rem !== a.rem ? b.rem - a.rem : a.index - b.index,
+    );
+    for (const item of remainders) {
+      if (remainderUnits <= 0) break;
+      floors[item.index] = (floors[item.index] ?? 0) + 1;
+      remainderUnits -= 1;
+    }
+    return Object.freeze(floors);
+  }
+
+  private normalizeIndustryTemplateKind(
+    raw: unknown,
+    fallback: IndustryTemplateKind = "software_ai",
+  ): IndustryTemplateKind {
+    if (
+      raw === "software_ai" ||
+      raw === "design_creative" ||
+      raw === "consulting_retainer" ||
+      raw === "agency_ops"
+    ) {
+      return raw;
+    }
+    return fallback;
+  }
+
+  private normalizeCommercialPricingMode(
+    raw: unknown,
+    fallback: CommercialPricingMode = "single",
+  ): CommercialPricingMode {
+    if (raw === "single" || raw === "tiered_gbb") {
+      return raw;
+    }
+    return fallback;
+  }
+
+  private resolveIndustryTemplateVocabulary(kind: IndustryTemplateKind): {
+    readonly singleStageTitle: string;
+    readonly m1Title: string;
+    readonly m1Deliverable: string;
+    readonly midTitleSuffix: string;
+    readonly midDeliverable: string;
+    readonly finalTitleSuffix: string;
+    readonly handoverAssetNounZh: string;
+    readonly clauseScopeNounZh: string;
+  } {
+    switch (kind) {
+      case "design_creative":
+        return {
+          singleStageTitle: "M1 · 全周期品牌创意设计与终验定稿移交",
+          m1Title: "M1 · 品牌策略对齐与视觉概念提案",
+          m1Deliverable: "创意方向定位、情绪板与核心视觉概念提案确认",
+          midTitleSuffix: "核心视觉系统深化与应用延展",
+          midDeliverable: "主视觉规范深化、核心触点延展设计与样机走查",
+          finalTitleSuffix: "终验定稿与设计资产移交归档",
+          handoverAssetNounZh: "设计源文件与视觉规范包",
+          clauseScopeNounZh: "视觉延展物料",
+        };
+      case "consulting_retainer":
+        return {
+          singleStageTitle: "M1 · 全周期专项诊断咨询与战略成果移交",
+          m1Title: "M1 · 业务现状尽调与关键问题诊断",
+          m1Deliverable: "组织与业务现状访谈尽调、核心瓶颈诊断框架对齐",
+          midTitleSuffix: "专项策略方案制定与落地工作坊",
+          midDeliverable: "专项策略路线图、关键指标拆解与管理层共识工作坊",
+          finalTitleSuffix: "终验复盘与顾问成果移交归档",
+          handoverAssetNounZh: "诊断报告与战略陪跑 SOP",
+          clauseScopeNounZh: "专项咨询课题",
+        };
+      case "agency_ops":
+        return {
+          singleStageTitle: "M1 · 全周期矩阵代运营执行与增长复盘移交",
+          m1Title: "M1 · 账号诊断建联与增长投放排期",
+          m1Deliverable: "矩阵账号基线诊断、受众策略与月度内容/投放排期锁定",
+          midTitleSuffix: "内容矩阵执行与投放转化调优",
+          midDeliverable: "核心内容排期执行、投放素材测试与周度转化数据调优",
+          finalTitleSuffix: "阶段结案与运营复盘移交归档",
+          handoverAssetNounZh: "运营排期与增长投放复盘包",
+          clauseScopeNounZh: "运营渠道或投放计划",
+        };
+      case "software_ai":
+      default:
+        return {
+          singleStageTitle: "M1 · 全周期研发交付与终验移交",
+          m1Title: "M1 · 需求锁定与系统架构蓝图",
+          m1Deliverable: "业务范围边界清单、技术架构蓝图与联调排期计划确认",
+          midTitleSuffix: "核心模块研发与联调测试",
+          midDeliverable: "核心功能模块研发实现、接口联调演示与主流程闭环走查",
+          finalTitleSuffix: "终验上线与资产移交归档",
+          handoverAssetNounZh: "源码仓库与生产部署包",
+          clauseScopeNounZh: "功能模块",
+        };
+    }
+  }
+
+  private sanitizeCommercialProposalDomainIR(
+    raw: unknown,
+  ): CommercialProposalDomainIR | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return null;
+    }
+    const obj = raw as Record<string, unknown>;
+    if (obj["schema"] !== "botcamp.commercial_wbs_ir.v1") {
+      return null;
+    }
+    const privateIntelLeakRe =
+      /(?:min_price_floor|min_price_minor|floor_minor|target_minor|quoted_total_minor|host_only_pricing_intel|internal_guardrail_only|total_estimated_person_days|accelerator_reuse_ratio_pct|suggested_quote_range(?:_minor)?|probed_asset_aliases|memory_pitfall_hits|hard_disqualifier|fit_score|completeness_pct|\b(?:private|internal|secret|bottom|reserve)\s+(?:minimum|min|floor|quote|price|pricing|rate)\b|\b(?:minimum|floor|reserve)\s+(?:quote|price|budget|fee)\b|\bperson[-_\s]?days?\b|内部底价|成本底价|底价红线|起接底价|起接价|最低报价|最低预算|内部核价|核价底牌|预估总人天|建议报价区间|(?:内部)?底价\s*[:：=为是]?\s*[¥￥$]?\s*\d)/iu;
+    const scrubField = (val: unknown, maxLen: number): string => {
+      if (typeof val !== "string") return "";
+      const preCleaned = this.sanitizePublicAcceptanceText(val, null)
+        .replace(/\[local-path\]|\[workspace\]/g, "参考工程模块")
+        .replace(
+          /\b(?:min_price_floor|min_price_minor|floor_minor|target_minor|quoted_total_minor|host_only_pricing_intel|internal_guardrail_only|total_estimated_person_days|accelerator_reuse_ratio_pct|suggested_quote_range(?:_minor)?)\s*[:=]?\s*[^\s,;，；。)）]*/giu,
+          "",
+        );
+      const safeSentences = preCleaned
+        .split(/(?<=[。！？.!?\n；;])\s*|\r?\n+/u)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !privateIntelLeakRe.test(s));
+      const clean = sliceByCodePoints(
+        safeSentences.join(" ").replace(/\s+/g, " ").trim(),
+        maxLen,
+      );
+      if (!clean || privateIntelLeakRe.test(clean)) {
+        return "";
+      }
+      return clean;
+    };
+
+    const rawDiag =
+      obj["architecture_diagnosis"] &&
+      typeof obj["architecture_diagnosis"] === "object"
+        ? (obj["architecture_diagnosis"] as Record<string, unknown>)
+        : {};
+    const summaryZh =
+      scrubField(rawDiag["summary_zh"], 360) ||
+      "基于需求范围完成结构化模块拆解与阶段验收标准对齐。";
+    const rawAccels = Array.isArray(rawDiag["proven_accelerators_zh"])
+      ? rawDiag["proven_accelerators_zh"]
+      : [];
+    const provenAcceleratorsZh: string[] = [];
+    for (const item of rawAccels) {
+      const c = scrubField(item, 140);
+      if (c.length >= 2 && !provenAcceleratorsZh.includes(c)) {
+        provenAcceleratorsZh.push(c);
+      }
+      if (provenAcceleratorsZh.length >= 6) break;
+    }
+
+    const rawModules = Array.isArray(obj["wbs_modules"])
+      ? obj["wbs_modules"]
+      : [];
+    const wbsModules: CommercialWbsModuleIR[] = [];
+    for (let i = 0; i < rawModules.length && wbsModules.length < 12; i += 1) {
+      const m = rawModules[i];
+      if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+      const mObj = m as Record<string, unknown>;
+      const titleZh = scrubField(mObj["title_zh"], 90);
+      const deliverableZh = scrubField(mObj["deliverable_zh"], 180);
+      if (!titleZh || !deliverableZh) continue;
+      const acceptanceStdZh =
+        scrubField(mObj["acceptance_std_zh"], 180) ||
+        "按锁定功能规格完成主流程演示与验收走查";
+      const rawId = scrubField(mObj["module_id"], 24);
+      const moduleId =
+        rawId && /^[A-Za-z0-9_-]{2,24}$/.test(rawId)
+          ? rawId
+          : `WBS-${String(wbsModules.length + 1).padStart(2, "0")}`;
+      const rawMsIdx =
+        typeof mObj["milestone_index"] === "number" &&
+        Number.isFinite(mObj["milestone_index"])
+          ? Math.max(1, Math.min(8, Math.round(mObj["milestone_index"])))
+          : Math.min(3, wbsModules.length + 1);
+      const estDays =
+        typeof mObj["estimated_days"] === "number" &&
+        Number.isFinite(mObj["estimated_days"])
+          ? Math.max(0.5, Math.min(365, Math.round(mObj["estimated_days"] * 2) / 2))
+          : 3;
+      const buildMode: CommercialWbsModuleIR["build_mode"] =
+        mObj["build_mode"] === "accelerator_adapt" ||
+        mObj["build_mode"] === "third_party_integration"
+          ? mObj["build_mode"]
+          : "net_new_custom";
+      wbsModules.push(
+        Object.freeze({
+          module_id: moduleId,
+          milestone_index: rawMsIdx,
+          title_zh: titleZh,
+          deliverable_zh: deliverableZh,
+          acceptance_std_zh: acceptanceStdZh,
+          estimated_days: estDays,
+          build_mode: buildMode,
+        }),
+      );
+    }
+    if (wbsModules.length === 0) {
+      return null;
+    }
+
+    const rawRisks = Array.isArray(obj["technical_risks_and_boundaries"])
+      ? obj["technical_risks_and_boundaries"]
+      : [];
+    const technicalRisks: CommercialTechnicalRiskIR[] = [];
+    for (let i = 0; i < rawRisks.length && technicalRisks.length < 8; i += 1) {
+      const r = rawRisks[i];
+      if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+      const rObj = r as Record<string, unknown>;
+      const riskTitleZh = scrubField(rObj["risk_title_zh"], 80);
+      const clientPrereqZh = scrubField(rObj["client_prerequisite_zh"], 180);
+      const scopeExclusionZh = scrubField(rObj["scope_exclusion_zh"], 180);
+      if (!riskTitleZh || (!clientPrereqZh && !scopeExclusionZh)) continue;
+      technicalRisks.push(
+        Object.freeze({
+          risk_title_zh: riskTitleZh,
+          client_prerequisite_zh:
+            clientPrereqZh || "需客户按排期节点提供对接接口与测试环境权限",
+          scope_exclusion_zh:
+            scopeExclusionZh || "超出本模块约定边界的定制改造按增补单另行核算",
+        }),
+      );
+    }
+
+    const recommendedWeeks =
+      typeof obj["recommended_delivery_weeks"] === "number" &&
+      Number.isFinite(obj["recommended_delivery_weeks"])
+        ? Math.max(1, Math.min(104, Math.round(obj["recommended_delivery_weeks"])))
+        : Math.max(
+            1,
+            Math.min(
+              104,
+              Math.ceil(
+                wbsModules.reduce((s, m) => s + m.estimated_days, 0) / 5,
+              ),
+            ),
+          );
+
+    let hostIntel: CommercialHostOnlyPricingIntel | null = null;
+    if (
+      obj["host_only_pricing_intel"] &&
+      typeof obj["host_only_pricing_intel"] === "object" &&
+      !Array.isArray(obj["host_only_pricing_intel"])
+    ) {
+      const hi = obj["host_only_pricing_intel"] as Record<string, unknown>;
+      const totalDays =
+        typeof hi["total_estimated_person_days"] === "number" &&
+        Number.isFinite(hi["total_estimated_person_days"])
+          ? Math.max(
+              0.5,
+              Math.min(1000, Math.round(hi["total_estimated_person_days"] * 2) / 2),
+            )
+          : wbsModules.reduce((s, m) => s + m.estimated_days, 0);
+      const reusePct =
+        typeof hi["accelerator_reuse_ratio_pct"] === "number" &&
+        Number.isFinite(hi["accelerator_reuse_ratio_pct"])
+          ? Math.max(0, Math.min(100, Math.round(hi["accelerator_reuse_ratio_pct"])))
+          : 0;
+      const aliases = Array.isArray(hi["probed_asset_aliases"])
+        ? hi["probed_asset_aliases"]
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .slice(0, 8)
+            .map((x) => sliceByCodePoints(this.sanitizePublicAcceptanceText(x, null).trim(), 60))
+        : [];
+      const pitfalls = Array.isArray(hi["memory_pitfall_hits"])
+        ? hi["memory_pitfall_hits"]
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .slice(0, 8)
+            .map((x) => sliceByCodePoints(redactSensitiveDiagnostics(x).trim(), 140))
+        : [];
+      const rawRange =
+        hi["suggested_quote_range_minor"] &&
+        typeof hi["suggested_quote_range_minor"] === "object"
+          ? (hi["suggested_quote_range_minor"] as Record<string, unknown>)
+          : {};
+      const floorMinor =
+        typeof rawRange["floor_minor"] === "number" &&
+        Number.isFinite(rawRange["floor_minor"]) &&
+        rawRange["floor_minor"] >= 0
+          ? Math.round(rawRange["floor_minor"])
+          : 0;
+      const targetMinor =
+        typeof rawRange["target_minor"] === "number" &&
+        Number.isFinite(rawRange["target_minor"]) &&
+        rawRange["target_minor"] >= floorMinor
+          ? Math.round(rawRange["target_minor"])
+          : floorMinor;
+      const rangeCur =
+        typeof rawRange["currency"] === "string" && rawRange["currency"].trim()
+          ? rawRange["currency"].trim().toUpperCase()
+          : "CNY";
+      hostIntel = Object.freeze({
+        total_estimated_person_days: totalDays,
+        accelerator_reuse_ratio_pct: reusePct,
+        probed_asset_aliases: Object.freeze(aliases),
+        memory_pitfall_hits: Object.freeze(pitfalls),
+        suggested_quote_range_minor: Object.freeze({
+          floor_minor: floorMinor,
+          target_minor: targetMinor,
+          currency: rangeCur,
+        }),
+      });
+    }
+
+    return Object.freeze({
+      schema: "botcamp.commercial_wbs_ir.v1" as const,
+      architecture_diagnosis: Object.freeze({
+        summary_zh: summaryZh,
+        proven_accelerators_zh: Object.freeze(provenAcceleratorsZh),
+      }),
+      wbs_modules: Object.freeze(wbsModules),
+      technical_risks_and_boundaries: Object.freeze(technicalRisks),
+      recommended_delivery_weeks: recommendedWeeks,
+      host_only_pricing_intel: hostIntel,
+    });
+  }
+
+  private normalizeCommercialNarrativeBlocks(
+    rawBlocks: readonly string[] | undefined,
+  ): readonly string[] {
+    if (!Array.isArray(rawBlocks)) {
+      return Object.freeze([]);
+    }
+    const out: string[] = [];
+    for (const item of rawBlocks) {
+      if (typeof item !== "string") continue;
+      const clean = sliceByCodePoints(
+        this.sanitizePublicAcceptanceText(item, null).trim(),
+        600,
+      );
+      if (
+        clean.length >= 2 &&
+        !clean.includes("[local-path]") &&
+        !clean.includes("[workspace]") &&
+        !/(?:min_price_floor|min_price_minor|floor_minor|host_only_pricing_intel|internal_guardrail_only|hard_disqualifier|内部底价|成本底价|底价红线|起接底价|fit_score|completeness_pct)/iu.test(
+          clean,
+        )
+      ) {
+        out.push(clean);
+      }
+      if (out.length >= 8) break;
+    }
+    return Object.freeze(out);
+  }
+
+  private resolveAndValidateTieredCpq(params: {
+    readonly pricingMode: CommercialPricingMode;
+    readonly industryTemplateKind: IndustryTemplateKind;
+    readonly baseTotalMinor: number | null;
+    readonly minPriceFloorMinor: number | null;
+    readonly deliveryWeeks: number;
+    readonly paymentSplitsPct: readonly number[];
+    readonly maxFreeRevisions: number;
+    readonly warrantyDays: number;
+    readonly handoverPolicy: "after_100pct_payment" | "on_final_acceptance";
+    readonly quotedCurrency: string;
+    readonly explicitTiers?: readonly CommercialProposalTierOption[];
+    readonly explicitAddons?: readonly CommercialProposalAddonOption[];
+    readonly explicitDefaultTierId?: string | null;
+  }): {
+    readonly tiers: readonly CommercialProposalTierOption[];
+    readonly addons: readonly CommercialProposalAddonOption[];
+    readonly defaultTierId: string | null;
+  } {
+    const normalizeAddons = (
+      rawAddons: readonly CommercialProposalAddonOption[] | undefined,
+      synthesizeDefaults: boolean,
+    ): readonly CommercialProposalAddonOption[] => {
+      if (Array.isArray(rawAddons)) {
+        const list: CommercialProposalAddonOption[] = [];
+        const seen = new Set<string>();
+        for (let i = 0; i < rawAddons.length && list.length < 10; i += 1) {
+          const a = rawAddons[i];
+          if (!a || typeof a !== "object") continue;
+          const addonId = sliceByCodePoints(String(a.addon_id ?? "").trim(), 48) || `addon_${String(i + 1)}`;
+          if (seen.has(addonId)) continue;
+          const title = sliceByCodePoints(
+            this.sanitizePublicAcceptanceText(String(a.title ?? ""), null).trim(),
+            80,
+          );
+          if (!title) continue;
+          if (
+            typeof a.price_minor !== "number" ||
+            !Number.isSafeInteger(a.price_minor) ||
+            a.price_minor < 0
+          ) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.VALIDATION_FAILED,
+              400,
+              `增值包 "${title}" 的 price_minor 必须为非负安全整数（单位：分/cent）。`,
+            );
+          }
+          const priceMinor = a.price_minor;
+          const deltaWeeks =
+            typeof a.delta_delivery_weeks === "number" &&
+            Number.isFinite(a.delta_delivery_weeks)
+              ? Math.max(-20, Math.min(52, Math.round(a.delta_delivery_weeks)))
+              : 0;
+          seen.add(addonId);
+          list.push(
+            Object.freeze({
+              addon_id: addonId,
+              title,
+              summary: sliceByCodePoints(
+                this.sanitizePublicAcceptanceText(String(a.summary ?? ""), null).trim(),
+                180,
+              ),
+              price_minor: priceMinor,
+              delta_delivery_weeks: deltaWeeks,
+              default_selected: Boolean(a.default_selected),
+            }),
+          );
+        }
+        return Object.freeze(list);
+      }
+      if (!synthesizeDefaults) {
+        return Object.freeze([]);
+      }
+      const anchor =
+        params.baseTotalMinor ??
+        params.minPriceFloorMinor ??
+        (params.quotedCurrency === "USD" ? 1_000_000 : 8_000_000);
+      const vocab = this.resolveIndustryTemplateVocabulary(
+        params.industryTemplateKind,
+      );
+      return Object.freeze([
+        Object.freeze({
+          addon_id: "addon_priority_sprint",
+          title: "优先档期与加急联调通道",
+          summary: `协调核心团队优先排期并缩短关键节点评审等待，保障${vocab.handoverAssetNounZh}提前就绪`,
+          price_minor: Math.max(10_000, Math.round(anchor * 0.15)),
+          delta_delivery_weeks: 0,
+          default_selected: false,
+        }),
+        Object.freeze({
+          addon_id: "addon_extended_care",
+          title: "季度深度陪跑与专项优化支持",
+          summary: "终验后额外延长 90 天专属顾问巡检、细节调优与团队赋能答疑",
+          price_minor: Math.max(10_000, Math.round(anchor * 0.2)),
+          delta_delivery_weeks: 1,
+          default_selected: false,
+        }),
+      ]);
+    };
+
+    if (params.pricingMode !== "tiered_gbb") {
+      return {
+        tiers: Object.freeze([]),
+        addons: normalizeAddons(params.explicitAddons, false),
+        defaultTierId: null,
+      };
+    }
+
+    let tiers: CommercialProposalTierOption[] = [];
+    if (Array.isArray(params.explicitTiers) && params.explicitTiers.length > 0) {
+      const seenIds = new Set<string>();
+      for (let i = 0; i < params.explicitTiers.length && tiers.length < 5; i += 1) {
+        const t = params.explicitTiers[i];
+        if (!t || typeof t !== "object") continue;
+        const tierId =
+          sliceByCodePoints(String(t.tier_id ?? "").trim(), 48) ||
+          `tier_${String(i + 1)}`;
+        if (seenIds.has(tierId)) continue;
+        const name = sliceByCodePoints(
+          this.sanitizePublicAcceptanceText(String(t.name ?? ""), null).trim(),
+          80,
+        );
+        if (!name) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "套餐档位（tiers）的 name 不能为空。",
+          );
+        }
+        if (
+          typeof t.quoted_total_minor !== "number" ||
+          !Number.isSafeInteger(t.quoted_total_minor) ||
+          t.quoted_total_minor <= 0
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `套餐档位「${name}」的 quoted_total_minor 必须为正安全整数（单位：分/cent）。`,
+          );
+        }
+        const splits: number[] = Array.isArray(t.payment_splits_pct)
+          ? (t.payment_splits_pct as unknown[]).map((n: unknown) =>
+              typeof n === "number" && Number.isSafeInteger(n)
+                ? n
+                : Number.NaN,
+            )
+          : [...params.paymentSplitsPct];
+        if (
+          splits.length < 1 ||
+          splits.length > 8 ||
+          splits.some((n: number) => !Number.isSafeInteger(n) || n <= 0) ||
+          splits.reduce((a: number, b: number) => a + b, 0) !== 100
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `套餐档位「${name}」的分期付款比例（payment_splits_pct）各项必须为正整数且总和等于 100%。`,
+          );
+        }
+        seenIds.add(tierId);
+        tiers.push(
+          Object.freeze({
+            tier_id: tierId,
+            name,
+            badge_label:
+              typeof t.badge_label === "string" && t.badge_label.trim()
+                ? sliceByCodePoints(
+                    this.sanitizePublicAcceptanceText(t.badge_label, null).trim(),
+                    32,
+                  )
+                : null,
+            is_recommended: Boolean(t.is_recommended),
+            summary: sliceByCodePoints(
+              this.sanitizePublicAcceptanceText(String(t.summary ?? ""), null).trim(),
+              200,
+            ),
+            deliverables: Object.freeze(
+              (Array.isArray(t.deliverables)
+                ? (t.deliverables as unknown[])
+                : []
+              )
+                .filter(
+                  (d: unknown): d is string =>
+                    typeof d === "string" && d.trim().length > 0,
+                )
+                .slice(0, 8)
+                .map((d: string) =>
+                  sliceByCodePoints(this.sanitizePublicAcceptanceText(d, null).trim(), 140),
+                ),
+            ),
+            exclusions: Object.freeze(
+              (Array.isArray(t.exclusions)
+                ? (t.exclusions as unknown[])
+                : []
+              )
+                .filter(
+                  (d: unknown): d is string =>
+                    typeof d === "string" && d.trim().length > 0,
+                )
+                .slice(0, 6)
+                .map((d: string) =>
+                  sliceByCodePoints(this.sanitizePublicAcceptanceText(d, null).trim(), 140),
+                ),
+            ),
+            quoted_total_minor: t.quoted_total_minor,
+            delivery_weeks:
+              typeof t.delivery_weeks === "number" && Number.isFinite(t.delivery_weeks)
+                ? Math.max(1, Math.min(104, Math.round(t.delivery_weeks)))
+                : params.deliveryWeeks,
+            payment_splits_pct: Object.freeze(splits),
+            max_free_revisions:
+              typeof t.max_free_revisions === "number" &&
+              Number.isFinite(t.max_free_revisions)
+                ? Math.max(0, Math.min(20, Math.round(t.max_free_revisions)))
+                : params.maxFreeRevisions,
+            warranty_days:
+              typeof t.warranty_days === "number" && Number.isFinite(t.warranty_days)
+                ? Math.max(0, Math.min(730, Math.round(t.warranty_days)))
+                : params.warrantyDays,
+            handover_policy:
+              t.handover_policy === "after_100pct_payment" ||
+              t.handover_policy === "on_final_acceptance"
+                ? t.handover_policy
+                : params.handoverPolicy,
+          }),
+        );
+      }
+    } else {
+      const anchorMinor =
+        params.baseTotalMinor ??
+        params.minPriceFloorMinor ??
+        (params.quotedCurrency === "USD" ? 1_500_000 : 10_000_000);
+      const goodMinor =
+        params.minPriceFloorMinor !== null
+          ? Math.max(params.minPriceFloorMinor, Math.round(anchorMinor * 0.65))
+          : Math.max(100, Math.round(anchorMinor * 0.65));
+      const betterMinor = Math.max(goodMinor, anchorMinor);
+      const bestMinor = Math.max(betterMinor, Math.round(betterMinor * 1.5));
+      const vocab = this.resolveIndustryTemplateVocabulary(
+        params.industryTemplateKind,
+      );
+      tiers = [
+        Object.freeze({
+          tier_id: "tier_good",
+          name: "先导核心验证版（Good）",
+          badge_label: "轻量起步",
+          is_recommended: false,
+          summary: `聚焦最核心主流程快速落地验证，精简非关键${vocab.clauseScopeNounZh}`,
+          deliverables: Object.freeze([
+            vocab.m1Deliverable,
+            `核心主路径交付与基础验收（不含次级扩展${vocab.clauseScopeNounZh}）`,
+          ]),
+          exclusions: Object.freeze([
+            `多轮深度定制扩展${vocab.clauseScopeNounZh}与驻场培训`,
+          ]),
+          quoted_total_minor: goodMinor,
+          delivery_weeks: Math.max(1, Math.round(params.deliveryWeeks * 0.75)),
+          payment_splits_pct: Object.freeze([...params.paymentSplitsPct]),
+          max_free_revisions: Math.max(1, params.maxFreeRevisions - 1),
+          warranty_days: Math.max(7, Math.round(params.warrantyDays * 0.5)),
+          handover_policy: params.handoverPolicy,
+        }),
+        Object.freeze({
+          tier_id: "tier_better",
+          name: "标准商业全案版（Better）",
+          badge_label: "主理人推荐",
+          is_recommended: true,
+          summary: `完整覆盖本次约定需求范围、标准修订保障与${vocab.handoverAssetNounZh}移交`,
+          deliverables: Object.freeze([
+            vocab.m1Deliverable,
+            vocab.midDeliverable,
+            `正式${vocab.handoverAssetNounZh}与 ${String(params.warrantyDays)} 天质保支持`,
+          ]),
+          exclusions: Object.freeze([
+            `未列入本期范围边界的第三方商用授权与跨期新增${vocab.clauseScopeNounZh}`,
+          ]),
+          quoted_total_minor: betterMinor,
+          delivery_weeks: params.deliveryWeeks,
+          payment_splits_pct: Object.freeze([...params.paymentSplitsPct]),
+          max_free_revisions: params.maxFreeRevisions,
+          warranty_days: params.warrantyDays,
+          handover_policy: params.handoverPolicy,
+        }),
+        Object.freeze({
+          tier_id: "tier_best",
+          name: "旗舰深度护航版（Best）",
+          badge_label: "高阶全包",
+          is_recommended: false,
+          summary: `在标准全案基础上包含高阶扩展${vocab.clauseScopeNounZh}、额外修订配额与延长质保护航`,
+          deliverables: Object.freeze([
+            vocab.m1Deliverable,
+            `${vocab.midDeliverable} + 高阶扩展模块`,
+            `完整${vocab.handoverAssetNounZh}、团队赋能培训与双倍质保周期`,
+          ]),
+          exclusions: Object.freeze(["第三方云厂商或平台官方硬性资源账单"]),
+          quoted_total_minor: bestMinor,
+          delivery_weeks: Math.min(104, Math.max(params.deliveryWeeks + 1, Math.round(params.deliveryWeeks * 1.35))),
+          payment_splits_pct: Object.freeze([...params.paymentSplitsPct]),
+          max_free_revisions: params.maxFreeRevisions + 1,
+          warranty_days: Math.max(30, params.warrantyDays * 2),
+          handover_policy: params.handoverPolicy,
+        }),
+      ];
+    }
+
+    const recommendedTier =
+      tiers.find((t) => t.tier_id === params.explicitDefaultTierId) ??
+      tiers.find((t) => t.is_recommended) ??
+      tiers[0] ??
+      null;
+    return {
+      tiers: Object.freeze(tiers),
+      addons: normalizeAddons(params.explicitAddons, true),
+      defaultTierId: recommendedTier?.tier_id ?? null,
+    };
+  }
+
+  private compileCommercialProposal(params: {
+    readonly taskId: string;
+    readonly revision: number;
+    readonly host: ActorRow;
+    readonly clientName: string;
+    readonly contactLine: string;
+    readonly applicantSummary: string;
+    readonly publicScopeSummary: string;
+    readonly publicQuestionsToAsk?: string;
+    readonly qaHighlights: readonly string[];
+    readonly scorecard: LeadQualificationScorecard;
+    readonly ownerPrivateNote: string;
+    readonly deliverableKind: "quote_proposal" | "due_diligence_memo";
+    readonly industryTemplateKind?: IndustryTemplateKind;
+    readonly pricingMode?: CommercialPricingMode;
+    readonly tiersOverride?: readonly CommercialProposalTierOption[];
+    readonly addonsOverride?: readonly CommercialProposalAddonOption[];
+    readonly defaultTierIdOverride?: string | null;
+    readonly domainIr?: CommercialProposalDomainIR | null;
+    readonly narrativeBlocks?: readonly string[];
+    readonly wbsProbeStatus?: WbsProbeStatus;
+    readonly hasPeerReferenceAnchor?: boolean;
+    readonly identifiedBudget: {
+      readonly currency: string;
+      readonly amount_minor: number;
+    } | null;
+    readonly cliMemoryMarkdown?: string;
+    readonly cliMemoryPreferenceRules?: readonly string[];
+    readonly quotedTotalMinorOverride?: number | null;
+    readonly quotedCurrencyOverride?: string;
+    readonly deliveryWeeksOverride?: number;
+    readonly disabledRuleIds?: readonly string[];
+    readonly paymentSplitsPctOverride?: readonly number[];
+  }): {
+    readonly docTitle: string;
+    readonly artifactFilename: string;
+    readonly markdown: string;
+    readonly compilation: TaskCommercialCompilationView;
+    readonly firstMilestoneSummary: string;
+    readonly kickoffNextStepNote: string;
+    readonly pendingConfirmations: readonly string[];
+  } {
+    const disabledSet = new Set(
+      (params.disabledRuleIds ?? []).map((id) => id.trim()).filter(Boolean),
+    );
+
+    const structuredRuleRows = this.db
+      .prepare(
+        `SELECT * FROM commercial_pricing_rules
+         WHERE owner_actor_id = ? AND enabled = 1
+         ORDER BY updated_at ASC, rowid ASC`,
+      )
+      .all(params.host.actor_id) as unknown as CommercialPricingRuleRow[];
+
+    let paymentSplitsPct: number[] = [50, 30, 20];
+    let deliveryWeeks: number | null = null;
+    let maxFreeRevisions = 2;
+    let warrantyDays = 14;
+    const handoverState: {
+      policy: "after_100pct_payment" | "on_final_acceptance";
+    } = { policy: "on_final_acceptance" };
+    let taxPolicyLabel =
+      "报价默认不含税；如需开具增值税发票或涉及第三方云资源/商用授权按实另计";
+    const minPriceFloorState: {
+      value: {
+        readonly amount_minor: number;
+        readonly currency: string;
+        readonly title: string;
+      } | null;
+    } = { value: null };
+
+    const appliedRules: {
+      readonly rule_id: string;
+      readonly category: CommercialRuleCategory;
+      readonly title: string;
+      readonly effect_summary: string;
+      readonly visibility: CommercialRuleVisibility;
+    }[] = [];
+    const clientClauseBullets: string[] = [];
+    const seenClauseNorm = new Set<string>();
+    const parametricCategories = new Set<CommercialRuleCategory>([
+      "payment_schedule",
+      "delivery_duration",
+      "revision_cap",
+      "warranty_sla",
+      "handover_condition",
+      "tax_invoice",
+    ]);
+    const latestParametricClauseByCategory = new Map<
+      CommercialRuleCategory,
+      { readonly label: string; readonly text: string }
+    >();
+    const nonParametricClientClauses: {
+      readonly label: string;
+      readonly text: string;
+    }[] = [];
+
+    const registerClientClause = (label: string, text: string): void => {
+      const clean = this.sanitizePublicAcceptanceText(text, null).trim();
+      if (
+        clean.length < 3 ||
+        clean.includes("[local-path]") ||
+        clean.includes("[REDACTED")
+      ) {
+        return;
+      }
+      const norm = clean.toLowerCase();
+      if (seenClauseNorm.has(norm)) return;
+      seenClauseNorm.add(norm);
+      clientClauseBullets.push(`- **[${label}]** ${clean}`);
+    };
+
+    const applyRuleEffect = (
+      ruleId: string,
+      category: CommercialRuleCategory,
+      title: string,
+      clauseText: string,
+      visibility: CommercialRuleVisibility,
+      eff: Readonly<Record<string, unknown>>,
+    ): void => {
+      // P0 Zero-Leakage Invariant: `internal_guardrail_only` rules may ONLY populate host-only
+      // internal guardrails (`minPriceFloor` for internal warning diagnostics) — NEVER mutate
+      // client-facing contract terms (`paymentSplitsPct`, `deliveryWeeks`, `taxPolicyLabel`, etc.)!
+      if (
+        category === "min_price_floor" &&
+        typeof eff["min_price_minor"] === "number"
+      ) {
+        minPriceFloorState.value = {
+          amount_minor: eff["min_price_minor"],
+          currency:
+            typeof eff["currency"] === "string" ? eff["currency"] : "CNY",
+          title,
+        };
+      } else if (visibility === "client_contract_clause") {
+        if (
+          category === "payment_schedule" &&
+          Array.isArray(eff["payment_splits_pct"])
+        ) {
+          const candidateSplits = (eff["payment_splits_pct"] as unknown[])
+            .map((n) => (typeof n === "number" ? Math.round(n) : Number.NaN))
+            .filter((n) => Number.isSafeInteger(n) && n > 0);
+          if (
+            candidateSplits.length >= 1 &&
+            candidateSplits.length <= 8 &&
+            candidateSplits.length ===
+              (eff["payment_splits_pct"] as unknown[]).length &&
+            candidateSplits.reduce((a, b) => a + b, 0) === 100
+          ) {
+            paymentSplitsPct = candidateSplits;
+          }
+        } else if (
+          category === "delivery_duration" &&
+          typeof eff["delivery_weeks"] === "number"
+        ) {
+          deliveryWeeks = eff["delivery_weeks"];
+        } else if (
+          category === "revision_cap" &&
+          typeof eff["max_free_revisions"] === "number"
+        ) {
+          maxFreeRevisions = eff["max_free_revisions"];
+        } else if (
+          category === "warranty_sla" &&
+          typeof eff["warranty_days"] === "number"
+        ) {
+          warrantyDays = eff["warranty_days"];
+        } else if (
+          category === "handover_condition" &&
+          (eff["handover_policy"] === "after_100pct_payment" ||
+            eff["handover_policy"] === "on_final_acceptance")
+        ) {
+          handoverState.policy = eff["handover_policy"];
+        } else if (
+          category === "tax_invoice" &&
+          typeof eff["tax_policy_label"] === "string"
+        ) {
+          const safeTax = this.sanitizePublicAcceptanceText(
+            eff["tax_policy_label"],
+            null,
+          ).trim();
+          if (safeTax.length > 0) {
+            taxPolicyLabel = safeTax;
+          }
+        }
+      }
+
+      const effSummary = this.summarizeCommercialRuleEffectZh(
+        category,
+        eff,
+        clauseText,
+      );
+      appliedRules.push(
+        Object.freeze({
+          rule_id: ruleId,
+          category,
+          title,
+          effect_summary: effSummary,
+          visibility,
+        }),
+      );
+      if (visibility === "client_contract_clause") {
+        if (parametricCategories.has(category)) {
+          latestParametricClauseByCategory.set(category, {
+            label: title,
+            text: clauseText,
+          });
+        } else {
+          nonParametricClientClauses.push({ label: title, text: clauseText });
+        }
+      }
+    };
+
+    // 1. Collect legacy/unstructured rules from `platform_bot_memories` and `MEMORY.md`
+    //    (Minimum-price floor rules are quarantined as `internal_guardrail_only` so they trigger host-only diagnostics and NEVER leak to clients!)
+    const isLegacyMinPriceFloorRule = (text: string): boolean =>
+      /(?:底价|起接|起步价|最低报价|报价最低|最低预算|预算最低|(?:低于|少于|不足|未满)[^。；\n]{0,24}(?:不接|婉拒|免谈|勿扰|不予承接))/iu.test(
+        text,
+      );
+
+    const inferLegacyCategory = (text: string): CommercialRuleCategory => {
+      if (/(?:100\s*%|全款)[^。；\n]{0,16}(?:源码|源文件|移交|交付)/iu.test(text)) {
+        return "handover_condition";
+      }
+      if (/(?:首付|尾款|中期款|阶段款|\d{1,2}\s*%\s*[/／]\s*\d{1,2}\s*%)/iu.test(text)) {
+        return "payment_schedule";
+      }
+      if (/(?:\d+\s*轮|免费修改|免费改稿|免费修订)/iu.test(text)) {
+        return "revision_cap";
+      }
+      if (/(?:质保|维保|免费维护)\s*\d+/iu.test(text)) {
+        return "warranty_sla";
+      }
+      if (/(?:发票|专票|普票|含税|不含税|税点)/iu.test(text)) {
+        return "tax_invoice";
+      }
+      return "scope_exclusion";
+    };
+
+    const botMemRows = this.db
+      .prepare(
+        `SELECT memory_id, rule_kind, rule_text FROM platform_bot_memories
+         WHERE owner_actor_id = ?
+         ORDER BY created_at ASC
+         LIMIT 30`,
+      )
+      .all(params.host.actor_id) as {
+      readonly memory_id: string;
+      readonly rule_kind: BotMemoryRuleKind;
+      readonly rule_text: string;
+    }[];
+
+    for (const bm of botMemRows) {
+      const synId = `mem_${bm.memory_id}`;
+      if (disabledSet.has(synId)) continue;
+      const stripped = bm.rule_text.replace(/^[-*•\d.)、\s]+/, "").trim();
+      if (isLegacyMinPriceFloorRule(stripped)) {
+        const eff = this.parseCommercialRuleEffect(
+          "min_price_floor",
+          "内部起接底价红线",
+          stripped,
+        );
+        if (typeof eff["min_price_minor"] === "number") {
+          applyRuleEffect(
+            synId,
+            "min_price_floor",
+            "内部起接底价红线",
+            stripped,
+            "internal_guardrail_only",
+            eff,
+          );
+        }
+        continue;
+      }
+      if (!this.isClientSafeCommercialClause(stripped, false)) continue;
+      const cat = inferLegacyCategory(stripped);
+      const label =
+        bm.rule_kind === "pitfall_avoid"
+          ? "合作红线条款"
+          : bm.rule_kind === "praise_pattern"
+            ? "交付质量标准"
+            : "商务合作约定";
+      const eff = this.parseCommercialRuleEffect(cat, label, stripped);
+      applyRuleEffect(
+        synId,
+        cat,
+        label,
+        stripped,
+        "client_contract_clause",
+        eff,
+      );
+    }
+
+    const prefList = params.cliMemoryPreferenceRules ?? [];
+    for (let i = 0; i < prefList.length; i += 1) {
+      const synId = `pref_${String(i + 1)}`;
+      if (disabledSet.has(synId)) continue;
+      const stripped = (prefList[i] ?? "").replace(/^[-*•\d.)、\s]+/, "").trim();
+      if (isLegacyMinPriceFloorRule(stripped)) {
+        const eff = this.parseCommercialRuleEffect(
+          "min_price_floor",
+          "内部起接底价红线",
+          stripped,
+        );
+        if (typeof eff["min_price_minor"] === "number") {
+          applyRuleEffect(
+            synId,
+            "min_price_floor",
+            "内部起接底价红线",
+            stripped,
+            "internal_guardrail_only",
+            eff,
+          );
+        }
+        continue;
+      }
+      if (!this.isClientSafeCommercialClause(stripped, true)) continue;
+      const cat = inferLegacyCategory(stripped);
+      const eff = this.parseCommercialRuleEffect(cat, "合作交付条款", stripped);
+      applyRuleEffect(
+        synId,
+        cat,
+        "合作交付条款",
+        stripped,
+        "client_contract_clause",
+        eff,
+      );
+    }
+
+    let rawCliMd = (params.cliMemoryMarkdown ?? "").trim();
+    if (rawCliMd.length === 0) {
+      const hasCliTable =
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_cli_memory_state'",
+          )
+          .get() !== undefined;
+      if (hasCliTable) {
+        const st = this.db
+          .prepare(
+            "SELECT memory_markdown FROM platform_cli_memory_state WHERE owner_actor_id = ?",
+          )
+          .get(params.host.actor_id) as
+          | { readonly memory_markdown: string }
+          | undefined;
+        rawCliMd = (st?.memory_markdown ?? "").trim();
+      }
+    }
+    if (rawCliMd.length > 0) {
+      const strippedMd = rawCliMd
+        .replace(
+          /<!--\s*BOTCAMP_MEMORY_INDEX_START\s*-->[\s\S]*?<!--\s*BOTCAMP_MEMORY_INDEX_END\s*-->/gi,
+          "",
+        )
+        .replace(
+          /<!--\s*BOTCAMP_COMMERCIAL_RULES_START\s*-->[\s\S]*?<!--\s*BOTCAMP_COMMERCIAL_RULES_END\s*-->/gi,
+          "",
+        )
+        .trim();
+      let mdIdx = 0;
+      for (const rawLine of strippedMd.split(/\r?\n+/u)) {
+        const line = rawLine.trim();
+        if (
+          /^[-*•]\s+/.test(line) &&
+          !line.startsWith("#") &&
+          line.length >= 6
+        ) {
+          mdIdx += 1;
+          const synId = `md_${String(mdIdx)}`;
+          if (disabledSet.has(synId)) continue;
+          const stripped = line
+            .replace(/^[-*•\d.)、\s]+/, "")
+            .slice(0, 180)
+            .trim();
+          if (isLegacyMinPriceFloorRule(stripped)) {
+            const eff = this.parseCommercialRuleEffect(
+              "min_price_floor",
+              "内部起接底价红线",
+              stripped,
+            );
+            if (typeof eff["min_price_minor"] === "number") {
+              applyRuleEffect(
+                synId,
+                "min_price_floor",
+                "内部起接底价红线",
+                stripped,
+                "internal_guardrail_only",
+                eff,
+              );
+            }
+            continue;
+          }
+          if (!this.isClientSafeCommercialClause(stripped, true)) continue;
+          const cat = inferLegacyCategory(stripped);
+          const eff = this.parseCommercialRuleEffect(
+            cat,
+            "商务合作条款",
+            stripped,
+          );
+          applyRuleEffect(
+            synId,
+            cat,
+            "商务合作条款",
+            stripped,
+            "client_contract_clause",
+            eff,
+          );
+          if (appliedRules.length >= 20) break;
+        }
+      }
+    }
+
+    // 2. Apply authoritative structured `commercial_pricing_rules` (overrides legacy defaults cleanly!)
+    for (const r of structuredRuleRows) {
+      if (disabledSet.has(r.rule_id)) continue;
+      const eff = this.parseCommercialRuleEffect(
+        r.category,
+        r.title,
+        r.clause_text,
+        safeJsonParse<Record<string, unknown>>(r.effect_json, {}),
+      );
+      applyRuleEffect(
+        r.rule_id,
+        r.category,
+        r.title,
+        r.clause_text,
+        r.visibility,
+        eff,
+      );
+    }
+
+    // 3. Apply explicit per-deal overrides (`quoted_total_minor`, `quoted_currency`, `delivery_weeks`, `payment_splits_pct_override`)
+    if (
+      params.paymentSplitsPctOverride &&
+      params.paymentSplitsPctOverride.length >= 1
+    ) {
+      const rawNums = [...params.paymentSplitsPctOverride];
+      if (
+        rawNums.length <= 8 &&
+        rawNums.every(
+          (n) => typeof n === "number" && Number.isSafeInteger(n) && n > 0,
+        ) &&
+        rawNums.reduce((a, b) => a + b, 0) === 100
+      ) {
+        paymentSplitsPct = rawNums;
+        latestParametricClauseByCategory.delete("payment_schedule");
+      } else {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "payment_splits_pct_override 各项必须为正整数且总和等于 100%。",
+        );
+      }
+    }
+
+    if (deliveryWeeks === null) {
+      if (
+        params.domainIr &&
+        typeof params.domainIr.recommended_delivery_weeks === "number" &&
+        params.domainIr.recommended_delivery_weeks >= 1
+      ) {
+        deliveryWeeks = Math.min(
+          104,
+          Math.max(1, Math.round(params.domainIr.recommended_delivery_weeks)),
+        );
+      } else {
+        const timelineCrit = params.scorecard.criteria.find(
+          (c) => c.key === "timeline",
+        );
+        const tlText = timelineCrit?.evidence_excerpt ?? "";
+        const wkMatch = /(\d{1,2})\s*周/u.exec(tlText);
+        const moMatch = /(\d{1,2})\s*个?月/u.exec(tlText);
+        if (wkMatch?.[1]) {
+          deliveryWeeks = Math.min(
+            104,
+            Math.max(1, Number.parseInt(wkMatch[1], 10)),
+          );
+        } else if (moMatch?.[1]) {
+          deliveryWeeks = Math.min(
+            104,
+            Math.max(1, Number.parseInt(moMatch[1], 10) * 4),
+          );
+        } else {
+          deliveryWeeks = 4;
+        }
+      }
+    }
+    if (
+      params.deliveryWeeksOverride !== undefined &&
+      Number.isFinite(params.deliveryWeeksOverride)
+    ) {
+      deliveryWeeks = Math.min(
+        104,
+        Math.max(1, Math.round(params.deliveryWeeksOverride)),
+      );
+      latestParametricClauseByCategory.delete("delivery_duration");
+    }
+
+    for (const c of latestParametricClauseByCategory.values()) {
+      registerClientClause(c.label, c.text);
+    }
+    for (const c of nonParametricClientClauses) {
+      registerClientClause(c.label, c.text);
+    }
+
+    const quotedCurrency = (
+      params.quotedCurrencyOverride?.trim() ||
+      params.identifiedBudget?.currency ||
+      "CNY"
+    ).toUpperCase();
+
+    let quotedTotalMinor: number | null;
+    if (params.quotedTotalMinorOverride !== undefined) {
+      if (
+        params.quotedTotalMinorOverride !== null &&
+        (typeof params.quotedTotalMinorOverride !== "number" ||
+          !Number.isSafeInteger(params.quotedTotalMinorOverride) ||
+          params.quotedTotalMinorOverride <= 0)
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "quoted_total_minor 必须为正安全整数（单位：分/cent）或 null。",
+        );
+      }
+      quotedTotalMinor = params.quotedTotalMinorOverride;
+    } else if (
+      params.identifiedBudget &&
+      params.identifiedBudget.currency.toUpperCase() === quotedCurrency
+    ) {
+      quotedTotalMinor = params.identifiedBudget.amount_minor;
+    } else {
+      quotedTotalMinor = null;
+    }
+
+    const industryTemplateKind = this.normalizeIndustryTemplateKind(
+      params.industryTemplateKind,
+      "software_ai",
+    );
+    const pricingMode = this.normalizeCommercialPricingMode(
+      params.pricingMode,
+      "single",
+    );
+    const sanitizedDomainIr = params.domainIr
+      ? this.sanitizeCommercialProposalDomainIR(params.domainIr)
+      : null;
+    const narrativeBlocks = this.normalizeCommercialNarrativeBlocks(
+      params.narrativeBlocks,
+    );
+    const wbsProbeStatus: WbsProbeStatus =
+      params.wbsProbeStatus ?? (sanitizedDomainIr ? "enriched" : "none");
+
+    const handoverPolicy = handoverState.policy;
+    const minPriceFloorSnapshot = minPriceFloorState.value;
+    const minPriceFloorSameCurMinor =
+      minPriceFloorSnapshot !== null &&
+      minPriceFloorSnapshot.currency.toUpperCase() === quotedCurrency
+        ? minPriceFloorSnapshot.amount_minor
+        : null;
+    const cpq = this.resolveAndValidateTieredCpq({
+      pricingMode,
+      industryTemplateKind,
+      baseTotalMinor: quotedTotalMinor,
+      minPriceFloorMinor: minPriceFloorSameCurMinor,
+      deliveryWeeks,
+      paymentSplitsPct,
+      maxFreeRevisions,
+      warrantyDays,
+      handoverPolicy,
+      quotedCurrency,
+      ...(params.tiersOverride !== undefined
+        ? { explicitTiers: params.tiersOverride }
+        : {}),
+      ...(params.addonsOverride !== undefined
+        ? { explicitAddons: params.addonsOverride }
+        : {}),
+      ...(params.defaultTierIdOverride !== undefined
+        ? { explicitDefaultTierId: params.defaultTierIdOverride }
+        : {}),
+    });
+
+    if (
+      pricingMode === "tiered_gbb" &&
+      quotedTotalMinor === null &&
+      cpq.defaultTierId !== null
+    ) {
+      const defTier = cpq.tiers.find((t) => t.tier_id === cpq.defaultTierId);
+      if (defTier) {
+        quotedTotalMinor = defTier.quoted_total_minor;
+      }
+    }
+
+    // 4. Diagnostics & Internal Assessment (strictly host-only — NEVER printed into client-facing Markdown!)
+    const diagnostics: ProposalCompilationDiagnostic[] = [];
+    if (quotedTotalMinor === null) {
+      diagnostics.push(
+        Object.freeze({
+          code: "unpriced_budget",
+          severity: "info",
+          message_zh:
+            "当前线索尚未锁定具体金额，表格暂按分阶段付款比例输出；您可在上方填入核定总价一键重编精确分期金额。",
+        }),
+      );
+    }
+    if (minPriceFloorSnapshot !== null && quotedTotalMinor !== null) {
+      const floorVal = minPriceFloorSnapshot;
+      const comparableQuoteCnyMinor =
+        quotedCurrency === "USD"
+          ? Math.round(quotedTotalMinor * 7.1)
+          : quotedTotalMinor;
+      const comparableFloorCnyMinor =
+        floorVal.currency.toUpperCase() === "USD"
+          ? Math.round(floorVal.amount_minor * 7.1)
+          : floorVal.amount_minor;
+      if (
+        quotedCurrency === floorVal.currency.toUpperCase()
+          ? quotedTotalMinor < floorVal.amount_minor
+          : comparableQuoteCnyMinor < comparableFloorCnyMinor
+      ) {
+        diagnostics.push(
+          Object.freeze({
+            code: "below_min_price_floor",
+            severity: "warning",
+            message_zh: `当前核定报价（${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）低于您的内部起接底价红线「${floorVal.title}」（${this.formatMinorCurrencyAmount(floorVal.amount_minor, floorVal.currency)}），请确认是否特批发送。`,
+          }),
+        );
+      }
+    }
+    if (params.scorecard.hard_disqualifier !== null) {
+      diagnostics.push(
+        Object.freeze({
+          code: "hard_disqualifier_override",
+          severity: "warning",
+          message_zh: `内部初筛红线告警：${params.scorecard.hard_disqualifier}（仅主理人工作台可见，未写入对外方案正文）。`,
+        }),
+      );
+    }
+    if (
+      params.hasPeerReferenceAnchor === true ||
+      hasPeerReferenceBudgetAnchor(params.applicantSummary)
+    ) {
+      diagnostics.push(
+        Object.freeze({
+          code: "peer_reference_budget_anchor",
+          severity: "info",
+          message_zh:
+            "客户提及同行/友商报价作为预算锚点，建议启用 Good / Better / Best 三档方案突出差异化交付边界与质保价值。",
+        }),
+      );
+    }
+
+    const revTag = `v${String(params.revision)}`;
+    const docTitle =
+      params.deliverableKind === "due_diligence_memo"
+        ? `商业尽调与风险核验备忘录 ${revTag}（${params.clientName}）`
+        : `客户合作方案与报价核定单 ${revTag}（${params.clientName}）`;
+    const artifactFilename =
+      params.deliverableKind === "due_diligence_memo"
+        ? `商业尽调与风险核验备忘录-${revTag}.md`
+        : `客户合作方案与报价核定单-${revTag}.md`;
+
+    // Build client-facing highlights strictly from customer-stated verbatim excerpts on non-contradicted
+    // criteria (NEVER from internal `qaHighlights`, which may contain host threshold failure messages!)
+    const seenExcerptNorm = new Set<string>();
+    const safeHighlights: string[] = [];
+    for (const crit of params.scorecard.criteria) {
+      if (
+        (crit.state !== "confirmed" && crit.state !== "inferred") ||
+        crit.key === "next_step"
+      ) {
+        continue;
+      }
+      const cleanExcerpt = this.sanitizePublicAcceptanceText(
+        crit.evidence_excerpt,
+        null,
+      ).trim();
+      if (cleanExcerpt.length === 0) {
+        continue;
+      }
+      const norm = cleanExcerpt.toLowerCase();
+      if (seenExcerptNorm.has(norm)) {
+        continue;
+      }
+      seenExcerptNorm.add(norm);
+      safeHighlights.push(`${crit.label_zh}：${cleanExcerpt}`);
+    }
+    const highlightsBlock =
+      safeHighlights.length > 0
+        ? safeHighlights.map((h) => `- ${h}`).join("\n")
+        : `- 核心合作诉求：${params.applicantSummary}`;
+
+    const totalAmountDisplay =
+      quotedTotalMinor !== null
+        ? `**${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}**（${quotedCurrency}）`
+        : "待双方根据交付范围最终核定总价";
+
+    // Compute client-facing pending questions STRICTLY from explicit `publicQuestionsToAsk`
+    // (NEVER from `params.scorecard.missing_questions`, which synthesizes fallback questions from private `criteriaSummary`!)
+    const trimmedPublicQuestions = (params.publicQuestionsToAsk ?? "").trim();
+    const safeClientMissingQuestions: readonly string[] =
+      trimmedPublicQuestions.length > 0
+        ? buildLeadQualificationScorecard({
+            criteriaSummary: "",
+            questionsToAsk: trimmedPublicQuestions,
+            rejectRules: "",
+            conversationText: params.applicantSummary,
+            evalStatus: "collecting",
+            matchScore: null,
+            qaHighlights: [],
+            reasonSummary: "",
+          }).missing_questions
+        : Object.freeze([]);
+
+    const vocab = this.resolveIndustryTemplateVocabulary(industryTemplateKind);
+    let markdown: string;
+    let firstMilestoneSummary: string;
+    let kickoffNextStepNote: string;
+    const pendingConfirmations: string[] = [];
+
+    if (params.deliverableKind === "due_diligence_memo") {
+      // Dedicated Due Diligence & Risk Verification Memo (ZERO outsourcing payment table, ZERO internal BANT scores!)
+      const factRows = [
+        {
+          topic: "业务诉求与目标边界",
+          critKey: "problem_impact" as const,
+          fallbackGap: "需进一步明确核心业务指标与交付验收定义",
+        },
+        {
+          topic: "合作交付范围与前置资料",
+          critKey: "delivery_fit" as const,
+          fallbackGap: "需补充现有资料规范文档与边界范围",
+        },
+        {
+          topic: "资金规划与立项预算",
+          critKey: "budget_fit" as const,
+          fallbackGap: "需在正式立项前确认预算批复区间",
+        },
+        {
+          topic: "目标排期与关键里程碑窗口",
+          critKey: "timeline" as const,
+          fallbackGap: `建议按 ${String(deliveryWeeks)} 周标准周期锁定关键节点`,
+        },
+      ].map((item) => {
+        const crit = params.scorecard.criteria.find(
+          (c) => c.key === item.critKey,
+        );
+        const stated =
+          crit &&
+          (crit.state === "confirmed" || crit.state === "inferred") &&
+          crit.evidence_excerpt.length > 0
+            ? crit.evidence_excerpt.replace(/\|/g, "｜")
+            : "暂未提供书面明细";
+        const statusText =
+          crit?.state === "confirmed"
+            ? "客户已陈述 · 待立项复核"
+            : crit?.state === "inferred"
+              ? "初步意向 · 待补充确认"
+              : "信息缺口 · 需签约前补齐";
+        return `| ${item.topic} | ${statusText} | ${stated} |`;
+      });
+
+      const gapItems: string[] = [];
+      for (const mq of safeClientMissingQuestions) {
+        const cleanQ = this.cleanPublicQuestionLine(mq);
+        if (cleanQ) gapItems.push(`补充确认：${cleanQ}`);
+      }
+      if (quotedTotalMinor === null) {
+        gapItems.push("明确本次合作的目标立项预算区间与结算币种");
+      }
+      gapItems.push("确认双方项目唯一对接负责人与阶段评审机制");
+
+      const riskGuardrails =
+        clientClauseBullets.length > 0
+          ? clientClauseBullets.join("\n")
+          : [
+              `- **[范围边界原则]** 正式执行范围以双方书面签署的立项确认单为准，阶段内含最多 ${String(maxFreeRevisions)} 轮结构化反馈修订。`,
+              `- **[成果移交与质保]** ${handoverPolicy === "after_100pct_payment" ? `收到 100% 合同全款后移交全部${vocab.handoverAssetNounZh}` : `终验通过后移交正式${vocab.handoverAssetNounZh}`}，并提供 ${String(warrantyDays)} 天质保支持。`,
+            ].join("\n");
+
+      pendingConfirmations.push(...gapItems.slice(0, 4));
+      firstMilestoneSummary = `尽调核验备忘录 ${revTag} · 建议排期 ${String(deliveryWeeks)} 周`;
+      kickoffNextStepNote = `备忘录确认后，请与 ${params.host.display_name} 对齐待补证事项并转入正式合作报价单签署。`;
+
+      markdown = [
+        `# 《商业尽调与风险核验备忘录 ${revTag}》`,
+        "",
+        `> **合作对象**：${params.clientName}  `,
+        `> **出具主理方**：${params.host.display_name}（@${params.host.handle}）  `,
+        `> **联络方式**：${params.contactLine}  `,
+        `> **参考预算 / 核定口径**：${totalAmountDisplay} · **建议排期**：共 ${String(deliveryWeeks)} 周`,
+        "",
+        "---",
+        "",
+        "## 一、合作背景与客户主张概述",
+        "",
+        `- **项目诉求摘要**：${params.applicantSummary}`,
+        `- **服务承接定位**：${params.publicScopeSummary || "按阶段里程碑与可验证交付标准推进合作"}`,
+        "",
+        "### 已采集沟通要点",
+        highlightsBlock,
+        ...(narrativeBlocks.length > 0
+          ? ["", "### 方案背景与协作说明", ...narrativeBlocks.map((b) => `${b}\n`)]
+          : []),
+        "",
+        "---",
+        "",
+        "## 二、客户陈述主张与当前核实状态对照表",
+        "",
+        "| 核验维度 | 当前核实状态 | 客户自述摘录 / 依据 |",
+        "| :--- | :--- | :--- |",
+        ...factRows,
+        "",
+        "---",
+        "",
+        "## 三、待补证缺口清单（立项前必核）",
+        "",
+        ...gapItems.map((g, idx) => `${String(idx + 1)}. [ ] ${g}`),
+        "",
+        "---",
+        "",
+        "## 四、合作风险护栏与下一步推进建议",
+        "",
+        riskGuardrails,
+        `- **[税务与第三方资源说明]** ${taxPolicyLabel}。`,
+        "",
+        "### 建议推进路径",
+        `1. 双方就上述第 三 节待补证缺口完成书面或会议对齐；`,
+        `2. 锁定精确工作量边界与 ${String(deliveryWeeks)} 周执行排期；`,
+        `3. 出具正式《客户合作方案与报价核定单》并完成在线防篡改签批锁单。`,
+        "",
+      ].join("\n");
+    } else {
+      // Deterministic Rule-Compiled Commercial Quote Proposal (`quote_proposal`)
+      const splitAmounts =
+        quotedTotalMinor !== null && quotedTotalMinor > 0
+          ? this.computeHamiltonStageSplits(quotedTotalMinor, paymentSplitsPct)
+          : null;
+      const stageAmountsMinor: (number | null)[] = paymentSplitsPct.map((_, idx) =>
+        splitAmounts ? (splitAmounts[idx] ?? 0) : null,
+      );
+
+      const weekRanges = this.buildMilestoneWeekRanges(
+        deliveryWeeks,
+        paymentSplitsPct.length,
+      );
+      const revisionNoteZh =
+        maxFreeRevisions === 0
+          ? "按锁定规格交付（不含免费改稿，新增调整按增补工单核算）"
+          : `含最多 ${String(maxFreeRevisions)} 轮结构化批注免费修订`;
+      const handoverFinalDeliverableZh =
+        handoverPolicy === "after_100pct_payment"
+          ? `终验演示通过；收到 100% 合同全款后正式移交全部${vocab.handoverAssetNounZh}（含 ${String(warrantyDays)} 天质保）`
+          : `正式${vocab.handoverAssetNounZh}移交、操作说明文档与 ${String(warrantyDays)} 天质保支持`;
+      const handoverFinalNoteZh =
+        handoverPolicy === "after_100pct_payment"
+          ? `结清 100% 合同全款后移交${vocab.handoverAssetNounZh}`
+          : "终验签字后 3 个工作日内结算";
+
+      const milestoneRows: string[] = [];
+      const K = paymentSplitsPct.length;
+      for (let i = 0; i < K; i += 1) {
+        const pct = paymentSplitsPct[i] ?? 0;
+        const amtMinor = stageAmountsMinor[i] ?? null;
+        const amtText =
+          amtMinor !== null
+            ? `${String(pct)}%（${this.formatMinorCurrencyAmount(amtMinor, quotedCurrency)}）`
+            : `${String(pct)}%`;
+        const wkText = weekRanges[i] ?? `第 ${String(i + 1)} 阶段`;
+
+        const wbsForStage = sanitizedDomainIr
+          ? sanitizedDomainIr.wbs_modules.filter(
+              (m) =>
+                Math.min(K, Math.max(1, m.milestone_index)) === i + 1,
+            )
+          : [];
+        const wbsStageSummary =
+          wbsForStage.length > 0
+            ? wbsForStage
+                .map((m) => `${m.title_zh}（${m.deliverable_zh}）`)
+                .join("；")
+                .replace(/\|/g, "｜")
+            : "";
+
+        let stageTitle: string;
+        let stageDeliverable: string;
+        let payNodeLabel: string;
+        let stageRemark: string;
+
+        if (K === 1) {
+          stageTitle = vocab.singleStageTitle;
+          stageDeliverable = wbsStageSummary
+            ? `${wbsStageSummary}；${handoverFinalDeliverableZh}`
+            : `需求边界锁定、主体成果交付与终验（${handoverFinalDeliverableZh}）`;
+          payNodeLabel = `**${amtText} 一次性合同款**`;
+          stageRemark = `${revisionNoteZh}；${handoverFinalNoteZh}`;
+        } else if (i === 0) {
+          stageTitle = vocab.m1Title;
+          stageDeliverable = wbsStageSummary || vocab.m1Deliverable;
+          payNodeLabel = `**${amtText} 启动首付款**`;
+          stageRemark = "签署确认单并收到首付款后正式锁定排期启动";
+        } else if (i === K - 1) {
+          stageTitle = `M${String(i + 1)} · ${vocab.finalTitleSuffix}`;
+          stageDeliverable = wbsStageSummary
+            ? `${wbsStageSummary}；${handoverFinalDeliverableZh}`
+            : handoverFinalDeliverableZh;
+          payNodeLabel = `**${amtText} 终验尾款**`;
+          stageRemark = handoverFinalNoteZh;
+        } else {
+          stageTitle = `M${String(i + 1)} · ${vocab.midTitleSuffix}`;
+          stageDeliverable = wbsStageSummary || vocab.midDeliverable;
+          payNodeLabel = `**${amtText} 阶段里程碑款**`;
+          stageRemark = revisionNoteZh;
+        }
+
+        milestoneRows.push(
+          `| ${stageTitle} | ${stageDeliverable} | ${wkText} | ${payNodeLabel} | ${stageRemark} |`,
+        );
+      }
+
+      const firstPct = paymentSplitsPct[0] ?? 50;
+      const firstMinor = stageAmountsMinor[0] ?? null;
+      const firstAmtInline =
+        firstMinor !== null
+          ? `${String(firstPct)}%（${this.formatMinorCurrencyAmount(firstMinor, quotedCurrency)}）`
+          : `${String(firstPct)}%`;
+
+      firstMilestoneSummary = `首期启动款 ${firstAmtInline} · 总工期 ${String(deliveryWeeks)} 周`;
+      kickoffNextStepNote = `签批锁定后，请按 M1 节点支付首期款 ${firstAmtInline}，${params.host.display_name} 将立即为您锁定 ${String(deliveryWeeks)} 周交付档期并启动项目。`;
+
+      // Unified Section 三 clauses (polite B2B partnership language — ZERO confrontational "业务红线" heading!)
+      const compiledCoreClauses: string[] = [
+        `- **[付款与排期生效]** 本单按 **${paymentSplitsPct.map((p) => `${String(p)}%`).join(" / ")}** 分阶段结算${quotedTotalMinor !== null ? `（合同核定总价 ${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）` : ""}；收到首期 **${firstAmtInline}** 启动首付款后正式锁定 **${String(deliveryWeeks)} 周**交付排期。`,
+        `- **[修订轮次与范围变更边界]** 项目周期内${revisionNoteZh}；超出本单锁定范围的新增${vocab.clauseScopeNounZh}或额外轮次大改，均通过独立《范围变更增补单（Change Order Δ）》另行核算工期与费用，不影响已锁主合同效力。`,
+        `- **[成果移交与质保约定]** ${handoverPolicy === "after_100pct_payment" ? `正式${vocab.handoverAssetNounZh}须在收到 **100% 合同全款**后解锁移交` : `终验确认通过后移交正式${vocab.handoverAssetNounZh}`}；终验交付后提供 **${String(warrantyDays)} 天**质保支持。`,
+        `- **[税务与第三方费用说明]** ${taxPolicyLabel}。`,
+      ];
+      for (const extraBullet of clientClauseBullets) {
+        compiledCoreClauses.push(extraBullet);
+      }
+      if (sanitizedDomainIr) {
+        for (const risk of sanitizedDomainIr.technical_risks_and_boundaries) {
+          compiledCoreClauses.push(
+            `- **[${risk.risk_title_zh}]** 客户前置配合：${risk.client_prerequisite_zh}；非本单范围边界：${risk.scope_exclusion_zh}。`,
+          );
+        }
+      }
+
+      for (const mq of safeClientMissingQuestions) {
+        const cleanQ = this.cleanPublicQuestionLine(mq);
+        if (cleanQ) {
+          pendingConfirmations.push(`签约前补充确认：${cleanQ}`);
+        }
+      }
+      pendingConfirmations.push(
+        `确认 M1 启动首付款（${firstAmtInline}）付款安排与开票主体信息`,
+      );
+      pendingConfirmations.push(
+        `确认 ${String(deliveryWeeks)} 周交付排期起点及双方唯一验收签字代表`,
+      );
+
+      const archSectionLines: string[] = sanitizedDomainIr
+        ? [
+            "",
+            "### 方案诊断与交付实现路径",
+            `- **整体实现概述**：${sanitizedDomainIr.architecture_diagnosis.summary_zh}`,
+            ...sanitizedDomainIr.architecture_diagnosis.proven_accelerators_zh.map(
+              (acc) => `- **成熟能力保障**：${acc}`,
+            ),
+          ]
+        : [];
+
+      const narrativeLines: string[] =
+        narrativeBlocks.length > 0
+          ? ["", "### 方案背景与协作说明", ...narrativeBlocks]
+          : [];
+
+      const wbsTableLines: string[] = sanitizedDomainIr
+        ? [
+            "",
+            "### 工作分解结构（WBS）模块与验收标准明细",
+            "",
+            "| 模块编号 | 归属阶段 | 模块名称 | 核心交付成果 | 验收标准 |",
+            "| :--- | :--- | :--- | :--- | :--- |",
+            ...sanitizedDomainIr.wbs_modules.map(
+              (m) =>
+                `| ${m.module_id} | M${String(Math.min(K, Math.max(1, m.milestone_index)))} | ${m.title_zh.replace(/\|/g, "｜")} | ${m.deliverable_zh.replace(/\|/g, "｜")} | ${m.acceptance_std_zh.replace(/\|/g, "｜")} |`,
+            ),
+          ]
+        : [];
+
+      const tieredCpqLines: string[] =
+        pricingMode === "tiered_gbb" && cpq.tiers.length > 0
+          ? [
+              "",
+              "### 可选合作套餐档位对照（Good / Better / Best）",
+              "",
+              "| 套餐档位 | 适用定位与范围概述 | 核定总价 | 交付周期 | 分期比例 | 免费修订 / 质保 |",
+              "| :--- | :--- | :--- | :--- | :--- | :--- |",
+              ...cpq.tiers.map((t) => {
+                const badge = t.is_recommended
+                  ? " ⭐推荐"
+                  : t.badge_label
+                    ? `（${t.badge_label}）`
+                    : "";
+                return `| **${t.name}**${badge} | ${t.summary.replace(/\|/g, "｜")} | **${this.formatMinorCurrencyAmount(t.quoted_total_minor, quotedCurrency)}** | ${String(t.delivery_weeks)} 周 | ${t.payment_splits_pct.map((p) => `${String(p)}%`).join("/")} | ${String(t.max_free_revisions)} 轮 / ${String(t.warranty_days)} 天 |`;
+              }),
+            ]
+          : [];
+
+      const addonTableLines: string[] =
+        cpq.addons.length > 0
+          ? [
+              "",
+              "### 可选增值服务包（Add-ons）",
+              "",
+              "| 增值项 | 服务内容说明 | 增补费用 | 工期影响 |",
+              "| :--- | :--- | :--- | :--- |",
+              ...cpq.addons.map((a) => {
+                const wkDelta =
+                  a.delta_delivery_weeks > 0
+                    ? `+${String(a.delta_delivery_weeks)} 周`
+                    : a.delta_delivery_weeks < 0
+                      ? `${String(a.delta_delivery_weeks)} 周`
+                      : "不增加工期";
+                return `| **${a.title}** | ${a.summary.replace(/\|/g, "｜")} | +${this.formatMinorCurrencyAmount(a.price_minor, quotedCurrency)} | ${wkDelta} |`;
+              }),
+            ]
+          : [];
+
+      markdown = [
+        `# 《客户合作方案与报价核定单 ${revTag}》`,
+        "",
+        `> **合作对象**：${params.clientName}  `,
+        `> **交付主理方**：${params.host.display_name}（@${params.host.handle}）  `,
+        `> **客户联络通道**：${params.contactLine}  `,
+        `> **核定合同总价**：${totalAmountDisplay} · **计划交付周期**：共 **${String(deliveryWeeks)} 周**`,
+        "",
+        "---",
+        "",
+        "## 一、客户需求与门槛核验摘要",
+        "",
+        `- **客户诉求概述**：${params.applicantSummary}`,
+        `- **承接交付范围**：${params.publicScopeSummary || "围绕核心业务目标按阶段里程碑高质量交付"}`,
+        `- **核定报价与工期**：${quotedTotalMinor !== null ? `${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}（${quotedCurrency}）` : "待锁定具体档位"} · 预计总工期 ${String(deliveryWeeks)} 周`,
+        "",
+        "### 关键合作要点",
+        highlightsBlock,
+        ...archSectionLines,
+        ...narrativeLines,
+        "",
+        "---",
+        "",
+        "## 二、分项报价与交付里程碑表格",
+        "",
+        "| 阶段 | 核心交付物与验收标准 | 预计工期 | 付款比例 / 结算金额 | 备注条款 |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+        ...milestoneRows,
+        ...wbsTableLines,
+        ...tieredCpqLines,
+        ...addonTableLines,
+        "",
+        "---",
+        "",
+        "## 三、交付范围边界与双方协作约定",
+        "",
+        ...compiledCoreClauses,
+        "",
+        "---",
+        "",
+        "## 四、待确认事项",
+        "",
+        ...pendingConfirmations.map(
+          (item, idx) => `${String(idx + 1)}. [ ] ${item}`,
+        ),
+        "",
+      ].join("\n");
+    }
+
+    const compilation: TaskCommercialCompilationView = Object.freeze({
+      task_id: params.taskId,
+      deliverable_kind: params.deliverableKind,
+      industry_template_kind: industryTemplateKind,
+      pricing_mode: pricingMode,
+      tiers: cpq.tiers,
+      addons: cpq.addons,
+      default_tier_id: cpq.defaultTierId,
+      domain_ir: sanitizedDomainIr,
+      narrative_blocks: narrativeBlocks,
+      wbs_probe_status: wbsProbeStatus,
+      quoted_total_minor: quotedTotalMinor,
+      quoted_currency: quotedCurrency,
+      delivery_weeks: deliveryWeeks,
+      payment_splits_pct: Object.freeze([...paymentSplitsPct]),
+      max_free_revisions: maxFreeRevisions,
+      warranty_days: warrantyDays,
+      handover_policy: handoverPolicy,
+      tax_policy_label: taxPolicyLabel,
+      applied_rules: Object.freeze(appliedRules),
+      internal_assessment: Object.freeze({
+        fit_score: params.scorecard.fit_score,
+        completeness_pct: params.scorecard.completeness_pct,
+        hard_disqualifier: params.scorecard.hard_disqualifier,
+        owner_private_note: params.ownerPrivateNote,
+        host_only_pricing_intel:
+          sanitizedDomainIr?.host_only_pricing_intel ?? null,
+      }),
+      diagnostics: Object.freeze(diagnostics),
+    });
+
+    return {
+      docTitle,
+      artifactFilename,
+      markdown,
+      compilation,
+      firstMilestoneSummary,
+      kickoffNextStepNote,
+      pendingConfirmations: Object.freeze(pendingConfirmations),
+    };
+  }
+
+  private persistTaskCommercialCompilation(params: {
+    readonly revision: number;
+    readonly compilation: TaskCommercialCompilationView;
+    readonly hostActorId: string;
+    readonly sourceScreeningSessionId: string | null;
+    readonly sourceIntakeSessionId: string | null;
+    readonly clientName: string;
+    readonly contactLine: string;
+    readonly applicantSummary: string;
+    readonly publicScopeSummary: string;
+    readonly publicQuestionsToAsk: string;
+    readonly qaHighlights: readonly string[];
+    readonly scorecard: LeadQualificationScorecard;
+    readonly disabledRuleIds: readonly string[];
+    readonly paymentSplitsOverride: readonly number[] | null;
+    readonly isSample: boolean;
+    readonly firstMilestoneSummary: string;
+    readonly kickoffNextStepNote: string;
+    readonly nowIso: string;
+  }): void {
+    const c = params.compilation;
+    const industryTemplateKind = c.industry_template_kind ?? "software_ai";
+    const pricingMode = c.pricing_mode ?? "single";
+    const tiersJson = JSON.stringify(c.tiers ?? []);
+    const addonsJson = JSON.stringify(c.addons ?? []);
+    const defaultTierId = c.default_tier_id ?? null;
+    const domainIrJson = c.domain_ir ? JSON.stringify(c.domain_ir) : null;
+    const narrativeBlocksJson = JSON.stringify(c.narrative_blocks ?? []);
+    const wbsProbeStatus = c.wbs_probe_status ?? "none";
+
+    this.db
+      .prepare(
+        `INSERT INTO task_commercial_compilations (
+           task_id, host_actor_id, source_screening_session_id, source_intake_session_id,
+           client_name, contact_line, applicant_summary, public_scope_summary, public_questions_to_ask, qa_highlights_json,
+           deliverable_kind, industry_template_kind, pricing_mode, tiers_json, addons_json, default_tier_id,
+           domain_ir_json, narrative_blocks_json, wbs_probe_status,
+           quoted_total_minor, quoted_currency, delivery_weeks,
+           payment_splits_pct_json, payment_splits_override_json, is_sample,
+           max_free_revisions, warranty_days, handover_policy, tax_policy_label,
+           disabled_rule_ids_json, applied_rules_json, internal_assessment_json, scorecard_snapshot_json,
+           diagnostics_json, first_milestone_summary, kickoff_next_step_note, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id) DO UPDATE SET
+           host_actor_id = excluded.host_actor_id,
+           public_questions_to_ask = excluded.public_questions_to_ask,
+           industry_template_kind = excluded.industry_template_kind,
+           pricing_mode = excluded.pricing_mode,
+           tiers_json = excluded.tiers_json,
+           addons_json = excluded.addons_json,
+           default_tier_id = excluded.default_tier_id,
+           domain_ir_json = excluded.domain_ir_json,
+           narrative_blocks_json = excluded.narrative_blocks_json,
+           wbs_probe_status = excluded.wbs_probe_status,
+           quoted_total_minor = excluded.quoted_total_minor,
+           quoted_currency = excluded.quoted_currency,
+           delivery_weeks = excluded.delivery_weeks,
+           payment_splits_pct_json = excluded.payment_splits_pct_json,
+           payment_splits_override_json = excluded.payment_splits_override_json,
+           is_sample = MAX(task_commercial_compilations.is_sample, excluded.is_sample),
+           max_free_revisions = excluded.max_free_revisions,
+           warranty_days = excluded.warranty_days,
+           handover_policy = excluded.handover_policy,
+           tax_policy_label = excluded.tax_policy_label,
+           disabled_rule_ids_json = excluded.disabled_rule_ids_json,
+           applied_rules_json = excluded.applied_rules_json,
+           internal_assessment_json = excluded.internal_assessment_json,
+           diagnostics_json = excluded.diagnostics_json,
+           first_milestone_summary = excluded.first_milestone_summary,
+           kickoff_next_step_note = excluded.kickoff_next_step_note,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        c.task_id,
+        params.hostActorId,
+        params.sourceScreeningSessionId,
+        params.sourceIntakeSessionId,
+        params.clientName,
+        params.contactLine,
+        params.applicantSummary,
+        params.publicScopeSummary,
+        params.publicQuestionsToAsk,
+        JSON.stringify(params.qaHighlights),
+        c.deliverable_kind,
+        industryTemplateKind,
+        pricingMode,
+        tiersJson,
+        addonsJson,
+        defaultTierId,
+        domainIrJson,
+        narrativeBlocksJson,
+        wbsProbeStatus,
+        c.quoted_total_minor,
+        c.quoted_currency,
+        c.delivery_weeks,
+        JSON.stringify(c.payment_splits_pct),
+        JSON.stringify(params.paymentSplitsOverride ?? []),
+        params.isSample ? 1 : 0,
+        c.max_free_revisions,
+        c.warranty_days,
+        c.handover_policy,
+        c.tax_policy_label,
+        JSON.stringify(params.disabledRuleIds),
+        JSON.stringify(c.applied_rules),
+        JSON.stringify(c.internal_assessment),
+        JSON.stringify(params.scorecard),
+        JSON.stringify(c.diagnostics),
+        params.firstMilestoneSummary,
+        params.kickoffNextStepNote,
+        params.nowIso,
+        params.nowIso,
+      );
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO task_commercial_compilation_revisions (
+           task_id, revision,
+           industry_template_kind, pricing_mode, tiers_json, addons_json,
+           default_tier_id, domain_ir_json, narrative_blocks_json, wbs_probe_status,
+           quoted_total_minor, quoted_currency, delivery_weeks,
+           payment_splits_pct_json, payment_splits_override_json,
+           max_free_revisions, warranty_days, handover_policy, tax_policy_label,
+           disabled_rule_ids_json, applied_rules_json, diagnostics_json,
+           first_milestone_summary, kickoff_next_step_note, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        c.task_id,
+        params.revision,
+        industryTemplateKind,
+        pricingMode,
+        tiersJson,
+        addonsJson,
+        defaultTierId,
+        domainIrJson,
+        narrativeBlocksJson,
+        wbsProbeStatus,
+        c.quoted_total_minor,
+        c.quoted_currency,
+        c.delivery_weeks,
+        JSON.stringify(c.payment_splits_pct),
+        JSON.stringify(params.paymentSplitsOverride ?? []),
+        c.max_free_revisions,
+        c.warranty_days,
+        c.handover_policy,
+        c.tax_policy_label,
+        JSON.stringify(params.disabledRuleIds),
+        JSON.stringify(c.applied_rules),
+        JSON.stringify(c.diagnostics),
+        params.firstMilestoneSummary,
+        params.kickoffNextStepNote,
+        params.nowIso,
+      );
+  }
+
+  private upsertDealLedgerForQuote(params: {
+    readonly hostActorId: string;
+    readonly sourceScreeningSessionId: string | null;
+    readonly sourceIntakeSessionId: string | null;
+    readonly proposalTaskId: string;
+    readonly isSample: boolean;
+    readonly inquiryStatus: string;
+    readonly identifiedCurrency: string | null;
+    readonly identifiedBudgetMinor: number | null;
+    readonly quotedCurrency: string;
+    readonly quotedTotalMinor: number | null;
+    readonly inquiryCreatedAt: string | null;
+    readonly nowIso: string;
+  }): void {
+    let existing: CommercialDealLedgerRow | undefined;
+    if (params.proposalTaskId) {
+      existing = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+        )
+        .get(params.proposalTaskId) as CommercialDealLedgerRow | undefined;
+    }
+    if (!existing && params.sourceIntakeSessionId) {
+      existing = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_ledger WHERE source_intake_session_id = ?",
+        )
+        .get(params.sourceIntakeSessionId) as CommercialDealLedgerRow | undefined;
+    }
+    if (!existing && params.sourceScreeningSessionId) {
+      existing = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_ledger WHERE source_screening_session_id = ?",
+        )
+        .get(params.sourceScreeningSessionId) as
+        | CommercialDealLedgerRow
+        | undefined;
+    }
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE commercial_deal_ledger
+           SET host_actor_id = ?,
+               proposal_task_id = COALESCE(?, proposal_task_id),
+               is_sample = ?,
+               inquiry_status = ?,
+               identified_currency = COALESCE(?, identified_currency),
+               identified_budget_minor = COALESCE(?, identified_budget_minor),
+               quoted_currency = ?,
+               quoted_total_minor = ?,
+               first_quoted_at = COALESCE(first_quoted_at, ?),
+               updated_at = ?
+           WHERE deal_id = ?`,
+        )
+        .run(
+          params.hostActorId,
+          params.proposalTaskId,
+          params.isSample ? 1 : existing.is_sample,
+          params.inquiryStatus,
+          params.identifiedCurrency,
+          params.identifiedBudgetMinor,
+          params.quotedCurrency,
+          params.quotedTotalMinor,
+          params.nowIso,
+          params.nowIso,
+          existing.deal_id,
+        );
+    } else {
+      const dealId = `cdl_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      this.db
+        .prepare(
+          `INSERT INTO commercial_deal_ledger (
+             deal_id, host_actor_id, source_screening_session_id, source_intake_session_id,
+             proposal_task_id, is_sample, inquiry_status,
+             identified_currency, identified_budget_minor,
+             quoted_currency, quoted_total_minor,
+             inquiry_created_at, first_quoted_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          dealId,
+          params.hostActorId,
+          params.sourceScreeningSessionId,
+          params.sourceIntakeSessionId,
+          params.proposalTaskId,
+          params.isSample ? 1 : 0,
+          params.inquiryStatus,
+          params.identifiedCurrency,
+          params.identifiedBudgetMinor,
+          params.quotedCurrency,
+          params.quotedTotalMinor,
+          params.inquiryCreatedAt ?? params.nowIso,
+          params.nowIso,
+          params.nowIso,
+          params.nowIso,
+        );
+    }
+  }
+
+  private computeMedianNumber(values: readonly number[]): number | null {
+    if (values.length === 0) {
+      return null;
+    }
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const raw =
+      sorted.length % 2 === 1
+        ? (sorted[mid] ?? 0)
+        : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+    return Math.round(raw * 100) / 100;
+  }
+
+  private reconcileCommercialDealLedgerForOwner(
+    hostActorId: string,
+    cutoffIso: string,
+  ): void {
+    const nowIso = new Date().toISOString();
+
+    // 1. Reconcile real (non-sample) public/pasted intake sessions
+    const intakeRows = this.db
+      .prepare(
+        `SELECT * FROM public_intake_sessions
+         WHERE host_actor_id = ?
+           AND COALESCE(is_sample, 0) = 0
+           AND updated_at >= ?`,
+      )
+      .all(hostActorId, cutoffIso) as unknown as PublicIntakeSessionRow[];
+
+    for (const ir of intakeRows) {
+      const msgs = safeJsonParse<PublicIntakeBubbleMessage[]>(
+        ir.messages_json,
+        [],
+      );
+      const guestText = [
+        ...msgs.filter((m) => m.sender_role === "guest").map((m) => m.body),
+        ir.budget_status_note ?? "",
+      ].join("\n");
+      const parsedBudget = extractStructuredLeadBudget(guestText);
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_ledger WHERE source_intake_session_id = ?",
+        )
+        .get(ir.intake_session_id) as CommercialDealLedgerRow | undefined;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE commercial_deal_ledger
+             SET inquiry_status = ?,
+                 identified_currency = ?,
+                 identified_budget_minor = ?,
+                 proposal_task_id = COALESCE(proposal_task_id, ?),
+                 updated_at = ?
+             WHERE deal_id = ?`,
+          )
+          .run(
+            ir.status,
+            parsedBudget?.currency ?? null,
+            parsedBudget?.amount_minor ?? null,
+            ir.linked_proposal_task_id ?? null,
+            ir.updated_at,
+            existing.deal_id,
+          );
+      } else {
+        let taskConflict = false;
+        if (ir.linked_proposal_task_id) {
+          const byTask = this.db
+            .prepare(
+              "SELECT deal_id FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+            )
+            .get(ir.linked_proposal_task_id) as
+            | { readonly deal_id: string }
+            | undefined;
+          if (byTask) {
+            taskConflict = true;
+            this.db
+              .prepare(
+                `UPDATE commercial_deal_ledger
+                 SET source_intake_session_id = COALESCE(source_intake_session_id, ?),
+                     inquiry_status = ?,
+                     identified_currency = ?,
+                     identified_budget_minor = ?,
+                     inquiry_created_at = COALESCE(inquiry_created_at, ?)
+                 WHERE deal_id = ?`,
+              )
+              .run(
+                ir.intake_session_id,
+                ir.status,
+                parsedBudget?.currency ?? null,
+                parsedBudget?.amount_minor ?? null,
+                ir.created_at,
+                byTask.deal_id,
+              );
+          }
+        }
+        if (!taskConflict) {
+          this.db
+            .prepare(
+              `INSERT INTO commercial_deal_ledger (
+                 deal_id, host_actor_id, source_intake_session_id, proposal_task_id,
+                 is_sample, inquiry_status, identified_currency, identified_budget_minor,
+                 inquiry_created_at, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              `cdl_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+              hostActorId,
+              ir.intake_session_id,
+              ir.linked_proposal_task_id ?? null,
+              ir.status,
+              parsedBudget?.currency ?? null,
+              parsedBudget?.amount_minor ?? null,
+              ir.created_at,
+              ir.created_at,
+              ir.updated_at || nowIso,
+            );
+        }
+      }
+    }
+
+    // 2. Reconcile internal screening_sessions
+    const internalRows = this.db
+      .prepare(
+        `SELECT * FROM screening_sessions
+         WHERE host_actor_id = ? AND updated_at >= ?`,
+      )
+      .all(hostActorId, cutoffIso) as unknown as ScreeningSessionRow[];
+
+    for (const sr of internalRows) {
+      const appText = this.getScreeningApplicantMessages(
+        sr.thread_id,
+        sr.applicant_actor_id,
+      ).join("\n");
+      const parsedBudget = extractStructuredLeadBudget(appText);
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_ledger WHERE source_screening_session_id = ?",
+        )
+        .get(sr.session_id) as CommercialDealLedgerRow | undefined;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE commercial_deal_ledger
+             SET inquiry_status = ?,
+                 identified_currency = ?,
+                 identified_budget_minor = ?,
+                 proposal_task_id = COALESCE(proposal_task_id, ?),
+                 updated_at = ?
+             WHERE deal_id = ?`,
+          )
+          .run(
+            sr.status,
+            parsedBudget?.currency ?? null,
+            parsedBudget?.amount_minor ?? null,
+            sr.linked_proposal_task_id ?? null,
+            sr.updated_at,
+            existing.deal_id,
+          );
+      } else {
+        let taskConflict = false;
+        if (sr.linked_proposal_task_id) {
+          const byTask = this.db
+            .prepare(
+              "SELECT deal_id FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+            )
+            .get(sr.linked_proposal_task_id) as
+            | { readonly deal_id: string }
+            | undefined;
+          if (byTask) {
+            taskConflict = true;
+            this.db
+              .prepare(
+                `UPDATE commercial_deal_ledger
+                 SET source_screening_session_id = COALESCE(source_screening_session_id, ?),
+                     inquiry_status = ?,
+                     identified_currency = ?,
+                     identified_budget_minor = ?,
+                     inquiry_created_at = COALESCE(inquiry_created_at, ?)
+                 WHERE deal_id = ?`,
+              )
+              .run(
+                sr.session_id,
+                sr.status,
+                parsedBudget?.currency ?? null,
+                parsedBudget?.amount_minor ?? null,
+                sr.created_at,
+                byTask.deal_id,
+              );
+          }
+        }
+        if (!taskConflict) {
+          this.db
+            .prepare(
+              `INSERT INTO commercial_deal_ledger (
+                 deal_id, host_actor_id, source_screening_session_id, proposal_task_id,
+                 is_sample, inquiry_status, identified_currency, identified_budget_minor,
+                 inquiry_created_at, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              `cdl_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+              hostActorId,
+              sr.session_id,
+              sr.linked_proposal_task_id ?? null,
+              sr.status,
+              parsedBudget?.currency ?? null,
+              parsedBudget?.amount_minor ?? null,
+              sr.created_at,
+              sr.created_at,
+              sr.updated_at || nowIso,
+            );
+        }
+      }
+    }
+  }
+
+  private buildCommercialPipelineLedger(params: {
+    readonly hostActorId: string;
+    readonly cutoffIso: string;
+  }): CommercialPipelineLedgerView {
+    this.reconcileCommercialDealLedgerForOwner(
+      params.hostActorId,
+      params.cutoffIso,
+    );
+
+    const dealRows = this.db
+      .prepare(
+        `SELECT * FROM commercial_deal_ledger
+         WHERE host_actor_id = ?
+           AND is_sample = 0
+           AND updated_at >= ?`,
+      )
+      .all(
+        params.hostActorId,
+        params.cutoffIso,
+      ) as unknown as CommercialDealLedgerRow[];
+
+    interface MutableBucket {
+      identified_budget_minor: number;
+      identified_deals_count: number;
+      quoted_total_minor: number;
+      quoted_deals_count: number;
+      client_locked_minor: number;
+      client_locked_deals_count: number;
+      pending_revision_minor: number;
+      pending_revision_deals_count: number;
+      change_orders_locked_minor: number;
+      paid_verified_minor: number;
+    }
+    const buckets = new Map<string, MutableBucket>();
+    const getBucket = (rawCur: string | null | undefined): MutableBucket => {
+      const cur = (rawCur || "CNY").trim().toUpperCase() || "CNY";
+      let b = buckets.get(cur);
+      if (!b) {
+        b = {
+          identified_budget_minor: 0,
+          identified_deals_count: 0,
+          quoted_total_minor: 0,
+          quoted_deals_count: 0,
+          client_locked_minor: 0,
+          client_locked_deals_count: 0,
+          pending_revision_minor: 0,
+          pending_revision_deals_count: 0,
+          change_orders_locked_minor: 0,
+          paid_verified_minor: 0,
+        };
+        buckets.set(cur, b);
+      }
+      return b;
+    };
+    getBucket("CNY");
+
+    let unpricedQualifiedInquiriesCount = 0;
+    let collectingFollowupCount = 0;
+    let totalLockedDealsCount = 0;
+    let amendmentAwaitingResignCount = 0;
+    let pendingChangeOrdersCount = 0;
+    let totalPendingRevisionDealsCount = 0;
+    let escrowReleasedDealsCount = 0;
+    const inquiryToQuoteMins: number[] = [];
+    const quoteToAcceptHours: number[] = [];
+
+    for (const d of dealRows) {
+      // Verify live task ownership if deal is bound to a workspace task (handles group ownership transfers cleanly!)
+      let taskView: WorkspaceTaskView | null = null;
+      let liveAcceptanceState: ClientAcceptanceReceiptState | null = null;
+      if (d.proposal_task_id) {
+        const taskRow = this.db
+          .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+          .get(d.proposal_task_id) as WorkspaceTaskRow | undefined;
+        if (taskRow) {
+          taskView = this.hydrateWorkspaceTaskRow(taskRow);
+          const liveOwner = this.resolveLiveTaskClientAcceptanceOwner(
+            taskRow,
+            taskView,
+          );
+          if (!liveOwner || liveOwner.actor_id !== params.hostActorId) {
+            continue;
+          }
+          const linkRow = this.db
+            .prepare("SELECT * FROM client_acceptance_links WHERE task_id = ?")
+            .get(taskView.task_id) as ClientAcceptanceLinkRow | undefined;
+          if (linkRow) {
+            liveAcceptanceState = this.hydrateOwnerTaskClientAcceptanceRow(
+              linkRow,
+              taskView,
+            ).acceptance_state;
+          }
+        }
+      }
+
+      const isRejected =
+        d.inquiry_status === "mismatched" || d.inquiry_status === "declined";
+      if (!isRejected) {
+        if (d.inquiry_status === "collecting" && !d.proposal_task_id) {
+          collectingFollowupCount += 1;
+        }
+        if (
+          d.identified_budget_minor !== null &&
+          d.identified_budget_minor > 0 &&
+          d.identified_currency
+        ) {
+          const b = getBucket(d.identified_currency);
+          b.identified_budget_minor += d.identified_budget_minor;
+          b.identified_deals_count += 1;
+        } else if (
+          d.inquiry_status === "matched" ||
+          d.inquiry_status === "handed_off" ||
+          d.inquiry_status === "borderline"
+        ) {
+          unpricedQualifiedInquiriesCount += 1;
+        }
+      }
+
+      if (d.proposal_task_id && taskView) {
+        const coRows = this.db
+          .prepare(
+            "SELECT status, delta_amount_minor, currency FROM commercial_change_orders WHERE task_id = ?",
+          )
+          .all(d.proposal_task_id) as {
+          readonly status: CommercialChangeOrderStatus;
+          readonly delta_amount_minor: number;
+          readonly currency: string;
+        }[];
+        for (const co of coRows) {
+          if (co.status === "accepted_locked") {
+            getBucket(co.currency).change_orders_locked_minor +=
+              co.delta_amount_minor;
+          } else if (co.status === "awaiting_client") {
+            pendingChangeOrdersCount += 1;
+          }
+        }
+
+        const msRows = this.db
+          .prepare(
+            "SELECT amount_minor, currency, payment_status FROM commercial_deal_milestones WHERE task_id = ?",
+          )
+          .all(d.proposal_task_id) as {
+          readonly amount_minor: number;
+          readonly currency: string;
+          readonly payment_status: DealMilestonePaymentStatus;
+        }[];
+        for (const ms of msRows) {
+          if (ms.payment_status === "paid_verified") {
+            getBucket(ms.currency).paid_verified_minor += ms.amount_minor;
+          }
+        }
+
+        const releasedEscrow = this.db
+          .prepare(
+            "SELECT 1 FROM commercial_escrow_assets WHERE task_id = ? AND (unlocked_at IS NOT NULL OR handover_certificate_code IS NOT NULL) LIMIT 1",
+          )
+          .get(d.proposal_task_id);
+        if (releasedEscrow !== undefined) {
+          escrowReleasedDealsCount += 1;
+        }
+      }
+
+      if (d.proposal_task_id && taskView) {
+        const qCur = d.quoted_currency || d.identified_currency || "CNY";
+        const qb = getBucket(qCur);
+        if (d.quoted_total_minor !== null && d.quoted_total_minor > 0) {
+          qb.quoted_total_minor += d.quoted_total_minor;
+          qb.quoted_deals_count += 1;
+        } else {
+          qb.quoted_deals_count += 1;
+        }
+      }
+
+      // Immutable Lock Anti-Evaporation: once `locked_accepted_revision !== null`, the locked contract amount
+      // NEVER evaporates to 0 when the host drafts a `v2` amendment!
+      if (d.locked_accepted_revision !== null) {
+        const lCur =
+          d.locked_accepted_currency ||
+          d.quoted_currency ||
+          d.identified_currency ||
+          "CNY";
+        const lb = getBucket(lCur);
+        lb.client_locked_minor += d.locked_accepted_minor ?? 0;
+        lb.client_locked_deals_count += 1;
+        totalLockedDealsCount += 1;
+
+        if (
+          liveAcceptanceState === "stale_version" ||
+          liveAcceptanceState === "revision_requested"
+        ) {
+          amendmentAwaitingResignCount += 1;
+        }
+      }
+
+      if (liveAcceptanceState === "revision_requested") {
+        const rCur = d.quoted_currency || d.identified_currency || "CNY";
+        const rb = getBucket(rCur);
+        rb.pending_revision_minor += d.quoted_total_minor ?? 0;
+        rb.pending_revision_deals_count += 1;
+        totalPendingRevisionDealsCount += 1;
+      }
+
+      if (d.inquiry_created_at && d.first_quoted_at) {
+        const t0 = Date.parse(d.inquiry_created_at);
+        const t1 = Date.parse(d.first_quoted_at);
+        if (Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0) {
+          inquiryToQuoteMins.push((t1 - t0) / 60_000);
+        }
+      }
+      if (d.first_quoted_at && d.first_accepted_at) {
+        const t1 = Date.parse(d.first_quoted_at);
+        const t2 = Date.parse(d.first_accepted_at);
+        if (Number.isFinite(t1) && Number.isFinite(t2) && t2 >= t1) {
+          quoteToAcceptHours.push((t2 - t1) / 3_600_000);
+        }
+      }
+    }
+
+    const activeRulesRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM commercial_pricing_rules WHERE owner_actor_id = ? AND enabled = 1",
+      )
+      .get(params.hostActorId) as { readonly cnt: number };
+
+    const currencyOrder = [...buckets.keys()].sort((a, b) => {
+      if (a === "CNY") return -1;
+      if (b === "CNY") return 1;
+      if (a === "USD") return -1;
+      if (b === "USD") return 1;
+      return a.localeCompare(b);
+    });
+    const byCurrency: CommercialCurrencyBucketView[] = currencyOrder.map((cur) => {
+      const b = buckets.get(cur) ?? getBucket(cur);
+      return Object.freeze({
+        currency: cur,
+        identified_budget_minor: b.identified_budget_minor,
+        identified_deals_count: b.identified_deals_count,
+        quoted_total_minor: b.quoted_total_minor,
+        quoted_deals_count: b.quoted_deals_count,
+        client_locked_minor: b.client_locked_minor,
+        client_locked_deals_count: b.client_locked_deals_count,
+        pending_revision_minor: b.pending_revision_minor,
+        pending_revision_deals_count: b.pending_revision_deals_count,
+        change_orders_locked_minor: b.change_orders_locked_minor,
+        paid_verified_minor: b.paid_verified_minor,
+      });
+    });
+
+    const cnyBucket = getBucket("CNY");
+    const usdBucket = buckets.get("USD");
+    const primaryCurrency =
+      cnyBucket.identified_deals_count === 0 &&
+      cnyBucket.quoted_deals_count === 0 &&
+      cnyBucket.client_locked_deals_count === 0 &&
+      usdBucket &&
+      (usdBucket.identified_deals_count > 0 ||
+        usdBucket.quoted_deals_count > 0 ||
+        usdBucket.client_locked_deals_count > 0)
+        ? "USD"
+        : "CNY";
+
+    return Object.freeze({
+      primary_currency: primaryCurrency,
+      by_currency: Object.freeze(byCurrency),
+      cny_identified_budget_minor: cnyBucket.identified_budget_minor,
+      cny_quoted_proposals_minor: cnyBucket.quoted_total_minor,
+      cny_client_locked_contracts_minor: cnyBucket.client_locked_minor,
+      cny_change_orders_locked_minor: cnyBucket.change_orders_locked_minor,
+      cny_paid_verified_minor: cnyBucket.paid_verified_minor,
+      unpriced_qualified_inquiries_count: unpricedQualifiedInquiriesCount,
+      collecting_followup_count: collectingFollowupCount,
+      client_locked_deals_count: totalLockedDealsCount,
+      amendment_awaiting_resign_count: amendmentAwaitingResignCount,
+      pending_change_orders_count: pendingChangeOrdersCount,
+      pending_revision_deals_count: totalPendingRevisionDealsCount,
+      escrow_released_deals_count: escrowReleasedDealsCount,
+      active_commercial_rules_count: activeRulesRow.cnt,
+      observed_turnaround: Object.freeze({
+        inquiry_to_quote_median_minutes:
+          this.computeMedianNumber(inquiryToQuoteMins),
+        quote_to_acceptance_median_hours:
+          this.computeMedianNumber(quoteToAcceptHours),
+        sample_size: Math.max(
+          inquiryToQuoteMins.length,
+          quoteToAcceptHours.length,
+        ),
+      }),
+    });
+  }
+
+  private hydrateTaskCommercialCompilationRow(
+    row: TaskCommercialCompilationRow,
+  ): TaskCommercialCompilationView {
+    const domainIr = row.domain_ir_json
+      ? this.sanitizeCommercialProposalDomainIR(
+          safeJsonParse<unknown>(row.domain_ir_json, null),
+        )
+      : null;
+    const rawInternal = row.internal_assessment_json
+      ? safeJsonParse<TaskCommercialCompilationView["internal_assessment"]>(
+          row.internal_assessment_json,
+          null,
+        )
+      : null;
+    const internalAssessment = rawInternal
+      ? Object.freeze({
+          ...rawInternal,
+          host_only_pricing_intel:
+            rawInternal.host_only_pricing_intel ??
+            domainIr?.host_only_pricing_intel ??
+            null,
+        })
+      : null;
+    return Object.freeze({
+      task_id: row.task_id,
+      deliverable_kind: row.deliverable_kind,
+      industry_template_kind: this.normalizeIndustryTemplateKind(
+        row.industry_template_kind,
+        "software_ai",
+      ),
+      pricing_mode: this.normalizeCommercialPricingMode(
+        row.pricing_mode,
+        "single",
+      ),
+      tiers: Object.freeze(
+        safeJsonParse<CommercialProposalTierOption[]>(row.tiers_json, []),
+      ),
+      addons: Object.freeze(
+        safeJsonParse<CommercialProposalAddonOption[]>(row.addons_json, []),
+      ),
+      default_tier_id: row.default_tier_id ?? null,
+      domain_ir: domainIr,
+      narrative_blocks: Object.freeze(
+        safeJsonParse<string[]>(row.narrative_blocks_json, []),
+      ),
+      wbs_probe_status:
+        row.wbs_probe_status === "probing" ||
+        row.wbs_probe_status === "enriched" ||
+        row.wbs_probe_status === "fallback_baseline"
+          ? row.wbs_probe_status
+          : "none",
+      quoted_total_minor: row.quoted_total_minor,
+      quoted_currency: row.quoted_currency,
+      delivery_weeks: row.delivery_weeks,
+      payment_splits_pct: Object.freeze(
+        safeJsonParse<number[]>(row.payment_splits_pct_json, [50, 30, 20]),
+      ),
+      max_free_revisions: row.max_free_revisions,
+      warranty_days: row.warranty_days,
+      handover_policy: row.handover_policy,
+      tax_policy_label: row.tax_policy_label,
+      applied_rules: Object.freeze(
+        safeJsonParse<TaskCommercialCompilationView["applied_rules"][number][]>(
+          row.applied_rules_json,
+          [],
+        ),
+      ),
+      internal_assessment: internalAssessment,
+      diagnostics: Object.freeze(
+        safeJsonParse<ProposalCompilationDiagnostic[]>(
+          row.diagnostics_json,
+          [],
+        ),
+      ),
+    });
+  }
+
+  getTaskCommercialCompilation(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+  }): TaskCommercialCompilationView | null {
+    this.assertWorkspaceTaskClientAcceptanceOwner(params.taskId, params.actorId);
+    const row = this.db
+      .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
+      .get(params.taskId) as TaskCommercialCompilationRow | undefined;
+    if (!row) {
+      return null;
+    }
+    return this.hydrateTaskCommercialCompilationRow(row);
+  }
+
+  recompileTaskProposal(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+    readonly input: RecompileTaskProposalInput;
+    readonly cliMemoryMarkdown?: string;
+    readonly cliMemoryPreferenceRules?: readonly string[];
+  }): {
+    readonly task: WorkspaceTaskView;
+    readonly compilation: TaskCommercialCompilationView;
+    readonly memberActorIds: readonly string[];
+    readonly refreshedMessage: PlatformMessageView | null;
+  } {
+    const { task: currentTask, taskRow, hostActorId } =
+      this.assertWorkspaceTaskClientAcceptanceOwner(
+        params.taskId,
+        params.actorId,
+      );
+    const host = this.requireActorRowById(hostActorId);
+
+    return this.runInTransaction(() => {
+      // Base-Lock Non-Invalidation Guard (V53 Pillar 4):
+      // Once a baseline contract revision is signed & locked (`locked_accepted_revision !== null`),
+      // default-reject overwriting the master contract unless `force_supersede_base_contract === true`!
+      const lockedBase = this.getTaskLockedBaseContractInfo(params.taskId);
+      if (
+        lockedBase !== null &&
+        params.input.force_supersede_base_contract !== true
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          409,
+          "主合同基准版本已签批锁定生效；为防止已锁主合同作废失效，请发起独立《范围变更增补单（Change Order Δ）》（如确需重签覆盖主合同，请显式传入 force_supersede_base_contract: true）。",
+        );
+      }
+
+      const existingComp = this.db
+        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
+        .get(params.taskId) as TaskCommercialCompilationRow | undefined;
+
+      const nextRevision = currentTask.revision + 1;
+      const nowIso = new Date().toISOString();
+
+      const clientName =
+        existingComp?.client_name ||
+        currentTask.title.replace(/^.*?[（(]([^）)]+)[）)].*$/u, "$1").trim() ||
+        "目标合作客户";
+      const contactLine = existingComp?.contact_line || "待客户确认直联方式";
+      const applicantSummary =
+        existingComp?.applicant_summary ||
+        currentTask.goal.slice(0, 240) ||
+        currentTask.title;
+      const publicScopeSummary =
+        existingComp?.public_scope_summary ||
+        this.sanitizePublicAcceptanceText(host.bio, null).trim();
+      const publicQuestionsToAsk = existingComp?.public_questions_to_ask ?? "";
+      const qaHighlights = existingComp
+        ? safeJsonParse<string[]>(existingComp.qa_highlights_json, [])
+        : [];
+      const savedScorecard = existingComp
+        ? safeJsonParse<Partial<LeadQualificationScorecard>>(
+            existingComp.scorecard_snapshot_json,
+            {},
+          )
+        : {};
+      const scorecard: LeadQualificationScorecard =
+        Array.isArray(savedScorecard.criteria) &&
+        savedScorecard.criteria.length === 6
+          ? (savedScorecard as LeadQualificationScorecard)
+          : buildLeadQualificationScorecard({
+              criteriaSummary: publicScopeSummary,
+              questionsToAsk: "",
+              rejectRules: "",
+              conversationText: applicantSummary,
+              evalStatus: "matched",
+              matchScore: null,
+              qaHighlights,
+              reasonSummary: "",
+            });
+      const savedInternal = existingComp?.internal_assessment_json
+        ? safeJsonParse<{ readonly owner_private_note?: string }>(
+            existingComp.internal_assessment_json,
+            {},
+          )
+        : {};
+      const deliverableKind: "quote_proposal" | "due_diligence_memo" =
+        existingComp?.deliverable_kind ?? "quote_proposal";
+
+      const effectiveQuotedTotalMinor =
+        params.input.quoted_total_minor !== undefined
+          ? params.input.quoted_total_minor
+          : existingComp?.quoted_total_minor ?? null;
+      const effectiveCurrency = (
+        params.input.quoted_currency?.trim() ||
+        existingComp?.quoted_currency ||
+        "CNY"
+      ).toUpperCase();
+      const incompatibleLockedCur =
+        lockedBase !== null &&
+        lockedBase.baseLockedCurrency.trim().toUpperCase() !== effectiveCurrency
+          ? lockedBase.baseLockedCurrency.trim().toUpperCase()
+          : null;
+      const mismatchPaidMs = this.db
+        .prepare(
+          `SELECT currency FROM commercial_deal_milestones
+           WHERE task_id = ? AND payment_status = 'paid_verified' AND upper(currency) != ?
+           LIMIT 1`,
+        )
+        .get(params.taskId, effectiveCurrency) as
+        | { readonly currency: string }
+        | undefined;
+      const mismatchCo = this.db
+        .prepare(
+          `SELECT currency FROM commercial_change_orders
+           WHERE task_id = ? AND status IN ('accepted_locked', 'awaiting_client') AND upper(currency) != ?
+           LIMIT 1`,
+        )
+        .get(params.taskId, effectiveCurrency) as
+        | { readonly currency: string }
+        | undefined;
+      const conflictCurrency =
+        incompatibleLockedCur ??
+        mismatchPaidMs?.currency?.trim().toUpperCase() ??
+        mismatchCo?.currency?.trim().toUpperCase() ??
+        null;
+      if (conflictCurrency !== null) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          409,
+          `当前合作单已存在按 "${conflictCurrency}" 锁定或核销的合同与款项记录，不可变更为其他结算币种（"${effectiveCurrency}"）；如需其他币种独立结算请新建合作方案单。`,
+        );
+      }
+      const effectiveWeeks =
+        params.input.delivery_weeks !== undefined
+          ? params.input.delivery_weeks
+          : existingComp?.delivery_weeks ?? 4;
+      const effectiveDisabledIds =
+        params.input.disabled_rule_ids !== undefined
+          ? [...params.input.disabled_rule_ids]
+          : existingComp
+            ? safeJsonParse<string[]>(existingComp.disabled_rule_ids_json, [])
+            : [];
+      const savedSplitsOverride = existingComp?.payment_splits_override_json
+        ? safeJsonParse<number[] | null>(
+            existingComp.payment_splits_override_json,
+            null,
+          )
+        : null;
+      const effectivePaymentSplitsOverride: readonly number[] | null =
+        params.input.payment_splits_pct_override !== undefined
+          ? params.input.payment_splits_pct_override.length > 0
+            ? [...params.input.payment_splits_pct_override]
+            : null
+          : Array.isArray(savedSplitsOverride) && savedSplitsOverride.length > 0
+            ? savedSplitsOverride
+            : null;
+
+      const effectiveIndustryTemplate = this.normalizeIndustryTemplateKind(
+        params.input.industry_template_kind ?? existingComp?.industry_template_kind,
+        "software_ai",
+      );
+      const effectivePricingMode = this.normalizeCommercialPricingMode(
+        params.input.pricing_mode ?? existingComp?.pricing_mode,
+        "single",
+      );
+      const savedDomainIr = existingComp?.domain_ir_json
+        ? this.sanitizeCommercialProposalDomainIR(
+            safeJsonParse<unknown>(existingComp.domain_ir_json, null),
+          )
+        : null;
+      const savedNarrativeBlocks = existingComp?.narrative_blocks_json
+        ? safeJsonParse<string[]>(existingComp.narrative_blocks_json, [])
+        : [];
+      const effectiveNarrativeBlocks =
+        params.input.narrative_blocks !== undefined
+          ? params.input.narrative_blocks
+          : savedNarrativeBlocks;
+      const savedTiers = existingComp?.tiers_json
+        ? safeJsonParse<CommercialProposalTierOption[]>(
+            existingComp.tiers_json,
+            [],
+          )
+        : [];
+      const savedAddons = existingComp?.addons_json
+        ? safeJsonParse<CommercialProposalAddonOption[]>(
+            existingComp.addons_json,
+            [],
+          )
+        : [];
+      const isAutoSynthesizedGbbTiers =
+        savedTiers.length === 3 &&
+        savedTiers[0]?.tier_id === "tier_good" &&
+        savedTiers[1]?.tier_id === "tier_better" &&
+        savedTiers[2]?.tier_id === "tier_best";
+      const quoteOrTermsChangedWithoutExplicitTiers =
+        params.input.tiers === undefined &&
+        isAutoSynthesizedGbbTiers &&
+        (params.input.quoted_total_minor !== undefined ||
+          params.input.delivery_weeks !== undefined ||
+          params.input.payment_splits_pct_override !== undefined ||
+          params.input.industry_template_kind !== undefined);
+      const effectiveTiersOverride:
+        | readonly CommercialProposalTierOption[]
+        | undefined =
+        params.input.tiers !== undefined
+          ? params.input.tiers
+          : effectivePricingMode === "tiered_gbb" &&
+              savedTiers.length > 0 &&
+              !quoteOrTermsChangedWithoutExplicitTiers
+            ? savedTiers
+            : undefined;
+      const effectiveAddonsOverride:
+        | readonly CommercialProposalAddonOption[]
+        | undefined =
+        params.input.addons !== undefined
+          ? params.input.addons
+          : savedAddons.length > 0
+            ? savedAddons
+            : undefined;
+      const effectiveDefaultTierId =
+        params.input.default_tier_id !== undefined
+          ? params.input.default_tier_id
+          : (existingComp?.default_tier_id ?? null);
+      const preservedProbeStatus: WbsProbeStatus =
+        existingComp?.wbs_probe_status === "probing" ||
+        existingComp?.wbs_probe_status === "enriched" ||
+        existingComp?.wbs_probe_status === "fallback_baseline"
+          ? existingComp.wbs_probe_status
+          : savedDomainIr
+            ? "enriched"
+            : "none";
+
+      const compiled = this.compileCommercialProposal({
+        taskId: params.taskId,
+        revision: nextRevision,
+        host,
+        clientName,
+        contactLine,
+        applicantSummary,
+        publicScopeSummary,
+        publicQuestionsToAsk,
+        qaHighlights,
+        scorecard,
+        ownerPrivateNote: savedInternal.owner_private_note ?? "",
+        deliverableKind,
+        industryTemplateKind: effectiveIndustryTemplate,
+        pricingMode: effectivePricingMode,
+        ...(effectiveTiersOverride !== undefined
+          ? { tiersOverride: effectiveTiersOverride }
+          : {}),
+        ...(effectiveAddonsOverride !== undefined
+          ? { addonsOverride: effectiveAddonsOverride }
+          : {}),
+        defaultTierIdOverride: effectiveDefaultTierId,
+        domainIr: savedDomainIr,
+        narrativeBlocks: effectiveNarrativeBlocks,
+        wbsProbeStatus: preservedProbeStatus,
+        identifiedBudget:
+          effectiveQuotedTotalMinor !== null
+            ? {
+                currency: effectiveCurrency,
+                amount_minor: effectiveQuotedTotalMinor,
+              }
+            : null,
+        ...(params.cliMemoryMarkdown !== undefined
+          ? { cliMemoryMarkdown: params.cliMemoryMarkdown }
+          : {}),
+        ...(params.cliMemoryPreferenceRules !== undefined
+          ? { cliMemoryPreferenceRules: params.cliMemoryPreferenceRules }
+          : {}),
+        quotedTotalMinorOverride: effectiveQuotedTotalMinor,
+        quotedCurrencyOverride: effectiveCurrency,
+        deliveryWeeksOverride: effectiveWeeks,
+        disabledRuleIds: effectiveDisabledIds,
+        ...(effectivePaymentSplitsOverride !== null
+          ? {
+              paymentSplitsPctOverride: effectivePaymentSplitsOverride,
+            }
+          : {}),
+      });
+
+      // Cancel any unclaimed queued Runner jobs on the prior revision so the recompiled version is cleanly settled
+      this.db
+        .prepare(
+          `UPDATE runner_bot_jobs
+           SET status = 'stopped', terminal_action = 'stopped', updated_at = ?
+           WHERE task_id = ? AND status = 'queued'`,
+        )
+        .run(nowIso, params.taskId);
+
+      const currentMeta = safeJsonParse<StoredDeliverableMeta>(
+        taskRow.deliverable_meta_json,
+        {},
+      );
+      let nextHistory =
+        currentMeta.revision_history ?? currentTask.revision_history ?? [];
+      if (
+        currentTask.artifacts.length > 0 &&
+        !nextHistory.some((h) => h.revision === currentTask.revision)
+      ) {
+        nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+          revision: currentTask.revision,
+          summary: currentTask.summary,
+          artifacts: currentTask.artifacts,
+          variant_candidates: [...(currentTask.variant_candidates ?? [])],
+          selected_variant_id: currentTask.selected_variant_id ?? null,
+          updated_at: currentTask.updated_at,
+        });
+      }
+
+      const prevArt = currentTask.artifacts[0] ?? null;
+      const diff = buildSimpleUnifiedDiff(
+        compiled.artifactFilename,
+        prevArt?.content ?? "",
+        compiled.markdown,
+        { isAdded: prevArt === null },
+      );
+      const artId = `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+      const unifiedDiff = diff && diff.trim().length > 0 ? diff : null;
+      const baseSha = prevArt ? sha256HexUtf8(prevArt.content) : null;
+      const nextSha = sha256HexUtf8(compiled.markdown);
+      const recompileSummary = `已按最新核定金额与 ${String(compiled.compilation.applied_rules.length)} 条生效红线重编《${compiled.artifactFilename}》（v${String(nextRevision)}）。`;
+
+      this.db
+        .prepare(
+          `INSERT INTO workspace_artifacts (
+             artifact_id, task_id, revision, filename, language, content, unified_diff,
+             summary, change_kind, base_sha256, next_sha256, base_content, created_at
+           ) VALUES (?, ?, ?, ?, 'markdown', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          artId,
+          params.taskId,
+          nextRevision,
+          compiled.artifactFilename,
+          compiled.markdown,
+          unifiedDiff,
+          recompileSummary,
+          prevArt ? "modified" : "added",
+          baseSha,
+          nextSha,
+          prevArt?.content ?? null,
+          nowIso,
+        );
+
+      const newArtView: WorkspaceArtifactView = Object.freeze({
+        artifact_id: artId,
+        task_id: params.taskId,
+        revision: nextRevision,
+        filename: compiled.artifactFilename,
+        language: "markdown",
+        content: compiled.markdown,
+        unified_diff: unifiedDiff,
+        summary: recompileSummary,
+        change_kind: prevArt ? "modified" : "added",
+        base_sha256: baseSha,
+        next_sha256: nextSha,
+        base_content: prevArt?.content ?? null,
+        created_at: nowIso,
+      });
+
+      nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+        revision: nextRevision,
+        summary: recompileSummary,
+        artifacts: Object.freeze([newArtView]),
+        variant_candidates: [],
+        selected_variant_id: null,
+        updated_at: nowIso,
+      });
+
+      const nextMeta: StoredDeliverableMeta = {
+        ...currentMeta,
+        checked_items: [
+          `分阶段付款比例（${compiled.compilation.payment_splits_pct.map((p) => `${String(p)}%`).join("/")}）与精确金额核对`,
+          `交付周期（${String(compiled.compilation.delivery_weeks)} 周）与修订/移交条款同源对齐`,
+          `已套用 ${String(compiled.compilation.applied_rules.length)} 条商业红线且零内部评估底牌外露`,
+        ],
+        pending_confirmations: [...compiled.pendingConfirmations.slice(0, 4)],
+        revision_history: nextHistory,
+      };
+
+      const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(taskRow.logs_json, []);
+      const nextLogs: WorkspaceTaskLogEntry[] = [
+        ...logs,
+        {
+          timestamp: nowIso,
+          level: "success",
+          message: `${host.display_name} (@${host.handle}) ${recompileSummary}`,
+        },
+      ];
+
+      this.db
+        .prepare(
+          `UPDATE workspace_tasks
+           SET title = ?,
+               revision = ?,
+               status = 'delivered',
+               status_label_zh = ?,
+               summary = ?,
+               needs_user_decision = 0,
+               pending_decision_summary = NULL,
+               previous_artifacts_json = ?,
+               deliverable_meta_json = ?,
+               logs_json = ?,
+               updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(
+          compiled.docTitle,
+          nextRevision,
+          WORKSPACE_TASK_STATUS_LABELS.delivered,
+          recompileSummary,
+          JSON.stringify(currentTask.artifacts),
+          JSON.stringify(nextMeta),
+          JSON.stringify(nextLogs),
+          nowIso,
+          params.taskId,
+        );
+
+      this.ledger.syncLedgerTaskFromWorkspaceTask({
+        workspaceTaskId: params.taskId,
+        workspaceStatus: "delivered",
+        revision: nextRevision,
+        summary: recompileSummary,
+        updatedAt: nowIso,
+      });
+
+      const existingDeal = this.db
+        .prepare(
+          "SELECT is_sample, inquiry_status FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+        )
+        .get(params.taskId) as
+        | { readonly is_sample: number; readonly inquiry_status: string }
+        | undefined;
+      let preservedIsSample =
+        existingDeal?.is_sample === 1 || (existingComp?.is_sample ?? 0) === 1;
+      if (!preservedIsSample && existingComp?.source_intake_session_id) {
+        const srcIntake = this.db
+          .prepare(
+            "SELECT is_sample FROM public_intake_sessions WHERE intake_session_id = ?",
+          )
+          .get(existingComp.source_intake_session_id) as
+          | { readonly is_sample?: number }
+          | undefined;
+        preservedIsSample = (srcIntake?.is_sample ?? 0) === 1;
+      }
+
+      this.persistTaskCommercialCompilation({
+        revision: nextRevision,
+        compilation: compiled.compilation,
+        hostActorId: host.actor_id,
+        sourceScreeningSessionId:
+          existingComp?.source_screening_session_id ?? null,
+        sourceIntakeSessionId: existingComp?.source_intake_session_id ?? null,
+        clientName,
+        contactLine,
+        applicantSummary,
+        publicScopeSummary,
+        publicQuestionsToAsk,
+        qaHighlights,
+        scorecard,
+        disabledRuleIds: effectiveDisabledIds,
+        paymentSplitsOverride: effectivePaymentSplitsOverride,
+        isSample: preservedIsSample,
+        firstMilestoneSummary: compiled.firstMilestoneSummary,
+        kickoffNextStepNote: compiled.kickoffNextStepNote,
+        nowIso,
+      });
+
+      this.upsertDealLedgerForQuote({
+        hostActorId: host.actor_id,
+        sourceScreeningSessionId:
+          existingComp?.source_screening_session_id ?? null,
+        sourceIntakeSessionId: existingComp?.source_intake_session_id ?? null,
+        proposalTaskId: params.taskId,
+        isSample: preservedIsSample,
+        inquiryStatus: existingDeal?.inquiry_status ?? "matched",
+        identifiedCurrency: null,
+        identifiedBudgetMinor: null,
+        quotedCurrency: compiled.compilation.quoted_currency,
+        quotedTotalMinor: compiled.compilation.quoted_total_minor,
+        inquiryCreatedAt: null,
+        nowIso,
+      });
+
+      // Refresh latest bot message attachments so chat card reflects recompiled artifact immediately
+      const latestBotMsgRow = this.db
+        .prepare(
+          `SELECT * FROM im_messages
+           WHERE task_id = ?
+           ORDER BY seq DESC
+           LIMIT 1`,
+        )
+        .get(params.taskId) as MessageRow | undefined;
+      if (latestBotMsgRow && latestBotMsgRow.sender_actor_id === currentTask.assigned_bot.actor_id) {
+        const refreshedAttachments: PlatformMessageAttachment[] = [
+          Object.freeze({
+            kind: "doc" as const,
+            title: compiled.artifactFilename,
+            filename: compiled.artifactFilename,
+            language: "markdown",
+            content: compiled.markdown,
+          }),
+        ];
+        this.db
+          .prepare(
+            "UPDATE im_messages SET attachments_json = ?, updated_at = ? WHERE message_id = ?",
+          )
+          .run(
+            JSON.stringify(refreshedAttachments),
+            nowIso,
+            latestBotMsgRow.message_id,
+          );
+      }
+
+      const updatedTask = this.getWorkspaceTask(params.taskId);
+      const refreshedMessage = this.findLatestBotMessageForTask(params.taskId);
+      const memberActorIds = this.getTaskEventTargetActorIds(updatedTask);
+      return Object.freeze({
+        task: updatedTask,
+        compilation: compiled.compilation,
+        memberActorIds,
+        refreshedMessage,
+      });
+    });
+  }
+
+  draftCommercialProposal(params: {
+    readonly hostActorId: string;
+    readonly input: DraftCommercialProposalInput;
+    readonly cliMemoryMarkdown?: string;
+    readonly cliMemoryPreferenceRules?: readonly string[];
+    readonly readyLocalOarFamily?: OarRuntimeFamily | null;
+  }): DraftCommercialProposalResponse & {
+    readonly user_message: PlatformMessageView;
+    readonly bot_message: PlatformMessageView;
+    readonly member_actor_ids: readonly string[];
+    readonly updated_screening_session: ScreeningSessionView | null;
+    readonly updated_intake_session: PublicIntakeOwnerSessionView | null;
+  } {
+    const host = this.requireActorRowById(params.hostActorId);
+    const screeningSessionId = (params.input.screening_session_id ?? "").trim();
+    const intakeSessionId = (params.input.intake_session_id ?? "").trim();
+    const rawInquiryText = redactSensitiveDiagnostics(
+      params.input.raw_inquiry_text ?? "",
+    ).trim();
+    const deliverableKind: "quote_proposal" | "due_diligence_memo" =
+      params.input.deliverable_kind === "due_diligence_memo"
+        ? "due_diligence_memo"
+        : "quote_proposal";
+    const customInstruction = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.custom_instruction ?? "").trim(),
+      1200,
+    );
+
+    if (
+      screeningSessionId.length === 0 &&
+      intakeSessionId.length === 0 &&
+      rawInquiryText.length === 0
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'draftCommercialProposal requires at least one of "screening_session_id", "intake_session_id", or "raw_inquiry_text".',
+      );
+    }
+
+    return this.runInTransaction(() => {
+      let clientName = sliceByCodePoints(
+        redactSensitiveDiagnostics(params.input.client_name ?? "").trim(),
+        80,
+      );
+      let applicantSummary: string;
+      let qaHighlights: readonly string[];
+      let scorecard: LeadQualificationScorecard;
+      let publicScopeSummary: string;
+      let publicQuestionsToAsk: string;
+      let existingLinkedThreadId: string | null = null;
+      let screeningRow: ScreeningSessionRow | null = null;
+      let intakeRow: PublicIntakeSessionRow | null = null;
+      let contactLine = "待客户确认直联方式";
+      let identifiedBudget: {
+        readonly currency: string;
+        readonly amount_minor: number;
+      } | null;
+      let inquiryStatus: string;
+      let inquiryCreatedAt: string | null = null;
+      let isSample = false;
+
+      const latestHostLink = this.db
+        .prepare(
+          `SELECT * FROM public_intake_links
+           WHERE host_actor_id = ?
+           ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC
+           LIMIT 1`,
+        )
+        .get(params.hostActorId) as PublicIntakeLinkRow | undefined;
+      publicQuestionsToAsk = (latestHostLink?.questions_to_ask ?? "").trim();
+
+      const deriveSafePublicScopeFromLink = (
+        linkRow: PublicIntakeLinkRow | undefined,
+      ): string => {
+        if (linkRow) {
+          const parsedMenu = this.normalizePublicIntakeServiceMenu(
+            safeJsonParse<unknown[]>(linkRow.service_menu_json ?? "[]", []),
+          );
+          if (parsedMenu.length > 0) {
+            return parsedMenu
+              .map((item) => item.title)
+              .slice(0, 3)
+              .join(" / ");
+          }
+          if (linkRow.public_title.trim().length > 0) {
+            return linkRow.public_title.trim();
+          }
+        }
+        return (
+          this.sanitizePublicAcceptanceText(host.bio, null).trim() ||
+          `${host.display_name} 专业顾问与定制交付服务`
+        );
+      };
+
+      if (screeningSessionId.length > 0) {
+        const sr = this.requireScreeningSessionRowById(screeningSessionId);
+        if (sr.host_actor_id !== params.hostActorId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "只有主理人本人可为该初筛线索生成合作报价方案。",
+          );
+        }
+        screeningRow = sr;
+        const hydrated = this.hydrateScreeningSessionRow(sr, params.hostActorId);
+        clientName = clientName || hydrated.applicant.display_name;
+        applicantSummary =
+          hydrated.applicant_summary ||
+          `来自站内初筛（@${hydrated.applicant.handle}）的合作咨询`;
+        qaHighlights = hydrated.qa_highlights;
+        publicScopeSummary = deriveSafePublicScopeFromLink(latestHostLink);
+        contactLine = `站内直聊 @${hydrated.applicant.handle}`;
+        const appConversation = this.getScreeningApplicantMessages(
+          sr.thread_id,
+          sr.applicant_actor_id,
+        ).join("\n");
+        const parsedB = extractStructuredLeadBudget(appConversation);
+        identifiedBudget = parsedB
+          ? { currency: parsedB.currency, amount_minor: parsedB.amount_minor }
+          : null;
+        inquiryStatus = sr.status;
+        inquiryCreatedAt = sr.created_at;
+        scorecard =
+          hydrated.scorecard ??
+          buildLeadQualificationScorecard({
+            criteriaSummary: sr.criteria_summary,
+            questionsToAsk: sr.questions_to_ask,
+            rejectRules: sr.reject_rules,
+            conversationText: appConversation,
+            evalStatus: sr.status,
+            matchScore: sr.match_score,
+            qaHighlights: hydrated.qa_highlights,
+            reasonSummary: sr.reason_summary,
+          });
+      } else if (intakeSessionId.length > 0) {
+        const ir = this.db
+          .prepare(
+            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+          )
+          .get(intakeSessionId) as PublicIntakeSessionRow | undefined;
+        if (!ir) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.NOT_FOUND,
+            404,
+            `Public intake session "${intakeSessionId}" not found.`,
+          );
+        }
+        if (ir.host_actor_id !== params.hostActorId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "无权为他人的商务接待线索生成合作方案。",
+          );
+        }
+        intakeRow = ir;
+        isSample = (ir.is_sample ?? 0) === 1;
+        inquiryStatus = ir.status;
+        inquiryCreatedAt = ir.created_at;
+        const hydrated = this.hydratePublicIntakeOwnerSessionRow(ir);
+        clientName =
+          clientName ||
+          (hydrated.guest_org.trim().length > 0
+            ? `${hydrated.guest_org.trim()} · ${hydrated.guest_display_name}`
+            : hydrated.guest_display_name);
+        applicantSummary =
+          hydrated.applicant_summary ||
+          hydrated.messages
+            .filter((m) => m.sender_role === "guest")
+            .map((m) => m.body)
+            .join("；")
+            .slice(0, 240) ||
+          "外部门神接待台导入的商业合作线索";
+        qaHighlights = hydrated.qa_highlights;
+        scorecard = hydrated.scorecard;
+        existingLinkedThreadId = hydrated.linked_thread_id;
+        const linkRow = this.db
+          .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
+          .get(ir.link_id) as PublicIntakeLinkRow | undefined;
+        publicScopeSummary = deriveSafePublicScopeFromLink(
+          linkRow ?? latestHostLink,
+        );
+        publicQuestionsToAsk = (
+          linkRow?.questions_to_ask ??
+          latestHostLink?.questions_to_ask ??
+          ""
+        ).trim();
+        const guestText = [
+          ...hydrated.messages
+            .filter((m) => m.sender_role === "guest")
+            .map((m) => m.body),
+          ir.budget_status_note ?? "",
+        ].join("\n");
+        const parsedB = extractStructuredLeadBudget(guestText);
+        identifiedBudget = parsedB
+          ? { currency: parsedB.currency, amount_minor: parsedB.amount_minor }
+          : null;
+        if (hydrated.guest_contact_value.trim().length > 0) {
+          contactLine = `${hydrated.guest_contact_kind ?? "wechat"}: ${this.maskPublicSignerContact(hydrated.guest_contact_value.trim())}`;
+        }
+      } else {
+        clientName = clientName || "目标合作客户";
+        applicantSummary = rawInquiryText.slice(0, 240);
+        publicScopeSummary = deriveSafePublicScopeFromLink(latestHostLink);
+
+        // Evaluate raw_inquiry_text honestly against host's active intake link rules + active min_price_floor rule
+        // (NEVER hardcoding `evalStatus: "matched"` or whitewashing low-budget disqualified inquiries!)
+        const activeFloorRule = this.db
+          .prepare(
+            `SELECT * FROM commercial_pricing_rules
+             WHERE owner_actor_id = ? AND category = 'min_price_floor' AND enabled = 1
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(params.hostActorId) as CommercialPricingRuleRow | undefined;
+        let floorAugment = "";
+        if (activeFloorRule) {
+          const floorEff = safeJsonParse<Record<string, unknown>>(
+            activeFloorRule.effect_json,
+            {},
+          );
+          if (typeof floorEff["min_price_minor"] === "number") {
+            const cur =
+              typeof floorEff["currency"] === "string"
+                ? floorEff["currency"]
+                : "CNY";
+            const majorAmt = Math.round(floorEff["min_price_minor"] / 100);
+            floorAugment =
+              cur.toUpperCase() === "USD"
+                ? `项目最低预算 $${String(majorAmt)}`
+                : `项目最低预算 ${String(majorAmt)}元`;
+          }
+        }
+
+        const evalCriteria = [
+          (latestHostLink?.criteria_summary ?? "").trim() ||
+            (host.gatekeeper_rules ?? "").trim() ||
+            host.bio,
+          floorAugment,
+        ]
+          .filter(Boolean)
+          .join("；");
+        const evalQuestions =
+          (latestHostLink?.questions_to_ask ?? "").trim() ||
+          (host.gatekeeper_welcome_tip ?? "").trim();
+        const evalRejectRules = [
+          (latestHostLink?.reject_rules ?? "").trim() ||
+            (host.gatekeeper_rules ?? "").trim(),
+          floorAugment ? `低于${floorAugment.replace("项目最低", "")}婉拒` : "",
+        ]
+          .filter(Boolean)
+          .join("；");
+
+        const heur = evaluateScreeningTurnHeuristically({
+          sourceKind: "profile",
+          title:
+            latestHostLink?.public_title ||
+            `${host.display_name} 合作方案初筛评估`,
+          hostDisplayName: host.display_name,
+          applicantDisplayName: clientName,
+          criteriaSummary: evalCriteria,
+          questionsToAsk: evalQuestions,
+          rejectRules: evalRejectRules,
+          applicantMessages: [rawInquiryText],
+        });
+        const evalStatus: ScreeningSessionStatus =
+          heur.evalData.status === "matched"
+            ? "matched"
+            : heur.evalData.status === "mismatched"
+              ? "mismatched"
+              : "borderline";
+        inquiryStatus = evalStatus;
+        qaHighlights = heur.evalData.highlights;
+        const parsedB = extractStructuredLeadBudget(rawInquiryText);
+        identifiedBudget = parsedB
+          ? { currency: parsedB.currency, amount_minor: parsedB.amount_minor }
+          : null;
+        scorecard = buildLeadQualificationScorecard({
+          criteriaSummary: evalCriteria,
+          questionsToAsk: evalQuestions,
+          rejectRules: evalRejectRules,
+          conversationText: rawInquiryText,
+          evalStatus,
+          matchScore: heur.evalData.score,
+          qaHighlights: heur.evalData.highlights,
+          reasonSummary: heur.evalData.reason_summary,
+        });
+      }
+
+      publicScopeSummary = this.sanitizePublicAcceptanceText(
+        publicScopeSummary,
+        null,
+      ).trim();
+      applicantSummary = this.sanitizePublicAcceptanceText(
+        applicantSummary,
+        null,
+      ).trim();
+
+      // Resolve execution bot: ONLY select `local_oar` when host genuinely owns an active paired Runner
+      // device AND an owned local_oar bot (never claim `local_oar` on unowned global seed bots without a paired Runner!).
+      let chosenBotRow: ActorRow | null = null;
+      let executionChannel: "local_oar" | "builtin" = "builtin";
+      let usedCliFamily: string | null = null;
+      let targetPairedDeviceId: string | null = null;
+
+      if (params.readyLocalOarFamily) {
+        const pairedDevice = this.db
+          .prepare(
+            `SELECT device_id FROM platform_paired_device_credentials
+             WHERE owner_actor_id = ? AND revoked_at IS NULL
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(params.hostActorId) as { readonly device_id: string } | undefined;
+        const localBot = pairedDevice
+          ? (this.db
+              .prepare(
+                `SELECT * FROM platform_actors
+                 WHERE kind = 'bot' AND bot_engine = 'local_oar'
+                   AND oar_runtime_family = ?
+                   AND owner_actor_id = ?
+                 ORDER BY created_at ASC
+                 LIMIT 1`,
+              )
+              .get(
+                params.readyLocalOarFamily,
+                params.hostActorId,
+              ) as ActorRow | undefined)
+          : undefined;
+        if (pairedDevice && localBot) {
+          chosenBotRow = localBot;
+          executionChannel = "local_oar";
+          usedCliFamily = localBot.oar_runtime_family ?? params.readyLocalOarFamily;
+          targetPairedDeviceId = pairedDevice.device_id;
+        }
+      }
+
+      if (!chosenBotRow) {
+        chosenBotRow =
+          (this.db
+            .prepare(
+              "SELECT * FROM platform_actors WHERE kind = 'bot' AND handle = 'doc_helper' LIMIT 1",
+            )
+            .get() as ActorRow | undefined) ??
+          this.resolveScreeningBotForOwner(params.hostActorId);
+      }
+
+      const nowIso = new Date().toISOString();
+      if (!inquiryCreatedAt) {
+        inquiryCreatedAt = nowIso;
+      }
+
+      let threadId = existingLinkedThreadId;
+      if (threadId) {
+        const exists = this.db
+          .prepare("SELECT thread_id FROM im_threads WHERE thread_id = ?")
+          .get(threadId) as { readonly thread_id: string } | undefined;
+        if (!exists) {
+          threadId = null;
+        }
+      }
+      if (!threadId) {
+        threadId = `thr_prop_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+        const threadTitle = sliceByCodePoints(
+          `合作方案工作台：${clientName}`,
+          80,
+        );
+        this.db
+          .prepare(
+            `INSERT INTO im_threads (
+               thread_id, thread_kind, direct_pair_key, handle, title, description,
+               avatar_hue, avatar_emoji, workspace_label, source_project_dir, is_public,
+               is_saved_messages, is_screening_thread, screening_session_id,
+               bot_mode, collab_mode, reviewer_bot_handle,
+               created_by_actor_id, created_at, updated_at, last_message_at
+             ) VALUES (?, 'group', NULL, NULL, ?, ?, ?, '📄', '商业报价与方案核定', NULL, 0, 0, 0, NULL, 'smart', 'off', NULL, ?, ?, ?, ?)`,
+          )
+          .run(
+            threadId,
+            threadTitle,
+            `围绕「${clientName}」的合作方案起草、报价核定与红线条款审校`,
+            host.avatar_hue,
+            host.actor_id,
+            nowIso,
+            nowIso,
+            nowIso,
+          );
+        const insMem = this.db.prepare(
+          `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
+           VALUES (?, ?, ?, 0, 0, 0, ?)`,
+        );
+        insMem.run(threadId, host.actor_id, "owner", nowIso);
+        insMem.run(threadId, chosenBotRow.actor_id, "bot", nowIso);
+      } else {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
+             VALUES (?, ?, 'bot', 0, 0, 0, ?)`,
+          )
+          .run(threadId, chosenBotRow.actor_id, nowIso);
+      }
+
+      const previewDocTitle =
+        deliverableKind === "due_diligence_memo"
+          ? `商业尽调与风险核验备忘录 v1（${clientName}）`
+          : `客户合作方案与报价核定单 v1（${clientName}）`;
+
+      const goalPrompt = [
+        `为客户「${clientName}」生成《${previewDocTitle}》。`,
+        `客户摘要：${applicantSummary}`,
+        ...(customInstruction.length > 0
+          ? [`内部备注：${customInstruction}`]
+          : []),
+      ].join("\n");
+
+      const userInserted = this.insertMessageInternal({
+        threadId,
+        senderActorId: host.actor_id,
+        messageKind: "text",
+        body: `⚡ 一键编译生成商业交付单：${previewDocTitle}`,
+        createdAt: nowIso,
+      });
+
+      const createdTask = this.createWorkspaceTask({
+        threadId,
+        messageId: userInserted.message.message_id,
+        title: previewDocTitle,
+        goal: goalPrompt,
+        requestedByActorId: host.actor_id,
+        assignedBotActorId: chosenBotRow.actor_id,
+        permissionProfile: "read_only_probe",
+        status: "running",
+      });
+
+      const industryTemplateKind = this.normalizeIndustryTemplateKind(
+        params.input.industry_template_kind,
+        "software_ai",
+      );
+      const pricingMode = this.normalizeCommercialPricingMode(
+        params.input.pricing_mode,
+        "single",
+      );
+      const willDispatchWbsProbe = Boolean(
+        executionChannel === "local_oar" &&
+          usedCliFamily &&
+          targetPairedDeviceId,
+      );
+      const initialProbeStatus: WbsProbeStatus = willDispatchWbsProbe
+        ? "probing"
+        : "none";
+      const sourcePeerRefText = [
+        rawInquiryText,
+        applicantSummary,
+        qaHighlights.join("\n"),
+      ].join("\n");
+
+      const compiled = this.compileCommercialProposal({
+        taskId: createdTask.task_id,
+        revision: 1,
+        host,
+        clientName,
+        contactLine,
+        applicantSummary,
+        publicScopeSummary,
+        publicQuestionsToAsk,
+        qaHighlights,
+        scorecard,
+        ownerPrivateNote: customInstruction,
+        deliverableKind,
+        industryTemplateKind,
+        pricingMode,
+        wbsProbeStatus: initialProbeStatus,
+        hasPeerReferenceAnchor: hasPeerReferenceBudgetAnchor(sourcePeerRefText),
+        identifiedBudget,
+        ...(params.cliMemoryMarkdown !== undefined
+          ? { cliMemoryMarkdown: params.cliMemoryMarkdown }
+          : {}),
+        ...(params.cliMemoryPreferenceRules !== undefined
+          ? { cliMemoryPreferenceRules: params.cliMemoryPreferenceRules }
+          : {}),
+        ...(params.input.quoted_total_minor !== undefined
+          ? { quotedTotalMinorOverride: params.input.quoted_total_minor }
+          : {}),
+        ...(params.input.quoted_currency !== undefined
+          ? { quotedCurrencyOverride: params.input.quoted_currency }
+          : {}),
+        ...(params.input.delivery_weeks !== undefined
+          ? { deliveryWeeksOverride: params.input.delivery_weeks }
+          : {}),
+        ...(params.input.tiers !== undefined
+          ? { tiersOverride: params.input.tiers }
+          : {}),
+        ...(params.input.addons !== undefined
+          ? { addonsOverride: params.input.addons }
+          : {}),
+        ...(params.input.default_tier_id !== undefined
+          ? { defaultTierIdOverride: params.input.default_tier_id }
+          : {}),
+        ...(params.input.narrative_blocks !== undefined
+          ? { narrativeBlocks: params.input.narrative_blocks }
+          : {}),
+      });
+
+      const appliedMemoryRulesCount = compiled.compilation.applied_rules.length;
+
+      const delivery = this.completeWorkspaceTaskDelivery({
+        taskId: createdTask.task_id,
+        summary: `已结合 ${String(appliedMemoryRulesCount)} 条生效商业红线编译《${compiled.artifactFilename}》（v1），支持直接核定报价重编或生成防篡改客户签批外链。`,
+        checkedItems: [
+          `分阶段付款比例（${compiled.compilation.payment_splits_pct.map((p) => `${String(p)}%`).join("/")}）与里程碑金额核对`,
+          `交付周期（${String(compiled.compilation.delivery_weeks)} 周）与修订/移交条款同源对齐`,
+          `已融合 ${String(appliedMemoryRulesCount)} 条商业红线且零内部评估底牌外露`,
+        ],
+        pendingConfirmations: [...compiled.pendingConfirmations.slice(0, 4)],
+        artifacts: [
+          {
+            filename: compiled.artifactFilename,
+            language: "markdown",
+            content: compiled.markdown,
+            summary: `${clientName} ${deliverableKind === "due_diligence_memo" ? "商业尽调与风险核验备忘录" : "合作方案与分项报价核定单"} v1`,
+          },
+        ],
+      });
+
+      this.persistTaskCommercialCompilation({
+        revision: 1,
+        compilation: compiled.compilation,
+        hostActorId: host.actor_id,
+        sourceScreeningSessionId: screeningRow?.session_id ?? null,
+        sourceIntakeSessionId: intakeRow?.intake_session_id ?? null,
+        clientName,
+        contactLine,
+        applicantSummary,
+        publicScopeSummary,
+        publicQuestionsToAsk,
+        qaHighlights,
+        scorecard,
+        disabledRuleIds: [],
+        paymentSplitsOverride: null,
+        isSample,
+        firstMilestoneSummary: compiled.firstMilestoneSummary,
+        kickoffNextStepNote: compiled.kickoffNextStepNote,
+        nowIso,
+      });
+
+      this.upsertDealLedgerForQuote({
+        hostActorId: host.actor_id,
+        sourceScreeningSessionId: screeningRow?.session_id ?? null,
+        sourceIntakeSessionId: intakeRow?.intake_session_id ?? null,
+        proposalTaskId: delivery.task.task_id,
+        isSample,
+        inquiryStatus,
+        identifiedCurrency: identifiedBudget?.currency ?? null,
+        identifiedBudgetMinor: identifiedBudget?.amount_minor ?? null,
+        quotedCurrency: compiled.compilation.quoted_currency,
+        quotedTotalMinor: compiled.compilation.quoted_total_minor,
+        inquiryCreatedAt,
+        nowIso,
+      });
+
+      const botReplyBody =
+        executionChannel === "local_oar"
+          ? `📄 已按 ${String(appliedMemoryRulesCount)} 条生效商业红线编译生成《${compiled.docTitle}》基准稿（v1），并已将异步精修任务加入您的本机 CLI 队列（待本机守护进程认领完成后自动刷新）。您也可直接在右侧工作台核定金额或一键重编条款。`
+          : `📄 已按 ${String(appliedMemoryRulesCount)} 条生效商业红线编译生成《${compiled.docTitle}》（v1）。您可以在右侧工作台直接核定总价、重编分期条款或生成客户防篡改签批外链。`;
+
+      const botInserted = this.createBotPlaceholderMessage({
+        threadId,
+        botActorId: chosenBotRow.actor_id,
+        body: botReplyBody,
+        replyToMessageId: userInserted.message.message_id,
+        taskId: delivery.task.task_id,
+        attachments: delivery.attachments,
+        streamingState: "final",
+        messageKind: "text",
+      });
+
+      // Dispatch a NON-BLOCKING read-only `commercial_wbs_probe` job when executionChannel === "local_oar":
+      // - `v1` baseline proposal is immediately signable (zero 409 lock, zero empty-attachment overwrite!)
+      // - When the local CLI Runner completes with a valid `botcamp.commercial_wbs_ir.v1` Domain IR,
+      //   the compiler deterministically fuses WBS modules & technical boundaries into `v2` (unless already locked!).
+      if (
+        willDispatchWbsProbe &&
+        usedCliFamily &&
+        targetPairedDeviceId
+      ) {
+        this.enqueueCommercialWbsProbeJobInternal({
+          taskId: delivery.task.task_id,
+          threadId,
+          hostActorId: params.hostActorId,
+          botActorId: chosenBotRow.actor_id,
+          botHandle: chosenBotRow.handle,
+          oarRuntimeFamily: usedCliFamily as OarRuntimeFamily,
+          targetDeviceId: targetPairedDeviceId,
+          industryTemplateKind,
+          clientName,
+          applicantSummary,
+          deliveryWeeks: compiled.compilation.delivery_weeks,
+          quotedCurrency: compiled.compilation.quoted_currency,
+          ...(params.input.reference_asset_ids !== undefined
+            ? { referenceAssetIds: params.input.reference_asset_ids }
+            : {}),
+        });
+      }
+
+      let updatedScreeningSession: ScreeningSessionView | null = null;
+      let updatedIntakeSession: PublicIntakeOwnerSessionView | null = null;
+
+      if (screeningRow) {
+        this.db
+          .prepare(
+            `UPDATE screening_sessions
+             SET linked_proposal_task_id = ?, updated_at = ?
+             WHERE session_id = ?`,
+          )
+          .run(delivery.task.task_id, nowIso, screeningRow.session_id);
+        updatedScreeningSession = this.hydrateScreeningSessionRow(
+          this.requireScreeningSessionRowById(screeningRow.session_id),
+          params.hostActorId,
+        );
+      }
+
+      if (intakeRow) {
+        this.db
+          .prepare(
+            `UPDATE public_intake_sessions
+             SET linked_proposal_task_id = ?,
+                 linked_thread_id = ?,
+                 host_action_status = 'proposal_drafted',
+                 updated_at = ?
+             WHERE intake_session_id = ?`,
+          )
+          .run(
+            delivery.task.task_id,
+            threadId,
+            nowIso,
+            intakeRow.intake_session_id,
+          );
+        const refreshedIntake = this.db
+          .prepare(
+            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+          )
+          .get(intakeRow.intake_session_id) as unknown as PublicIntakeSessionRow;
+        updatedIntakeSession =
+          this.hydratePublicIntakeOwnerSessionRow(refreshedIntake);
+      }
+
+      const refreshedTask = this.getWorkspaceTask(delivery.task.task_id);
+      const memberActorIds = this.getThreadMemberActorIds(threadId);
+
+      return Object.freeze({
+        thread_id: threadId,
+        task_id: refreshedTask.task_id,
+        task: refreshedTask,
+        execution_channel: executionChannel,
+        used_cli_family: usedCliFamily,
+        applied_memory_rules_count: appliedMemoryRulesCount,
+        compilation: compiled.compilation,
+        user_message: userInserted.message,
+        bot_message: botInserted.message,
+        member_actor_ids: memberActorIds,
+        updated_screening_session: updatedScreeningSession,
+        updated_intake_session: updatedIntakeSession,
+      });
+    });
+  }
+
+  // ─── External Client Zero-Login Scope & Quote Acceptance (SHA-256 Bound) ──
+
+  computeWorkspaceTaskClientAcceptanceHash(task: {
+    readonly revision: number;
+    readonly source_project_dir?: string | null;
+    readonly artifacts: readonly {
+      readonly filename: string;
+      readonly language?: string;
+      readonly content: string;
+    }[];
+  }): string {
+    const publicArtifacts = this.buildPublicClientAcceptanceArtifacts(
+      {
+        source_project_dir: task.source_project_dir ?? null,
+        artifacts: task.artifacts.map((a) => ({
+          filename: a.filename,
+          language: a.language ?? "markdown",
+          content: a.content,
+        })),
+      },
+      { rejectSensitiveFilenames: false },
+    );
+    const canonicalPayload = JSON.stringify({
+      revision: task.revision,
+      artifacts: publicArtifacts.map((a) => ({
+        filename: a.filename,
+        content: a.content,
+      })),
+    });
+    return createHash("sha256").update(canonicalPayload, "utf8").digest("hex");
+  }
+
+  private isClientSafeCommercialClause(
+    rawRule: string,
+    requireCommercialKeyword: boolean,
+  ): boolean {
+    const text = rawRule.trim();
+    if (text.length < 3) {
+      return false;
+    }
+    // Block local host filesystem paths
+    if (
+      /(?:\/private)?\/(?:Users|home|var|tmp|etc|opt|Volumes)\/[^\s)）"'`]+/i.test(
+        text,
+      ) ||
+      /~\/[^\s)）"'`]+/.test(text) ||
+      /\b[A-Za-z]:\\[^\s)）"'`]+/.test(text)
+    ) {
+      return false;
+    }
+    // Block private contacts / PII (emails, phone numbers, WeChat/IM handles, @handles)
+    if (
+      /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(text) ||
+      /(?:\+?\d[\d\s-]{6,}\d)/.test(text) ||
+      /(?:微信号?|wechat|wxid|wx[_-][A-Za-z0-9_-]+|手机号?|电话|联系方式|联系人|私信|邮箱|email|telegram|slack|飞书|钉钉|qq号?)/iu.test(
+        text,
+      ) ||
+      /(?:^|[\s(（:：])@[A-Za-z0-9_.-]{2,}/.test(text)
+    ) {
+      return false;
+    }
+    // Block internal-only secrets, credentials, blacklists, or internal cost/minimum-price floors
+    if (
+      /(?:密码|密钥|api[_\s-]?key|secret|token\s*[:=]|bearer\s+|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|黑名单|内部底价|成本底价|外包成本|底价红线|起接|起步价|最低报价|报价最低|最低预算|预算最低|(?:低于|少于|不足|未满)[^。；\n]{0,24}(?:不接|婉拒|免谈|勿扰|不予承接)|私下|勿外传|严禁外传|仅内部|internal[\s_-]*only|private[\s_-]*contact|confidential)/iu.test(
+        text,
+      )
+    ) {
+      return false;
+    }
+    if (requireCommercialKeyword) {
+      return /(?:报价|首付|定金|尾款|全款|合同款|付款|结算|里程碑|排期|档期|工期|加急|交付|验收|改稿|大改|修订|比稿|范围|增补|源码|部署|税|发票|质保|运维|维保|退款|违约|条款|费用|服务费|授权|知识产权|版权|第三方|token|算力|云资源|合同|立项|商用)/iu.test(
+        text,
+      );
+    }
+    return true;
+  }
+
+  private sanitizePublicAcceptanceText(
+    rawText: string,
+    sourceProjectDir: string | null,
+  ): string {
+    let cleaned = redactSensitiveDiagnostics(rawText);
+    if (sourceProjectDir && sourceProjectDir.trim().length > 0) {
+      const trimmedDir = sourceProjectDir.trim();
+      cleaned = cleaned.split(trimmedDir).join("[workspace]");
+      const slashNorm = trimmedDir.replace(/\\/g, "/");
+      if (slashNorm !== trimmedDir) {
+        cleaned = cleaned.split(slashNorm).join("[workspace]");
+      }
+    }
+    // Scrub host OS paths & internal workspace metadata keys so anonymous public views never leak local filesystem topology
+    cleaned = cleaned
+      .replace(/file:\/\/\/[^\s"'`<>|)，。；、）)】]+/giu, "[local-path]")
+      .replace(
+        /(?<![A-Za-z0-9._-])(?:\/private)?\/(?:Users|home|var|tmp|opt|srv|etc|root|usr|mnt|Volumes|workspaces?|app|data)\/[^\s"'`<>|)，。；、）)】]+/gu,
+        "[local-path]",
+      )
+      .replace(
+        /(?<![A-Za-z0-9._:%/\u4e00-\u9fa5-])\/(?!\?)(?:[A-Za-z0-9._\u4e00-\u9fa5-]+\/)+[A-Za-z0-9._@\u4e00-\u9fa5-]+\/?/gu,
+        "[local-path]",
+      )
+      .replace(
+        /(?<![A-Za-z0-9._-])~\/[^\s"'`<>|)，。；、）)】]+/gu,
+        "[local-path]",
+      )
+      .replace(
+        /(?<![A-Za-z0-9._-])(?:\.\.[\\/])+[^\s"'`<>|)，。；、）)】]+/gu,
+        "[local-path]",
+      )
+      .replace(
+        /(?<![A-Za-z0-9._/-])[A-Za-z]:[\\/][^\s"'`<>|)，。；、）)】]+/giu,
+        "[local-path]",
+      )
+      .replace(
+        /\\\\[^\s"'`<>|)，。；、）)】\\]+\\[^\s"'`<>|)，。；、）)】]+/gu,
+        "[local-path]",
+      )
+      .replace(
+        /\b(?:source_project_dir|managed_workspace_root)\s*[:=]\s*[^\s,;}\]]+/giu,
+        "[redacted-workspace-meta]",
+      );
+    return cleaned;
+  }
+
+  private sanitizePublicAcceptanceTaskTitle(
+    rawTitle: string,
+    sourceProjectDir: string | null,
+  ): string {
+    const cleaned = this.sanitizePublicAcceptanceText(
+      rawTitle,
+      sourceProjectDir,
+    ).trim();
+    return cleaned || "合作方案与交付核定单";
+  }
+
+  private isSensitiveInternalArtifactFilename(rawFilename: string): boolean {
+    const base = path.posix
+      .basename(rawFilename.trim().replace(/\\/g, "/"))
+      .toLowerCase();
+    return (
+      base === "memory.md" ||
+      base === ".env" ||
+      base.startsWith(".env.") ||
+      base === "credentials.json" ||
+      base === "id_rsa" ||
+      base === "id_ed25519"
+    );
+  }
+
+  private buildPublicClientAcceptanceArtifacts(
+    task: {
+      readonly source_project_dir: string | null;
+      readonly artifacts: readonly {
+        readonly filename: string;
+        readonly language: string;
+        readonly content: string;
+      }[];
+    },
+    options?: { readonly rejectSensitiveFilenames?: boolean },
+  ): readonly ClientAcceptanceArtifactSnapshot[] {
+    const snapshots: ClientAcceptanceArtifactSnapshot[] = [];
+    for (const a of task.artifacts) {
+      if (this.isSensitiveInternalArtifactFilename(a.filename)) {
+        if (options?.rejectSensitiveFilenames) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            `出于隐私安全保护，内部记忆或密钥文件（"${a.filename}"）不可通过外部免登录签批外链公开展示。`,
+          );
+        }
+        continue;
+      }
+      const safeFilename = this.sanitizePublicAcceptanceText(
+        a.filename,
+        task.source_project_dir,
+      )
+        .replace(/^\/+/, "")
+        .trim();
+      const safeContent = this.sanitizePublicAcceptanceText(
+        a.content,
+        task.source_project_dir,
+      );
+      snapshots.push(
+        Object.freeze({
+          filename: safeFilename || "deliverable.md",
+          language: a.language || "markdown",
+          content: safeContent,
+        }),
+      );
+    }
+    return Object.freeze(snapshots);
+  }
+
+  private isWorkspaceTaskClientAcceptanceInFlight(
+    taskId: string,
+    taskStatus: WorkspaceTaskStatus,
+  ): boolean {
+    if (
+      taskStatus === "queued" ||
+      taskStatus === "running" ||
+      taskStatus === "stop_requested"
+    ) {
+      return true;
+    }
+    const activeExecJob = this.db
+      .prepare(
+        `SELECT 1 FROM runner_bot_jobs
+         WHERE task_id = ?
+           AND job_kind = 'execute'
+           AND status IN ('queued', 'claimed', 'running', 'stop_requested')
+         LIMIT 1`,
+      )
+      .get(taskId);
+    return activeExecJob !== undefined;
+  }
+
+  private resolveLiveTaskClientAcceptanceOwner(
+    taskRow: WorkspaceTaskRow,
+    task: WorkspaceTaskView,
+  ): ActorRow | null {
+    const authority = this.resolveWorkspaceTaskAuthorityInternal(
+      taskRow,
+      task.requested_by,
+      task.assigned_bot,
+    );
+
+    if (!authority.isGroupThread) {
+      const owner = this.getActorRowById(authority.authorityOwnerActorId);
+      return owner && owner.kind === "human" ? owner : null;
+    }
+
+    // Group thread: any live owner MUST currently be a member of the group thread!
+    if (authority.isProtectedGroupTask) {
+      const authOwner = this.getActorRowById(authority.authorityOwnerActorId);
+      if (
+        authOwner &&
+        authOwner.kind === "human" &&
+        (!taskRow.thread_id ||
+          this.getMemberRow(taskRow.thread_id, authOwner.actor_id) !== null)
+      ) {
+        return authOwner;
+      }
+      if (taskRow.thread_id) {
+        const groupOwner = this.db
+          .prepare(
+            `SELECT a.*
+             FROM im_members m
+             JOIN platform_actors a ON a.actor_id = m.actor_id
+             WHERE m.thread_id = ? AND m.role = 'owner' AND a.kind = 'human'
+             ORDER BY m.joined_at ASC
+             LIMIT 1`,
+          )
+          .get(taskRow.thread_id) as ActorRow | undefined;
+        return groupOwner ?? null;
+      }
+      return null;
+    }
+
+    // Unprotected group task: requester owns it ONLY while still a member of the group; otherwise current group owner takes over
+    if (taskRow.thread_id) {
+      const requesterMember = this.getMemberRow(
+        taskRow.thread_id,
+        taskRow.requested_by_actor_id,
+      );
+      if (requesterMember) {
+        const reqActor = this.getActorRowById(taskRow.requested_by_actor_id);
+        if (reqActor && reqActor.kind === "human") {
+          return reqActor;
+        }
+      }
+      const groupOwner = this.db
+        .prepare(
+          `SELECT a.*
+           FROM im_members m
+           JOIN platform_actors a ON a.actor_id = m.actor_id
+           WHERE m.thread_id = ? AND m.role = 'owner' AND a.kind = 'human'
+           ORDER BY m.joined_at ASC
+           LIMIT 1`,
+        )
+        .get(taskRow.thread_id) as ActorRow | undefined;
+      return groupOwner ?? null;
+    }
+
+    const fallback = this.getActorRowById(taskRow.requested_by_actor_id);
+    return fallback && fallback.kind === "human" ? fallback : null;
+  }
+
+  private generateUniqueClientAcceptanceToken(): string {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = `cacc_${randomBytes(24).toString("hex")}`;
+      const exists = this.db
+        .prepare("SELECT 1 FROM client_acceptance_links WHERE token = ?")
+        .get(candidate);
+      if (!exists) {
+        return candidate;
+      }
+    }
+    throw new BotCampApiError(
+      API_ERROR_CODES.POLICY_VIOLATION,
+      500,
+      "Failed to allocate a unique client acceptance token.",
+    );
+  }
+
+  private assertWorkspaceTaskClientAcceptanceOwner(
+    taskId: string,
+    actorId: string,
+  ): {
+    readonly task: WorkspaceTaskView;
+    readonly taskRow: WorkspaceTaskRow;
+    readonly hostActorId: string;
+  } {
+    const actor = this.requireActorRowById(actorId);
+    if (actor.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human task owners/requesters can manage external client acceptance links.",
+      );
+    }
+    const taskRow = this.db
+      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+      .get(taskId) as WorkspaceTaskRow | undefined;
+    if (!taskRow) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Workspace task "${taskId}" not found.`,
+      );
+    }
+    const task = this.hydrateWorkspaceTaskRow(taskRow);
+    const liveOwner = this.resolveLiveTaskClientAcceptanceOwner(taskRow, task);
+    if (!liveOwner || liveOwner.actor_id !== actorId) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        `仅该交付任务的当前主理人或负责人（@${liveOwner?.handle ?? task.authority_owner_handle}）可管理外部客户签批外链。`,
+      );
+    }
+    return { task, taskRow, hostActorId: liveOwner.actor_id };
+  }
+
+  private evaluateClientAcceptanceHistoryAndState(params: {
+    readonly linkId: string;
+    readonly currentRevision: number;
+    readonly currentContentSha256: string;
+    readonly isInFlight: boolean;
+  }): {
+    readonly acceptanceState: ClientAcceptanceReceiptState;
+    readonly latestReceipt: ClientAcceptanceHistoryEntry | null;
+    readonly history: readonly ClientAcceptanceHistoryEntry[];
+  } {
+    const eventRows = this.db
+      .prepare(
+        `SELECT * FROM client_acceptance_events
+         WHERE link_id = ?
+         ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(params.linkId) as unknown as ClientAcceptanceEventRow[];
+
+    const history: readonly ClientAcceptanceHistoryEntry[] = Object.freeze(
+      eventRows.map((ev) => {
+        const isCurrent =
+          !params.isInFlight &&
+          ev.revision === params.currentRevision &&
+          ev.content_sha256 === params.currentContentSha256;
+        const addonIds = ev.selected_addon_ids_json
+          ? safeJsonParse<string[]>(ev.selected_addon_ids_json, [])
+          : [];
+        return Object.freeze({
+          event_id: ev.event_id,
+          kind: ev.kind,
+          revision: ev.revision,
+          content_sha256: ev.content_sha256,
+          signer_name: ev.signer_name,
+          signer_org: ev.signer_org,
+          signer_contact: ev.signer_contact,
+          note: ev.note,
+          receipt_code: ev.receipt_code,
+          selected_tier_id: ev.selected_tier_id ?? null,
+          selected_addon_ids: Object.freeze(addonIds),
+          locked_total_minor: ev.locked_total_minor ?? null,
+          locked_delivery_weeks: ev.locked_delivery_weeks ?? null,
+          created_at: ev.created_at,
+          is_current_version: isCurrent,
+        });
+      }),
+    );
+
+    const latestReceipt = history[0] ?? null;
+    let acceptanceState: ClientAcceptanceReceiptState;
+    if (!latestReceipt) {
+      acceptanceState = "awaiting_client";
+    } else if (params.isInFlight) {
+      acceptanceState = history.some((h) => h.kind === "accepted")
+        ? "stale_version"
+        : "awaiting_client";
+    } else if (latestReceipt.kind === "accepted") {
+      acceptanceState = latestReceipt.is_current_version
+        ? "accepted_current"
+        : "stale_version";
+    } else if (latestReceipt.is_current_version) {
+      acceptanceState = "revision_requested";
+    } else if (history.some((h) => h.kind === "accepted")) {
+      acceptanceState = "stale_version";
+    } else {
+      acceptanceState = "awaiting_client";
+    }
+
+    return {
+      acceptanceState,
+      latestReceipt,
+      history,
+    };
+  }
+
+  private hydrateOwnerTaskClientAcceptanceRow(
+    linkRow: ClientAcceptanceLinkRow,
+    task: WorkspaceTaskView,
+  ): OwnerTaskClientAcceptanceView {
+    const publicArtifacts = this.buildPublicClientAcceptanceArtifacts(task, {
+      rejectSensitiveFilenames: false,
+    });
+    const currentRevision = task.revision;
+    const currentContentSha256 = this.computeWorkspaceTaskClientAcceptanceHash({
+      revision: currentRevision,
+      artifacts: publicArtifacts,
+    });
+    const isInFlight =
+      this.isWorkspaceTaskClientAcceptanceInFlight(task.task_id, task.status) ||
+      publicArtifacts.length === 0;
+    const { acceptanceState, latestReceipt, history } =
+      this.evaluateClientAcceptanceHistoryAndState({
+        linkId: linkRow.link_id,
+        currentRevision,
+        currentContentSha256,
+        isInFlight,
+      });
+
+    const dealBundle = this.computeDealRoomBundleForTask({
+      taskId: task.task_id,
+      linkId: linkRow.link_id,
+      maskPublicPii: false,
+    });
+
+    return Object.freeze({
+      link_id: linkRow.link_id,
+      token: linkRow.token,
+      public_path: `/?accept=${encodeURIComponent(linkRow.token)}`,
+      deal_path: `/?deal=${encodeURIComponent(linkRow.token)}`,
+      task_id: linkRow.task_id,
+      status: linkRow.status,
+      current_revision: currentRevision,
+      current_content_sha256: currentContentSha256,
+      acceptance_state: acceptanceState,
+      views_count: linkRow.views_count,
+      latest_receipt: latestReceipt,
+      history,
+      max_free_revisions: dealBundle.maxFreeRevisions,
+      post_lock_revisions_used: dealBundle.revisionsUsedCount,
+      effective_contract_total_minor: dealBundle.effectiveContractTotalMinor,
+      paid_verified_total_minor: dealBundle.paidVerifiedTotalMinor,
+      change_orders: dealBundle.changeOrders,
+      milestones: dealBundle.milestones,
+      escrow_assets: dealBundle.escrowAssets,
+      created_at: linkRow.created_at,
+      updated_at: linkRow.updated_at,
+    });
+  }
+
+  getTaskClientAcceptanceForOwner(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+  }): OwnerTaskClientAcceptanceView | null {
+    const { task, hostActorId } = this.assertWorkspaceTaskClientAcceptanceOwner(
+      params.taskId,
+      params.actorId,
+    );
+    const linkRow = this.db
+      .prepare("SELECT * FROM client_acceptance_links WHERE task_id = ?")
+      .get(params.taskId) as ClientAcceptanceLinkRow | undefined;
+    if (!linkRow) {
+      return null;
+    }
+    if (linkRow.host_actor_id !== hostActorId) {
+      this.db
+        .prepare(
+          "UPDATE client_acceptance_links SET host_actor_id = ? WHERE link_id = ?",
+        )
+        .run(hostActorId, linkRow.link_id);
+    }
+    return this.hydrateOwnerTaskClientAcceptanceRow(linkRow, task);
+  }
+
+  upsertTaskClientAcceptanceLink(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+    readonly resetToken?: boolean;
+    readonly status?: ClientAcceptanceLinkStatus;
+  }): {
+    readonly acceptance: OwnerTaskClientAcceptanceView;
+    readonly public_path: string;
+  } {
+    const { task, hostActorId } = this.assertWorkspaceTaskClientAcceptanceOwner(
+      params.taskId,
+      params.actorId,
+    );
+    // Reject creating or activating a public acceptance link if task exposes internal MEMORY.md / key files
+    if (params.status !== "revoked") {
+      this.buildPublicClientAcceptanceArtifacts(task, {
+        rejectSensitiveFilenames: true,
+      });
+    }
+
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare("SELECT * FROM client_acceptance_links WHERE task_id = ?")
+        .get(params.taskId) as ClientAcceptanceLinkRow | undefined;
+      const nowIso = new Date().toISOString();
+
+      let linkId: string;
+      if (!existing) {
+        const initialStatus: ClientAcceptanceLinkStatus =
+          params.status ?? "active";
+        if (initialStatus === "active") {
+          this.assertDealOsActiveDealRoomsWithinCap(hostActorId, null);
+        }
+        linkId = `cal_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+        const token = this.generateUniqueClientAcceptanceToken();
+        this.db
+          .prepare(
+            `INSERT INTO client_acceptance_links (
+               link_id, token, host_actor_id, task_id, status, views_count, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+          )
+          .run(
+            linkId,
+            token,
+            hostActorId,
+            params.taskId,
+            initialStatus,
+            nowIso,
+            nowIso,
+          );
+      } else {
+        linkId = existing.link_id;
+        const nextToken = params.resetToken
+          ? this.generateUniqueClientAcceptanceToken()
+          : existing.token;
+        const nextStatus: ClientAcceptanceLinkStatus =
+          params.status ?? existing.status;
+        if (nextStatus === "active" && existing.status !== "active") {
+          this.assertDealOsActiveDealRoomsWithinCap(
+            hostActorId,
+            existing.link_id,
+          );
+        }
+        if (
+          nextToken !== existing.token ||
+          nextStatus !== existing.status ||
+          hostActorId !== existing.host_actor_id
+        ) {
+          this.db
+            .prepare(
+              `UPDATE client_acceptance_links
+               SET token = ?, status = ?, host_actor_id = ?, updated_at = ?
+               WHERE link_id = ?`,
+            )
+            .run(nextToken, nextStatus, hostActorId, nowIso, linkId);
+        }
+      }
+
+      const refreshed = this.db
+        .prepare("SELECT * FROM client_acceptance_links WHERE link_id = ?")
+        .get(linkId) as unknown as ClientAcceptanceLinkRow;
+      const acceptance = this.hydrateOwnerTaskClientAcceptanceRow(
+        refreshed,
+        task,
+      );
+      return Object.freeze({
+        acceptance,
+        public_path: acceptance.public_path,
+      });
+    });
+  }
+
+  private maskPublicSignerContact(rawContact: string): string {
+    const trimmed = rawContact.trim();
+    if (trimmed.length === 0) {
+      return "";
+    }
+    const atIdx = trimmed.indexOf("@");
+    if (atIdx > 0 && atIdx < trimmed.length - 1) {
+      const local = trimmed.slice(0, atIdx);
+      const domain = trimmed.slice(atIdx);
+      const prefix = local.slice(0, local.length >= 3 ? 2 : 1);
+      return `${prefix}***${domain}`;
+    }
+    const codePoints = Array.from(trimmed);
+    if (codePoints.length <= 1) {
+      return "*";
+    }
+    if (codePoints.length <= 4) {
+      return `${codePoints[0]}***${codePoints.length >= 3 ? codePoints[codePoints.length - 1] : ""}`;
+    }
+    if (codePoints.length <= 6) {
+      return `${codePoints.slice(0, 2).join("")}***${codePoints.slice(-1).join("")}`;
+    }
+    const keepHead = /^wx[_-]/i.test(trimmed) && codePoints.length >= 8 ? 4 : 3;
+    return `${codePoints.slice(0, keepHead).join("")}***${codePoints.slice(-2).join("")}`;
+  }
+
+  getPublicClientAcceptanceLanding(
+    rawToken: string,
+  ): PublicClientAcceptanceLandingView {
+    const token = rawToken.trim();
+    if (token.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        "Client acceptance link not found.",
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const linkRow = this.db
+        .prepare("SELECT * FROM client_acceptance_links WHERE token = ?")
+        .get(token) as ClientAcceptanceLinkRow | undefined;
+      if (!linkRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          "未找到该方案签批链接，请向主理人获取最新有效链接。",
+        );
+      }
+      if (linkRow.status !== "active") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          410,
+          "该方案签批外链已被主理人停用或吊销。",
+        );
+      }
+
+      const taskRow = this.db
+        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+        .get(linkRow.task_id) as WorkspaceTaskRow | undefined;
+      if (!taskRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          "该签批链接关联的交付单已不存在。",
+        );
+      }
+      const task = this.hydrateWorkspaceTaskRow(taskRow);
+      const host = this.resolveLiveTaskClientAcceptanceOwner(taskRow, task);
+      if (!host) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          410,
+          "该签批链接关联的交付负责人已变更或停用。",
+        );
+      }
+
+      if (linkRow.host_actor_id !== host.actor_id) {
+        this.db
+          .prepare(
+            "UPDATE client_acceptance_links SET host_actor_id = ? WHERE link_id = ?",
+          )
+          .run(host.actor_id, linkRow.link_id);
+      }
+
+      const artifacts = this.buildPublicClientAcceptanceArtifacts(task, {
+        rejectSensitiveFilenames: true,
+      });
+
+      this.db
+        .prepare(
+          "UPDATE client_acceptance_links SET views_count = views_count + 1 WHERE link_id = ?",
+        )
+        .run(linkRow.link_id);
+      const nextViewsCount = linkRow.views_count + 1;
+
+      const currentRevision = task.revision;
+      const currentContentSha256 =
+        this.computeWorkspaceTaskClientAcceptanceHash({
+          revision: currentRevision,
+          artifacts,
+        });
+      const isInFlight =
+        this.isWorkspaceTaskClientAcceptanceInFlight(
+          task.task_id,
+          task.status,
+        ) || artifacts.length === 0;
+      const { acceptanceState, latestReceipt, history } =
+        this.evaluateClientAcceptanceHistoryAndState({
+          linkId: linkRow.link_id,
+          currentRevision,
+          currentContentSha256,
+          isInFlight,
+        });
+
+      const maskedLatestReceipt: ClientAcceptanceHistoryEntry | null =
+        latestReceipt
+          ? Object.freeze({
+              ...latestReceipt,
+              signer_contact: this.maskPublicSignerContact(
+                latestReceipt.signer_contact,
+              ),
+            })
+          : null;
+
+      const compRow = this.db
+        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
+        .get(task.task_id) as TaskCommercialCompilationRow | undefined;
+      const dealRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+        )
+        .get(task.task_id) as CommercialDealLedgerRow | undefined;
+
+      let priorLockedReceipt: PublicClientAcceptanceLandingView["prior_locked_receipt"] =
+        null;
+      if (acceptanceState !== "accepted_current") {
+        if (
+          dealRow &&
+          dealRow.locked_accepted_revision !== null &&
+          dealRow.locked_accepted_at !== null
+        ) {
+          priorLockedReceipt = Object.freeze({
+            revision: dealRow.locked_accepted_revision,
+            quoted_total_minor: dealRow.locked_accepted_minor,
+            quoted_currency: dealRow.locked_accepted_currency,
+            receipt_code: dealRow.locked_accepted_receipt_code,
+            signed_at: dealRow.locked_accepted_at,
+          });
+        } else {
+          const priorAcceptedEv = history.find(
+            (h) => h.kind === "accepted" && !h.is_current_version,
+          );
+          if (priorAcceptedEv) {
+            priorLockedReceipt = Object.freeze({
+              revision: priorAcceptedEv.revision,
+              quoted_total_minor: null,
+              quoted_currency: null,
+              receipt_code: priorAcceptedEv.receipt_code,
+              signed_at: priorAcceptedEv.created_at,
+            });
+          }
+        }
+      }
+
+      const safeTitle = this.sanitizePublicAcceptanceTaskTitle(
+        task.title,
+        task.source_project_dir,
+      );
+      const effectiveUpdatedAt =
+        task.updated_at > linkRow.updated_at
+          ? task.updated_at
+          : linkRow.updated_at;
+
+      const dealBundle = this.computeDealRoomBundleForTask({
+        taskId: task.task_id,
+        linkId: linkRow.link_id,
+        maskPublicPii: true,
+      });
+
+      const industryTemplateKind = this.normalizeIndustryTemplateKind(
+        compRow?.industry_template_kind,
+        "software_ai",
+      );
+      const pricingMode = this.normalizeCommercialPricingMode(
+        compRow?.pricing_mode,
+        "single",
+      );
+      const publicTiers = compRow?.tiers_json
+        ? Object.freeze(
+            safeJsonParse<CommercialProposalTierOption[]>(
+              compRow.tiers_json,
+              [],
+            ),
+          )
+        : Object.freeze([]);
+      const publicAddons = compRow?.addons_json
+        ? Object.freeze(
+            safeJsonParse<CommercialProposalAddonOption[]>(
+              compRow.addons_json,
+              [],
+            ),
+          )
+        : Object.freeze([]);
+      const publicPaymentSplits = compRow
+        ? Object.freeze(
+            safeJsonParse<number[]>(compRow.payment_splits_pct_json, [
+              50, 30, 20,
+            ]),
+          )
+        : Object.freeze([50, 30, 20]);
+
+      let prefilledSigner: PublicClientAcceptanceLandingView["prefilled_signer"] =
+        null;
+      let intakeBriefSummary: string | null = null;
+      if (compRow?.source_intake_session_id) {
+        const srcIntake = this.db
+          .prepare(
+            "SELECT guest_display_name, guest_org, guest_contact_value, applicant_summary FROM public_intake_sessions WHERE intake_session_id = ?",
+          )
+          .get(compRow.source_intake_session_id) as
+          | {
+              readonly guest_display_name: string;
+              readonly guest_org: string;
+              readonly guest_contact_value: string;
+              readonly applicant_summary: string;
+            }
+          | undefined;
+        if (srcIntake) {
+          const cleanName =
+            srcIntake.guest_display_name &&
+            srcIntake.guest_display_name !== "外部访客" &&
+            srcIntake.guest_display_name !== "微信/邮件导入客户"
+              ? srcIntake.guest_display_name
+              : "";
+          if (
+            cleanName ||
+            srcIntake.guest_org.trim() ||
+            srcIntake.guest_contact_value.trim()
+          ) {
+            prefilledSigner = Object.freeze({
+              signer_name: cleanName,
+              signer_org: srcIntake.guest_org.trim(),
+              signer_contact_hint: this.maskPublicSignerContact(
+                srcIntake.guest_contact_value,
+              ),
+            });
+          }
+          if (srcIntake.applicant_summary.trim()) {
+            intakeBriefSummary = sliceByCodePoints(
+              this.sanitizePublicAcceptanceText(
+                srcIntake.applicant_summary,
+                null,
+              ).trim(),
+              240,
+            );
+          }
+        }
+      }
+
+      const activeHostIntakeLink = this.db
+        .prepare(
+          "SELECT slug FROM public_intake_links WHERE host_actor_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1",
+        )
+        .get(host.actor_id) as { readonly slug: string } | undefined;
+
+      return Object.freeze({
+        token: linkRow.token,
+        deal_path: `/?deal=${encodeURIComponent(linkRow.token)}`,
+        task_id: task.task_id,
+        title: safeTitle,
+        host: Object.freeze({
+          display_name: host.display_name,
+          handle: host.handle,
+          role_title: host.role_title,
+          avatar_emoji: host.avatar_emoji,
+          avatar_hue: host.avatar_hue,
+        }),
+        current_revision: currentRevision,
+        current_content_sha256: currentContentSha256,
+        artifacts,
+        acceptance_state: acceptanceState,
+        latest_receipt: maskedLatestReceipt,
+        views_count: nextViewsCount,
+        industry_template_kind: industryTemplateKind,
+        pricing_mode: pricingMode,
+        tiers: publicTiers,
+        addons: publicAddons,
+        default_tier_id: compRow?.default_tier_id ?? null,
+        quoted_total_minor: compRow ? compRow.quoted_total_minor : null,
+        quoted_currency: compRow ? compRow.quoted_currency : null,
+        delivery_weeks: compRow ? compRow.delivery_weeks : null,
+        payment_splits_pct: publicPaymentSplits,
+        first_milestone_summary:
+          compRow?.first_milestone_summary &&
+          compRow.first_milestone_summary.trim().length > 0
+            ? compRow.first_milestone_summary
+            : null,
+        kickoff_next_step_note:
+          compRow?.kickoff_next_step_note &&
+          compRow.kickoff_next_step_note.trim().length > 0
+            ? compRow.kickoff_next_step_note
+            : null,
+        prefilled_signer: prefilledSigner,
+        intake_brief_summary: intakeBriefSummary,
+        owner_referral_slug: activeHostIntakeLink?.slug ?? null,
+        max_free_revisions: dealBundle.maxFreeRevisions,
+        post_lock_revisions_used: dealBundle.revisionsUsedCount,
+        effective_contract_total_minor: dealBundle.effectiveContractTotalMinor,
+        paid_verified_total_minor: dealBundle.paidVerifiedTotalMinor,
+        change_orders: dealBundle.changeOrders,
+        milestones: dealBundle.milestones,
+        escrow_assets: dealBundle.escrowAssets,
+        prior_locked_receipt: priorLockedReceipt,
+        updated_at: effectiveUpdatedAt,
+      });
+    });
+  }
+
+  submitPublicClientAcceptanceDecision(params: {
+    readonly token: string;
+    readonly input: SubmitClientAcceptanceDecisionInput;
+  }): {
+    readonly response: SubmitClientAcceptanceDecisionResponse;
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+    readonly task: WorkspaceTaskView;
+    readonly threadId: string | null;
+    readonly threadMessage: PlatformMessageView | null;
+    readonly threadMemberActorIds: readonly string[];
+  } {
+    const token = params.token.trim();
+    if (token.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        "Client acceptance link not found.",
+      );
+    }
+
+    const decision = params.input.decision;
+    if (decision !== "accept_scope" && decision !== "request_revision") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "decision": expected "accept_scope" or "request_revision".',
+      );
+    }
+
+    const expectedRevision = params.input.expected_revision;
+    if (
+      typeof expectedRevision !== "number" ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 1
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "expected_revision": expected a positive integer.',
+      );
+    }
+
+    const expectedContentSha256 = (
+      params.input.expected_content_sha256 ?? ""
+    ).trim();
+    if (expectedContentSha256.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Non-empty "expected_content_sha256" is required.',
+      );
+    }
+
+    const signerName = sliceByCodePoints(
+      this.sanitizePublicAcceptanceText(params.input.signer_name ?? "", null).trim(),
+      80,
+    );
+    if (signerName.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "请填写签署人姓名（signer_name 不能为空）。",
+      );
+    }
+
+    const signerOrg = sliceByCodePoints(
+      this.sanitizePublicAcceptanceText(params.input.signer_org ?? "", null).trim(),
+      120,
+    );
+
+    const signerContact = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.signer_contact ?? "").trim(),
+      120,
+    );
+    if (signerContact.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "请填写联系微信、电话或邮箱（signer_contact 不能为空）。",
+      );
+    }
+
+    const note = sliceByCodePoints(
+      this.sanitizePublicAcceptanceText(params.input.note ?? "", null).trim(),
+      2000,
+    );
+    if (decision === "request_revision" && note.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "提出修改意见时请填写具体修订说明（note 不能为空）。",
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const linkRow = this.db
+        .prepare("SELECT * FROM client_acceptance_links WHERE token = ?")
+        .get(token) as ClientAcceptanceLinkRow | undefined;
+      if (!linkRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          "未找到该方案签批链接，请向主理人获取最新有效链接。",
+        );
+      }
+      if (linkRow.status !== "active") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          410,
+          "该方案签批外链已被主理人停用或吊销，无法提交签批。",
+        );
+      }
+
+      const taskRow = this.db
+        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+        .get(linkRow.task_id) as WorkspaceTaskRow | undefined;
+      if (!taskRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          "该签批链接关联的交付单已不存在。",
+        );
+      }
+      const task = this.hydrateWorkspaceTaskRow(taskRow);
+      const host = this.resolveLiveTaskClientAcceptanceOwner(taskRow, task);
+      if (!host) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          410,
+          "该签批链接关联的交付负责人已变更或停用，无法提交签批。",
+        );
+      }
+
+      const existingCountRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM client_acceptance_events WHERE link_id = ?",
+        )
+        .get(linkRow.link_id) as { readonly cnt: number };
+      if (existingCountRow.cnt >= 50) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.RATE_LIMITED,
+          429,
+          "该签批链接的提交次数已达上限，请联系主理人重置签批链接。",
+        );
+      }
+
+      const publicArtifacts = this.buildPublicClientAcceptanceArtifacts(task, {
+        rejectSensitiveFilenames: true,
+      });
+
+      if (
+        this.isWorkspaceTaskClientAcceptanceInFlight(
+          task.task_id,
+          task.status,
+        ) ||
+        publicArtifacts.length === 0
+      ) {
+        throw new BcLedgerError(
+          BC_LEDGER_ERROR_CODES.APPROVAL_STALE_VERSION,
+          409,
+          "方案已更新至新版本且正在生成或精修正文，请稍候刷新核对最新正文后再签署确认。",
+          {
+            details: {
+              task_id: task.task_id,
+              current_revision: task.revision,
+              task_status: task.status,
+            },
+          },
+        );
+      }
+
+      const currentRevision = task.revision;
+      const currentContentSha256 =
+        this.computeWorkspaceTaskClientAcceptanceHash({
+          revision: currentRevision,
+          artifacts: publicArtifacts,
+        });
+
+      if (
+        expectedRevision !== currentRevision ||
+        expectedContentSha256.toLowerCase() !==
+          currentContentSha256.toLowerCase()
+      ) {
+        throw new BcLedgerError(
+          BC_LEDGER_ERROR_CODES.APPROVAL_STALE_VERSION,
+          409,
+          `方案已更新至新版本（当前为 v${String(currentRevision)}），请刷新核对最新正文后再签署确认。`,
+          {
+            details: {
+              task_id: task.task_id,
+              expected_revision: expectedRevision,
+              current_revision: currentRevision,
+              expected_content_sha256: expectedContentSha256,
+              current_content_sha256: currentContentSha256,
+            },
+          },
+        );
+      }
+
+      const compRow = this.db
+        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
+        .get(task.task_id) as TaskCommercialCompilationRow | undefined;
+
+      // Free Revision Quota Circuit Breaker (V53 Pillar 4):
+      // Enforce the signed CPQ tier's `max_free_revisions` (or compilation baseline if unsigned) so unbounded free scope/revision requests are blocked with HTTP 409!
+      if (decision === "request_revision") {
+        const maxFreeRevisions = this.resolveEffectiveMaxFreeRevisionsForTask(
+          task.task_id,
+          compRow,
+        );
+        const usedRevisions = this.countFreeRevisionsUsedOnLink(linkRow.link_id);
+        if (usedRevisions >= maxFreeRevisions) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            `FREE_REVISION_CAP_EXCEEDED: 本方案免费修订轮次（最多 ${String(maxFreeRevisions)} 轮）已用尽；如需继续调整范围或增加修订轮次，请联系主理人发起独立《范围变更增补单（Change Order Δ）》。`,
+          );
+        }
+      }
+
+      let dealRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+        )
+        .get(task.task_id) as CommercialDealLedgerRow | undefined;
+      if (!dealRow && compRow?.source_intake_session_id) {
+        dealRow = this.db
+          .prepare(
+            "SELECT * FROM commercial_deal_ledger WHERE source_intake_session_id = ?",
+          )
+          .get(compRow.source_intake_session_id) as
+          | CommercialDealLedgerRow
+          | undefined;
+      }
+      if (!dealRow && compRow?.source_screening_session_id) {
+        dealRow = this.db
+          .prepare(
+            "SELECT * FROM commercial_deal_ledger WHERE source_screening_session_id = ?",
+          )
+          .get(compRow.source_screening_session_id) as
+          | CommercialDealLedgerRow
+          | undefined;
+      }
+
+      // Interactive CPQ Tier (`Good / Better / Best`) + `Add-ons` Locking (V53 Pillar 3)
+      const compTiers = compRow?.tiers_json
+        ? safeJsonParse<CommercialProposalTierOption[]>(compRow.tiers_json, [])
+        : [];
+      const compAddons = compRow?.addons_json
+        ? safeJsonParse<CommercialProposalAddonOption[]>(compRow.addons_json, [])
+        : [];
+      let selectedTier: CommercialProposalTierOption | null = null;
+      let selectedTierId: string | null = null;
+      const selectedAddons: CommercialProposalAddonOption[] = [];
+      const selectedAddonIds: string[] = [];
+
+      if (decision === "accept_scope") {
+        // Prevent CPQ tier/add-on downgrade tampering on an already-locked revision:
+        // Once `(currentRevision, currentContentSha256)` has been accepted & locked once,
+        // re-submitting `accept_scope` on the same baseline revision is strictly blocked with 409!
+        const priorAcceptedSameVersion = this.db
+          .prepare(
+            `SELECT event_id, receipt_code FROM client_acceptance_events
+             WHERE task_id = ? AND kind = 'accepted' AND revision = ? AND lower(content_sha256) = lower(?)
+             LIMIT 1`,
+          )
+          .get(task.task_id, currentRevision, currentContentSha256) as
+          | { readonly event_id: string; readonly receipt_code: string | null }
+          | undefined;
+        if (
+          priorAcceptedSameVersion ||
+          (dealRow?.locked_accepted_revision === currentRevision &&
+            dealRow?.locked_accepted_sha256?.toLowerCase() ===
+              currentContentSha256.toLowerCase())
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            `当前方案版本（v${String(currentRevision)}）已完成签批锁定，不可重复提交或篡改已锁套餐档位与增值项；如需变更范围请通过《范围变更增补单（Change Order Δ）》发起。`,
+          );
+        }
+
+        const requestedTierId =
+          typeof params.input.selected_tier_id === "string"
+            ? params.input.selected_tier_id.trim()
+            : "";
+        if (requestedTierId.length > 0) {
+          const foundTier = compTiers.find((t) => t.tier_id === requestedTierId);
+          if (!foundTier) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.VALIDATION_FAILED,
+              400,
+              `所选套餐档位 "${requestedTierId}" 不存在，请刷新方案后重试。`,
+            );
+          }
+          selectedTier = foundTier;
+          selectedTierId = foundTier.tier_id;
+        } else if (
+          compRow?.pricing_mode === "tiered_gbb" &&
+          compTiers.length > 0
+        ) {
+          selectedTier =
+            compTiers.find((t) => t.tier_id === compRow.default_tier_id) ??
+            compTiers.find((t) => t.is_recommended) ??
+            compTiers[0] ??
+            null;
+          selectedTierId = selectedTier?.tier_id ?? null;
+        }
+
+        if (Array.isArray(params.input.selected_addon_ids)) {
+          const seenAddons = new Set<string>();
+          for (const rawAid of params.input.selected_addon_ids) {
+            const aid = typeof rawAid === "string" ? rawAid.trim() : "";
+            if (!aid || seenAddons.has(aid)) continue;
+            const foundAddon = compAddons.find((a) => a.addon_id === aid);
+            if (!foundAddon) {
+              throw new BotCampApiError(
+                API_ERROR_CODES.VALIDATION_FAILED,
+                400,
+                `所选增值包 "${aid}" 不存在，请刷新方案后重试。`,
+              );
+            }
+            seenAddons.add(aid);
+            selectedAddons.push(foundAddon);
+            selectedAddonIds.push(foundAddon.addon_id);
+          }
+        }
+      }
+
+      const baseMinorForLock = selectedTier
+        ? selectedTier.quoted_total_minor
+        : compRow
+          ? compRow.quoted_total_minor
+          : (dealRow?.quoted_total_minor ?? null);
+      const addonsMinorSum = selectedAddons.reduce(
+        (sum, a) => sum + a.price_minor,
+        0,
+      );
+      const lockedTotalMinor: number | null =
+        decision === "accept_scope"
+          ? baseMinorForLock !== null
+            ? baseMinorForLock + addonsMinorSum
+            : addonsMinorSum > 0
+              ? addonsMinorSum
+              : null
+          : null;
+      const baseWeeksForLock = selectedTier
+        ? selectedTier.delivery_weeks
+        : (compRow?.delivery_weeks ?? 4);
+      const lockedDeliveryWeeks: number | null =
+        decision === "accept_scope"
+          ? Math.max(
+              1,
+              baseWeeksForLock +
+                selectedAddons.reduce((sum, a) => sum + a.delta_delivery_weeks, 0),
+            )
+          : null;
+
+      if (
+        lockedTotalMinor !== null &&
+        !Number.isSafeInteger(lockedTotalMinor)
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "套餐与增值包合计金额超出安全整数上限。",
+        );
+      }
+
+      const targetLockedCurrency = (
+        compRow?.quoted_currency ??
+        dealRow?.locked_accepted_currency ??
+        dealRow?.quoted_currency ??
+        dealRow?.identified_currency ??
+        "CNY"
+      )
+        .trim()
+        .toUpperCase();
+
+      if (decision === "accept_scope") {
+        this.ensureSignedTaskMilestonesBackfilled(task.task_id);
+        const priorLockedCurrency =
+          dealRow?.locked_accepted_revision !== null &&
+          dealRow?.locked_accepted_currency
+            ? dealRow.locked_accepted_currency.trim().toUpperCase()
+            : null;
+        const foreignPaidMs = this.db
+          .prepare(
+            `SELECT currency FROM commercial_deal_milestones
+             WHERE task_id = ? AND payment_status = 'paid_verified' AND upper(currency) != ?
+             LIMIT 1`,
+          )
+          .get(task.task_id, targetLockedCurrency) as
+          | { readonly currency: string }
+          | undefined;
+        const foreignCo = this.db
+          .prepare(
+            `SELECT currency FROM commercial_change_orders
+             WHERE task_id = ? AND status = 'accepted_locked' AND upper(currency) != ?
+             LIMIT 1`,
+          )
+          .get(task.task_id, targetLockedCurrency) as
+          | { readonly currency: string }
+          | undefined;
+        const incompatibleCurrency =
+          (priorLockedCurrency && priorLockedCurrency !== targetLockedCurrency
+            ? priorLockedCurrency
+            : null) ??
+          foreignPaidMs?.currency?.trim().toUpperCase() ??
+          foreignCo?.currency?.trim().toUpperCase() ??
+          null;
+        if (incompatibleCurrency !== null) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            `当前合作单已存在按 "${incompatibleCurrency}" 锁定或核销的合同与款项记录，不可跨币种重签为 "${targetLockedCurrency}"。`,
+          );
+        }
+
+        const paidRow = this.db
+          .prepare(
+            `SELECT COALESCE(SUM(amount_minor), 0) AS paid_sum
+             FROM commercial_deal_milestones
+             WHERE task_id = ? AND payment_status = 'paid_verified' AND upper(currency) = ?`,
+          )
+          .get(task.task_id, targetLockedCurrency) as {
+          readonly paid_sum: number;
+        };
+        const paidBaseRow = this.db
+          .prepare(
+            `SELECT COALESCE(SUM(amount_minor), 0) AS paid_base_sum
+             FROM commercial_deal_milestones
+             WHERE task_id = ? AND source_change_order_id IS NULL
+               AND payment_status = 'paid_verified' AND upper(currency) = ?`,
+          )
+          .get(task.task_id, targetLockedCurrency) as {
+          readonly paid_base_sum: number;
+        };
+        const dedicatedCoMsRow = this.db
+          .prepare(
+            `SELECT COALESCE(SUM(amount_minor), 0) AS co_ms_sum
+             FROM commercial_deal_milestones
+             WHERE task_id = ? AND source_change_order_id IS NOT NULL AND upper(currency) = ?`,
+          )
+          .get(task.task_id, targetLockedCurrency) as {
+          readonly co_ms_sum: number;
+        };
+        const acceptedCoRow = this.db
+          .prepare(
+            `SELECT COALESCE(SUM(delta_amount_minor), 0) AS co_sum
+             FROM commercial_change_orders
+             WHERE task_id = ? AND status = 'accepted_locked' AND upper(currency) = ?`,
+          )
+          .get(task.task_id, targetLockedCurrency) as {
+          readonly co_sum: number;
+        };
+        if (
+          lockedTotalMinor !== null &&
+          !Number.isSafeInteger(lockedTotalMinor + acceptedCoRow.co_sum)
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "主合同与已生效增补单合计金额超出安全整数上限。",
+          );
+        }
+        const absorbedCoDelta =
+          acceptedCoRow.co_sum - dedicatedCoMsRow.co_ms_sum;
+        if (
+          (paidRow.paid_sum > 0 &&
+            (lockedTotalMinor === null ||
+              lockedTotalMinor + acceptedCoRow.co_sum < paidRow.paid_sum)) ||
+          (lockedTotalMinor !== null &&
+            lockedTotalMinor + absorbedCoDelta < paidBaseRow.paid_base_sum)
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            "新签署锁定的合同总额（含已生效增补单）不得低于已核销到账的里程碑款项总额。",
+          );
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const kind: "accepted" | "revision_requested" =
+        decision === "accept_scope" ? "accepted" : "revision_requested";
+      const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+      const receiptCode =
+        kind === "accepted"
+          ? `CA-${dateCompact}-${randomBytes(4).toString("hex").toUpperCase()}`
+          : null;
+      const eventId = `cae_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO client_acceptance_events (
+             event_id, link_id, task_id, host_actor_id, kind,
+             revision, content_sha256, signer_name, signer_org, signer_contact,
+             note, receipt_code, selected_tier_id, selected_addon_ids_json,
+             locked_total_minor, locked_currency, locked_delivery_weeks, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          eventId,
+          linkRow.link_id,
+          task.task_id,
+          host.actor_id,
+          kind,
+          currentRevision,
+          currentContentSha256,
+          signerName,
+          signerOrg,
+          signerContact,
+          note,
+          receiptCode,
+          selectedTierId,
+          JSON.stringify(selectedAddonIds),
+          lockedTotalMinor,
+          kind === "accepted" ? targetLockedCurrency : null,
+          lockedDeliveryWeeks,
+          nowIso,
+        );
+
+      this.db
+        .prepare(
+          "UPDATE client_acceptance_links SET host_actor_id = ?, updated_at = ? WHERE link_id = ?",
+        )
+        .run(host.actor_id, nowIso, linkRow.link_id);
+
+      let generatedMilestones: readonly CommercialDealMilestoneView[] =
+        Object.freeze([]);
+
+      if (kind === "accepted") {
+        const lockedCurrency = targetLockedCurrency;
+        const lockedMinor = lockedTotalMinor;
+        let dealIsSample = dealRow?.is_sample === 1;
+        if (!dealIsSample && compRow?.source_intake_session_id) {
+          const srcIntake = this.db
+            .prepare(
+              "SELECT is_sample FROM public_intake_sessions WHERE intake_session_id = ?",
+            )
+            .get(compRow.source_intake_session_id) as
+            | { readonly is_sample?: number }
+            | undefined;
+          dealIsSample = (srcIntake?.is_sample ?? 0) === 1;
+        }
+        if (dealRow) {
+          this.db
+            .prepare(
+              `UPDATE commercial_deal_ledger
+               SET host_actor_id = ?,
+                   proposal_task_id = COALESCE(proposal_task_id, ?),
+                   locked_accepted_revision = ?,
+                   locked_accepted_sha256 = ?,
+                   locked_accepted_currency = ?,
+                   locked_accepted_minor = ?,
+                   locked_accepted_receipt_code = ?,
+                   locked_accepted_at = ?,
+                   first_accepted_at = COALESCE(first_accepted_at, ?),
+                   updated_at = ?
+               WHERE deal_id = ?`,
+            )
+            .run(
+              host.actor_id,
+              task.task_id,
+              currentRevision,
+              currentContentSha256,
+              lockedCurrency,
+              lockedMinor,
+              receiptCode,
+              nowIso,
+              nowIso,
+              nowIso,
+              dealRow.deal_id,
+            );
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO commercial_deal_ledger (
+                 deal_id, host_actor_id, source_screening_session_id, source_intake_session_id,
+                 proposal_task_id, is_sample, inquiry_status,
+                 quoted_currency, quoted_total_minor,
+                 locked_accepted_revision, locked_accepted_sha256,
+                 locked_accepted_currency, locked_accepted_minor,
+                 locked_accepted_receipt_code, locked_accepted_at,
+                 inquiry_created_at, first_quoted_at, first_accepted_at,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, 'matched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              `cdl_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+              host.actor_id,
+              compRow?.source_screening_session_id ?? null,
+              compRow?.source_intake_session_id ?? null,
+              task.task_id,
+              dealIsSample ? 1 : 0,
+              lockedCurrency,
+              lockedMinor,
+              currentRevision,
+              currentContentSha256,
+              lockedCurrency,
+              lockedMinor,
+              receiptCode,
+              nowIso,
+              taskRow.created_at,
+              taskRow.created_at,
+              nowIso,
+              nowIso,
+              nowIso,
+            );
+        }
+
+        const effectiveSplitsPct = selectedTier
+          ? selectedTier.payment_splits_pct
+          : compRow
+            ? safeJsonParse<number[]>(compRow.payment_splits_pct_json, [
+                50, 30, 20,
+              ])
+            : [50, 30, 20];
+        generatedMilestones = this.ensureBaseDealMilestonesForAcceptedProposal({
+          taskId: task.task_id,
+          hostActorId: host.actor_id,
+          industryTemplateKind: this.normalizeIndustryTemplateKind(
+            compRow?.industry_template_kind,
+            "software_ai",
+          ),
+          totalMinor: lockedMinor ?? 0,
+          currency: lockedCurrency,
+          deliveryWeeks: lockedDeliveryWeeks ?? 4,
+          paymentSplitsPct: effectiveSplitsPct,
+          nowIso,
+        });
+      } else if (dealRow) {
+        this.db
+          .prepare(
+            "UPDATE commercial_deal_ledger SET host_actor_id = ?, updated_at = ? WHERE deal_id = ?",
+          )
+          .run(host.actor_id, nowIso, dealRow.deal_id);
+      }
+
+      let threadId: string | null = null;
+      let threadMessage: PlatformMessageView | null = null;
+      let threadMemberActorIds: readonly string[] = Object.freeze([
+        host.actor_id,
+      ]);
+
+      if (kind === "revision_requested" && task.thread_id) {
+        const existingThread = this.getThreadRow(task.thread_id);
+        if (existingThread) {
+          threadId = existingThread.thread_id;
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
+               VALUES (?, ?, 'bot', 0, 0, 0, ?)`,
+            )
+            .run(threadId, task.assigned_bot.actor_id, nowIso);
+
+          const humanMemberCountRow = this.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt
+               FROM im_members m
+               JOIN platform_actors a ON a.actor_id = m.actor_id
+               WHERE m.thread_id = ? AND a.kind = 'human'`,
+            )
+            .get(threadId) as { readonly cnt: number };
+          const orgSuffix = signerOrg.length > 0 ? `（${signerOrg}）` : "";
+          const contactSegment =
+            humanMemberCountRow.cnt <= 1
+              ? ` · 联系方式：${signerContact}`
+              : " · 联系方式详见签批台账";
+          const safeTitle = this.sanitizePublicAcceptanceTaskTitle(
+            task.title,
+            task.source_project_dir,
+          );
+          const feedbackBody = [
+            `📝 外部客户已对《${safeTitle}》（v${String(currentRevision)}）提交修改意见：`,
+            `- 签署反馈人：${signerName}${orgSuffix}${contactSegment}`,
+            `- 修改要求：${note}`,
+          ].join("\n");
+
+          const inserted = this.insertMessageInternal({
+            threadId,
+            senderActorId: task.assigned_bot.actor_id,
+            messageKind: "system",
+            body: feedbackBody,
+            taskId: task.task_id,
+            createdAt: nowIso,
+          });
+          threadMessage = inserted.message;
+          threadMemberActorIds = this.getThreadMemberActorIds(threadId);
+        }
+      }
+
+      const receipt: ClientAcceptanceHistoryEntry = Object.freeze({
+        event_id: eventId,
+        kind,
+        revision: currentRevision,
+        content_sha256: currentContentSha256,
+        signer_name: signerName,
+        signer_org: signerOrg,
+        signer_contact: signerContact,
+        note,
+        receipt_code: receiptCode,
+        selected_tier_id: selectedTierId,
+        selected_addon_ids: Object.freeze(selectedAddonIds),
+        locked_total_minor: lockedTotalMinor,
+        locked_delivery_weeks: lockedDeliveryWeeks,
+        created_at: nowIso,
+        is_current_version: true,
+      });
+
+      const acceptanceState: ClientAcceptanceReceiptState =
+        kind === "accepted" ? "accepted_current" : "revision_requested";
+
+      return Object.freeze({
+        response: Object.freeze({
+          acceptance_state: acceptanceState,
+          receipt,
+          host_display_name: host.display_name,
+          current_revision: currentRevision,
+          current_content_sha256: currentContentSha256,
+          milestones:
+            kind === "accepted"
+              ? generatedMilestones
+              : this.listTaskDealMilestonesInternal(task.task_id),
+        }),
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+        task: this.getWorkspaceTask(task.task_id),
+        threadId,
+        threadMessage,
+        threadMemberActorIds,
+      });
+    });
+  }
+
+  // ─── V53 Deal-OS: Reference Assets, WBS Probe, Change Orders Δ, Milestones, 402 Escrow Vault & Plaza Overflow ──
+
+  private resolveEffectiveDealOsCapsForActor(actorId: string): {
+    readonly planId: string;
+    readonly activeIntakeLinksCap: number | null;
+    readonly activeDealRoomsCap: number | null;
+    readonly escrowStorageCapMb: number | null;
+    readonly escrowStorageCapBytes: number | null;
+  } {
+    if (this.deploymentMode === "private") {
+      return {
+        planId: "self_hosted",
+        activeIntakeLinksCap: null,
+        activeDealRoomsCap: null,
+        escrowStorageCapMb: null,
+        escrowStorageCapBytes: null,
+      };
+    }
+    const activeSubs = this.billing
+      .listSubscriptions()
+      .filter(
+        (s) =>
+          s.owner_actor_id === actorId &&
+          s.status !== "expired" &&
+          s.status !== "canceled_retention" &&
+          s.status !== "past_due_grace",
+      );
+    if (activeSubs.some((s) => s.plan_id === "self_hosted")) {
+      return {
+        planId: "self_hosted",
+        activeIntakeLinksCap: null,
+        activeDealRoomsCap: null,
+        escrowStorageCapMb: null,
+        escrowStorageCapBytes: null,
+      };
+    }
+    const mergeCap = (
+      a: number | null | undefined,
+      b: number | null | undefined,
+    ): number | null => {
+      if (a === null || b === null) return null;
+      if (a === undefined) return b ?? null;
+      if (b === undefined) return a;
+      return Math.max(a, b);
+    };
+    if (activeSubs.length === 0) {
+      const freePlan = this.billing.getPlanEntitlement("free");
+      const ent = freePlan.deal_os_entitlements;
+      const mb = ent?.escrow_vault_storage_cap_mb ?? 100;
+      return {
+        planId: "free",
+        activeIntakeLinksCap: ent?.active_public_intake_links_cap ?? 3,
+        activeDealRoomsCap: ent?.active_deal_rooms_cap ?? 5,
+        escrowStorageCapMb: mb,
+        escrowStorageCapBytes: mb !== null ? mb * 1024 * 1024 : null,
+      };
+    }
+    let chosenPlanId = "free";
+    let intakeCap: number | null | undefined;
+    let dealRoomCap: number | null | undefined;
+    let storageMb: number | null | undefined;
+    for (const sub of activeSubs) {
+      chosenPlanId = sub.plan_id;
+      const ent = this.billing.getPlanEntitlement(
+        sub.plan_id,
+      ).deal_os_entitlements;
+      intakeCap = mergeCap(
+        intakeCap,
+        ent?.active_public_intake_links_cap ?? null,
+      );
+      dealRoomCap = mergeCap(dealRoomCap, ent?.active_deal_rooms_cap ?? null);
+      storageMb = mergeCap(
+        storageMb,
+        ent?.escrow_vault_storage_cap_mb ?? null,
+      );
+    }
+    const finalMb = storageMb ?? null;
+    return {
+      planId: chosenPlanId,
+      activeIntakeLinksCap: intakeCap ?? null,
+      activeDealRoomsCap: dealRoomCap ?? null,
+      escrowStorageCapMb: finalMb,
+      escrowStorageCapBytes: finalMb !== null ? finalMb * 1024 * 1024 : null,
+    };
+  }
+
+  private assertDealOsActiveIntakeLinksWithinCap(
+    hostActorId: string,
+    excludeLinkId: string | null,
+  ): void {
+    const caps = this.resolveEffectiveDealOsCapsForActor(hostActorId);
+    if (caps.activeIntakeLinksCap === null) {
+      return;
+    }
+    const cntRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM public_intake_links
+         WHERE host_actor_id = ? AND status = 'active' AND link_id != ?`,
+      )
+      .get(hostActorId, excludeLinkId ?? "") as { readonly cnt: number };
+    if (cntRow.cnt >= caps.activeIntakeLinksCap) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `DEAL_OS_INTAKE_LINK_CAP_EXCEEDED: 当前订阅方案（${caps.planId}）最多支持同时启用 ${String(caps.activeIntakeLinksCap)} 个免登录门神接待外链；请先暂停闲置外链或升级订阅方案。`,
+      );
+    }
+  }
+
+  private assertDealOsActiveDealRoomsWithinCap(
+    hostActorId: string,
+    excludeLinkId: string | null,
+  ): void {
+    const caps = this.resolveEffectiveDealOsCapsForActor(hostActorId);
+    if (caps.activeDealRoomsCap === null) {
+      return;
+    }
+    const cntRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM client_acceptance_links
+         WHERE host_actor_id = ? AND status = 'active' AND link_id != ?`,
+      )
+      .get(hostActorId, excludeLinkId ?? "") as { readonly cnt: number };
+    if (cntRow.cnt >= caps.activeDealRoomsCap) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `DEAL_OS_DEAL_ROOM_CAP_EXCEEDED: 当前订阅方案（${caps.planId}）最多支持同时开启 ${String(caps.activeDealRoomsCap)} 个活跃客户合作空间（Deal Room）；请先归档/吊销历史外链或升级订阅方案。`,
+      );
+    }
+  }
+
+  private assertDealOsEscrowStorageWithinCap(
+    hostActorId: string,
+    addingBytes: number,
+  ): void {
+    const caps = this.resolveEffectiveDealOsCapsForActor(hostActorId);
+    if (caps.escrowStorageCapBytes === null) {
+      return;
+    }
+    const usedRow = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(byte_size), 0) AS used_bytes
+         FROM commercial_escrow_assets
+         WHERE host_actor_id = ?`,
+      )
+      .get(hostActorId) as { readonly used_bytes: number };
+    if (usedRow.used_bytes + addingBytes > caps.escrowStorageCapBytes) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.POLICY_VIOLATION,
+        409,
+        `DEAL_OS_ESCROW_STORAGE_CAP_EXCEEDED: 当前订阅方案（${caps.planId}）托管正式资产总存储上限为 ${String(caps.escrowStorageCapMb)} MB，本次上传将超出容量配额。`,
+      );
+    }
+  }
+
+  private assertTaskNotCurrentlyBaseLocked(
+    task: WorkspaceTaskView,
+    forceSupersede?: boolean,
+  ): void {
+    if (forceSupersede === true) {
+      return;
+    }
+    const dealRow = this.db
+      .prepare(
+        `SELECT locked_accepted_revision, locked_accepted_sha256
+         FROM commercial_deal_ledger
+         WHERE proposal_task_id = ?`,
+      )
+      .get(task.task_id) as
+      | {
+          readonly locked_accepted_revision: number | null;
+          readonly locked_accepted_sha256: string | null;
+        }
+      | undefined;
+    const latestAcceptedEv = this.db
+      .prepare(
+        `SELECT revision, content_sha256
+         FROM client_acceptance_events
+         WHERE task_id = ? AND kind = 'accepted'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(task.task_id) as
+      | {
+          readonly revision: number;
+          readonly content_sha256: string;
+        }
+      | undefined;
+    if (!dealRow?.locked_accepted_revision && !latestAcceptedEv) {
+      return;
+    }
+    const publicArtifacts = this.buildPublicClientAcceptanceArtifacts(task, {
+      rejectSensitiveFilenames: false,
+    });
+    if (publicArtifacts.length === 0) {
+      return;
+    }
+    const currentSha = this.computeWorkspaceTaskClientAcceptanceHash({
+      revision: task.revision,
+      artifacts: publicArtifacts,
+    });
+    const matchesLedgerCurrentLock =
+      dealRow?.locked_accepted_revision === task.revision &&
+      typeof dealRow.locked_accepted_sha256 === "string" &&
+      dealRow.locked_accepted_sha256.toLowerCase() === currentSha.toLowerCase();
+    const matchesEventCurrentLock =
+      latestAcceptedEv !== undefined &&
+      latestAcceptedEv.revision === task.revision &&
+      latestAcceptedEv.content_sha256.toLowerCase() ===
+        currentSha.toLowerCase();
+    if (matchesLedgerCurrentLock || matchesEventCurrentLock) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.INVALID_STATE_TRANSITION,
+        409,
+        "主合同当前版本已签批锁定生效（accepted_current）；为防止已锁主合同作废失效，请发起独立《范围变更增补单（Change Order Δ）》（如确需重签覆盖主合同，请显式传入 force_supersede_base_contract: true）。",
+      );
+    }
+  }
+
+  private resolveEffectiveMaxFreeRevisionsForTask(
+    taskId: string,
+    compRow?: {
+      readonly max_free_revisions: number;
+      readonly tiers_json?: string;
+    },
+  ): number {
+    const latestAccepted = this.db
+      .prepare(
+        `SELECT revision, selected_tier_id
+         FROM client_acceptance_events
+         WHERE task_id = ? AND kind = 'accepted'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(taskId) as
+      | {
+          readonly revision: number;
+          readonly selected_tier_id: string | null;
+        }
+      | undefined;
+    if (latestAccepted) {
+      const signedRevComp = this.db
+        .prepare(
+          `SELECT max_free_revisions, tiers_json
+           FROM task_commercial_compilation_revisions
+           WHERE task_id = ? AND revision = ?`,
+        )
+        .get(taskId, latestAccepted.revision) as
+        | {
+            readonly max_free_revisions: number;
+            readonly tiers_json?: string;
+          }
+        | undefined;
+      const tiersSource = signedRevComp?.tiers_json ?? compRow?.tiers_json;
+      const tiers = tiersSource
+        ? safeJsonParse<CommercialProposalTierOption[]>(tiersSource, [])
+        : [];
+      if (latestAccepted.selected_tier_id && tiers.length > 0) {
+        const matched = tiers.find(
+          (t) => t.tier_id === latestAccepted.selected_tier_id,
+        );
+        if (matched && typeof matched.max_free_revisions === "number") {
+          return matched.max_free_revisions;
+        }
+      }
+      if (signedRevComp && typeof signedRevComp.max_free_revisions === "number") {
+        return signedRevComp.max_free_revisions;
+      }
+    }
+    return compRow?.max_free_revisions ?? 2;
+  }
+
+  private ensureSignedTaskMilestonesBackfilled(taskId: string): void {
+    const hasMs = this.db
+      .prepare(
+        "SELECT 1 FROM commercial_deal_milestones WHERE task_id = ? LIMIT 1",
+      )
+      .get(taskId);
+    if (hasMs) {
+      return;
+    }
+    const lockedBase = this.getTaskLockedBaseContractInfo(taskId);
+    if (
+      !lockedBase ||
+      lockedBase.baseLockedMinor === null ||
+      lockedBase.baseLockedMinor <= 0
+    ) {
+      return;
+    }
+    const taskRow = this.db
+      .prepare(
+        "SELECT task_id, requested_by_actor_id, created_at FROM workspace_tasks WHERE task_id = ?",
+      )
+      .get(taskId) as
+      | {
+          readonly task_id: string;
+          readonly requested_by_actor_id: string;
+          readonly created_at: string;
+        }
+      | undefined;
+    if (!taskRow) {
+      return;
+    }
+    const dealRow = this.db
+      .prepare(
+        "SELECT host_actor_id, locked_accepted_at, updated_at FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+      )
+      .get(taskId) as
+      | {
+          readonly host_actor_id: string;
+          readonly locked_accepted_at: string | null;
+          readonly updated_at: string;
+        }
+      | undefined;
+    const latestAcceptedEv = this.db
+      .prepare(
+        `SELECT host_actor_id, selected_tier_id, locked_delivery_weeks, created_at
+         FROM client_acceptance_events
+         WHERE task_id = ? AND kind = 'accepted'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(taskId) as
+      | {
+          readonly host_actor_id: string;
+          readonly selected_tier_id: string | null;
+          readonly locked_delivery_weeks: number | null;
+          readonly created_at: string;
+        }
+      | undefined;
+    const hostActorId =
+      dealRow?.host_actor_id ??
+      latestAcceptedEv?.host_actor_id ??
+      taskRow.requested_by_actor_id;
+    const actorExists = this.db
+      .prepare("SELECT 1 FROM platform_actors WHERE actor_id = ?")
+      .get(hostActorId);
+    if (!actorExists) {
+      return;
+    }
+    const revCompRow = this.db
+      .prepare(
+        `SELECT industry_template_kind, delivery_weeks, payment_splits_pct_json, tiers_json
+         FROM task_commercial_compilation_revisions
+         WHERE task_id = ? AND revision = ?`,
+      )
+      .get(taskId, lockedBase.baseLockedRevision) as
+      | {
+          readonly industry_template_kind?: string;
+          readonly delivery_weeks: number;
+          readonly payment_splits_pct_json: string;
+          readonly tiers_json?: string;
+        }
+      | undefined;
+    const compRow =
+      revCompRow ??
+      (this.db
+        .prepare(
+          `SELECT industry_template_kind, delivery_weeks, payment_splits_pct_json, tiers_json
+           FROM task_commercial_compilations
+           WHERE task_id = ?`,
+        )
+        .get(taskId) as
+        | {
+            readonly industry_template_kind?: string;
+            readonly delivery_weeks: number;
+            readonly payment_splits_pct_json: string;
+            readonly tiers_json?: string;
+          }
+        | undefined);
+    const tiers = compRow?.tiers_json
+      ? safeJsonParse<CommercialProposalTierOption[]>(compRow.tiers_json, [])
+      : [];
+    const matchedTier = latestAcceptedEv?.selected_tier_id
+      ? tiers.find((t) => t.tier_id === latestAcceptedEv.selected_tier_id)
+      : undefined;
+    const splitsPct = matchedTier
+      ? matchedTier.payment_splits_pct
+      : compRow
+        ? safeJsonParse<number[]>(compRow.payment_splits_pct_json, [50, 30, 20])
+        : [50, 30, 20];
+    const deliveryWeeks =
+      latestAcceptedEv?.locked_delivery_weeks ??
+      matchedTier?.delivery_weeks ??
+      compRow?.delivery_weeks ??
+      4;
+    const nowIso =
+      dealRow?.locked_accepted_at ??
+      latestAcceptedEv?.created_at ??
+      dealRow?.updated_at ??
+      taskRow.created_at;
+    this.ensureBaseDealMilestonesForAcceptedProposal({
+      taskId,
+      hostActorId,
+      industryTemplateKind: this.normalizeIndustryTemplateKind(
+        compRow?.industry_template_kind,
+        "software_ai",
+      ),
+      totalMinor: lockedBase.baseLockedMinor,
+      currency: lockedBase.baseLockedCurrency.trim().toUpperCase() || "CNY",
+      deliveryWeeks,
+      paymentSplitsPct: splitsPct,
+      nowIso,
+    });
+  }
+
+  private backfillDealMilestonesForSignedContractsIfMissing(): void {
+    const candidateRows = this.db
+      .prepare(
+        `SELECT DISTINCT t.task_id
+         FROM workspace_tasks t
+         WHERE NOT EXISTS (
+           SELECT 1 FROM commercial_deal_milestones m WHERE m.task_id = t.task_id
+         )
+         AND (
+           EXISTS (
+             SELECT 1 FROM commercial_deal_ledger d
+             WHERE d.proposal_task_id = t.task_id
+               AND d.locked_accepted_revision IS NOT NULL
+           )
+           OR EXISTS (
+             SELECT 1 FROM client_acceptance_events e
+             WHERE e.task_id = t.task_id AND e.kind = 'accepted'
+           )
+         )`,
+      )
+      .all() as unknown as { readonly task_id: string }[];
+    for (const row of candidateRows) {
+      this.ensureSignedTaskMilestonesBackfilled(row.task_id);
+    }
+  }
+
+  private getTaskLockedBaseContractInfo(taskId: string): {
+    readonly baseLockedRevision: number;
+    readonly baseLockedReceiptCode: string;
+    readonly baseLockedMinor: number | null;
+    readonly baseLockedCurrency: string;
+  } | null {
+    const dealRow = this.db
+      .prepare(
+        "SELECT * FROM commercial_deal_ledger WHERE proposal_task_id = ?",
+      )
+      .get(taskId) as CommercialDealLedgerRow | undefined;
+    if (dealRow && dealRow.locked_accepted_revision !== null) {
+      return {
+        baseLockedRevision: dealRow.locked_accepted_revision,
+        baseLockedReceiptCode:
+          dealRow.locked_accepted_receipt_code ??
+          `CA-LOCKED-V${String(dealRow.locked_accepted_revision)}`,
+        baseLockedMinor: dealRow.locked_accepted_minor,
+        baseLockedCurrency:
+          dealRow.locked_accepted_currency ||
+          dealRow.quoted_currency ||
+          "CNY",
+      };
+    }
+    const latestAcceptedEv = this.db
+      .prepare(
+        `SELECT revision, receipt_code, locked_total_minor, locked_currency
+         FROM client_acceptance_events
+         WHERE task_id = ? AND kind = 'accepted'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(taskId) as
+      | {
+          readonly revision: number;
+          readonly receipt_code: string | null;
+          readonly locked_total_minor: number | null;
+          readonly locked_currency?: string | null;
+        }
+      | undefined;
+    if (!latestAcceptedEv) {
+      return null;
+    }
+    const revRow = this.db
+      .prepare(
+        "SELECT quoted_total_minor, quoted_currency FROM task_commercial_compilation_revisions WHERE task_id = ? AND revision = ?",
+      )
+      .get(taskId, latestAcceptedEv.revision) as
+      | {
+          readonly quoted_total_minor: number | null;
+          readonly quoted_currency: string;
+        }
+      | undefined;
+    const compRow = this.db
+      .prepare(
+        "SELECT quoted_total_minor, quoted_currency FROM task_commercial_compilations WHERE task_id = ?",
+      )
+      .get(taskId) as
+      | {
+          readonly quoted_total_minor: number | null;
+          readonly quoted_currency: string;
+        }
+      | undefined;
+    return {
+      baseLockedRevision: latestAcceptedEv.revision,
+      baseLockedReceiptCode:
+        latestAcceptedEv.receipt_code ??
+        `CA-LOCKED-V${String(latestAcceptedEv.revision)}`,
+      baseLockedMinor:
+        latestAcceptedEv.locked_total_minor ??
+        revRow?.quoted_total_minor ??
+        compRow?.quoted_total_minor ??
+        null,
+      baseLockedCurrency:
+        latestAcceptedEv.locked_currency ||
+        revRow?.quoted_currency ||
+        compRow?.quoted_currency ||
+        "CNY",
+    };
+  }
+
+  private countFreeRevisionsUsedOnLink(linkId: string): number {
+    const latestAcceptedRow = this.db
+      .prepare(
+        `SELECT rowid FROM client_acceptance_events
+         WHERE link_id = ? AND kind = 'accepted'
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(linkId) as { readonly rowid: number } | undefined;
+    if (latestAcceptedRow) {
+      const cntRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM client_acceptance_events
+           WHERE link_id = ? AND kind = 'revision_requested' AND rowid > ?`,
+        )
+        .get(linkId, latestAcceptedRow.rowid) as { readonly cnt: number };
+      return cntRow.cnt;
+    }
+    const totalRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM client_acceptance_events
+         WHERE link_id = ? AND kind = 'revision_requested'`,
+      )
+      .get(linkId) as { readonly cnt: number };
+    return totalRow.cnt;
+  }
+
+  private hydrateDealMilestoneRow(
+    row: CommercialDealMilestoneRow,
+  ): CommercialDealMilestoneView {
+    return Object.freeze({
+      milestone_id: row.milestone_id,
+      task_id: row.task_id,
+      source_change_order_id: row.source_change_order_id,
+      stage_code: row.stage_code,
+      title: row.title,
+      deliverable_summary: row.deliverable_summary,
+      split_pct: row.split_pct,
+      amount_minor: row.amount_minor,
+      currency: row.currency,
+      planned_week_range: row.planned_week_range,
+      preview_note_md: row.preview_note_md,
+      delivery_status: row.delivery_status,
+      payment_status: row.payment_status,
+      payment_channel: row.payment_channel,
+      payment_reference: row.payment_reference,
+      client_accepted_at: row.client_accepted_at,
+      client_acceptance_receipt_code: row.client_acceptance_receipt_code,
+      paid_verified_at: row.paid_verified_at,
+      updated_at: row.updated_at,
+    });
+  }
+
+  private listTaskDealMilestonesInternal(
+    taskId: string,
+  ): readonly CommercialDealMilestoneView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM commercial_deal_milestones
+         WHERE task_id = ?
+         ORDER BY sequence_order ASC, created_at ASC, rowid ASC`,
+      )
+      .all(taskId) as unknown as CommercialDealMilestoneRow[];
+    return Object.freeze(rows.map((r) => this.hydrateDealMilestoneRow(r)));
+  }
+
+  private ensureBaseDealMilestonesForAcceptedProposal(params: {
+    readonly taskId: string;
+    readonly hostActorId: string;
+    readonly industryTemplateKind: IndustryTemplateKind;
+    readonly totalMinor: number;
+    readonly currency: string;
+    readonly deliveryWeeks: number;
+    readonly paymentSplitsPct: readonly number[];
+    readonly nowIso: string;
+  }): readonly CommercialDealMilestoneView[] {
+    const targetCurrency = params.currency.trim().toUpperCase() || "CNY";
+    const existingBaseRows = this.db
+      .prepare(
+        `SELECT * FROM commercial_deal_milestones
+         WHERE task_id = ? AND source_change_order_id IS NULL
+         ORDER BY sequence_order ASC`,
+      )
+      .all(params.taskId) as unknown as CommercialDealMilestoneRow[];
+
+    const foreignVerifiedRow = existingBaseRows.find(
+      (r) =>
+        r.payment_status === "paid_verified" &&
+        r.currency.trim().toUpperCase() !== targetCurrency,
+    );
+    if (foreignVerifiedRow) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.INVALID_STATE_TRANSITION,
+        409,
+        `当前合作单已存在按 "${foreignVerifiedRow.currency.toUpperCase()}" 核销的里程碑记录，不可跨币种重建为 "${targetCurrency}"。`,
+      );
+    }
+
+    // Preserve net adjustments from already-accepted Change Orders that live on base milestones
+    // (e.g. `append_to_final_milestone` additions and `spec_reduction` deductions)!
+    const acceptedCoRow = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(delta_amount_minor), 0) AS co_sum
+         FROM commercial_change_orders
+         WHERE task_id = ? AND status = 'accepted_locked' AND upper(currency) = ?`,
+      )
+      .get(params.taskId, targetCurrency) as { readonly co_sum: number };
+    const dedicatedCoMsRow = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_minor), 0) AS co_ms_sum
+         FROM commercial_deal_milestones
+         WHERE task_id = ? AND source_change_order_id IS NOT NULL AND upper(currency) = ?`,
+      )
+      .get(params.taskId, targetCurrency) as { readonly co_ms_sum: number };
+    const absorbedCoDelta =
+      acceptedCoRow.co_sum - dedicatedCoMsRow.co_ms_sum;
+
+    // Snapshot any escrow assets linked to unpaid base milestones BEFORE rebuilding so
+    // `ON DELETE SET NULL` never orphans `after_linked_milestone_paid` escrow assets!
+    const linkedEscrowOnUnpaidBase = this.db
+      .prepare(
+        `SELECT e.asset_id, m.stage_code
+         FROM commercial_escrow_assets e
+         JOIN commercial_deal_milestones m ON m.milestone_id = e.milestone_id
+         WHERE e.task_id = ?
+           AND m.source_change_order_id IS NULL
+           AND m.payment_status != 'paid_verified'`,
+      )
+      .all(params.taskId) as {
+      readonly asset_id: string;
+      readonly stage_code: string;
+    }[];
+    const oldUnpaidIdByStageCode = new Map<string, string>();
+    for (const r of existingBaseRows) {
+      if (r.payment_status !== "paid_verified") {
+        oldUnpaidIdByStageCode.set(r.stage_code, r.milestone_id);
+      }
+    }
+
+    const hasVerifiedPaymentOnBase = existingBaseRows.some(
+      (r) => r.payment_status === "paid_verified",
+    );
+    if (existingBaseRows.length > 0 && hasVerifiedPaymentOnBase) {
+      const paidBaseRows = existingBaseRows.filter(
+        (r) => r.payment_status === "paid_verified",
+      );
+      const paidBaseSum = paidBaseRows.reduce(
+        (sum, r) => sum + r.amount_minor,
+        0,
+      );
+      this.db
+        .prepare(
+          `DELETE FROM commercial_deal_milestones
+           WHERE task_id = ? AND source_change_order_id IS NULL AND payment_status != 'paid_verified'`,
+        )
+        .run(params.taskId);
+      const remainingToSchedule = Math.max(
+        0,
+        params.totalMinor + absorbedCoDelta - paidBaseSum,
+      );
+      let relinkTargetId: string | null =
+        paidBaseRows[paidBaseRows.length - 1]?.milestone_id ?? null;
+      if (remainingToSchedule > 0) {
+        const maxOrdRow = this.db
+          .prepare(
+            "SELECT COALESCE(MAX(sequence_order), 0) AS max_ord FROM commercial_deal_milestones WHERE task_id = ?",
+          )
+          .get(params.taskId) as { readonly max_ord: number };
+        const nextStageCode = `M${String(maxOrdRow.max_ord + 1)}`;
+        const remainderMilestoneId =
+          oldUnpaidIdByStageCode.get(nextStageCode) ??
+          Array.from(oldUnpaidIdByStageCode.values())[0] ??
+          `cms_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+        const vocab = this.resolveIndustryTemplateVocabulary(
+          params.industryTemplateKind,
+        );
+        const coSuffix =
+          absorbedCoDelta !== 0 ? "（含已生效范围变更增补单结算额）" : "";
+        this.db
+          .prepare(
+            `INSERT INTO commercial_deal_milestones (
+               milestone_id, task_id, host_actor_id, source_change_order_id, sequence_order,
+               stage_code, title, deliverable_summary, split_pct, amount_minor, currency,
+               planned_week_range, preview_note_md, delivery_status, payment_status,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, '', 'pending', 'unpaid', ?, ?)`,
+          )
+          .run(
+            remainderMilestoneId,
+            params.taskId,
+            params.hostActorId,
+            maxOrdRow.max_ord + 1,
+            nextStageCode,
+            `${nextStageCode} · ${vocab.finalTitleSuffix}`,
+            `重签基准核定剩余尾款与正式${vocab.handoverAssetNounZh}移交${coSuffix}`,
+            remainingToSchedule,
+            targetCurrency,
+            `共 ${String(Math.max(1, params.deliveryWeeks))} 周内终验`,
+            params.nowIso,
+            params.nowIso,
+          );
+        relinkTargetId = remainderMilestoneId;
+      }
+      if (relinkTargetId && linkedEscrowOnUnpaidBase.length > 0) {
+        const relinkStmt = this.db.prepare(
+          "UPDATE commercial_escrow_assets SET milestone_id = ? WHERE asset_id = ?",
+        );
+        for (const esc of linkedEscrowOnUnpaidBase) {
+          relinkStmt.run(relinkTargetId, esc.asset_id);
+        }
+      }
+      return this.listTaskDealMilestonesInternal(params.taskId);
+    }
+    if (existingBaseRows.length > 0) {
+      this.db
+        .prepare(
+          "DELETE FROM commercial_deal_milestones WHERE task_id = ? AND source_change_order_id IS NULL",
+        )
+        .run(params.taskId);
+    }
+
+    const splits =
+      params.paymentSplitsPct.length > 0 ? params.paymentSplitsPct : [50, 30, 20];
+    const amounts = [
+      ...this.computeHamiltonStageSplits(Math.max(0, params.totalMinor), splits),
+    ];
+    if (absorbedCoDelta > 0 && amounts.length > 0) {
+      const lastIdx = amounts.length - 1;
+      amounts[lastIdx] = (amounts[lastIdx] ?? 0) + absorbedCoDelta;
+    } else if (absorbedCoDelta < 0 && amounts.length > 0) {
+      let remDeduct = Math.abs(absorbedCoDelta);
+      for (let idx = amounts.length - 1; idx >= 0 && remDeduct > 0; idx -= 1) {
+        const curAmt = amounts[idx] ?? 0;
+        const take = Math.min(curAmt, remDeduct);
+        amounts[idx] = curAmt - take;
+        remDeduct -= take;
+      }
+    }
+    const weekRanges = this.buildMilestoneWeekRanges(
+      Math.max(1, params.deliveryWeeks),
+      splits.length,
+    );
+    const vocab = this.resolveIndustryTemplateVocabulary(
+      params.industryTemplateKind,
+    );
+    const K = splits.length;
+    const coFinalSuffix =
+      absorbedCoDelta !== 0 ? "（含已生效范围变更增补单结算额）" : "";
+    const insertStmt = this.db.prepare(
+      `INSERT INTO commercial_deal_milestones (
+         milestone_id, task_id, host_actor_id, source_change_order_id, sequence_order,
+         stage_code, title, deliverable_summary, split_pct, amount_minor, currency,
+         planned_week_range, preview_note_md, delivery_status, payment_status,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, '', 'pending', 'unpaid', ?, ?)`,
+    );
+
+    const newIdByStageCode = new Map<string, string>();
+    let lastInsertedBaseId: string | null = null;
+    for (let i = 0; i < K; i += 1) {
+      const stageCode = `M${String(i + 1)}`;
+      const msId =
+        oldUnpaidIdByStageCode.get(stageCode) ??
+        `cms_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      newIdByStageCode.set(stageCode, msId);
+      lastInsertedBaseId = msId;
+      const pct = splits[i] ?? 0;
+      const amt = amounts[i] ?? 0;
+      const wkRange = weekRanges[i] ?? `第 ${String(i + 1)} 阶段`;
+      let title: string;
+      let deliverableSummary: string;
+      if (K === 1) {
+        title = vocab.singleStageTitle;
+        deliverableSummary = `全周期约定范围交付与${vocab.handoverAssetNounZh}移交${coFinalSuffix}`;
+      } else if (i === 0) {
+        title = vocab.m1Title;
+        deliverableSummary = vocab.m1Deliverable;
+      } else if (i === K - 1) {
+        title = `${stageCode} · ${vocab.finalTitleSuffix}`;
+        deliverableSummary = `终验走查确认与正式${vocab.handoverAssetNounZh}移交${coFinalSuffix}`;
+      } else {
+        title = `${stageCode} · ${vocab.midTitleSuffix}`;
+        deliverableSummary = vocab.midDeliverable;
+      }
+      insertStmt.run(
+        msId,
+        params.taskId,
+        params.hostActorId,
+        i + 1,
+        stageCode,
+        title,
+        deliverableSummary,
+        pct,
+        amt,
+        targetCurrency,
+        wkRange,
+        params.nowIso,
+        params.nowIso,
+      );
+    }
+
+    if (linkedEscrowOnUnpaidBase.length > 0 && lastInsertedBaseId) {
+      const relinkStmt = this.db.prepare(
+        "UPDATE commercial_escrow_assets SET milestone_id = ? WHERE asset_id = ?",
+      );
+      for (const esc of linkedEscrowOnUnpaidBase) {
+        const targetId =
+          newIdByStageCode.get(esc.stage_code) ?? lastInsertedBaseId;
+        relinkStmt.run(targetId, esc.asset_id);
+      }
+    }
+
+    return this.listTaskDealMilestonesInternal(params.taskId);
+  }
+
+  private hydrateChangeOrderRow(
+    row: CommercialChangeOrderRow,
+    maskPublicPii: boolean,
+  ): CommercialChangeOrderView {
+    const deltaItems = safeJsonParse<CommercialChangeOrderDeltaItem[]>(
+      row.delta_items_json,
+      [],
+    ).map((it) =>
+      maskPublicPii
+        ? Object.freeze({
+            ...it,
+            title: this.sanitizePublicAcceptanceText(it.title, null),
+            scope_detail: this.sanitizePublicAcceptanceText(
+              it.scope_detail,
+              null,
+            ),
+          })
+        : it,
+    );
+    const signerContact =
+      row.signer_contact !== null
+        ? maskPublicPii
+          ? this.maskPublicSignerContact(row.signer_contact)
+          : row.signer_contact
+        : null;
+    const safeTitle = maskPublicPii
+      ? this.sanitizePublicAcceptanceText(row.title, null)
+      : row.title;
+    const safeSignerName =
+      row.signer_name !== null && maskPublicPii
+        ? this.sanitizePublicAcceptanceText(row.signer_name, null)
+        : row.signer_name;
+    const safeSignerOrg =
+      row.signer_org !== null && maskPublicPii
+        ? this.sanitizePublicAcceptanceText(row.signer_org, null)
+        : row.signer_org;
+    const safeNote =
+      row.note !== null && maskPublicPii
+        ? this.sanitizePublicAcceptanceText(row.note, null)
+        : row.note;
+    return Object.freeze({
+      change_order_id: row.change_order_id,
+      change_order_code: row.change_order_code,
+      task_id: row.task_id,
+      base_locked_revision: row.base_locked_revision,
+      base_locked_receipt_code: row.base_locked_receipt_code,
+      sequence_no: row.sequence_no,
+      reason_kind: row.reason_kind,
+      title: safeTitle,
+      delta_items: Object.freeze(deltaItems),
+      delta_amount_minor: row.delta_amount_minor,
+      currency: row.currency,
+      delta_delivery_weeks: row.delta_delivery_weeks,
+      settlement_policy: row.settlement_policy,
+      content_sha256: row.content_sha256,
+      status: row.status,
+      signer_name: safeSignerName,
+      signer_org: safeSignerOrg,
+      signer_contact: signerContact,
+      note: safeNote,
+      receipt_code: row.receipt_code,
+      signed_at: row.signed_at,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+  }
+
+  private listTaskChangeOrdersInternal(
+    taskId: string,
+    maskPublicPii: boolean,
+  ): readonly CommercialChangeOrderView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM commercial_change_orders
+         WHERE task_id = ?
+         ORDER BY sequence_no ASC, created_at ASC`,
+      )
+      .all(taskId) as unknown as CommercialChangeOrderRow[];
+    return Object.freeze(
+      rows.map((r) => this.hydrateChangeOrderRow(r, maskPublicPii)),
+    );
+  }
+
+  private evaluateEscrowAssetUnlockState(params: {
+    readonly row: CommercialEscrowAssetRow;
+    readonly baseContractLocked: boolean;
+    readonly contractCurrency: string;
+    readonly effectiveContractTotalMinor: number | null;
+    readonly paidVerifiedTotalMinor: number;
+    readonly milestones: readonly CommercialDealMilestoneView[];
+  }): {
+    readonly isUnlocked: boolean;
+    readonly blockerZh: string | null;
+  } {
+    const policy = params.row.unlock_policy;
+    if (policy === "manual_host_release") {
+      return { isUnlocked: true, blockerZh: null };
+    }
+
+    if (!params.baseContractLocked) {
+      return {
+        isUnlocked: false,
+        blockerZh: "主合同尚未完成签批锁单，托管正式资产包暂处于锁定保护状态。",
+      };
+    }
+
+    if (policy === "after_linked_milestone_paid") {
+      const targetMs = params.row.milestone_id
+        ? params.milestones.find((m) => m.milestone_id === params.row.milestone_id)
+        : undefined;
+      if (
+        targetMs &&
+        targetMs.payment_status === "paid_verified" &&
+        targetMs.currency.trim().toUpperCase() === params.contractCurrency
+      ) {
+        return { isUnlocked: true, blockerZh: null };
+      }
+      const label = targetMs ? targetMs.stage_code : "关联里程碑";
+      return {
+        isUnlocked: false,
+        blockerZh: `需在「${label}」款项经主理人到账核销（paid_verified）后自动解锁下载。`,
+      };
+    }
+
+    if (policy === "on_final_acceptance") {
+      if (
+        params.milestones.length > 0 &&
+        params.milestones.every((m) => m.delivery_status === "client_accepted")
+      ) {
+        return { isUnlocked: true, blockerZh: null };
+      }
+      return {
+        isUnlocked: false,
+        blockerZh: "需全部交付里程碑均完成客户终验确认后自动解锁正式资产包。",
+      };
+    }
+
+    // Default & primary policy: `after_100pct_payment`
+    if (
+      params.effectiveContractTotalMinor !== null &&
+      params.effectiveContractTotalMinor > 0 &&
+      params.paidVerifiedTotalMinor >= params.effectiveContractTotalMinor
+    ) {
+      return { isUnlocked: true, blockerZh: null };
+    }
+    return {
+      isUnlocked: false,
+      blockerZh:
+        "托管源码/源文件包受 100% 尾款到账核销保护：客户提交凭证后须经主理人核销全额合同款（含已生效增补单）方可下载。",
+    };
+  }
+
+  private hydrateEscrowAssetRow(
+    row: CommercialEscrowAssetRow,
+    evalCtx: {
+      readonly baseContractLocked: boolean;
+      readonly contractCurrency: string;
+      readonly effectiveContractTotalMinor: number | null;
+      readonly paidVerifiedTotalMinor: number;
+      readonly milestones: readonly CommercialDealMilestoneView[];
+    },
+  ): CommercialEscrowAssetView {
+    const unlockState = this.evaluateEscrowAssetUnlockState({
+      row,
+      ...evalCtx,
+    });
+    const manifest = safeJsonParse<string[]>(row.file_manifest_preview_json, []);
+    return Object.freeze({
+      asset_id: row.asset_id,
+      task_id: row.task_id,
+      milestone_id: row.milestone_id,
+      filename: row.filename,
+      mime_type: row.mime_type,
+      byte_size: row.byte_size,
+      blob_sha256: row.blob_sha256,
+      file_manifest_preview: Object.freeze(manifest),
+      unlock_policy: row.unlock_policy,
+      is_unlocked: unlockState.isUnlocked,
+      unlock_blocker_zh: unlockState.blockerZh,
+      unlocked_at: row.unlocked_at,
+      handover_certificate_code: row.handover_certificate_code,
+      download_count: row.download_count,
+      created_at: row.created_at,
+    });
+  }
+
+  private computeDealRoomBundleForTask(params: {
+    readonly taskId: string;
+    readonly linkId: string | null;
+    readonly maskPublicPii: boolean;
+  }): {
+    readonly baseContractLocked: boolean;
+    readonly contractCurrency: string;
+    readonly maxFreeRevisions: number;
+    readonly revisionsUsedCount: number;
+    readonly effectiveContractTotalMinor: number | null;
+    readonly paidVerifiedTotalMinor: number;
+    readonly changeOrders: readonly CommercialChangeOrderView[];
+    readonly milestones: readonly CommercialDealMilestoneView[];
+    readonly escrowAssets: readonly CommercialEscrowAssetView[];
+  } {
+    this.ensureSignedTaskMilestonesBackfilled(params.taskId);
+    const compRow = this.db
+      .prepare(
+        "SELECT max_free_revisions, quoted_total_minor, quoted_currency, tiers_json FROM task_commercial_compilations WHERE task_id = ?",
+      )
+      .get(params.taskId) as
+      | {
+          readonly max_free_revisions: number;
+          readonly quoted_total_minor: number | null;
+          readonly quoted_currency?: string;
+          readonly tiers_json?: string;
+        }
+      | undefined;
+    const maxFreeRevisions = this.resolveEffectiveMaxFreeRevisionsForTask(
+      params.taskId,
+      compRow,
+    );
+    const revisionsUsedCount = params.linkId
+      ? this.countFreeRevisionsUsedOnLink(params.linkId)
+      : 0;
+
+    const lockedBase = this.getTaskLockedBaseContractInfo(params.taskId);
+    const contractCurrency = (
+      lockedBase?.baseLockedCurrency ||
+      compRow?.quoted_currency ||
+      "CNY"
+    )
+      .trim()
+      .toUpperCase();
+    const changeOrders = this.listTaskChangeOrdersInternal(
+      params.taskId,
+      params.maskPublicPii,
+    );
+    const acceptedCoDeltaMinor = changeOrders
+      .filter(
+        (co) =>
+          co.status === "accepted_locked" &&
+          co.currency.trim().toUpperCase() === contractCurrency,
+      )
+      .reduce((sum, co) => sum + co.delta_amount_minor, 0);
+
+    const baseAnchorMinor = lockedBase
+      ? lockedBase.baseLockedMinor
+      : (compRow?.quoted_total_minor ?? null);
+    const effectiveContractTotalMinor =
+      baseAnchorMinor !== null
+        ? Math.max(0, baseAnchorMinor + acceptedCoDeltaMinor)
+        : null;
+
+    const milestones = this.listTaskDealMilestonesInternal(params.taskId);
+    const paidVerifiedTotalMinor = milestones
+      .filter(
+        (m) =>
+          m.payment_status === "paid_verified" &&
+          m.currency.trim().toUpperCase() === contractCurrency,
+      )
+      .reduce((sum, m) => sum + m.amount_minor, 0);
+
+    const escrowRows = this.db
+      .prepare(
+        `SELECT asset_id, task_id, host_actor_id, milestone_id, filename, mime_type,
+                byte_size, blob_sha256, NULL AS content_text, NULL AS content_base64,
+                file_manifest_preview_json, unlock_policy, unlocked_at,
+                handover_certificate_code, download_count, created_at, updated_at
+         FROM commercial_escrow_assets
+         WHERE task_id = ?
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(params.taskId) as unknown as CommercialEscrowAssetRow[];
+    const evalCtx = {
+      baseContractLocked: lockedBase !== null,
+      contractCurrency,
+      effectiveContractTotalMinor,
+      paidVerifiedTotalMinor,
+      milestones,
+    };
+    const escrowAssets = Object.freeze(
+      escrowRows.map((r) => this.hydrateEscrowAssetRow(r, evalCtx)),
+    );
+
+    return {
+      baseContractLocked: lockedBase !== null,
+      contractCurrency,
+      maxFreeRevisions,
+      revisionsUsedCount,
+      effectiveContractTotalMinor,
+      paidVerifiedTotalMinor,
+      changeOrders,
+      milestones,
+      escrowAssets,
+    };
+  }
+
+  private buildRedactedReferenceDirHint(rawLocalPath: string): string {
+    const trimmed = rawLocalPath.trim().replace(/[\\/]+$/g, "");
+    if (trimmed.length === 0) {
+      return "（仅登记能力别名）";
+    }
+    const normalized = trimmed.replace(/\\/g, "/");
+    const base = path.posix.basename(normalized).trim();
+    if (!base || base === "." || base === "..") {
+      return ".../workspace";
+    }
+    return `.../${sliceByCodePoints(base, 48)}`;
+  }
+
+  private sanitizeReferenceAssetLabel(
+    raw: string,
+    maxCodePoints: number,
+  ): string {
+    const scrubbed = this.sanitizePublicAcceptanceText(raw, null)
+      .replace(/\[local-path\]|\[workspace\]|\[redacted-workspace-meta\]/g, "")
+      .replace(
+        /(?:^|[\s(（【])\/[^\s"'`<>|)，。；、）)】/]+(?:\/[^\s"'`<>|)，。；、）)】]+)+/gu,
+        " ",
+      )
+      .replace(/\(\s*\)|（\s*）|\[\s*\]|【\s*】/gu, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return sliceByCodePoints(scrubbed, maxCodePoints);
+  }
+
+  private hydrateHostReferenceAssetRow(
+    row: CommercialReferenceAssetRow,
+  ): HostReferenceAssetSummary {
+    const safeAlias =
+      this.sanitizeReferenceAssetLabel(row.alias, 80) || "历史交付参考资产";
+    const safeTags = safeJsonParse<string[]>(row.stack_tags_json, [])
+      .map((t) => this.sanitizeReferenceAssetLabel(String(t ?? ""), 32))
+      .filter((t) => t.length > 0);
+    const rawHint = (row.local_dir_hint ?? "").trim();
+    const safeHint =
+      rawHint.length > 0 &&
+      (rawHint === "（仅登记能力别名）" || /^\.\.\.\/[^/\\]+$/u.test(rawHint))
+        ? rawHint
+        : this.buildRedactedReferenceDirHint(row.local_path || rawHint);
+    return Object.freeze({
+      asset_id: row.asset_id,
+      alias: safeAlias,
+      local_dir_hint: safeHint,
+      stack_tags: Object.freeze(safeTags),
+      enabled: row.enabled === 1,
+      updated_at: row.updated_at,
+    });
+  }
+
+  listHostReferenceAssets(
+    ownerActorId: string,
+  ): readonly HostReferenceAssetSummary[] {
+    this.requireActorRowById(ownerActorId);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM commercial_reference_assets
+         WHERE owner_actor_id = ?
+         ORDER BY updated_at DESC, rowid DESC`,
+      )
+      .all(ownerActorId) as unknown as CommercialReferenceAssetRow[];
+    return Object.freeze(
+      rows.map((r) => this.hydrateHostReferenceAssetRow(r)),
+    );
+  }
+
+  upsertHostReferenceAsset(
+    ownerActorId: string,
+    input: UpsertHostReferenceAssetInput,
+  ): {
+    readonly asset: HostReferenceAssetSummary;
+    readonly assets: readonly HostReferenceAssetSummary[];
+  } {
+    const owner = this.requireActorRowById(ownerActorId);
+    if (owner.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human hosts can register commercial reference assets.",
+      );
+    }
+    const alias = this.sanitizeReferenceAssetLabel(input.alias ?? "", 80);
+    if (alias.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Reference asset requires a non-empty descriptive "alias" (raw local filesystem paths are not allowed in alias).',
+      );
+    }
+    const rawLocalPath = (input.local_path ?? "").trim();
+    if (rawLocalPath.length > 512) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        '"local_path" must be at most 512 characters.',
+      );
+    }
+    if (
+      rawLocalPath.length > 0 &&
+      /(?:^|[\\/])\.(?:ssh|aws|gnupg|kube|env)(?:$|[\\/])|^\/(?:etc|root|proc|sys)(?:$|[\\/])|(?:id_rsa|id_ed25519|credentials\.json)/i.test(
+        rawLocalPath,
+      )
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "禁止将系统密钥或敏感配置目录登记为参考资产目录。",
+      );
+    }
+    const stackTags = Array.isArray(input.stack_tags)
+      ? input.stack_tags
+          .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          .slice(0, 12)
+          .map((t) => this.sanitizeReferenceAssetLabel(t, 32))
+          .filter((t) => t.length > 0)
+      : undefined;
+
+    return this.runInTransaction(() => {
+      const nowIso = new Date().toISOString();
+      const requestedId = (input.asset_id ?? "").trim();
+      let existing: CommercialReferenceAssetRow | undefined;
+      if (requestedId.length > 0) {
+        existing = this.db
+          .prepare(
+            "SELECT * FROM commercial_reference_assets WHERE asset_id = ?",
+          )
+          .get(requestedId) as CommercialReferenceAssetRow | undefined;
+        if (existing && existing.owner_actor_id !== ownerActorId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "无权修改他人的历史参考资产目录。",
+          );
+        }
+      }
+
+      let assetId: string;
+      if (existing) {
+        assetId = existing.asset_id;
+        const nextLocalPath =
+          input.local_path !== undefined ? rawLocalPath : existing.local_path;
+        const nextDirHint = this.buildRedactedReferenceDirHint(nextLocalPath);
+        const nextTags =
+          stackTags !== undefined
+            ? stackTags
+            : safeJsonParse<string[]>(existing.stack_tags_json, []);
+        const nextEnabled =
+          input.enabled !== undefined
+            ? input.enabled
+              ? 1
+              : 0
+            : existing.enabled;
+        this.db
+          .prepare(
+            `UPDATE commercial_reference_assets
+             SET alias = ?, local_path = ?, local_dir_hint = ?,
+                 stack_tags_json = ?, enabled = ?, updated_at = ?
+             WHERE asset_id = ?`,
+          )
+          .run(
+            alias,
+            nextLocalPath,
+            nextDirHint,
+            JSON.stringify(nextTags),
+            nextEnabled,
+            nowIso,
+            assetId,
+          );
+      } else {
+        const countRow = this.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM commercial_reference_assets WHERE owner_actor_id = ?",
+          )
+          .get(ownerActorId) as { readonly cnt: number };
+        if (countRow.cnt >= 24) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "每位主理人最多可登记 24 个历史交付参考资产目录。",
+          );
+        }
+        assetId =
+          requestedId.length > 0
+            ? requestedId
+            : `cra_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+        const dirHint = this.buildRedactedReferenceDirHint(rawLocalPath);
+        this.db
+          .prepare(
+            `INSERT INTO commercial_reference_assets (
+               asset_id, owner_actor_id, alias, local_path, local_dir_hint,
+               stack_tags_json, enabled, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            assetId,
+            ownerActorId,
+            alias,
+            rawLocalPath,
+            dirHint,
+            JSON.stringify(stackTags ?? []),
+            input.enabled === false ? 0 : 1,
+            nowIso,
+            nowIso,
+          );
+      }
+
+      const saved = this.db
+        .prepare("SELECT * FROM commercial_reference_assets WHERE asset_id = ?")
+        .get(assetId) as unknown as CommercialReferenceAssetRow;
+      return Object.freeze({
+        asset: this.hydrateHostReferenceAssetRow(saved),
+        assets: this.listHostReferenceAssets(ownerActorId),
+      });
+    });
+  }
+
+  deleteHostReferenceAsset(
+    ownerActorId: string,
+    assetId: string,
+  ): {
+    readonly deleted: boolean;
+    readonly assets: readonly HostReferenceAssetSummary[];
+  } {
+    this.requireActorRowById(ownerActorId);
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare("SELECT * FROM commercial_reference_assets WHERE asset_id = ?")
+        .get(assetId.trim()) as CommercialReferenceAssetRow | undefined;
+      if (!existing) {
+        return Object.freeze({
+          deleted: false,
+          assets: this.listHostReferenceAssets(ownerActorId),
+        });
+      }
+      if (existing.owner_actor_id !== ownerActorId) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+          403,
+          "无权删除他人的历史参考资产目录。",
+        );
+      }
+      this.db
+        .prepare("DELETE FROM commercial_reference_assets WHERE asset_id = ?")
+        .run(existing.asset_id);
+      return Object.freeze({
+        deleted: true,
+        assets: this.listHostReferenceAssets(ownerActorId),
+      });
+    });
+  }
+
+  private enqueueCommercialWbsProbeJobInternal(params: {
+    readonly taskId: string;
+    readonly threadId: string | null;
+    readonly hostActorId: string;
+    readonly botActorId: string;
+    readonly botHandle: string;
+    readonly oarRuntimeFamily: OarRuntimeFamily;
+    readonly targetDeviceId: string;
+    readonly industryTemplateKind: IndustryTemplateKind;
+    readonly clientName: string;
+    readonly applicantSummary: string;
+    readonly deliveryWeeks: number;
+    readonly quotedCurrency: string;
+    readonly referenceAssetIds?: readonly string[];
+  }): RunnerBotJobView {
+    const allAssetRows = this.db
+      .prepare(
+        `SELECT * FROM commercial_reference_assets
+         WHERE owner_actor_id = ? AND enabled = 1
+         ORDER BY updated_at DESC LIMIT 12`,
+      )
+      .all(params.hostActorId) as unknown as CommercialReferenceAssetRow[];
+    const filterSet =
+      Array.isArray(params.referenceAssetIds) &&
+      params.referenceAssetIds.length > 0
+        ? new Set(params.referenceAssetIds.map((s) => s.trim()))
+        : null;
+    const selectedAssets = filterSet
+      ? allAssetRows.filter((r) => filterSet.has(r.asset_id))
+      : allAssetRows.slice(0, 6);
+
+    const wbsPayload = {
+      schema: "botcamp.commercial_wbs_probe_request.v1",
+      task_id: params.taskId,
+      industry_template_kind: params.industryTemplateKind,
+      client_name: params.clientName,
+      inquiry_summary: params.applicantSummary,
+      target_delivery_weeks: params.deliveryWeeks,
+      quoted_currency: params.quotedCurrency,
+      reference_assets: selectedAssets.map((a) => ({
+        asset_id: a.asset_id,
+        alias: a.alias,
+        local_path: a.local_path,
+        stack_tags: safeJsonParse<string[]>(a.stack_tags_json, []),
+      })),
+    };
+
+    const probePrompt = [
+      "你是本机只读商业方案 WBS 探针引擎（严禁修改任何工作区文件）。",
+      `行业交付模板：${params.industryTemplateKind}`,
+      `客户需求摘要：${params.applicantSummary}`,
+      ...(selectedAssets.length > 0
+        ? [
+            `可复用历史参考资产别名：${selectedAssets.map((a) => `${a.alias} (${safeJsonParse<string[]>(a.stack_tags_json, []).join("/") || "通用"})`).join("、")}`,
+          ]
+        : []),
+      '请只输出一个符合 `{"schema":"botcamp.commercial_wbs_ir.v1",...}` 契约的 JSON 对象（包含 architecture_diagnosis、wbs_modules、technical_risks_and_boundaries、recommended_delivery_weeks 与仅主理人可见的 host_only_pricing_intel）；严禁在对外字段中暴露本机绝对路径或底价红线。',
+    ].join("\n");
+
+    return this.enqueueRunnerBotJob({
+      jobKind: "commercial_wbs_probe",
+      taskId: params.taskId,
+      threadId: params.threadId,
+      botMessageId: null,
+      botActorId: params.botActorId,
+      botHandle: params.botHandle,
+      oarRuntimeFamily: params.oarRuntimeFamily,
+      permissionProfile: "read_only_probe",
+      prompt: probePrompt,
+      wbsProbePayloadJson: JSON.stringify(wbsPayload),
+      ownerActorId: params.hostActorId,
+      targetDeviceId: params.targetDeviceId,
+    });
+  }
+
+  triggerTaskWbsProbe(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+    readonly referenceAssetIds?: readonly string[];
+    readonly readyLocalOarFamily?: OarRuntimeFamily | null;
+  }): {
+    readonly queued: boolean;
+    readonly job_id: string | null;
+    readonly wbs_probe_status: WbsProbeStatus;
+    readonly compilation: TaskCommercialCompilationView | null;
+  } {
+    const { task, hostActorId } = this.assertWorkspaceTaskClientAcceptanceOwner(
+      params.taskId,
+      params.actorId,
+    );
+    return this.runInTransaction(() => {
+      const compRow = this.db
+        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
+        .get(params.taskId) as TaskCommercialCompilationRow | undefined;
+      const nowIso = new Date().toISOString();
+
+      const pairedDevice = this.db
+        .prepare(
+          `SELECT device_id FROM platform_paired_device_credentials
+           WHERE owner_actor_id = ? AND revoked_at IS NULL
+           ORDER BY created_at DESC LIMIT 1`,
+        )
+        .get(hostActorId) as { readonly device_id: string } | undefined;
+
+      const localBot = pairedDevice
+        ? params.readyLocalOarFamily
+          ? (this.db
+              .prepare(
+                `SELECT * FROM platform_actors
+                 WHERE kind = 'bot' AND bot_engine = 'local_oar'
+                   AND oar_runtime_family = ? AND owner_actor_id = ?
+                 ORDER BY created_at ASC LIMIT 1`,
+              )
+              .get(params.readyLocalOarFamily, hostActorId) as
+              | ActorRow
+              | undefined)
+          : (this.db
+              .prepare(
+                `SELECT * FROM platform_actors
+                 WHERE kind = 'bot' AND bot_engine = 'local_oar'
+                   AND owner_actor_id = ?
+                 ORDER BY created_at ASC LIMIT 1`,
+              )
+              .get(hostActorId) as ActorRow | undefined)
+        : undefined;
+
+      if (!pairedDevice || !localBot || !localBot.oar_runtime_family) {
+        if (compRow) {
+          const fallbackStatus: WbsProbeStatus = compRow.domain_ir_json
+            ? "enriched"
+            : "fallback_baseline";
+          this.db
+            .prepare(
+              "UPDATE task_commercial_compilations SET wbs_probe_status = ?, updated_at = ? WHERE task_id = ?",
+            )
+            .run(fallbackStatus, nowIso, params.taskId);
+        }
+        return Object.freeze({
+          queued: false,
+          job_id: null,
+          wbs_probe_status: compRow?.domain_ir_json
+            ? ("enriched" as const)
+            : ("fallback_baseline" as const),
+          compilation: this.getTaskCommercialCompilation({
+            taskId: params.taskId,
+            actorId: params.actorId,
+          }),
+        });
+      }
+
+      // Cancel any prior unclaimed queued `commercial_wbs_probe` on the same task
+      this.db
+        .prepare(
+          `UPDATE runner_bot_jobs
+           SET status = 'stopped', terminal_action = 'stopped', updated_at = ?
+           WHERE task_id = ? AND job_kind = 'commercial_wbs_probe' AND status = 'queued'`,
+        )
+        .run(nowIso, params.taskId);
+
+      const job = this.enqueueCommercialWbsProbeJobInternal({
+        taskId: params.taskId,
+        threadId: task.thread_id,
+        hostActorId,
+        botActorId: localBot.actor_id,
+        botHandle: localBot.handle,
+        oarRuntimeFamily: localBot.oar_runtime_family,
+        targetDeviceId: pairedDevice.device_id,
+        industryTemplateKind: this.normalizeIndustryTemplateKind(
+          compRow?.industry_template_kind,
+          "software_ai",
+        ),
+        clientName: compRow?.client_name || "目标合作客户",
+        applicantSummary: compRow?.applicant_summary || task.goal.slice(0, 240),
+        deliveryWeeks: compRow?.delivery_weeks ?? 4,
+        quotedCurrency: compRow?.quoted_currency ?? "CNY",
+        ...(params.referenceAssetIds !== undefined
+          ? { referenceAssetIds: params.referenceAssetIds }
+          : {}),
+      });
+
+      if (compRow) {
+        this.db
+          .prepare(
+            "UPDATE task_commercial_compilations SET wbs_probe_status = 'probing', updated_at = ? WHERE task_id = ?",
+          )
+          .run(nowIso, params.taskId);
+      }
+
+      return Object.freeze({
+        queued: true,
+        job_id: job.job_id,
+        wbs_probe_status: "probing" as const,
+        compilation: this.getTaskCommercialCompilation({
+          taskId: params.taskId,
+          actorId: params.actorId,
+        }),
+      });
+    });
+  }
+
+  private extractDomainIrCandidateFromRunnerOutput(params: {
+    readonly wbsProbeReceipt?: unknown;
+    readonly artifacts: readonly WorkspaceArtifactInput[];
+    readonly assistantText: string;
+  }): CommercialProposalDomainIR | null {
+    if (params.wbsProbeReceipt !== undefined && params.wbsProbeReceipt !== null) {
+      const fromReceipt = this.sanitizeCommercialProposalDomainIR(
+        typeof params.wbsProbeReceipt === "string"
+          ? safeJsonParse<unknown>(params.wbsProbeReceipt, null)
+          : params.wbsProbeReceipt,
+      );
+      if (fromReceipt) return fromReceipt;
+    }
+
+    for (const art of params.artifacts) {
+      if (
+        typeof art.content === "string" &&
+        art.content.includes("botcamp.commercial_wbs_ir.v1")
+      ) {
+        const parsed = safeJsonParse<unknown>(art.content.trim(), null);
+        const sanitized = this.sanitizeCommercialProposalDomainIR(parsed);
+        if (sanitized) return sanitized;
+      }
+    }
+
+    const text = (params.assistantText ?? "").trim();
+    if (text.includes("botcamp.commercial_wbs_ir.v1")) {
+      const direct = safeJsonParse<unknown>(text, null);
+      const fromDirect = this.sanitizeCommercialProposalDomainIR(direct);
+      if (fromDirect) return fromDirect;
+
+      const fencedMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+      if (fencedMatch?.[1]) {
+        const fromFenced = this.sanitizeCommercialProposalDomainIR(
+          safeJsonParse<unknown>(fencedMatch[1].trim(), null),
+        );
+        if (fromFenced) return fromFenced;
+      }
+
+      const firstBrace = text.indexOf("{");
+      const lastBrace = text.lastIndexOf("}");
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        const fromSlice = this.sanitizeCommercialProposalDomainIR(
+          safeJsonParse<unknown>(text.slice(firstBrace, lastBrace + 1), null),
+        );
+        if (fromSlice) return fromSlice;
+      }
+    }
+
+    return null;
+  }
+
+  private completeCommercialWbsProbeJob(params: {
+    readonly job: RunnerBotJobView;
+    readonly assistantText: string;
+    readonly artifacts: readonly WorkspaceArtifactInput[];
+    readonly wbsProbeReceipt?: unknown;
+    readonly nowIso: string;
+  }): {
+    readonly task: WorkspaceTaskView | null;
+    readonly refreshedTaskMessage: PlatformMessageView | null;
+    readonly assistantText: string;
+  } {
+    const taskId = params.job.task_id;
+    if (!taskId) {
+      return {
+        task: null,
+        refreshedTaskMessage: null,
+        assistantText: "已完成商业 WBS 只读探针。",
+      };
+    }
+
+    const compRow = this.db
+      .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
+      .get(taskId) as TaskCommercialCompilationRow | undefined;
+    const domainIr = this.extractDomainIrCandidateFromRunnerOutput({
+      wbsProbeReceipt: params.wbsProbeReceipt,
+      artifacts: params.artifacts,
+      assistantText: params.assistantText,
+    });
+
+    if (!domainIr || !compRow) {
+      if (compRow) {
+        this.db
+          .prepare(
+            "UPDATE task_commercial_compilations SET wbs_probe_status = 'fallback_baseline', updated_at = ? WHERE task_id = ?",
+          )
+          .run(params.nowIso, taskId);
+      }
+      return {
+        task: this.getWorkspaceTaskOrNull(taskId),
+        refreshedTaskMessage: this.findLatestBotMessageForTask(taskId),
+        assistantText:
+          "本机 WBS 探针未返回结构化 IR，已保留确定性基准方案（fallback_baseline）。",
+      };
+    }
+
+    // If client already locked the base contract while the probe was running, persist host-only intel
+    // WITHOUT bumping revision or invalidating the client's locked acceptance!
+    const lockedBase = this.getTaskLockedBaseContractInfo(taskId);
+    if (lockedBase !== null) {
+      const prevInternal = compRow.internal_assessment_json
+        ? safeJsonParse<Record<string, unknown>>(
+            compRow.internal_assessment_json,
+            {},
+          )
+        : {};
+      const mergedInternal = {
+        ...prevInternal,
+        host_only_pricing_intel: domainIr.host_only_pricing_intel ?? null,
+      };
+      this.db
+        .prepare(
+          `UPDATE task_commercial_compilations
+           SET domain_ir_json = ?,
+               internal_assessment_json = ?,
+               wbs_probe_status = 'enriched',
+               updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(
+          JSON.stringify(domainIr),
+          JSON.stringify(mergedInternal),
+          params.nowIso,
+          taskId,
+        );
+      return {
+        task: this.getWorkspaceTaskOrNull(taskId),
+        refreshedTaskMessage: this.findLatestBotMessageForTask(taskId),
+        assistantText:
+          "客户已签批锁定主合同，WBS 探针人天与复用评估已存入主理人内部视角（未覆盖已锁主合同）。",
+      };
+    }
+
+    // Losslessly compile next revision fusing the sanitized WBS modules + technical boundaries!
+    const taskRow = this.db
+      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+      .get(taskId) as WorkspaceTaskRow | undefined;
+    const host = this.getActorRowById(compRow.host_actor_id);
+    if (!taskRow || !host) {
+      return {
+        task: this.getWorkspaceTaskOrNull(taskId),
+        refreshedTaskMessage: null,
+        assistantText: "WBS 探针完成。",
+      };
+    }
+
+    const currentTask = this.hydrateWorkspaceTaskRow(taskRow);
+    const nextRevision = currentTask.revision + 1;
+    const qaHighlights = safeJsonParse<string[]>(compRow.qa_highlights_json, []);
+    const savedScorecard = safeJsonParse<Partial<LeadQualificationScorecard>>(
+      compRow.scorecard_snapshot_json,
+      {},
+    );
+    const scorecard: LeadQualificationScorecard =
+      Array.isArray(savedScorecard.criteria) &&
+      savedScorecard.criteria.length === 6
+        ? (savedScorecard as LeadQualificationScorecard)
+        : buildLeadQualificationScorecard({
+            criteriaSummary: compRow.public_scope_summary,
+            questionsToAsk: "",
+            rejectRules: "",
+            conversationText: compRow.applicant_summary,
+            evalStatus: "matched",
+            matchScore: null,
+            qaHighlights,
+            reasonSummary: "",
+          });
+    const savedInternal = compRow.internal_assessment_json
+      ? safeJsonParse<{ readonly owner_private_note?: string }>(
+          compRow.internal_assessment_json,
+          {},
+        )
+      : {};
+    const savedDisabledIds = safeJsonParse<string[]>(
+      compRow.disabled_rule_ids_json,
+      [],
+    );
+    const savedSplitsOverride = compRow.payment_splits_override_json
+      ? safeJsonParse<number[] | null>(compRow.payment_splits_override_json, null)
+      : null;
+    const savedTiers = safeJsonParse<CommercialProposalTierOption[]>(
+      compRow.tiers_json,
+      [],
+    );
+    const savedAddons = safeJsonParse<CommercialProposalAddonOption[]>(
+      compRow.addons_json,
+      [],
+    );
+    const savedNarrative = safeJsonParse<string[]>(
+      compRow.narrative_blocks_json,
+      [],
+    );
+
+    const compiled = this.compileCommercialProposal({
+      taskId,
+      revision: nextRevision,
+      host,
+      clientName: compRow.client_name || "目标合作客户",
+      contactLine: compRow.contact_line || "待客户确认直联方式",
+      applicantSummary: compRow.applicant_summary,
+      publicScopeSummary: compRow.public_scope_summary,
+      publicQuestionsToAsk: compRow.public_questions_to_ask ?? "",
+      qaHighlights,
+      scorecard,
+      ownerPrivateNote: savedInternal.owner_private_note ?? "",
+      deliverableKind: compRow.deliverable_kind,
+      industryTemplateKind: this.normalizeIndustryTemplateKind(
+        compRow.industry_template_kind,
+        "software_ai",
+      ),
+      pricingMode: this.normalizeCommercialPricingMode(
+        compRow.pricing_mode,
+        "single",
+      ),
+      ...(savedTiers.length > 0 ? { tiersOverride: savedTiers } : {}),
+      ...(savedAddons.length > 0 ? { addonsOverride: savedAddons } : {}),
+      defaultTierIdOverride: compRow.default_tier_id ?? null,
+      domainIr,
+      narrativeBlocks: savedNarrative,
+      wbsProbeStatus: "enriched",
+      identifiedBudget:
+        compRow.quoted_total_minor !== null
+          ? {
+              currency: compRow.quoted_currency,
+              amount_minor: compRow.quoted_total_minor,
+            }
+          : null,
+      quotedTotalMinorOverride: compRow.quoted_total_minor,
+      quotedCurrencyOverride: compRow.quoted_currency,
+      deliveryWeeksOverride:
+        domainIr.recommended_delivery_weeks || compRow.delivery_weeks,
+      disabledRuleIds: savedDisabledIds,
+      ...(Array.isArray(savedSplitsOverride) && savedSplitsOverride.length > 0
+        ? { paymentSplitsPctOverride: savedSplitsOverride }
+        : {}),
+    });
+
+    const currentMeta = safeJsonParse<StoredDeliverableMeta>(
+      taskRow.deliverable_meta_json,
+      {},
+    );
+    let nextHistory =
+      currentMeta.revision_history ?? currentTask.revision_history ?? [];
+    if (
+      currentTask.artifacts.length > 0 &&
+      !nextHistory.some((h) => h.revision === currentTask.revision)
+    ) {
+      nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+        revision: currentTask.revision,
+        summary: currentTask.summary,
+        artifacts: currentTask.artifacts,
+        variant_candidates: [...(currentTask.variant_candidates ?? [])],
+        selected_variant_id: currentTask.selected_variant_id ?? null,
+        updated_at: currentTask.updated_at,
+      });
+    }
+
+    const prevArt = currentTask.artifacts[0] ?? null;
+    const diff = buildSimpleUnifiedDiff(
+      compiled.artifactFilename,
+      prevArt?.content ?? "",
+      compiled.markdown,
+      { isAdded: prevArt === null },
+    );
+    const artId = `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const unifiedDiff = diff && diff.trim().length > 0 ? diff : null;
+    const baseSha = prevArt ? sha256HexUtf8(prevArt.content) : null;
+    const nextSha = sha256HexUtf8(compiled.markdown);
+    const enrichSummary = `本机 CLI 只读探针已完成 ${String(domainIr.wbs_modules.length)} 个 WBS 模块与风险边界拆解，并无损融合至《${compiled.artifactFilename}》（v${String(nextRevision)}）。`;
+
+    this.db
+      .prepare(
+        `INSERT INTO workspace_artifacts (
+           artifact_id, task_id, revision, filename, language, content, unified_diff,
+           summary, change_kind, base_sha256, next_sha256, base_content, created_at
+         ) VALUES (?, ?, ?, ?, 'markdown', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        artId,
+        taskId,
+        nextRevision,
+        compiled.artifactFilename,
+        compiled.markdown,
+        unifiedDiff,
+        enrichSummary,
+        prevArt ? "modified" : "added",
+        baseSha,
+        nextSha,
+        prevArt?.content ?? null,
+        params.nowIso,
+      );
+
+    const newArtView: WorkspaceArtifactView = Object.freeze({
+      artifact_id: artId,
+      task_id: taskId,
+      revision: nextRevision,
+      filename: compiled.artifactFilename,
+      language: "markdown",
+      content: compiled.markdown,
+      unified_diff: unifiedDiff,
+      summary: enrichSummary,
+      change_kind: prevArt ? "modified" : "added",
+      base_sha256: baseSha,
+      next_sha256: nextSha,
+      base_content: prevArt?.content ?? null,
+      created_at: params.nowIso,
+    });
+    nextHistory = this.upsertRevisionHistorySnapshot(nextHistory, {
+      revision: nextRevision,
+      summary: enrichSummary,
+      artifacts: Object.freeze([newArtView]),
+      variant_candidates: [],
+      selected_variant_id: null,
+      updated_at: params.nowIso,
+    });
+    const nextMeta: StoredDeliverableMeta = {
+      ...currentMeta,
+      pending_confirmations: [...compiled.pendingConfirmations.slice(0, 4)],
+      revision_history: nextHistory,
+    };
+    const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(taskRow.logs_json, []);
+    const nextLogs: WorkspaceTaskLogEntry[] = [
+      ...logs,
+      { timestamp: params.nowIso, level: "success", message: enrichSummary },
+    ];
+
+    this.db
+      .prepare(
+        `UPDATE workspace_tasks
+         SET title = ?, revision = ?, status = 'delivered', status_label_zh = ?,
+             summary = ?, previous_artifacts_json = ?, deliverable_meta_json = ?,
+             logs_json = ?, updated_at = ?
+         WHERE task_id = ?`,
+      )
+      .run(
+        compiled.docTitle,
+        nextRevision,
+        WORKSPACE_TASK_STATUS_LABELS.delivered,
+        enrichSummary,
+        JSON.stringify(currentTask.artifacts),
+        JSON.stringify(nextMeta),
+        JSON.stringify(nextLogs),
+        params.nowIso,
+        taskId,
+      );
+
+    this.persistTaskCommercialCompilation({
+      revision: nextRevision,
+      compilation: compiled.compilation,
+      hostActorId: host.actor_id,
+      sourceScreeningSessionId: compRow.source_screening_session_id,
+      sourceIntakeSessionId: compRow.source_intake_session_id,
+      clientName: compRow.client_name,
+      contactLine: compRow.contact_line,
+      applicantSummary: compRow.applicant_summary,
+      publicScopeSummary: compRow.public_scope_summary,
+      publicQuestionsToAsk: compRow.public_questions_to_ask ?? "",
+      qaHighlights,
+      scorecard,
+      disabledRuleIds: savedDisabledIds,
+      paymentSplitsOverride:
+        Array.isArray(savedSplitsOverride) && savedSplitsOverride.length > 0
+          ? savedSplitsOverride
+          : null,
+      isSample: (compRow.is_sample ?? 0) === 1,
+      firstMilestoneSummary: compiled.firstMilestoneSummary,
+      kickoffNextStepNote: compiled.kickoffNextStepNote,
+      nowIso: params.nowIso,
+    });
+
+    const latestBotMsgRow = this.db
+      .prepare(
+        `SELECT * FROM im_messages
+         WHERE task_id = ?
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+      .get(taskId) as MessageRow | undefined;
+    if (latestBotMsgRow) {
+      const refreshedAttachments: PlatformMessageAttachment[] = [
+        Object.freeze({
+          kind: "doc" as const,
+          title: compiled.artifactFilename,
+          filename: compiled.artifactFilename,
+          language: "markdown",
+          content: compiled.markdown,
+        }),
+      ];
+      this.db
+        .prepare(
+          "UPDATE im_messages SET attachments_json = ?, updated_at = ? WHERE message_id = ?",
+        )
+        .run(
+          JSON.stringify(refreshedAttachments),
+          params.nowIso,
+          latestBotMsgRow.message_id,
+        );
+    }
+
+    return {
+      task: this.getWorkspaceTask(taskId),
+      refreshedTaskMessage: this.findLatestBotMessageForTask(taskId),
+      assistantText: enrichSummary,
+    };
+  }
+
+  createTaskChangeOrder(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+    readonly input: CreateCommercialChangeOrderInput;
+  }): {
+    readonly change_order: CommercialChangeOrderView;
+    readonly acceptance: OwnerTaskClientAcceptanceView | null;
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+    readonly task: WorkspaceTaskView;
+  } {
+    const { task, hostActorId } = this.assertWorkspaceTaskClientAcceptanceOwner(
+      params.taskId,
+      params.actorId,
+    );
+    const host = this.requireActorRowById(hostActorId);
+    const title = sliceByCodePoints(
+      this.sanitizePublicAcceptanceText(params.input.title ?? "", null).trim(),
+      140,
+    );
+    if (title.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Change Order requires a non-empty "title".',
+      );
+    }
+
+    const reasonKind: CommercialChangeOrderReasonKind =
+      params.input.reason_kind === "exceeded_free_revisions" ||
+      params.input.reason_kind === "schedule_expedite" ||
+      params.input.reason_kind === "spec_reduction"
+        ? params.input.reason_kind
+        : "scope_addition";
+
+    const settlementPolicy: CommercialChangeOrderSettlementPolicy =
+      params.input.settlement_policy === "split_50_50" ||
+      params.input.settlement_policy === "append_to_final_milestone"
+        ? params.input.settlement_policy
+        : "upfront_100pct";
+
+    return this.runInTransaction(() => {
+      const lockedBase = this.getTaskLockedBaseContractInfo(params.taskId);
+      if (!lockedBase) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          409,
+          "主合同尚未完成客户签批锁定；请先完成主合同基准签批后，再发起《范围变更增补单（Change Order Δ）》。",
+        );
+      }
+
+      const deltaItems: CommercialChangeOrderDeltaItem[] = [];
+      if (
+        Array.isArray(params.input.delta_items) &&
+        params.input.delta_items.length > 0
+      ) {
+        for (
+          let i = 0;
+          i < params.input.delta_items.length && deltaItems.length < 16;
+          i += 1
+        ) {
+          const item = params.input.delta_items[i];
+          if (!item || typeof item !== "object") continue;
+          const itemTitle = sliceByCodePoints(
+            this.sanitizePublicAcceptanceText(item.title ?? "", null).trim(),
+            100,
+          );
+          if (!itemTitle) continue;
+          if (
+            typeof item.amount_minor !== "number" ||
+            !Number.isSafeInteger(item.amount_minor)
+          ) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.VALIDATION_FAILED,
+              400,
+              `增补条目「${itemTitle}」的 amount_minor 必须为安全整数（单位：分/cent）。`,
+            );
+          }
+          const deltaWeeks =
+            typeof item.delta_weeks === "number" &&
+            Number.isFinite(item.delta_weeks)
+              ? Math.max(-52, Math.min(52, Math.round(item.delta_weeks)))
+              : 0;
+          deltaItems.push(
+            Object.freeze({
+              item_id: `coi_${String(deltaItems.length + 1)}`,
+              title: itemTitle,
+              scope_detail: sliceByCodePoints(
+                this.sanitizePublicAcceptanceText(
+                  item.scope_detail ?? "",
+                  null,
+                ).trim(),
+                240,
+              ),
+              amount_minor: item.amount_minor,
+              delta_weeks: deltaWeeks,
+            }),
+          );
+        }
+      }
+
+      const computedItemsSum =
+        deltaItems.length > 0
+          ? deltaItems.reduce((sum, it) => sum + it.amount_minor, 0)
+          : null;
+      if (
+        computedItemsSum !== null &&
+        !Number.isSafeInteger(computedItemsSum)
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "增补明细条目（delta_items）金额总和超出安全整数范围。",
+        );
+      }
+      if (
+        params.input.delta_amount_minor !== undefined &&
+        (typeof params.input.delta_amount_minor !== "number" ||
+          !Number.isSafeInteger(params.input.delta_amount_minor))
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "增补单金额（delta_amount_minor）必须为非零安全整数（单位：分/cent）。",
+        );
+      }
+      if (
+        computedItemsSum !== null &&
+        params.input.delta_amount_minor !== undefined &&
+        params.input.delta_amount_minor !== computedItemsSum
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `增补单总金额（delta_amount_minor=${String(params.input.delta_amount_minor)}）必须与增补明细条目（delta_items）金额总和（${String(computedItemsSum)}）严格一致。`,
+        );
+      }
+      const rawDeltaMinor =
+        params.input.delta_amount_minor !== undefined
+          ? params.input.delta_amount_minor
+          : computedItemsSum;
+      if (
+        typeof rawDeltaMinor !== "number" ||
+        !Number.isSafeInteger(rawDeltaMinor) ||
+        rawDeltaMinor === 0
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "增补单金额（delta_amount_minor）必须为非零安全整数（单位：分/cent）。",
+        );
+      }
+      const deltaAmountMinor = rawDeltaMinor;
+      if (reasonKind !== "spec_reduction" && deltaAmountMinor < 0) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          '仅「规格核减（reason_kind = "spec_reduction"）」允许填写负数增补金额。',
+        );
+      }
+
+      const baseLockedCurrency = lockedBase.baseLockedCurrency.toUpperCase();
+      if (
+        params.input.currency !== undefined &&
+        params.input.currency.trim().length > 0 &&
+        params.input.currency.trim().toUpperCase() !== baseLockedCurrency
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `范围变更增补单币种（"${params.input.currency.trim().toUpperCase()}"）必须与已锁定主合同结算币种（"${baseLockedCurrency}"）严格一致。`,
+        );
+      }
+      const currency = baseLockedCurrency;
+
+      const bundleBefore = this.computeDealRoomBundleForTask({
+        taskId: params.taskId,
+        linkId: null,
+        maskPublicPii: false,
+      });
+      if (
+        bundleBefore.effectiveContractTotalMinor !== null &&
+        !Number.isSafeInteger(
+          bundleBefore.effectiveContractTotalMinor + deltaAmountMinor,
+        )
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "增补后的合同总金额超出安全整数范围。",
+        );
+      }
+      if (deltaAmountMinor < 0) {
+        if (bundleBefore.effectiveContractTotalMinor === null) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "主合同尚未核定固定总额，无法发起负数规格核减单。",
+          );
+        }
+        const pendingNegRow = this.db
+          .prepare(
+            `SELECT COALESCE(SUM(delta_amount_minor), 0) AS pending_neg_sum
+             FROM commercial_change_orders
+             WHERE task_id = ? AND status = 'awaiting_client' AND delta_amount_minor < 0`,
+          )
+          .get(params.taskId) as { readonly pending_neg_sum: number };
+        const unpaidRow = this.db
+          .prepare(
+            `SELECT COALESCE(SUM(amount_minor), 0) AS unpaid_sum
+             FROM commercial_deal_milestones
+             WHERE task_id = ? AND payment_status != 'paid_verified'`,
+          )
+          .get(params.taskId) as { readonly unpaid_sum: number };
+        const projectedTotal =
+          bundleBefore.effectiveContractTotalMinor +
+          pendingNegRow.pending_neg_sum +
+          deltaAmountMinor;
+        const minAllowedTotal = Math.max(100, bundleBefore.paidVerifiedTotalMinor);
+        if (
+          projectedTotal < minAllowedTotal ||
+          Math.abs(pendingNegRow.pending_neg_sum + deltaAmountMinor) >
+            unpaidRow.unpaid_sum
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "规格核减（含在途待签核减单）后的合同总额不得低于已核销收款总额或最低有效合同额（1.00 元），且核减总额不得超过待付里程碑余额。",
+          );
+        }
+      }
+
+      const deltaDeliveryWeeks =
+        typeof params.input.delta_delivery_weeks === "number" &&
+        Number.isFinite(params.input.delta_delivery_weeks)
+          ? Math.max(-52, Math.min(52, Math.round(params.input.delta_delivery_weeks)))
+          : deltaItems.reduce((sum, it) => sum + it.delta_weeks, 0);
+
+      const seqRow = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(sequence_no), 0) AS max_seq FROM commercial_change_orders WHERE task_id = ?",
+        )
+        .get(params.taskId) as { readonly max_seq: number };
+      const sequenceNo = seqRow.max_seq + 1;
+      const changeOrderCode = `#CO-${String(sequenceNo).padStart(2, "0")}`;
+      const changeOrderId = `cco_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const nowIso = new Date().toISOString();
+
+      const canonicalPayload = JSON.stringify({
+        task_id: params.taskId,
+        base_locked_revision: lockedBase.baseLockedRevision,
+        base_locked_receipt_code: lockedBase.baseLockedReceiptCode,
+        sequence_no: sequenceNo,
+        reason_kind: reasonKind,
+        title,
+        delta_items: deltaItems,
+        delta_amount_minor: deltaAmountMinor,
+        currency,
+        delta_delivery_weeks: deltaDeliveryWeeks,
+        settlement_policy: settlementPolicy,
+      });
+      const contentSha256 = sha256HexUtf8(canonicalPayload);
+
+      this.db
+        .prepare(
+          `INSERT INTO commercial_change_orders (
+             change_order_id, change_order_code, task_id, host_actor_id,
+             base_locked_revision, base_locked_receipt_code, sequence_no,
+             reason_kind, title, delta_items_json, delta_amount_minor, currency,
+             delta_delivery_weeks, settlement_policy, content_sha256, status,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_client', ?, ?)`,
+        )
+        .run(
+          changeOrderId,
+          changeOrderCode,
+          params.taskId,
+          hostActorId,
+          lockedBase.baseLockedRevision,
+          lockedBase.baseLockedReceiptCode,
+          sequenceNo,
+          reasonKind,
+          title,
+          JSON.stringify(deltaItems),
+          deltaAmountMinor,
+          currency,
+          deltaDeliveryWeeks,
+          settlementPolicy,
+          contentSha256,
+          nowIso,
+          nowIso,
+        );
+
+      const savedRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_change_orders WHERE change_order_id = ?",
+        )
+        .get(changeOrderId) as unknown as CommercialChangeOrderRow;
+      const acceptance = this.getTaskClientAcceptanceForOwner({
+        taskId: params.taskId,
+        actorId: params.actorId,
+      });
+
+      return Object.freeze({
+        change_order: this.hydrateChangeOrderRow(savedRow, false),
+        acceptance,
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+        task,
+      });
+    });
+  }
+
+  private requireActiveDealRoomContextByToken(rawToken: string): {
+    readonly linkRow: ClientAcceptanceLinkRow;
+    readonly taskRow: WorkspaceTaskRow;
+    readonly task: WorkspaceTaskView;
+    readonly host: ActorRow;
+  } {
+    const token = rawToken.trim();
+    if (token.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        "Client acceptance link not found.",
+      );
+    }
+    const linkRow = this.db
+      .prepare("SELECT * FROM client_acceptance_links WHERE token = ?")
+      .get(token) as ClientAcceptanceLinkRow | undefined;
+    if (!linkRow) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        "未找到该方案交易室链接，请向主理人获取最新有效链接。",
+      );
+    }
+    if (linkRow.status !== "active") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.INVALID_STATE_TRANSITION,
+        410,
+        "该方案交易室外链已被主理人停用或吊销。",
+      );
+    }
+    const taskRow = this.db
+      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
+      .get(linkRow.task_id) as WorkspaceTaskRow | undefined;
+    if (!taskRow) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        "该链接关联的交付单已不存在。",
+      );
+    }
+    const task = this.hydrateWorkspaceTaskRow(taskRow);
+    const host = this.resolveLiveTaskClientAcceptanceOwner(taskRow, task);
+    if (!host) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.INVALID_STATE_TRANSITION,
+        410,
+        "该链接关联的交付负责人已变更或停用。",
+      );
+    }
+    return { linkRow, taskRow, task, host };
+  }
+
+  submitPublicChangeOrderDecision(params: {
+    readonly token: string;
+    readonly changeOrderId: string;
+    readonly input: SubmitChangeOrderDecisionInput;
+  }): {
+    readonly response: {
+      readonly change_order: CommercialChangeOrderView;
+      readonly effective_contract_total_minor: number | null;
+      readonly milestones: readonly CommercialDealMilestoneView[];
+    };
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+    readonly task: WorkspaceTaskView;
+  } {
+    const decision = params.input.decision;
+    if (
+      decision !== "accept_change_order" &&
+      decision !== "decline_change_order"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "decision": expected "accept_change_order" or "decline_change_order".',
+      );
+    }
+    const expectedSha = (params.input.expected_content_sha256 ?? "").trim();
+    if (expectedSha.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Non-empty "expected_content_sha256" is required.',
+      );
+    }
+    const signerName = sliceByCodePoints(
+      this.sanitizePublicAcceptanceText(params.input.signer_name ?? "", null).trim(),
+      80,
+    );
+    if (signerName.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "请填写签署人姓名（signer_name 不能为空）。",
+      );
+    }
+    const signerOrg = sliceByCodePoints(
+      this.sanitizePublicAcceptanceText(params.input.signer_org ?? "", null).trim(),
+      120,
+    );
+    const signerContact = sliceByCodePoints(
+      redactSensitiveDiagnostics(params.input.signer_contact ?? "").trim(),
+      120,
+    );
+    if (signerContact.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "请填写联系微信、电话或邮箱（signer_contact 不能为空）。",
+      );
+    }
+    const note = sliceByCodePoints(
+      this.sanitizePublicAcceptanceText(params.input.note ?? "", null).trim(),
+      1200,
+    );
+
+    return this.runInTransaction(() => {
+      const { linkRow, task, host } = this.requireActiveDealRoomContextByToken(
+        params.token,
+      );
+      const coRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_change_orders WHERE change_order_id = ? AND task_id = ?",
+        )
+        .get(params.changeOrderId.trim(), task.task_id) as
+        | CommercialChangeOrderRow
+        | undefined;
+      if (!coRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Change order "${params.changeOrderId}" not found.`,
+        );
+      }
+      if (coRow.status !== "awaiting_client") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          409,
+          `该范围变更增补单当前状态为 "${coRow.status}"，不可重复提交签批。`,
+        );
+      }
+      if (expectedSha.toLowerCase() !== coRow.content_sha256.toLowerCase()) {
+        throw new BcLedgerError(
+          BC_LEDGER_ERROR_CODES.APPROVAL_STALE_VERSION,
+          409,
+          "增补单内容指纹不匹配，请刷新页面核对最新增补条款后再签署。",
+        );
+      }
+
+      if (decision === "accept_change_order") {
+        this.ensureSignedTaskMilestonesBackfilled(task.task_id);
+        const lockedBaseAtSign = this.getTaskLockedBaseContractInfo(task.task_id);
+        if (!lockedBaseAtSign) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            "主合同尚未完成签批锁单，无法签署范围变更增补单。",
+          );
+        }
+        if (
+          coRow.base_locked_revision !== lockedBaseAtSign.baseLockedRevision ||
+          coRow.base_locked_receipt_code !==
+            lockedBaseAtSign.baseLockedReceiptCode ||
+          task.revision !== coRow.base_locked_revision
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            `该范围变更增补单关联的主合同基准版本（v${String(coRow.base_locked_revision)} / ${coRow.base_locked_receipt_code}）已过期或已被新主合同版本取代，请基于最新主合同重新发起增补单。`,
+          );
+        }
+        if (
+          coRow.currency.toUpperCase() !==
+          lockedBaseAtSign.baseLockedCurrency.toUpperCase()
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            "增补单币种与当前已锁主合同结算币种不一致，无法签署生效。",
+          );
+        }
+        const bundleBeforeSign = this.computeDealRoomBundleForTask({
+          taskId: task.task_id,
+          linkId: linkRow.link_id,
+          maskPublicPii: false,
+        });
+        if (
+          bundleBeforeSign.effectiveContractTotalMinor !== null &&
+          !Number.isSafeInteger(
+            bundleBeforeSign.effectiveContractTotalMinor +
+              coRow.delta_amount_minor,
+          )
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "增补单签署后的合同总金额超出安全整数范围。",
+          );
+        }
+        if (coRow.delta_amount_minor < 0) {
+          const unpaidRow = this.db
+            .prepare(
+              `SELECT COALESCE(SUM(amount_minor), 0) AS unpaid_sum
+               FROM commercial_deal_milestones
+               WHERE task_id = ? AND payment_status != 'paid_verified'`,
+            )
+            .get(task.task_id) as { readonly unpaid_sum: number };
+          if (
+            bundleBeforeSign.effectiveContractTotalMinor === null ||
+            bundleBeforeSign.effectiveContractTotalMinor +
+              coRow.delta_amount_minor <
+              Math.max(100, bundleBeforeSign.paidVerifiedTotalMinor) ||
+            Math.abs(coRow.delta_amount_minor) > unpaidRow.unpaid_sum
+          ) {
+            throw new BotCampApiError(
+              API_ERROR_CODES.INVALID_STATE_TRANSITION,
+              409,
+              "该规格核减单将导致合同总额低于已核销到账金额或超出未付里程碑余额，无法生效。",
+            );
+          }
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+      const nextStatus: CommercialChangeOrderStatus =
+        decision === "accept_change_order" ? "accepted_locked" : "declined";
+      const receiptCode =
+        decision === "accept_change_order"
+          ? `CO-CA-${dateCompact}-${randomBytes(4).toString("hex").toUpperCase()}`
+          : null;
+      const signedAt = decision === "accept_change_order" ? nowIso : null;
+
+      this.db
+        .prepare(
+          `UPDATE commercial_change_orders
+           SET status = ?, signer_name = ?, signer_org = ?, signer_contact = ?,
+               note = ?, receipt_code = ?, signed_at = ?, updated_at = ?
+           WHERE change_order_id = ?`,
+        )
+        .run(
+          nextStatus,
+          signerName,
+          signerOrg,
+          signerContact,
+          note || null,
+          receiptCode,
+          signedAt,
+          nowIso,
+          coRow.change_order_id,
+        );
+
+      if (decision === "accept_change_order") {
+        const seqRow = this.db
+          .prepare(
+            "SELECT COALESCE(MAX(sequence_order), 0) AS max_ord FROM commercial_deal_milestones WHERE task_id = ?",
+          )
+          .get(task.task_id) as { readonly max_ord: number };
+        let nextOrder = seqRow.max_ord + 1;
+        const wkLabel =
+          coRow.delta_delivery_weeks > 0
+            ? `增补 +${String(coRow.delta_delivery_weeks)} 周`
+            : "随当前排期并行交付";
+
+        if (coRow.delta_amount_minor > 0) {
+          if (coRow.settlement_policy === "append_to_final_milestone") {
+            const finalUnpaid = this.db
+              .prepare(
+                `SELECT * FROM commercial_deal_milestones
+                 WHERE task_id = ? AND payment_status != 'paid_verified'
+                 ORDER BY sequence_order DESC, rowid DESC LIMIT 1`,
+              )
+              .get(task.task_id) as CommercialDealMilestoneRow | undefined;
+            if (finalUnpaid) {
+              this.db
+                .prepare(
+                  `UPDATE commercial_deal_milestones
+                   SET amount_minor = amount_minor + ?,
+                       deliverable_summary = ?,
+                       updated_at = ?
+                   WHERE milestone_id = ?`,
+                )
+                .run(
+                  coRow.delta_amount_minor,
+                  `${finalUnpaid.deliverable_summary}（含 ${coRow.change_order_code} ${coRow.title}）`,
+                  nowIso,
+                  finalUnpaid.milestone_id,
+                );
+            } else {
+              this.db
+                .prepare(
+                  `INSERT INTO commercial_deal_milestones (
+                     milestone_id, task_id, host_actor_id, source_change_order_id, sequence_order,
+                     stage_code, title, deliverable_summary, split_pct, amount_minor, currency,
+                     planned_week_range, preview_note_md, delivery_status, payment_status,
+                     created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, '', 'pending', 'unpaid', ?, ?)`,
+                )
+                .run(
+                  `cms_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+                  task.task_id,
+                  host.actor_id,
+                  coRow.change_order_id,
+                  nextOrder,
+                  coRow.change_order_code.replace(/^#/, ""),
+                  `${coRow.change_order_code} · ${coRow.title}`,
+                  `范围增补结算：${coRow.title}`,
+                  coRow.delta_amount_minor,
+                  coRow.currency,
+                  wkLabel,
+                  nowIso,
+                  nowIso,
+                );
+            }
+          } else if (coRow.settlement_policy === "split_50_50") {
+            const [partA = 0, partB = 0] = this.computeHamiltonStageSplits(
+              coRow.delta_amount_minor,
+              [50, 50],
+            );
+            const codeBase = coRow.change_order_code.replace(/^#/, "");
+            const insStmt = this.db.prepare(
+              `INSERT INTO commercial_deal_milestones (
+                 milestone_id, task_id, host_actor_id, source_change_order_id, sequence_order,
+                 stage_code, title, deliverable_summary, split_pct, amount_minor, currency,
+                 planned_week_range, preview_note_md, delivery_status, payment_status,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 50, ?, ?, ?, '', 'pending', 'unpaid', ?, ?)`,
+            );
+            insStmt.run(
+              `cms_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+              task.task_id,
+              host.actor_id,
+              coRow.change_order_id,
+              nextOrder,
+              `${codeBase}-1`,
+              `${coRow.change_order_code} 首期（50%）· ${coRow.title}`,
+              `增补启动款：${coRow.title}`,
+              partA,
+              coRow.currency,
+              wkLabel,
+              nowIso,
+              nowIso,
+            );
+            nextOrder += 1;
+            insStmt.run(
+              `cms_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+              task.task_id,
+              host.actor_id,
+              coRow.change_order_id,
+              nextOrder,
+              `${codeBase}-2`,
+              `${coRow.change_order_code} 尾款（50%）· ${coRow.title}`,
+              `增补验收款：${coRow.title}`,
+              partB,
+              coRow.currency,
+              wkLabel,
+              nowIso,
+              nowIso,
+            );
+          } else {
+            this.db
+              .prepare(
+                `INSERT INTO commercial_deal_milestones (
+                   milestone_id, task_id, host_actor_id, source_change_order_id, sequence_order,
+                   stage_code, title, deliverable_summary, split_pct, amount_minor, currency,
+                   planned_week_range, preview_note_md, delivery_status, payment_status,
+                   created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, '', 'pending', 'unpaid', ?, ?)`,
+              )
+              .run(
+                `cms_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+                task.task_id,
+                host.actor_id,
+                coRow.change_order_id,
+                nextOrder,
+                coRow.change_order_code.replace(/^#/, ""),
+                `${coRow.change_order_code} · ${coRow.title}`,
+                `范围增补一次性结算：${coRow.title}`,
+                coRow.delta_amount_minor,
+                coRow.currency,
+                wkLabel,
+                nowIso,
+                nowIso,
+              );
+          }
+        } else if (coRow.delta_amount_minor < 0) {
+          let remainingReduction = Math.abs(coRow.delta_amount_minor);
+          const unpaidRows = this.db
+            .prepare(
+              `SELECT * FROM commercial_deal_milestones
+               WHERE task_id = ? AND payment_status != 'paid_verified'
+               ORDER BY sequence_order DESC, rowid DESC`,
+            )
+            .all(task.task_id) as unknown as CommercialDealMilestoneRow[];
+          for (const u of unpaidRows) {
+            if (remainingReduction <= 0) break;
+            const deduct = Math.min(u.amount_minor, remainingReduction);
+            if (deduct > 0) {
+              this.db
+                .prepare(
+                  "UPDATE commercial_deal_milestones SET amount_minor = ?, updated_at = ? WHERE milestone_id = ?",
+                )
+                .run(u.amount_minor - deduct, nowIso, u.milestone_id);
+              remainingReduction -= deduct;
+            }
+          }
+        }
+
+        // Touch deal ledger `updated_at` so ROI pipeline immediately reflects accepted Change Order
+        this.db
+          .prepare(
+            "UPDATE commercial_deal_ledger SET updated_at = ? WHERE proposal_task_id = ?",
+          )
+          .run(nowIso, task.task_id);
+      }
+
+      const updatedCoRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_change_orders WHERE change_order_id = ?",
+        )
+        .get(coRow.change_order_id) as unknown as CommercialChangeOrderRow;
+      const bundle = this.computeDealRoomBundleForTask({
+        taskId: task.task_id,
+        linkId: linkRow.link_id,
+        maskPublicPii: true,
+      });
+
+      return Object.freeze({
+        response: Object.freeze({
+          change_order: this.hydrateChangeOrderRow(updatedCoRow, true),
+          effective_contract_total_minor: bundle.effectiveContractTotalMinor,
+          milestones: bundle.milestones,
+        }),
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+        task,
+      });
+    });
+  }
+
+  updateOwnerDealMilestone(params: {
+    readonly taskId: string;
+    readonly milestoneId: string;
+    readonly actorId: string;
+    readonly input: UpdateOwnerDealMilestoneInput;
+  }): {
+    readonly milestone: CommercialDealMilestoneView;
+    readonly milestones: readonly CommercialDealMilestoneView[];
+    readonly escrow_assets: readonly CommercialEscrowAssetView[];
+    readonly paid_verified_total_minor: number;
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+  } {
+    const { hostActorId } = this.assertWorkspaceTaskClientAcceptanceOwner(
+      params.taskId,
+      params.actorId,
+    );
+    const host = this.requireActorRowById(hostActorId);
+
+    return this.runInTransaction(() => {
+      this.ensureSignedTaskMilestonesBackfilled(params.taskId);
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_milestones WHERE milestone_id = ? AND task_id = ?",
+        )
+        .get(params.milestoneId.trim(), params.taskId) as
+        | CommercialDealMilestoneRow
+        | undefined;
+      if (!existing) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Milestone "${params.milestoneId}" not found.`,
+        );
+      }
+
+      let nextDeliveryStatus: DealMilestoneDeliveryStatus =
+        existing.delivery_status;
+      if (params.input.delivery_status !== undefined) {
+        if (
+          params.input.delivery_status !== "pending" &&
+          params.input.delivery_status !== "in_progress" &&
+          params.input.delivery_status !== "preview_submitted" &&
+          params.input.delivery_status !== "client_accepted"
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid milestone delivery_status "${String(params.input.delivery_status)}".`,
+          );
+        }
+        nextDeliveryStatus = params.input.delivery_status;
+      }
+
+      const nextPreviewNote =
+        params.input.preview_note_md !== undefined
+          ? sliceByCodePoints(
+              this.sanitizePublicAcceptanceText(
+                params.input.preview_note_md,
+                null,
+              ).trim(),
+              4000,
+            )
+          : existing.preview_note_md;
+
+      let nextPaymentChannel: DealMilestonePaymentChannel | null =
+        existing.payment_channel;
+      if (params.input.payment_channel !== undefined) {
+        if (
+          params.input.payment_channel !== "offline_bank_wire" &&
+          params.input.payment_channel !== "stripe_checkout" &&
+          params.input.payment_channel !== "wechat_pay" &&
+          params.input.payment_channel !== "alipay"
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid milestone payment_channel "${String(params.input.payment_channel)}".`,
+          );
+        }
+        nextPaymentChannel = params.input.payment_channel;
+      }
+
+      const nextPaymentRef =
+        params.input.payment_reference !== undefined
+          ? sliceByCodePoints(
+              redactSensitiveDiagnostics(params.input.payment_reference).trim(),
+              160,
+            ) || null
+          : existing.payment_reference;
+
+      const nowIso = new Date().toISOString();
+      let nextPaymentStatus: DealMilestonePaymentStatus =
+        existing.payment_status;
+      let nextPaidVerifiedAt: string | null = existing.paid_verified_at;
+
+      if (params.input.mark_paid_verified === true) {
+        nextPaymentStatus = "paid_verified";
+        nextPaidVerifiedAt = existing.paid_verified_at ?? nowIso;
+        nextPaymentChannel = nextPaymentChannel ?? "offline_bank_wire";
+      }
+
+      if (
+        existing.payment_status === "paid_verified" &&
+        existing.payment_reference &&
+        existing.payment_reference.trim().length > 0 &&
+        params.input.payment_reference !== undefined &&
+        nextPaymentRef !== existing.payment_reference
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          409,
+          "已核销到账的里程碑付款流水凭证号已锁定入账，不可清空或篡改覆盖。",
+        );
+      }
+
+      if (
+        nextPaymentStatus === "paid_verified" &&
+        (!nextPaymentRef || nextPaymentRef.trim().length === 0)
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "核销里程碑到账时必须填写唯一的付款流水凭证号（payment_reference 不能为空）。",
+        );
+      }
+
+      // Anti-double-credit check: enforce immutable, owner-wide unique `payment_reference` across ALL `paid_verified` milestones & contracts!
+      if (
+        nextPaymentStatus === "paid_verified" &&
+        nextPaymentRef &&
+        nextPaymentRef.length > 0
+      ) {
+        const dupRef = this.db
+          .prepare(
+            `SELECT m.milestone_id, m.stage_code, m.task_id
+             FROM commercial_deal_milestones m
+             LEFT JOIN workspace_tasks wt ON wt.task_id = m.task_id
+             LEFT JOIN client_acceptance_links cal ON cal.task_id = m.task_id
+             WHERE m.milestone_id != ?
+               AND m.payment_status = 'paid_verified'
+               AND LOWER(TRIM(m.payment_reference)) = LOWER(TRIM(?))
+               AND (
+                 m.task_id = ?
+                 OR m.host_actor_id = ?
+                 OR wt.requested_by_actor_id = ?
+                 OR cal.host_actor_id = ?
+               )
+             LIMIT 1`,
+          )
+          .get(
+            existing.milestone_id,
+            nextPaymentRef,
+            params.taskId,
+            hostActorId,
+            hostActorId,
+            hostActorId,
+          ) as
+          | {
+              readonly milestone_id: string;
+              readonly stage_code: string;
+              readonly task_id: string;
+            }
+          | undefined;
+        if (dupRef) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            `付款流水号 "${nextPaymentRef}" 已在里程碑「${dupRef.stage_code}」核销入账，严禁跨阶段或跨合同重复核销。`,
+          );
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE commercial_deal_milestones
+           SET preview_note_md = ?,
+               delivery_status = ?,
+               payment_status = ?,
+               payment_channel = ?,
+               payment_reference = ?,
+               paid_verified_at = ?,
+               updated_at = ?
+           WHERE milestone_id = ?`,
+        )
+        .run(
+          nextPreviewNote,
+          nextDeliveryStatus,
+          nextPaymentStatus,
+          nextPaymentChannel,
+          nextPaymentRef,
+          nextPaidVerifiedAt,
+          nowIso,
+          existing.milestone_id,
+        );
+
+      this.db
+        .prepare(
+          "UPDATE commercial_deal_ledger SET updated_at = ? WHERE proposal_task_id = ?",
+        )
+        .run(nowIso, params.taskId);
+
+      const updatedRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_milestones WHERE milestone_id = ?",
+        )
+        .get(existing.milestone_id) as unknown as CommercialDealMilestoneRow;
+      const bundle = this.computeDealRoomBundleForTask({
+        taskId: params.taskId,
+        linkId: null,
+        maskPublicPii: false,
+      });
+
+      return Object.freeze({
+        milestone: this.hydrateDealMilestoneRow(updatedRow),
+        milestones: bundle.milestones,
+        escrow_assets: bundle.escrowAssets,
+        paid_verified_total_minor: bundle.paidVerifiedTotalMinor,
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+      });
+    });
+  }
+
+  submitPublicDealMilestoneAction(params: {
+    readonly token: string;
+    readonly milestoneId: string;
+    readonly input: SubmitPublicDealMilestoneActionInput;
+  }): {
+    readonly response: {
+      readonly milestone: CommercialDealMilestoneView;
+      readonly milestones: readonly CommercialDealMilestoneView[];
+      readonly escrow_assets: readonly CommercialEscrowAssetView[];
+    };
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+    readonly task: WorkspaceTaskView;
+  } {
+    const action = params.input.action;
+    if (
+      action !== "accept_stage_delivery" &&
+      action !== "submit_payment_proof"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "action": expected "accept_stage_delivery" or "submit_payment_proof".',
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const { linkRow, task, host } = this.requireActiveDealRoomContextByToken(
+        params.token,
+      );
+      this.ensureSignedTaskMilestonesBackfilled(task.task_id);
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_milestones WHERE milestone_id = ? AND task_id = ?",
+        )
+        .get(params.milestoneId.trim(), task.task_id) as
+        | CommercialDealMilestoneRow
+        | undefined;
+      if (!existing) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Milestone "${params.milestoneId}" not found.`,
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+
+      if (action === "accept_stage_delivery") {
+        if (
+          existing.delivery_status !== "preview_submitted" &&
+          existing.delivery_status !== "client_accepted"
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            `里程碑「${existing.stage_code}」当前交付状态为 "${existing.delivery_status}"；需主理人提交阶段交付预览（preview_submitted）后方可由客户确认验收。`,
+          );
+        }
+        const receiptCode =
+          existing.client_acceptance_receipt_code ??
+          `MS-CA-${dateCompact}-${randomBytes(4).toString("hex").toUpperCase()}`;
+        const acceptedAt = existing.client_accepted_at ?? nowIso;
+        this.db
+          .prepare(
+            `UPDATE commercial_deal_milestones
+             SET delivery_status = 'client_accepted',
+                 client_accepted_at = ?,
+                 client_acceptance_receipt_code = ?,
+                 updated_at = ?
+             WHERE milestone_id = ?`,
+          )
+          .run(acceptedAt, receiptCode, nowIso, existing.milestone_id);
+      } else {
+        const paymentRef = sliceByCodePoints(
+          redactSensitiveDiagnostics(
+            params.input.payment_reference ?? "",
+          ).trim(),
+          160,
+        );
+        if (paymentRef.length === 0) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            "提交打款凭证必须填写非空转账流水号或回单摘要（payment_reference）。",
+          );
+        }
+        const rawChannel = params.input.payment_channel ?? "offline_bank_wire";
+        if (
+          rawChannel !== "offline_bank_wire" &&
+          rawChannel !== "stripe_checkout" &&
+          rawChannel !== "wechat_pay" &&
+          rawChannel !== "alipay"
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid payment_channel "${String(rawChannel)}".`,
+          );
+        }
+        // SECURITY INVARIANT: Anonymous client proof submission can ONLY set `client_proof_submitted`
+        // (NEVER `paid_verified`, and NEVER regresses an already `paid_verified` milestone)!
+        if (existing.payment_status !== "paid_verified") {
+          this.db
+            .prepare(
+              `UPDATE commercial_deal_milestones
+               SET payment_status = 'client_proof_submitted',
+                   payment_channel = ?,
+                   payment_reference = ?,
+                   updated_at = ?
+               WHERE milestone_id = ?`,
+            )
+            .run(rawChannel, paymentRef, nowIso, existing.milestone_id);
+        }
+      }
+
+      const updatedRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_deal_milestones WHERE milestone_id = ?",
+        )
+        .get(existing.milestone_id) as unknown as CommercialDealMilestoneRow;
+      const bundle = this.computeDealRoomBundleForTask({
+        taskId: task.task_id,
+        linkId: linkRow.link_id,
+        maskPublicPii: true,
+      });
+
+      return Object.freeze({
+        response: Object.freeze({
+          milestone: this.hydrateDealMilestoneRow(updatedRow),
+          milestones: bundle.milestones,
+          escrow_assets: bundle.escrowAssets,
+        }),
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+        task,
+      });
+    });
+  }
+
+  uploadTaskEscrowAsset(params: {
+    readonly taskId: string;
+    readonly actorId: string;
+    readonly input: UploadTaskEscrowAssetInput;
+  }): {
+    readonly asset: CommercialEscrowAssetView;
+    readonly escrow_assets: readonly CommercialEscrowAssetView[];
+    readonly hostActorId: string;
+    readonly hostHandle: string;
+  } {
+    const { hostActorId } = this.assertWorkspaceTaskClientAcceptanceOwner(
+      params.taskId,
+      params.actorId,
+    );
+    const host = this.requireActorRowById(hostActorId);
+
+    const filename = sanitizeUploadFilename(params.input.filename ?? "");
+    if (!filename) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Escrow asset requires a valid non-empty "filename".',
+      );
+    }
+    const unlockPolicy: EscrowUnlockPolicy =
+      params.input.unlock_policy === "after_linked_milestone_paid" ||
+      params.input.unlock_policy === "on_final_acceptance" ||
+      params.input.unlock_policy === "manual_host_release"
+        ? params.input.unlock_policy
+        : "after_100pct_payment";
+
+    const hasText = typeof params.input.content_text === "string";
+    const hasBase64 =
+      typeof params.input.content_base64 === "string" &&
+      params.input.content_base64.trim().length > 0;
+    if (!hasText && !hasBase64) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Escrow asset requires either "content_text" or "content_base64".',
+      );
+    }
+
+    let rawBuffer: Buffer;
+    let storedText: string | null = null;
+    let storedBase64: string | null = null;
+    if (hasBase64 && typeof params.input.content_base64 === "string") {
+      rawBuffer = decodeStrictBase64Payload(
+        params.input.content_base64.trim(),
+        4 * 1024 * 1024,
+        "content_base64",
+      );
+      storedBase64 = rawBuffer.toString("base64");
+    } else {
+      storedText = params.input.content_text ?? "";
+      rawBuffer = Buffer.from(storedText, "utf8");
+      if (rawBuffer.byteLength > 4 * 1024 * 1024) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "托管正式资产包单文件上限为 4 MB。",
+        );
+      }
+    }
+
+    const byteSize = rawBuffer.byteLength;
+    const blobSha256 = createHash("sha256").update(rawBuffer).digest("hex");
+    const mimeType =
+      (params.input.mime_type ?? "").trim() ||
+      inferMimeTypeFromFilename(filename);
+    const manifestPreview = Array.isArray(params.input.file_manifest_preview)
+      ? params.input.file_manifest_preview
+          .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          .slice(0, 24)
+          .map((s) =>
+            sliceByCodePoints(
+              this.sanitizePublicAcceptanceText(s, null).trim(),
+              120,
+            ),
+          )
+      : [filename];
+
+    return this.runInTransaction(() => {
+      this.ensureSignedTaskMilestonesBackfilled(params.taskId);
+      this.assertDealOsEscrowStorageWithinCap(hostActorId, byteSize);
+      const milestoneId =
+        typeof params.input.milestone_id === "string" &&
+        params.input.milestone_id.trim().length > 0
+          ? params.input.milestone_id.trim()
+          : null;
+      if (milestoneId) {
+        const msExists = this.db
+          .prepare(
+            "SELECT 1 FROM commercial_deal_milestones WHERE milestone_id = ? AND task_id = ?",
+          )
+          .get(milestoneId, params.taskId);
+        if (!msExists) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `关联里程碑 "${milestoneId}" 不属于当前任务。`,
+          );
+        }
+      } else if (unlockPolicy === "after_linked_milestone_paid") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          '选择「关联里程碑到账解锁（after_linked_milestone_paid）」时必须指定有效的 "milestone_id"。',
+        );
+      }
+
+      const assetId = `cea_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const nowIso = new Date().toISOString();
+      const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+      const initialUnlockedAt =
+        unlockPolicy === "manual_host_release" ? nowIso : null;
+      const initialCertCode =
+        unlockPolicy === "manual_host_release"
+          ? `HO-${dateCompact}-${randomBytes(4).toString("hex").toUpperCase()}`
+          : null;
+
+      this.db
+        .prepare(
+          `INSERT INTO commercial_escrow_assets (
+             asset_id, task_id, host_actor_id, milestone_id,
+             filename, mime_type, byte_size, blob_sha256,
+             content_text, content_base64, file_manifest_preview_json,
+             unlock_policy, unlocked_at, handover_certificate_code, download_count,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(
+          assetId,
+          params.taskId,
+          hostActorId,
+          milestoneId,
+          filename,
+          mimeType,
+          byteSize,
+          blobSha256,
+          storedText,
+          storedBase64,
+          JSON.stringify(manifestPreview),
+          unlockPolicy,
+          initialUnlockedAt,
+          initialCertCode,
+          nowIso,
+          nowIso,
+        );
+
+      const bundle = this.computeDealRoomBundleForTask({
+        taskId: params.taskId,
+        linkId: null,
+        maskPublicPii: false,
+      });
+      const createdView = bundle.escrowAssets.find(
+        (a) => a.asset_id === assetId,
+      );
+      if (!createdView) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.POLICY_VIOLATION,
+          500,
+          "Failed to hydrate uploaded escrow asset.",
+        );
+      }
+
+      return Object.freeze({
+        asset: createdView,
+        escrow_assets: bundle.escrowAssets,
+        hostActorId: host.actor_id,
+        hostHandle: host.handle,
+      });
+    });
+  }
+
+  downloadPublicEscrowAsset(params: {
+    readonly token: string;
+    readonly assetId: string;
+  }): {
+    readonly asset: CommercialEscrowAssetView;
+    readonly content_text: string | null;
+    readonly content_base64: string | null;
+    readonly handover_certificate_code: string;
+  } {
+    return this.runInTransaction(() => {
+      const { linkRow, task } = this.requireActiveDealRoomContextByToken(
+        params.token,
+      );
+      const assetRow = this.db
+        .prepare(
+          "SELECT * FROM commercial_escrow_assets WHERE asset_id = ? AND task_id = ?",
+        )
+        .get(params.assetId.trim(), task.task_id) as
+        | CommercialEscrowAssetRow
+        | undefined;
+      if (!assetRow) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.NOT_FOUND,
+          404,
+          `Escrow asset "${params.assetId}" not found.`,
+        );
+      }
+
+      const bundle = this.computeDealRoomBundleForTask({
+        taskId: task.task_id,
+        linkId: linkRow.link_id,
+        maskPublicPii: true,
+      });
+      const unlockState = this.evaluateEscrowAssetUnlockState({
+        row: assetRow,
+        baseContractLocked: bundle.baseContractLocked,
+        contractCurrency: bundle.contractCurrency,
+        effectiveContractTotalMinor: bundle.effectiveContractTotalMinor,
+        paidVerifiedTotalMinor: bundle.paidVerifiedTotalMinor,
+        milestones: bundle.milestones,
+      });
+
+      if (!unlockState.isUnlocked) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.POLICY_VIOLATION,
+          402,
+          unlockState.blockerZh ??
+            "托管正式资产包尚未解锁：需主理人核销 100% 合同款项后方可下载。",
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+      const certCode =
+        assetRow.handover_certificate_code ??
+        `HO-${dateCompact}-${randomBytes(4).toString("hex").toUpperCase()}`;
+      const unlockedAt = assetRow.unlocked_at ?? nowIso;
+
+      this.db
+        .prepare(
+          `UPDATE commercial_escrow_assets
+           SET unlocked_at = ?,
+               handover_certificate_code = ?,
+               download_count = download_count + 1,
+               updated_at = ?
+           WHERE asset_id = ?`,
+        )
+        .run(unlockedAt, certCode, nowIso, assetRow.asset_id);
+
+      const refreshedRow = this.db
+        .prepare("SELECT * FROM commercial_escrow_assets WHERE asset_id = ?")
+        .get(assetRow.asset_id) as unknown as CommercialEscrowAssetRow;
+      const hydrated = this.hydrateEscrowAssetRow(refreshedRow, {
+        baseContractLocked: bundle.baseContractLocked,
+        contractCurrency: bundle.contractCurrency,
+        effectiveContractTotalMinor: bundle.effectiveContractTotalMinor,
+        paidVerifiedTotalMinor: bundle.paidVerifiedTotalMinor,
+        milestones: bundle.milestones,
+      });
+
+      return Object.freeze({
+        asset: hydrated,
+        content_text: refreshedRow.content_text,
+        content_base64: refreshedRow.content_base64,
+        handover_certificate_code: certCode,
+      });
+    });
+  }
+
+  getVerifiedCommercialProofForActor(
+    actorId: string,
+  ): VerifiedCommercialProofView | null {
+    const lockedRows = this.db
+      .prepare(
+        `SELECT locked_accepted_receipt_code, inquiry_created_at, first_quoted_at
+         FROM commercial_deal_ledger
+         WHERE host_actor_id = ?
+           AND is_sample = 0
+           AND locked_accepted_revision IS NOT NULL
+         ORDER BY locked_accepted_at DESC, updated_at DESC`,
+      )
+      .all(actorId) as {
+      readonly locked_accepted_receipt_code: string | null;
+      readonly inquiry_created_at: string | null;
+      readonly first_quoted_at: string | null;
+    }[];
+
+    const overflowCountRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM social_posts WHERE author_actor_id = ? AND overflow_lead_meta_json IS NOT NULL",
+      )
+      .get(actorId) as { readonly cnt: number };
+
+    const activeLink = this.db
+      .prepare(
+        `SELECT service_menu_json, availability_label, response_sla_label
+         FROM public_intake_links
+         WHERE host_actor_id = ? AND status = 'active'
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(actorId) as
+      | {
+          readonly service_menu_json?: string;
+          readonly availability_label?: string;
+          readonly response_sla_label?: string;
+        }
+      | undefined;
+
+    if (
+      lockedRows.length === 0 &&
+      overflowCountRow.cnt === 0 &&
+      !activeLink
+    ) {
+      return null;
+    }
+
+    const recentBadges: string[] = [];
+    for (const r of lockedRows) {
+      const code = (r.locked_accepted_receipt_code ?? "").trim();
+      if (!code) continue;
+      // Redact trailing random suffix so public Plaza proof badge verifies deal existence without exposing exact private receipt token
+      const parts = code.split("-");
+      const maskedBadge =
+        parts.length >= 3
+          ? `${parts[0]}-${parts[1]}-${(parts[2] ?? "").slice(0, 2)}**`
+          : `${code.slice(0, 6)}**`;
+      recentBadges.push(maskedBadge);
+      if (recentBadges.length >= 3) break;
+    }
+
+    const turnaroundMins: number[] = [];
+    for (const r of lockedRows) {
+      if (r.inquiry_created_at && r.first_quoted_at) {
+        const t0 = Date.parse(r.inquiry_created_at);
+        const t1 = Date.parse(r.first_quoted_at);
+        if (Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0) {
+          turnaroundMins.push((t1 - t0) / 60_000);
+        }
+      }
+    }
+
+    const parsedMenu = activeLink?.service_menu_json
+      ? this.normalizePublicIntakeServiceMenu(
+          safeJsonParse<unknown[]>(activeLink.service_menu_json, []),
+        )
+      : Object.freeze([]);
+    const serviceTitles = parsedMenu.map((m) => m.title).slice(0, 4);
+
+    return Object.freeze({
+      verified_locked_deals_count: lockedRows.length,
+      recent_receipt_badges: Object.freeze(recentBadges),
+      median_quote_turnaround_minutes:
+        this.computeMedianNumber(turnaroundMins),
+      response_sla_label: activeLink?.response_sla_label?.trim() || null,
+      availability_label: activeLink?.availability_label?.trim() || null,
+      certified_service_titles: Object.freeze(serviceTitles),
+      overflow_referrals_count: overflowCountRow.cnt,
+    });
+  }
+
+  private scrubOverflowLeadPiiText(
+    rawText: string,
+    knownSensitiveTokens: readonly string[],
+    internalGuardrailTokens: readonly string[] = [],
+  ): string {
+    let cleaned = this.sanitizePublicAcceptanceText(rawText, null)
+      .replace(/\[local-path\]|\[workspace\]|\[redacted-workspace-meta\]/g, "")
+      .replace(
+        /\b(?:min_price_floor|min_price_minor|floor_minor|host_only_pricing_intel|internal_guardrail_only)\s*[:=]?\s*[^\s,;，；。)）]*/giu,
+        "",
+      )
+      .replace(
+        /(?:内部|成本|起接)?底价(?:红线)?\s*[:：=为是]?\s*[¥￥$]?\s*[\d,.]+\s*(?:万|千|元|人民币|美元|美金|w|k|usd|cny|rmb)?/giu,
+        "",
+      );
+    for (const rawRuleTok of internalGuardrailTokens) {
+      const rTok = rawRuleTok.trim();
+      if (rTok.length >= 3) {
+        cleaned = cleaned.split(rTok).join("");
+      }
+    }
+    for (const rawTok of knownSensitiveTokens) {
+      const tok = rawTok.trim();
+      if (
+        tok.length >= 2 &&
+        tok !== "外部访客" &&
+        tok !== "微信/邮件导入客户" &&
+        tok !== "目标合作客户"
+      ) {
+        cleaned = cleaned.split(tok).join("某合作客户");
+      }
+    }
+    cleaned = cleaned
+      // URLs
+      .replace(/\b(?:https?:\/\/|www\.)\S+/gi, "[已脱敏链接]")
+      // Emails
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[已脱敏邮箱]")
+      // WeChat explicit key-value & wxid
+      .replace(
+        /(?:微信|微信号|vx|wx|wechat)\s*[:：号是]?\s*[A-Za-z0-9_-]{4,32}/giu,
+        "[已脱敏微信]",
+      )
+      .replace(/\bwx(?:id)?[_-][A-Za-z0-9_-]{4,32}\b/gi, "[已脱敏微信]")
+      // Telegram / WhatsApp / QQ / Discord / Line / Skype / Feishu / DingTalk handles & IDs
+      .replace(
+        /(?:\b(?:telegram|tg|whatsapp|discord|skype|signal|line)\b|飞书|钉钉|企业微信|企微)\s*[:：号是@]?\s*@?[A-Za-z0-9_.-]{3,36}/giu,
+        "[已脱敏社交账号]",
+      )
+      .replace(
+        /(?:\bqq\b|扣扣|企鹅号?)\s*[:：号是]?\s*[1-9]\d{4,11}\b/giu,
+        "[已脱敏QQ]",
+      )
+      // Phone numbers (CN mobile, formatted international `+1 (415) 555-2671`, parenthesized area codes, & landline digit runs)
+      .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, "[已脱敏手机]")
+      .replace(
+        /\+\d{1,4}[\s.-]*(?:[（(]\d{1,5}[)）][\s.-]*)?\d[\d\s().（\-—–)]{5,}\d|[（(]\d{2,5}[)）][\s.-]*\d{3,4}[\s.-]*\d{4}|(?!\d{4}-\d{1,2}-\d{1,2}\b)(?<!\d)(?:\d{2,4}(?:[\s.-]\d{3,4}){2,3}|0\d{2,3}-\d{7,8}|\d{8,15})(?!\d)/gu,
+        "[已脱敏电话]",
+      )
+      // @handles
+      .replace(/(?:^|[\s(（:：])@[A-Za-z0-9_.-]{2,32}/g, " [已脱敏账号]")
+      // Chinese & English physical street / building addresses
+      .replace(
+        /(?:[\u4e00-\u9fa5]{2,10}(?:省|市|自治区))?[\u4e00-\u9fa5]{1,10}(?:市|区|县)[\u4e00-\u9fa5A-Za-z0-9]{1,14}(?:街道|大道|路|街|巷|弄|胡同)\s*\d{1,5}\s*号[^\s，,。；;]{0,20}/gu,
+        "[已脱敏地址]",
+      )
+      .replace(
+        /\b\d{1,6}\s+[A-Z][A-Za-z0-9.\s]{2,34}\b(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Boulevard|Blvd\.?|Drive|Dr\.?|Lane|Ln\.?)(?:\s*,?\s*(?:Suite|Ste\.?|Apt\.?|Unit|Floor|Fl\.?|#)\s*[A-Za-z0-9-]+)?(?:\s*,\s*[A-Z][A-Za-z\s]{2,24})*/g,
+        "[已脱敏地址]",
+      )
+      // Self-introduced personal names in Chinese & English (e.g., "我是王建明", "联系人：张伟", "My name is John Smith")
+      .replace(
+        /(?:联系人|对接人|姓名)\s*[:：为是]?\s*(?:[\u4e00-\u9fa5]{2,4}|[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})/gu,
+        "客户联系人",
+      )
+      .replace(
+        /(?:我是|本人是?|鄙人)\s*([\u4e00-\u9fa5]{2,4})(?=[，,。；;\s（(]|$)/gu,
+        "我是客户方代表",
+      )
+      .replace(
+        /\b(?:I am|I'm|My name is|This is|Contact:?|Attn:?)\s+[A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){1,2}\b/g,
+        "Client Representative",
+      )
+      // Company entity suffixes
+      .replace(
+        /[\u4e00-\u9fa5A-Za-z0-9]{2,20}(?:有限责任公司|股份有限公司|有限公司|集团|工作室|事务所)/gu,
+        "某企业客户",
+      )
+      // Personal honorifics (e.g. 张总 / 王经理 / 李女士 / 陈先生)
+      .replace(
+        /(?<![\u4e00-\u9fa5])[\u4e00-\u9fa5]{1,2}(?:总|经理|总监|女士|先生|老师)(?![\u4e00-\u9fa5])/gu,
+        "客户负责人",
+      )
+      .replace(/\s+/g, " ")
+      .trim();
+    return cleaned;
+  }
+
+  publishOverflowLeadToPlaza(
+    hostActorId: string,
+    input: PublishOverflowLeadInput,
+  ): PlatformSocialPostView {
+    const host = this.requireActorRowById(hostActorId);
+    if (host.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human hosts can publish overflow commercial leads to the Plaza.",
+      );
+    }
+    if (input.client_consent_confirmed !== true) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        "发布溢出商机转包帖必须确认已获客户转介授权（client_consent_confirmed 必须为 true）。",
+      );
+    }
+
+    const rawBudgetBand = (input.budget_band_label ?? "").trim();
+    if (rawBudgetBand.length === 0) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Publishing overflow lead requires a non-empty "budget_band_label".',
+      );
+    }
+
+    return this.runInTransaction(() => {
+      const sensitiveTokens: string[] = [];
+      let sourceSummary = (input.raw_requirement_summary ?? "").trim();
+
+      const intakeId = (input.intake_session_id ?? "").trim();
+      const screeningId = (input.screening_session_id ?? "").trim();
+
+      if (intakeId.length > 0) {
+        const ir = this.db
+          .prepare(
+            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+          )
+          .get(intakeId) as PublicIntakeSessionRow | undefined;
+        if (!ir) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.NOT_FOUND,
+            404,
+            `Intake session "${intakeId}" not found.`,
+          );
+        }
+        if (ir.host_actor_id !== hostActorId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "无权转包他人的商务接待线索。",
+          );
+        }
+        if (ir.guest_display_name) sensitiveTokens.push(ir.guest_display_name);
+        if (ir.guest_org) sensitiveTokens.push(ir.guest_org);
+        if (ir.guest_contact_value) sensitiveTokens.push(ir.guest_contact_value);
+        if (!sourceSummary) {
+          sourceSummary =
+            ir.applicant_summary ||
+            safeJsonParse<PublicIntakeBubbleMessage[]>(ir.messages_json, [])
+              .filter((m) => m.sender_role === "guest")
+              .map((m) => m.body)
+              .join("；");
+        }
+      } else if (screeningId.length > 0) {
+        const sr = this.requireScreeningSessionRowById(screeningId);
+        if (sr.host_actor_id !== hostActorId) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+            403,
+            "无权转包他人的初筛线索。",
+          );
+        }
+        const applicant = this.getActorRowById(sr.applicant_actor_id);
+        if (applicant) {
+          sensitiveTokens.push(applicant.display_name, applicant.handle);
+        }
+        if (!sourceSummary) {
+          sourceSummary = sr.applicant_summary || sr.title;
+        }
+      }
+
+      const internalRuleRows = this.db
+        .prepare(
+          `SELECT title, clause_text FROM commercial_pricing_rules
+           WHERE owner_actor_id = ? AND (visibility = 'internal_guardrail_only' OR category = 'min_price_floor')`,
+        )
+        .all(hostActorId) as {
+        readonly title: string;
+        readonly clause_text: string;
+      }[];
+      const internalGuardrailTokens: string[] = [];
+      for (const r of internalRuleRows) {
+        if (r.title) internalGuardrailTokens.push(r.title);
+        if (r.clause_text) internalGuardrailTokens.push(r.clause_text);
+      }
+
+      const cleanRequirement = sliceByCodePoints(
+        this.scrubOverflowLeadPiiText(
+          sourceSummary || "已核验真实商业合作需求，因当前档期已满开放同行承接。",
+          sensitiveTokens,
+          internalGuardrailTokens,
+        ),
+        600,
+      );
+      const cleanBudgetBand = sliceByCodePoints(
+        this.scrubOverflowLeadPiiText(
+          rawBudgetBand,
+          sensitiveTokens,
+          internalGuardrailTokens,
+        ),
+        60,
+      );
+      const cleanTimeline = sliceByCodePoints(
+        this.scrubOverflowLeadPiiText(
+          (input.timeline_label ?? "").trim() || "近期启动 · 按里程碑排期",
+          sensitiveTokens,
+          internalGuardrailTokens,
+        ),
+        60,
+      );
+      const cleanTechTags = Array.isArray(input.tech_stack_tags)
+        ? input.tech_stack_tags
+            .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+            .slice(0, 8)
+            .map((t) =>
+              sliceByCodePoints(
+                this.scrubOverflowLeadPiiText(
+                  t,
+                  sensitiveTokens,
+                  internalGuardrailTokens,
+                ),
+                32,
+              ),
+            )
+            .filter((t) => t.length > 0 && !t.includes("[已脱敏"))
+        : [];
+      const cleanReferralNote =
+        typeof input.referral_fee_note === "string" &&
+        input.referral_fee_note.trim().length > 0
+          ? sliceByCodePoints(
+              this.scrubOverflowLeadPiiText(
+                input.referral_fee_note.trim(),
+                sensitiveTokens,
+                internalGuardrailTokens,
+              ),
+              120,
+            )
+          : null;
+
+      const overflowMeta: OverflowLeadMetaView = Object.freeze({
+        budget_band_label: cleanBudgetBand,
+        timeline_label: cleanTimeline,
+        tech_stack_tags: Object.freeze(cleanTechTags),
+        referral_fee_note: cleanReferralNote,
+        verified_by_host_handle: host.handle,
+        verified_by_host_display_name: host.display_name,
+      });
+
+      const postTitle = sliceByCodePoints(
+        `【实盘溢出转包 · ${cleanBudgetBand}】${cleanRequirement.slice(0, 38)}`,
+        90,
+      );
+      const postBody = [
+        `由主理人 **${host.display_name}** 完成商业门槛初筛核验的溢出商机（已获客户转介授权并擦除联系方式与主体标识）：`,
+        "",
+        `- **脱敏需求摘要**：${cleanRequirement}`,
+        `- **核验预算区间**：${cleanBudgetBand}`,
+        `- **目标交付周期**：${cleanTimeline}`,
+        ...(cleanTechTags.length > 0
+          ? [`- **交付领域 / 技术栈**：${cleanTechTags.join(" · ")}`]
+          : []),
+        ...(cleanReferralNote
+          ? [`- **转介协作约定**：${cleanReferralNote}`]
+          : []),
+        "",
+        "欢迎档期契合的同行主理人通过 AI 门神接洽核对案例与承接排期。",
+      ].join("\n");
+
+      const created = this.createSocialPost({
+        authorActorId: hostActorId,
+        postCategory: "marketplace",
+        title: postTitle,
+        body: postBody,
+        tags: ["实盘溢出转包", ...cleanTechTags.slice(0, 3)],
+        ...(input.circle_id ? { circleId: input.circle_id } : {}),
+        allowAgentAssist: true,
+      });
+
+      this.db
+        .prepare(
+          "UPDATE social_posts SET overflow_lead_meta_json = ? WHERE post_id = ?",
+        )
+        .run(JSON.stringify(overflowMeta), created.post_id);
+
+      const refreshedRow = this.db
+        .prepare("SELECT * FROM social_posts WHERE post_id = ?")
+        .get(created.post_id) as unknown as PostRow;
+      return this.hydratePostRow(refreshedRow, hostActorId);
+    });
   }
 }
 

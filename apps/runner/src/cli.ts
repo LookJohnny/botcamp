@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import type { ConnectionInspection } from "@botcamp/agent-adapter";
 import {
   AGENT_CLI_USER_AUTH_ENV_KEYS,
@@ -23,6 +22,7 @@ import {
   promoteRuntimeInspectionAvailable,
   type RunnerControlDirective,
 } from "./index.js";
+import { DEFAULT_V55_TEXT_TIMEOUT_MS } from "./v55-text.js";
 
 const DEFAULT_RUNNER_PORT = 4318;
 const DEFAULT_API_URL = "http://127.0.0.1:4020";
@@ -56,6 +56,21 @@ export function parseRunnerPort(
     return fallback;
   }
   return parsed;
+}
+
+export async function startRunnerControlServer(
+  controlPlane: Pick<RunnerLocalControlPlane, "startLoopbackServer">,
+  configuredPort: string | undefined,
+) {
+  const host = "127.0.0.1";
+  try {
+    return await controlPlane.startLoopbackServer({ host, port: parseRunnerPort(configuredPort) });
+  } catch (error) {
+    if (configuredPort !== undefined || (error as NodeJS.ErrnoException)?.code !== "EADDRINUSE") {
+      throw error;
+    }
+    return controlPlane.startLoopbackServer({ host, port: 0 });
+  }
 }
 
 export function resolveRunnerDbPath(
@@ -101,14 +116,15 @@ export function formatRunnerCliUsage(): string {
     "",
     "Environment variables:",
     `  BOTCAMP_API_URL                     API gateway URL (defaults to saved ~/.botcamp/runner-pairing.json api_url, or ${DEFAULT_API_URL})`,
-    `  BOTCAMP_RUNNER_PORT                 Loopback control port, 0 for ephemeral (default: ${String(DEFAULT_RUNNER_PORT)})`,
+    `  BOTCAMP_RUNNER_PORT                 Loopback control port, 0 for ephemeral (default: ${String(DEFAULT_RUNNER_PORT)}, automatic fallback if busy)`,
     "  BOTCAMP_RUNNER_DB_PATH              SQLite ledger path or ':memory:' (default: ~/.botcamp/runner-ledger.sqlite)",
     "  BOTCAMP_RUNNER_STATE_DIR            Directory for default runner-ledger.sqlite",
     "  BOTCAMP_RUNNER_PAIR_FILE            Paired credential JSON path (default: ~/.botcamp/runner-pairing.json)",
     "  BOTCAMP_RUNNER_WORKSPACES_DIR       Isolated attempt workspaces root",
     "  BOTCAMP_RUNNER_SOURCE_DIR           Optional default source project directory",
     "  BOTCAMP_RUNNER_ALLOWED_SOURCE_ROOTS Optional PATH-delimited allowlist of permitted source roots",
-    "  BOTCAMP_OAR_ORIENT_DEPTH            'local' (default) or 'account'",
+    "  BOTCAMP_OAR_ORIENT_DEPTH            'account' (default) or 'local'",
+    `  BOTCAMP_V55_TEXT_TIMEOUT_MS         Text inference timeout in ms (default: ${String(DEFAULT_V55_TEXT_TIMEOUT_MS)}, capped by grant expiry)`,
     `  BOTCAMP_RUNNER_HEARTBEAT_MS         Heartbeat interval in ms (default: ${String(DEFAULT_HEARTBEAT_INTERVAL_MS)})`,
     `  BOTCAMP_RUNNER_JOB_POLL_MS          Job claim poll interval in ms (default: ${String(DEFAULT_JOB_POLL_INTERVAL_MS)})`,
   ].join("\n");
@@ -689,10 +705,6 @@ async function main(): Promise<void> {
       dbPath = ":memory:";
     }
   }
-  const runnerPort = parseRunnerPort(
-    process.env["BOTCAMP_RUNNER_PORT"],
-    DEFAULT_RUNNER_PORT,
-  );
   let startupConfig = resolveRunnerStartupConfig({
     apiUrlFlag: parsedArgs.apiUrlFlag,
     env: process.env,
@@ -748,10 +760,7 @@ async function main(): Promise<void> {
     initial_cloud_online: false,
   });
 
-  const loopback = await controlPlane.startLoopbackServer({
-    host: "127.0.0.1",
-    port: runnerPort,
-  });
+  const loopback = await startRunnerControlServer(controlPlane, process.env["BOTCAMP_RUNNER_PORT"]);
 
   const confirmedReadyConnectors = new Set<string>();
   const initialProbe = await probeLocalRuntimes(orientDepth);
@@ -912,6 +921,13 @@ async function main(): Promise<void> {
   const botJobWorker = new LocalBotJobWorker({
     apiUrl,
     deviceCredential,
+    v55TextSettings: {
+      localModel: process.env["BOTCAMP_V55_LOCAL_MODEL"] ?? "",
+      localPort: process.env["BOTCAMP_V55_LOCAL_PORT"] ?? "",
+      openaiModel: process.env["BOTCAMP_V55_CODEX_TEXT_MODEL"] ?? "",
+      openaiKey: process.env["BOTCAMP_V55_OPENAI_API_KEY"] ?? "",
+      anthropicKey: process.env["BOTCAMP_V55_ANTHROPIC_API_KEY"] ?? "",
+    },
     workspacesBaseDir,
     pollIntervalMs: jobPollIntervalMs,
     defaultSourceProjectDir,
@@ -1022,6 +1038,7 @@ async function main(): Promise<void> {
     JSON.stringify({
       event: "botcamp_runner_started",
       local_control_url: loopback.base_url,
+      control_port: loopback.port,
       api_url: apiUrl,
       device_id: deviceId,
       db_path: dbPath,
@@ -1086,10 +1103,12 @@ async function main(): Promise<void> {
   }
 }
 
-const invokedEntry = process.argv[1]
-  ? pathToFileURL(path.resolve(process.argv[1])).href
-  : "";
-if (invokedEntry === import.meta.url) {
+// macOS may launch through /var or /tmp while Node resolves the module under /private.
+// Early Node 24 releases need the real-path fallback.
+const isMain = import.meta.main ?? (
+  process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename
+);
+if (isMain) {
   void main().catch((err: unknown) => {
     console.error(
       JSON.stringify({

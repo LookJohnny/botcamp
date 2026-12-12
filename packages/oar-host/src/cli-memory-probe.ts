@@ -416,6 +416,7 @@ export interface BuildCliMemoryMaintenancePromptParams {
 }
 
 const MAX_PROMPT_EXISTING_MEMORY_CHARS = 48_000;
+export const CLI_MEMORY_UNCHANGED_MARKER = "BOTCAMP_MEMORY_UNCHANGED";
 
 /**
  * Crafts the warm, everyday-Chinese maintenance prompt asking the user's own Agent CLI to
@@ -541,11 +542,19 @@ export function buildCliMemoryMaintenancePrompt(
     ),
     "```",
     '- kind 字段只写英文 "explicit" 或 "latent"；已有的 intent_id、linked_schedule_id 以及 scheduled / completed / dismissed 状态都要保留；重复的事合并成一条，别重复记。',
+    '- 新记事贴只建议提醒时间，linked_schedule_id 必须为 null，不能自行填写排程编号或标为 scheduled。',
     '- 同一个项目的多条待办保持各自独立的 intent_id（每条可以单独定时间或交办），但 event_key / event_title / event_category 必须完全一致；entry_tier 只写英文 "todo" 或 "preference"，用户手动改过的 entry_tier 要保留。',
     `- 最好直接用你的改文件能力，把完整的新内容写进 ${params.memoryFilePath}。`,
     `- 如果你现在没法写文件（比如只能输出到 stdout），就在回复里把更新后的 ${BOTCAMP_MEMORY_FILENAME} 完整贴出来（从 \`${BOTCAMP_MEMORY_HEADING}\` 开始，到 ${BOTCAMP_MEMORY_INDEX_END} 结束）。`,
     "- 最后用 1~2 句中文说说这次新记下 / 改了哪些事。",
   );
+  if (!isFeedback) {
+    sections.push(
+      existing.trim().length > 0
+        ? `- 仅当已成功核对记录，且现有小本本无需修改时，可只回复 ${CLI_MEMORY_UNCHANGED_MARKER}。无法读取记录时不要使用此标记。`
+        : "- 首次整理即使没有待办也要交回完整小本本。",
+    );
+  }
 
   return sections.join("\n");
 }

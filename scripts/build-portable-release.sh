@@ -4,13 +4,17 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.6.3}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.0}"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
   exit 1
 fi
 
-OUT_DIR="$REPO_ROOT/out/release"
+OUT_DIR="${BOTCAMP_PORTABLE_OUT_DIR:-$REPO_ROOT/out/release}"
+if [[ "$OUT_DIR" != /* || "$OUT_DIR" == "/" ]]; then
+  echo "BOTCAMP_PORTABLE_OUT_DIR must be an absolute build directory." >&2
+  exit 1
+fi
 BUNDLE_BASENAME="BotCamp-${VERSION}-portable"
 STAGE_ROOT="$OUT_DIR/portable-staging"
 BUNDLE_DIR="$STAGE_ROOT/$BUNDLE_BASENAME"
@@ -32,7 +36,7 @@ else
 fi
 
 echo "==> [2/4] Staging cross-platform portable bundle ($BUNDLE_BASENAME)..."
-rm -rf "$STAGE_ROOT" "$TARBALL_PATH"
+rm -rf "$STAGE_ROOT"
 mkdir -p "$BUNDLE_DIR/bin" "$OUT_DIR"
 
 REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" node --input-type=module - <<'NODE_STAGE'
@@ -292,6 +296,8 @@ Usage:
                  Start full local workstation stack (API + Web UI + Worker + Runner)
   botcamp server [--host 0.0.0.0] [--port 4020] [--data-dir ~/.botcamp-data]
                  Start BotCamp Cloud / API Server (headless server mode)
+  botcamp collab <action> [--api-url URL | --db-path FILE] [--json JSON]
+                 Run collaboration commands (see botcamp collab --help)
   botcamp runner [pair <code|uri> [--once]]
                  Start local Runner daemon or pair against a remote Cloud Server
   botcamp worker [--help]
@@ -348,7 +354,13 @@ case "$CMD" in
       export BOTCAMP_PLATFORM_DB_PATH="$HOME/.botcamp-data/platform.sqlite"
     fi
     cd "$BOTCAMP_HOME"
-    exec node "$BOTCAMP_HOME/services/api/dist/cli.js" "${PASS_ARGS[@]}"
+    # Bash 3.2 treats an empty array as unset under nounset.
+    exec node "$BOTCAMP_HOME/services/api/dist/cli.js" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
+    ;;
+  collab)
+    require_node24
+    cd "$BOTCAMP_HOME"
+    exec node "$BOTCAMP_HOME/services/api/dist/cli.js" collab ${@+"$@"}
     ;;
   worker)
     require_node24
@@ -398,7 +410,7 @@ case "$CMD" in
     cd "$BOTCAMP_HOME"
     PIDS=()
     cleanup_stack() {
-      for pid in "${PIDS[@]:-}"; do
+      for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         if kill -0 "$pid" 2>/dev/null; then
           kill "$pid" 2>/dev/null || true
         fi
@@ -433,6 +445,78 @@ chmod 755 "$BUNDLE_DIR/bin/botcamp"
 echo "==> [3/4] Running standalone portable bundle smoke test..."
 "$BUNDLE_DIR/bin/botcamp" version
 "$BUNDLE_DIR/bin/botcamp" --help >/dev/null
+node --input-type=module - "$BUNDLE_DIR/bin/botcamp" <<'NODE_SERVER_SMOKE'
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+// Let the OS allocate the port at bind time. All options are consumed by the
+// launcher, exercising the empty argument list on macOS's native Bash.
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "BotCamp server smoke "));
+const server = spawn("/bin/bash", [
+  process.argv[2], "server", "--host", "127.0.0.1", "--port", "0", "--data-dir", dataDir,
+], {
+  env: { PATH: process.env.PATH, HOME: dataDir, TMPDIR: dataDir },
+  stdio: ["ignore", "pipe", "inherit"],
+  timeout: 30_000, killSignal: "SIGKILL",
+});
+const closed = once(server, "close");
+try {
+  let base;
+  for await (const line of createInterface({ input: server.stdout })) {
+    if (!line.includes("botcamp_api_started")) continue;
+    const started = JSON.parse(line);
+    if (started.event === "botcamp_api_started") {
+      base = started.url;
+      break;
+    }
+  }
+  assert.match(base ?? "", /^http:\/\/127\.0\.0\.1:[1-9]\d*$/, "Portable server failed to start");
+  assert.ok(fs.statSync(path.join(dataDir, "platform.sqlite")).isFile());
+  async function request(route, status, init = {}) {
+    const res = await fetch(base + route, { ...init, signal: AbortSignal.timeout(5_000) });
+    assert.equal(res.status, status, route + " returned HTTP " + res.status);
+    return res.json();
+  }
+  const ready = await request("/readyz", 200);
+  assert.ok(ready.ready && ready.db_ok);
+  const collaboration = "/v1/platform/collaboration";
+  await request(collaboration, 401);
+  const account = await request("/v1/platform/auth/register", 201, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ handle: "smoke_user", display_name: "Smoke User", password: "smoke-password-123" }),
+  });
+  const headers = { authorization: "Bearer " + account.session_token };
+  const home = await request(collaboration, 200, { headers });
+  assert.ok(home.discovery && Array.isArray(home.projects));
+  const collab = (...args) => spawnSync("/bin/bash", [process.argv[2], "collab", ...args], {
+    env: { PATH: process.env.PATH, HOME: dataDir, TMPDIR: dataDir, BOTCAMP_SESSION_TOKEN: account.session_token },
+    encoding: "utf8", timeout: 5_000,
+  });
+  const missing = collab();
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.equal(JSON.parse(missing.stdout).ok, false);
+  const cli = collab("home", "--api-url", base);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), { ok: true, data: home });
+  const logout = await request("/v1/platform/auth/logout", 200, { method: "POST", headers });
+  assert.equal(logout.revoked, true);
+  await request(collaboration, 401, { headers });
+} finally {
+  server.kill("SIGTERM");
+  try {
+    assert.deepEqual(await closed, [0, null], "Portable server did not shut down cleanly");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+console.log("Native /bin/bash server smoke test OK: /readyz, collaboration auth and SIGTERM");
+NODE_SERVER_SMOKE
+
 BUNDLE_DIR_ENV="$BUNDLE_DIR" node --input-type=module - <<'NODE_SMOKE'
 import fs from "node:fs";
 import os from "node:os";
@@ -583,7 +667,25 @@ const { pathToFileURL } = require("node:url");
 '
 
 echo "==> [4/4] Archiving $TARBALL_FILENAME and updating SHA256SUMS.txt..."
-tar -czf "$TARBALL_PATH" -C "$STAGE_ROOT" "$BUNDLE_BASENAME"
+TAR_METADATA_ARGS=()
+TAR_LIST_ARGS=()
+if tar --no-mac-metadata -cf /dev/null -T /dev/null 2>/dev/null; then
+  TAR_METADATA_ARGS+=(--no-mac-metadata)
+  # macOS bsdtar silently folds AppleDouble records into their siblings even
+  # in list mode. Disable that reader feature to count the raw entries.
+  TAR_LIST_ARGS+=('--options=tar:!mac-ext')
+fi
+candidate="$STAGE_ROOT/$TARBALL_FILENAME"
+COPYFILE_DISABLE=1 tar ${TAR_METADATA_ARGS[@]+"${TAR_METADATA_ARGS[@]}"} --exclude='._*' \
+  -czf "$candidate" -C "$STAGE_ROOT" "$BUNDLE_BASENAME"
+# Consume the whole listing so pipefail also catches a corrupt archive.
+appledouble_count="$(tar ${TAR_LIST_ARGS[@]+"${TAR_LIST_ARGS[@]}"} -tzf "$candidate" |
+  LC_ALL=C awk '/(^|\/)\._/ { n++ } END { print n+0 }')"
+if [[ "$appledouble_count" != 0 ]]; then
+  echo "Portable archive contains $appledouble_count AppleDouble entries" >&2
+  exit 1
+fi
+mv -f "$candidate" "$TARBALL_PATH"
 rm -rf "$STAGE_ROOT"
 
 compute_sha256() {

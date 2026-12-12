@@ -1,3 +1,4 @@
+import { collaborationFor } from "./a2a/v55-projects.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -13,9 +14,20 @@ import {
   isCliEntryTier,
   isCliEventCategory,
   isOarRuntimeFamily,
+  parseOarFamilyFromConnectorId,
   resolveOarRuntimeCatalogEntry,
   type CliEntryTier,
   type CliEventCategory,
+  type CommercialChangeOrderReasonKind,
+  type CommercialChangeOrderSettlementPolicy,
+  type CommercialPricingMode,
+  type CommercialProposalAddonOption,
+  type CommercialProposalTierOption,
+  type CreateCommercialChangeOrderInput,
+  type DealMilestoneDeliveryStatus,
+  type DealMilestonePaymentChannel,
+  type EscrowUnlockPolicy,
+  type IndustryTemplateKind,
   type SyncDeltaBundle,
 } from "@botcamp/contracts";
 import {
@@ -90,8 +102,11 @@ import {
   type CampVisitGreetResult,
   type CampZoneId,
   type CircleMineralTone,
+  type ClientAcceptanceLinkStatus,
   type CloudLlmProtocol,
   type CollabExecutionMode,
+  type CommercialRuleCategory,
+  type CommercialRuleVisibility,
   type ConnectorGuardAction,
   type ContentModality,
   type ContentReportReasonCategory,
@@ -116,6 +131,12 @@ import {
   type PlatformThreadCollabMode,
   type PlatformMessageView,
   type PublicActorView,
+  type PublicIntakeGuestContactKind,
+  type PublicIntakeGuestTurnResponse,
+  type PublicIntakeHostActionStatus,
+  type PublicIntakeLinkStatus,
+  type PublicIntakeServiceMenuItem,
+  type PublicIntakeTrack,
   type RunnerBotJobView,
   type ScreeningSessionStatus,
   type ShareResourceKind,
@@ -430,6 +451,613 @@ function asStrictStringArray(
     }
   }
   return Object.freeze(out);
+}
+
+function parseOptionalServiceMenuInput(
+  value: unknown,
+): readonly PublicIntakeServiceMenuItem[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "service_menu": must be an array.',
+    );
+  }
+  const items: PublicIntakeServiceMenuItem[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "service_menu[${String(i)}]": must be an object.`,
+      );
+    }
+    const obj = raw as Record<string, unknown>;
+    const itemId =
+      asStrictOptionalString(
+        obj["id"] ?? obj["package_id"],
+        `service_menu[${String(i)}].id`,
+      )?.trim() || `pkg_${String(i + 1)}`;
+    const title =
+      asStrictOptionalString(
+        obj["title"],
+        `service_menu[${String(i)}].title`,
+      ) ?? "";
+    const deliverableSummary =
+      asStrictOptionalString(
+        obj["deliverable_summary"],
+        `service_menu[${String(i)}].deliverable_summary`,
+      ) ?? "";
+    const timelineLabel =
+      asStrictOptionalString(
+        obj["timeline_label"],
+        `service_menu[${String(i)}].timeline_label`,
+      ) ?? "";
+    const budgetBandLabel =
+      asStrictOptionalString(
+        obj["budget_band_label"],
+        `service_menu[${String(i)}].budget_band_label`,
+      ) ?? "";
+    items.push(
+      Object.freeze({
+        id: itemId,
+        title,
+        deliverable_summary: deliverableSummary,
+        timeline_label: timelineLabel,
+        budget_band_label: budgetBandLabel,
+      }),
+    );
+  }
+  return Object.freeze(items);
+}
+
+function parseOptionalNullableMinorAmount(
+  value: unknown,
+  fieldName: string,
+): number | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": must be a non-negative safe integer minor amount or null.`,
+    );
+  }
+  return value;
+}
+
+function parseOptionalPositiveWeeks(
+  value: unknown,
+  fieldName: string,
+): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 1 ||
+    value > 104
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": expected a number between 1 and 104.`,
+    );
+  }
+  return Math.round(value);
+}
+
+function parseOptionalIndustryTemplateKind(
+  value: unknown,
+  fieldName = "industry_template_kind",
+): IndustryTemplateKind | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    value !== "software_ai" &&
+    value !== "design_creative" &&
+    value !== "consulting_retainer" &&
+    value !== "agency_ops"
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": expected "software_ai", "design_creative", "consulting_retainer", or "agency_ops".`,
+    );
+  }
+  return value;
+}
+
+function parseOptionalCommercialPricingMode(
+  value: unknown,
+  fieldName = "pricing_mode",
+): CommercialPricingMode | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value !== "single" && value !== "tiered_gbb") {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      `Invalid "${fieldName}": expected "single" or "tiered_gbb".`,
+    );
+  }
+  return value;
+}
+
+function parseOptionalProposalTiers(
+  value: unknown,
+): readonly CommercialProposalTierOption[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "tiers": expected an array of tier objects.',
+    );
+  }
+  const out: CommercialProposalTierOption[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "tiers[${String(i)}]": expected an object.`,
+      );
+    }
+    const obj = raw as Record<string, unknown>;
+    const tierId =
+      asStrictOptionalString(obj["tier_id"], `tiers[${String(i)}].tier_id`)?.trim() ||
+      `tier_${String(i + 1)}`;
+    const name =
+      asStrictOptionalString(obj["name"], `tiers[${String(i)}].name`) ?? "";
+    const badgeLabel =
+      asStrictOptionalNullableString(
+        obj["badge_label"],
+        `tiers[${String(i)}].badge_label`,
+      ) ?? null;
+    const isRecommended =
+      asStrictOptionalBoolean(
+        obj["is_recommended"],
+        `tiers[${String(i)}].is_recommended`,
+      ) ?? false;
+    const summary =
+      asStrictOptionalString(obj["summary"], `tiers[${String(i)}].summary`) ?? "";
+    const deliverables =
+      asStrictStringArray(
+        obj["deliverables"],
+        `tiers[${String(i)}].deliverables`,
+      ) ?? Object.freeze([]);
+    const exclusions =
+      asStrictStringArray(
+        obj["exclusions"],
+        `tiers[${String(i)}].exclusions`,
+      ) ?? Object.freeze([]);
+    const rawTotal = obj["quoted_total_minor"];
+    if (
+      typeof rawTotal !== "number" ||
+      !Number.isSafeInteger(rawTotal) ||
+      rawTotal <= 0
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "tiers[${String(i)}].quoted_total_minor": expected a positive safe integer minor amount.`,
+      );
+    }
+    const deliveryWeeks =
+      parseOptionalPositiveWeeks(
+        obj["delivery_weeks"],
+        `tiers[${String(i)}].delivery_weeks`,
+      ) ?? 4;
+    let paymentSplitsPct: readonly number[] = Object.freeze([50, 50]);
+    if (obj["payment_splits_pct"] !== undefined) {
+      if (!Array.isArray(obj["payment_splits_pct"])) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "tiers[${String(i)}].payment_splits_pct": expected an array of positive integers.`,
+        );
+      }
+      const nums: number[] = [];
+      for (const s of obj["payment_splits_pct"]) {
+        if (typeof s !== "number" || !Number.isSafeInteger(s) || s <= 0) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            `Invalid "tiers[${String(i)}].payment_splits_pct": every item must be a positive integer.`,
+          );
+        }
+        nums.push(s);
+      }
+      paymentSplitsPct = Object.freeze(nums);
+    }
+    const rawMaxRev = obj["max_free_revisions"];
+    const maxFreeRevisions =
+      typeof rawMaxRev === "number" &&
+      Number.isFinite(rawMaxRev) &&
+      rawMaxRev >= 0
+        ? Math.min(20, Math.round(rawMaxRev))
+        : 2;
+    const rawWarranty = obj["warranty_days"];
+    const warrantyDays =
+      typeof rawWarranty === "number" &&
+      Number.isFinite(rawWarranty) &&
+      rawWarranty >= 0
+        ? Math.min(730, Math.round(rawWarranty))
+        : 30;
+    const rawHandover = obj["handover_policy"];
+    const handoverPolicy: "after_100pct_payment" | "on_final_acceptance" =
+      rawHandover === "on_final_acceptance"
+        ? "on_final_acceptance"
+        : "after_100pct_payment";
+
+    out.push(
+      Object.freeze({
+        tier_id: tierId,
+        name,
+        badge_label: badgeLabel,
+        is_recommended: isRecommended,
+        summary,
+        deliverables,
+        exclusions,
+        quoted_total_minor: rawTotal,
+        delivery_weeks: deliveryWeeks,
+        payment_splits_pct: paymentSplitsPct,
+        max_free_revisions: maxFreeRevisions,
+        warranty_days: warrantyDays,
+        handover_policy: handoverPolicy,
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+function parseOptionalProposalAddons(
+  value: unknown,
+): readonly CommercialProposalAddonOption[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "addons": expected an array of add-on objects.',
+    );
+  }
+  const out: CommercialProposalAddonOption[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "addons[${String(i)}]": expected an object.`,
+      );
+    }
+    const obj = raw as Record<string, unknown>;
+    const addonId =
+      asStrictOptionalString(
+        obj["addon_id"],
+        `addons[${String(i)}].addon_id`,
+      )?.trim() || `addon_${String(i + 1)}`;
+    const title =
+      asStrictOptionalString(obj["title"], `addons[${String(i)}].title`) ?? "";
+    const summary =
+      asStrictOptionalString(obj["summary"], `addons[${String(i)}].summary`) ??
+      "";
+    const rawPrice = obj["price_minor"];
+    if (
+      typeof rawPrice !== "number" ||
+      !Number.isSafeInteger(rawPrice) ||
+      rawPrice < 0
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "addons[${String(i)}].price_minor": expected a non-negative safe integer minor amount.`,
+      );
+    }
+    const rawDeltaWeeks = obj["delta_delivery_weeks"];
+    const deltaDeliveryWeeks =
+      typeof rawDeltaWeeks === "number" &&
+      Number.isFinite(rawDeltaWeeks) &&
+      rawDeltaWeeks >= 0
+        ? Math.min(52, Math.round(rawDeltaWeeks))
+        : 0;
+    const defaultSelected =
+      asStrictOptionalBoolean(
+        obj["default_selected"],
+        `addons[${String(i)}].default_selected`,
+      ) ?? false;
+
+    out.push(
+      Object.freeze({
+        addon_id: addonId,
+        title,
+        summary,
+        price_minor: Math.round(rawPrice),
+        delta_delivery_weeks: deltaDeliveryWeeks,
+        default_selected: defaultSelected,
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+function parseOptionalChangeOrderReasonKind(
+  value: unknown,
+): CommercialChangeOrderReasonKind | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    value !== "scope_addition" &&
+    value !== "exceeded_free_revisions" &&
+    value !== "schedule_expedite" &&
+    value !== "spec_reduction"
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "reason_kind": expected "scope_addition", "exceeded_free_revisions", "schedule_expedite", or "spec_reduction".',
+    );
+  }
+  return value;
+}
+
+function parseOptionalChangeOrderSettlementPolicy(
+  value: unknown,
+): CommercialChangeOrderSettlementPolicy | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    value !== "upfront_100pct" &&
+    value !== "split_50_50" &&
+    value !== "append_to_final_milestone"
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "settlement_policy": expected "upfront_100pct", "split_50_50", or "append_to_final_milestone".',
+    );
+  }
+  return value;
+}
+
+function parseOptionalChangeOrderDeltaItems(
+  value: unknown,
+): CreateCommercialChangeOrderInput["delta_items"] {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "delta_items": expected an array.',
+    );
+  }
+  const items: {
+    readonly title: string;
+    readonly scope_detail?: string;
+    readonly amount_minor: number;
+    readonly delta_weeks?: number;
+  }[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "delta_items[${String(i)}]": expected an object.`,
+      );
+    }
+    const obj = raw as Record<string, unknown>;
+    const title =
+      asStrictOptionalString(
+        obj["title"],
+        `delta_items[${String(i)}].title`,
+      ) ?? "";
+    const scopeDetail = asStrictOptionalString(
+      obj["scope_detail"],
+      `delta_items[${String(i)}].scope_detail`,
+    );
+    const rawAmt = obj["amount_minor"];
+    if (typeof rawAmt !== "number" || !Number.isSafeInteger(rawAmt)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "delta_items[${String(i)}].amount_minor": expected a safe integer minor amount.`,
+      );
+    }
+    const rawWeeks = obj["delta_weeks"];
+    let deltaWeeks: number | undefined;
+    if (rawWeeks !== undefined) {
+      if (typeof rawWeeks !== "number" || !Number.isFinite(rawWeeks)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          `Invalid "delta_items[${String(i)}].delta_weeks": expected a number.`,
+        );
+      }
+      deltaWeeks = Math.round(rawWeeks);
+    }
+    items.push(
+      Object.freeze({
+        title,
+        ...(scopeDetail !== undefined ? { scope_detail: scopeDetail } : {}),
+        amount_minor: Math.round(rawAmt),
+        ...(deltaWeeks !== undefined ? { delta_weeks: deltaWeeks } : {}),
+      }),
+    );
+  }
+  return Object.freeze(items);
+}
+
+function parseOptionalMilestoneDeliveryStatus(
+  value: unknown,
+): DealMilestoneDeliveryStatus | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    value !== "pending" &&
+    value !== "in_progress" &&
+    value !== "preview_submitted" &&
+    value !== "client_accepted"
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "delivery_status": expected "pending", "in_progress", "preview_submitted", or "client_accepted".',
+    );
+  }
+  return value;
+}
+
+function parseOptionalMilestonePaymentChannel(
+  value: unknown,
+): DealMilestonePaymentChannel | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    value !== "offline_bank_wire" &&
+    value !== "stripe_checkout" &&
+    value !== "wechat_pay" &&
+    value !== "alipay"
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "payment_channel": expected "offline_bank_wire", "stripe_checkout", "wechat_pay", or "alipay".',
+    );
+  }
+  return value;
+}
+
+function parseOptionalEscrowUnlockPolicy(
+  value: unknown,
+): EscrowUnlockPolicy | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    value !== "after_100pct_payment" &&
+    value !== "after_linked_milestone_paid" &&
+    value !== "on_final_acceptance" &&
+    value !== "manual_host_release"
+  ) {
+    throw new BotCampApiError(
+      API_ERROR_CODES.VALIDATION_FAILED,
+      400,
+      'Invalid "unlock_policy": expected "after_100pct_payment", "after_linked_milestone_paid", "on_final_acceptance", or "manual_host_release".',
+    );
+  }
+  return value;
+}
+
+function resolveReadyLocalOarFamilyForActor(
+  ctx: PlatformRouteContext,
+  actorId: string,
+): OarRuntimeFamily | null {
+  let readyLocalOarFamily: OarRuntimeFamily | null = null;
+  const live = ctx.getLiveRuntimeInspections(actorId);
+  if (ctx.cliMemoryService && live.runnerOnline) {
+    const memOv = ctx.cliMemoryService.getOverview(actorId);
+    const readyCli = memOv.connected_clis.find((c) => c.ready);
+    if (readyCli && isOarRuntimeFamily(readyCli.oar_runtime_family)) {
+      readyLocalOarFamily = readyCli.oar_runtime_family;
+    }
+  }
+  if (!readyLocalOarFamily && live.runnerOnline) {
+    for (const insp of live.inspections) {
+      if (insp.state === "available" && insp.authenticated && insp.model_ready) {
+        const fam = parseOarFamilyFromConnectorId(insp.connector_id);
+        if (fam && isOarRuntimeFamily(fam)) {
+          readyLocalOarFamily = fam;
+          break;
+        }
+      }
+    }
+  }
+  return readyLocalOarFamily;
+}
+
+async function maybePolishPublicIntakeTurnWithCloudLlm(
+  ctx: PlatformRouteContext,
+  slug: string,
+  turnResponse: PublicIntakeGuestTurnResponse,
+): Promise<PublicIntakeGuestTurnResponse> {
+  if (
+    !ctx.cloudLlmDriver ||
+    !turnResponse.reply_message ||
+    turnResponse.intake_phase === "polite_closed" ||
+    turnResponse.submitted
+  ) {
+    return turnResponse;
+  }
+  const polishCtx = ctx.store.resolvePublicIntakeCloudPolishContext({
+    slug,
+    sessionId: turnResponse.intake_session_id,
+  });
+  if (!polishCtx) {
+    return turnResponse;
+  }
+  try {
+    const llmRes = await ctx.cloudLlmDriver.streamCompletion({
+      protocol: polishCtx.protocol,
+      baseUrl: polishCtx.baseUrl,
+      apiKey: polishCtx.apiKey,
+      model: polishCtx.model,
+      systemPrompt: polishCtx.systemPrompt,
+      messages:
+        polishCtx.chatMessages.length > 0
+          ? polishCtx.chatMessages
+          : [{ role: "user", content: polishCtx.userPrompt }],
+      timeoutMs: 4_500,
+    });
+    const updatedBubble = ctx.store.applyPolishedPublicIntakeAssistantReply({
+      sessionId: turnResponse.intake_session_id,
+      rawCloudReply: llmRes.fullText,
+      rejectRules: polishCtx.rejectRules,
+      botRejectRules: polishCtx.botRejectRules,
+    });
+    if (!updatedBubble) {
+      return turnResponse;
+    }
+    const nextMessages = turnResponse.messages.map((m) =>
+      m.message_id === updatedBubble.message_id ? updatedBubble : m,
+    );
+    return Object.freeze({
+      ...turnResponse,
+      messages: Object.freeze(nextMessages),
+      reply_message: updatedBubble,
+    });
+  } catch {
+    return turnResponse;
+  }
 }
 
 function parseOptionalStewardBlacklistPayload(
@@ -1528,6 +2156,587 @@ export async function handlePlatformRoute(
     };
   }
 
+  // ─── Zero-Login External Guest Public AI Intake Gatekeeper (`/v1/platform/public-intake/*`) ──
+  // Mounted BEFORE mandatory `resolvePlatformActor` so anonymous external guests work with zero auth token
+  // even when `allowDevImpersonation: false` in production mode.
+  if (pathname.startsWith("/v1/platform/public-intake/")) {
+    const landingMatch = /^\/v1\/platform\/public-intake\/([^/]+)$/.exec(
+      pathname,
+    );
+    if (method === "GET" && landingMatch) {
+      const slug = decodeSegment(landingMatch[1]);
+      const rawPreview = (searchParams.get("preview") ?? "")
+        .trim()
+        .toLowerCase();
+      const isPreview = rawPreview === "1" || rawPreview === "true";
+      return {
+        status: 200,
+        body: ctx.store.getPublicIntakeGuestLanding(slug, {
+          preview: isPreview,
+        }),
+      };
+    }
+
+    const startSessionMatch =
+      /^\/v1\/platform\/public-intake\/([^/]+)\/sessions$/.exec(pathname);
+    if (method === "POST" && startSessionMatch) {
+      const slug = decodeSegment(startSessionMatch[1]);
+      const payload = asObject(req.body);
+      const guestDisplayName = asStrictOptionalString(
+        payload["guest_display_name"],
+        "guest_display_name",
+      );
+      const initialMessage = asStrictOptionalString(
+        payload["initial_message"],
+        "initial_message",
+      );
+      const created = ctx.store.startPublicIntakeGuestSession({
+        slug,
+        ...(guestDisplayName !== undefined ? { guestDisplayName } : {}),
+        ...(initialMessage !== undefined ? { initialMessage } : {}),
+      });
+      const finalResponse =
+        initialMessage && initialMessage.trim().length > 0
+          ? await maybePolishPublicIntakeTurnWithCloudLlm(
+              ctx,
+              slug,
+              created.response,
+            )
+          : created.response;
+      ctx.events.publish({
+        type: "screening.session.updated",
+        actorHandle: created.hostHandle,
+        targetActorIds: Object.freeze([created.hostActorId]),
+        payload: Object.freeze({
+          action: "public_intake_started",
+          intake_session_id: finalResponse.intake_session_id,
+          slug,
+        }),
+      });
+      return {
+        status: 201,
+        body: finalResponse,
+      };
+    }
+
+    const resumeSessionMatch =
+      /^\/v1\/platform\/public-intake\/([^/]+)\/sessions\/([^/]+)$/.exec(
+        pathname,
+      );
+    if (method === "GET" && resumeSessionMatch) {
+      const slug = decodeSegment(resumeSessionMatch[1]);
+      const sessionId = decodeSegment(resumeSessionMatch[2]);
+      const guestToken =
+        headers["x-guest-token"]?.trim() ||
+        searchParams.get("t")?.trim() ||
+        undefined;
+      return {
+        status: 200,
+        body: ctx.store.resumePublicIntakeGuestSession({
+          slug,
+          sessionId,
+          guestToken,
+        }),
+      };
+    }
+
+    const sendMsgMatch =
+      /^\/v1\/platform\/public-intake\/([^/]+)\/sessions\/([^/]+)\/messages$/.exec(
+        pathname,
+      );
+    if (method === "POST" && sendMsgMatch) {
+      const slug = decodeSegment(sendMsgMatch[1]);
+      const sessionId = decodeSegment(sendMsgMatch[2]);
+      const payload = asObject(req.body);
+      const bodyText = asStrictOptionalString(payload["body"], "body") ?? "";
+      const clientMessageId = asStrictOptionalString(
+        payload["client_message_id"],
+        "client_message_id",
+      );
+      const guestToken = headers["x-guest-token"];
+      const turn = ctx.store.sendPublicIntakeGuestMessage({
+        slug,
+        sessionId,
+        guestToken,
+        body: bodyText,
+        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+      });
+      const finalResponse = await maybePolishPublicIntakeTurnWithCloudLlm(
+        ctx,
+        slug,
+        turn.response,
+      );
+      ctx.events.publish({
+        type: "screening.session.updated",
+        actorHandle: turn.hostHandle,
+        targetActorIds: Object.freeze([turn.hostActorId]),
+        payload: Object.freeze({
+          action: "public_intake_turn",
+          intake_session_id: finalResponse.intake_session_id,
+          intake_phase: finalResponse.intake_phase,
+          slug,
+        }),
+      });
+      return {
+        status: 200,
+        body: finalResponse,
+      };
+    }
+
+    const submitMatch =
+      /^\/v1\/platform\/public-intake\/([^/]+)\/sessions\/([^/]+)\/submit$/.exec(
+        pathname,
+      );
+    if (method === "POST" && submitMatch) {
+      const slug = decodeSegment(submitMatch[1]);
+      const sessionId = decodeSegment(submitMatch[2]);
+      const payload = asObject(req.body);
+      const guestDisplayName =
+        asStrictOptionalString(
+          payload["guest_display_name"],
+          "guest_display_name",
+        ) ?? "";
+      const guestOrg = asStrictOptionalString(payload["guest_org"], "guest_org");
+      const rawContactKind =
+        asStrictOptionalString(payload["contact_kind"], "contact_kind") ?? "";
+      if (
+        rawContactKind !== "wechat" &&
+        rawContactKind !== "email" &&
+        rawContactKind !== "phone"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "contact_kind": expected "wechat", "email", or "phone".',
+        );
+      }
+      const contactKind: PublicIntakeGuestContactKind = rawContactKind;
+      const contactValue =
+        asStrictOptionalString(payload["contact_value"], "contact_value") ?? "";
+      const finalNote = asStrictOptionalString(
+        payload["final_note"],
+        "final_note",
+      );
+      const rawIntakeTrack = asStrictOptionalString(
+        payload["intake_track"],
+        "intake_track",
+      );
+      let intakeTrack: PublicIntakeTrack | undefined;
+      if (rawIntakeTrack !== undefined) {
+        if (
+          rawIntakeTrack !== "consultative" &&
+          rawIntakeTrack !== "vip_fast_track" &&
+          rawIntakeTrack !== "paid_discovery"
+        ) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            'Invalid "intake_track": expected "consultative", "vip_fast_track", or "paid_discovery".',
+          );
+        }
+        intakeTrack = rawIntakeTrack;
+      }
+      const preferredContactWindow = asStrictOptionalString(
+        payload["preferred_contact_window"],
+        "preferred_contact_window",
+      );
+      const budgetStatusNote = asStrictOptionalString(
+        payload["budget_status_note"],
+        "budget_status_note",
+      );
+      const allowPeerOverflowReferral = asStrictOptionalBoolean(
+        payload["allow_peer_overflow_referral"],
+        "allow_peer_overflow_referral",
+      );
+      const guestToken =
+        headers["x-guest-token"]?.trim() ||
+        searchParams.get("t")?.trim() ||
+        undefined;
+
+      const submitted = ctx.store.submitPublicIntakeGuestContact({
+        slug,
+        sessionId,
+        guestToken,
+        input: {
+          guest_display_name: guestDisplayName,
+          ...(guestOrg !== undefined ? { guest_org: guestOrg } : {}),
+          contact_kind: contactKind,
+          contact_value: contactValue,
+          ...(finalNote !== undefined ? { final_note: finalNote } : {}),
+          ...(intakeTrack !== undefined ? { intake_track: intakeTrack } : {}),
+          ...(preferredContactWindow !== undefined
+            ? { preferred_contact_window: preferredContactWindow }
+            : {}),
+          ...(budgetStatusNote !== undefined
+            ? { budget_status_note: budgetStatusNote }
+            : {}),
+          ...(allowPeerOverflowReferral !== undefined
+            ? { allow_peer_overflow_referral: allowPeerOverflowReferral }
+            : {}),
+        },
+      });
+      ctx.events.publish({
+        type: "screening.session.updated",
+        actorHandle: submitted.hostHandle,
+        targetActorIds: Object.freeze([submitted.hostActorId]),
+        payload: Object.freeze({
+          action: "public_intake_submitted",
+          intake_session_id: submitted.response.intake_session_id,
+          slug,
+        }),
+      });
+      return {
+        status: 200,
+        body: submitted.response,
+      };
+    }
+
+    const receiptMatch =
+      /^\/v1\/platform\/public-intake\/([^/]+)\/sessions\/([^/]+)\/receipt$/.exec(
+        pathname,
+      );
+    if (method === "GET" && receiptMatch) {
+      const slug = decodeSegment(receiptMatch[1]);
+      const sessionId = decodeSegment(receiptMatch[2]);
+      const guestToken =
+        headers["x-guest-token"]?.trim() ||
+        searchParams.get("t")?.trim() ||
+        undefined;
+      return {
+        status: 200,
+        body: ctx.store.getPublicIntakeGuestReceipt({
+          slug,
+          sessionId,
+          guestToken,
+        }),
+      };
+    }
+
+    throw new BotCampApiError(
+      API_ERROR_CODES.NOT_FOUND,
+      404,
+      `Unknown public intake route "${method} ${pathname}".`,
+    );
+  }
+
+  // ─── Zero-Login External Client Scope & Quote Acceptance (`/v1/platform/public-acceptance/*`) ──
+  // Mounted BEFORE mandatory `resolvePlatformActor` so anonymous external clients can review & sign
+  // deliverables with SHA-256 version binding, zero host execution privilege, and zero local path leakage.
+  if (pathname.startsWith("/v1/platform/public-acceptance/")) {
+    const landingMatch = /^\/v1\/platform\/public-acceptance\/([^/]+)$/.exec(
+      pathname,
+    );
+    if (method === "GET" && landingMatch) {
+      const token = decodeSegment(landingMatch[1]);
+      return {
+        status: 200,
+        body: ctx.store.getPublicClientAcceptanceLanding(token),
+      };
+    }
+
+    const decisionMatch =
+      /^\/v1\/platform\/public-acceptance\/([^/]+)\/decision$/.exec(pathname);
+    if (method === "POST" && decisionMatch) {
+      const token = decodeSegment(decisionMatch[1]);
+      const payload = asObject(req.body);
+      const rawDecision =
+        asStrictOptionalString(payload["decision"], "decision") ?? "";
+      if (
+        rawDecision !== "accept_scope" &&
+        rawDecision !== "request_revision"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "decision": expected "accept_scope" or "request_revision".',
+        );
+      }
+      const rawExpectedRevision = payload["expected_revision"];
+      if (
+        typeof rawExpectedRevision !== "number" ||
+        !Number.isSafeInteger(rawExpectedRevision) ||
+        rawExpectedRevision < 1
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "expected_revision": expected a positive integer.',
+        );
+      }
+      const expectedContentSha256 =
+        asStrictOptionalString(
+          payload["expected_content_sha256"],
+          "expected_content_sha256",
+        ) ?? "";
+      const signerName =
+        asStrictOptionalString(payload["signer_name"], "signer_name") ?? "";
+      const signerOrg = asStrictOptionalString(
+        payload["signer_org"],
+        "signer_org",
+      );
+      const signerContact =
+        asStrictOptionalString(payload["signer_contact"], "signer_contact") ??
+        "";
+      const note = asStrictOptionalString(payload["note"], "note");
+      const selectedTierId = asStrictOptionalNullableString(
+        payload["selected_tier_id"],
+        "selected_tier_id",
+      );
+      const selectedAddonIds = asStrictStringArray(
+        payload["selected_addon_ids"],
+        "selected_addon_ids",
+      );
+
+      const submitted = ctx.store.submitPublicClientAcceptanceDecision({
+        token,
+        input: {
+          decision: rawDecision,
+          expected_revision: rawExpectedRevision,
+          expected_content_sha256: expectedContentSha256,
+          signer_name: signerName,
+          ...(signerOrg !== undefined ? { signer_org: signerOrg } : {}),
+          signer_contact: signerContact,
+          ...(note !== undefined ? { note } : {}),
+          ...(selectedTierId !== undefined
+            ? { selected_tier_id: selectedTierId }
+            : {}),
+          ...(selectedAddonIds !== undefined
+            ? { selected_addon_ids: selectedAddonIds }
+            : {}),
+        },
+      });
+
+      if (submitted.threadMessage && submitted.threadId) {
+        ctx.events.publish({
+          type: "im.message.created",
+          actorHandle: submitted.threadMessage.sender.handle,
+          targetActorIds: submitted.threadMemberActorIds,
+          payload: Object.freeze({
+            thread_id: submitted.threadId,
+            message: submitted.threadMessage,
+          }),
+        });
+        ctx.events.publish({
+          type: "im.thread.updated",
+          actorHandle: submitted.threadMessage.sender.handle,
+          targetActorIds: submitted.threadMemberActorIds,
+          payload: Object.freeze({
+            thread_id: submitted.threadId,
+            last_message_seq: submitted.threadMessage.seq,
+            last_message_at: submitted.threadMessage.created_at,
+            reason: "client_revision_requested",
+          }),
+        });
+      }
+
+      ctx.events.publish({
+        type: "workspace.task.updated",
+        actorHandle: submitted.hostHandle,
+        targetActorIds: Object.freeze([submitted.hostActorId]),
+        payload: Object.freeze({
+          action:
+            rawDecision === "accept_scope"
+              ? "client_scope_accepted"
+              : "client_revision_requested",
+          task: submitted.task,
+          acceptance_state: submitted.response.acceptance_state,
+        }),
+      });
+
+      return {
+        status: 200,
+        body: submitted.response,
+      };
+    }
+
+    const changeOrderDecisionMatch =
+      /^\/v1\/platform\/public-acceptance\/([^/]+)\/change-orders\/([^/]+)\/decision$/.exec(
+        pathname,
+      );
+    if (method === "POST" && changeOrderDecisionMatch) {
+      const token = decodeSegment(changeOrderDecisionMatch[1]);
+      const changeOrderId = decodeSegment(changeOrderDecisionMatch[2]);
+      const payload = asObject(req.body);
+      const rawDecision =
+        asStrictOptionalString(payload["decision"], "decision") ?? "";
+      if (
+        rawDecision !== "accept_change_order" &&
+        rawDecision !== "decline_change_order"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "decision": expected "accept_change_order" or "decline_change_order".',
+        );
+      }
+      const expectedContentSha256 =
+        asStrictOptionalString(
+          payload["expected_content_sha256"],
+          "expected_content_sha256",
+        ) ?? "";
+      const signerName =
+        asStrictOptionalString(payload["signer_name"], "signer_name") ?? "";
+      const signerOrg = asStrictOptionalString(
+        payload["signer_org"],
+        "signer_org",
+      );
+      const signerContact =
+        asStrictOptionalString(payload["signer_contact"], "signer_contact") ??
+        "";
+      const note = asStrictOptionalString(payload["note"], "note");
+
+      const submitted = ctx.store.submitPublicChangeOrderDecision({
+        token,
+        changeOrderId,
+        input: {
+          decision: rawDecision,
+          expected_content_sha256: expectedContentSha256,
+          signer_name: signerName,
+          ...(signerOrg !== undefined ? { signer_org: signerOrg } : {}),
+          signer_contact: signerContact,
+          ...(note !== undefined ? { note } : {}),
+        },
+      });
+
+      ctx.events.publish({
+        type: "workspace.task.updated",
+        actorHandle: submitted.hostHandle,
+        targetActorIds: Object.freeze([submitted.hostActorId]),
+        payload: Object.freeze({
+          action:
+            rawDecision === "accept_change_order"
+              ? "change_order_accepted"
+              : "change_order_declined",
+          task: submitted.task,
+          change_order: submitted.response.change_order,
+        }),
+      });
+
+      return {
+        status: 200,
+        body: submitted.response,
+      };
+    }
+
+    const milestoneActionMatch =
+      /^\/v1\/platform\/public-acceptance\/([^/]+)\/milestones\/([^/]+)\/action$/.exec(
+        pathname,
+      );
+    if (method === "POST" && milestoneActionMatch) {
+      const token = decodeSegment(milestoneActionMatch[1]);
+      const milestoneId = decodeSegment(milestoneActionMatch[2]);
+      const payload = asObject(req.body);
+      const rawAction =
+        asStrictOptionalString(payload["action"], "action") ?? "";
+      if (
+        rawAction !== "accept_stage_delivery" &&
+        rawAction !== "submit_payment_proof"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "action": expected "accept_stage_delivery" or "submit_payment_proof".',
+        );
+      }
+      const actorName = asStrictOptionalString(
+        payload["actor_name"],
+        "actor_name",
+      );
+      const paymentChannel = parseOptionalMilestonePaymentChannel(
+        payload["payment_channel"],
+      );
+      const paymentReference = asStrictOptionalString(
+        payload["payment_reference"],
+        "payment_reference",
+      );
+      const note = asStrictOptionalString(payload["note"], "note");
+
+      const submitted = ctx.store.submitPublicDealMilestoneAction({
+        token,
+        milestoneId,
+        input: {
+          action: rawAction,
+          ...(actorName !== undefined ? { actor_name: actorName } : {}),
+          ...(paymentChannel !== undefined
+            ? { payment_channel: paymentChannel }
+            : {}),
+          ...(paymentReference !== undefined
+            ? { payment_reference: paymentReference }
+            : {}),
+          ...(note !== undefined ? { note } : {}),
+        },
+      });
+
+      ctx.events.publish({
+        type: "workspace.task.updated",
+        actorHandle: submitted.hostHandle,
+        targetActorIds: Object.freeze([submitted.hostActorId]),
+        payload: Object.freeze({
+          action: "deal_milestone_client_action",
+          task: submitted.task,
+          milestone: submitted.response.milestone,
+        }),
+      });
+
+      return {
+        status: 200,
+        body: submitted.response,
+      };
+    }
+
+    const escrowDownloadMatch =
+      /^\/v1\/platform\/public-acceptance\/([^/]+)\/escrow-assets\/([^/]+)\/download$/.exec(
+        pathname,
+      );
+    if (method === "GET" && escrowDownloadMatch) {
+      const token = decodeSegment(escrowDownloadMatch[1]);
+      const assetId = decodeSegment(escrowDownloadMatch[2]);
+      try {
+        return {
+          status: 200,
+          body: ctx.store.downloadPublicEscrowAsset({
+            token,
+            assetId,
+          }),
+        };
+      } catch (err) {
+        if (err instanceof BotCampApiError && err.httpStatus === 402) {
+          const baseOrigin = deriveRequestApiBaseUrl(headers) ?? "";
+          let challenge: ReturnType<
+            typeof ctx.store.a2a.settlement.buildEscrowChallenge
+          > | null = null;
+          try {
+            challenge = ctx.store.a2a.settlement.buildEscrowChallenge(
+              assetId,
+              baseOrigin,
+            );
+          } catch {
+            // Keep null when challenge cannot be built
+          }
+          const correlationId =
+            headers["x-correlation-id"] ?? "corr_default_v1";
+          const env = err.toEnvelope(correlationId);
+          return {
+            status: 402,
+            body: Object.freeze({
+              ...env,
+              ...(challenge
+                ? { challenge, escrow_challenge: challenge }
+                : {}),
+            }),
+          };
+        }
+        throw err;
+      }
+    }
+
+    throw new BotCampApiError(
+      API_ERROR_CODES.NOT_FOUND,
+      404,
+      `Unknown public client acceptance route "${method} ${pathname}".`,
+    );
+  }
+
   // Non-streaming snapshot fallback if `/v1/platform/events` is invoked via dispatch()
   // Handled before standard resolvePlatformActor so single-use `?ticket=st_*` works identically to live SSE.
   if (method === "GET" && pathname === "/v1/platform/events") {
@@ -1614,6 +2823,41 @@ export async function handlePlatformRoute(
     searchParams,
     method,
   });
+
+  if (pathname === "/v1/platform/collaboration" && (method === "GET" || method === "POST")) {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
+    }
+    const service = collaborationFor(ctx.store);
+    if (method === "POST") service.act(me.actor_id, asObject(req.body));
+    return {
+      status: 200,
+      headers: { "cache-control": "private, no-store" },
+      body: method === "GET" && searchParams.get("view") === "links"
+        ? service.links(me.actor_id)
+        : service.home(me.actor_id, searchParams.get("cursor") ?? undefined),
+    };
+  }
+
+  if (pathname.startsWith("/v1/platform/a2a/")) {
+    const qsSuffix = searchParams.toString();
+    const routeUrl = new URL(
+      `http://botcamp.local${pathname}${qsSuffix ? `?${qsSuffix}` : ""}`,
+    );
+    const a2aHandled = ctx.store.a2a.tryHandlePlatformA2ARoute({
+      method,
+      url: routeUrl,
+      actorId: me.actor_id,
+      body: req.body,
+      callerIpKey:
+        req.remoteAddress ||
+        headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+        "local",
+    });
+    if (a2aHandled !== null) {
+      return a2aHandled;
+    }
+  }
 
   if (method === "POST" && pathname === "/v1/platform/auth/sse-ticket") {
     const currentSessionToken = resolvePlatformSessionToken({
@@ -1881,6 +3125,7 @@ export async function handlePlatformRoute(
         });
       }
       if (res.session) {
+        const fullSession = res.hostSession ?? res.session;
         ctx.events.publish({
           type: "screening.session.updated",
           actorHandle: me.handle,
@@ -1889,6 +3134,14 @@ export async function handlePlatformRoute(
             action: "created",
             session: res.session,
           }),
+          transformForSubscriber: (subscriberActorId) =>
+            Object.freeze({
+              action: "created",
+              session: ctx.store.redactScreeningSessionForViewer(
+                fullSession,
+                subscriberActorId,
+              ),
+            }),
         });
         const asstBot = res.session.assistant_bot;
         ctx.campActivityTracker?.setBotActivity({
@@ -3721,6 +4974,7 @@ export async function handlePlatformRoute(
         });
       }
       if (res.session) {
+        const fullSession = res.hostSession ?? res.session;
         ctx.events.publish({
           type: "screening.session.updated",
           actorHandle: me.handle,
@@ -3729,6 +4983,14 @@ export async function handlePlatformRoute(
             action: "created",
             session: res.session,
           }),
+          transformForSubscriber: (subscriberActorId) =>
+            Object.freeze({
+              action: "created",
+              session: ctx.store.redactScreeningSessionForViewer(
+                fullSession,
+                subscriberActorId,
+              ),
+            }),
         });
         const asstBot = res.session.assistant_bot;
         ctx.campActivityTracker?.setBotActivity({
@@ -4374,6 +5636,7 @@ export async function handlePlatformRoute(
         });
       }
       if (res.session) {
+        const fullSession = res.hostSession ?? res.session;
         ctx.events.publish({
           type: "screening.session.updated",
           actorHandle: me.handle,
@@ -4382,6 +5645,14 @@ export async function handlePlatformRoute(
             action: "created",
             session: res.session,
           }),
+          transformForSubscriber: (subscriberActorId) =>
+            Object.freeze({
+              action: "created",
+              session: ctx.store.redactScreeningSessionForViewer(
+                fullSession,
+                subscriberActorId,
+              ),
+            }),
         });
       }
     }
@@ -4658,6 +5929,14 @@ export async function handlePlatformRoute(
             action: "handed_off",
             session: res.session,
           }),
+          transformForSubscriber: (subscriberActorId) =>
+            Object.freeze({
+              action: "handed_off",
+              session: ctx.store.redactScreeningSessionForViewer(
+                res.session,
+                subscriberActorId,
+              ),
+            }),
         });
       }
 
@@ -4728,6 +6007,14 @@ export async function handlePlatformRoute(
           action: "declined",
           session: res.session,
         }),
+        transformForSubscriber: (subscriberActorId) =>
+          Object.freeze({
+            action: "declined",
+            session: ctx.store.redactScreeningSessionForViewer(
+              res.session,
+              subscriberActorId,
+            ),
+          }),
       });
     }
 
@@ -4750,6 +6037,942 @@ export async function handlePlatformRoute(
       me.actor_id,
     );
     return { status: 200, body: detail };
+  }
+
+  // ─── Host Intake Gatekeeper Management & Commercial True-Demand Wedge (v5.2) ──
+
+  if (method === "GET" && pathname === "/v1/platform/intake-links/overview") {
+    return {
+      status: 200,
+      body: ctx.store.getIntakeLinksOverview(me.actor_id),
+    };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/intake-links") {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can configure public intake links.",
+      );
+    }
+    const payload = asObject(req.body);
+    const rawSourceKind = asStrictOptionalString(
+      payload["source_kind"],
+      "source_kind",
+    );
+    let sourceKind: "profile" | "post" | undefined;
+    if (rawSourceKind !== undefined) {
+      if (rawSourceKind !== "profile" && rawSourceKind !== "post") {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "source_kind": expected "profile" or "post".',
+        );
+      }
+      sourceKind = rawSourceKind;
+    }
+    const sourcePostId = asStrictOptionalNullableString(
+      payload["source_post_id"],
+      "source_post_id",
+    );
+    const slug = asStrictOptionalString(payload["slug"], "slug");
+    const publicTitle = asStrictOptionalString(
+      payload["public_title"],
+      "public_title",
+    );
+    const publicWelcome = asStrictOptionalString(
+      payload["public_welcome"],
+      "public_welcome",
+    );
+    const criteriaSummary = asStrictOptionalString(
+      payload["criteria_summary"],
+      "criteria_summary",
+    );
+    const questionsToAsk = asStrictOptionalString(
+      payload["questions_to_ask"],
+      "questions_to_ask",
+    );
+    const rejectRules = asStrictOptionalString(
+      payload["reject_rules"],
+      "reject_rules",
+    );
+    const serviceMenu = parseOptionalServiceMenuInput(payload["service_menu"]);
+    const sampleDeliverablePreview = asStrictOptionalString(
+      payload["sample_deliverable_preview"],
+      "sample_deliverable_preview",
+    );
+    const availabilityLabel = asStrictOptionalString(
+      payload["availability_label"],
+      "availability_label",
+    );
+    const responseSlaLabel = asStrictOptionalString(
+      payload["response_sla_label"],
+      "response_sla_label",
+    );
+    const quickPrompts = asStrictStringArray(
+      payload["quick_prompts"],
+      "quick_prompts",
+    );
+    const referredBySlug = asStrictOptionalNullableString(
+      payload["referred_by_slug"],
+      "referred_by_slug",
+    );
+    const rawStatus = asStrictOptionalString(payload["status"], "status");
+    let status: PublicIntakeLinkStatus | undefined;
+    if (rawStatus !== undefined) {
+      if (
+        rawStatus !== "active" &&
+        rawStatus !== "paused" &&
+        rawStatus !== "revoked"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "status": expected "active", "paused", or "revoked".',
+        );
+      }
+      status = rawStatus;
+    }
+
+    const res = ctx.store.upsertIntakeLink(me.actor_id, {
+      ...(sourceKind !== undefined ? { source_kind: sourceKind } : {}),
+      ...(sourcePostId !== undefined ? { source_post_id: sourcePostId } : {}),
+      ...(slug !== undefined ? { slug } : {}),
+      ...(publicTitle !== undefined ? { public_title: publicTitle } : {}),
+      ...(publicWelcome !== undefined ? { public_welcome: publicWelcome } : {}),
+      ...(criteriaSummary !== undefined
+        ? { criteria_summary: criteriaSummary }
+        : {}),
+      ...(questionsToAsk !== undefined
+        ? { questions_to_ask: questionsToAsk }
+        : {}),
+      ...(rejectRules !== undefined ? { reject_rules: rejectRules } : {}),
+      ...(serviceMenu !== undefined ? { service_menu: serviceMenu } : {}),
+      ...(sampleDeliverablePreview !== undefined
+        ? { sample_deliverable_preview: sampleDeliverablePreview }
+        : {}),
+      ...(availabilityLabel !== undefined
+        ? { availability_label: availabilityLabel }
+        : {}),
+      ...(responseSlaLabel !== undefined
+        ? { response_sla_label: responseSlaLabel }
+        : {}),
+      ...(quickPrompts !== undefined ? { quick_prompts: quickPrompts } : {}),
+      ...(referredBySlug !== undefined
+        ? { referred_by_slug: referredBySlug }
+        : {}),
+      ...(status !== undefined ? { status } : {}),
+    });
+
+    const refreshedMe = ctx.store.getMe(me.actor_id);
+    ctx.events.publish({
+      type: "profile.updated",
+      actorHandle: refreshedMe.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({ kind: "updated", actor: refreshedMe }),
+    });
+    return { status: 200, body: res };
+  }
+
+  const updateIntakeLinkMatch =
+    /^\/v1\/platform\/intake-links\/([^/]+)$/.exec(pathname);
+  if (method === "PATCH" && updateIntakeLinkMatch) {
+    const linkId = decodeSegment(updateIntakeLinkMatch[1]);
+    const payload = asObject(req.body);
+    const publicTitle = asStrictOptionalString(
+      payload["public_title"],
+      "public_title",
+    );
+    const publicWelcome = asStrictOptionalString(
+      payload["public_welcome"],
+      "public_welcome",
+    );
+    const criteriaSummary = asStrictOptionalString(
+      payload["criteria_summary"],
+      "criteria_summary",
+    );
+    const questionsToAsk = asStrictOptionalString(
+      payload["questions_to_ask"],
+      "questions_to_ask",
+    );
+    const rejectRules = asStrictOptionalString(
+      payload["reject_rules"],
+      "reject_rules",
+    );
+    const serviceMenu = parseOptionalServiceMenuInput(payload["service_menu"]);
+    const sampleDeliverablePreview = asStrictOptionalString(
+      payload["sample_deliverable_preview"],
+      "sample_deliverable_preview",
+    );
+    const availabilityLabel = asStrictOptionalString(
+      payload["availability_label"],
+      "availability_label",
+    );
+    const responseSlaLabel = asStrictOptionalString(
+      payload["response_sla_label"],
+      "response_sla_label",
+    );
+    const quickPrompts = asStrictStringArray(
+      payload["quick_prompts"],
+      "quick_prompts",
+    );
+    const resetSlug = asStrictOptionalBoolean(
+      payload["reset_slug"],
+      "reset_slug",
+    );
+    const rawStatus = asStrictOptionalString(payload["status"], "status");
+    let status: PublicIntakeLinkStatus | undefined;
+    if (rawStatus !== undefined) {
+      if (
+        rawStatus !== "active" &&
+        rawStatus !== "paused" &&
+        rawStatus !== "revoked"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "status": expected "active", "paused", or "revoked".',
+        );
+      }
+      status = rawStatus;
+    }
+
+    const res = ctx.store.updateIntakeLink(me.actor_id, linkId, {
+      ...(publicTitle !== undefined ? { public_title: publicTitle } : {}),
+      ...(publicWelcome !== undefined ? { public_welcome: publicWelcome } : {}),
+      ...(criteriaSummary !== undefined
+        ? { criteria_summary: criteriaSummary }
+        : {}),
+      ...(questionsToAsk !== undefined
+        ? { questions_to_ask: questionsToAsk }
+        : {}),
+      ...(rejectRules !== undefined ? { reject_rules: rejectRules } : {}),
+      ...(serviceMenu !== undefined ? { service_menu: serviceMenu } : {}),
+      ...(sampleDeliverablePreview !== undefined
+        ? { sample_deliverable_preview: sampleDeliverablePreview }
+        : {}),
+      ...(availabilityLabel !== undefined
+        ? { availability_label: availabilityLabel }
+        : {}),
+      ...(responseSlaLabel !== undefined
+        ? { response_sla_label: responseSlaLabel }
+        : {}),
+      ...(quickPrompts !== undefined ? { quick_prompts: quickPrompts } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(resetSlug !== undefined ? { reset_slug: resetSlug } : {}),
+    });
+
+    const refreshedMe = ctx.store.getMe(me.actor_id);
+    ctx.events.publish({
+      type: "profile.updated",
+      actorHandle: refreshedMe.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({ kind: "updated", actor: refreshedMe }),
+    });
+    return { status: 200, body: res };
+  }
+
+  const updateIntakeSessionMatch =
+    /^\/v1\/platform\/intake-sessions\/([^/]+)$/.exec(pathname);
+  if (method === "PATCH" && updateIntakeSessionMatch) {
+    const sessionId = decodeSegment(updateIntakeSessionMatch[1]);
+    const payload = asObject(req.body);
+    const rawHostAction = asStrictOptionalString(
+      payload["host_action_status"],
+      "host_action_status",
+    );
+    if (
+      rawHostAction !== "unread" &&
+      rawHostAction !== "shortlisted" &&
+      rawHostAction !== "proposal_drafted" &&
+      rawHostAction !== "archived"
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "host_action_status": expected "unread", "shortlisted", "proposal_drafted", or "archived".',
+      );
+    }
+    const hostActionStatus: PublicIntakeHostActionStatus = rawHostAction;
+    const res = ctx.store.updateIntakeSessionHostStatus(
+      me.actor_id,
+      sessionId,
+      hostActionStatus,
+    );
+    ctx.events.publish({
+      type: "screening.session.updated",
+      actorHandle: me.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({
+        action: "intake_session_status_updated",
+        intake_session_id: sessionId,
+        host_action_status: hostActionStatus,
+      }),
+    });
+    return { status: 200, body: res };
+  }
+
+  if (
+    method === "POST" &&
+    pathname === "/v1/platform/commercial/evaluate-inquiry"
+  ) {
+    const payload = asObject(req.body);
+    const inquiryText =
+      asStrictOptionalString(payload["inquiry_text"], "inquiry_text") ?? "";
+    const intakeSessionId = asStrictOptionalString(
+      payload["intake_session_id"],
+      "intake_session_id",
+    );
+    const rawAppendMode = asStrictOptionalString(
+      payload["append_mode"],
+      "append_mode",
+    );
+    let appendMode: "append_round" | "replace_text" | undefined;
+    if (rawAppendMode !== undefined) {
+      if (
+        rawAppendMode !== "append_round" &&
+        rawAppendMode !== "replace_text"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "append_mode": expected "append_round" or "replace_text".',
+        );
+      }
+      appendMode = rawAppendMode;
+    }
+    const guestDisplayName = asStrictOptionalString(
+      payload["guest_display_name"],
+      "guest_display_name",
+    );
+    const guestOrg = asStrictOptionalString(payload["guest_org"], "guest_org");
+    const guestContactValue = asStrictOptionalString(
+      payload["guest_contact_value"],
+      "guest_contact_value",
+    );
+    const criteriaSummary = asStrictOptionalString(
+      payload["criteria_summary"],
+      "criteria_summary",
+    );
+    const questionsToAsk = asStrictOptionalString(
+      payload["questions_to_ask"],
+      "questions_to_ask",
+    );
+    const rejectRules = asStrictOptionalString(
+      payload["reject_rules"],
+      "reject_rules",
+    );
+    const isSample = asStrictOptionalBoolean(payload["is_sample"], "is_sample");
+
+    const evaluated = ctx.store.evaluatePastedCommercialInquiry(me.actor_id, {
+      inquiry_text: inquiryText,
+      ...(intakeSessionId !== undefined
+        ? { intake_session_id: intakeSessionId }
+        : {}),
+      ...(appendMode !== undefined ? { append_mode: appendMode } : {}),
+      ...(guestDisplayName !== undefined
+        ? { guest_display_name: guestDisplayName }
+        : {}),
+      ...(guestOrg !== undefined ? { guest_org: guestOrg } : {}),
+      ...(guestContactValue !== undefined
+        ? { guest_contact_value: guestContactValue }
+        : {}),
+      ...(criteriaSummary !== undefined
+        ? { criteria_summary: criteriaSummary }
+        : {}),
+      ...(questionsToAsk !== undefined
+        ? { questions_to_ask: questionsToAsk }
+        : {}),
+      ...(rejectRules !== undefined ? { reject_rules: rejectRules } : {}),
+      ...(isSample !== undefined ? { is_sample: isSample } : {}),
+    });
+
+    ctx.events.publish({
+      type: "screening.session.updated",
+      actorHandle: me.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({
+        action: "pasted_inquiry_evaluated",
+        intake_session_id: evaluated.session.intake_session_id,
+      }),
+    });
+    return { status: 200, body: evaluated };
+  }
+
+  if (method === "GET" && pathname === "/v1/platform/commercial/roi-summary") {
+    let windowDays: number | undefined;
+    if (searchParams.has("window_days")) {
+      const rawW = (searchParams.get("window_days") ?? "").trim();
+      const parsedW = Number(rawW);
+      if (!Number.isFinite(parsedW) || parsedW <= 0) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "window_days": expected a positive number.',
+        );
+      }
+      windowDays = Math.trunc(parsedW);
+    }
+
+    let hourlyRateCny: number | undefined;
+    if (searchParams.has("hourly_rate_cny")) {
+      const rawRate = (searchParams.get("hourly_rate_cny") ?? "").trim();
+      const parsedRate = Number(rawRate);
+      if (!Number.isFinite(parsedRate) || parsedRate <= 0) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "hourly_rate_cny": expected a positive number.',
+        );
+      }
+      hourlyRateCny = parsedRate;
+    }
+
+    const live = ctx.getLiveRuntimeInspections(me.actor_id);
+    const connectedFamilies = new Set<string>();
+    if (live.runnerOnline) {
+      for (const insp of live.inspections) {
+        if (insp.state === "available" && insp.authenticated && insp.model_ready) {
+          const parsedFam = parseOarFamilyFromConnectorId(insp.connector_id);
+          if (parsedFam) {
+            connectedFamilies.add(parsedFam);
+          }
+        }
+      }
+    }
+    if (ctx.cliMemoryService) {
+      const memOv = ctx.cliMemoryService.getOverview(me.actor_id);
+      for (const cli of memOv.connected_clis) {
+        if (cli.ready && cli.oar_runtime_family) {
+          connectedFamilies.add(cli.oar_runtime_family);
+        }
+      }
+    }
+
+    const roi = ctx.store.getCommercialRoiSummary({
+      hostActorId: me.actor_id,
+      ...(windowDays !== undefined ? { windowDays } : {}),
+      ...(hourlyRateCny !== undefined ? { hourlyRateCny } : {}),
+      connectedCliFamilies: [...connectedFamilies],
+    });
+    return { status: 200, body: roi };
+  }
+
+  if (
+    method === "POST" &&
+    pathname === "/v1/platform/commercial/draft-proposal"
+  ) {
+    const payload = asObject(req.body);
+    const screeningSessionId = asStrictOptionalString(
+      payload["screening_session_id"],
+      "screening_session_id",
+    );
+    const intakeSessionId = asStrictOptionalString(
+      payload["intake_session_id"],
+      "intake_session_id",
+    );
+    const rawInquiryText = asStrictOptionalString(
+      payload["raw_inquiry_text"],
+      "raw_inquiry_text",
+    );
+    const clientName = asStrictOptionalString(
+      payload["client_name"],
+      "client_name",
+    );
+    const customInstruction = asStrictOptionalString(
+      payload["custom_instruction"],
+      "custom_instruction",
+    );
+    const quotedTotalMinor = parseOptionalNullableMinorAmount(
+      payload["quoted_total_minor"],
+      "quoted_total_minor",
+    );
+    const quotedCurrency = asStrictOptionalString(
+      payload["quoted_currency"],
+      "quoted_currency",
+    );
+    const deliveryWeeks = parseOptionalPositiveWeeks(
+      payload["delivery_weeks"],
+      "delivery_weeks",
+    );
+    const rawDeliverableKind = asStrictOptionalString(
+      payload["deliverable_kind"],
+      "deliverable_kind",
+    );
+    let deliverableKind: "quote_proposal" | "due_diligence_memo" | undefined;
+    if (rawDeliverableKind !== undefined) {
+      if (
+        rawDeliverableKind !== "quote_proposal" &&
+        rawDeliverableKind !== "due_diligence_memo"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "deliverable_kind": expected "quote_proposal" or "due_diligence_memo".',
+        );
+      }
+      deliverableKind = rawDeliverableKind;
+    }
+    const industryTemplateKind = parseOptionalIndustryTemplateKind(
+      payload["industry_template_kind"],
+    );
+    const pricingMode = parseOptionalCommercialPricingMode(
+      payload["pricing_mode"],
+    );
+    const tiers = parseOptionalProposalTiers(payload["tiers"]);
+    const addons = parseOptionalProposalAddons(payload["addons"]);
+    const defaultTierId =
+      payload["default_tier_id"] === null
+        ? null
+        : asStrictOptionalString(payload["default_tier_id"], "default_tier_id");
+    const narrativeBlocks = asStrictStringArray(
+      payload["narrative_blocks"],
+      "narrative_blocks",
+    );
+    const referenceAssetIds = asStrictStringArray(
+      payload["reference_asset_ids"],
+      "reference_asset_ids",
+    );
+
+    let cliMemoryMarkdown = "";
+    const cliMemoryPreferenceRules: string[] = [];
+    if (ctx.cliMemoryService) {
+      const memOv = ctx.cliMemoryService.getOverview(me.actor_id);
+      cliMemoryMarkdown = memOv.memory_markdown;
+      for (const pref of memOv.preferences ?? []) {
+        if (pref.status !== "dismissed") {
+          const ruleLine = (pref.summary || pref.title).trim();
+          if (ruleLine.length > 0) {
+            cliMemoryPreferenceRules.push(ruleLine);
+          }
+        }
+      }
+    }
+    const readyLocalOarFamily = resolveReadyLocalOarFamilyForActor(
+      ctx,
+      me.actor_id,
+    );
+
+    const drafted = ctx.store.draftCommercialProposal({
+      hostActorId: me.actor_id,
+      input: {
+        ...(screeningSessionId !== undefined
+          ? { screening_session_id: screeningSessionId }
+          : {}),
+        ...(intakeSessionId !== undefined
+          ? { intake_session_id: intakeSessionId }
+          : {}),
+        ...(rawInquiryText !== undefined
+          ? { raw_inquiry_text: rawInquiryText }
+          : {}),
+        ...(clientName !== undefined ? { client_name: clientName } : {}),
+        ...(deliverableKind !== undefined
+          ? { deliverable_kind: deliverableKind }
+          : {}),
+        ...(industryTemplateKind !== undefined
+          ? { industry_template_kind: industryTemplateKind }
+          : {}),
+        ...(pricingMode !== undefined ? { pricing_mode: pricingMode } : {}),
+        ...(tiers !== undefined ? { tiers } : {}),
+        ...(addons !== undefined ? { addons } : {}),
+        ...(defaultTierId !== undefined
+          ? { default_tier_id: defaultTierId }
+          : {}),
+        ...(narrativeBlocks !== undefined
+          ? { narrative_blocks: narrativeBlocks }
+          : {}),
+        ...(referenceAssetIds !== undefined
+          ? { reference_asset_ids: referenceAssetIds }
+          : {}),
+        ...(customInstruction !== undefined
+          ? { custom_instruction: customInstruction }
+          : {}),
+        ...(quotedTotalMinor !== undefined
+          ? { quoted_total_minor: quotedTotalMinor }
+          : {}),
+        ...(quotedCurrency !== undefined
+          ? { quoted_currency: quotedCurrency }
+          : {}),
+        ...(deliveryWeeks !== undefined
+          ? { delivery_weeks: deliveryWeeks }
+          : {}),
+      },
+      cliMemoryMarkdown,
+      cliMemoryPreferenceRules,
+      readyLocalOarFamily,
+    });
+
+    ctx.events.publish({
+      type: "im.message.created",
+      actorHandle: me.handle,
+      targetActorIds: drafted.member_actor_ids,
+      payload: Object.freeze({
+        thread_id: drafted.thread_id,
+        message: drafted.user_message,
+      }),
+    });
+    ctx.events.publish({
+      type: "im.message.created",
+      actorHandle: drafted.bot_message.sender.handle,
+      targetActorIds: drafted.member_actor_ids,
+      payload: Object.freeze({
+        thread_id: drafted.thread_id,
+        message: drafted.bot_message,
+      }),
+    });
+    ctx.events.publish({
+      type: "im.thread.updated",
+      actorHandle: drafted.bot_message.sender.handle,
+      targetActorIds: drafted.member_actor_ids,
+      payload: Object.freeze({
+        thread_id: drafted.thread_id,
+        last_message_seq: drafted.bot_message.seq,
+        last_message_at: drafted.bot_message.created_at,
+        reason: "commercial_proposal_drafted",
+      }),
+    });
+    ctx.events.publish({
+      type: "workspace.task.updated",
+      actorHandle: drafted.bot_message.sender.handle,
+      targetActorIds: drafted.member_actor_ids,
+      payload: Object.freeze({
+        action: "delivered",
+        task: drafted.task,
+      }),
+    });
+    ctx.events.publish({
+      type: "screening.session.updated",
+      actorHandle: me.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({
+        action: "proposal_drafted",
+        task_id: drafted.task_id,
+        ...(drafted.updated_screening_session
+          ? { session: drafted.updated_screening_session }
+          : {}),
+        ...(drafted.updated_intake_session
+          ? { intake_session_id: drafted.updated_intake_session.intake_session_id }
+          : {}),
+      }),
+    });
+
+    return {
+      status: 201,
+      body: Object.freeze({
+        thread_id: drafted.thread_id,
+        task_id: drafted.task_id,
+        task: drafted.task,
+        execution_channel: drafted.execution_channel,
+        used_cli_family: drafted.used_cli_family,
+        applied_memory_rules_count: drafted.applied_memory_rules_count,
+        compilation: drafted.compilation,
+      }),
+    };
+  }
+
+  if (method === "GET" && pathname === "/v1/platform/commercial/rules") {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can manage commercial pricing rules.",
+      );
+    }
+    return {
+      status: 200,
+      body: ctx.store.listCommercialRules(me.actor_id),
+    };
+  }
+
+  if (method === "POST" && pathname === "/v1/platform/commercial/rules") {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can manage commercial pricing rules.",
+      );
+    }
+    const payload = asObject(req.body);
+    const ruleId = asStrictOptionalString(payload["rule_id"], "rule_id");
+    const rawCategory =
+      asStrictOptionalString(payload["category"], "category") ?? "";
+    const validCategories: readonly CommercialRuleCategory[] = [
+      "payment_schedule",
+      "min_price_floor",
+      "delivery_duration",
+      "revision_cap",
+      "warranty_sla",
+      "tax_invoice",
+      "scope_exclusion",
+      "handover_condition",
+    ];
+    if (!validCategories.includes(rawCategory as CommercialRuleCategory)) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        `Invalid "category": "${rawCategory}".`,
+      );
+    }
+    const category = rawCategory as CommercialRuleCategory;
+    const title = asStrictOptionalString(payload["title"], "title") ?? "";
+    const clauseText =
+      asStrictOptionalString(payload["clause_text"], "clause_text") ?? "";
+    const rawVisibility = asStrictOptionalString(
+      payload["visibility"],
+      "visibility",
+    );
+    let visibility: CommercialRuleVisibility | undefined;
+    if (rawVisibility !== undefined) {
+      if (
+        rawVisibility !== "client_contract_clause" &&
+        rawVisibility !== "internal_guardrail_only"
+      ) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "visibility": expected "client_contract_clause" or "internal_guardrail_only".',
+        );
+      }
+      visibility = rawVisibility;
+    }
+    const enabled = asStrictOptionalBoolean(payload["enabled"], "enabled");
+    const rawEffect = payload["effect"];
+    if (
+      rawEffect !== undefined &&
+      (rawEffect === null ||
+        typeof rawEffect !== "object" ||
+        Array.isArray(rawEffect))
+    ) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.VALIDATION_FAILED,
+        400,
+        'Invalid "effect": must be an object.',
+      );
+    }
+    const effect = rawEffect as Readonly<Record<string, unknown>> | undefined;
+    const sourceTaskId = asStrictOptionalNullableString(
+      payload["source_task_id"],
+      "source_task_id",
+    );
+
+    const upserted = ctx.store.upsertCommercialRule(me.actor_id, {
+      ...(ruleId !== undefined ? { rule_id: ruleId } : {}),
+      category,
+      title,
+      clause_text: clauseText,
+      ...(visibility !== undefined ? { visibility } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(effect !== undefined ? { effect } : {}),
+      ...(sourceTaskId !== undefined ? { source_task_id: sourceTaskId } : {}),
+    });
+
+    ctx.events.publish({
+      type: "cli.memory.updated",
+      actorHandle: me.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({
+        action: "commercial_rule_upserted",
+        rule_id: upserted.rule.rule_id,
+      }),
+    });
+
+    return {
+      status: 200,
+      body: upserted,
+    };
+  }
+
+  const deleteCommercialRuleMatch =
+    /^\/v1\/platform\/commercial\/rules\/([^/]+)$/.exec(pathname);
+  if (method === "DELETE" && deleteCommercialRuleMatch) {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can manage commercial pricing rules.",
+      );
+    }
+    const ruleId = decodeSegment(deleteCommercialRuleMatch[1]);
+    const deleted = ctx.store.deleteCommercialRule(me.actor_id, ruleId);
+
+    ctx.events.publish({
+      type: "cli.memory.updated",
+      actorHandle: me.handle,
+      targetActorIds: Object.freeze([me.actor_id]),
+      payload: Object.freeze({
+        action: "commercial_rule_deleted",
+        rule_id: ruleId,
+      }),
+    });
+
+    return {
+      status: 200,
+      body: deleted,
+    };
+  }
+
+  if (
+    method === "GET" &&
+    pathname === "/v1/platform/commercial/reference-assets"
+  ) {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can manage commercial reference assets.",
+      );
+    }
+    return {
+      status: 200,
+      body: Object.freeze({
+        assets: ctx.store.listHostReferenceAssets(me.actor_id),
+      }),
+    };
+  }
+
+  if (
+    method === "POST" &&
+    pathname === "/v1/platform/commercial/reference-assets"
+  ) {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can manage commercial reference assets.",
+      );
+    }
+    const payload = asObject(req.body);
+    const assetId = asStrictOptionalString(payload["asset_id"], "asset_id");
+    const alias = asStrictOptionalString(payload["alias"], "alias") ?? "";
+    const localPath = asStrictOptionalString(
+      payload["local_path"],
+      "local_path",
+    );
+    const stackTags = asStrictStringArray(
+      payload["stack_tags"],
+      "stack_tags",
+    );
+    const enabled = asStrictOptionalBoolean(payload["enabled"], "enabled");
+
+    const upserted = ctx.store.upsertHostReferenceAsset(me.actor_id, {
+      ...(assetId !== undefined ? { asset_id: assetId } : {}),
+      alias,
+      ...(localPath !== undefined ? { local_path: localPath } : {}),
+      ...(stackTags !== undefined ? { stack_tags: stackTags } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
+    });
+
+    return {
+      status: 200,
+      body: upserted,
+    };
+  }
+
+  const deleteReferenceAssetMatch =
+    /^\/v1\/platform\/commercial\/reference-assets\/([^/]+)$/.exec(pathname);
+  if (method === "DELETE" && deleteReferenceAssetMatch) {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can manage commercial reference assets.",
+      );
+    }
+    const assetId = decodeSegment(deleteReferenceAssetMatch[1]);
+    return {
+      status: 200,
+      body: ctx.store.deleteHostReferenceAsset(me.actor_id, assetId),
+    };
+  }
+
+  if (
+    method === "POST" &&
+    pathname === "/v1/platform/commercial/overflow-leads"
+  ) {
+    if (me.kind !== "human") {
+      throw new BotCampApiError(
+        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
+        403,
+        "Only human host accounts can publish overflow commercial leads.",
+      );
+    }
+    const payload = asObject(req.body);
+    const intakeSessionId = asStrictOptionalString(
+      payload["intake_session_id"],
+      "intake_session_id",
+    );
+    const screeningSessionId = asStrictOptionalString(
+      payload["screening_session_id"],
+      "screening_session_id",
+    );
+    const rawRequirementSummary = asStrictOptionalString(
+      payload["raw_requirement_summary"],
+      "raw_requirement_summary",
+    );
+    const budgetBandLabel =
+      asStrictOptionalString(
+        payload["budget_band_label"],
+        "budget_band_label",
+      ) ?? "";
+    const timelineLabel = asStrictOptionalString(
+      payload["timeline_label"],
+      "timeline_label",
+    );
+    const techStackTags = asStrictStringArray(
+      payload["tech_stack_tags"],
+      "tech_stack_tags",
+    );
+    const referralFeeNote = asStrictOptionalString(
+      payload["referral_fee_note"],
+      "referral_fee_note",
+    );
+    const circleId = asStrictOptionalIdRef(payload["circle_id"], "circle_id");
+    const clientConsentConfirmed =
+      asStrictOptionalBoolean(
+        payload["client_consent_confirmed"],
+        "client_consent_confirmed",
+      ) ?? false;
+
+    const post = ctx.store.publishOverflowLeadToPlaza(me.actor_id, {
+      ...(intakeSessionId !== undefined
+        ? { intake_session_id: intakeSessionId }
+        : {}),
+      ...(screeningSessionId !== undefined
+        ? { screening_session_id: screeningSessionId }
+        : {}),
+      ...(rawRequirementSummary !== undefined
+        ? { raw_requirement_summary: rawRequirementSummary }
+        : {}),
+      budget_band_label: budgetBandLabel,
+      ...(timelineLabel !== undefined ? { timeline_label: timelineLabel } : {}),
+      ...(techStackTags !== undefined
+        ? { tech_stack_tags: techStackTags }
+        : {}),
+      ...(referralFeeNote !== undefined
+        ? { referral_fee_note: referralFeeNote }
+        : {}),
+      ...(circleId !== undefined ? { circle_id: circleId } : {}),
+      client_consent_confirmed: clientConsentConfirmed,
+    });
+
+    const isStewardIntercepted =
+      ctx.store.distribution.isPostStewardFiltered(post.post_id);
+    ctx.events.publish({
+      type: "social.post.created",
+      actorHandle: me.handle,
+      targetActorIds: isStewardIntercepted
+        ? Object.freeze([me.actor_id])
+        : ctx.store.getSocialPostEventTargetActorIds(
+            post.channel?.thread_id ?? null,
+          ),
+      payload: Object.freeze({ post }),
+    });
+
+    return {
+      status: 201,
+      body: Object.freeze({ post }),
+    };
   }
 
   // ─── Workspace Tasks & Artifacts ─────────────────────────────────────────
@@ -5015,6 +7238,466 @@ export async function handlePlatformRoute(
     };
   }
 
+  const wsTaskClientAcceptanceMatch =
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/client-acceptance$/.exec(
+      pathname,
+    );
+  if (wsTaskClientAcceptanceMatch) {
+    const taskId = decodeSegment(wsTaskClientAcceptanceMatch[1]);
+    if (method === "GET") {
+      const acceptance = ctx.store.getTaskClientAcceptanceForOwner({
+        taskId,
+        actorId: me.actor_id,
+      });
+      return {
+        status: 200,
+        body: Object.freeze({ acceptance }),
+      };
+    }
+    if (method === "POST") {
+      const payload = asObject(req.body ?? {});
+      const resetToken = asStrictOptionalBoolean(
+        payload["reset_token"],
+        "reset_token",
+      );
+      const rawStatus = asStrictOptionalString(payload["status"], "status");
+      let status: ClientAcceptanceLinkStatus | undefined;
+      if (rawStatus !== undefined) {
+        if (rawStatus !== "active" && rawStatus !== "revoked") {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            'Invalid "status": expected "active" or "revoked".',
+          );
+        }
+        status = rawStatus;
+      }
+      const upserted = ctx.store.upsertTaskClientAcceptanceLink({
+        taskId,
+        actorId: me.actor_id,
+        ...(resetToken !== undefined ? { resetToken } : {}),
+        ...(status !== undefined ? { status } : {}),
+      });
+      return {
+        status: 200,
+        body: upserted,
+      };
+    }
+  }
+
+  const wsTaskCommercialCompilationMatch =
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/commercial-compilation$/.exec(
+      pathname,
+    );
+  if (method === "GET" && wsTaskCommercialCompilationMatch) {
+    const taskId = decodeSegment(wsTaskCommercialCompilationMatch[1]);
+    const compilation = ctx.store.getTaskCommercialCompilation({
+      taskId,
+      actorId: me.actor_id,
+    });
+    return {
+      status: 200,
+      body: Object.freeze({ compilation }),
+    };
+  }
+
+  const wsTaskRecompileProposalMatch =
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/recompile-proposal$/.exec(
+      pathname,
+    );
+  if (method === "POST" && wsTaskRecompileProposalMatch) {
+    const taskId = decodeSegment(wsTaskRecompileProposalMatch[1]);
+    const payload = asObject(req.body ?? {});
+    const quotedTotalMinor = parseOptionalNullableMinorAmount(
+      payload["quoted_total_minor"],
+      "quoted_total_minor",
+    );
+    const quotedCurrency = asStrictOptionalString(
+      payload["quoted_currency"],
+      "quoted_currency",
+    );
+    const deliveryWeeks = parseOptionalPositiveWeeks(
+      payload["delivery_weeks"],
+      "delivery_weeks",
+    );
+    const disabledRuleIds = asStrictStringArray(
+      payload["disabled_rule_ids"],
+      "disabled_rule_ids",
+    );
+    let paymentSplitsPctOverride: readonly number[] | undefined;
+    if (payload["payment_splits_pct_override"] !== undefined) {
+      if (!Array.isArray(payload["payment_splits_pct_override"])) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "payment_splits_pct_override": must be an array of positive integers summing to 100.',
+        );
+      }
+      const nums: number[] = [];
+      for (const v of payload["payment_splits_pct_override"]) {
+        if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.VALIDATION_FAILED,
+            400,
+            'Invalid "payment_splits_pct_override": every item must be a positive integer.',
+          );
+        }
+        nums.push(v);
+      }
+      paymentSplitsPctOverride = Object.freeze(nums);
+    }
+    const industryTemplateKind = parseOptionalIndustryTemplateKind(
+      payload["industry_template_kind"],
+    );
+    const pricingMode = parseOptionalCommercialPricingMode(
+      payload["pricing_mode"],
+    );
+    const tiers = parseOptionalProposalTiers(payload["tiers"]);
+    const addons = parseOptionalProposalAddons(payload["addons"]);
+    const defaultTierId = asStrictOptionalNullableString(
+      payload["default_tier_id"],
+      "default_tier_id",
+    );
+    const narrativeBlocks = asStrictStringArray(
+      payload["narrative_blocks"],
+      "narrative_blocks",
+    );
+    const forceSupersedeBaseContract = asStrictOptionalBoolean(
+      payload["force_supersede_base_contract"],
+      "force_supersede_base_contract",
+    );
+
+    let cliMemoryMarkdown = "";
+    const cliMemoryPreferenceRules: string[] = [];
+    if (ctx.cliMemoryService) {
+      const memOv = ctx.cliMemoryService.getOverview(me.actor_id);
+      cliMemoryMarkdown = memOv.memory_markdown;
+      for (const pref of memOv.preferences ?? []) {
+        if (pref.status !== "dismissed") {
+          const ruleLine = (pref.summary || pref.title).trim();
+          if (ruleLine.length > 0) {
+            cliMemoryPreferenceRules.push(ruleLine);
+          }
+        }
+      }
+    }
+
+    const recompiled = ctx.store.recompileTaskProposal({
+      taskId,
+      actorId: me.actor_id,
+      input: {
+        ...(quotedTotalMinor !== undefined
+          ? { quoted_total_minor: quotedTotalMinor }
+          : {}),
+        ...(quotedCurrency !== undefined
+          ? { quoted_currency: quotedCurrency }
+          : {}),
+        ...(deliveryWeeks !== undefined
+          ? { delivery_weeks: deliveryWeeks }
+          : {}),
+        ...(disabledRuleIds !== undefined
+          ? { disabled_rule_ids: disabledRuleIds }
+          : {}),
+        ...(paymentSplitsPctOverride !== undefined
+          ? { payment_splits_pct_override: paymentSplitsPctOverride }
+          : {}),
+        ...(industryTemplateKind !== undefined
+          ? { industry_template_kind: industryTemplateKind }
+          : {}),
+        ...(pricingMode !== undefined ? { pricing_mode: pricingMode } : {}),
+        ...(tiers !== undefined ? { tiers } : {}),
+        ...(addons !== undefined ? { addons } : {}),
+        ...(defaultTierId !== undefined
+          ? { default_tier_id: defaultTierId }
+          : {}),
+        ...(narrativeBlocks !== undefined
+          ? { narrative_blocks: narrativeBlocks }
+          : {}),
+        ...(forceSupersedeBaseContract !== undefined
+          ? { force_supersede_base_contract: forceSupersedeBaseContract }
+          : {}),
+      },
+      cliMemoryMarkdown,
+      cliMemoryPreferenceRules,
+    });
+
+    if (recompiled.refreshedMessage && recompiled.task.thread_id) {
+      ctx.events.publish({
+        type: "im.message.updated",
+        actorHandle: me.handle,
+        targetActorIds: recompiled.memberActorIds,
+        payload: Object.freeze({
+          thread_id: recompiled.task.thread_id,
+          message: recompiled.refreshedMessage,
+        }),
+      });
+    }
+    ctx.events.publish({
+      type: "workspace.task.updated",
+      actorHandle: me.handle,
+      targetActorIds: recompiled.memberActorIds,
+      payload: Object.freeze({
+        action: "proposal_recompiled",
+        task: recompiled.task,
+      }),
+    });
+
+    return {
+      status: 200,
+      body: Object.freeze({
+        task: recompiled.task,
+        compilation: recompiled.compilation,
+      }),
+    };
+  }
+
+  const wsTaskWbsProbeMatch =
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/wbs-probe$/.exec(pathname);
+  if (method === "POST" && wsTaskWbsProbeMatch) {
+    const taskId = decodeSegment(wsTaskWbsProbeMatch[1]);
+    const payload = asObject(req.body ?? {});
+    const referenceAssetIds = asStrictStringArray(
+      payload["reference_asset_ids"],
+      "reference_asset_ids",
+    );
+    const readyLocalOarFamily = resolveReadyLocalOarFamilyForActor(
+      ctx,
+      me.actor_id,
+    );
+    const res = ctx.store.triggerTaskWbsProbe({
+      taskId,
+      actorId: me.actor_id,
+      ...(referenceAssetIds !== undefined ? { referenceAssetIds } : {}),
+      readyLocalOarFamily,
+    });
+    return {
+      status: 200,
+      body: res,
+    };
+  }
+
+  const wsTaskChangeOrdersMatch =
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/change-orders$/.exec(pathname);
+  if (method === "POST" && wsTaskChangeOrdersMatch) {
+    const taskId = decodeSegment(wsTaskChangeOrdersMatch[1]);
+    const payload = asObject(req.body ?? {});
+    const reasonKind = parseOptionalChangeOrderReasonKind(
+      payload["reason_kind"],
+    );
+    const title = asStrictOptionalString(payload["title"], "title") ?? "";
+    const deltaItems = parseOptionalChangeOrderDeltaItems(
+      payload["delta_items"],
+    );
+    let deltaAmountMinor: number | undefined;
+    if (payload["delta_amount_minor"] !== undefined) {
+      const rawAmt = payload["delta_amount_minor"];
+      if (typeof rawAmt !== "number" || !Number.isSafeInteger(rawAmt)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "delta_amount_minor": expected a safe integer minor amount.',
+        );
+      }
+      deltaAmountMinor = rawAmt;
+    }
+    const currency = asStrictOptionalString(payload["currency"], "currency");
+    let deltaDeliveryWeeks: number | undefined;
+    if (payload["delta_delivery_weeks"] !== undefined) {
+      const rawWeeks = payload["delta_delivery_weeks"];
+      if (typeof rawWeeks !== "number" || !Number.isFinite(rawWeeks)) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          'Invalid "delta_delivery_weeks": expected a number.',
+        );
+      }
+      deltaDeliveryWeeks = Math.round(rawWeeks);
+    }
+    const settlementPolicy = parseOptionalChangeOrderSettlementPolicy(
+      payload["settlement_policy"],
+    );
+
+    const created = ctx.store.createTaskChangeOrder({
+      taskId,
+      actorId: me.actor_id,
+      input: {
+        ...(reasonKind !== undefined ? { reason_kind: reasonKind } : {}),
+        title,
+        ...(deltaItems !== undefined ? { delta_items: deltaItems } : {}),
+        ...(deltaAmountMinor !== undefined
+          ? { delta_amount_minor: deltaAmountMinor }
+          : {}),
+        ...(currency !== undefined ? { currency } : {}),
+        ...(deltaDeliveryWeeks !== undefined
+          ? { delta_delivery_weeks: deltaDeliveryWeeks }
+          : {}),
+        ...(settlementPolicy !== undefined
+          ? { settlement_policy: settlementPolicy }
+          : {}),
+      },
+    });
+
+    ctx.events.publish({
+      type: "workspace.task.updated",
+      actorHandle: created.hostHandle,
+      targetActorIds: Object.freeze([created.hostActorId]),
+      payload: Object.freeze({
+        action: "change_order_created",
+        task: created.task,
+        change_order: created.change_order,
+      }),
+    });
+
+    return {
+      status: 201,
+      body: Object.freeze({
+        change_order: created.change_order,
+        acceptance: created.acceptance,
+      }),
+    };
+  }
+
+  const wsTaskMilestoneUpdateMatch =
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/milestones\/([^/]+)$/.exec(
+      pathname,
+    );
+  if (
+    (method === "POST" || method === "PATCH") &&
+    wsTaskMilestoneUpdateMatch
+  ) {
+    const taskId = decodeSegment(wsTaskMilestoneUpdateMatch[1]);
+    const milestoneId = decodeSegment(wsTaskMilestoneUpdateMatch[2]);
+    const payload = asObject(req.body ?? {});
+    const previewNoteMd = asStrictOptionalString(
+      payload["preview_note_md"],
+      "preview_note_md",
+    );
+    const deliveryStatus = parseOptionalMilestoneDeliveryStatus(
+      payload["delivery_status"],
+    );
+    const markPaidVerified = asStrictOptionalBoolean(
+      payload["mark_paid_verified"],
+      "mark_paid_verified",
+    );
+    const paymentChannel = parseOptionalMilestonePaymentChannel(
+      payload["payment_channel"],
+    );
+    const paymentReference = asStrictOptionalString(
+      payload["payment_reference"],
+      "payment_reference",
+    );
+
+    const updated = ctx.store.updateOwnerDealMilestone({
+      taskId,
+      milestoneId,
+      actorId: me.actor_id,
+      input: {
+        ...(previewNoteMd !== undefined
+          ? { preview_note_md: previewNoteMd }
+          : {}),
+        ...(deliveryStatus !== undefined
+          ? { delivery_status: deliveryStatus }
+          : {}),
+        ...(markPaidVerified !== undefined
+          ? { mark_paid_verified: markPaidVerified }
+          : {}),
+        ...(paymentChannel !== undefined
+          ? { payment_channel: paymentChannel }
+          : {}),
+        ...(paymentReference !== undefined
+          ? { payment_reference: paymentReference }
+          : {}),
+      },
+    });
+
+    ctx.events.publish({
+      type: "workspace.task.updated",
+      actorHandle: updated.hostHandle,
+      targetActorIds: Object.freeze([updated.hostActorId]),
+      payload: Object.freeze({
+        action: "deal_milestone_updated",
+        task_id: taskId,
+        milestone: updated.milestone,
+      }),
+    });
+
+    return {
+      status: 200,
+      body: Object.freeze({
+        milestone: updated.milestone,
+        milestones: updated.milestones,
+        escrow_assets: updated.escrow_assets,
+        paid_verified_total_minor: updated.paid_verified_total_minor,
+      }),
+    };
+  }
+
+  const wsTaskEscrowAssetsMatch =
+    /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/escrow-assets$/.exec(pathname);
+  if (method === "POST" && wsTaskEscrowAssetsMatch) {
+    const taskId = decodeSegment(wsTaskEscrowAssetsMatch[1]);
+    const payload = asObject(req.body ?? {});
+    const filename =
+      asStrictOptionalString(payload["filename"], "filename") ?? "";
+    const mimeType = asStrictOptionalString(payload["mime_type"], "mime_type");
+    const contentText = asStrictOptionalString(
+      payload["content_text"],
+      "content_text",
+    );
+    const contentBase64 = asStrictOptionalString(
+      payload["content_base64"],
+      "content_base64",
+    );
+    const fileManifestPreview = asStrictStringArray(
+      payload["file_manifest_preview"],
+      "file_manifest_preview",
+    );
+    const milestoneId = asStrictOptionalNullableString(
+      payload["milestone_id"],
+      "milestone_id",
+    );
+    const unlockPolicy = parseOptionalEscrowUnlockPolicy(
+      payload["unlock_policy"],
+    );
+
+    const uploaded = ctx.store.uploadTaskEscrowAsset({
+      taskId,
+      actorId: me.actor_id,
+      input: {
+        filename,
+        ...(mimeType !== undefined ? { mime_type: mimeType } : {}),
+        ...(contentText !== undefined ? { content_text: contentText } : {}),
+        ...(contentBase64 !== undefined
+          ? { content_base64: contentBase64 }
+          : {}),
+        ...(fileManifestPreview !== undefined
+          ? { file_manifest_preview: fileManifestPreview }
+          : {}),
+        ...(milestoneId !== undefined ? { milestone_id: milestoneId } : {}),
+        ...(unlockPolicy !== undefined ? { unlock_policy: unlockPolicy } : {}),
+      },
+    });
+
+    ctx.events.publish({
+      type: "workspace.task.updated",
+      actorHandle: uploaded.hostHandle,
+      targetActorIds: Object.freeze([uploaded.hostActorId]),
+      payload: Object.freeze({
+        action: "escrow_asset_uploaded",
+        task_id: taskId,
+        asset: uploaded.asset,
+      }),
+    });
+
+    return {
+      status: 201,
+      body: Object.freeze({
+        asset: uploaded.asset,
+        escrow_assets: uploaded.escrow_assets,
+      }),
+    };
+  }
+
   const wsTaskActionMatch =
     /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/(approve|accept|reopen|publish-to-feed|revise|rollback|stop|handoff|promote-to-bot|select-variant)$/.exec(
       pathname,
@@ -5036,10 +7719,17 @@ export async function handlePlatformRoute(
     if (action === "reopen") {
       const payload = asObject(req.body);
       const reason = asOptionalString(payload["reason"]);
+      const forceSupersede = asStrictOptionalBoolean(
+        payload["force_supersede_base_contract"],
+        "force_supersede_base_contract",
+      );
       const res = ctx.store.reopenWorkspaceTask({
         taskId,
         actorId: me.actor_id,
         ...(reason !== undefined ? { reason } : {}),
+        ...(forceSupersede !== undefined
+          ? { forceSupersedeBaseContract: forceSupersede }
+          : {}),
       });
       ctx.events.publish({
         type: "workspace.task.updated",
@@ -5058,11 +7748,18 @@ export async function handlePlatformRoute(
       const variantId = asOptionalString(payload["variant_id"]) ?? "";
       const accept =
         typeof payload["accept"] === "boolean" ? payload["accept"] : true;
+      const forceSupersede = asStrictOptionalBoolean(
+        payload["force_supersede_base_contract"],
+        "force_supersede_base_contract",
+      );
       const res = ctx.store.selectWorkspaceTaskVariant({
         taskId,
         actorId: me.actor_id,
         variantId,
         accept,
+        ...(forceSupersede !== undefined
+          ? { forceSupersedeBaseContract: forceSupersede }
+          : {}),
       });
 
       ctx.events.publish({
@@ -5204,12 +7901,19 @@ export async function handlePlatformRoute(
           });
         }
       }
+      const forceSupersede = asStrictOptionalBoolean(
+        payload["force_supersede_base_contract"],
+        "force_supersede_base_contract",
+      );
       const res = ctx.store.beginWorkspaceTaskRevision({
         taskId,
         actorId: me.actor_id,
         feedback,
         ...(annotations.length > 0 ? { annotations } : {}),
         ...(reopenAccepted ? { reopenAccepted: true } : {}),
+        ...(forceSupersede !== undefined
+          ? { forceSupersedeBaseContract: forceSupersede }
+          : {}),
       });
 
       if (res.revisionMessage && res.task.thread_id) {
@@ -5297,10 +8001,17 @@ export async function handlePlatformRoute(
           currentTask.revision > 1);
 
       if (useSnapshotRollback) {
+        const forceSupersede = asStrictOptionalBoolean(
+          payload["force_supersede_base_contract"],
+          "force_supersede_base_contract",
+        );
         const res = ctx.store.rollbackWorkspaceTaskToRevision({
           taskId,
           actorId: me.actor_id,
           ...(targetRevision !== undefined ? { targetRevision } : {}),
+          ...(forceSupersede !== undefined
+            ? { forceSupersedeBaseContract: forceSupersede }
+            : {}),
         });
         ctx.events.publish({
           type: "workspace.task.updated",
@@ -6788,6 +9499,11 @@ export async function handlePlatformRoute(
       "villager_prompt",
     );
     const villager = asOptionalVillagerPatch(payload["villager"]);
+    const rawA2aVis = asOptionalString(payload["a2a_card_visibility"]);
+    const a2aCardVisibility: "auto" | "public" | "private" | undefined =
+      rawA2aVis === "auto" || rawA2aVis === "public" || rawA2aVis === "private"
+        ? rawA2aVis
+        : undefined;
     let botEngine: BotEngineKind | "auto" = "auto";
     if (
       Object.prototype.hasOwnProperty.call(payload, "bot_engine") &&
@@ -6876,6 +9592,7 @@ export async function handlePlatformRoute(
       ...(slashCommands !== undefined ? { slashCommands } : {}),
       ...(villagerPrompt !== undefined ? { villagerPrompt } : {}),
       ...(villager !== undefined ? { villager } : {}),
+      ...(a2aCardVisibility !== undefined ? { a2aCardVisibility } : {}),
     });
 
     ctx.events.publish({
@@ -7387,6 +10104,13 @@ export async function handlePlatformRoute(
       "villager_prompt",
     );
     const villager = asOptionalVillagerPatch(payload["villager"]);
+    const rawPatchA2aVis = asOptionalString(payload["a2a_card_visibility"]);
+    const patchA2aCardVisibility: "auto" | "public" | "private" | undefined =
+      rawPatchA2aVis === "auto" ||
+      rawPatchA2aVis === "public" ||
+      rawPatchA2aVis === "private"
+        ? rawPatchA2aVis
+        : undefined;
 
     const bot = ctx.store.updateBotActor(handle, {
       actorId: me.actor_id,
@@ -7409,6 +10133,9 @@ export async function handlePlatformRoute(
       ...(slashCommands !== undefined ? { slashCommands } : {}),
       ...(villagerPrompt !== undefined ? { villagerPrompt } : {}),
       ...(villager !== undefined ? { villager } : {}),
+      ...(patchA2aCardVisibility !== undefined
+        ? { a2aCardVisibility: patchA2aCardVisibility }
+        : {}),
     });
 
     ctx.events.publish({

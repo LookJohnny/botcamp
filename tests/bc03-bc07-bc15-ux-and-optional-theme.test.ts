@@ -608,19 +608,19 @@ describe("BC03 + BC07 Frontend + BC15: Shortest Content/Chat Path, Deterministic
     expect(resolveSectionAfterMinimalistToggle("workspace", true)).toBe("workspace");
     expect(resolveSectionAfterMinimalistToggle("camp", false)).toBe("camp");
 
-    // Verify GlobalRail 1-click toggle & camp hiding
+    // Verify GlobalRail 1-click toggle, Plaza preservation & 3D camp decoupling
     const railSrc = fs.readFileSync(
       path.join(componentsRoot, "GlobalRail.tsx"),
       "utf8",
     );
     expect(railSrc).toContain('data-testid="toggle-minimalist-mode-btn"');
-    expect(railSrc).toContain("{!minimalistMode ? (");
-    expect(railSrc).toContain('data-testid="rail-camp"');
+    expect(railSrc).toContain('data-testid="rail-plaza"');
+    expect(railSrc).not.toContain('data-testid="rail-camp"');
 
     // Verify ImStage, WorkspaceStage, PlazaStage hide optional gamification when minimalistMode is ON
     const imSrc = fs.readFileSync(path.join(componentsRoot, "ImStage.tsx"), "utf8");
     expect(imSrc).toContain("minimalistMode");
-    expect(imSrc).toContain('data-testid="toggle-camp-pip-btn"');
+    expect(imSrc).not.toContain('data-testid="toggle-camp-pip-btn"');
     expect(imSrc).toContain('data-testid="msg-delivery-status"');
     expect(imSrc).toContain('data-testid="task-stage-badge"');
     expect(imSrc).toContain('data-testid="composer-draft-saved-hint"');

@@ -1,0 +1,4 @@
+interface:
+  display_name: "BotCamp 上线前验收"
+  short_description: "核对候选包、跨入口授权、真实交付与用户体验，给出有证据的发布建议"
+  default_prompt: "使用 $botcamp-prelaunch 验收当前 BotCamp 候选版，执行可安全完成的检查，列出证据、阻断项和复测步骤，不发布。"

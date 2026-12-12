@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BOTCAMP_MEMORY_FILENAME,
   BOTCAMP_MEMORY_INDEX_END,
@@ -1335,5 +1335,121 @@ describe("V49 「我的小本本」 CLI-Native Memory (`MEMORY.md`), Auto-Connec
       .prepare("SELECT COUNT(*) AS n FROM im_threads WHERE title = ?")
       .get(legacyTitle) as { readonly n: number };
     expect(threadCount.n).toBe(0);
+  });
+
+  async function preparePulseReceipt() {
+    const gateway = new BotCampApiGateway({ platformDbPath: ":memory:", allowDevImpersonation: false });
+    activeGateways.push(gateway);
+    const { actor, headers } = await registerHuman(gateway, "lin_receipt", "林回执");
+    const { deviceToken } = await pairRunnerForUser(gateway, headers);
+    await sendHeartbeat(gateway, deviceToken, [
+      makeInspection({ family: "codex", state: "available", authenticated: true }),
+    ]);
+    const boot = await gateway.dispatch({
+      method: "POST", path: "/v1/platform/cli-memory/bootstrap", headers, body: {},
+    });
+    expect(boot.status).toBe(200);
+    const job = await claimJob(gateway, deviceToken);
+    if (!job || job.job_kind !== "memory_pulse") throw new Error("Expected a memory job");
+    expect(job.job_id).toBe((boot.body as CliMemoryBootstrapResult).job_id);
+    const overview = async () => {
+      const res = await gateway.dispatch({
+        method: "GET", path: "/v1/platform/cli-memory/overview", headers,
+      });
+      expect(res.status).toBe(200);
+      return res.body as CliMemoryOverviewResponse;
+    };
+    const complete = (claimed: RunnerBotJobView, extraIntents: readonly object[] = []) =>
+      gateway.dispatch({
+        method: "POST",
+        path: `/v1/runner/jobs/${claimed.job_id}/complete`,
+        headers: {
+          "x-device-credential": deviceToken,
+          "x-task-grant-token": claimed.task_grant_token ?? "",
+        },
+        body: {
+          lease_epoch: claimed.lease_epoch,
+          assistant_text: "已整理本周交付清单。",
+          memory_pulse_receipt: {
+            memory_markdown: "# 我的小本本 · MEMORY.md\n\n本周交付清单",
+            memory_file_path: "/tmp/qa-notebook/MEMORY.md",
+            source_cli_family: "codex",
+            pulse_mode: "discover",
+            intents: [
+              { intent_id: "int_delivery", title: "整理本周交付清单", kind: "explicit", status: "new" },
+              ...extraIntents,
+            ],
+          },
+        },
+      });
+    return { gateway, actor, headers, deviceToken, job, overview, complete };
+  }
+
+  it("7) drops a stale schedule link, preserves both intents and posts only one callback on replay", async () => {
+    const { gateway, actor, job, overview, complete } = await preparePulseReceipt();
+    const stale = [{
+      intent_id: "int_brief", title: "汇总工作日早报", kind: "explicit",
+      status: "scheduled", linked_schedule_id: "missing_schedule",
+    }];
+    const notifications: string[] = [];
+    const unsubscribe = gateway.platformEvents.subscribe(actor.actor_id, event => {
+      if (event.type === "im.message.created" || event.type === "cli.memory.updated") {
+        notifications.push(event.type);
+      }
+    });
+    try {
+      const result = await complete(job, stale);
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({ replayed: false, job: { status: "completed" } });
+      const saved = await overview();
+      expect(saved.active_pulse_status).toBe("completed");
+      expect(saved.counts).toMatchObject({ total: 2, scheduled_count: 0 });
+      expect(saved.intents.find(i => i.intent_id === "int_brief")).toMatchObject({
+        linked_schedule_id: null, status: "new",
+      });
+      expect(saved.intents.find(i => i.intent_id === "int_delivery")?.status).toBe("new");
+      expect(saved.memory_markdown).not.toContain("missing_schedule");
+      const replay = await complete(job, stale);
+      expect(replay.status).toBe(200);
+      expect(replay.body).toMatchObject({ replayed: true });
+      expect(notifications.sort()).toEqual(["cli.memory.updated", "im.message.created"]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("8) rolls back a failed receipt, reports a safe error and accepts a fresh manual pulse", async () => {
+    const { gateway, headers, deviceToken, job, overview, complete } = await preparePulseReceipt();
+    const before = await overview();
+    const internal = "qa-private-database-detail";
+    const render = vi.spyOn(gateway.platformStore, "renderAuthoritativeCommercialRulesSection")
+      .mockImplementationOnce(() => { throw new Error(internal); });
+    try {
+      const result = await complete(job);
+      expect(render).toHaveBeenCalledOnce();
+      expect(result.status).toBe(422);
+      expect(JSON.stringify(result.body)).not.toContain(internal);
+    } finally {
+      render.mockRestore();
+    }
+    expect(gateway.platformStore.getRunnerBotJob(job.job_id).status).toBe("failed");
+    const failed = await overview();
+    expect(failed.active_pulse_status).toBe("failed");
+    expect(failed.active_pulse_error).toContain("保存");
+    expect(failed.active_pulse_error).not.toContain(internal);
+    expect(failed.intents).toEqual(before.intents);
+    expect(failed.memory_markdown).toBe(before.memory_markdown);
+    expect(failed.memory_file_path).toBe(before.memory_file_path);
+    expect(failed.last_pulsed_at).toBe(before.last_pulsed_at);
+    const retry = await gateway.dispatch({
+      method: "POST", path: "/v1/platform/cli-memory/pulse", headers, body: { mode: "discover" },
+    });
+    expect(retry.status).toBe(201);
+    const next = await claimJob(gateway, deviceToken);
+    if (!next || next.job_kind !== "memory_pulse") throw new Error("Expected a new memory job");
+    expect(next.job_id).not.toBe(job.job_id);
+    expect(next.job_id).toBe((retry.body as CliMemoryPulseEnqueueResult).job_id);
+    expect((await complete(next)).status).toBe(200);
+    expect((await overview()).active_pulse_status).toBe("completed");
   });
 });

@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BotCamp · 从一次机会到下一次合作</title>
+<style>
+:root{--ink:#202b26;--muted:#616961;--edge:#dfe4db;--green:#17593f;--wash:#e5f1e8}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft Yahei",sans-serif;background:#fbfaf7;color:var(--ink);overflow-wrap:anywhere}
+button,a,textarea,input{font:inherit;color:inherit}
+button,a{cursor:pointer}
+button{background:none;border:0;font-weight:550;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 12px;line-height:1.5;border-radius:9px}
+button:hover{background:#e9ebe5}
+:focus-visible{outline:3px solid #c3763c;outline-offset:3px}
+svg{width:19px;height:19px;flex:none}
+nav{position:fixed;inset:0 auto 0 0;width:198px;padding:30px 16px 22px;display:flex;flex-direction:column;gap:7px;background:#f0f0eb;border-right:1px solid var(--edge)}
+nav button{justify-content:flex-start;gap:13px;width:100%;padding:12px 15px;color:#49564e}
+nav button[aria-current]{color:var(--green);background:#fff;box-shadow:0 1px 4px #1733270c}
+nav button:last-child{margin-top:auto;font-size:13px}
+.logo{display:flex;align-items:center;font-size:20px;letter-spacing:-.7px;font-weight:750;gap:9px;margin:0 0 35px 10px}
+.logo svg{width:33px;height:33px}
+.page{margin-left:198px}
+header{border-bottom:1px solid var(--edge);padding:15px clamp(22px,4vw,62px);display:flex;align-items:center;justify-content:space-between;gap:10px;background:#ffffff96}
+header span{font-size:13px;color:var(--muted)}
+main{width:min(96%,930px);margin:auto;padding:35px 24px 72px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(24px,2.2vw,31px);line-height:1.35;letter-spacing:-.04em}
+h2{font-size:22px;line-height:1.4;letter-spacing:-.02em}
+h3{font-size:16px}
+small,.fine{color:var(--muted);font-size:13px}
+.row,.spread,.actions,.pill{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.spread{justify-content:space-between}
+.actions{margin-top:20px}
+.pill{display:inline-flex;font-weight:600;font-size:13px;color:var(--green);background:var(--wash);padding:4px 10px;border-radius:7px;gap:6px}
+.pill.amber{background:#fff1da;color:#8b541a}
+.sub{margin-top:7px;color:var(--muted)}
+.main,.outline,a.download{padding:10px 16px;font-size:14px;border-radius:9px}
+.main,a.download{background:var(--green);color:white;text-decoration:none}
+.main:hover,a.download:hover{background:#104334}
+.outline{border:1px solid #d5d9d3;background:#fff}
+.outline:hover{background:#f6f7f4;border-color:#abbcb0}
+.link{font-size:14px;color:var(--green)}
+.panel{background:#fff;border:1px solid var(--edge);border-radius:17px;margin:21px 0;padding:24px 27px;box-shadow:0 2px 5px #263c3204}
+.hero{background:linear-gradient(145deg,#edf5ec 0,#fff 54%);border-color:#d6e1d5}
+.hero>h2{margin:17px 0 6px;font-size:clamp(20px,2vw,26px)}
+.hero .lead{max-width:680px;color:#435749}
+.give{display:grid;grid-template-columns:1fr 1fr;gap:26px;margin:21px 0 12px;border-block:1px solid var(--edge);padding-block:17px}
+.give>div+div{padding-left:24px;border-left:1px solid var(--edge)}
+.give h3{color:var(--green);margin-bottom:5px;font-size:14px}
+summary{cursor:pointer;color:var(--green);font-size:14px;font-weight:580;padding:5px 0}
+details p,.quote,.note{font-size:14px;padding:13px 16px;background:#f5f3ed;border-radius:9px;margin-top:8px}
+.quote{border-left:3px solid #669078;background:#f1f6f0}
+.choice{display:flex;flex-direction:column;align-items:stretch;text-align:left;border-radius:12px;border:1px solid var(--edge);padding:18px 21px;background:white;width:100%;gap:4px}
+.choice:hover{border-color:#95ac9e;background:#f9fcf9}
+.choice b{font-size:16px}
+.choices{display:grid;gap:12px;margin-top:13px}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.label{font-size:13px;color:var(--muted);font-weight:500;display:flex;align-items:center;gap:7px}
+.benefit{font-size:14px;color:#526059;font-weight:400}
+h3.section{margin:28px 0 10px}
+.chat{display:flex;gap:13px;padding:14px 0;align-items:start}
+.chat+.chat{border-top:1px solid #edf0eb}
+.avatar{width:35px;height:35px;flex:none;border-radius:11px;background:var(--wash);color:var(--green);font-size:15px;display:grid;place-items:center;font-weight:650}
+.chat.peer .avatar{color:#8b541a;background:#faedd6}
+.chat b{display:block;font-size:14px;margin-bottom:4px}
+.chat p{white-space:pre-line}
+.steps{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:19px 0 0}
+.step{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:7px}
+.step.current,.step.done{color:var(--green);font-weight:600}
+.step i{width:22px;height:22px;border-radius:50%;font-size:12px;background:#e8e9e4;display:grid;place-items:center;font-style:normal}
+.step.current i,.step.done i{background:var(--green);color:white}
+textarea,input[type=text]{width:100%;font-size:15px;background:white;border:1px solid #cdd4cd;border-radius:9px;padding:11px 13px;resize:vertical;display:block;margin:8px 0;color:var(--ink)}
+label{display:block;padding:5px 0}
+input[type=checkbox]{accent-color:var(--green);width:16px;height:16px;vertical-align:middle;margin-right:8px}
+dialog{width:min(92%,510px);border:none;background:white;color:var(--ink);padding:27px;border-radius:18px;box-shadow:0 12px 60px #132a1b24}
+dialog::backdrop{background:#14271e5c}
+dialog h2{font-size:20px}
+dialog .sub{margin-bottom:14px}
+.rule{border-top:1px solid var(--edge);padding-top:16px;margin-top:18px}
+.report{white-space:pre-wrap;padding:17px 20px;background:#f8f9f5;border-radius:10px;font-size:15px;line-height:1.8;margin:15px 0}
+#notice{position:fixed;bottom:28px;left:50%;transform:translateX(-50%);background:#203a30;color:white;padding:9px 17px;max-width:92%;border-radius:10px;z-index:4;pointer-events:none}
+#notice:empty{display:none}
+@media(max-width:800px){
+nav{inset:auto 0 0 0;width:100%;z-index:3;background:#fff;flex-direction:row;border:0;border-top:1px solid var(--edge);padding:6px 4px max(6px,env(safe-area-inset-bottom));gap:0}
+nav button,nav button:last-child{font-size:12px;padding:7px 3px;gap:3px;flex-direction:column;margin:0}
+nav button[aria-current]{background:var(--wash);box-shadow:none}
+.page{margin:0}main{width:100%;padding:25px 18px 112px}.logo{display:none}header{padding:13px 18px}header span{font-size:12px}
+.panel{padding:19px 17px;margin:16px 0}.hero>h2{margin-top:13px}
+.give,.duo{grid-template-columns:1fr;gap:13px}.give>div+div{border-left:0;padding:0}
+.actions{gap:6px}.steps{gap:5px}.step{gap:3px;font-size:12px}.step i{width:18px;height:18px}.choice{padding:15px}
+#notice{bottom:90px;min-width:210px;text-align:center}
+}
+</style>
+<body>
+<nav aria-label="演示导航" id="nav"></nav>
+<div class="page"><header><b id="heading"></b><span>V55 交互原型 · 全部为模拟数据</span></header>
+<main id="view"></main></div>
+<dialog id="modal" aria-labelledby="modalTitle"></dialog>
+<div id="notice" role="status"></div>
+<script>
+const items=[
+  {
+    "tag": "渠道共创",
+    "name": "林澄",
+    "role": "出海产品社群主理人",
+    "title": "和出海社群合办工作坊，邀请 5 支团队试用产品",
+    "why": "你有能现场试用的协作产品，林澄的社群正想找一个真实项目练习团队协作。先用一场工作坊验证冷启动渠道。",
+    "give": "提供试用空间和现场辅导，观察 5 支团队在哪一步停下来，找到激活障碍。",
+    "take": "组织有意参与的团队，获得一套可复用的工作坊教案和成员专属试用。",
+    "proof": "对方授权分享了两次产品工作坊的复盘，近期愿意共办一次实操活动。",
+    "check": "试用席位、活动形式和双方面向的用户一致。具体日期待双方选定，参与人数是计划目标。",
+    "deliver": "试用工作坊执行手册",
+    "mine": "设计首次任务与激活指标",
+    "peer": "设计招募流程与现场节奏",
+    "mineOut": "给每队创建一个空白项目。请成员邀请一位同伴，分配任务并共同提交一份成果。记录完成首个任务的队数、用时与卡点，不采集个人资料。",
+    "peerOut": "向社群征集 5 支有协作需求的团队，自愿报名。安排 5 分钟介绍、20 分钟协作实操、10 分钟匿名复盘。主持人仅收集团队层面的反馈。",
+    "review": "检查每队有两人参与，统一以首次共同提交为完成条件。活动前由双方确认日期和招募文案。",
+    "again": "把上次的工作坊改成面向海外新团队的入门课",
+    "reason": "她能把抽象的增长目标变成社群愿意参加的实操活动。",
+    "group": "出海产品圈",
+    "aim": "先找到愿意真正试用的团队",
+    "short": "一周内验证渠道，双方各投入半天。"
+  },
+  {
+    "tag": "产品实验",
+    "name": "伙伴 07",
+    "role": "产品分析师 · 使用项目化名",
+    "title": "用一次新手体验测试，找到团队放弃使用的原因",
+    "why": "流量未必是唯一的瓶颈。对方需要验证一套产品诊断方法，你能提供测试环境。先观察新团队第一次协作，无需交出后台数据。",
+    "give": "准备虚构任务和测试账号，获得一份可按优先级执行的改进清单。",
+    "take": "贡献新手引导诊断方法，获得流程是否好用的反馈，不带走原始数据。",
+    "proof": "对方提供了公开的测试提纲，已确认愿意共同验证新的诊断方法。",
+    "check": "只使用模拟任务和测试账号，双方均同意不收集真实用户数据。测试日期待定。",
+    "deliver": "首次协作诊断方案",
+    "mine": "拆解首次使用路径",
+    "peer": "设计观察表与回访问题",
+    "mineOut": "测试入口依次为创建项目、邀请协作者、首次提交。给三组测试者同一份虚构任务，记录每一步完成时间与是否需要提示。",
+    "peerOut": "观察表记录停顿位置、是否返回和卡住原因。结束时询问最难理解的一步、原本期待的结果及愿意再次使用的情形。",
+    "review": "统一将主动求助计入有提示完成，首次独立提交单独统计。测试账号不包含真实资料。",
+    "again": "复测新版邀请流程，验证上次发现的卡点是否消失",
+    "reason": "能在没有生产数据的条件下设计出可复查的实验。",
+    "group": "产品体验圈",
+    "aim": "先找出为什么新用户留不下来",
+    "short": "先诊断激活环节，再决定是否扩大获客。"
+  },
+  {
+    "tag": "长期共建",
+    "name": "顾远",
+    "role": "独立增长负责人",
+    "title": "先共同制定六周增长实验，再判断长期搭档是否合适",
+    "why": "你希望有人长期负责增长，顾远希望深入参与一家早期产品。先共同制定实验计划，双方都能观察彼此的决策方式。",
+    "give": "提供产品、研发支持和试验空间，获得清晰的渠道优先级和共同工作的体验。",
+    "take": "贡献渠道策略，验证产品投入和实际决策空间，再决定是否长期加入。",
+    "proof": "对方确认近期有投入时间，分享了一份早期 SaaS 渠道实验复盘。",
+    "check": "时间与试验方式相符。长期加入、报酬与股权均未承诺，另行商议。",
+    "deliver": "六周增长实验计划",
+    "mine": "定义团队激活和留存指标",
+    "peer": "安排渠道实验和复盘节奏",
+    "mineOut": "首周确定基线。团队激活定义为至少两位成员参与并提交同一成果。次周仍有协作记录计为留存。仅使用汇总值。",
+    "peerOut": "第 2 至 3 周验证垂直社群，第 4 至 5 周对照内容合作。两组采用相同的团队激活口径，第 6 周评估成本、留存和合作体验。",
+    "review": "第 6 周共同决定下一步，任何费用和长期任职另行落实。未经审批不投放广告。",
+    "again": "一起复盘第二个增长渠道，决定是否扩大合作",
+    "reason": "擅长先说清楚衡量标准，再安排实际增长试验。",
+    "group": "创业者圈",
+    "aim": "优先寻找愿意长期共建的伙伴",
+    "short": "保留找增长负责人的原始意愿，先用小项目验证默契。"
+  }
+];
+const paths={
+home:'M12 2a10 10 0 1 0 .01 0ZM16.5 7.5l-3 6-6 3 3-6Z',
+work:'M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-9l-6 4v-4H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM8 9h8M8 13h5',
+memory:'M9 11a4 4 0 1 0 0-8 4 4 0 1 0 0 8ZM2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 7M17 15q5 1 5 6',
+reset:'M4 10a8 8 0 1 1 2 8M4 4v6h6',
+arrow:'M4 12h16m-6-6 6 6-6 6',
+tick:'M3 12l6 6L21 6',
+note:'M6 3h12v18l-6-4-6 4Z',
+sliders:'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zm6 10h4v4h-4z'
+};
+let current=0,page="home",timer,focusGoal=null;
+const sessions=items.map(()=>({phase:0,liked:"",mine:false,peer:false,history:[],muted:false,forgot:false}));
+const $=id=>document.getElementById(id), modal=$('modal'),view=$('view');
+const appNav={home:"合作机会",work:"协作群",memory:"关系记忆",reset:"重新演示"};
+const d=()=>items[current],s=()=>sessions[current];
+function esc(t){return String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')}
+function icon(k){return `<svg viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[k]}"/></svg>`}
+function btn(key,text,cls="outline",glyph=""){return `<button type="button" class="${cls}" data-do="${key}">${glyph?icon(glyph):""}${text}</button>`}
+function notice(text){clearTimeout(timer);$('notice').textContent=text;timer=setTimeout(()=>$('notice').textContent='',3200)}
+function dialog(title,body){modal.innerHTML=`<div class="spread"><h2 id="modalTitle">${title}</h2><button data-do="close" aria-label="关闭">✕</button></div>${body}`;if(!modal.open)modal.showModal()}
+function render(scroll=true){
+ $('heading').textContent=appNav[page]
+ $('nav').innerHTML=`<div class="logo"><svg viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="11" fill="#17593f"/><path fill="white" d="M17 4Q19 15 30 17Q19 19 17 30Q15 19 4 17Q15 15 17 4"/></svg>BotCamp</div>`+Object.entries(appNav).map(([k,v])=>`<button data-do="${k}" ${k===page?'aria-current="page"':''}>${icon(k)}${v}</button>`).join("")
+ view.innerHTML=page==="home"?home():page==="work"?work():memory()
+ if(scroll) window.scrollTo(0,0)
+}
+function home(){
+ const a=d(),b=s()
+ return `<div class="spread"><h1>今天可以一起做什么？</h1><div class="row">${btn("scope","谁能看到什么","link")}${btn("goal","调整目标","outline","sliders")}</div></div>
+ <p class="sub">你说「想找一位增长 CMO」。${focusGoal!==null?"你希望"+items[focusGoal].aim+"。":"助手围绕增长，找到了三种可以试试的合作方式。"}</p>
+ ${sessions.map((m,i)=>m.ready&&!m.muted&&!m.forgot?`<div class="quote"><div class="spread"><b>值得再合作 · 仅你可见</b>${btn("future"+i,"查看缘由","link","arrow")}</div>${items[i].again}</div>`:"").join("")}
+ <article class="panel hero">
+ <div class="spread"><span class="pill">${icon('tick')} ${b.phase===0?"双方助手已核对":b.phase===1?"等待接受邀请":b.phase===9?"已共同交付":"正在协作"}</span><span class="label">${a.tag}　·　${a.group}</span></div>
+ <h2>${a.title}</h2><p class="lead">${a.why}</p>
+ <div class="give"><div><h3>你能得到什么</h3>${a.give}</div><div><h3>对方能得到什么</h3>${a.take}</div></div>
+ <details><summary>为什么适合一起做？查看预聊依据与待确认项</summary><p><b>${a.name} · ${a.role}</b><br>${a.proof}<br>${a.check}</p></details>
+ <div class="spread actions"><div class="row">${b.phase?btn("work",b.phase===1?"查看邀请":"打开协作群","main","arrow"):btn("invite","邀请一起做","main","arrow")}${btn("like",b.liked?"查看欣赏理由":"记下欣赏理由","link","note")}</div><small>第一份共同成果 · ${a.deliver}</small></div>
+ </article>
+ <h3 class="section">同一个目标，还有别的走法</h3>
+ <div class="duo">${items.map((z,i)=>i===current?"":`<button data-do="pick${i}" class="choice"><span class="spread label">${z.tag}${icon("arrow")}</span><b>${z.title}</b><span class="benefit">${z.short}</span></button>`).join("")}</div>
+ <p class="fine rule">离线演示 · 三组虚构合作场景均可体验。所有邀请、授权与执行仅在本页模拟，刷新后清空。</p>`
+}
+function message(person,text,peer=false){return `<div class="chat ${peer?'peer':''}"><span class="avatar">${person.slice(0,1)}</span><div><b>${person}</b><p>${esc(text)}</p></div></div>`}
+function selectProject(){
+ let other=items.map((a,i)=>i!==current&&sessions[i].phase?btn(`work${i}`,a.deliver,"link"):"").join("")
+ return other?`<div class="rule"><small>其他项目</small>${other}</div>`:""
+}
+function report(){
+ const a=d()
+ return `${a.deliver} · v1\n\n共同目标\n${a.title}\n\n01  ${a.mine}  /  青禾\n${a.mineOut}\n\n02  ${a.peer}  /  海星\n${a.peerOut}\n\n共同检查\n${a.review}\n\n贡献归属    青禾（我方） · 海星（${a.name}方）\n本文件为虚构的 BotCamp 交互演示样稿。`
+}
+function work(){
+ const a=d(),b=s(),p=b.phase
+ if(p===0)return `<h1>协作群</h1><section class="panel"><h2>还没有为这次机会建群</h2><p class="sub">${a.title}</p><p class="sub">发起邀请，对方接受后才能共同分工。</p><div class="actions">${btn("invite","预览邀请","main")}${btn("home","返回机会")}</div></section>${selectProject()}`
+ if(p===1)return `<h1>已邀请 ${a.name}</h1><section class="panel"><span class="pill amber">等待对方决定</span><h2 style="margin:16px 0 8px">${a.title}</h2><p>对方将看到你选定的资料和本次合作提议。双方的助手还没有执行权限。</p><div class="quote">${esc(b.invite)}</div><p class="fine rule">以下按钮仅模拟对方独立操作。正式产品中，你无法替对方同意。</p><div class="actions">${btn("accept","模拟对方接受邀请","main")}${btn("withdraw","撤回邀请")}</div></section>${selectProject()}`
+ const step=p===2?0:p===3||p===4?1:p===5?2:p<9?3:4
+ let ui=`<div class="spread"><h1>${a.deliver}</h1><span class="pill">${p===9?'共同交付完成':'私密项目群'}</span></div>
+ <p class="sub">你和${a.name}　·　青禾（你的助手）与海星（对方的助手）</p>
+ <div class="steps">${["提出目标","双方授权","分工协作","共同验收","交付"].map((t,i)=>`<span class="step ${i===step?"current":i<step?"done":""}"><i>${i<step?"✓":i+1}</i>${t}</span>`).join('')}</div>
+ <section class="panel">
+ ${message(a.name,"可以先一起做一份"+a.deliver+"。我已邀请海星进群，确认范围后再开始。",true)}
+ ${b.history.map(h=>message(h.person,h.text,h.peer)).join("")}
+ ${p===2?`<label class="rule"><b>在群里 @ 助手提出目标</b><textarea id="ask" rows="3" maxlength="300">@青禾 请和 @海星 一起做一份${a.deliver}，你们自己分工，完成后给我们一份可以共同检查的文档。</textarea></label>
+ <div class="spread"><small>这条消息只会触发分工提案。</small>${btn("send","发到演示群","main")}</div>`:""}
+ ${p>=3&&p<=5?`<div class="quote"><b>分工提案 · ${a.deliver}</b><br>青禾负责${a.mine}。<br>海星负责${a.peer}。<br>两边并行起草，青禾汇总，海星复核，交双方验收。</div>
+ <p class="sub">仅可读取本次提议、任务说明与项目草稿，各提交一份贡献并参加合并复核。有效期 24 小时，无付费操作。禁止读取私聊、私人记忆或向外发布。</p>
+ <div class="actions">${p===3?btn("grant","授权我的助手","main"):p===4?btn("grantPeer","模拟对方独立授权","main"):btn("run","查看两位助手的执行结果","main")}${btn("revoke",p===3?"退回提案":"撤回授权")}</div>`:""}
+ ${p>=6?`<h3 class="section">共同成果 · v1</h3><div class="report">${esc(report())}</div>
+ <div class="row">${!b.mine?btn("approve","我确认这一版","main"):'<span class="pill">我已确认 v1</span>'}${!b.peer?btn("peerApprove","模拟对方确认 v1",b.mine?"main":"outline"):`<span class="pill">${a.name}已确认 v1</span>`}${p!==9?btn("return","退回重拟"):""}</div>`:""}
+ ${p===9?`<div class="rule"><b>两位负责人已确认同一版本</b><p>本次授权已结束。你可以保存示例成果，或记下值得再次合作的原因。</p><div class="actions"><a class="download" href="data:text/plain;charset=utf-8,${encodeURIComponent(report())}" download="${a.deliver}-v1.txt">下载示例成果</a>${btn("like","记下欣赏理由")}${btn("memory","看看下次如何重联","link","arrow")}</div></div>`:""}
+ </section>${selectProject()}`
+ return ui
+}
+function memory(){
+ const saved=items.map((a,i)=>{
+   const b=sessions[i]
+   if(b.forgot||!(b.liked||b.phase===9))return ""
+   return `<article class="panel"><div class="spread"><h2>${a.name}</h2><span class="pill">${b.phase===9?"合作过一次":"我欣赏的人"}</span></div>
+   <p class="sub">${a.role} · ${a.group}</p>${b.liked?`<div class="quote"><b>我欣赏的原因</b><br>${esc(b.liked)}</div>`:""}
+   ${b.phase===9?`<p class="note">共同确认过《${a.deliver}》v1，贡献可追溯。</p>`:""}
+   <div class="actions">${!b.muted?btn("future"+i,"模拟出现新机会","main"):''}${btn("edit"+i,b.liked?"修改理由":"添加欣赏理由")}${btn("mute"+i,b.muted?"恢复提醒":"暂停提醒","link")}${btn("forget"+i,"忘记","link")}</div></article>`
+ }).join("")
+ return `<h1>我想再合作的人</h1><p class="sub">仅你可见。记下理由不会关注或通知对方。新目标适合时，先提醒你。</p>
+ ${saved||`<section class="panel"><h2>还没有记下谁</h2><p class="sub">从合作机会里记录一条欣赏理由，或和对方共同验收一次成果。</p><div class="actions">${btn("home","回到机会","main")}</div></section>`}
+ <p class="fine">此原型仅在当前页面保存演示记录。正式产品需经你同意才启用关系记忆。</p>`
+}
+function editReason(){
+ dialog("我欣赏"+d().name+"的地方",`<p class="sub">这是你的私人笔记，不进入公开资料或助手预聊。</p>
+ <label>欣赏的理由<textarea id="reason" rows="4" maxlength="250">${esc(s().liked||d().reason)}</textarea></label>
+ <div class="actions">${btn("save","仅自己保存","main")}${btn("close","取消")}</div>`)
+}
+function chooseGoal(){
+ dialog("你最想解决什么？",`<p class="sub">「找增长 CMO」是一条可行路径。选择当前的重点，重新排列演示机会。你的选择不会发给其他人。</p><div class="choices">${items.map((a,i)=>`<button class="choice" data-do="focus${i}"><b>${a.aim}</b><small>${a.tag} · ${a.short}</small></button>`).join("")}</div>`)
+}
+function invite(){
+ dialog("邀请"+d().name+"一起做",`<p class="sub">${d().title}</p><div class="quote">对方只能看到你的项目化名、这次提议和勾选的补充资料。初次沟通不包含你的私人记录。</div>
+ <label><input type="checkbox" id="identity">同时展示我的产品负责人身份</label>
+ <label><input type="checkbox" id="contact">同时展示我的产品名称 BotCamp</label>
+ <p class="fine">对方接受后才建群。邀请不代表授权执行。</p>
+ <div class="actions">${btn("offer","发出模拟邀请","main")}${btn("close","取消")}</div>`)
+}
+function future(){
+ const a=d(),b=s()
+ dialog("新目标 · 下个季度",`<h3 class="section">${a.again}</h3><p class="sub">这次需要的能力与${a.name}近期开放的合作方向一致。</p>
+ <p class="quote">${b.phase===9?`你们共同验收过《${a.deliver}》。`:""}${b.liked?"你曾写下「"+esc(b.liked)+"」":""}</p><p class="fine">这条理由只给你看。没有向对方发消息。</p><div class="actions">${btn("draft","拟一条重联邀请","main")}${btn("close","稍后再说")}</div>`)
+}
+function click(event){
+ const el=event.target.closest('[data-do]')
+ if(!el)return
+ const key=el.dataset.do
+ const code=key.replace(/[0-9]+$/,"")
+ if(key!==code)current=Number(key.slice(code.length))
+ const a=d(),b=s()
+ const log=(person,text,peer=false)=>b.history.push({person,text,peer})
+ switch(code){
+ case "home":case "work":case "memory":
+    page=code
+    if(key==="work"&&!b.phase&&sessions.some(x=>x.phase))current=sessions.findIndex(x=>x.phase)
+    break
+ case "close":modal.close();return
+ case "reset":return dialog("重新演示？",`<p class="sub">清空此页面的模拟项目和关系记录，回到最初的合作机会。</p><div class="actions">${btn("restart","重新开始","main")}${btn("close","保留进度")}</div>`)
+ case "restart":location.reload();return
+ case "goal":return chooseGoal()
+ case "scope":return dialog("这次分享了什么",`<p class="sub">演示假设你已逐项确认以下范围。正式产品默认只保存在本机。</p>
+    <div class="quote"><b>只有你</b><br>「找增长 CMO」的原话、私人记忆、欣赏理由和未公开的条件。</div>
+    <div class="quote"><b>平台可以匹配</b><br>团队协作产品、增长实验、能提供试用环境。范围限你选定的三个圈子。</div>
+    <div class="quote"><b>${a.group} · 对方助手可以核对</b><br>本次实验的目标、试用方式和可投入的时间，不含产品名称或真实身份。</div>
+    <div class="quote"><b>对方本人</b><br>你发出邀请后才能看到项目化名、合作提议和你另行勾选的资料。</div>
+    <div class="actions">${btn("close","知道了","main")}</div>`)
+ case "focus":focusGoal=current;page="home";break
+ case "pick":page="home";break
+ case "like":case "edit":return editReason()
+ case "save":
+    if(!$("reason").value.trim()){ $("reason").focus();return }
+    b.liked=$("reason").value.trim();b.forgot=false;notice("理由仅保存于本页，对方不会收到通知");break
+ case "invite":return invite()
+ case "offer":
+    b.invite=["项目发起人 01",$('identity').checked?"产品负责人":"",$("contact").checked?"BotCamp":""].filter(Boolean).join(" · ")+" 希望一起制作《"+a.deliver+"》。"
+    b.phase=1;page="work";break
+ case "withdraw":b.phase=0;page="home";break
+ case "accept":b.phase=2;page="work";break
+ case "send":{
+    let q=$("ask").value.trim()
+    if(!q.includes("@青禾")||!q.includes("@海星")){notice("演示双助手分工时请同时 @青禾 和 @海星");return}
+    log("我",q);log("青禾","我可以"+a.mine+"。海星，你愿意和我分头起草吗？")
+    log("海星","我可以"+a.peer+"，并复核合并后的草稿。等双方授权后开始。",true)
+    b.phase=3;break
+ }
+ case "grant":b.phase=4;log("我","同意本次范围，等待对方独立授权。");break
+ case "grantPeer":b.phase=5;log(a.name,"我同意海星处理提案中的工作。",true);break
+ case "revoke":case "return":
+    b.phase=2;b.mine=false;b.peer=false;b.history=[];notice("本轮已停止，重新提出任务需要重新授权");break
+ case "run":
+    if(b.phase!==5)return
+    b.phase=6;b.history=[]
+    log("青禾 · 我方设备",a.mine+"，已提交贡献 A。")
+    log("海星 · 对方设备",a.peer+"，已提交贡献 B。",true)
+    log("青禾","已合并两份贡献，生成 v1。")
+    log("海星","复核完成。"+a.review,true);break
+ case "approve":case "peerApprove":
+    if(code==="approve")b.mine=true;else b.peer=true
+    b.phase=b.mine&&b.peer?9:7
+    if(b.phase===9)notice("双方已共同确认 v1");break
+ case "mute":b.muted=!b.muted;b.ready=false;break
+ case "forget":return dialog("忘记这段关系？",`<p class="sub">移除私人笔记和重联建议。项目群和已交付的文件仍保留。</p><div class="actions">${btn("erase","确认忘记","main")}${btn("close","保留")}</div>`)
+ case "erase":b.liked="";b.forgot=true;b.muted=true;b.ready=false;break
+ case "future":b.ready=true;return future()
+ case "draft":return dialog("重联邀请草稿",`<label>仅这段文字会发送给对方<textarea rows="4" id="again">你好，我在准备下一阶段的增长实验，想和你${a.again}。最近有时间交流一下吗？</textarea></label>
+    <p class="fine">正式发送前需要再次核对双方的可见范围与合作状态。</p><div class="actions">${btn("confirmDraft","模拟确认发送","main")}${btn("close","取消")}</div>`)
+ case "confirmDraft":if(!$("again").value.trim())return
+    b.ready=false;notice("模拟邀请已确认，没有发送真实消息");break
+ default:return
+ }
+ if(modal.open)modal.close()
+ render(!["grant","grantPeer","approve","peerApprove","mute","save","confirmDraft"].includes(code))
+ if(["send","run","grant","grantPeer","approve","peerApprove"].includes(code))view.lastElementChild?.scrollIntoView({block:"end"})
+}
+document.addEventListener('click',click);
+render();
+</script>
+</body>
+</html>

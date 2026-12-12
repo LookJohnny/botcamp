@@ -256,6 +256,17 @@ export interface BcSeatCountingPolicy {
   readonly guest_escalation_forbidden: boolean;
 }
 
+export interface BcDealOsEntitlementDescriptor {
+  readonly local_byo_cli_wbs_and_compile_uncapped: true;
+  readonly price_slot_parameterized: true;
+  readonly active_public_intake_links_cap: number | null;
+  readonly active_deal_rooms_cap: number | null;
+  readonly escrow_vault_storage_cap_mb: number | null;
+  readonly multi_tier_cpq_enabled: boolean;
+  readonly change_order_and_escrow_enabled: boolean;
+  readonly summary_zh: string;
+}
+
 export interface BcPlanEntitlementConfig {
   readonly plan_id: BcPlanId;
   readonly display_name_zh: string;
@@ -264,6 +275,7 @@ export interface BcPlanEntitlementConfig {
   readonly seat_counting_policy?: BcSeatCountingPolicy;
   readonly delivered_capabilities: readonly BcDeliveredCapability[];
   readonly configurable_quotas: BcPlanQuotaConfig;
+  readonly deal_os_entitlements?: BcDealOsEntitlementDescriptor;
 }
 
 export interface BcEntitlementsConfig {
@@ -507,6 +519,17 @@ export const DEFAULT_ENTITLEMENTS_CONFIG: BcEntitlementsConfig = {
           "pause_new_metered_and_excess_distribution_no_auto_charge",
         post_cancellation_read_export_retention_days: 90,
       },
+      deal_os_entitlements: {
+        local_byo_cli_wbs_and_compile_uncapped: true,
+        price_slot_parameterized: true,
+        active_public_intake_links_cap: 3,
+        active_deal_rooms_cap: 5,
+        escrow_vault_storage_cap_mb: 100,
+        multi_tier_cpq_enabled: true,
+        change_order_and_escrow_enabled: true,
+        summary_zh:
+          "全档位本机 BYO-CLI 只读 WBS 探针与确定性报价编译不设平台推理次数限制；基础门神外链与客户合作空间容量按配置表参数化并事务级生效。",
+      },
     },
     pro: {
       plan_id: "pro",
@@ -595,6 +618,17 @@ export const DEFAULT_ENTITLEMENTS_CONFIG: BcEntitlementsConfig = {
         overage_policy:
           "pause_new_metered_and_excess_distribution_no_auto_charge",
         post_cancellation_read_export_retention_days: 90,
+      },
+      deal_os_entitlements: {
+        local_byo_cli_wbs_and_compile_uncapped: true,
+        price_slot_parameterized: true,
+        active_public_intake_links_cap: 10,
+        active_deal_rooms_cap: 50,
+        escrow_vault_storage_cap_mb: 5120,
+        multi_tier_cpq_enabled: true,
+        change_order_and_escrow_enabled: true,
+        summary_zh:
+          "全档位本机 BYO-CLI 推理不设平台次数限制；扩展多服务门神外链、三档 CPQ 合作空间、变更增补单与款清交付保险箱配额（价格槽位保持参数化开放）。",
       },
     },
     team: {
@@ -706,6 +740,17 @@ export const DEFAULT_ENTITLEMENTS_CONFIG: BcEntitlementsConfig = {
           "pause_new_metered_and_excess_distribution_no_auto_charge",
         post_cancellation_read_export_retention_days: 90,
       },
+      deal_os_entitlements: {
+        local_byo_cli_wbs_and_compile_uncapped: true,
+        price_slot_parameterized: true,
+        active_public_intake_links_cap: 50,
+        active_deal_rooms_cap: 200,
+        escrow_vault_storage_cap_mb: 20480,
+        multi_tier_cpq_enabled: true,
+        change_order_and_escrow_enabled: true,
+        summary_zh:
+          "全档位本机 BYO-CLI 推理不设平台次数限制；支持团队共享商机台账、主理人权限移交、多席位合作空间与托管资产治理（价格槽位保持参数化开放）。",
+      },
     },
     self_hosted: {
       plan_id: "self_hosted",
@@ -795,6 +840,17 @@ export const DEFAULT_ENTITLEMENTS_CONFIG: BcEntitlementsConfig = {
         quota_pause_threshold_ratio: 1.0,
         overage_policy: "operator_managed_never_locked_by_saas_plan",
         post_cancellation_read_export_retention_days: null,
+      },
+      deal_os_entitlements: {
+        local_byo_cli_wbs_and_compile_uncapped: true,
+        price_slot_parameterized: true,
+        active_public_intake_links_cap: null,
+        active_deal_rooms_cap: null,
+        escrow_vault_storage_cap_mb: null,
+        multi_tier_cpq_enabled: true,
+        change_order_and_escrow_enabled: true,
+        summary_zh:
+          "私有自托管实例完整享有本机 BYO-CLI 推理、确定性商业编译器、变更增补单与交付物托管保险箱，容量由实例持有者自主管理，永不受 SaaS 套餐锁定。",
       },
     },
   },
@@ -997,7 +1053,47 @@ export function loadEntitlementsConfig(
   if (fs.existsSync(candidatePath)) {
     const raw = fs.readFileSync(candidatePath, "utf8");
     const parsed = JSON.parse(raw) as BcEntitlementsConfig;
-    config = parsed;
+    const freeDealOs =
+      parsed.plans.free.deal_os_entitlements ??
+      DEFAULT_ENTITLEMENTS_CONFIG.plans.free.deal_os_entitlements;
+    const proDealOs =
+      parsed.plans.pro.deal_os_entitlements ??
+      DEFAULT_ENTITLEMENTS_CONFIG.plans.pro.deal_os_entitlements;
+    const teamDealOs =
+      parsed.plans.team.deal_os_entitlements ??
+      DEFAULT_ENTITLEMENTS_CONFIG.plans.team.deal_os_entitlements;
+    const selfHostedDealOs =
+      parsed.plans.self_hosted.deal_os_entitlements ??
+      DEFAULT_ENTITLEMENTS_CONFIG.plans.self_hosted.deal_os_entitlements;
+    config = {
+      ...parsed,
+      plans: {
+        free: {
+          ...parsed.plans.free,
+          ...(freeDealOs !== undefined
+            ? { deal_os_entitlements: freeDealOs }
+            : {}),
+        },
+        pro: {
+          ...parsed.plans.pro,
+          ...(proDealOs !== undefined
+            ? { deal_os_entitlements: proDealOs }
+            : {}),
+        },
+        team: {
+          ...parsed.plans.team,
+          ...(teamDealOs !== undefined
+            ? { deal_os_entitlements: teamDealOs }
+            : {}),
+        },
+        self_hosted: {
+          ...parsed.plans.self_hosted,
+          ...(selfHostedDealOs !== undefined
+            ? { deal_os_entitlements: selfHostedDealOs }
+            : {}),
+        },
+      },
+    };
   }
   assertNoVaporwarePaidEntitlements(config, bc04Capabilities);
   return config;

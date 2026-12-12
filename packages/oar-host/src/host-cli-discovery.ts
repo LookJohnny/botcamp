@@ -74,6 +74,22 @@ function listSubdirBins(
   }
 }
 
+function codexAppBinDirs(homeDir: string): string[] {
+  const roots = [path.join(homeDir, "Applications")];
+  // An isolated HOME must not run the host's desktop CLI during discovery.
+  if (path.resolve(homeDir) === path.resolve(os.homedir())) {
+    roots.push("/Applications");
+  }
+  return roots.flatMap((root) => {
+    const resources = path.join(root, "ChatGPT.app", "Contents", "Resources");
+    return [
+      path.join(resources, "codex-cli", "CodexCLI.app", "Contents", "MacOS"),
+      resources,
+      path.join(root, "Codex.app", "Contents", "Resources"),
+    ];
+  });
+}
+
 /**
  * Deterministic filesystem discovery of common macOS / Linux / Windows Agent CLI
  * installation directories that are omitted from `launchd` / GUI `.app` `PATH`
@@ -86,6 +102,7 @@ export function collectKnownHostCliBinDirs(
     path.join(homeDir, ".local", "bin"),
     path.join(homeDir, "bin"),
     // Vendor native CLI & desktop app bundle directories
+    ...codexAppBinDirs(homeDir),
     path.join(homeDir, ".antigravity", "antigravity", "bin"),
     path.join(homeDir, ".gemini", "antigravity", "bin"),
     path.join(homeDir, "Library", "Application Support", "Antigravity", "bin"),
@@ -252,6 +269,44 @@ export function mergeAugmentedCliPath(params: {
   return orderedSegments.join(path.delimiter);
 }
 
+async function preferNewerCodex(
+  homeDir: string,
+  searchPath: string,
+): Promise<string> {
+  // Limit execution to known installations, never every codex on a shell PATH.
+  const dirs = [path.join(homeDir, ".local", "bin"), ...codexAppBinDirs(homeDir)]
+    .filter((dir) => isExecutableFileSync(path.join(dir, "codex")));
+  if (dirs.length < 2) return searchPath;
+
+  const versions = await Promise.all(
+    dirs.map(async (dir) => {
+      const result = await runBoundedCommand({
+        command: path.join(dir, "codex"),
+        args: ["--version"],
+        env: { HOME: homeDir, PATH: searchPath, TMPDIR: os.tmpdir() },
+        timeoutMs: 1_500,
+        maxBytes: 4_096,
+      });
+      const version = result.ok
+        ? /^(?:codex(?:-cli)?\s+)?v?(\d+\.\d+\.\d+)\b/im.exec(result.stdout)?.[1]
+        : undefined;
+      return { dir, version };
+    }),
+  );
+  let best = versions[0];
+  for (const candidate of versions) {
+    if (
+      candidate.version &&
+      (!best?.version || compareSemverDesc(candidate.version, best.version) < 0)
+    ) {
+      best = candidate;
+    }
+  }
+  if (!best || best.dir === dirs[0]) return searchPath;
+  const others = searchPath.split(path.delimiter).filter((dir) => dir !== best.dir);
+  return [best.dir, ...others].join(path.delimiter);
+}
+
 /**
  * Builds an environment overlay for probing/running local Agent CLIs when the caller
  * did not restrict `env` to an isolated synthetic test fixture:
@@ -371,12 +426,19 @@ export async function buildAugmentedHostProbeEnv(
   if (!merged["HOME"]) {
     merged["HOME"] = homeDir;
   }
+  if (!isCustomIsolatedHome) {
+    const pinnedCodex = process.env["OAR_CODEX_BIN"] || shellEnv["OAR_CODEX_BIN"];
+    if (pinnedCodex) merged["OAR_CODEX_BIN"] = pinnedCodex;
+  }
   if (callerEnv) {
     for (const [k, v] of Object.entries(callerEnv)) {
       merged[k] = v;
     }
   }
-  merged["PATH"] = mergedPath;
+  merged["PATH"] =
+    callerHasExplicitPath || getEffectiveEnvValue("OAR_CODEX_BIN", merged)
+      ? mergedPath
+      : await preferNewerCodex(homeDir, mergedPath);
   return Object.freeze(merged);
 }
 

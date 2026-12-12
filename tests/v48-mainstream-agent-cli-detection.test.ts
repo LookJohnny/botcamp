@@ -152,6 +152,49 @@ describe("v1.5.1 Installed Desktop Local CLI Detection & All 18 Mainstream Agent
     }
   }, 25_000);
 
+  it.skipIf(process.platform === "win32")("selects the newer bundled or standalone Codex while respecting explicit overrides", async () => {
+    const home = makeTempDir("bc-v48-dual-codex-");
+    const localBin = path.join(home, ".local", "bin");
+    const bundledBin = path.join(
+      home, "Applications", "ChatGPT.app", "Contents", "Resources",
+      "codex-cli", "CodexCLI.app", "Contents", "MacOS",
+    );
+    const legacyBin = path.join(home, "Applications", "Codex.app", "Contents", "Resources");
+    const install = (dir: string, version: string): void => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "codex"), `#!/bin/sh
+case "$*" in
+  "--version") echo "codex-cli ${version}" ;;
+  "app-server --help") echo "Usage: codex app-server" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    };
+    install(localBin, "0.174.0");
+    install(bundledBin, "0.177.1");
+    install(legacyBin, "0.99.0");
+    expect(collectKnownHostCliBinDirs(home)).toEqual(
+      expect.arrayContaining([localBin, bundledBin, legacyBin]),
+    );
+
+    const base = { HOME: home, OAR_CODEX_BIN: null };
+    const detected = async (env: Readonly<Record<string, string | null>>) => {
+      const snap = await probeLocalEnvironment({ runtimes: ["codex"], depth: "local", env });
+      return snap.runtimes[0]?.detectedVersion;
+    };
+    expect(await detected(base)).toContain("0.177.1");
+    expect(await detected({ ...base, OAR_CODEX_BIN: path.join(localBin, "codex") }))
+      .toContain("0.174.0");
+    const explicit = { ...base, PATH: localBin };
+    expect(await buildAugmentedHostProbeEnv(explicit)).toBe(explicit);
+    expect(await detected(explicit)).toContain("0.174.0");
+
+    install(localBin, "0.177.10");
+    expect(await detected(base)).toContain("0.177.10");
+    install(bundledBin, "unknown");
+    expect(await detected(base)).toContain("0.177.10");
+  });
+
   it("2) probes, authenticates, and executes controlled turns for all 6 custom mainstream CLI adapters (gemini, cursor, aider, copilot, goose, cline) installed in NVM bin", async () => {
     const fakeHome = makeTempDir("bc-v48-fake-home-");
     const nvmBinDir = path.join(

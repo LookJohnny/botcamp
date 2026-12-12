@@ -2,26 +2,45 @@ import {
   ArrowRight,
   ArrowUp,
   Bell,
+  Check,
   CheckCircle2,
+  ClipboardPaste,
   Compass,
+  Copy,
+  ExternalLink,
   FileText,
   Layout,
+  Link2,
+  MessageSquarePlus,
   PanelLeft,
   Paperclip,
+  Share2,
+  SlidersHorizontal,
   Table2,
   UserCircle2,
   X,
+  Zap,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { platformApi } from "../api.js";
+import { formatCliFamilyLabel } from "../cli-memory-helpers.js";
 import type {
   ActorView,
   CollabExecutionMode,
+  CommercialCurrencyBucketView,
+  CommercialRoiSummaryView,
+  DraftCommercialProposalInput,
+  IntakeLinksOverviewResponse,
   LocalRuntimeInspection,
   MessageView,
+  PublicIntakeLinkView,
+  ScreeningSessionStatus,
+  ScreeningSessionView,
   ThreadSummary,
   WorkspaceTask,
 } from "../types.js";
+import { stripMarkdownToPlainText } from "../utils.js";
 import { resolveFirstRunAssistantName } from "./FirstRunOnboardingModal.js";
 import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
 
@@ -51,6 +70,31 @@ const HOME_COLLAB_OPTIONS: readonly {
   { mode: "single", label: "单助手" },
   { mode: "split_roles", label: "分工完成" },
   { mode: "compare_two", label: "比较两个方案" },
+];
+
+export const COMMERCIAL_SCENARIO_PILLS: readonly {
+  readonly label: string;
+  readonly prompt: string;
+  readonly mode: CollabExecutionMode;
+}[] = [
+  {
+    label: "📋 客户报价与实施里程碑方案",
+    prompt:
+      "请结合我提供的客户需求记录与业务交付标准，起草一份《客户合作方案与分项报价核定单》：包含需求范围界定、三阶段实施里程碑与周期表、分项报价与付款节点、以及不含项与验收边界红线，方便我逐行划词批注。",
+    mode: "single",
+  },
+  {
+    label: "🔍 投融资/供应商尽调核验表",
+    prompt:
+      "请基于我拖入的项目资料或供应商介绍，生成一份《关键硬门槛与风险尽调核验表》：按商业真实性、交付能力、报价与财务合理性、合规风险逐项核查，并列出需要对方补充证据的 5 个关键追问。",
+    mode: "single",
+  },
+  {
+    label: "📑 带验收条款的服务交付协议",
+    prompt:
+      "请帮我起草一份《专业服务交付与阶段验收协议草稿》：明确交付物清单、修改迭代轮次边界、阶段验收确认标准、知识产权归属与尾款结算触发条件，方便我在右侧纸面工作台逐条批注定稿。",
+    mode: "single",
+  },
 ];
 
 export const HOME_QUICK_STARTERS: readonly {
@@ -95,8 +139,13 @@ export interface HomeStartTaskParams {
   readonly files: readonly File[];
 }
 
+const emptyTask: HomeStartTaskParams = { body: "", collabMode: "single", files: [] };
+
 export interface NewTaskHomeStageProps {
   readonly me: ActorView | null;
+  readonly draft: HomeStartTaskParams | null;
+  readonly onDraftChange: (draft: HomeStartTaskParams | null) => void;
+  readonly sending: boolean;
   readonly runnerOnline: boolean;
   readonly localRuntimes: readonly LocalRuntimeInspection[];
   readonly sidebarCollapsed: boolean;
@@ -114,6 +163,47 @@ export interface NewTaskHomeStageProps {
   readonly onOpenAccountSwitch?: (() => void) | undefined;
   readonly savedNotes?: readonly MessageView[] | undefined;
   readonly onOpenSavedMessages?: (() => void) | undefined;
+  readonly commercialRoi?: CommercialRoiSummaryView | null | undefined;
+  readonly intakeOverview?: IntakeLinksOverviewResponse | null | undefined;
+  readonly screeningSessions?: readonly ScreeningSessionView[] | undefined;
+  readonly onOpenIntakeModal?:
+    | ((
+        tab?: "link_setup" | "paste_triage",
+        initialSessionId?: string | null,
+      ) => void)
+    | undefined;
+  readonly onOpenIntakeFollowup?:
+    | ((intakeSessionId: string) => void)
+    | undefined;
+  readonly onOverflowLeadPublished?: (() => void) | undefined;
+  readonly onJumpToScreeningCenter?: (() => void) | undefined;
+  readonly onDraftCommercialProposal?:
+    | ((input: DraftCommercialProposalInput) => Promise<void>)
+    | undefined;
+  readonly onInspectTask?: ((taskId: string) => void) | undefined;
+  readonly onNotifyToast?: ((msg: string) => void) | undefined;
+}
+
+interface HomeQualifiedLeadItem {
+  readonly key: string;
+  readonly sourceKind: "public_link" | "pasted_inquiry" | "internal";
+  readonly status: ScreeningSessionStatus;
+  readonly statusLabelZh: string;
+  readonly intakeSessionId: string | null;
+  readonly screeningSessionId: string | null;
+  readonly displayName: string;
+  readonly rawGuestName: string;
+  readonly fitScore: number | null;
+  readonly verifiedLabel: string | null;
+  readonly roundCount: number;
+  readonly summary: string;
+  readonly originalBudgetText: string | null;
+  readonly missingQuestions: readonly string[];
+  readonly continuationPath: string | null;
+  readonly allowPeerOverflowReferral: boolean;
+  readonly updatedAt: string;
+  readonly linkedProposalTaskId: string | null;
+  readonly draftInput: DraftCommercialProposalInput;
 }
 
 export function resolveHomeAssistantStatusLabel(
@@ -144,8 +234,196 @@ function stripLeadingEmoji(title: string): string {
   return title.replace(/^[^\p{L}\p{N}]+/u, "").trim();
 }
 
+function currencySymbolForCode(currency: string): string {
+  const upper = currency.trim().toUpperCase();
+  if (upper === "USD") return "$";
+  if (upper === "EUR") return "€";
+  if (upper === "GBP") return "£";
+  if (upper === "HKD") return "HK$";
+  return "¥";
+}
+
+function formatMinorMoney(minor: number, currency: string): string {
+  const symbol = currencySymbolForCode(currency);
+  const major = minor / 100;
+  const formatted = Number.isInteger(major)
+    ? major.toLocaleString("zh-CN")
+    : major.toLocaleString("zh-CN", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+  return `${symbol}${formatted}`;
+}
+
+type BucketMoneyField =
+  | "identified_budget_minor"
+  | "quoted_total_minor"
+  | "client_locked_minor"
+  | "change_orders_locked_minor"
+  | "paid_verified_minor";
+
+function formatPipelineBucketTotals(
+  buckets: readonly CommercialCurrencyBucketView[],
+  field: BucketMoneyField,
+  fallbackCnyMinor?: number,
+): string | null {
+  const nonZero = buckets.filter((b) => (b[field] ?? 0) > 0);
+  if (nonZero.length > 0) {
+    return nonZero
+      .map((b) => formatMinorMoney(b[field] ?? 0, b.currency))
+      .join(" + ");
+  }
+  if (fallbackCnyMinor !== undefined && fallbackCnyMinor > 0) {
+    return formatMinorMoney(fallbackCnyMinor, "CNY");
+  }
+  return null;
+}
+
+function formatSignedChangeOrderBuckets(
+  buckets: readonly CommercialCurrencyBucketView[],
+  fallbackCnyMinor?: number,
+): string | null {
+  const nonZero = buckets.filter(
+    (b) => (b.change_orders_locked_minor ?? 0) !== 0,
+  );
+  if (nonZero.length > 0) {
+    return nonZero
+      .map((b) => {
+        const val = b.change_orders_locked_minor ?? 0;
+        const sign = val >= 0 ? "+" : "-";
+        return `${sign}Δ${formatMinorMoney(Math.abs(val), b.currency)}`;
+      })
+      .join(" ");
+  }
+  if (fallbackCnyMinor !== undefined && fallbackCnyMinor !== 0) {
+    const sign = fallbackCnyMinor >= 0 ? "+" : "-";
+    return `${sign}Δ${formatMinorMoney(Math.abs(fallbackCnyMinor), "CNY")}`;
+  }
+  return null;
+}
+
+function formatPipelineRemainingReceivable(
+  buckets: readonly CommercialCurrencyBucketView[],
+  fallbackLockedCnyMinor?: number,
+  fallbackChangeOrdersCnyMinor?: number,
+  fallbackPaidCnyMinor?: number,
+): string {
+  if (buckets.length > 0) {
+    const parts: string[] = [];
+    for (const b of buckets) {
+      const effectiveContract =
+        b.client_locked_minor + (b.change_orders_locked_minor ?? 0);
+      const remaining = Math.max(
+        0,
+        effectiveContract - (b.paid_verified_minor ?? 0),
+      );
+      if (remaining > 0) {
+        parts.push(formatMinorMoney(remaining, b.currency));
+      }
+    }
+    return parts.length > 0 ? parts.join(" + ") : "¥0";
+  }
+  const cnyEffective =
+    (fallbackLockedCnyMinor ?? 0) + (fallbackChangeOrdersCnyMinor ?? 0);
+  const cnyRemaining = Math.max(0, cnyEffective - (fallbackPaidCnyMinor ?? 0));
+  return cnyRemaining > 0 ? formatMinorMoney(cnyRemaining, "CNY") : "¥0";
+}
+
+const GENERIC_GUEST_PLACEHOLDERS = new Set<string>([
+  "微信/邮件询盘客户",
+  "微信/邮件导入客户",
+  "微信/邮件导入",
+  "外部免登录访客",
+  "外部咨询客户",
+  "外部访客",
+]);
+
+function isLoopbackHost(): boolean {
+  if (typeof window === "undefined") return false;
+  const raw = window.location.hostname.trim().toLowerCase();
+  const h = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  return (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h === "::1" ||
+    h === "0:0:0:0:0:0:0:1" ||
+    /^127(?:\.\d{1,3}){3}$/.test(h)
+  );
+}
+
+function buildHomeFollowupWechatReply(
+  lead: HomeQualifiedLeadItem,
+  activeLink: PublicIntakeLinkView | null,
+): string {
+  const rawName = lead.rawGuestName.trim();
+  const greeting =
+    rawName.length > 0 && !GENERIC_GUEST_PLACEHOLDERS.has(rawName)
+      ? `您好，${rawName}！感谢您的咨询。`
+      : "您好！感谢您的咨询。";
+  const topService = activeLink?.service_menu?.[0] ?? null;
+  const serviceAnchor = topService
+    ? `我们针对「${topService.title}」的标准交付周期一般为 ${topService.timeline_label || "按里程碑核定"}${
+        topService.budget_band_label ? `（${topService.budget_band_label}）` : ""
+      }。`
+    : "";
+  const questions =
+    lead.missingQuestions.length > 0
+      ? lead.missingQuestions.slice(0, 2)
+      : [
+          "方便补充一下本次项目的期望上线节点与大致预算规划区间吗？",
+          "本次首期必须落地的核心交付模块有哪些？",
+        ];
+  const questionLines = questions
+    .map((q, idx) => `${String(idx + 1)}. ${q.replace(/^[0-9]+[.)、\s]+/u, "").trim()}`)
+    .join("\n");
+  const contPath = lead.continuationPath || activeLink?.public_path || null;
+  const continuationTail =
+    contPath && !isLoopbackHost() && typeof window !== "undefined"
+      ? `\n\n也可点此免登录查看标准服务包并补充需求要素：${window.location.origin}${contPath}`
+      : "";
+  return `${greeting}${serviceAnchor ? ` ${serviceAnchor}` : ""}\n为给您核定准确的实施里程碑与报价方案，麻烦再确认以下两点：\n${questionLines}${continuationTail}`;
+}
+
+const KNOWN_PRESET_PROMPTS = new Set<string>([
+  ...COMMERCIAL_SCENARIO_PILLS.map((p) => p.prompt.trim()),
+  ...HOME_QUICK_STARTERS.map((s) => s.prompt.trim()),
+]);
+
+async function copyTextWithFallback(value: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fall back to execCommand below
+    }
+  }
+  if (typeof document !== "undefined") {
+    const helper = document.createElement("textarea");
+    helper.value = value;
+    helper.setAttribute("readonly", "true");
+    helper.style.position = "fixed";
+    helper.style.opacity = "0";
+    helper.style.pointerEvents = "none";
+    document.body.appendChild(helper);
+    helper.focus();
+    helper.select();
+    try {
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      document.body.removeChild(helper);
+    }
+  }
+  return false;
+}
+
 export function NewTaskHomeStage({
   me,
+  draft,
+  onDraftChange,
+  sending,
   runnerOnline,
   localRuntimes,
   sidebarCollapsed,
@@ -163,12 +441,34 @@ export function NewTaskHomeStage({
   onOpenAccountSwitch,
   savedNotes = [],
   onOpenSavedMessages,
+  commercialRoi = null,
+  intakeOverview = null,
+  screeningSessions = [],
+  onOpenIntakeModal,
+  onOpenIntakeFollowup,
+  onOverflowLeadPublished,
+  onJumpToScreeningCenter,
+  onDraftCommercialProposal,
+  onInspectTask,
+  onNotifyToast,
 }: NewTaskHomeStageProps) {
-  const [text, setText] = useState("");
-  const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
-  const [files, setFiles] = useState<readonly File[]>([]);
+  const { body: text, collabMode, files } = draft ?? emptyTask;
+  const updateDraft = (patch: Partial<HomeStartTaskParams>) =>
+    onDraftChange({ ...(draft ?? emptyTask), ...patch });
   const [dragging, setDragging] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [copiedIntakeLink, setCopiedIntakeLink] = useState(false);
+  const [copiedFollowupLeadKey, setCopiedFollowupLeadKey] = useState<
+    string | null
+  >(null);
+  const [draftingLeadKey, setDraftingLeadKey] = useState<string | null>(null);
+  const [overflowTargetLead, setOverflowTargetLead] =
+    useState<HomeQualifiedLeadItem | null>(null);
+  const [overflowBudgetBand, setOverflowBudgetBand] = useState("");
+  const [overflowTimeline, setOverflowTimeline] = useState("4–6 周");
+  const [overflowTagsText, setOverflowTagsText] = useState("");
+  const [overflowFeeNote, setOverflowFeeNote] = useState("");
+  const [overflowConsent, setOverflowConsent] = useState(false);
+  const [publishingOverflow, setPublishingOverflow] = useState(false);
   const sendingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -184,33 +484,392 @@ export function NewTaskHomeStage({
   const addFiles = (list: FileList | readonly File[]): void => {
     const incoming = Array.from(list);
     if (incoming.length === 0) return;
-    setFiles((prev) => [...prev, ...incoming].slice(0, 6));
+    updateDraft({ files: [...files, ...incoming].slice(0, 6) });
   };
 
-  const autoGrow = (): void => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${String(Math.min(el.scrollHeight, 260))}px`;
+  }, [text]);
+
+  const fillComposerPrompt = (
+    promptText: string,
+    nextMode?: CollabExecutionMode,
+  ): void => {
+    const current = text.trim();
+    updateDraft({
+      body: !current || current === promptText.trim() || KNOWN_PRESET_PROMPTS.has(current)
+        ? promptText : `${text.trimEnd()}\n\n${promptText}`,
+      collabMode: nextMode ?? collabMode,
+    });
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const send = async (overrideBody?: string, overrideMode?: CollabExecutionMode): Promise<void> => {
-    const body = (overrideBody ?? text).trim();
+  const send = async (): Promise<void> => {
+    const body = text.trim();
     if ((!body && files.length === 0) || sending || sendingRef.current) return;
     sendingRef.current = true;
-    setSending(true);
     try {
       await onStartTask({
         body: body || "请帮我整理这些资料，生成一份可直接阅读与批注的成果。",
-        collabMode: overrideMode ?? collabMode,
+        collabMode,
         files,
       });
-      setText("");
-      setFiles([]);
-      setCollabMode("single");
+    } catch {
+      // Preserve user's draft text and attached files when task creation or send fails
     } finally {
       sendingRef.current = false;
-      setSending(false);
+    }
+  };
+
+  const readyRuntimeLabels = useMemo(() => {
+    if (!runnerOnline) return [];
+    const liveReady = localRuntimes
+      .filter(
+        (r) =>
+          r.state === "available" &&
+          r.authenticated &&
+          r.model_ready !== false,
+      )
+      .map((r) => resolveFirstRunAssistantName(r.connector_id));
+    if (liveReady.length > 0 || localRuntimes.length > 0) {
+      return liveReady;
+    }
+    if (commercialRoi && commercialRoi.connected_cli_families.length > 0) {
+      return commercialRoi.connected_cli_families.map((f) =>
+        formatCliFamilyLabel(f),
+      );
+    }
+    return [];
+  }, [runnerOnline, localRuntimes, commercialRoi]);
+
+  const hostInternalSessions = useMemo(
+    () =>
+      screeningSessions.filter((s) =>
+        me ? s.host.handle === me.handle : true,
+      ),
+    [screeningSessions, me],
+  );
+
+  const interceptedCount = useMemo(() => {
+    if (commercialRoi) return commercialRoi.intercepted_invalid_count;
+    const extShielded = intakeOverview?.funnel.shielded_mismatched_count ?? 0;
+    const intMismatched = hostInternalSessions.filter(
+      (s) => s.status === "mismatched" || s.status === "declined",
+    ).length;
+    return extShielded + intMismatched;
+  }, [commercialRoi, intakeOverview, hostInternalSessions]);
+
+  const qualifiedCount = useMemo(() => {
+    if (commercialRoi) return commercialRoi.qualified_high_intent_count;
+    const extMatched = (intakeOverview?.sessions ?? []).filter(
+      (s) => !s.is_sample && s.status === "matched",
+    ).length;
+    const intMatched = hostInternalSessions.filter(
+      (s) => s.status === "matched" || s.status === "handed_off",
+    ).length;
+    return extMatched + intMatched;
+  }, [commercialRoi, intakeOverview?.sessions, hostInternalSessions]);
+
+  const pipeline = commercialRoi?.pipeline ?? null;
+  const currencyBuckets = pipeline?.by_currency ?? [];
+  const unpricedQualifiedCount =
+    pipeline?.unpriced_qualified_inquiries_count ?? 0;
+  const collectingFollowupCount = useMemo(() => {
+    if (pipeline?.collecting_followup_count !== undefined) {
+      return pipeline.collecting_followup_count;
+    }
+    const extCollecting = (intakeOverview?.sessions ?? []).filter(
+      (s) =>
+        !s.is_sample &&
+        s.host_action_status !== "archived" &&
+        (s.status === "collecting" || s.status === "borderline"),
+    ).length;
+    const intCollecting = hostInternalSessions.filter(
+      (s) => s.status === "collecting" || s.status === "borderline",
+    ).length;
+    return extCollecting + intCollecting;
+  }, [
+    pipeline?.collecting_followup_count,
+    intakeOverview?.sessions,
+    hostInternalSessions,
+  ]);
+  const proposalsGeneratedCount =
+    commercialRoi?.proposals_generated_count ??
+    intakeOverview?.funnel.proposals_drafted_count ??
+    0;
+  const lockedDealsCount =
+    pipeline?.client_locked_deals_count ??
+    commercialRoi?.client_accepted_proposals_count ??
+    0;
+  const pendingChangeOrdersCount =
+    pipeline?.pending_change_orders_count ?? 0;
+  const pendingRevisionDealsCount =
+    pipeline?.pending_revision_deals_count ?? 0;
+  const amendmentResignCount =
+    pipeline?.amendment_awaiting_resign_count ?? 0;
+  const escrowReleasedDealsCount =
+    pipeline?.escrow_released_deals_count ?? 0;
+  const activeCommercialRulesCount =
+    pipeline?.active_commercial_rules_count ?? 0;
+  const medianInquiryToQuoteMinutes =
+    pipeline?.observed_turnaround.inquiry_to_quote_median_minutes ?? null;
+
+  const identifiedBudgetDisplay =
+    formatPipelineBucketTotals(
+      currencyBuckets,
+      "identified_budget_minor",
+      pipeline?.cny_identified_budget_minor,
+    );
+
+  const quotedProposalsDisplay =
+    formatPipelineBucketTotals(
+      currencyBuckets,
+      "quoted_total_minor",
+      pipeline?.cny_quoted_proposals_minor,
+    ) ??
+    (proposalsGeneratedCount > 0
+      ? `${String(proposalsGeneratedCount)} 份待核定金额`
+      : "¥0");
+
+  const clientLockedDisplay =
+    formatPipelineBucketTotals(
+      currencyBuckets,
+      "client_locked_minor",
+      pipeline?.cny_client_locked_contracts_minor,
+    ) ?? (lockedDealsCount > 0 ? `${String(lockedDealsCount)} 单已锁` : "¥0");
+
+  const changeOrdersLockedDisplay = formatSignedChangeOrderBuckets(
+    currencyBuckets,
+    pipeline?.cny_change_orders_locked_minor,
+  );
+
+  const paidVerifiedDisplay =
+    formatPipelineBucketTotals(
+      currencyBuckets,
+      "paid_verified_minor",
+      pipeline?.cny_paid_verified_minor,
+    ) ?? "¥0";
+
+  const remainingReceivableDisplay = formatPipelineRemainingReceivable(
+    currencyBuckets,
+    pipeline?.cny_client_locked_contracts_minor,
+    pipeline?.cny_change_orders_locked_minor,
+    pipeline?.cny_paid_verified_minor,
+  );
+
+  const activeIntakeLink = useMemo(() => {
+    const link = intakeOverview?.active_link ?? null;
+    return link && link.status === "active" ? link : null;
+  }, [intakeOverview]);
+
+  const topQualifiedLeads = useMemo<readonly HomeQualifiedLeadItem[]>(() => {
+    const items: HomeQualifiedLeadItem[] = [];
+    for (const ext of intakeOverview?.sessions ?? []) {
+      if (ext.is_sample) continue;
+      if (ext.host_action_status === "archived") continue;
+      const summary = stripMarkdownToPlainText(
+        ext.applicant_summary ||
+          ext.qa_highlights.join(" · ") ||
+          ext.reason_summary ||
+          (ext.status === "collecting"
+            ? "微信/外部询盘关键门槛待补齐"
+            : "已通过门神硬门槛初筛"),
+      );
+      items.push({
+        key: `ext_${ext.intake_session_id}`,
+        sourceKind: ext.source_channel,
+        status: ext.status,
+        statusLabelZh:
+          ext.status === "collecting"
+            ? "待追问补齐"
+            : ext.status_label_zh || ext.status,
+        intakeSessionId: ext.intake_session_id,
+        screeningSessionId: null,
+        displayName:
+          ext.guest_display_name ||
+          (ext.source_channel === "pasted_inquiry"
+            ? "微信/邮件询盘客户"
+            : "外部免登录访客"),
+        rawGuestName: ext.guest_display_name,
+        fitScore: ext.scorecard?.fit_score ?? ext.match_score,
+        verifiedLabel: ext.scorecard
+          ? `核实 ${String(ext.scorecard.verified_count)}/${String(ext.scorecard.total_criteria_count)}`
+          : null,
+        roundCount: ext.round_count ?? 1,
+        summary,
+        originalBudgetText: ext.scorecard?.original_budget_text ?? null,
+        missingQuestions: ext.scorecard?.missing_questions ?? [],
+        continuationPath: ext.continuation_path ?? null,
+        allowPeerOverflowReferral: Boolean(ext.allow_peer_overflow_referral),
+        updatedAt: ext.updated_at,
+        linkedProposalTaskId: ext.linked_proposal_task_id,
+        draftInput: {
+          intake_session_id: ext.intake_session_id,
+          ...(ext.guest_display_name
+            ? { client_name: ext.guest_display_name }
+            : {}),
+        },
+      });
+    }
+    for (const intSess of hostInternalSessions) {
+      if (
+        intSess.status === "matched" ||
+        intSess.status === "collecting" ||
+        intSess.status === "borderline" ||
+        intSess.status === "mismatched"
+      ) {
+        const summary = stripMarkdownToPlainText(
+          intSess.applicant_summary ||
+            intSess.qa_highlights.join(" · ") ||
+            "关键合作门槛核验记录",
+        );
+        items.push({
+          key: `int_${intSess.session_id}`,
+          sourceKind: "internal",
+          status: intSess.status,
+          statusLabelZh:
+            intSess.status === "collecting"
+              ? "待追问补齐"
+              : intSess.status_label_zh || intSess.status,
+          intakeSessionId: null,
+          screeningSessionId: intSess.session_id,
+          displayName: intSess.applicant.display_name,
+          rawGuestName: intSess.applicant.display_name,
+          fitScore: intSess.scorecard?.fit_score ?? intSess.match_score,
+          verifiedLabel: intSess.scorecard
+            ? `核实 ${String(intSess.scorecard.verified_count)}/${String(intSess.scorecard.total_criteria_count)}`
+            : null,
+          roundCount: 1,
+          summary,
+          originalBudgetText: intSess.scorecard?.original_budget_text ?? null,
+          missingQuestions: intSess.scorecard?.missing_questions ?? [],
+          continuationPath: null,
+          allowPeerOverflowReferral: false,
+          updatedAt: intSess.updated_at,
+          linkedProposalTaskId: intSess.linked_proposal_task_id ?? null,
+          draftInput: {
+            screening_session_id: intSess.session_id,
+            client_name: intSess.applicant.display_name,
+          },
+        });
+      }
+    }
+    const statusPriority = (st: ScreeningSessionStatus): number => {
+      if (st === "matched") return 0;
+      if (st === "collecting" || st === "borderline") return 1;
+      if (st === "mismatched" || st === "declined") return 2;
+      return 3;
+    };
+    return items
+      .sort((a, b) => {
+        const prio = statusPriority(a.status) - statusPriority(b.status);
+        if (prio !== 0) return prio;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+      .slice(0, 3);
+  }, [intakeOverview?.sessions, hostInternalSessions]);
+
+  const handleOpenAppendReply = (intakeSessionId: string): void => {
+    if (onOpenIntakeFollowup) {
+      onOpenIntakeFollowup(intakeSessionId);
+      return;
+    }
+    onOpenIntakeModal?.("paste_triage", intakeSessionId);
+  };
+
+  const openOverflowFormForLead = (lead: HomeQualifiedLeadItem): void => {
+    if (overflowTargetLead?.key === lead.key) {
+      setOverflowTargetLead(null);
+      return;
+    }
+    setOverflowTargetLead(lead);
+    setOverflowBudgetBand(lead.originalBudgetText || "预算区间待同行核定");
+    setOverflowTimeline("4–6 周");
+    setOverflowTagsText("");
+    setOverflowFeeNote("");
+    setOverflowConsent(lead.allowPeerOverflowReferral);
+  };
+
+  const handlePublishHomeOverflowLead = async (): Promise<void> => {
+    if (!overflowTargetLead || publishingOverflow) return;
+    if (!overflowConsent) {
+      onNotifyToast?.("请先勾选确认已获客户同意脱敏转介绍");
+      return;
+    }
+    setPublishingOverflow(true);
+    try {
+      const tags = overflowTagsText
+        .split(/[,，、/\s]+/u)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0);
+      await platformApi.publishOverflowLeadToPlaza({
+        ...(overflowTargetLead.intakeSessionId
+          ? { intake_session_id: overflowTargetLead.intakeSessionId }
+          : {}),
+        ...(overflowTargetLead.screeningSessionId
+          ? { screening_session_id: overflowTargetLead.screeningSessionId }
+          : {}),
+        raw_requirement_summary: overflowTargetLead.summary,
+        budget_band_label: overflowBudgetBand.trim() || "预算区间待议",
+        ...(overflowTimeline.trim()
+          ? { timeline_label: overflowTimeline.trim() }
+          : {}),
+        ...(tags.length > 0 ? { tech_stack_tags: tags } : {}),
+        ...(overflowFeeNote.trim()
+          ? { referral_fee_note: overflowFeeNote.trim() }
+          : {}),
+        client_consent_confirmed: true,
+      });
+      setOverflowTargetLead(null);
+      onOverflowLeadPublished?.();
+      onNotifyToast?.("🤝 已自动剥离客户敏感联系方式并发布脱敏转包需求至广场");
+    } catch (err) {
+      onNotifyToast?.(
+        err instanceof Error ? err.message : "脱敏转包发布失败，请稍后重试",
+      );
+    } finally {
+      setPublishingOverflow(false);
+    }
+  };
+
+  const handleCopyActiveIntakeUrl = (): void => {
+    if (!activeIntakeLink) return;
+    const fullUrl =
+      typeof window !== "undefined"
+        ? `${window.location.origin}${activeIntakeLink.public_path}`
+        : activeIntakeLink.public_path;
+    void copyTextWithFallback(fullUrl).then((ok) => {
+      if (ok) {
+        setCopiedIntakeLink(true);
+        window.setTimeout(() => setCopiedIntakeLink(false), 1800);
+        onNotifyToast?.("🔗 已复制免登录 AI 门神接待外链");
+      } else {
+        onNotifyToast?.(
+          `当前环境限制剪贴板访问，请手动复制：${activeIntakeLink.public_path}`,
+        );
+      }
+    });
+  };
+
+  const handlePreviewActiveIntakeUrl = (): void => {
+    if (onOpenIntakeModal) {
+      onOpenIntakeModal("link_setup");
+      return;
+    }
+    if (
+      activeIntakeLink &&
+      typeof window !== "undefined" &&
+      typeof window.open === "function"
+    ) {
+      const sep = activeIntakeLink.public_path.includes("?") ? "&" : "?";
+      window.open(
+        `${activeIntakeLink.public_path}${sep}preview=1`,
+        "_blank",
+        "noopener,noreferrer",
+      );
     }
   };
 
@@ -231,6 +890,7 @@ export function NewTaskHomeStage({
   ]
     .filter((s): s is string => Boolean(s))
     .join(" · ");
+  const hasDeliverableCard = Boolean(showcaseTask || showcaseThread);
   const isRealUserDeliverable = Boolean(
     showcaseTask &&
       showcaseThread &&
@@ -294,7 +954,7 @@ export function NewTaskHomeStage({
             >
               <UserCircle2 size={14} strokeWidth={1.75} aria-hidden="true" />
               <span className="bc-home-account-pill-label">
-                当前身份：{cleanDisplayName || me.display_name} (@{me.handle}) · 切换 / 创建我的账号
+                当前身份：{cleanDisplayName || me.display_name} (@{me.handle}) · 登录其他账号 / 注册
               </span>
             </button>
           ) : null}
@@ -324,142 +984,833 @@ export function NewTaskHomeStage({
       </header>
 
       <div className="bc-home-scroll">
-        <div className="bc-home-hero">
-          <div className="bc-home-greeting" data-testid="home-greeting-pill">
-            {`${greetingByHour()}${cleanDisplayName ? `，${cleanDisplayName}` : ""}`}
+        <div className="bc-home-hero bc-home-command-deck">
+          {/* Zone A · Commercial Value Proposition + 4-Cell Real Deal Pipeline Ledger */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <span className="bc-wedge-eyebrow">
+              AI 商务接洽席 × 规则编译报价与 SHA-256 客户签批工作台
+            </span>
+            <span className="bc-home-greeting" data-testid="home-greeting-pill">
+              {`${greetingByHour()}${cleanDisplayName ? `，${cleanDisplayName}` : ""}`}
+            </span>
           </div>
-          <h1 className="bc-home-title">今天想把什么事交给助手？</h1>
-          <p className="bc-home-subtitle">
-            直接输入目标或拖入资料，助手完成后可在右侧划词修改
+
+          <h1 className="bc-home-title bc-wedge-headline">
+            让 AI 接洽席先筛高意向询盘，按商业红线编译报价并锁单
+          </h1>
+          <p className="bc-home-subtitle bc-wedge-subhead">
+            对外发一条免登录接洽链接自动核清客户预算与交期；高意向线索按你的付款比例与范围红线确定性编译报价单，并生成防篡改免登录签批回执。
           </p>
 
           <div
-            className={`bc-home-composer-card ${dragging ? "dragging" : ""}`}
-            data-testid="home-composer-card"
+            className="bc-wedge-roi-strip"
+            data-testid="home-roi-strip"
+            style={{
+              gridTemplateColumns: "repeat(auto-fit, minmax(172px, 1fr))",
+            }}
           >
-            {files.length > 0 ? (
-              <div className="bc-home-file-chips">
-                {files.map((file, index) => (
-                  <span key={`${file.name}-${String(index)}`} className="bc-home-file-chip">
-                    <Paperclip size={12} strokeWidth={1.75} aria-hidden="true" />
-                    <span>{file.name}</span>
-                    <button
-                      type="button"
-                      aria-label={`移除 ${file.name}`}
-                      onClick={() =>
-                        setFiles((prev) => prev.filter((_, i) => i !== index))
-                      }
-                    >
-                      <X size={12} strokeWidth={2} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-            <textarea
-              ref={textareaRef}
-              className="bc-home-composer-input"
-              data-testid="home-composer-input"
-              rows={3}
-              value={text}
-              placeholder="输入任务或拖入文件，交给助手处理…"
-              onChange={(e) => {
-                setText(e.target.value);
-                autoGrow();
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void send();
+            <button
+              type="button"
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-qualified-btn"
+              style={{ textAlign: "left", cursor: "pointer" }}
+              onClick={() => {
+                if (onJumpToScreeningCenter) {
+                  onJumpToScreeningCenter();
+                } else {
+                  onJumpToNeedsAction();
                 }
               }}
-            />
-            <div className="bc-home-composer-bar">
-              <div className="bc-home-composer-left">
-                <button
-                  type="button"
-                  className="bc-home-attach-btn"
-                  data-testid="home-attach-btn"
-                  title="添加资料（也可直接拖入）"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <Paperclip size={15} strokeWidth={1.75} aria-hidden="true" />
-                  <span>添加资料</span>
-                </button>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    if (e.target.files) addFiles(e.target.files);
-                    e.target.value = "";
-                  }}
-                />
-                <SavedNotesQuickPicker
-                  savedNotes={savedNotes}
-                  buttonClassName="bc-home-attach-btn"
-                  testIdPrefix="home"
-                  onOpenSavedMessages={onOpenSavedMessages}
-                  onInsertNote={(noteText) => {
-                    setText((prev) =>
-                      prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${noteText}` : noteText,
-                    );
-                    window.requestAnimationFrame(() => {
-                      autoGrow();
-                      textareaRef.current?.focus();
-                    });
-                  }}
-                />
-                <div className="bc-home-mode-pills" role="radiogroup" aria-label="协作方式">
-                  {HOME_COLLAB_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.mode}
-                      type="button"
-                      role="radio"
-                      aria-checked={collabMode === opt.mode}
-                      className={`bc-home-mode-pill ${collabMode === opt.mode ? "active" : ""}`}
-                      data-testid={`home-collab-mode-${opt.mode}`}
-                      onClick={() => setCollabMode(opt.mode)}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-                {collabMode === "compare_two" ? (
-                  <span className="bc-home-mode-hint">约双倍用量</span>
-                ) : null}
+            >
+              <div className="bc-wedge-roi-label">🎯 待追问 / 拦噪线索</div>
+              <div className="bc-wedge-roi-value">
+                待追问 {String(collectingFollowupCount)} · 合格 {String(qualifiedCount)}
               </div>
-              <button
-                type="button"
-                className="bc-btn primary bc-home-send-btn"
-                data-testid="home-composer-send-btn"
-                aria-label={sending ? "正在准备" : "发送"}
-                title={sending ? "正在准备..." : "发送（Enter）"}
-                style={{
-                  width: 34,
-                  height: 34,
-                  padding: 0,
-                  borderRadius: 999,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                }}
-                disabled={!canSend}
-                onClick={() => void send()}
+              <div className="bc-wedge-roi-meta">
+                {collectingFollowupCount > 0
+                  ? `已婉拒 ${String(interceptedCount)} · 点此续接半截微信线索 →`
+                  : unpricedQualifiedCount > 0
+                    ? `已婉拒 ${String(interceptedCount)} · ${String(unpricedQualifiedCount)} 笔待核预算 →`
+                    : `已婉拒不符 ${String(interceptedCount)} · 直达对接中心 →`}
+              </div>
+            </button>
+
+            <div className="bc-wedge-roi-cell" data-testid="home-roi-quoted-cell">
+              <div className="bc-wedge-roi-label">📄 在途方案报价池</div>
+              <div className="bc-wedge-roi-value">{quotedProposalsDisplay}</div>
+              <div className="bc-wedge-roi-meta">
+                {`${String(proposalsGeneratedCount)} 份方案${
+                  identifiedBudgetDisplay
+                    ? ` · 询盘预算 ${identifiedBudgetDisplay}`
+                    : medianInquiryToQuoteMinutes !== null
+                      ? ` · 中位 ${String(Math.round(medianInquiryToQuoteMinutes))} 分钟出单`
+                      : activeCommercialRulesCount > 0
+                        ? ` · ${String(activeCommercialRulesCount)} 条商业红线生效`
+                        : ""
+                }`}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-cli-btn"
+              style={{ textAlign: "left", cursor: "pointer" }}
+              onClick={() => {
+                if (pendingRevisionDealsCount > 0) {
+                  onJumpToNeedsAction();
+                  return;
+                }
+                if (onJumpToScreeningCenter) {
+                  onJumpToScreeningCenter();
+                } else {
+                  onOpenSetupWizard();
+                }
+              }}
+            >
+              <div className="bc-wedge-roi-label">🔒 客户已锁主合同 + Δ增补额</div>
+              <div className="bc-wedge-roi-value">
+                {changeOrdersLockedDisplay
+                  ? `${clientLockedDisplay} (${changeOrdersLockedDisplay})`
+                  : clientLockedDisplay}
+              </div>
+              <div
+                className="bc-wedge-roi-meta"
+                style={
+                  pendingRevisionDealsCount > 0 || pendingChangeOrdersCount > 0
+                    ? { color: "var(--accent-amber, #b45309)", fontWeight: 700 }
+                    : undefined
+                }
               >
-                <ArrowUp size={16} strokeWidth={2.25} />
-              </button>
+                {pendingChangeOrdersCount > 0
+                  ? `➕ ${String(pendingChangeOrdersCount)} 份增补单待客户确认`
+                  : pendingRevisionDealsCount > 0
+                    ? `📝 ${String(pendingRevisionDealsCount)} 份待按客户意见改稿 →`
+                    : amendmentResignCount > 0
+                      ? `⚠️ ${String(amendmentResignCount)} 份修订版待确认`
+                      : `${String(lockedDealsCount)} 单主合同已签锁 · 增补 ${changeOrdersLockedDisplay ?? "¥0"}`}
+              </div>
+            </button>
+
+            <div
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-verified-paid-cell"
+            >
+              <div className="bc-wedge-roi-label">💰 已核销实收 / 待收里程碑</div>
+              <div className="bc-wedge-roi-value">{paidVerifiedDisplay}</div>
+              <div className="bc-wedge-roi-meta">
+                {`待收里程碑 ${remainingReceivableDisplay}（原币种分桶）`}
+              </div>
+            </div>
+
+            <div
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-escrow-released-cell"
+            >
+              <div className="bc-wedge-roi-label">📦 款清已移交归档</div>
+              <div className="bc-wedge-roi-value">
+                {String(escrowReleasedDealsCount)} 单
+              </div>
+              <div className="bc-wedge-roi-meta">
+                {escrowReleasedDealsCount > 0
+                  ? "100% 款清核销并签发 #HO 移交证书"
+                  : "402 托管款清后自动解锁交付包"}
+              </div>
             </div>
           </div>
 
-          {isRealUserDeliverable || needsActionCount > 0 ? (
+          {/* Zone B · Dual Primary Commercial Weapons */}
+          <div className="bc-wedge-dual-grid">
+            {/* Left Card: Public AI Intake Gatekeeper & Instant Inquiry Verification */}
+            <section
+              className="bc-wedge-gatekeeper-card"
+              data-testid="home-gatekeeper-card"
+            >
+              <div className="bc-wedge-card-header">
+                <div>
+                  <div style={{ fontWeight: 750, fontSize: "15px", color: "var(--text-primary)" }}>
+                    对外获客门神 &amp; 存量询盘秒级核验
+                  </div>
+                  <div style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginTop: 2 }}>
+                    外部微信/邮件客户零注册点开即聊，先核清预算与交期再递交你本人
+                  </div>
+                </div>
+                <span
+                  className={`bc-wedge-badge ${
+                    activeIntakeLink ? "bc-wedge-badge--live" : "bc-wedge-badge--external"
+                  }`}
+                >
+                  {activeIntakeLink ? "免登录外链在线" : "零注册单边获客"}
+                </span>
+              </div>
+
+              {activeIntakeLink ? (
+                <div className="bc-wedge-link-box">
+                  <code className="bc-wedge-link-code" title={activeIntakeLink.public_path}>
+                    {activeIntakeLink.public_path}
+                  </code>
+                  <div className="bc-wedge-actions-row">
+                    <button
+                      type="button"
+                      className="bc-btn sm primary bc-wedge-btn-primary"
+                      data-testid="home-copy-intake-link-btn"
+                      onClick={handleCopyActiveIntakeUrl}
+                    >
+                      {copiedIntakeLink ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedIntakeLink ? "已复制外链" : "📋 复制外链"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bc-btn sm bc-wedge-btn-secondary"
+                      data-testid="home-preview-intake-link-btn"
+                      onClick={handlePreviewActiveIntakeUrl}
+                    >
+                      <ExternalLink size={13} />
+                      <span>👁️ 沙盒预览</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bc-btn sm ghost bc-wedge-btn-ghost"
+                      data-testid="home-edit-intake-rules-btn"
+                      onClick={() => onOpenIntakeModal?.("link_setup")}
+                    >
+                      <SlidersHorizontal size={13} />
+                      <span>⚙️ 门槛规则</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="bc-btn primary bc-wedge-btn-primary"
+                  data-testid="home-create-intake-link-btn"
+                  style={{ width: "100%", justifyContent: "center" }}
+                  onClick={() => onOpenIntakeModal?.("link_setup")}
+                >
+                  <Link2 size={15} />
+                  <span>🔗 10 秒生成免登录 AI 门神接待链接</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="bc-btn bc-wedge-btn-secondary"
+                data-testid="home-paste-inquiry-btn"
+                style={{ width: "100%", justifyContent: "center" }}
+                onClick={() => onOpenIntakeModal?.("paste_triage")}
+              >
+                <ClipboardPaste size={15} />
+                <span>📋 粘贴微信/邮件询盘 → 秒级核验硬门槛</span>
+              </button>
+
+              <div className="bc-wedge-lead-mini-list">
+                <div
+                  style={{
+                    fontSize: "12px",
+                    fontWeight: 700,
+                    color: "var(--text-muted)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span>最新高意向与待追问微信线索</span>
+                  {onJumpToScreeningCenter ? (
+                    <button
+                      type="button"
+                      className="bc-btn sm ghost"
+                      style={{ padding: "2px 6px", fontSize: "11.5px" }}
+                      onClick={onJumpToScreeningCenter}
+                    >
+                      全部漏斗 →
+                    </button>
+                  ) : null}
+                </div>
+
+                {topQualifiedLeads.length === 0 ? (
+                  <div
+                    className="bc-wedge-lead-mini-item"
+                    style={{
+                      fontSize: "12.5px",
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    暂无待跟进或出方案的实盘线索。点上方「粘贴微信/邮件询盘」即可 3 秒跑出六维证据评分卡、复制追问话术或一键起草报价单。
+                  </div>
+                ) : (
+                  topQualifiedLeads.map((lead) => {
+                    const isDraftingThis = draftingLeadKey === lead.key;
+                    const linkedProposalTaskId = lead.linkedProposalTaskId;
+                    const intakeSessionId = lead.intakeSessionId;
+                    const isCollectingOrBorderline =
+                      lead.status === "collecting" ||
+                      lead.status === "borderline";
+                    const isMismatchedOrDeclined =
+                      lead.status === "mismatched" ||
+                      lead.status === "declined";
+                    const canOverflowRefer =
+                      isMismatchedOrDeclined || lead.status === "borderline";
+                    const isCopiedFollowup =
+                      copiedFollowupLeadKey === lead.key;
+                    const isOverflowFormOpen =
+                      overflowTargetLead?.key === lead.key;
+
+                    return (
+                      <div
+                        key={lead.key}
+                        className="bc-wedge-lead-mini-item"
+                        style={{
+                          flexDirection: "column",
+                          alignItems: "stretch",
+                          gap: 8,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: "1 1 200px" }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span className="bc-wedge-badge bc-wedge-badge--external">
+                                {lead.sourceKind === "public_link"
+                                  ? "🌐 外部免登录访客"
+                                  : lead.sourceKind === "pasted_inquiry"
+                                    ? "📋 微信/邮件导入"
+                                    : "🤝 站内初筛"}
+                              </span>
+                              <strong style={{ fontSize: "13px" }}>
+                                {lead.displayName}
+                              </strong>
+                              <span
+                                className="bc-wedge-badge"
+                                style={{
+                                  fontSize: "11px",
+                                  color:
+                                    lead.status === "matched"
+                                      ? "var(--accent-green)"
+                                      : isMismatchedOrDeclined
+                                        ? "var(--accent-red, #b91c1c)"
+                                        : "var(--accent-amber, #b45309)",
+                                }}
+                              >
+                                {lead.statusLabelZh}
+                                {lead.roundCount > 1
+                                  ? ` · 第${String(lead.roundCount)}轮`
+                                  : ""}
+                              </span>
+                              {lead.fitScore !== null ? (
+                                <span
+                                  style={{
+                                    fontSize: "11.5px",
+                                    color: "var(--accent-green)",
+                                    fontWeight: 700,
+                                  }}
+                                >
+                                  匹配 {String(lead.fitScore)}
+                                </span>
+                              ) : null}
+                              {lead.verifiedLabel ? (
+                                <span
+                                  style={{
+                                    fontSize: "11.5px",
+                                    color: "var(--text-muted)",
+                                  }}
+                                >
+                                  · {lead.verifiedLabel}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: "12px",
+                                color: "var(--text-secondary)",
+                                marginTop: 3,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={lead.summary}
+                            >
+                              {lead.summary}
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            {(isCollectingOrBorderline ||
+                              lead.missingQuestions.length > 0) &&
+                            !isMismatchedOrDeclined ? (
+                              <button
+                                type="button"
+                                className="bc-btn sm"
+                                data-testid="lead-copy-followup-btn"
+                                style={{ whiteSpace: "nowrap" }}
+                                onClick={() => {
+                                  const replyText = buildHomeFollowupWechatReply(
+                                    lead,
+                                    activeIntakeLink,
+                                  );
+                                  void copyTextWithFallback(replyText).then(
+                                    (ok) => {
+                                      if (ok) {
+                                        setCopiedFollowupLeadKey(lead.key);
+                                        window.setTimeout(
+                                          () => setCopiedFollowupLeadKey(null),
+                                          1800,
+                                        );
+                                        onNotifyToast?.(
+                                          "📋 已复制微信追问话术，可直接粘贴发送给客户",
+                                        );
+                                      } else {
+                                        onNotifyToast?.(
+                                          "当前环境限制剪贴板访问，请在门神弹窗中复制追问话术",
+                                        );
+                                      }
+                                    },
+                                  );
+                                }}
+                              >
+                                {isCopiedFollowup ? (
+                                  <Check size={12} />
+                                ) : (
+                                  <Copy size={12} />
+                                )}
+                                <span>
+                                  {isCopiedFollowup
+                                    ? "已复制追问"
+                                    : "📋 复制微信追问话术"}
+                                </span>
+                              </button>
+                            ) : null}
+
+                            {intakeSessionId ? (
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                data-testid="lead-append-reply-btn"
+                                style={{ whiteSpace: "nowrap" }}
+                                onClick={() =>
+                                  handleOpenAppendReply(intakeSessionId)
+                                }
+                              >
+                                <MessageSquarePlus size={12} />
+                                <span>➕ 追加客户微信回复</span>
+                              </button>
+                            ) : null}
+
+                            {canOverflowRefer ? (
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                data-testid="lead-overflow-plaza-btn"
+                                style={{ whiteSpace: "nowrap" }}
+                                onClick={() => openOverflowFormForLead(lead)}
+                              >
+                                <Share2 size={12} />
+                                <span>🤝 脱敏转包至广场</span>
+                              </button>
+                            ) : null}
+
+                            {linkedProposalTaskId && onInspectTask ? (
+                              <button
+                                type="button"
+                                className="bc-btn sm"
+                                data-testid="home-lead-open-proposal-btn"
+                                style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                                onClick={() =>
+                                  onInspectTask(linkedProposalTaskId)
+                                }
+                              >
+                                <span>📄 打开方案</span>
+                              </button>
+                            ) : !isMismatchedOrDeclined &&
+                              onDraftCommercialProposal ? (
+                              <button
+                                type="button"
+                                className="bc-btn sm primary"
+                                data-testid="home-lead-draft-proposal-btn"
+                                disabled={draftingLeadKey !== null}
+                                style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                                onClick={() => {
+                                  if (draftingLeadKey !== null) return;
+                                  setDraftingLeadKey(lead.key);
+                                  void onDraftCommercialProposal(
+                                    lead.draftInput,
+                                  )
+                                    .catch(() => undefined)
+                                    .finally(() => setDraftingLeadKey(null));
+                                }}
+                              >
+                                <Zap size={13} />
+                                <span>
+                                  {isDraftingThis ? "生成中…" : "⚡ 出报价方案"}
+                                </span>
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {isOverflowFormOpen ? (
+                          <div
+                            data-testid="inline-overflow-plaza-form"
+                            style={{
+                              padding: "10px 12px",
+                              borderRadius: 10,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border-subtle)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <strong style={{ fontSize: "12.5px" }}>
+                                🤝 脱敏转包至广场同行（自动剥离微信号 / 手机 / 邮箱 / 姓名）
+                              </strong>
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                style={{ fontSize: "11.5px" }}
+                                onClick={() => {
+                                  const consentAsk =
+                                    "您好！目前我这边档期或服务预算区间暂不完全匹配，为不耽误您的项目进度，若您同意，我可将您的需求脱敏（隐去您的姓名、公司与联系方式）转荐给平台认证同行对接，请问是否方便？";
+                                  void copyTextWithFallback(consentAsk).then(
+                                    (ok) => {
+                                      onNotifyToast?.(
+                                        ok
+                                          ? "📋 已复制征询客户同意转介绍的微信话术"
+                                          : "复制受限，请手动征询客户同意后再勾选转包",
+                                      );
+                                    },
+                                  );
+                                }}
+                              >
+                                📋 复制征询同意话术
+                              </button>
+                            </div>
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns:
+                                  "repeat(auto-fit, minmax(140px, 1fr))",
+                                gap: 8,
+                              }}
+                            >
+                              <input
+                                type="text"
+                                className="bc-field-input"
+                                placeholder="预算档位（如 2万–5万）"
+                                value={overflowBudgetBand}
+                                onChange={(e) =>
+                                  setOverflowBudgetBand(e.target.value)
+                                }
+                              />
+                              <input
+                                type="text"
+                                className="bc-field-input"
+                                placeholder="期望周期（如 4–6 周）"
+                                value={overflowTimeline}
+                                onChange={(e) =>
+                                  setOverflowTimeline(e.target.value)
+                                }
+                              />
+                              <input
+                                type="text"
+                                className="bc-field-input"
+                                placeholder="技术/服务标签（逗号分隔）"
+                                value={overflowTagsText}
+                                onChange={(e) =>
+                                  setOverflowTagsText(e.target.value)
+                                }
+                              />
+                              <input
+                                type="text"
+                                className="bc-field-input"
+                                placeholder="转介绍分润备忘（如 5%–10%，选填）"
+                                value={overflowFeeNote}
+                                onChange={(e) =>
+                                  setOverflowFeeNote(e.target.value)
+                                }
+                              />
+                            </div>
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                fontSize: "12px",
+                                color: "var(--text-secondary)",
+                                cursor: "pointer",
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid="overflow-consent-checkbox"
+                                checked={overflowConsent}
+                                onChange={(e) =>
+                                  setOverflowConsent(e.target.checked)
+                                }
+                              />
+                              <span>
+                                已获客户知情同意脱敏转介绍（未确认前严禁外发）
+                              </span>
+                            </label>
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "flex-end",
+                                gap: 8,
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="bc-btn sm ghost"
+                                onClick={() => setOverflowTargetLead(null)}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="bc-btn sm primary"
+                                data-testid="confirm-publish-overflow-btn"
+                                disabled={!overflowConsent || publishingOverflow}
+                                onClick={() =>
+                                  void handlePublishHomeOverflowLead()
+                                }
+                              >
+                                {publishingOverflow
+                                  ? "脱敏发布中…"
+                                  : "确认脱敏转包至广场"}
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Right Card: Private Local CLI Proposal & Due-Diligence Workbench */}
+            <div
+              className={`bc-home-composer-card ${dragging ? "dragging" : ""}`}
+              data-testid="home-composer-card"
+            >
+              <div className="bc-wedge-card-header">
+                <div>
+                  <div style={{ fontWeight: 750, fontSize: "15px", color: "var(--text-primary)" }}>
+                    本机私密方案与尽调工作台
+                  </div>
+                  <div style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginTop: 2 }}>
+                    今天想把什么事交给助手？
+                  </div>
+                </div>
+                <span className="bc-wedge-badge bc-wedge-badge--cli">
+                  {runnerOnline && readyRuntimeLabels.length > 0
+                    ? `⚡ 本机 CLI 协同 (${readyRuntimeLabels.slice(0, 2).join(" / ")})`
+                    : "内置方案编译器就绪"}
+                </span>
+              </div>
+
+              <div className="bc-wedge-scenario-pills">
+                {COMMERCIAL_SCENARIO_PILLS.map((pill) => (
+                  <button
+                    key={pill.label}
+                    type="button"
+                    className="bc-wedge-scenario-pill"
+                    onClick={() => fillComposerPrompt(pill.prompt, pill.mode)}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+
+              {files.length > 0 ? (
+                <div className="bc-home-file-chips">
+                  {files.map((file, index) => (
+                    <span key={`${file.name}-${String(index)}`} className="bc-home-file-chip">
+                      <Paperclip size={12} strokeWidth={1.75} aria-hidden="true" />
+                      <span>{file.name}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${file.name}`}
+                        onClick={() =>
+                          updateDraft({ files: files.filter((_, i) => i !== index) })
+                        }
+                      >
+                        <X size={12} strokeWidth={2} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+
+              <textarea
+                ref={textareaRef}
+                className="bc-home-composer-input"
+                data-testid="home-composer-input"
+                rows={3}
+                value={text}
+                placeholder="输入报价/尽调/合同起草目标，或直接拖入本机历史合同与客户需求文档…"
+                onChange={(e) => updateDraft({ body: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+
+              <div className="bc-home-composer-bar">
+                <div className="bc-home-composer-left">
+                  <button
+                    type="button"
+                    className="bc-home-attach-btn"
+                    data-testid="home-attach-btn"
+                    title="添加资料（也可直接拖入）"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Paperclip size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>添加资料</span>
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      if (e.target.files) addFiles(e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
+                  <SavedNotesQuickPicker
+                    savedNotes={savedNotes}
+                    buttonClassName="bc-home-attach-btn"
+                    testIdPrefix="home"
+                    onOpenSavedMessages={onOpenSavedMessages}
+                    onInsertNote={(noteText) => {
+                      updateDraft({ body: text.trim() ? `${text.trimEnd()}\n\n${noteText}` : noteText });
+                      window.requestAnimationFrame(() => textareaRef.current?.focus());
+                    }}
+                  />
+                  <div className="bc-home-mode-pills" role="radiogroup" aria-label="协作方式">
+                    {HOME_COLLAB_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={collabMode === opt.mode}
+                        className={`bc-home-mode-pill ${collabMode === opt.mode ? "active" : ""}`}
+                        data-testid={`home-collab-mode-${opt.mode}`}
+                        onClick={() => updateDraft({ collabMode: opt.mode })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  {collabMode === "compare_two" ? (
+                    <span className="bc-home-mode-hint">约双倍用量</span>
+                  ) : null}
+                  {draft && (text || files.length > 0 || collabMode !== "single") && (
+                    <button type="button" className="bc-home-attach-btn" disabled={sending}
+                      onClick={() => onDraftChange(null)}>清空草稿</button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="bc-btn primary bc-home-send-btn"
+                  data-testid="home-composer-send-btn"
+                  aria-label={sending ? "正在准备" : "发送"}
+                  title={sending ? "正在准备..." : "发送（Enter）"}
+                  style={{
+                    width: 34,
+                    height: 34,
+                    padding: 0,
+                    borderRadius: 999,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                  disabled={!canSend}
+                  onClick={() => void send()}
+                >
+                  <ArrowUp size={16} strokeWidth={2.25} />
+                </button>
+              </div>
+
+              <details className="bc-home-more-examples">
+                <summary>日常通用文档模板</summary>
+                <div className="bc-home-quick-row">
+                  {HOME_QUICK_STARTERS.map((starter) => {
+                    const Icon = starter.icon;
+                    return (
+                      <button
+                        key={starter.label}
+                        type="button"
+                        className="bc-home-quick-chip"
+                        onClick={() =>
+                          fillComposerPrompt(starter.prompt, starter.mode)
+                        }
+                      >
+                        <Icon size={13} strokeWidth={1.75} aria-hidden="true" />
+                        <span>{starter.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </details>
+            </div>
+          </div>
+
+          {/* Zone C · Recent Deliverable & Pending Action Strip */}
+          {hasDeliverableCard || needsActionCount > 0 ? (
             <div className="bc-home-summary">
-              {isRealUserDeliverable ? (
+              {hasDeliverableCard ? (
                 <>
-                  <div className="bc-home-summary-title">最近的成果</div>
+                  <div className="bc-home-summary-title">
+                    {isRealUserDeliverable
+                      ? "最近的成果"
+                      : "示例交付物 · 点开体验双栏划词批注"}
+                  </div>
                   <div
                     className="bc-home-summary-card bc-home-recent-strip"
                     data-testid="home-recent-deliverable-card"
@@ -500,8 +1851,21 @@ export function NewTaskHomeStage({
                         <FileText size={15} strokeWidth={1.75} />
                       </span>
                       <div className="bc-home-recent-text" style={{ minWidth: 0 }}>
-                        <div className="bc-home-summary-card-title bc-home-recent-title">
-                          {showcaseTitle}
+                        <div
+                          className="bc-home-summary-card-title bc-home-recent-title"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span>{showcaseTitle}</span>
+                          {!isRealUserDeliverable ? (
+                            <span className="bc-wedge-badge">
+                              示例交付物 · 点开体验双栏划词批注
+                            </span>
+                          ) : null}
                         </div>
                         <div
                           className="bc-home-summary-card-meta bc-home-recent-meta"

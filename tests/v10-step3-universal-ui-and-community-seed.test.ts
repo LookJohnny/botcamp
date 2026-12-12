@@ -259,7 +259,7 @@ describe("BotCamp v1.0 Step U3 (TASK-V10-STEP3): Universal Community Seed & De-G
     // 1. Page title updated to universal platform brand
     const indexHtml = fs.readFileSync(path.join(webRoot, "index.html"), "utf8");
     expect(indexHtml).toContain(
-      "<title>BotCamp · 以人为主的 AI 初筛与社交协作平台</title>",
+      "<title>BotCamp · 发现合作机会，一起完成项目</title>",
     );
 
     // 2. Clean-room & sessionStorage invariants across all web client source files
@@ -347,7 +347,7 @@ describe("BotCamp v1.0 Step U3 (TASK-V10-STEP3): Universal Community Seed & De-G
     if (fs.existsSync(distIndexPath)) {
       const distHtml = fs.readFileSync(distIndexPath, "utf8");
       expect(distHtml).toContain(
-        "<title>BotCamp · 以人为主的 AI 初筛与社交协作平台</title>",
+        "<title>BotCamp · 发现合作机会，一起完成项目</title>",
       );
       expect(distHtml).not.toMatch(/https?:\/\//i);
     }

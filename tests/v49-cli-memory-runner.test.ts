@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BOTCAMP_MEMORY_FILENAME,
   BOTCAMP_MEMORY_HEADING,
@@ -9,6 +9,7 @@ import {
   BOTCAMP_MEMORY_INDEX_START,
   LEGACY_BOTCAMP_MEMORY_FILENAME,
   buildCliIntentId,
+  buildCliMemoryCallbackSummaryZh,
   extractBotcampMemorySections,
   mergeCliDiscoveredIntents,
   normalizeCliDiscoveredIntent,
@@ -139,6 +140,8 @@ function createHarness(params: {
   readonly runtime: OarRuntime;
   readonly homeDir: string;
   readonly memoryFilePath?: string;
+  readonly referenceAssetDirs?: readonly string[];
+  readonly memoryPulseTurnTimeoutMs?: number;
 }): Harness {
   const workspacesDir = createTempDir("ws");
   const posts: { url: string; body: Record<string, unknown> }[] = [];
@@ -168,7 +171,11 @@ function createHarness(params: {
     workspacesBaseDir: workspacesDir,
     fetchImpl: mockFetch,
     memoryHomeDir: params.homeDir,
+    ...(params.referenceAssetDirs ? { referenceAssetDirs: params.referenceAssetDirs } : {}),
     ...(params.memoryFilePath !== undefined ? { memoryFilePath: params.memoryFilePath } : {}),
+    ...(params.memoryPulseTurnTimeoutMs !== undefined
+      ? { memoryPulseTurnTimeoutMs: params.memoryPulseTurnTimeoutMs }
+      : {}),
     customRuntimes: {
       [params.job.oar_runtime_family]: params.runtime,
     },
@@ -232,7 +239,55 @@ function completePost(harness: Harness): Record<string, unknown> | undefined {
   return harness.posts.find((p) => p.url.endsWith("/complete"))?.body;
 }
 
+async function runSharedNotebookPulse(
+  homeDir: string,
+  ownerActorId: string | null,
+  title: string,
+  existingMarkdown?: string,
+) {
+  let staged = "";
+  let prompt = "";
+  const harness = createHarness({
+    homeDir,
+    job: {
+      ...memoryJob("codex", { pulse_mode: "discover", existing_memory_markdown: existingMarkdown }),
+      owner_actor_id: ownerActorId,
+    },
+    runtime: createControlledScriptedRuntime({
+      id: "codex",
+      onTurn(turn) {
+        staged = fs.readFileSync(path.join(turn.cwd, BOTCAMP_MEMORY_FILENAME), "utf8");
+        prompt = turn.prompt;
+        return cliAuthoredMemory([{ title, kind: "explicit" }], title);
+      },
+    }),
+  });
+  expect((await harness.worker.pollOnce()).status).toBe("completed");
+  const post = completePost(harness);
+  const receipt = post?.["memory_pulse_receipt"] as CliMemoryPulseReceipt;
+  expect(fs.readFileSync(receipt.memory_file_path, "utf8")).toBe(receipt.memory_markdown);
+  expect(post?.["artifacts"]).toMatchObject([
+    { filename: BOTCAMP_MEMORY_FILENAME, content: receipt.memory_markdown },
+  ]);
+  return { staged, prompt, receipt, posts: harness.posts };
+}
+
 describe("v49 「我的小本本」 MEMORY.md contracts", () => {
+  it("preserves the original Runner callback text for receipt verification", () => {
+    expect(buildCliMemoryCallbackSummaryZh({
+      family: "antigravity",
+      pulseMode: "discover",
+      intents: [intent({ title: "准备上线" }), intent({ title: "已关闭", status: "completed" })],
+      newCount: 1,
+      inspectedCount: 4,
+      channel: "assistant_stdout",
+    })).toBe(
+      "已顺手帮你整理好小本本（MEMORY.md）：手头在忙 1 件、帮你留心 0 件。" +
+      "这次新记下 1 件，antigravity 翻看了 4 处电脑上的助手记录（内容从助手回复里带回）。" +
+      "可以先看看：「准备上线」。",
+    );
+  });
+
   it("uses MEMORY.md as the canonical filename with an everyday-Chinese heading", () => {
     expect(BOTCAMP_MEMORY_FILENAME).toBe("MEMORY.md");
     expect(LEGACY_BOTCAMP_MEMORY_FILENAME).toBe("BOTCAMP_MEMORY.md");
@@ -580,6 +635,28 @@ describe("v49 OAR host CLI memory probe", () => {
 });
 
 describe("v49 runner memory_pulse helpers", () => {
+  it("uses the same ownership checks for explicit paths, both env names, and fallback storage", () => {
+    const base = createTempDir("owner-path");
+    const explicitPath = path.join(base, "configured", "notes.md");
+    const options = { workspacesBaseDir: base, env: {}, ownerActorId: "act_first" };
+    expect(resolveBotcampMemoryFilePath({ ...options, explicitPath })).toBe(explicitPath);
+    writeFile(explicitPath, "仅甲可见");
+    for (const name of ["BOTCAMP_MEMORY_FILE_PATH", "BOTCAMP_MEMORY_FILE"]) {
+      const env = { [name]: explicitPath };
+      expect(resolveBotcampMemoryFilePath({ ...options, env })).toBe(explicitPath);
+      const other = resolveBotcampMemoryFilePath({ ...options, env, ownerActorId: "act_second" });
+      expect(other).not.toBe(explicitPath);
+      expect(path.basename(other)).toBe(BOTCAMP_MEMORY_FILENAME);
+      expect(resolveBotcampMemoryFilePath({
+        ...options, explicitPath, ownerActorId: "act_second",
+      })).toBe(other);
+    }
+    const blocked = { ...options, homeDir: explicitPath };
+    const fallback = resolveBotcampMemoryFilePath(blocked);
+    expect(fallback).toBe(path.join(base, ".botcamp-memory", BOTCAMP_MEMORY_FILENAME));
+    expect(resolveBotcampMemoryFilePath({ ...blocked, ownerActorId: "act_second" })).not.toBe(fallback);
+  });
+
   it("parses payloads defensively and resolves the persistent memory path with safe fallback", () => {
     expect(parseMemoryPulsePayload("not json").pulse_mode).toBe("discover");
     const payload = parseMemoryPulsePayload(
@@ -675,6 +752,299 @@ describe("v49 runner memory_pulse helpers", () => {
 });
 
 describe("v49 LocalBotJobWorker memory_pulse execution", () => {
+  beforeEach(() => {
+    vi.stubEnv("BOTCAMP_MEMORY_FILE_PATH", undefined);
+    vi.stubEnv("BOTCAMP_MEMORY_FILE", undefined);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("isolates first-use prompts, disk edits and receipts across account switches and Runner restarts", async () => {
+    const home = buildFakeHome();
+    const primary = path.join(home, ".botcamp", BOTCAMP_MEMORY_FILENAME);
+    const first = await runSharedNotebookPulse(home, "act_a", "甲的私有待办");
+    expect(first.receipt.memory_file_path).toBe(primary);
+    const edited = first.receipt.memory_markdown.replace("甲的私有待办", "甲手写的本地改动");
+    writeFile(primary, edited);
+    const second = await runSharedNotebookPulse(home, "act_b/c", "乙的私有待办");
+    const third = await runSharedNotebookPulse(home, "act_b:c", "丙的私有待办");
+    expect(JSON.stringify(second)).not.toMatch(/甲的私有待办|甲手写的本地改动/);
+    expect(JSON.stringify(third)).not.toMatch(/甲的私有待办|甲手写的本地改动|乙的私有待办/);
+    expect(new Set([primary, second.receipt.memory_file_path, third.receipt.memory_file_path]).size).toBe(3);
+    expect(fs.readFileSync(primary, "utf8")).toBe(edited);
+    const back = await runSharedNotebookPulse(home, "act_a", "甲的新待办");
+    expect(back.staged).toBe(edited);
+    expect(back.receipt.intents.map((item) => item.title)).toEqual(["甲的私有待办", "甲的新待办"]);
+    expect(JSON.stringify(back)).not.toMatch(/乙的私有待办|丙的私有待办/);
+    const backToSecond = await runSharedNotebookPulse(home, "act_b/c", "乙的新待办");
+    expect(backToSecond.staged).toBe(second.receipt.memory_markdown);
+    expect(backToSecond.receipt.memory_file_path).toBe(second.receipt.memory_file_path);
+  });
+
+  it.each([BOTCAMP_MEMORY_FILENAME, LEGACY_BOTCAMP_MEMORY_FILENAME])(
+    "preserves an unbound %s on upgrade without staging it for a newly identified account",
+    async (filename) => {
+      const home = buildFakeHome();
+      const oldFile = path.join(home, ".botcamp", filename);
+      const oldContent = cliAuthoredMemory([{ title: "旧用户的待办" }], "旧用户的笔记");
+      writeFile(oldFile, oldContent);
+      const serverCopy = cliAuthoredMemory([{ title: "当前用户的待办" }], "当前用户的笔记");
+      const current = await runSharedNotebookPulse(home, "act_new", "新增待办", serverCopy);
+      expect(current.staged).toBe(serverCopy);
+      expect(JSON.stringify(current)).not.toContain("旧用户");
+      expect(current.receipt.intents.map((i) => i.title)).toEqual(["当前用户的待办", "新增待办"]);
+      expect(fs.readFileSync(oldFile, "utf8")).toBe(oldContent);
+    },
+  );
+
+  it("reserves distinct files before concurrent first turns and fences off later ownerless jobs", async () => {
+    const home = buildFakeHome();
+    const [first, second] = await Promise.all([
+      runSharedNotebookPulse(home, "act_first", "甲的并发待办"),
+      runSharedNotebookPulse(home, "act_second", "乙的并发待办"),
+    ]);
+    const paths = [first.receipt.memory_file_path, second.receipt.memory_file_path];
+    expect(paths).toContain(path.join(home, ".botcamp", BOTCAMP_MEMORY_FILENAME));
+    expect(paths[0]).not.toBe(paths[1]);
+    const legacy = await runSharedNotebookPulse(home, null, "旧版任务");
+    expect(paths).not.toContain(legacy.receipt.memory_file_path);
+    expect(JSON.stringify(legacy)).not.toContain("并发待办");
+    for (const { receipt } of [first, second]) {
+      expect(fs.readFileSync(receipt.memory_file_path, "utf8")).toBe(receipt.memory_markdown);
+    }
+  });
+
+  it("uses only the claimed owner's notebook for estimates and capability tags", async () => {
+    const homeDir = buildFakeHome();
+    await runSharedNotebookPulse(homeDir, "act_a", "注意甲的 Redis 数据迁移");
+    await runSharedNotebookPulse(homeDir, "act_b", "注意乙的 Svelte 版本兼容");
+    const job = { ...memoryJob("codex", { pulse_mode: "discover" }), owner_actor_id: "act_b" };
+    let estimatePrompt = "";
+    const estimate = createHarness({
+      homeDir,
+      job: { ...job, job_kind: "commercial_wbs_probe", permission_profile: "read_only_probe" },
+      runtime: createControlledScriptedRuntime({
+        id: "codex",
+        onTurn(turn) {
+          estimatePrompt = turn.prompt;
+          return "{}";
+        },
+      }),
+    });
+    expect((await estimate.worker.pollOnce()).status).toBe("completed");
+    expect(estimatePrompt).toContain("注意乙的 Svelte 版本兼容");
+    expect(estimatePrompt).not.toContain("Redis");
+    expect(JSON.stringify(estimate.posts)).not.toContain("Redis");
+
+    const pulse = createHarness({
+      homeDir, job, referenceAssetDirs: [createTempDir("reference")],
+      runtime: createControlledScriptedRuntime({
+        id: "codex",
+        onTurn: () => cliAuthoredMemory([{ title: "核对新项目" }], "乙的新项目"),
+      }),
+    });
+    expect((await pulse.worker.pollOnce()).status).toBe("completed");
+    const receipt = completePost(pulse)?.["memory_pulse_receipt"];
+    expect(receipt).toMatchObject({
+      host_capability_fingerprint: { stack_tags: expect.arrayContaining(["Svelte"]) },
+    });
+    expect(JSON.stringify(receipt)).not.toContain("Redis");
+  });
+
+  it("does not replace a notebook if its binding changes during a turn", async () => {
+    const homeDir = buildFakeHome();
+    const first = await runSharedNotebookPulse(homeDir, "act_a", "原有待办");
+    const file = first.receipt.memory_file_path;
+    const harness = createHarness({
+      homeDir,
+      job: { ...memoryJob("codex", { pulse_mode: "discover" }), owner_actor_id: "act_a" },
+      runtime: createControlledScriptedRuntime({
+        id: "codex",
+        onTurn() {
+          writeFile(`${file}.owner`, "invalid-binding");
+          return cliAuthoredMemory([{ title: "未保存的待办" }], "未保存的笔记");
+        },
+      }),
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("failed");
+    expect(fs.readFileSync(file, "utf8")).toBe(first.receipt.memory_markdown);
+    expect(completePost(harness)).toBeUndefined();
+    expect(JSON.stringify(harness.posts)).not.toContain("未保存的待办");
+  });
+
+  it("keeps existing schedule links and discards links invented by the CLI", async () => {
+    const memoryPath = path.join(createTempDir("mem"), BOTCAMP_MEMORY_FILENAME);
+    const scheduled = intent({
+      title: "每周检查回归",
+      status: "scheduled",
+      linked_schedule_id: "existing-schedule",
+    });
+    const harness = createHarness({
+      job: memoryJob("antigravity", {
+        pulse_mode: "discover",
+        existing_memory_markdown: serializeBotcampMemoryMarkdown({
+          intents: [scheduled],
+          sourceCliFamily: "codex",
+          updatedAt: T0,
+        }),
+      }),
+      homeDir: buildFakeHome(),
+      memoryFilePath: memoryPath,
+      runtime: createControlledScriptedRuntime({
+        id: "antigravity",
+        onTurn: () => cliAuthoredMemory([
+          { ...scheduled, linked_schedule_id: "invented-1" },
+          { title: "检查新版本", status: "scheduled", linked_schedule_id: "invented-2" },
+        ], "测试项目"),
+      }),
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("completed");
+    const persisted = fs.readFileSync(memoryPath, "utf8");
+    expect(persisted).not.toContain("invented-");
+    const receipt = completePost(harness)?.["memory_pulse_receipt"] as CliMemoryPulseReceipt;
+    expect(receipt.memory_markdown).toBe(persisted);
+    expect(receipt.intents).toMatchObject([
+      { title: scheduled.title, status: "scheduled", linked_schedule_id: "existing-schedule" },
+      { title: "检查新版本", status: "new", linked_schedule_id: null },
+    ]);
+  });
+
+  it("does not commit a partially written notebook when the CLI turn ends in failure", async () => {
+    const memoryPath = path.join(createTempDir("mem"), BOTCAMP_MEMORY_FILENAME);
+    const harness = createHarness({
+      job: memoryJob("antigravity", { pulse_mode: "discover" }),
+      homeDir: buildFakeHome(),
+      memoryFilePath: memoryPath,
+      runtime: createControlledScriptedRuntime({
+        id: "antigravity",
+        onTurn({ cwd, say }) {
+          writeFile(path.join(cwd, BOTCAMP_MEMORY_FILENAME), cliAuthoredMemory([], "未完成的草稿"));
+          say("未完成的输出");
+          throw new Error("本机助手的私密诊断");
+        },
+      }),
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("failed");
+    expect(fs.existsSync(memoryPath)).toBe(false);
+    expect(completePost(harness)).toBeUndefined();
+    expect(harness.posts.find((p) => p.url.endsWith("/fail"))?.body).toMatchObject({
+      error_message: expect.stringContaining("执行失败"),
+      lease_epoch: 3,
+    });
+    expect(JSON.stringify(harness.posts)).not.toMatch(/未完成的草稿|未完成的输出|私密诊断/);
+  });
+
+  it("keeps a local CLI startup diagnostic out of the error receipt", async () => {
+    const harness = createHarness({
+      job: memoryJob("codex", { pulse_mode: "discover" }),
+      homeDir: buildFakeHome(),
+      memoryFilePath: path.join(createTempDir("mem"), BOTCAMP_MEMORY_FILENAME),
+      runtime: {
+        ...createControlledScriptedRuntime({ id: "codex", onTurn: () => "" }),
+        installation: () => Promise.reject(new Error("仅本机可见的启动日志")),
+      },
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("failed");
+    expect(harness.posts.find((p) => p.url.endsWith("/fail"))?.body["error_message"])
+      .toContain("安装和登录状态");
+    expect(JSON.stringify(harness.posts)).not.toContain("仅本机可见");
+    expect(completePost(harness)).toBeUndefined();
+  });
+
+  it("does not report success when the CLI returns no notebook despite an existing file", async () => {
+    const memoryPath = path.join(createTempDir("mem"), BOTCAMP_MEMORY_FILENAME);
+    const original = cliAuthoredMemory([{ title: "上次的待办", kind: "explicit" }], "原文");
+    writeFile(memoryPath, original);
+    const harness = createHarness({
+      job: memoryJob("codex", { pulse_mode: "discover" }),
+      homeDir: buildFakeHome(),
+      memoryFilePath: memoryPath,
+      runtime: createControlledScriptedRuntime({
+        id: "codex",
+        onTurn: () => "本次无法访问记录。",
+      }),
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("failed");
+    expect(fs.readFileSync(memoryPath, "utf8")).toBe(original);
+    expect(completePost(harness)).toBeUndefined();
+    expect(harness.posts.find((p) => p.url.endsWith("/fail"))?.body["error_message"])
+      .toContain("没有返回可用的整理结果");
+  });
+
+  it("accepts an explicit no-change response after reviewing an existing notebook", async () => {
+    const memoryPath = path.join(createTempDir("mem"), BOTCAMP_MEMORY_FILENAME);
+    writeFile(memoryPath, cliAuthoredMemory([{ title: "上次的待办", kind: "explicit" }], "原文"));
+    let seenPrompt = "";
+    const harness = createHarness({
+      job: memoryJob("codex", { pulse_mode: "discover" }),
+      homeDir: buildFakeHome(),
+      memoryFilePath: memoryPath,
+      runtime: createControlledScriptedRuntime({
+        id: "codex",
+        onTurn({ prompt }) {
+          seenPrompt = prompt;
+          return "BOTCAMP_MEMORY_UNCHANGED";
+        },
+      }),
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("completed");
+    expect(seenPrompt).toContain("BOTCAMP_MEMORY_UNCHANGED");
+    const receipt = completePost(harness)?.["memory_pulse_receipt"] as CliMemoryPulseReceipt;
+    expect(receipt.callback_summary_zh).toContain("没发现什么新变化");
+    expect(receipt.intents.map((item) => item.title)).toEqual(["上次的待办"]);
+  });
+
+  it("reports a timed-out turn without forwarding its streamed text or queuing per-token posts", async () => {
+    const memoryPath = path.join(createTempDir("mem"), BOTCAMP_MEMORY_FILENAME);
+    const harness = createHarness({
+      job: memoryJob("codex", { pulse_mode: "discover" }),
+      homeDir: buildFakeHome(),
+      memoryFilePath: memoryPath,
+      memoryPulseTurnTimeoutMs: 80,
+      runtime: createControlledScriptedRuntime({
+        id: "codex",
+        onTurn({ say, signal }) {
+          for (let i = 0; i < 100; i += 1) {
+            say("未完成的文本");
+          }
+          return new Promise((resolve) => {
+            signal.addEventListener("abort", () => resolve(""), { once: true });
+          });
+        },
+      }),
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("failed");
+    expect(harness.posts.find((p) => p.url.endsWith("/fail"))?.body["error_message"])
+      .toContain("整理超时");
+    expect(harness.posts.filter((p) => p.url.endsWith("/progress")).length).toBeLessThan(10);
+    expect(JSON.stringify(harness.posts)).not.toContain("未完成的文本");
+    expect(completePost(harness)).toBeUndefined();
+    expect(fs.existsSync(memoryPath)).toBe(false);
+  });
+
+  it("keeps interrupted CLI output local when a memory run is stopped", async () => {
+    const memoryPath = path.join(createTempDir("mem"), BOTCAMP_MEMORY_FILENAME);
+    const harness = createHarness({
+      job: memoryJob("codex", { pulse_mode: "discover" }),
+      homeDir: buildFakeHome(),
+      memoryFilePath: memoryPath,
+      runtime: createControlledScriptedRuntime({
+        id: "codex",
+        onTurn({ say }) {
+          say("只应保留在本机的部分输出");
+          harness.worker.abortAllActiveJobs();
+          return "";
+        },
+      }),
+    });
+    expect((await harness.worker.pollOnce()).status).toBe("stopped");
+    expect(harness.posts.some((p) => p.url.endsWith("/stopped"))).toBe(true);
+    expect(JSON.stringify(harness.posts)).not.toContain("只应保留在本机的部分输出");
+    expect(completePost(harness)).toBeUndefined();
+    expect(fs.existsSync(memoryPath)).toBe(false);
+  });
+
   it("discover mode: file-editing CLI updates MEMORY.md, persisted via BOTCAMP_MEMORY_FILE_PATH with receipt", async () => {
     const home = buildFakeHome();
     const memoryPath = path.join(createTempDir("mem"), "nested", BOTCAMP_MEMORY_FILENAME);
