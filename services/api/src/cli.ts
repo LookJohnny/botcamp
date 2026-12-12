@@ -210,11 +210,28 @@ function collaborationPath(file: string): string {
   return real.startsWith(root + path.sep) && fs.statSync(real).isFile() ? real : file;
 }
 
-function localShelf(file: string, scope: string, change?: ShelfChange): PrivateShelf {
+// The installer records only byte-verified SQLite moves. The exact live path
+// and file identity must still match. A parallel copy is a separate scope.
+function movedShelfMatches(stored: unknown, db: string | undefined, actorId: string): boolean {
+  const root = process.env["BOTCAMP_PORTABLE_HOME"];
+  if (typeof stored !== "string" || !db || !root || !db.startsWith(root + path.sep)) return false;
+  const manifest = path.join(root, ".botcamp-db-moves");
+  if (!fs.lstatSync(manifest, { throwIfNoEntry: false })?.isFile()) return false;
+  const moves: unknown = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  const stat = fs.statSync(db, { bigint: true });
+  const id = String(stat.dev) + ":" + String(stat.ino) + ":" + String(stat.birthtimeNs);
+  return Array.isArray(moves) && moves.some((row: unknown) =>
+    jsonObject(row) && row.file === db && row.id === id && Array.isArray(row.aliases) &&
+    row.aliases.some((prior: unknown) => typeof prior === "string" && path.isAbsolute(prior) &&
+      shelfScope(prior, actorId) === stored));
+}
+
+function localShelf(file: string, server: string, actorId: string, change?: ShelfChange): PrivateShelf {
+  const scope = shelfScope(server, actorId);
   let current = emptyShelf();
   if (fs.existsSync(file)) {
     const stored: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!jsonObject(stored) || stored.scope !== scope) {
+    if (!jsonObject(stored) || (stored.scope !== scope && !movedShelfMatches(stored.scope, server, actorId))) {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403,
         "This shelf does not belong to the selected account and server.");
     }
@@ -319,9 +336,9 @@ async function collabCommand(args: readonly string[]) {
       return await request("/v1/platform/collaboration" + query, body) as V55Home;
     }
     if (file && actor) {
-      const scope = shelfScope(local?.dbPath ?? String(apiUrl), actor.actor_id);
       const projects = input.kind === "history" ? (await home()).projects : [];
-      return localShelf(collaborationPath(file), scope, values.json === undefined ? undefined : shelfChange(input, projects));
+      return localShelf(collaborationPath(file), local?.dbPath ?? String(apiUrl), actor.actor_id,
+        values.json === undefined ? undefined : shelfChange(input, projects));
     }
     const result = await home();
     if (action === "home" && input.projectId !== undefined) {

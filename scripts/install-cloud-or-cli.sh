@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.1}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.2}"
 MODE="cli"
 TARBALL_PATH=""
 CHECKSUM_FILE=""
@@ -53,7 +53,7 @@ General Options:
 
 Examples:
   # Install portable CLI from local build output
-  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.7.1-portable.tar.gz
+  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.7.2-portable.tar.gz
 
   # Deploy 1-command public Cloud Server on a VPS
   bash scripts/install-cloud-or-cli.sh --mode cloud --domain cloud.yourdomain.com --email ops@yourdomain.com
@@ -227,6 +227,28 @@ preserve_portable_shelves() {
 const fs = require("node:fs");
 const path = require("node:path");
 const [previous, staged] = process.argv.slice(2).map(p => fs.realpathSync(p));
+// An absolute shelf can live anywhere. Never scan for or rewrite it. Keep
+// verified predecessor paths for each copied database in the new runtime.
+const manifestName = ".botcamp-db-moves";
+const oldManifest = path.join(previous, manifestName);
+const old = fs.lstatSync(oldManifest, {throwIfNoEntry: false});
+const moves = old?.isFile() ? JSON.parse(fs.readFileSync(oldManifest, "utf8")) : [];
+if (!Array.isArray(moves)) throw new Error("Invalid portable database history.");
+const relocated = [];
+function identity(file) {
+  const stat = fs.statSync(file, {bigint: true});
+  return String(stat.dev) + ":" + String(stat.ino) + ":" + String(stat.birthtimeNs);
+}
+function recordCopy(src, dest) {
+  if (fs.realpathSync(src) !== src || fs.realpathSync(dest) !== dest) throw new Error("Invalid database copy.");
+  require("node:child_process").execFileSync("cmp", ["-s", src, dest]);
+  const match = moves.find(m => m?.file === src && m.id === identity(src));
+  const aliases = match ? match.aliases : [];
+  if (!Array.isArray(aliases) || !aliases.every(a => typeof a === "string" && path.isAbsolute(a))) {
+    throw new Error("Invalid database path history.");
+  }
+  relocated.push({file: dest, id: identity(dest), aliases: [...new Set([...aliases, src])]});
+}
 function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const src = path.join(dir, entry.name);
@@ -237,11 +259,15 @@ function walk(dir) {
       continue;
     }
     if (!entry.isFile()) continue;
-    // localShelf writes the scope first, regardless of the file extension.
+    // Match actual SQLite files and the localShelf prefix regardless of extension.
     const fd = fs.openSync(src, "r");
-    const prefix = Buffer.alloc(9);
+    const prefix = Buffer.alloc(16);
     try { fs.readSync(fd, prefix); } finally { fs.closeSync(fd); }
-    const marker = prefix.toString() === '{"scope":';
+    if (prefix.toString() === "SQLite format 3\0" && fs.lstatSync(dest, {throwIfNoEntry: false})?.isFile()) {
+      recordCopy(src, dest);
+      continue;
+    }
+    const marker = prefix.subarray(0, 9).toString() === '{"scope":';
     if (!marker && !(dir === previous && entry.name.endsWith(".json"))) continue;
     const alreadyCopied = fs.lstatSync(dest, { throwIfNoEntry: false });
     if (alreadyCopied && !marker) continue;
@@ -274,6 +300,9 @@ function walk(dir) {
   }
 }
 walk(previous);
+if (relocated.length) {
+  fs.writeFileSync(path.join(staged, manifestName), JSON.stringify(relocated) + "\n", {flag: "wx", mode: 0o600});
+}
 NODE_SHELVES
 }
 

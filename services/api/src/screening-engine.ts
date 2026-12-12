@@ -1318,7 +1318,7 @@ const COLLOQUIAL_CN_NUMBER_MAP: Readonly<Record<string, number>> =
     八九: 8.5,
   });
 
-function parseFlexibleNumber(raw: string): number | null {
+function parseFlexibleNumber(raw: string, unit = ""): number | null {
   const cleaned = raw.replace(/,/g, "").trim();
   if (cleaned.length === 0) {
     return null;
@@ -1329,6 +1329,12 @@ function parseFlexibleNumber(raw: string): number | null {
   if (/^\d+(?:\.\d+)?$/.test(cleaned)) {
     const val = Number.parseFloat(cleaned);
     return Number.isFinite(val) ? val : null;
+  }
+  const decimal = /^([^点]+)点([零一二三四五六七八九0-9]+)$/u.exec(cleaned);
+  if (decimal?.[1] && decimal[2]) {
+    const whole = parseFlexibleNumber(decimal[1]);
+    const fraction = decimal[2].replace(/[零一二三四五六七八九]/gu, (digit) => String(CN_DIGIT_MAP[digit]));
+    return whole === null ? null : Number(String(whole) + "." + fraction);
   }
   const colloquialExact = COLLOQUIAL_CN_NUMBER_MAP[cleaned];
   if (colloquialExact !== undefined) {
@@ -1352,15 +1358,18 @@ function parseFlexibleNumber(raw: string): number | null {
   const compound = /^([^万]+)万([^万]+)$/u.exec(cleaned);
   if (compound?.[1] && compound[2]) {
     const high = parseFlexibleNumber(compound[1]);
-    const low = parseFlexibleNumber(compound[2]);
-    return high !== null && low !== null ? high * 10_000 + low : null;
+    const low = parseFlexibleNumber(compound[2].replace(/^零(?=\d)/u, ""));
+    if (high === null || low === null) return null;
+    // For a bare "5万5千", the lexer supplies 千 as the unit. Keep the
+    // mantissa in thousands so the same unit scale applies to both parts.
+    return unit === "千" ? high * 10 + low : high * 10_000 + low;
   }
 
   let total = 0;
   let current = 0;
   let matchedAny = false;
   for (const ch of cleaned) {
-    const digit = CN_DIGIT_MAP[ch];
+    const digit = /[0-9]/u.test(ch) ? Number(ch) : CN_DIGIT_MAP[ch];
     if (digit !== undefined) {
       current = digit;
       matchedAny = true;
@@ -1426,18 +1435,29 @@ function toRuleTopicTag(
 function applicantNumericTopic(
   clause: string,
   start: number,
+  end: number,
   family: CanonicalThresholdUnitFamily,
 ): NumericTopicTag {
   if (family === "money_cny" || family === "money_usd") {
     // Look immediately before this value. "预算8万元含首付2万元" has two
     // distinct roles even though there is no separating punctuation.
     const before = clause.slice(Math.max(0, start - 32), start).trimEnd();
-    if (/(?:首付(?:款)?|预付(?:款)?|订金|定金|尾款|分期款|日活(?:跃用户)?|月活(?:跃用户)?|用户数|注册量|访问量|浏览量|粉丝数?|DAU|MAU|down\s+payment|deposit)(?:目前|只有|约|大概|为|是|达|到|有|共|计|人民币|[:：=]|\s)*$/iu.test(before)) {
+    const after = clause.slice(end, end + 24).trimStart();
+    // "2万为首付" and "10万注册用户" describe a secondary amount.
+    // In "8万元首付2万元", the label instead belongs to the next number.
+    const suffixRole = /^(?:为|是|作为|用作|的)?\s*(?:首付(?:款)?|预付(?:款)?|订金|定金|尾款|分期款|日活|月活|(?:注册|活跃|付费)?用户|访问量|浏览量|粉丝|DAU|MAU|down\s+payment|deposit)/iu.exec(after);
+    if (suffixRole && !/^\s*(?:为|约|是|[:：=])?\s*(?:人民币|¥|￥|\$|[0-9零一二两三四五六七八九十])/u.test(after.slice(suffixRole[0].length))) {
+      return "ancillary";
+    }
+    if (/(?:首付(?:款)?|预付(?:款)?|订金|定金|尾款|分期款|(?:日活|月活)(?:跃?用户)?|(?:注册|活跃|付费)用户数?|用户数|注册量|访问量|浏览量|粉丝数?|DAU|MAU|down\s+payment|deposit)(?:目前|只有|约|大概|为|是|达|到|有|共|计|人民币|[:：=]|\s)*$/iu.test(before)) {
       return "ancillary";
     }
     if (/(?:竞品|竞争对手|其他家|别家|友商|同行|其他团队|competitor)(?:的|给的?|报价|报的|要价|价格|预算|quote|\s|[:：=]|为|约|是)*$/iu.test(before) &&
         !/(?:预算|报价)(?:按|参考|参照)/u.test(before)) {
       return "ancillary";
+    }
+    if (/(?:预算|报价|费用|金额|\bbudget)(?:为|是|约|人民币|[:：=]|\s)*$/iu.test(before)) {
+      return "budget";
     }
   }
   return classifyNumericTopic(clause);
@@ -1561,9 +1581,15 @@ function normalizeThresholdUnit(
 }
 
 const UNIT_CAPTURE_SOURCE =
-  "(万美元|万美金|万刀|万人民币|万块|万元|万人(?!民币)|万名|万件|万套|万台|万单|万篇|万份|万条|万页|万张|万字|万家|万户|万个|万|千人民币|千块|千元|美元|美金|人民币|刀|元|块|USD|RMB|CNY|dollars?|clients?|customers?|years?|yrs?|months?|weeks?|days?|pcs|units?|k|w|家|户|年|个月|人(?!民币)|名|件|套|台|箱|单|批|篇|份|条|页|张|字|天|周|个)";
+  "(万美元|万美金|万刀|万人民币|万块|万元|万人(?!民币)|万名|万件|万套|万台|万单|万篇|万份|万条|万页|万张|万字|万家|万户|万个|万|千人民币|千块|千元|千(?![0-9零一二两三四五六七八九十百人件户个台家名])|美元|美金|人民币|刀|元|块|USD|RMB|CNY|dollars?|clients?|customers?|years?|yrs?|months?|weeks?|days?|pcs|units?|k|w|家|户|年|个月|人(?!民币)|名|件|套|台|箱|单|批|篇|份|条|页|张|字|天|周|个)";
+// Match the whole amount before the plain Arabic branch can consume only
+// its first group. All inner groups stay non-capturing for range parsing.
+const WAN_HEAD = "[0-9零一二两三四五六七八九十百千]{1,12}万";
 const NUM_CAPTURE_SOURCE =
-  "((?<!\\d\\.)(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|[零一二两三四五六七八九十百千]+万[零一二两三四五六七八九十百千]+(?=\\s*(?:人民币|元|块|美元|美金|刀))|[二三四五六七八九]?十(?:几|来|多)|大几|好几|三五|五六|一两|一二|两三|二三|三四|四五|六七|七八|八九|半|[零一二两三四五六七八九十百千]+)";
+  "(" + WAN_HEAD + "[0-9零一二两三四五六七八九十百千]{1,12}(?=\\s*(?:人民币|元|块|美元|美金|刀))|" +
+  WAN_HEAD + "[0-9一二两三四五六七八九](?=千(?![0-9零一二两三四五六七八九十百元块美人]))|" +
+  "[0-9零一二两三四五六七八九十百千]{1,12}点[0-9零一二三四五六七八九]{1,8}(?=\\s*(?:万|千|元|美元|块))|" +
+  "(?<!\\d\\.)(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|[二三四五六七八九]?十(?:几|来|多)|大几|好几|三五|五六|一两|一二|两三|二三|三四|四五|六七|七八|八九|半|[零一二两三四五六七八九十百千]+)";
 
 function isTrailingAsciiLetterAttached(
   fullText: string,
@@ -1835,7 +1861,7 @@ function extractNumericThresholds(params: {
           continue;
         }
         const comp = classifyPrefixComparator(opRaw);
-        const parsedNum = parseFlexibleNumber(numRaw);
+        const parsedNum = parseFlexibleNumber(numRaw, scaleRaw);
         if (!comp || parsedNum === null || parsedNum <= 0) {
           continue;
         }
@@ -1883,7 +1909,7 @@ function extractNumericThresholds(params: {
           continue;
         }
         const comp = classifyPrefixComparator(opRaw);
-        const parsedNum = parseFlexibleNumber(numRaw);
+        const parsedNum = parseFlexibleNumber(numRaw, unitRaw);
         if (!comp || parsedNum === null || parsedNum <= 0) {
           continue;
         }
@@ -1923,7 +1949,7 @@ function extractNumericThresholds(params: {
         if (covered.some((sp) => mStart < sp.end && mEnd > sp.start)) {
           continue;
         }
-        const parsedNum = parseFlexibleNumber(numRaw);
+        const parsedNum = parseFlexibleNumber(numRaw, unitRaw);
         if (parsedNum === null || parsedNum <= 0) {
           continue;
         }
@@ -2199,6 +2225,13 @@ function getNumericDimensionKey(m: ApplicantNumericMention): string {
   return m.family;
 }
 
+// Salary and revenue can satisfy their own threshold rules. They never
+// represent the customer's project budget in the scorecard or proposal.
+function isBudgetMention(m: ApplicantNumericMention): boolean {
+  return (m.family === "money_cny" || m.family === "money_usd") &&
+    (m.topicTag === "budget" || m.topicTag === "general");
+}
+
 function extractApplicantNumericMentionsForSingleTurn(
   rawTurnText: string,
   turnIndex: number,
@@ -2327,8 +2360,8 @@ function extractApplicantNumericMentionsForSingleTurn(
       ) {
         continue;
       }
-      const n1 = parseFlexibleNumber(num1Raw);
-      const n2 = parseFlexibleNumber(num2Raw);
+      const n1 = parseFlexibleNumber(num1Raw, scale1Raw);
+      const n2 = parseFlexibleNumber(num2Raw, scale2Raw);
       if (n1 === null || n2 === null || n1 < 0 || n2 < 0) {
         continue;
       }
@@ -2350,7 +2383,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawDisplay = rawClause.slice(mStart, mEnd).trim();
       clauseMentions.push({
         family,
-        topicTag: applicantNumericTopic(rawClause, mStart, family),
+        topicTag: applicantNumericTopic(rawClause, mStart, mEnd, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2394,8 +2427,8 @@ function extractApplicantNumericMentionsForSingleTurn(
       ) {
         continue;
       }
-      const n1 = parseFlexibleNumber(num1Raw);
-      const n2 = parseFlexibleNumber(num2Raw);
+      const n1 = parseFlexibleNumber(num1Raw, unit1Raw);
+      const n2 = parseFlexibleNumber(num2Raw, unit2Raw);
       if (n1 === null || n2 === null || n1 < 0 || n2 < 0) {
         continue;
       }
@@ -2428,7 +2461,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawDisplay = rawClause.slice(mStart, mEnd).trim();
       clauseMentions.push({
         family,
-        topicTag: applicantNumericTopic(rawClause, mStart, family),
+        topicTag: applicantNumericTopic(rawClause, mStart, mEnd, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2474,7 +2507,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       ) {
         continue;
       }
-      const parsedNum = parseFlexibleNumber(numRaw);
+      const parsedNum = parseFlexibleNumber(numRaw, scaleRaw);
       if (parsedNum === null || parsedNum < 0) {
         continue;
       }
@@ -2504,7 +2537,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawLabel = `${bound.displayPrefix}${tokenText}${bound.displaySuffix}`;
       clauseMentions.push({
         family,
-        topicTag: applicantNumericTopic(rawClause, mStart, family),
+        topicTag: applicantNumericTopic(rawClause, mStart, mEnd, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2547,7 +2580,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       ) {
         continue;
       }
-      const parsedNum = parseFlexibleNumber(numRaw);
+      const parsedNum = parseFlexibleNumber(numRaw, unitRaw);
       if (parsedNum === null || parsedNum < 0) {
         continue;
       }
@@ -2605,7 +2638,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawLabel = `${bound.displayPrefix}${baseTokenLabel}${bound.displaySuffix}`;
       clauseMentions.push({
         family,
-        topicTag: applicantNumericTopic(rawClause, mStart, family),
+        topicTag: applicantNumericTopic(rawClause, mStart, mEnd, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2868,11 +2901,12 @@ function evaluateNumericThresholds(
         m.topicTag !== "ancillary" &&
         areUnitFamiliesComparable(m.family, rule.family),
     );
-    const topicMatched =
-      rule.topicTag !== "general"
-        ? comparable.filter(
-            (m) => m.topicTag === rule.topicTag || m.topicTag === "general",
-          )
+    // A currency-only floor (e.g. "人民币不足5万元") must use a
+    // stated budget ahead of a later salary or turnover figure.
+    const topicMatched = rule.topicTag !== "general"
+      ? comparable.filter((m) => m.topicTag === rule.topicTag || m.topicTag === "general")
+      : comparable.some(isBudgetMention)
+        ? comparable.filter(isBudgetMention)
         : comparable;
 
     if (topicMatched.length === 0) {
@@ -5588,11 +5622,7 @@ export function buildLeadQualificationScorecard(params: {
 
   // Extract original currency budget text & FX conversion note (1 USD ≈ 7.1 CNY)
   // Prefer primary project budget (`money:budget` / `money:general`) over trailing recurring ops/retainer clauses (`money:recurring_ops`)
-  const moneyMentions = applicantNumbers.filter(
-    (m) =>
-      (m.family === "money_cny" || m.family === "money_usd") &&
-      m.topicTag !== "ancillary",
-  );
+  const moneyMentions = applicantNumbers.filter(isBudgetMention);
   const primaryMoneyMentions = moneyMentions.filter(
     (m) => m.isRecurringMaintenance !== true,
   );
@@ -6191,8 +6221,7 @@ export function extractStructuredLeadBudget(conversationText: string): {
   }
   const mentions = extractApplicantNumericMentionsAcrossTurns(turns).filter(
     (m) =>
-      (m.family === "money_cny" || m.family === "money_usd") &&
-      m.topicTag !== "ancillary" &&
+      isBudgetMention(m) &&
       m.isAffirmative &&
       Number.isFinite(m.representativeValue) &&
       m.representativeValue > 0,

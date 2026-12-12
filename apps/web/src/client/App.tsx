@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiConnectionError,
   ApiHttpError,
   clearStoredSession,
   getStoredApiBaseUrl,
@@ -4953,7 +4954,9 @@ export function App() {
     } catch (err) {
       if (sessionGenerationRef.current !== taskGen) return null;
       const taskError = err instanceof Error ? err : new Error("创建任务失败，已保留草稿和附件，请重试");
-      showToast(taskError.message);
+      showToast(taskError instanceof ApiConnectionError && draft === homeTaskDraft?.draft
+        ? "未收到发送确认。草稿已保留，请在网络恢复后重试。"
+        : taskError.message);
       throw taskError;
     }
 

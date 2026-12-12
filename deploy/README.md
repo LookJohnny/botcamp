@@ -1,6 +1,6 @@
 # BotCamp Deployment Guide
 
-Run the commands from the repository root or a **freshly extracted 1.7.1 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
+Run the commands from the repository root or a **freshly extracted 1.7.2 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
 
 - **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage).
 - **[`docker-compose.saas.yml`](./docker-compose.saas.yml)** — Direct SaaS API & Web UI deployment (`api` + `worker` on port `4020` backed by durable SQLite WAL storage, ready to sit behind an existing ALB / Nginx / Cloudflare Tunnel).
@@ -63,15 +63,17 @@ bin/botcamp server --host 127.0.0.1 --port 4020 --data-dir "$HOME/.botcamp-data"
 
 Open `http://127.0.0.1:4020`. Stop the server with Ctrl+C before running `bin/botcamp start` on the same port. The latter starts a workstation, including its Worker and local Runner.
 
-For an installed `botcamp` command, keep the archive and its matching `SHA256SUMS.txt` together. Run the **1.7.1 installer** from a separate fresh extraction. Update the two paths below to match your downloads.
+For an installed `botcamp` command, keep the archive and its matching `SHA256SUMS.txt` together. Run the **1.7.2 installer** from a separate fresh extraction. Update the two paths below to match your downloads.
 
 ```bash
 bash scripts/install-cloud-or-cli.sh --mode cli \
-  --tarball "$HOME/Downloads/BotCamp-1.7.1-portable.tar.gz" \
+  --tarball "$HOME/Downloads/BotCamp-1.7.2-portable.tar.gz" \
   --checksums "$HOME/Downloads/SHA256SUMS.txt"
 ```
 
-**Before reinstalling or upgrading from 1.7.0**, stop any running services and other CLI writers. Keep an independent copy of the old installation, including its resolved directory if it is a symlink. Back up the server and copy local shelf JSON separately. Version 1.7.0 could place relative shelf files such as `notes.json` under the runtime. The updated installer preserves these files. Relative collaboration paths now use the caller’s directory first, with a fallback for existing files in the installed runtime. Check each account's notes after the upgrade. For new shelves use a dedicated absolute path such as `--shelf-file "$HOME/.botcamp-data/my-notes.json"`. Do not use the old installer to upgrade.
+**Before reinstalling or upgrading from 1.7.0 or 1.7.1**, stop any running services and other CLI writers. Keep an independent copy of the old installation, including its resolved directory if it is a symlink. Back up the server and copy local shelf JSON separately. Version 1.7.0 could place relative shelf files such as `notes.json` under the runtime. The updated installer preserves these files. Relative collaboration paths now use the caller’s directory first, with a fallback for existing files in the installed runtime. Check each account's notes after the upgrade. For new shelves use a dedicated absolute path such as `--shelf-file "$HOME/.botcamp-data/my-notes.json"`. Do not use an old installer to upgrade.
+
+Keep the database and notes outside the installation for new deployments. Starting with the 1.7.2 installer, a verified in-place copy of an internal SQLite database records its former path so an external note file still works with the same account. Use the installed `botcamp collab shelf` entry and the same stable database path. Reading notes does not rewrite them. An unrelated database copy does not inherit the previous path. If an earlier reinstall already broke the association, retain the original database and shelf backups together. The new installer cannot reconstruct unknown older paths.
 
 **Building from source only** requires a checkout, Node.js 24 and pnpm 10.34.9. After `pnpm install --frozen-lockfile`, run `bash scripts/build-portable-release.sh` to create the archive in `out/release/`.
 

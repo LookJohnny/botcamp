@@ -87,6 +87,31 @@ describe("Offline deliverables use the exact task inputs", () => {
       expect(result.summary).toContain("助手");
     }
   });
+  it("never reports the unfiltered total when a task includes exclusions or corrections", async () => {
+    const { deliver } = setup();
+    for (const change of ["只统计上海门店", "不包括南京门店", "南京销量改为10台", "只看第一行", "上海门店的"]) {
+      const task = await deliver("@doc_helper /task 根据附件计算总销量，" + change + "。仅输出「合计：X 台」。",
+        ["门店,销量（台）\n上海,5\n南京,8"]);
+      expect(task.status).toBe("failed");
+      expect(task.artifacts).toHaveLength(0);
+    }
+  });
+  it("rejects ambiguous and incomplete invitation changes instead of delivering a partial edit", async () => {
+    const { deliver, revise } = setup();
+    for (const change of [
+      "不要改为周日上午8点，时间仍然是周五上午10点。",
+      "面试地点改为南京办公室，面试时间改为周六下午3点。",
+      "时间改为周六下午3点，正文控制在20字以内。",
+      "时间改为周六下午3点，落款改为技术组。",
+      "面试时间改为周六25点。",
+    ]) {
+      const first = await deliver("@doc_helper /task 请写一封面试邀请邮件，邀请李明周五上午10点参加杭州办公室的前端工程师面试，落款是招聘组。");
+      expect(first.status).toBe("delivered");
+      const revision = await revise(first, change);
+      expect(revision.status).toBe("failed");
+      expect(revision.artifacts).toHaveLength(0);
+    }
+  });
   it("writes a concise invitation from supplied facts and replaces the old time on revision", async () => {
     const {deliver,revise} = setup();
     const first = await deliver("@doc_helper /task 请写一封不超过80字的面试邀请邮件，邀请李明周五上午10点参加杭州办公室的前端工程师面试，落款是招聘组。只要正文。");

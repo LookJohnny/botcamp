@@ -76,13 +76,34 @@ it.each([
   ["六万五千元",65000], ["六万零五百元",60500], ["8万，首付2万元",80000],
   ["8万元含首付款2万元",80000], ["3万元，竞品报价8万",30000], ["3万元，现有日活10万",30000],
   ["3万元，日活10万，实际总预算改为6万",60000], ["49,999元",49999],
+  ["五点五万元",55000], ["4万9千元",49000], ["5万零1元",50001], ["5万5千元",55000],
+  ["5万5千",55000], ["五万五千",55000], ["5万零500元",50500],
+  ["4万元，含1万预付款",40000], ["8万，其中2万为首付",80000],
+  ["4万元，已有10万注册用户",40000], ["3万元，上月营收10万元",30000],
+  ["8万元，首付款2万元，更正后预算为5万2千元",52000],
+  ["8万元首付2万元",80000], ["4万，注册用户10万",40000],
+  ["调整后按销售额看板项目预算8万元",80000],
 ] as const)("isolates project budget in %s",(text,yuan)=>{
   expect(extractStructuredLeadBudget("项目预算"+text)?.amount_minor).toBe(yuan*100);
 });
 
 it("does not infer a client budget from a deposit, daily users or a rival bid alone",()=>{
-  for(const text of ["首付款2万元","当前日活10万","竞品报价8万"]) {
+  for(const text of ["首付款2万元","当前日活10万","竞品报价8万","其中2万为首付","已有10万注册用户","月营收10万元"]) {
     expect(extractStructuredLeadBudget(text)).toBeNull();
+  }
+});
+
+it("uses the full project budget in direct screening and the scorecard", async () => {
+  const {publish, inquire} = await pair();
+  for (const [budget, expected, label] of [
+    ["5万5千元","matched","5万5千元"],
+    ["8万，其中2万为首付","matched","8万"],
+    ["4万元，已有10万注册用户","mismatched","4万元"],
+    ["3万元，上月营收10万元","mismatched","3万元"],
+  ] as const) {
+    const result = await inquire(await publish(), brief+"项目预算"+budget+"，要求35天交付。");
+    expect(result.status, budget).toBe(expected);
+    expect(result.scorecard?.original_budget_text).toBe(label);
   }
 });
 

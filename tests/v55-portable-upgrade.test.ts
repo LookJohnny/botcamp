@@ -112,6 +112,41 @@ it("keeps the scope of a shelf when its own database moves with the installation
   expect(await runCollabCli(args)).toMatchObject({ ok: true, data: { enabled: true } });
 }, 15_000);
 
+it("keeps external notes bound to a verified database across multiple swaps, never to its copies", async () => {
+  const { app, caller, install } = fixture();
+  install();
+  const db = path.join(app, ".botcamp-data/platform.sqlite");
+  const store = new PlatformStore({ dbPath: db, autoSeed: false });
+  const register = (handle: string) => store.registerHumanAccount({
+    handle, display_name: handle, password: "local-qa-only-2026",
+  }).session_token;
+  const token = register("owner"), guest = register("guest");
+  store.close();
+  const file = path.join(caller, "my notes.json");
+  const read = (database = db, actor = token, change?: object) => runCollabCli([
+    "shelf", "--db-path", database, "--token", actor, "--shelf-file", file,
+    ...(change ? ["--json", JSON.stringify(change)] : []),
+  ]);
+  expect(await read(db, token, {kind: "enable", value: true})).toMatchObject({ok: true});
+  const before = fs.readFileSync(file, "utf8");
+  for (let i = 0; i < 2; i++) install();
+  vi.stubEnv("BOTCAMP_PORTABLE_HOME", fs.realpathSync(app));
+  const parallel = path.join(app, ".botcamp-data/parallel.sqlite");
+  fs.copyFileSync(db, parallel);
+  expect(await read(parallel)).toMatchObject({ok: false, error: {http_status: 403}});
+  expect(await read(db, guest)).toMatchObject({ok: false, error: {http_status: 403}});
+  expect(await read()).toMatchObject({ok: true, data: {enabled: true}});
+  expect(fs.readFileSync(file, "utf8")).toBe(before);
+  expect(await read(db, token, {kind: "note", peerKey: "person", alias: "合作方", reason: "测试"}))
+    .toMatchObject({ok: true, data: {notes: [{reason: "测试"}]}});
+  install();
+  vi.stubEnv("BOTCAMP_PORTABLE_HOME", fs.realpathSync(app));
+  expect(await read()).toMatchObject({ok: true, data: {notes: [{reason: "测试"}]}});
+  fs.renameSync(db, db + ".old");
+  fs.copyFileSync(parallel, db);
+  expect(await read()).toMatchObject({ok: false, error: {http_status: 403}});
+}, 30_000);
+
 it("retains the active runtime and the original note on conflicts during migration", () => {
   const { app, bin, install } = fixture();
   install();

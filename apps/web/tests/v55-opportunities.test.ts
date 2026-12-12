@@ -779,6 +779,33 @@ describe("V55 — mounted client state", () => {
     expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
   });
 
+  it.each(["Failed to fetch", "Load failed"])("keeps a new task and explains how to retry after %s", async (failure) => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    await view.click("rail-im");
+    const text = view.find("textarea", "home-composer-input");
+    text.value = "汇总本周销量";
+    await view.emit("input", text);
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError(failure));
+    await view.click("home-composer-send-btn");
+    expect(view.find("textarea", "home-composer-input").value).toBe("汇总本周销量");
+    expect(view.nodes().some((node) => node.textContent.includes("草稿已保留") && node.textContent.includes("网络恢复后重试"))).toBe(true);
+    expect(view.nodes().some((node) => node.textContent.includes(failure))).toBe(false);
+    await view.click("home-composer-send-btn");
+    expect(fetch).toHaveBeenCalledWith("/v1/platform/im/threads/new-task/messages",
+      expect.objectContaining({ body: expect.stringContaining("汇总本周销量") }));
+  });
+
+  it("distinguishes a transport failure from a server rejection or cancellation", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(Response.json({ error: { message: "需要本人确认" } }, { status: 403 }))
+      .mockRejectedValueOnce(new DOMException("用户取消", "AbortError")));
+    await expect(v55Api.home()).rejects.toThrow(/网络/);
+    await expect(v55Api.home()).rejects.toMatchObject({ status: 403, message: "需要本人确认" });
+    await expect(v55Api.home()).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   it("reports each omitted file when the six-file limit is reached in multiple selections", async () => {
     const view = await openApp();
     await authenticate(view, "login");

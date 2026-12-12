@@ -29,3 +29,25 @@ jobs:
 
       - name: Run full clean-room, typecheck, lint, build, and test gate
         run: pnpm check
+
+      - name: Exercise the two live PostgreSQL 17 suites in an isolated container
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          # Only copy the checkout's build and test inputs. Each test brings
+          # up its own short-lived socket-only database as a non-root user.
+          tar -cf - package.json tsconfig*.json vitest.config.ts node_modules apps packages packages-optional services tests |
+            docker run --rm -i --network none --user postgres --workdir /tmp \
+              -v "$(command -v node):/usr/local/bin/node:ro" \
+              --entrypoint bash postgres:17-bookworm -euc '
+                export HOME=/tmp PATH="/usr/lib/postgresql/17/bin:$PATH"
+                mkdir check && cd check
+                tar -xf -
+                initdb --version
+                node node_modules/vitest/vitest.mjs run --testTimeout=60000 --reporter=verbose \
+                  tests/step7-live-postgres-rls.test.ts tests/v09-step5-scoped-grants-and-dual-storage.test.ts
+              ' 2>&1 | tee "$RUNNER_TEMP/botcamp-pg17.log"
+          if grep -Eiq 'skipping live|binaries .*not found|static .*gate passed' "$RUNNER_TEMP/botcamp-pg17.log"; then
+            echo "Live PostgreSQL assertions were skipped."
+            exit 1
+          fi

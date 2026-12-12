@@ -1667,7 +1667,7 @@ export function NewTaskHomeStage({
                   {files.map((file, index) => (
                     <span key={`${file.name}-${String(index)}`} className="bc-home-file-chip">
                       <Paperclip size={12} strokeWidth={1.75} aria-hidden="true" />
-                      <span>{file.name}</span>
+                      <span title={file.name}>{file.name}</span>
                       <button
                         type="button"
                         aria-label={`移除 ${file.name}`}

@@ -43,9 +43,18 @@ function salesRows(text: string): { amount: bigint; unit: string } | null {
 }
 
 function salesTotal(goal: string, inputs: readonly Buffer[]): Outcome {
-  if (!/(?:总(?:销量|销售量|数量)|(?:销量|销售量|数量).{0,6}(?:合计|汇总|求和|总和))/u.test(goal)
-      || /(?:只算|仅统计|排除|不含|剔除|扣除|分组|分别|平均|环比|同比|最高|最低|按.{1,8}统计)/u.test(goal)) return unsupported;
   const format = /(合计|总计|总销量)([：:]\s*)[XxＸ]\s*([台件个份套]?)/u.exec(goal);
+  // Accept a whole-table sum only. Unknown qualifiers must not silently
+  // disappear, even if they follow a complete sentence or the output format.
+  const request = (format ? goal.replace(format[0], "") : goal)
+    .replace(/^\s*(?:@[\w-]+\s+)?(?:\/task\s+)?/u, "")
+    .replace(/[\s，,。.!！?？「」“”"'：:、；;]/gu, "");
+  const operation = /总(?:销量|销售量|数量)|(?:销量|销售量|数量)(?:的)?(?:合计|汇总|求和|总和)/u;
+  const remainder = request.replace(operation, "")
+    .replace(/^(?:(?:请|帮我|麻烦|根据|按照|读取|使用|计算出?|统计|汇总|求出?|算出?|加总|合计|附件|上传|文件|表格|表中|表内|数据|里的?|中的?|所有|全部|各个|各|门店|的|CSV|TSV|sales(?:txt)?))+/iu, "");
+  if (!operation.test(request) || !/^(?:(?:只|仅)?(?:需要|需)?(?:输出|返回|给出|显示)(?:格式(?:为)?|结果)?|是多少)?$/u.test(remainder)) {
+    return { error: "内置助手仅支持整张整数销量表求和。请先筛选或更正数据，再上传完整表格计算总销量。" + connect };
+  }
   let unit = format?.[3] ?? "";
   let amount = 0n;
   for (const data of inputs) {
@@ -102,12 +111,22 @@ export function reviseBuiltinDocument(
     return {error: "请新建任务并附上更新后的完整销量表，或连接其他助手进行修改。"};
   }
   if (previous?.filename !== invitationName) return null;
-  const replacement = feedback.split(/(?:改成|改为|调整到|调整为|换到)/u).at(-1) ?? "";
+  const clauses = feedback.split(/[，,。；;！!\n]+/u).map(s => s.trim()).filter(Boolean);
+  const edit = clauses.shift() ?? "";
+  const instruction = /^(?:请)?(?:把|将)?(?:面试)?(?:时间)?\s*(?:改成|改为|调整到|调整为|换到)\s*(.+)$/u.exec(edit);
+  const replacement = instruction?.[1]?.replace(/\s/gu, "") ?? "";
   const clock = time.exec(replacement);
-  if (!clock || replacement === feedback) return unsupported;
   const date = day.exec(replacement);
-  const content = previous.content.replace(time,clock[0]);
-  return cappedInvitation(goal,date ? content.replace(day,date[0]) : content);
+  if (!clock || (date?.[0] ?? "") + clock[0] !== replacement ||
+      clauses.some(s => !/^(?:删除旧时间|不要出现改稿记录|只要正文)$/u.test(s))) {
+    return { error: "内置助手一次只能修改一个面试时间，例如“时间改为周六下午3点”。请检查其他要求。" + connect };
+  }
+  // Replace only the appointment in the generated sentence.
+  const slot = new RegExp(`诚邀您于(${day.source})(${time.source})到`, "u");
+  const prior = slot.exec(previous.content);
+  if (!prior?.[1]) return unsupported;
+  const content = previous.content.replace(slot, "诚邀您于" + (date?.[0] ?? prior[1]) + clock[0] + "到");
+  return cappedInvitation(goal, content);
 }
 
 export { unsupported as unsupportedDocument };

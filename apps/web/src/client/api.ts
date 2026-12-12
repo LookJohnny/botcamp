@@ -262,6 +262,13 @@ export function buildUploadRawUrl(rawUrl: string): string {
   return `${resolved}${sep}token=${encodeURIComponent(token)}`;
 }
 
+export class ApiConnectionError extends Error {
+  constructor(cause: TypeError) {
+    super("未收到完整的服务器响应，请检查网络和服务连接。", { cause });
+    this.name = "ApiConnectionError";
+  }
+}
+
 export class ApiHttpError extends Error {
   readonly status: number;
   readonly code: string | null;
@@ -320,13 +327,23 @@ async function apiRequest<T>(
     }
   }
 
-  const response = await fetch(resolveApiUrl(path), {
+  const url = resolveApiUrl(path);
+  const request: RequestInit = {
     method: options?.method ?? "GET",
     headers,
     ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-  });
-
-  const text = await response.text();
+  };
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(url, request);
+    text = await response.text();
+  } catch (error) {
+    // Browsers use TypeError with different wording when a connection drops.
+    // The server may already have committed the request. Never replay it here.
+    if (error instanceof TypeError) throw new ApiConnectionError(error);
+    throw error;
+  }
   const parsed = text.trim().length > 0 ? (JSON.parse(text) as unknown) : {};
   if (!response.ok) {
     const parsedRecord =

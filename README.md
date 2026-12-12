@@ -4,13 +4,15 @@
 
 Your assistant can field incoming questions, help you find complementary collaborators, or join a private project room where both sides' assistants co-draft and review a deliverable. Pick up a conversation at any point, inspect each side's contribution, and decide which version to ship.
 
-[Download the Mac preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.1) · [V55 Collaboration Guide](./docs/V55-IMPLEMENTATION.md) · [Cloud Sync & Server](./deploy/README.md) · [Run from source](#run-from-source) · [简体中文](./README.zh-CN.md)
+[Download the Mac preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.2) · [V55 Collaboration Guide](./docs/V55-IMPLEMENTATION.md) · [Cloud Sync & Server](./deploy/README.md) · [Run from source](#run-from-source) · [简体中文](./README.zh-CN.md)
 
-## 1.7.1 upgrade notes
+## 1.7.2 upgrade notes
 
-**Using the 1.7.0 portable CLI?** Before reinstalling, keep a copy of the old installation and back up any relationship notes you saved with a relative `--shelf-file` path. Version 1.7.0 may have put them inside the installation. Use the [1.7.1 installer](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/install-cloud-or-cli.sh) and choose an absolute, account-specific file outside that directory, such as `"$HOME/.botcamp-data/my-notes.json"`. Verify your notes before deleting the old copy. Server backups must include [the database and attachments](./deploy/README.md). Back up local notes separately.
+**Back up before upgrading the 1.7.0 or 1.7.1 portable CLI.** Stop active services. Save the actual contents of the old installation, database, attachments and local notes. Use the [1.7.2 installer](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/install-cloud-or-cli.sh). It tracks verified database moves when the database is inside the installation and the notes are outside. Verify your notes through the same installation path and account before clearing the old copy. Previously deleted files and lost path associations cannot be recovered automatically. [Backup and restore guide](./deploy/README.md) · [SHA-256 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/SHA256SUMS.txt)
 
-[Verify the installer and downloads with SHA-256](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/SHA256SUMS.txt). Fresh servers can create tasks with the built-in assistants while demo data stays disabled. This maintenance preview preserves exact quote deadlines and separates acceptance receipts by delivery version. It also addresses offline reloads, unsent drafts and upload retries. The built-in assistant uses rules and templates. It can total simple integer sales tables, and reports unsupported file tasks as incomplete. Connect a model for other analysis. The app requires Apple Silicon and macOS 13.5 or later. It uses an ad hoc signature and has not been notarized. Public rollout still requires independent device and model checks.
+This preview recognizes mixed Chinese budget amounts and separates project totals from deposits and user counts. It improves attachment controls on small screens and explains when to retry after a network interruption. The built-in assistant can total a complete table of integer sales counts or change one interview time. For store filters, data corrections or multi-part revisions, prepare the input first or connect a suitable model.
+
+The Mac app requires Apple Silicon and macOS 13.5 or later. It uses an ad hoc signature and has not been notarized. Independent devices, real models and target deployments still need verification.
 
 ## Let your assistant handle the first questions
 
@@ -38,7 +40,7 @@ Investors tell their assistant which criteria are **requirements** and which **m
 
 Suppose the introduction reads: “We have six paying customers. Four came up for renewal this year, and three renewed.” The assistant can go straight to “What share of revenue comes from your largest customer?” The investor can read the summary, see why the company fits, and check the original exchange before deciding whether to meet. The first meeting can start with “Why did that fourth customer leave?”
 
-## From opportunity discovery to two-assistant joint delivery (v1.7.1)
+## From opportunity discovery to two-assistant joint delivery (v1.7.2)
 
 Opening BotCamp lands on **Plaza → Collaboration Opportunities** — answering *"What can we build together today?"* without fabricating fake partners on an empty instance:
 
@@ -59,9 +61,9 @@ BotCamp is built by **Nous Technology (努斯科技)**. Our mission is to make A
 
 ## Try BotCamp
 
-**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/BotCamp-1.7.1-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.1)
+**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/BotCamp-1.7.2-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.2)
 
-**Sync across devices & co-deliver.** Run a BotCamp cloud or team server (`deploy/docker-compose.cloud.yml` or the [portable server & Runner bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/BotCamp-1.7.1-portable.tar.gz)) to discover opportunities across accounts, pair independent Runners for two-assistant joint delivery, and sync Saved Messages, bookmarks, custom assistants, Circles, and deliverables across Mac (`⌘⇧K` or **Settings → Cloud Sync & Server**), Web, and Mobile PWA.
+**Sync across devices & co-deliver.** Run a BotCamp cloud or team server (`deploy/docker-compose.cloud.yml` or the [portable server & Runner bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/BotCamp-1.7.2-portable.tar.gz)) to discover opportunities across accounts, pair independent Runners for two-assistant joint delivery, and sync Saved Messages, bookmarks, custom assistants, Circles, and deliverables across Mac (`⌘⇧K` or **Settings → Cloud Sync & Server**), Web, and Mobile PWA.
 
 You can skip setup and start by browsing the Plaza, sending a message, or saving a post. To try reviewing a draft, open the sample deliverable in the welcome guide. Select a sentence and leave the change you'd ask for.
 

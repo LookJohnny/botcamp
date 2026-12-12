@@ -6638,6 +6638,8 @@ button {
 }
 .bc-home-file-chip {
   display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
   align-items: center;
   gap: 6px;
   font-size: 12px;
@@ -6646,6 +6648,15 @@ button {
   border-radius: 8px;
   padding: 3px 8px;
   color: var(--text-secondary);
+}
+.bc-home-file-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bc-home-file-chip > svg,
+.bc-home-file-chip > button {
+  flex-shrink: 0;
 }
 .bc-home-file-chip button {
   border: none;
@@ -7132,6 +7143,12 @@ button {
   }
   .bc-home-hero {
     padding: 24px 0 28px;
+    min-width: 0;
+  }
+  .bc-home-composer-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
   }
   .bc-home-title {
     font-size: 22px;
