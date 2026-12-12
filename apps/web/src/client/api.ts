@@ -585,6 +585,7 @@ export const platformApi = {
   },
 
   createGroupThread(params: {
+    readonly client_thread_id?: string;
     readonly title: string;
     readonly description?: string;
     readonly member_handles: readonly string[];

@@ -1,3 +1,4 @@
+import { commercialDeliveryWeeks } from "@botcamp/contracts";
 import {
   BookmarkPlus,
   Bot,
@@ -413,6 +414,10 @@ const INDUSTRY_TEMPLATE_OPTIONS: readonly {
   { value: "agency_ops", label: "代运营/增长服务" },
 ];
 
+function deliveryDurationInput(weeks: number): string {
+  return String(Number.isInteger(weeks) ? weeks : Math.round(weeks * 7));
+}
+
 function buildDefaultGbbTiers(params: {
   readonly baseMinor: number;
   readonly baseWeeks: number;
@@ -422,7 +427,7 @@ function buildDefaultGbbTiers(params: {
   readonly handoverPolicy: "after_100pct_payment" | "on_final_acceptance";
 }): readonly CommercialProposalTierOption[] {
   const safeBaseMinor = params.baseMinor > 0 ? params.baseMinor : 10_000_000;
-  const safeWeeks = Math.max(1, Math.min(52, params.baseWeeks || 4));
+  const safeWeeks = commercialDeliveryWeeks(params.baseWeeks || 4);
   const splits = params.splitsPct.length > 0 ? params.splitsPct : [50, 30, 20];
   return [
     {
@@ -834,6 +839,12 @@ export function InspectorDrawer({
   const [compilerCurrency, setCompilerCurrency] = useState("CNY");
   const [compilerAmountInput, setCompilerAmountInput] = useState("");
   const [compilerWeeksInput, setCompilerWeeksInput] = useState("4");
+  const dayMode = !Number.isInteger(compilation?.delivery_weeks ?? 4);
+  const parsedWeeks = commercialDeliveryWeeks(
+    Number(compilerWeeksInput) > 0
+      ? Number(compilerWeeksInput) / (dayMode ? 7 : 1)
+      : compilation?.delivery_weeks ?? 4,
+  );
   const [disabledRuleIds, setDisabledRuleIds] = useState<readonly string[]>([]);
   const [compilerIndustryKind, setCompilerIndustryKind] =
     useState<IndustryTemplateKind>("software_ai");
@@ -1746,7 +1757,7 @@ export function InspectorDrawer({
               ? formatMinorToMajorInput(nextComp.quoted_total_minor)
               : "",
           );
-          setCompilerWeeksInput(String(nextComp.delivery_weeks || 4));
+          setCompilerWeeksInput(deliveryDurationInput(nextComp.delivery_weeks || 4));
           setCompilerIndustryKind(
             nextComp.industry_template_kind ?? "software_ai",
           );
@@ -4355,15 +4366,7 @@ export function InspectorDrawer({
                       !Number.isNaN(parsedMajor) && parsedMajor > 0
                         ? Math.round(parsedMajor * 100)
                         : (compilation?.quoted_total_minor ?? 10_000_000);
-                    const baseWeeks = Math.max(
-                      1,
-                      Math.min(
-                        52,
-                        Number.parseInt(compilerWeeksInput, 10) ||
-                          compilation?.delivery_weeks ||
-                          4,
-                      ),
-                    );
+                    const baseWeeks = parsedWeeks;
                     const nextTiers = buildDefaultGbbTiers({
                       baseMinor,
                       baseWeeks,
@@ -4533,12 +4536,12 @@ export function InspectorDrawer({
                               color: "var(--text-secondary)",
                             }}
                           >
-                            交付周数
+                            {dayMode ? "交付天数" : "交付周数"}
                           </label>
                           <input
                             type="number"
                             min={1}
-                            max={52}
+                            max={dayMode ? 728 : 104}
                             className="bc-proposal-compiler-input"
                             data-testid="proposal-delivery-weeks-input"
                             value={compilerWeeksInput}
@@ -4591,13 +4594,6 @@ export function InspectorDrawer({
                               setCompilerError("请输入有效的非负报价金额");
                               return;
                             }
-                            const parsedWeeks = Math.max(
-                              1,
-                              Math.min(
-                                52,
-                                Number.parseInt(compilerWeeksInput, 10) || 4,
-                              ),
-                            );
                             const activeTiers =
                               compilerPricingMode === "tiered_gbb"
                                 ? ensureTiersInitialized()
@@ -4660,9 +4656,7 @@ export function InspectorDrawer({
                                       : "",
                                   );
                                   setCompilerWeeksInput(
-                                    String(
-                                      res.compilation.delivery_weeks || 4,
-                                    ),
+                                    deliveryDurationInput(res.compilation.delivery_weeks || 4),
                                   );
                                   if (res.compilation.industry_template_kind) {
                                     setCompilerIndustryKind(
@@ -4775,16 +4769,7 @@ export function InspectorDrawer({
                                       ? Math.round(parsedMajor * 100)
                                       : (compilation?.quoted_total_minor ??
                                         10_000_000);
-                                  const baseWeeks = Math.max(
-                                    1,
-                                    Math.min(
-                                      52,
-                                      Number.parseInt(
-                                        compilerWeeksInput,
-                                        10,
-                                      ) || 4,
-                                    ),
-                                  );
+                                  const baseWeeks = parsedWeeks;
                                   setCompilerTiers(
                                     buildDefaultGbbTiers({
                                       baseMinor,
@@ -4942,20 +4927,15 @@ export function InspectorDrawer({
                                   <input
                                     type="number"
                                     min={1}
-                                    max={52}
+                                    max={dayMode ? 728 : 104}
                                     className="bc-proposal-compiler-input"
                                     style={{ width: 64 }}
-                                    aria-label={`套餐周数 ${tier.tier_id}`}
-                                    value={String(tier.delivery_weeks)}
+                                    aria-label={`套餐${dayMode ? "天数" : "周数"} ${tier.tier_id}`}
+                                    value={String(dayMode ? Math.round(tier.delivery_weeks * 7) : tier.delivery_weeks)}
                                     onChange={(e) => {
                                       compilerDirtyRef.current = true;
-                                      const w = Math.max(
-                                        1,
-                                        Math.min(
-                                          52,
-                                          Number.parseInt(e.target.value, 10) ||
-                                            1,
-                                        ),
+                                      const w = commercialDeliveryWeeks(
+                                        (Number(e.target.value) || 1) / (dayMode ? 7 : 1),
                                       );
                                       setCompilerTiers((prev) =>
                                         prev.map((item, i) =>
@@ -5853,13 +5833,6 @@ export function InspectorDrawer({
                               trimmedAmt.length > 0
                                 ? Number.parseFloat(trimmedAmt)
                                 : null;
-                            const parsedWeeks = Math.max(
-                              1,
-                              Math.min(
-                                52,
-                                Number.parseInt(compilerWeeksInput, 10) || 4,
-                              ),
-                            );
                             setRecompilingProposal(true);
                             void platformApi
                               .recompileTaskProposal(targetTaskId, {
@@ -5888,6 +5861,7 @@ export function InspectorDrawer({
                                 if (activeWorkbenchTaskIdRef.current === targetTaskId) {
                                   compilerDirtyRef.current = false;
                                   setCompilation(res.compilation);
+                                  setCompilerWeeksInput(deliveryDurationInput(res.compilation.delivery_weeks || 4));
                                   setLocalAcceptanceReloadTick((n) => n + 1);
                                 }
                                 onTaskRecompiled?.(

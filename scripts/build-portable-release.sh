@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.1}"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
   exit 1
@@ -112,17 +112,29 @@ for (const relFile of [
   "NOTICE",
   "package.json",
   "README.md",
+  "README.zh-CN.md",
+  path.join("scripts", "install-cloud-or-cli.sh"),
   path.join("deploy", "docker-compose.cloud.yml"),
+  path.join("deploy", "docker-compose.saas.yml"),
+  path.join("deploy", "docker-compose.private.yml"),
   path.join("deploy", "Caddyfile"),
   path.join("deploy", "README.md"),
 ]) {
-  const src = path.join(repoRoot, relFile);
-  if (fs.existsSync(src)) {
-    const dest = path.join(bundleDir, relFile);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(src, dest);
-  }
+  const dest = path.join(bundleDir, relFile);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, relFile), dest);
 }
+// Point to the corresponding source tag for documentation outside the bundle.
+for (const name of ["README.md", "README.zh-CN.md"]) {
+  const readme = path.join(bundleDir, name);
+  const source = fs.readFileSync(readme, "utf8");
+  fs.writeFileSync(readme, source.replaceAll("](./docs/", `](https://github.com/LookJohnny/botcamp/blob/v${version}/docs/`));
+}
+// The source Dockerfile requires the entire workspace. Portable images use
+// the same compiled packages and dependency closure as bin/botcamp.
+fs.copyFileSync(path.join(repoRoot, "deploy", "Dockerfile.portable"), path.join(bundleDir, "Dockerfile"));
+fs.writeFileSync(path.join(bundleDir, ".dockerignore"),
+  "*\n!package.json\n!apps/\n!services/\n!packages/\n!node_modules/\n");
 fs.writeFileSync(path.join(bundleDir, "VERSION"), `${version}\n`, "utf8");
 
 // Stage services (api + worker)
@@ -287,6 +299,16 @@ require_node24() {
   fi
 }
 
+# Older launchers created relative databases under the bundle even if the
+# caller's directory existed. Do not strand a populated database on upgrade.
+prefer_existing_database() {
+  local file="${BOTCAMP_PLATFORM_DB_PATH:-}"
+  if [[ -n "$file" && "$file" != /* && ! -e "$file" && -f "$BOTCAMP_HOME/$file" ]]; then
+    export BOTCAMP_PLATFORM_DB_PATH="$BOTCAMP_HOME/$file"
+    echo "Using the existing database in the installation. Back it up before moving to an external data directory." >&2
+  fi
+}
+
 print_usage() {
   cat <<EOF
 BotCamp Portable CLI v${VERSION} (Linux / macOS / Windows WSL)
@@ -353,13 +375,16 @@ case "$CMD" in
       mkdir -p "$HOME/.botcamp-data"
       export BOTCAMP_PLATFORM_DB_PATH="$HOME/.botcamp-data/platform.sqlite"
     fi
-    cd "$BOTCAMP_HOME"
+    prefer_existing_database
+    # Keep user-provided data and backup paths relative to the caller.
     # Bash 3.2 treats an empty array as unset under nounset.
     exec node "$BOTCAMP_HOME/services/api/dist/cli.js" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
     ;;
   collab)
     require_node24
-    cd "$BOTCAMP_HOME"
+    # v1.7.0 used this directory as cwd. Let the CLI find existing shelves
+    # there without creating new user data under a replaceable release.
+    export BOTCAMP_PORTABLE_HOME="$BOTCAMP_HOME"
     exec node "$BOTCAMP_HOME/services/api/dist/cli.js" collab ${@+"$@"}
     ;;
   worker)
@@ -390,6 +415,7 @@ case "$CMD" in
     export HOST="$HOST_VAL"
     export PORT="$PORT_VAL"
     export BOTCAMP_PLATFORM_DB_PATH="${BOTCAMP_PLATFORM_DB_PATH:-$DATA_DIR/platform.sqlite}"
+    prefer_existing_database
     export BOTCAMP_API_URL="${BOTCAMP_API_URL:-http://${HOST_VAL}:${PORT_VAL}}"
     export BOTCAMP_RUNNER_STATE_DIR="${BOTCAMP_RUNNER_STATE_DIR:-$DATA_DIR}"
     export BOTCAMP_LOCAL_WORKSTATION="${BOTCAMP_LOCAL_WORKSTATION:-1}"
@@ -407,7 +433,6 @@ case "$CMD" in
     fi
     export BOTCAMP_DEVICE_ID="${BOTCAMP_DEVICE_ID:-portable_workstation_runner}"
 
-    cd "$BOTCAMP_HOME"
     PIDS=()
     cleanup_stack() {
       for pid in ${PIDS[@]+"${PIDS[@]}"}; do

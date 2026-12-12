@@ -2449,7 +2449,7 @@ export function IntakeGatekeeperModal({
               {/* Right Column: Live 1:1 Sandbox Preview (preview=1, zero views_count inflation; doubles as printable service card) */}
               <div className="bc-intake-modal-preview-col">
                 <PublicIntakeGatekeeperView
-                  slug={savedLink?.slug ?? me?.handle ?? "preview-draft"}
+                  slug={savedLink?.slug ?? "preview-draft"}
                   previewMode
                   previewOverride={livePreviewOverride}
                 />

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.0}"
+VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.1}"
 MODE="cli"
 TARBALL_PATH=""
 CHECKSUM_FILE=""
@@ -53,7 +53,7 @@ General Options:
 
 Examples:
   # Install portable CLI from local build output
-  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.7.0-portable.tar.gz
+  bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.7.1-portable.tar.gz
 
   # Deploy 1-command public Cloud Server on a VPS
   bash scripts/install-cloud-or-cli.sh --mode cloud --domain cloud.yourdomain.com --email ops@yourdomain.com
@@ -180,7 +180,7 @@ entry_is_protected_user_data() {
   esac
   if [[ -d "$entry_path" && ! -L "$entry_path" ]]; then
     case "$name" in
-      apps|bin|deploy|node_modules|packages|services)
+      apps|bin|deploy|node_modules|packages|scripts|services)
         return 1
         ;;
     esac
@@ -198,10 +198,7 @@ verify_preserved_entry() {
     return 1
   fi
   if [[ -f "$src_path" && ! -L "$src_path" ]]; then
-    local src_bytes dst_bytes
-    src_bytes="$(wc -c < "$src_path" | tr -d '[:space:]')"
-    dst_bytes="$(wc -c < "$dst_path" | tr -d '[:space:]')"
-    [[ "$src_bytes" == "$dst_bytes" ]]
+    cmp -s "$src_path" "$dst_path"
     return $?
   fi
   if [[ -d "$src_path" && ! -L "$src_path" ]]; then
@@ -212,15 +209,72 @@ verify_preserved_entry() {
       if [[ ! -f "$dst_f" ]]; then
         return 1
       fi
-      local s_sz d_sz
-      s_sz="$(wc -c < "$src_f" | tr -d '[:space:]')"
-      d_sz="$(wc -c < "$dst_f" | tr -d '[:space:]')"
-      if [[ "$s_sz" != "$d_sz" ]]; then
-        return 1
-      fi
+      cmp -s "$src_f" "$dst_f" || return 1
     done < <(cd "$src_path" && find . -type f -print0)
   fi
   return 0
+}
+
+# collab --shelf-file accepts arbitrary filenames. Preserve its private
+# files even in custom subdirectories, without copying old executable code
+# or following links outside the release. Fail before switching on any error.
+preserve_portable_shelves() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Error: Node.js 24+ is required to migrate local notes. Existing installation unchanged." >&2
+    exit 1
+  fi
+  node - "$1" "$2" <<'NODE_SHELVES'
+const fs = require("node:fs");
+const path = require("node:path");
+const [previous, staged] = process.argv.slice(2).map(p => fs.realpathSync(p));
+function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const src = path.join(dir, entry.name);
+    const dest = path.join(staged, path.relative(previous, src));
+    if (entry.isDirectory()) {
+      if (entry.name !== "node_modules" && !entry.name.endsWith(".sqlite.blobs") &&
+          !fs.existsSync(path.join(src, "backup-manifest.json"))) walk(src);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    // localShelf writes the scope first, regardless of the file extension.
+    const fd = fs.openSync(src, "r");
+    const prefix = Buffer.alloc(9);
+    try { fs.readSync(fd, prefix); } finally { fs.closeSync(fd); }
+    const marker = prefix.toString() === '{"scope":';
+    if (!marker && !(dir === previous && entry.name.endsWith(".json"))) continue;
+    const alreadyCopied = fs.lstatSync(dest, { throwIfNoEntry: false });
+    if (alreadyCopied && !marker) continue;
+    if (alreadyCopied && !alreadyCopied.isFile()) throw new Error("Shelf path conflicts with the new release.");
+    const raw = fs.readFileSync(src);
+    if (alreadyCopied && !raw.equals(fs.readFileSync(dest))) throw new Error("Conflicting shelf in new release.");
+    fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+    if (!fs.realpathSync(path.dirname(dest)).startsWith(staged + path.sep) && path.dirname(dest) !== staged) {
+      throw new Error("Unexpected shelf destination outside staged release.");
+    }
+    let output = raw;
+    if (marker) {
+      const shelf = JSON.parse(raw);
+      // A direct SQLite scope contains the physical path of the previous
+      // release. Rebind only when this same database was copied and verified.
+      if (Array.isArray(shelf.notes) && typeof shelf.scope === "string") {
+        const [db, actor] = JSON.parse(shelf.scope);
+        if (typeof db === "string" && db.startsWith(previous + path.sep) && fs.existsSync(db)) {
+          const copy = path.join(staged, path.relative(previous, db));
+          if (fs.realpathSync(db) !== db || fs.realpathSync(copy) !== copy) throw new Error("Invalid relocated database.");
+          require("node:child_process").execFileSync("cmp", ["-s", db, copy]);
+          shelf.scope = JSON.stringify([copy, actor]);
+          output = Buffer.from(JSON.stringify(shelf) + "\n");
+        }
+      }
+    }
+    if (!alreadyCopied || output !== raw) fs.writeFileSync(dest, output, { mode: 0o600 });
+    if (!fs.readFileSync(dest).equals(output)) throw new Error("Shelf verification failed.");
+    if (marker) console.log("==> Preserved a private shelf. Use --shelf-file with a permanent absolute path for new notes.");
+  }
+}
+walk(previous);
+NODE_SHELVES
 }
 
 install_cli() {
@@ -345,6 +399,7 @@ install_cli() {
         preserved_entries+=("$name")
       fi
     done < <(find "$prev_install_real" -mindepth 1 -maxdepth 1 -print0)
+    preserve_portable_shelves "$prev_install_real" "$TMP_STAGING_DIR"
     if [[ ${#preserved_entries[@]} -gt 0 ]]; then
       echo "==> Preserved user data inside ${INSTALL_DIR}: ${preserved_entries[*]}"
     fi
@@ -439,12 +494,11 @@ install_cli() {
     if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
       rm -rf "$backup_dir"
     fi
-    local old_rel
-    while IFS= read -r -d '' old_rel; do
-      if [[ "$old_rel" != "$new_release_dir" ]]; then
-        rm -rf "$old_rel" || true
-      fi
-    done < <(find "$releases_dir" -mindepth 1 -maxdepth 1 -print0)
+    # Only retire the version whose data we verified. Unrelated releases
+    # may be incomplete installs or the last copy of an earlier backup.
+    if [[ "$prev_install_real" == "$releases_dir"/rel-* && "$prev_install_real" != "$new_release_dir" ]]; then
+      rm -rf "$prev_install_real"
+    fi
   fi
 
   echo "==> BotCamp CLI installed successfully!"

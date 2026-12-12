@@ -1,12 +1,12 @@
 # BotCamp Deployment Guide
 
-This directory provides production-ready Docker Compose stacks for running BotCamp as a personal/team Cloud Server, direct port-`4020` SaaS gateway, or air-gapped private instance — all powered by BotCamp v1.x's durable single-node **SQLite WAL** engine (`platform.sqlite`) with zero external database container overhead:
+Run the commands from the repository root or a **freshly extracted 1.7.1 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
 
 - **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage).
 - **[`docker-compose.saas.yml`](./docker-compose.saas.yml)** — Direct SaaS API & Web UI deployment (`api` + `worker` on port `4020` backed by durable SQLite WAL storage, ready to sit behind an existing ALB / Nginx / Cloudflare Tunnel).
 - **[`docker-compose.private.yml`](./docker-compose.private.yml)** — Air-gapped private deployment on an isolated Docker `internal: true` bridge network (`botcamp_airgapped`) with zero external SaaS sync or public directory exposure.
 
-All Docker configurations build from the multi-stage root [`Dockerfile`](../Dockerfile), run as the non-root `node` user, enforce clean production workspace defaults (`BOTCAMP_CLEAN_WORKSPACE=true`, `BOTCAMP_DISABLE_DEMO_SEED=true`), and persist SQLite WAL platform state in a shared volume (`platform.sqlite`).
+Each stack builds from the root [Dockerfile](../Dockerfile). The source checkout compiles the workspace. The portable archive ships a runtime Dockerfile that uses the bundled JavaScript and dependencies. Always build from a clean directory without personal data. Images run as the non-root `node` user. Keep the shared volume across updates.
 
 ## Prerequisites
 
@@ -22,19 +22,24 @@ All Docker configurations build from the multi-stage root [`Dockerfile`](../Dock
 export BOTCAMP_DOMAIN="cloud.yourdomain.com"
 export CADDY_EMAIL="ops@yourdomain.com"
 docker compose -f deploy/docker-compose.cloud.yml up -d --build
+curl -fsS "https://$BOTCAMP_DOMAIN/healthz"
+curl -fsS "https://$BOTCAMP_DOMAIN/readyz"
 ```
 
-For quick HTTP-only testing without a domain (e.g., on localhost port `8080`):
+For a separate HTTP-only test without a domain, use a fresh shell on a test host. Bind the published ports to the loopback interface. Wait for the API to be healthy before running the probes.
 
 ```bash
-BOTCAMP_HTTP_PORT=8080 docker compose -f deploy/docker-compose.cloud.yml up -d --build
+export BOTCAMP_DOMAIN=':80'
+export BOTCAMP_HTTP_PORT='127.0.0.1:8080'
+export BOTCAMP_HTTPS_PORT='127.0.0.1:8443'
+docker compose -f deploy/docker-compose.cloud.yml up -d --build
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-Verify health and readiness probes:
+Check the services and logs in the same shell.
 
 ```bash
-curl -fsS http://127.0.0.1:${BOTCAMP_HTTP_PORT:-80}/healthz
-curl -fsS http://127.0.0.1:${BOTCAMP_HTTP_PORT:-80}/readyz
 docker compose -f deploy/docker-compose.cloud.yml ps
 docker compose -f deploy/docker-compose.cloud.yml logs -f api caddy
 ```
@@ -45,21 +50,30 @@ Once live, any client can connect or synchronize with your Cloud Server:
 - **macOS Desktop App / Local Workstation Bidirectional Sync**: open Settings → **Cloud Sync** (`PUT /v1/platform/sync/upstream` & `POST /v1/platform/sync/replicate-now`) to sync Saved Messages, custom assistants + playbook memory rules, Circles, deliverable Tasks, and profile preferences across all your devices.
 - **Direct Hybrid Desktop Client + Local Runner**: point `BotCamp.app` or `botcamp runner` to `https://cloud.yourdomain.com` while executing local assistant jobs on your workstation.
 
-### 2. Portable Cross-Platform CLI & Server Bundle (Linux / macOS / Windows WSL)
+<a id="portable"></a>
 
-You can also run BotCamp without Docker using Node.js >= 24 (`botcamp server` automatically defaults `BOTCAMP_CLEAN_WORKSPACE=true` and `BOTCAMP_DISABLE_DEMO_SEED=true`):
+### 2. Portable CLI and server on Linux, macOS or Windows WSL
+
+Install Node.js 24 or newer. From the extracted archive, run the server directly. The default data location is `$HOME/.botcamp-data`. For a different location, choose a persistent directory outside the application.
 
 ```bash
-# Build portable release tarball (out/release/BotCamp-1.7.0-portable.tar.gz)
-bash scripts/build-portable-release.sh
-
-# Install the portable CLI (`botcamp start|server|runner|worker|collab`)
-bash scripts/install-cloud-or-cli.sh --mode cli --tarball out/release/BotCamp-1.7.0-portable.tar.gz
-
-# Start a local workstation stack or standalone clean production server
-botcamp start
-botcamp server --host 0.0.0.0 --port 4020 --data-dir /data
+bin/botcamp --version
+bin/botcamp server --host 127.0.0.1 --port 4020 --data-dir "$HOME/.botcamp-data"
 ```
+
+Open `http://127.0.0.1:4020`. Stop the server with Ctrl+C before running `bin/botcamp start` on the same port. The latter starts a workstation, including its Worker and local Runner.
+
+For an installed `botcamp` command, keep the archive and its matching `SHA256SUMS.txt` together. Run the **1.7.1 installer** from a separate fresh extraction. Update the two paths below to match your downloads.
+
+```bash
+bash scripts/install-cloud-or-cli.sh --mode cli \
+  --tarball "$HOME/Downloads/BotCamp-1.7.1-portable.tar.gz" \
+  --checksums "$HOME/Downloads/SHA256SUMS.txt"
+```
+
+**Before reinstalling or upgrading from 1.7.0**, stop any running services and other CLI writers. Keep an independent copy of the old installation, including its resolved directory if it is a symlink. Back up the server and copy local shelf JSON separately. Version 1.7.0 could place relative shelf files such as `notes.json` under the runtime. The updated installer preserves these files. Relative collaboration paths now use the caller’s directory first, with a fallback for existing files in the installed runtime. Check each account's notes after the upgrade. For new shelves use a dedicated absolute path such as `--shelf-file "$HOME/.botcamp-data/my-notes.json"`. Do not use the old installer to upgrade.
+
+**Building from source only** requires a checkout, Node.js 24 and pnpm 10.34.9. After `pnpm install --frozen-lockfile`, run `bash scripts/build-portable-release.sh` to create the archive in `out/release/`.
 
 ### 3. Direct Port-4020 SaaS Mode (Behind Existing Ingress / Reverse Proxy)
 
@@ -90,22 +104,58 @@ The private compose network sets `internal: true` and disables public directory 
 | `botcamp_cloud_data` / `botcamp_data` (or host `/data`) | `/app/.botcamp-data` (or `/data`) | Durable SQLite WAL database (`platform.sqlite`), cloud sync cursors, uploads, and platform state |
 | `botcamp_caddy_data` | `/data` (in `caddy`) | Caddy automatic TLS certificates and ACME account state |
 
-Because SQLite runs in `WAL` (`Write-Ahead Logging`) mode, **never** copy `platform.sqlite` alone with `cp` while writes are active without checkpointing or using SQLite's atomic online backup command.
+**A database-only backup omits external attachments.** An incomplete restore can pass both health probes and still return 404 for files. Use the API’s backup command to capture the database, the attachment directory and their manifest. Keep private CLI shelves, Runner state and deployment settings in separate protected backups.
 
-Run a safe, zero-downtime hot backup at any time using `sqlite3 .backup`:
+#### Portable server
+
+From the extracted archive, use the same data directory as your running server. The backup must be a **new** directory outside the live data. A successful verification exits zero and reports `botcamp_backup_verified`.
 
 ```bash
-# Host / bind-mounted volume at /data/platform.sqlite:
-sqlite3 /data/platform.sqlite ".backup '/data/backup.sqlite'"
-
-# Named Docker volume (/app/.botcamp-data/platform.sqlite):
-docker run --rm -v botcamp_data:/data alpine:3.20 \
-  sh -c "apk add --no-cache sqlite >/dev/null && sqlite3 /data/platform.sqlite \".backup '/data/backup.sqlite'\""
+set -eu
+umask 077
+data="$HOME/.botcamp-data"
+snapshot="$HOME/botcamp-backups/$(date -u +%Y%m%dT%H%M%SZ)"
+bin/botcamp server --data-dir "$data" --backup-dir "$snapshot"
+bin/botcamp server --verify-backup-dir "$snapshot"
 ```
+
+For a custom database filename, set `BOTCAMP_PLATFORM_DB_PATH` to the absolute file path and omit `--data-dir`. For an installed CLI, use `botcamp` in place of `bin/botcamp`.
+
+#### Docker Compose
+
+Use the same Compose file, project and environment options as the running stack. This example writes a new snapshot in the API container and exports the full directory to the host. Copy it to separate storage before replacing the container.
+
+```bash
+set -eu
+umask 077
+stack=deploy/docker-compose.cloud.yml
+name="botcamp-$(date -u +%Y%m%dT%H%M%SZ)"
+snapshot="$HOME/botcamp-backups/$name"
+mkdir -p "$HOME/botcamp-backups"
+test ! -e "$snapshot"
+docker compose -f "$stack" exec -T api node services/api/dist/cli.js --backup-dir "/tmp/$name"
+docker compose -f "$stack" exec -T api node services/api/dist/cli.js --verify-backup-dir "/tmp/$name"
+docker compose -f "$stack" cp "api:/tmp/$name" "$snapshot"
+```
+
+#### Restore drill
+
+Verify the exported copy with the matching portable archive before using it. Use a new isolated directory and a free local port. Keep the original snapshot unchanged.
+
+```bash
+set -eu
+bin/botcamp server --verify-backup-dir "$snapshot"
+restore="$(mktemp -d "$HOME/botcamp-restore.XXXXXX")"
+cp -R "$snapshot/." "$restore/"
+bin/botcamp server --verify-backup-dir "$restore"
+BOTCAMP_PLATFORM_DB_PATH="$restore/botcamp.sqlite" bin/botcamp server --host 127.0.0.1 --port 4021
+```
+
+The snapshot database is named `botcamp.sqlite`. Keep `botcamp.sqlite.blobs` beside it when present. To use the default live filename `platform.sqlite`, rename **both** fileset paths together in a fresh offline copy. Stop writers before switching data directories. Confirm account ownership, message order and accepted tasks. Download a known nonempty attachment, compare its SHA-256 with the original, write a test message and confirm it survives a restart. If anything fails, retain both copies and investigate before switching.
 
 ## Storage Architecture & Horizontal PostgreSQL Roadmap
 
-- **BotCamp v1.x (Current — Single-Node Durable SQLite WAL)**: All production state lives in `platform.sqlite` with `WAL` journaling, tuned page cache, and composite indexes tuned for 10k–50k posts and thousands of concurrent sessions on a single VPS or private VM. Earlier compose templates included an unused `postgres` container (`DATABASE_URL` / `POSTGRES_PASSWORD`); this has been removed in v1.1 so operators do not run or back up an idle database container.
+- **BotCamp v1.x (Current — Single-Node Durable SQLite WAL)**: Platform records live in `platform.sqlite` with WAL journaling. External attachment bytes live in `platform.sqlite.blobs/`. Earlier compose templates included an unused `postgres` container (`DATABASE_URL` / `POSTGRES_PASSWORD`); this has been removed in v1.1 so operators do not run or back up an idle database container.
 - **BotCamp v2.x Roadmap (Horizontal Multi-Replica PostgreSQL)**: For multi-region active-active API replicas and horizontal write sharding beyond a single node's NVMe IOPS, a native PostgreSQL storage adapter (`DATABASE_URL` + Row-Level Security policies) and automated `platform.sqlite -> PostgreSQL` migration tool are planned on the v2.x enterprise roadmap.
 
 ## Key Environment Variables
@@ -127,14 +177,14 @@ docker run --rm -v botcamp_data:/data alpine:3.20 \
 
 ## Pairing a Local Runner
 
-The Runner daemon runs on a user workstation (not exposed publicly), connects outbound to your Cloud or local API gateway, and exposes a loopback-only control plane on `127.0.0.1:4318`.
+From the extracted archive, set `PAIR_CODE` to the short code from the Web UI. The Runner daemon runs on a user workstation (not exposed publicly), connects outbound to your Cloud or local API gateway, and exposes a loopback-only control plane on `127.0.0.1:4318`.
 
 ```bash
 # Pair once using a short code or offer URI generated in the Web UI (saves ~/.botcamp/runner-pairing.json)
-pnpm start:runner -- --api-url https://cloud.yourdomain.com pair <short_code> --once
+bin/botcamp runner --api-url https://cloud.yourdomain.com pair "$PAIR_CODE" --once
 
 # Subsequent starts automatically use the saved api_url & credential from ~/.botcamp/runner-pairing.json
-pnpm start:runner
+bin/botcamp runner
 ```
 
 Optional Runner hardening environment variables:

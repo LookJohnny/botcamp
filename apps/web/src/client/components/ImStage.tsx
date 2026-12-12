@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { buildUploadRawUrl } from "../api.js";
+import { selectComposerFiles, uploadedAttachment, validateUploadSizes } from "../composer-uploads.js";
 import {
   CLI_EVENT_CATEGORY_LABELS_ZH,
   CLI_EVENT_CATEGORY_ORDER,
@@ -182,7 +183,14 @@ function stripMarkdownToPlainPreview(raw: string): string {
     .trim();
 }
 
+export interface PendingUploads {
+  readonly files: readonly PlatformUploadView[];
+  readonly busy: boolean;
+}
+
 export interface ImStageProps {
+  readonly uploads: PendingUploads;
+  readonly onChangeUploads: (change: (prev: PendingUploads) => PendingUploads) => void;
   readonly me: ActorView | null;
   readonly thread: ThreadSummary | null;
   readonly messages: readonly MessageView[];
@@ -441,6 +449,8 @@ export function ImStage({
   onToggleGroupCollabMode,
   highlightedMessageId = null,
   onUploadFile,
+  uploads: { files: pendingUploads, busy: uploadingFiles },
+  onChangeUploads,
   onEditMessage,
   onRetractMessage,
   onPinMessage,
@@ -495,10 +505,6 @@ export function ImStage({
   const [guideActionBusy, setGuideActionBusy] = useState<string | null>(null);
   const [screeningActionBusy, setScreeningActionBusy] = useState(false);
   const [handoffingTaskId, setHandoffingTaskId] = useState<string | null>(null);
-  const [pendingUploads, setPendingUploads] = useState<
-    readonly PlatformUploadView[]
-  >([]);
-  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
@@ -566,7 +572,6 @@ export function ImStage({
     if (thread?.thread_id !== prevThreadIdRef.current) {
       prevThreadIdRef.current = thread?.thread_id ?? null;
       setReplyTarget(null);
-      setPendingUploads([]);
       setEditingMessageId(null);
       setEditingDraft("");
       setReviseTaskId(null);
@@ -812,49 +817,38 @@ export function ImStage({
   const handleUploadSelectedFiles = async (
     files: FileList | readonly File[],
   ): Promise<void> => {
-    const fileArr = Array.from(files);
-    if (fileArr.length === 0 || !thread) return;
-    setUploadingFiles(true);
+    if (!thread || sending || uploadingFiles) return;
+    const selected = selectComposerFiles(files, pendingUploads.length, onNotifyError);
+    if (selected.length === 0) return;
+    onChangeUploads((prev) => ({ ...prev, busy: true }));
+    const uploaded: PlatformUploadView[] = [];
+    const errors: string[] = [];
     try {
-      const uploaded: PlatformUploadView[] = [];
-      for (const file of fileArr.slice(0, 6)) {
+      for (const file of selected) {
         try {
-          const item = await onUploadFile(file, thread.thread_id);
-          uploaded.push(item);
+          validateUploadSizes([file]);
+          uploaded.push(await onUploadFile(file, thread.thread_id));
         } catch (err) {
-          onNotifyError?.(
-            err instanceof Error ? err.message : `上传「${file.name}」失败`,
-          );
+          errors.push(`${file.name}（${err instanceof Error ? err.message : "上传失败"}）`);
         }
       }
-      if (uploaded.length > 0) {
-        setPendingUploads((prev) => [...prev, ...uploaded]);
-      }
+      if (errors.length) onNotifyError?.(`未加入：${errors.join("、")}`);
     } finally {
-      setUploadingFiles(false);
+      onChangeUploads((prev) => ({ busy: false, files: [...prev.files, ...uploaded] }));
     }
   };
 
   const handleSubmit = async (): Promise<void> => {
     const trimmed = draft.trim();
     const hasPendingFiles = pendingUploads.length > 0;
-    if ((trimmed.length === 0 && !hasPendingFiles) || sending || sendingRef.current) {
+    if ((trimmed.length === 0 && !hasPendingFiles) || uploadingFiles || sending || sendingRef.current) {
       return;
     }
     sendingRef.current = true;
     const effectiveCollabMode = isSavedMessagesThread ? "single" : collabMode;
     setSending(true);
     try {
-      const attachments: MessageAttachment[] = pendingUploads.map((up) => ({
-        kind: (up.is_image ? "image" : "file") as MessageAttachment["kind"],
-        title: up.filename,
-        filename: up.filename,
-        upload_id: up.upload_id,
-        mime_type: up.mime_type,
-        byte_length: up.byte_length,
-        sha256: up.sha256,
-        url: up.url,
-      }));
+      const attachments = pendingUploads.map(uploadedAttachment);
       await onSendMessage({
         threadId: thread.thread_id,
         body: trimmed,
@@ -866,7 +860,10 @@ export function ImStage({
       });
       onChangeDraft(thread.thread_id, "");
       setReplyTarget(null);
-      setPendingUploads([]);
+      onChangeUploads((prev) => ({
+        ...prev,
+        files: prev.files.filter((file) => !pendingUploads.includes(file)),
+      }));
       setCollabMode("single");
       setCollabMenuOpen(false);
     } catch (err) {
@@ -3685,9 +3682,10 @@ export function ImStage({
                     className="bc-hover-btn"
                     title="移除附件"
                     onClick={() =>
-                      setPendingUploads((prev) =>
-                        prev.filter((item) => item.upload_id !== up.upload_id),
-                      )
+                      onChangeUploads((prev) => ({
+                        ...prev,
+                        files: prev.files.filter((item) => item.upload_id !== up.upload_id),
+                      }))
                     }
                   >
                     <X size={12} />
@@ -3744,7 +3742,7 @@ export function ImStage({
                 className="bc-hover-btn"
                 data-testid="upload-file-btn"
                 title="拖入或选择资料文件"
-                disabled={uploadingFiles}
+                disabled={uploadingFiles || sending}
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Paperclip size={16} />

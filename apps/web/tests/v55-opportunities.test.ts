@@ -5,6 +5,7 @@ import * as contracts from "@botcamp/contracts";
 import type { V55Artifact, V55Home, V55Intent, V55Opportunity, V55Project } from "@botcamp/contracts";
 import { ApiHttpError, platformApi, v55Api } from "../src/client/api.js";
 import { App, createAccountDirectory } from "../src/client/App.js";
+import { FirstRunOnboardingModal } from "../src/client/components/FirstRunOnboardingModal.js";
 import { CollaborationLinks } from "../src/client/components/CollaborationLinks.js";
 import * as clientUtils from "../src/client/utils.js";
 import { OpportunityHome } from "../src/client/components/OpportunityHome.js";
@@ -332,6 +333,7 @@ class Host {
   nodeName: string;
   ownerDocument = document;
   children: Host[] = [];
+  get options() { return this.children; }
   attributes: Record<string, string> = {};
   listeners = new Map<string, (event: { type: string; target: Host }) => void>();
   style = { setProperty: noop };
@@ -374,8 +376,12 @@ describe("V55 — mounted client state", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
-  async function mount(element: ReturnType<typeof createElement>) {
+  async function mount(element: ReturnType<typeof createElement>, offline = false) {
     const storage = new Map<string, string>();
+    if (offline) {
+      storage.set("botcamp_v08_session_token", "demo");
+      vi.stubGlobal("navigator", { onLine: false });
+    }
     const doc = Object.assign(new EventTarget(), {
       oninput: null,
       documentElement: { setAttribute: noop }, querySelector: () => null,
@@ -404,8 +410,9 @@ describe("V55 — mounted client state", () => {
     await act(async () => root.render(element));
     return container;
   }
-  async function openApp() {
+  async function openApp(offline = false) {
     vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      if (offline && path === "/v1/platform/ai/providers") return Response.json({ items: [] });
       if (path === "/v1/platform/im/threads" && init?.method === "POST") {
         return Response.json({ thread: { thread_id: "new-task" } });
       }
@@ -421,7 +428,16 @@ describe("V55 — mounted client state", () => {
     vi.spyOn(v55Api, "home").mockResolvedValue(home);
     vi.spyOn(v55Api, "links").mockResolvedValue([]);
     vi.spyOn(memory, "accessShelf").mockResolvedValue({ shelf: emptyShelf(), notesChanged: false });
-    return mount(createElement(App));
+    if (offline) {
+      vi.mocked(platformApi.getMe).mockRejectedValueOnce(new Error("Failed to fetch"));
+      vi.spyOn(platformApi, "listThreads").mockResolvedValue({ items: [] });
+      vi.spyOn(platformApi, "listProfiles").mockResolvedValue({ items: [] });
+      vi.spyOn(platformApi, "getSocialFeed").mockResolvedValue({
+        items: [], available_tags: [], tag: null, tab: "for_you",
+      });
+      vi.spyOn(platformApi, "listWorkspaceTasks").mockResolvedValue({ items: [], pending_decision_count: 0 });
+    }
+    return mount(createElement(App), offline);
   }
   async function authenticate(view: Host, mode: "login" | "register", handle: string = me.handle) {
     const fill = async (field: string, value: string) => {
@@ -676,5 +692,144 @@ describe("V55 — mounted client state", () => {
     expect(view.find("textarea", "home-composer-input").value).toBe("");
     expect(view.find("button", "home-collab-mode-single").attributes["aria-checked"]).toBe("true");
     expect(view.nodes().some((node) => node.textContent === file.name)).toBe(false);
+  });
+
+  it("uses the primary theme for setup and derives edited task titles from the actual prompt", async () => {
+    const submit = vi.fn(async () => {});
+    const view = await mount(createElement(FirstRunOnboardingModal, {
+      open: true, initialStep: 2, runnerOnline: false, localRuntimes: [],
+      onSkip: noop, onOpenSetupWizard: noop, onViewShowcase: noop, onSubmitTask: submit, onOpenIntakeSetup: noop,
+    }));
+    expect(view.find("button", "first-run-open-intake-setup-btn").attributes.class).toMatch(/\bprimary\b/);
+    const prompt = view.find("textarea", "first-run-task-input");
+    prompt.value = "整理会议纪要";
+    await view.emit("input", prompt);
+    await view.click("first-run-submit-task-btn");
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ title: prompt.value }));
+  });
+
+  it("keeps a private plaza post and its screening settings across tab switches", async () => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    const openFeed = async () => {
+      await view.click("rail-plaza");
+      if (view.nodes().some((node) => node.attributes["data-testid"] === "opportunity-home")) {
+        await view.click("广场动态");
+      }
+    };
+    await openFeed();
+    const body = view.find("textarea", "plaza-body-input");
+    body.value = "未发布的合作草稿";
+    await view.emit("input", body);
+    await view.click("plaza-screening-toggle");
+    const rules = view.find("input", "plaza-screening-reject-input");
+    rules.value = "不接急单";
+    await view.emit("input", rules);
+    await view.click("rail-workspace");
+    await openFeed();
+    expect(view.find("textarea", "plaza-body-input").value).toBe(body.value);
+    expect(view.find("input", "plaza-screening-reject-input").value).toBe(rules.value);
+    await view.click("plaza-publish-btn"); // the fixture returns HTTP 503
+    expect(view.find("textarea", "plaza-body-input").value).toBe(body.value);
+    await view.click("rail-im");
+    await view.click("rail-plaza");
+    await view.click("登录其他账号");
+    await view.click("已有账号登录");
+    const actor = { ...me, actor_id: "user-b", handle: "willow" };
+    vi.mocked(platformApi.login).mockResolvedValue({ session_token: "other", actor });
+    vi.mocked(platformApi.getMe).mockResolvedValue({ actor });
+    await authenticate(view, "login", actor.handle);
+    await openFeed();
+    expect(view.find("textarea", "plaza-body-input").value).toBe("");
+    expect(view.find("button", "plaza-screening-toggle").attributes["aria-pressed"]).toBe("false");
+  });
+
+  const upload = {
+    upload_id: "upload-id", filename: "明细.txt", byte_length: 3, mime_type: "text/plain", sha256: "hash",
+    is_image: false, url: "/attachment", thread_id: null, created_at: at(0),
+  } as const;
+  it("stages the complete upload before creating a new group, then reuses it on a send retry", async () => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    const create = vi.spyOn(platformApi, "createGroupThread").mockRejectedValueOnce(new Error("建群回包丢失"));
+    const send = vi.spyOn(platformApi, "sendMessage").mockRejectedValueOnce(new Error("中断"));
+    const read = vi.spyOn(clientUtils, "readFileAsBase64").mockResolvedValue("YWJj");
+    const put = vi.spyOn(platformApi, "uploadFile")
+      .mockRejectedValueOnce(new Error("上传失败")).mockResolvedValue({ upload });
+    await view.click("rail-im");
+    const select = (files: File[]) => view.emit("change",
+      Object.assign(view.find("div", "home-composer-card").find("input"), { files }));
+    await select([new File([new Uint8Array(2 * 1024 * 1024 + 1)], "太大.txt")]);
+    await view.click("home-composer-send-btn");
+    expect(read).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    await view.click("清空草稿");
+    await select([new File(["abc"], upload.filename)]);
+    await view.click("home-composer-send-btn");
+    expect(create).not.toHaveBeenCalled();
+    expect(put.mock.calls[0]?.[0].thread_id).toBeFalsy();
+    await view.click("home-composer-send-btn");
+    await view.click("home-composer-send-btn");
+    await view.click("home-composer-send-btn");
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[0]?.[0].client_thread_id).toBeTruthy();
+    expect(create.mock.calls[0]).toEqual(create.mock.calls[1]);
+    expect(put).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+  });
+
+  it("reports each omitted file when the six-file limit is reached in multiple selections", async () => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    await view.click("rail-im");
+    const pick = (files: File[]) => view.emit("change",
+      Object.assign(view.find("div", "home-composer-card").find("input"), { files }));
+    await pick(Array.from({ length: 5 }, (_, i) => new File(["abc"], "文件" + i)));
+    await pick([new File(["x"], "第六份"), new File(["y"], "第七份")]);
+    expect(view.find("span", "第六份")).toBeDefined();
+    expect(view.nodes().some((node) => node.textContent.includes("未加入") && node.textContent.includes("第七份"))).toBe(true);
+  });
+
+  it("keeps pending uploads in Saved Messages across tabs and discards them on account switch", async () => {
+    const view = await openApp();
+    vi.spyOn(platformApi, "listThreads").mockResolvedValue({ items: [{
+      thread_id: "saved", thread_kind: "direct", handle: null, title: "我的收藏", subtitle: "", description: "",
+      avatar_hue: 240, avatar_emoji: "", workspace_label: null, source_project_dir: null, is_public: false,
+      is_saved_messages: true, bot_mode: "smart", collab_mode: "off", reviewer_bot_handle: null,
+      peer_actor: null, member_count: 1, members: [], unread_count: 0, unread_mention_count: 0, pinned: false,
+      muted: false, pending_decision_count: 0, last_message: null, last_message_at: at(0), created_at: at(0),
+    }] });
+    await authenticate(view, "login");
+    vi.spyOn(clientUtils, "readFileAsBase64").mockResolvedValue("YWJj");
+    const deferred = Promise.withResolvers<{upload: typeof upload}>();
+    vi.spyOn(platformApi, "uploadFile").mockReturnValue(deferred.promise);
+    const openSaved = async () => { await view.click("rail-im"); await view.click("sidebar-saved-shortcut-btn"); };
+    await openSaved();
+    await view.emit("change", Object.assign(view.find("input", "file-upload-input"), {
+      files: [new File(["abc"], upload.filename)],
+    }));
+    await view.click("rail-plaza");
+    await act(async () => deferred.resolve({ upload }));
+    await openSaved();
+    expect(view.find("span", upload.filename)).toBeDefined();
+    await view.click("rail-plaza");
+    await view.click("登录其他账号");
+    await view.click("已有账号登录");
+    const actor = { ...me, actor_id: "user-b", handle: "willow" };
+    vi.mocked(platformApi.login).mockResolvedValue({ session_token: "other", actor });
+    vi.mocked(platformApi.getMe).mockResolvedValue({ actor });
+    await authenticate(view, "login", actor.handle);
+    await openSaved();
+    expect(view.nodes().some((node) => node.textContent === upload.filename)).toBe(false);
+  });
+
+  it("renders a failed offline boot with stable hooks and retries on reconnect", async () => {
+    const view = await openApp(true);
+    expect(view.find("button", "重试连接")).toBeDefined();
+    expect(platformApi.getMe).toHaveBeenCalledTimes(1);
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(platformApi.getMe).toHaveBeenCalledTimes(2);
+    expect(view.find("main", "opportunity-home")).toBeDefined();
   });
 });

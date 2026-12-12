@@ -1348,6 +1348,13 @@ function parseFlexibleNumber(raw: string): number | null {
   if (cleaned === "千" || cleaned === "上千") return 1000;
   if (cleaned === "几千") return 3000;
   if (cleaned === "十") return 10;
+  // Keep the two Chinese groups together, e.g. 六万五千元 is a single amount.
+  const compound = /^([^万]+)万([^万]+)$/u.exec(cleaned);
+  if (compound?.[1] && compound[2]) {
+    const high = parseFlexibleNumber(compound[1]);
+    const low = parseFlexibleNumber(compound[2]);
+    return high !== null && low !== null ? high * 10_000 + low : null;
+  }
 
   let total = 0;
   let current = 0;
@@ -1414,6 +1421,26 @@ function toRuleTopicTag(
   tag: NumericTopicTag,
 ): "budget" | "salary" | "revenue" | "general" {
   return tag === "ancillary" ? "general" : tag;
+}
+
+function applicantNumericTopic(
+  clause: string,
+  start: number,
+  family: CanonicalThresholdUnitFamily,
+): NumericTopicTag {
+  if (family === "money_cny" || family === "money_usd") {
+    // Look immediately before this value. "预算8万元含首付2万元" has two
+    // distinct roles even though there is no separating punctuation.
+    const before = clause.slice(Math.max(0, start - 32), start).trimEnd();
+    if (/(?:首付(?:款)?|预付(?:款)?|订金|定金|尾款|分期款|日活(?:跃用户)?|月活(?:跃用户)?|用户数|注册量|访问量|浏览量|粉丝数?|DAU|MAU|down\s+payment|deposit)(?:目前|只有|约|大概|为|是|达|到|有|共|计|人民币|[:：=]|\s)*$/iu.test(before)) {
+      return "ancillary";
+    }
+    if (/(?:竞品|竞争对手|其他家|别家|友商|同行|其他团队|competitor)(?:的|给的?|报价|报的|要价|价格|预算|quote|\s|[:：=]|为|约|是)*$/iu.test(before) &&
+        !/(?:预算|报价)(?:按|参考|参照)/u.test(before)) {
+      return "ancillary";
+    }
+  }
+  return classifyNumericTopic(clause);
 }
 
 function normalizeThresholdUnit(
@@ -1536,7 +1563,7 @@ function normalizeThresholdUnit(
 const UNIT_CAPTURE_SOURCE =
   "(万美元|万美金|万刀|万人民币|万块|万元|万人(?!民币)|万名|万件|万套|万台|万单|万篇|万份|万条|万页|万张|万字|万家|万户|万个|万|千人民币|千块|千元|美元|美金|人民币|刀|元|块|USD|RMB|CNY|dollars?|clients?|customers?|years?|yrs?|months?|weeks?|days?|pcs|units?|k|w|家|户|年|个月|人(?!民币)|名|件|套|台|箱|单|批|篇|份|条|页|张|字|天|周|个)";
 const NUM_CAPTURE_SOURCE =
-  "((?<!\\d\\.)(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|[二三四五六七八九]?十(?:几|来|多)|大几|好几|三五|五六|一两|一二|两三|二三|三四|四五|六七|七八|八九|半|[零一二两三四五六七八九十百千]+)";
+  "((?<!\\d\\.)(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|[零一二两三四五六七八九十百千]+万[零一二两三四五六七八九十百千]+(?=\\s*(?:人民币|元|块|美元|美金|刀))|[二三四五六七八九]?十(?:几|来|多)|大几|好几|三五|五六|一两|一二|两三|二三|三四|四五|六七|七八|八九|半|[零一二两三四五六七八九十百千]+)";
 
 function isTrailingAsciiLetterAttached(
   fullText: string,
@@ -2323,7 +2350,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawDisplay = rawClause.slice(mStart, mEnd).trim();
       clauseMentions.push({
         family,
-        topicTag: classifyNumericTopic(rawClause),
+        topicTag: applicantNumericTopic(rawClause, mStart, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2401,7 +2428,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawDisplay = rawClause.slice(mStart, mEnd).trim();
       clauseMentions.push({
         family,
-        topicTag: classifyNumericTopic(rawClause),
+        topicTag: applicantNumericTopic(rawClause, mStart, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2477,7 +2504,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawLabel = `${bound.displayPrefix}${tokenText}${bound.displaySuffix}`;
       clauseMentions.push({
         family,
-        topicTag: classifyNumericTopic(rawClause),
+        topicTag: applicantNumericTopic(rawClause, mStart, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2578,7 +2605,7 @@ function extractApplicantNumericMentionsForSingleTurn(
       const rawLabel = `${bound.displayPrefix}${baseTokenLabel}${bound.displaySuffix}`;
       clauseMentions.push({
         family,
-        topicTag: classifyNumericTopic(rawClause),
+        topicTag: applicantNumericTopic(rawClause, mStart, family),
         isRecurringMaintenance: isRecurringMaintenanceMoneyClause(
           family,
           rawClause,
@@ -2782,6 +2809,42 @@ function evaluateMentionIntervalAgainstRule(
       return { outcome: "ambiguous", minInRule, maxInRule, repInRule };
     }
   }
+}
+
+/** Apply the post's numeric constraints to public structured terms, without
+ * returning the owner's private criteria or using the buyer's private ceiling. */
+export function screenProposedTerms(params: {
+  readonly goal: string;
+  readonly questions: string;
+  readonly rejectRules: string;
+  readonly budget: { readonly currency: string; readonly amount_minor: number } | null;
+  readonly deliveryDays: number | null;
+}): "eligible" | "mismatched" | "needs_detail" {
+  const thresholds = extractNumericThresholds({
+    criteriaText: params.goal,
+    questionsText: params.questions,
+    rejectText: params.rejectRules,
+    memories: [],
+  }).filter((rule) => rule.family === "days" || rule.family === "money_cny" || rule.family === "money_usd");
+  const terms: ApplicantNumericMention[] = [];
+  const add = (family: CanonicalThresholdUnitFamily, value: number) => {
+    terms.push({
+      family, topicTag: family === "days" ? "general" : "budget",
+      minNormalized: value, maxNormalized: value,
+      minInclusive: true, maxInclusive: true, representativeValue: value,
+      isRange: false, isAffirmative: true, isPureInequality: false,
+      rawLabel: String(value), turnIndex: 0,
+    });
+  };
+  const currency = params.budget?.currency.toUpperCase();
+  if (params.budget && (currency === "CNY" || currency === "USD")) {
+    add(currency === "CNY" ? "money_cny" : "money_usd", params.budget.amount_minor / 100);
+  }
+  if (params.deliveryDays !== null) add("days", params.deliveryDays);
+  const result = evaluateNumericThresholds(thresholds, terms);
+  if (result.violated) return "mismatched";
+  if (result.unverifiedRules.length || result.ambiguous.length) return "needs_detail";
+  return "eligible";
 }
 
 function evaluateNumericThresholds(

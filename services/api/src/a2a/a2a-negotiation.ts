@@ -14,7 +14,7 @@ import {
   type DecideA2AConclusionCardInput,
   type StartA2ANegotiationInput,
 } from "@botcamp/contracts";
-import { extractStructuredLeadBudget } from "../screening-engine.js";
+import { extractStructuredLeadBudget, screenProposedTerms } from "../screening-engine.js";
 import type { A2ACryptoAndPassportService } from "./a2a-crypto.js";
 import {
   canonicalJson,
@@ -334,6 +334,7 @@ export class A2ANegotiationService {
     readonly bot: A2AActorRow;
     readonly postScreeningGoal: string;
     readonly postScreeningQuestions: string;
+    readonly postRejectRules?: string;
   } {
     const findGatekeeperBotForOwner = (
       hostOwner: A2AActorRow,
@@ -395,7 +396,7 @@ export class A2ANegotiationService {
     if (input.source_post_id && input.source_post_id.trim().length > 0) {
       const post = this.db
         .prepare(
-          `SELECT post_id, author_actor_id, title, screening_bot_actor_id, screening_goal, screening_questions
+          `SELECT post_id, author_actor_id, title, screening_bot_actor_id, screening_goal, screening_questions, screening_reject_rules
            FROM social_posts WHERE post_id = ?`,
         )
         .get(input.source_post_id.trim()) as
@@ -406,6 +407,7 @@ export class A2ANegotiationService {
             readonly screening_bot_actor_id?: string | null;
             readonly screening_goal?: string;
             readonly screening_questions?: string;
+            readonly screening_reject_rules?: string;
           }
         | undefined;
       if (!post) {
@@ -443,6 +445,7 @@ export class A2ANegotiationService {
         bot: gkBot,
         postScreeningGoal: post.screening_goal ?? "",
         postScreeningQuestions: post.screening_questions ?? "",
+        postRejectRules: post.screening_reject_rules ?? "",
       };
     }
 
@@ -1247,6 +1250,13 @@ export class A2ANegotiationService {
         const hitHardReject = sellerPolicy.hardRejectKeywords.find((kw) =>
           rawBrief.includes(kw),
         );
+        const eligibility = screenProposedTerms({
+          goal: target.postScreeningGoal,
+          questions: target.postScreeningQuestions,
+          rejectRules: target.postRejectRules ?? "",
+          budget: effectiveInitialBudget,
+          deliveryDays: targetDays,
+        });
         const negotiatedDays =
           targetDays !== null
             ? Math.max(targetDays, Math.round(sellerPolicy.standardDeliveryDays * 0.75))
@@ -1267,15 +1277,17 @@ export class A2ANegotiationService {
           ),
         );
 
-        if (hitHardReject) {
+        if (hitHardReject || eligibility === "mismatched") {
           const t2 = appendTurn({
             side: "gatekeeper",
             kind: "decline",
-            rawMessage: `感谢来询！主理人当前仅承接正式立项的商业委托合作，暂不支持免费试稿或纯置换模式，期待未来有正式立项项目时再合作。`,
+            rawMessage: hitHardReject
+              ? "感谢来询！主理人当前仅承接正式立项的商业委托合作，暂不支持免费试稿或纯置换模式，期待未来有正式立项项目时再合作。"
+              : "感谢来询！当前预算或交期与本项目的要求不匹配，暂时无法承接。",
             rawOffer: {
               scope_items: canonicalPublicScopes,
               proposed_price: null,
-              delivery_days: negotiatedDays,
+              delivery_days: targetDays,
               exclusions: baseExclusions,
               open_questions: [],
             },
@@ -1288,6 +1300,10 @@ export class A2ANegotiationService {
             stopReason = "mismatched";
             unresolvedItems.push("合作模式与主理人承接范围不匹配");
           }
+        } else if (eligibility === "needs_detail") {
+          terminalOutcome = "escalate_to_human";
+          stopReason = "escalate_to_human";
+          unresolvedItems.push("请双方主理人补充并核对公开预算和交期后再确认合作。");
         } else if (!effectiveInitialBudget && !buyerPrivateCeiling) {
           const gkPublicAnchor = sellerPolicy.reserveFloor
             ? Object.freeze({
@@ -2099,7 +2115,7 @@ export class A2ANegotiationService {
             )
           : null;
         const deliveryWeeks = agreed?.delivery_days
-          ? Math.max(1, Math.round(agreed.delivery_days / 7))
+          ? agreed.delivery_days / 7
           : 4;
         const scopeText =
           agreed && agreed.scope_items.length > 0

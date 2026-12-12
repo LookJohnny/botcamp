@@ -1,0 +1,14 @@
+# Included as Dockerfile at the root of a fresh portable archive.
+FROM node:24-alpine
+WORKDIR /app
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=4020 BOTCAMP_DISABLE_DEMO_SEED=true \
+    BOTCAMP_PLATFORM_DB_PATH=/app/.botcamp-data/platform.sqlite
+COPY package.json ./
+COPY node_modules ./node_modules
+COPY packages ./packages
+COPY services ./services
+COPY apps ./apps
+RUN mkdir -p .botcamp-data && chown node:node .botcamp-data
+USER node
+EXPOSE 4020
+CMD ["node", "services/api/dist/cli.js"]

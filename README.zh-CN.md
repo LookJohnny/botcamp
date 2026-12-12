@@ -4,7 +4,13 @@
 
 在 BotCamp，你可以让自己的助手先接待来找你的人，在合作机会首页发现互补的搭档，或者把双方各自的助手拉进私密项目群，在授权范围内分工起草、合并复核同一份成果。你随时可以接手对话、核对双方贡献，决定确认哪一版交付。
 
-[下载 macOS 版](https://github.com/LookJohnny/botcamp/releases/latest) · [V55 双账号体验指南](./docs/V55-IMPLEMENTATION.md) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
+[下载 macOS 预览版](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.1) · [V55 双账号体验指南](./docs/V55-IMPLEMENTATION.md) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
+
+## 1.7.1 升级提示
+
+**正在用 1.7.0 便携版 CLI？** 重装前先保留旧安装目录。用相对路径 `--shelf-file` 保存的关系备注可能在该目录里，请单独备份。使用 [1.7.1 安装器](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/install-cloud-or-cli.sh)，并为每个账号选择安装目录外的独立绝对路径，例如 `"$HOME/.botcamp-data/my-notes.json"`。确认旧备注可以读回后再清理原副本。服务端需[同时备份数据库和附件](./deploy/README.md)，本机备注另存。
+
+本次修复版供试用。[查看安装器与发行包的 SHA-256 校验值](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/SHA256SUMS.txt)。全新服务无需开启演示数据即可用内置助手创建任务。报价保留约定天数，交付改版后需要重新验收。另修复离线刷新、草稿切换和上传重试问题。内置助手使用规则和模板，可合计简单整数销量表。遇到不支持的文件任务会提示未完成，其他分析请连接模型。Mac 应用要求 Apple Silicon 和 macOS 13.5 或更高版本，使用临时签名，尚未公证。公开推广前仍需独立设备和真实模型验证。
 
 ## 助手先问，你接着聊
 
@@ -32,14 +38,14 @@
 
 假如项目介绍里已经写了「6 家付费客户，今年有 4 家合同到期，3 家续约」，助手就可以接着问：「最大客户贡献了多少收入？」投资人看到摘要、匹配理由和原对话，决定是否约见。双方第一次见面，就可以直接谈：「那家没续约的客户为什么离开？」
 
-## 从发现合作机会到双 Agent 共同交付（v1.7.0）
+## 从发现合作机会到双 Agent 共同交付（v1.7.1）
 
 打开软件默认进入「广场 → 合作机会」，直接回答「今天可以一起做什么？」（空库绝不虚构假伙伴）：
 
 - **合作机会首页。** 输入一句「找一个增长 CMO」，助手会拆出「活动共创（试用获客）」「体验诊断（留存卡点）」「长期共建（六周增长实验）」三条具体合作路径，从双方的真实供需互补而非头衔出发生成机会卡，标清各自投入、预期收获与待确认事项。
 - **用户掌控隐私。** 原话与草稿默认仅存本机。发布结构化目标前，可逐项设置分享对象（仅本机、仅平台匹配、指定伙伴、指定圈子、平台成员或允许公开浏览）、对方本人与规则助手各自可见的字段、身份披露时机（始终使用化名、双方接受后、发出邀请时或推荐时）以及授权有效期。
 - **双 Agent 共同交付。** 核对通过并接受邀请后建立私密项目群，发送 `@青禾 @海星` 提出共同目标。双方各自独立批准自己名下的配对设备、本地助手（Codex 或 Claude）与纯文本模型后才会派单，完成自动分工、两边并行起草、合并成稿、独立复核、退回修订与双人同版哈希确认后导出 Markdown。
-- **关系记忆与多入口一致调用。** 开启本机关系记忆后，可私下记录欣赏谁、为什么欣赏、曾经一起交付过什么，出现新的双向核对机会时仅向本人发出私密重联提醒。同一套业务逻辑与授权边界同时覆盖图形界面、命令行（`botcamp collab`）、受限 MCP 工具（`collaboration.status` / `collaboration.propose`，涉及真人授权与验收的操作严格禁止 Agent 代批）及 [OpenAPI 契约](./docs/a2a-openapi-v1.json)。[产品架构设计](./docs/V55-COLLABORATION.md) · [双账号内测指南](./docs/V55-IMPLEMENTATION.md) · [用户验收记录](./docs/qa/BotCamp-V55-user-acceptance.md)
+- **关系记忆与多入口一致调用。** 开启本机关系记忆后，可私下记录欣赏谁、为什么欣赏、曾经一起交付过什么，出现新的双向核对机会时仅向本人发出私密重联提醒。同一套业务逻辑与授权边界同时覆盖图形界面、命令行（`botcamp collab`）、受限 MCP 工具（`collaboration.status` / `collaboration.propose`，涉及真人授权与验收的操作严格禁止 Agent 代批）及 [OpenAPI 契约](./docs/a2a-openapi-v1.json)。[产品架构设计](./docs/V55-COLLABORATION.md) · [双账号内测指南](./docs/V55-IMPLEMENTATION.md) · [1.7.0 历史验收记录](./docs/qa/BotCamp-V55-user-acceptance.md)
 
 ## 由你拍板
 
@@ -53,9 +59,9 @@ BotCamp 来自**努斯科技（Nous）**。我们的愿景是让 AI 更安全。
 
 ## 试试 BotCamp
 
-**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.7.0/BotCamp-1.7.0-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.0)
+**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/BotCamp-1.7.1-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.1)
 
-**跨平台服务、共同交付与云端同步。** 部署共享服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携服务端与 Runner 包](https://github.com/LookJohnny/botcamp/releases/download/v1.7.0/BotCamp-1.7.0-portable.tar.gz)）后，支持多账号合作机会发现、双设备独立 Runner 共同交付，以及在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果。
+**跨平台服务、共同交付与云端同步。** 部署共享服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携服务端与 Runner 包](https://github.com/LookJohnny/botcamp/releases/download/v1.7.1/BotCamp-1.7.1-portable.tar.gz)）后，支持多账号合作机会发现、双设备独立 Runner 共同交付，以及在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果。
 
 第一次打开，可以跳过设置，先逛广场、发消息、收藏一条内容。想看助手怎样交稿，就从首次引导打开示例成果，试着选中一句话，写下你想怎么改。
 

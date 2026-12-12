@@ -198,6 +198,18 @@ function shelfChange(input: Record<string, unknown>, projects: V55Home["projects
   invalidCli("Invalid shelf change. See collab --help.");
 }
 
+// Portable 1.7.0 used the release directory as the working directory.
+// Prefer the caller's path. Only an existing, contained legacy file may
+// fall back to the bundle, where it still needs the normal scope check.
+function collaborationPath(file: string): string {
+  const root = process.env["BOTCAMP_PORTABLE_HOME"];
+  if (!root || path.isAbsolute(file) || fs.existsSync(file)) return file;
+  const legacy = path.resolve(root, file);
+  if (!legacy.startsWith(root + path.sep) || !fs.existsSync(legacy)) return file;
+  const real = fs.realpathSync(legacy);
+  return real.startsWith(root + path.sep) && fs.statSync(real).isFile() ? real : file;
+}
+
 function localShelf(file: string, scope: string, change?: ShelfChange): PrivateShelf {
   let current = emptyShelf();
   if (fs.existsSync(file)) {
@@ -231,11 +243,11 @@ async function collabCommand(args: readonly string[]) {
     usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL>) --token <human session> [--json <object>]",
     actions: ["home", ...collabActions, "shelf"],
     input: "Use the V55Action fields for the chosen command. home accepts cursor or projectId. BOTCAMP_SESSION_TOKEN can replace --token.",
-    shelf: "Use --shelf-file <private JSON file> per account. Omit --json to read, or supply a ShelfChange. history uses your visible projects.",
+    shelf: "Use one private JSON file per account outside the installation. Relative paths use the calling directory, then an existing legacy file. Omit --json to read, or supply a ShelfChange. history uses your visible projects.",
     examples: [
       'collab home --db-path platform.sqlite',
       'collab message --api-url http://127.0.0.1:4020 --json \'{"projectId":"…","text":"@青禾 @海星 请写活动手册"}\'',
-      'collab shelf --db-path platform.sqlite --shelf-file notes.json --json \'{"kind":"enable","value":true}\'',
+      'collab shelf --db-path "$HOME/.botcamp-data/platform.sqlite" --shelf-file "$HOME/.botcamp-data/my-notes.json" --json \'{"kind":"enable","value":true}\'',
     ],
   };
   const [action, ...flags] = args;
@@ -286,7 +298,7 @@ async function collabCommand(args: readonly string[]) {
     return result;
   }
 
-  const local = dbPath ? new PlatformStore({ dbPath: fs.realpathSync(dbPath), autoSeed: false }) : null;
+  const local = dbPath ? new PlatformStore({ dbPath: fs.realpathSync(collaborationPath(dbPath)), autoSeed: false }) : null;
   try {
     // No dev impersonation or caller-provided actor IDs on either path.
     const actor = local ? local.resolveActorBySessionToken(token)
@@ -309,7 +321,7 @@ async function collabCommand(args: readonly string[]) {
     if (file && actor) {
       const scope = shelfScope(local?.dbPath ?? String(apiUrl), actor.actor_id);
       const projects = input.kind === "history" ? (await home()).projects : [];
-      return localShelf(file, scope, values.json === undefined ? undefined : shelfChange(input, projects));
+      return localShelf(collaborationPath(file), scope, values.json === undefined ? undefined : shelfChange(input, projects));
     }
     const result = await home();
     if (action === "home" && input.projectId !== undefined) {

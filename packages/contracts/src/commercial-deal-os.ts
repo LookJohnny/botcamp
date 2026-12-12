@@ -88,6 +88,16 @@ export interface HostCapabilityFingerprint {
   readonly updated_at: string;
 }
 
+/** Keep the existing wire field delivery_weeks, quantized to days, including
+ * on round trips through SQLite, a recompiled quote and a signed milestone. */
+export function commercialDeliveryWeeks(weeks: number): number {
+  return Math.max(1, Math.min(728, Math.round(weeks * 7))) / 7;
+}
+
+export function formatCommercialDuration(weeks: number): string {
+  return Number.isInteger(weeks) ? `${String(weeks)} 周` : `${String(Math.round(weeks * 7))} 天`;
+}
+
 export interface CommercialProposalTierOption {
   readonly tier_id: string;
   readonly name: string;
@@ -218,6 +228,8 @@ export interface CommercialDealMilestoneView {
   readonly currency: string;
   readonly planned_week_range: string;
   readonly preview_note_md: string;
+  /** Digest of the stage content seen by the signer. Absent on pre-1.7.1 servers. */
+  readonly preview_sha256?: string;
   readonly delivery_status: DealMilestoneDeliveryStatus;
   readonly payment_status: DealMilestonePaymentStatus;
   readonly payment_channel: DealMilestonePaymentChannel | null;
@@ -238,6 +250,7 @@ export interface UpdateOwnerDealMilestoneInput {
 
 export interface SubmitPublicDealMilestoneActionInput {
   readonly action: "accept_stage_delivery" | "submit_payment_proof";
+  readonly expected_preview_sha256?: string;
   readonly actor_name?: string;
   readonly payment_channel?: DealMilestonePaymentChannel;
   readonly payment_reference?: string;

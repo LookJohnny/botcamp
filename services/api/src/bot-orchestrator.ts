@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { builtinDocument, reviseBuiltinDocument, unsupportedDocument } from "./builtin-document.js";
 import {
   redactSensitiveDiagnostics,
   type ConnectionInspection,
@@ -5100,6 +5101,46 @@ export class BotOrchestrator {
     });
   }
 
+  private rejectBuiltinDocument(task: WorkspaceTaskView, error: string): void {
+    const failed = this.store.failWorkspaceTask(task.task_id, error);
+    if (failed.status !== "failed") return;
+    const bot = failed.assigned_bot;
+    const targetActorIds = this.store.getTaskEventTargetActorIds(failed);
+    this.events.publish({
+      type: "workspace.task.updated", actorHandle: bot.handle, targetActorIds,
+      payload: Object.freeze({ action: "failed", task: failed }),
+    });
+    if (!failed.thread_id) return;
+    const created = this.store.createBotPlaceholderMessage({
+      threadId: failed.thread_id, botActorId: bot.actor_id, body: error,
+      taskId: failed.task_id, streamingState: "final", messageKind: "text",
+    });
+    this.events.publish({
+      type: "im.message.created", actorHandle: bot.handle, senderActorId: bot.actor_id,
+      targetActorIds: created.memberActorIds,
+      payload: Object.freeze({ thread_id: failed.thread_id, message: created.message }),
+    });
+  }
+
+  private solveBuiltinDocument(goal: string, message: PlatformMessageView) {
+    const uploads = message.attachments.filter(a => a.upload_id);
+    if (uploads.length > 8) return unsupportedDocument;
+    const inputs: Buffer[] = [];
+    let bytes = 0;
+    for (const upload of uploads) {
+      if (!upload.upload_id) return unsupportedDocument;
+      try {
+        const file = this.store.getUploadRawForActor(upload.upload_id, message.sender.actor_id);
+        bytes += file.data.length;
+        if (bytes > 4 * 1024 * 1024 || file.upload.thread_id !== message.thread_id) return unsupportedDocument;
+        inputs.push(file.data);
+      } catch {
+        return unsupportedDocument;
+      }
+    }
+    return builtinDocument(goal, inputs);
+  }
+
   reviseWorkspaceTask(params: {
     readonly task: WorkspaceTaskView;
     readonly prevRevision: number;
@@ -5214,7 +5255,9 @@ export class BotOrchestrator {
       }
 
       // Deterministic targeted in-place revision (`builtin` & offline fallback)
-      const revisedArtifacts = applyCleanArtifactsRevision({
+      const specific = reviseBuiltinDocument(task.goal, prevArtifacts[0], feedback);
+      if (specific && "error" in specific) return this.rejectBuiltinDocument(task, specific.error);
+      const revisedArtifacts = specific ? [specific] : applyCleanArtifactsRevision({
         prevArtifacts: prevArtifacts.map((a) => ({
           filename: a.filename,
           language: a.language,
@@ -5283,7 +5326,7 @@ export class BotOrchestrator {
 
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: task.task_id,
-        summary:
+        summary: specific ? specific.summary :
           effectiveAnnotations.length > 0
             ? `已完成 v${String(task.revision)} 局部精确修订（共 ${String(effectiveAnnotations.length)} 处锚点更新）`
             : `已按修订意见更新至 v${String(task.revision)}：${feedback.slice(0, 120)}`,
@@ -6809,10 +6852,16 @@ export class BotOrchestrator {
       thread.screening_session.status !== "handed_off" &&
       thread.screening_session.status !== "declined"
     ) {
+      // The triggering user's thread view deliberately omits host-only rules.
+      // Evaluate against the session snapshot, keeping participant views redacted.
+      const screening = this.store.getScreeningSessionByIdInternal(
+        thread.screening_session.session_id,
+      );
+      if (!screening) return;
       await this.executeScreeningTurn({
         bot,
         thread,
-        session: thread.screening_session,
+        session: screening,
         triggerMessage,
       });
       return;
@@ -7013,7 +7062,10 @@ export class BotOrchestrator {
         c.cmd.toLowerCase() === "/task" || c.cmd.toLowerCase() === "/draft",
     );
     if (linkedRevision) {
-      const revisedArtifacts = applyCleanArtifactsRevision({
+      const specific = reviseBuiltinDocument(linkedRevision.task.goal, linkedRevision.prevArtifacts[0],
+        linkedRevision.effectiveFeedback);
+      if (specific && "error" in specific) return this.rejectBuiltinDocument(linkedRevision.task, specific.error);
+      const revisedArtifacts = specific ? [specific] : applyCleanArtifactsRevision({
         prevArtifacts: linkedRevision.prevArtifacts.map((a) => ({
           filename: a.filename,
           language: a.language,
@@ -7089,6 +7141,15 @@ export class BotOrchestrator {
       bot.handle === "data_helper" ||
       (bot.bot_template_id === null && triggerMessage.attachments.length > 0);
 
+    if (collabExecutionMode === "compare_two" && triggerMessage.attachments.some(a => a.upload_id)) {
+      const task = precreatedTask ?? this.store.createWorkspaceTask({
+        threadId: thread.thread_id, messageId: triggerMessage.message_id,
+        title: "双方案附件分析", goal: triggerMessage.body,
+        requestedByActorId: triggerMessage.sender.actor_id, assignedBotActorId: bot.actor_id,
+        permissionProfile: "read_only_probe", status: "running", collabExecutionMode,
+      });
+      return this.rejectBuiltinDocument(task, unsupportedDocument.error);
+    }
     if (collabExecutionMode === "compare_two") {
       const cleanGoal =
         (
@@ -7311,18 +7372,20 @@ export class BotOrchestrator {
             pendingConfirmations: initialPendingConfirmations,
           });
       const exactLiteralSingle = extractExactLiteralOutputRequest(cleanGoal);
-      const deliverable = buildDomainResponsiveBuiltinDeliverable({
+      const specific = this.solveBuiltinDocument(cleanGoal, triggerMessage);
+      if (specific && "error" in specific) return this.rejectBuiltinDocument(wsTask, specific.error);
+      const deliverable = specific ?? buildDomainResponsiveBuiltinDeliverable({
         title: taskTitle,
         goal: cleanGoal,
         botDisplayName: bot.display_name,
       });
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: wsTask.task_id,
-        summary: isSplitRoles
+        summary: specific ? specific.summary : isSplitRoles
           ? reviewerIsUnavailable
             ? `已完成《${deliverable.filename}》主责初稿，但交叉审校未执行（${reviewerSelection?.unavailableReason ?? "副手未就绪"}）。`
             : `已完成《${deliverable.filename}》分工起草与内置结构核对。`
-          : `已完成《${deliverable.filename}》初稿，支持划词或点选局部修改。`,
+          : `内置助手已生成《${deliverable.filename}》规则初稿，请核对内容后再采用。`,
         collabExecutionMode: isSplitRoles ? "split_roles" : "single",
         checkedItems: initialCheckedItems,
         pendingConfirmations: initialPendingConfirmations,

@@ -20,6 +20,8 @@ import { extractFts5Tokens, tokenizeForFts5 } from "@botcamp/content";
 import {
   API_ERROR_CODES,
   BotCampApiError,
+  commercialDeliveryWeeks,
+  formatCommercialDuration,
   isOarRuntimeFamily,
   type OarRuntimeFamily,
   type V55Provider,
@@ -5895,6 +5897,10 @@ export class PlatformStore {
       this.ensureV15CleanShowcase();
       this.ensureV20EditorialShowcase();
       this.ensureDistributionCirclesShowcase();
+    } else {
+      this.runInTransaction(() => {
+        this.ensureWorkspaceAssistants(new Date().toISOString(), false);
+      });
     }
 
     // Always backfill missing enrichments and actor FTS rows (safe when autoSeed=false too)
@@ -7437,6 +7443,14 @@ export class PlatformStore {
         last_message_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_im_threads_last_msg ON im_threads(last_message_at DESC);
+
+      CREATE TABLE IF NOT EXISTS im_group_creation_requests (
+        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        thread_id TEXT NOT NULL UNIQUE REFERENCES im_threads(thread_id) ON DELETE CASCADE,
+        PRIMARY KEY (actor_id, client_id)
+      );
 
       CREATE TABLE IF NOT EXISTS im_members (
         thread_id TEXT NOT NULL REFERENCES im_threads(thread_id) ON DELETE CASCADE,
@@ -12385,6 +12399,7 @@ export class PlatformStore {
 
   createGroupThread(params: {
     readonly creatorActorId: string;
+    readonly clientThreadId?: string;
     readonly title: string;
     readonly description?: string;
     readonly memberHandles?: readonly string[];
@@ -12397,8 +12412,15 @@ export class PlatformStore {
     readonly created: true;
     readonly systemMessage: PlatformMessageView;
     readonly memberActorIds: readonly string[];
+  } | {
+    readonly created: false;
+    readonly thread: PlatformThreadSummary;
   } {
     const creator = this.requireActorRowById(params.creatorActorId);
+    const clientId = params.clientThreadId;
+    if (clientId !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/u.test(clientId)) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "Invalid client_thread_id.");
+    }
     const title = params.title.trim();
     if (title.length === 0 || title.length > 80) {
       throw new BotCampApiError(
@@ -12416,6 +12438,13 @@ export class PlatformStore {
     const seenIds = new Set<string>([creator.actor_id]);
     for (const rawHandle of params.memberHandles ?? []) {
       const target = this.requireActorRowByHandle(rawHandle);
+      // Do not silently substitute a pre-existing namesake for a task assistant
+      // when upgrading a server that did not preinstall the two shared bots.
+      if ((target.handle === "doc_helper" && target.actor_id !== "act_bot_doc_writer") ||
+          (target.handle === "data_helper" && target.actor_id !== "act_bot_data_analyst")) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 409,
+          "内置助手名称已被占用，请联系管理员处理后重试。");
+      }
       if (!seenIds.has(target.actor_id)) {
         this.assertNotBlockedEitherDirection(creator.actor_id, target.actor_id);
         seenIds.add(target.actor_id);
@@ -12440,6 +12469,24 @@ export class PlatformStore {
       (normalizedSourceDir ? basenameOfProjectDir(normalizedSourceDir) : null);
 
     return this.runInTransaction(() => {
+      // Store the request reference atomically with the group. A retry after
+      // a lost response must recheck membership and must not resend events.
+      const fingerprint = clientId ? createHash("sha256").update(JSON.stringify([
+        title, description, hue, emoji, workspaceLabel, normalizedSourceDir,
+        memberRows.map(m => m.actor_id).sort(),
+      ])).digest("hex") : null;
+      if (clientId) {
+        const prior = this.db.prepare(
+          "SELECT thread_id, fingerprint FROM im_group_creation_requests WHERE actor_id = ? AND client_id = ?",
+        ).get(creator.actor_id, clientId) as { thread_id: string; fingerprint: string } | undefined;
+        if (prior) {
+          if (prior.fingerprint !== fingerprint) {
+            throw new BcLedgerError(BC_LEDGER_ERROR_CODES.IDEMPOTENCY_CONFLICT, 409,
+              "The group request has already been used with different parameters.");
+          }
+          return { created: false as const, thread: this.getThreadSummaryForActor(prior.thread_id, creator.actor_id) };
+        }
+      }
       this.db
         .prepare(
           `INSERT INTO im_threads (
@@ -12476,6 +12523,11 @@ export class PlatformStore {
         );
       }
 
+      if (clientId && fingerprint) {
+        this.db.prepare(
+          "INSERT INTO im_group_creation_requests (actor_id, client_id, fingerprint, thread_id) VALUES (?, ?, ?, ?)",
+        ).run(creator.actor_id, clientId, fingerprint, threadId);
+      }
       const inviteList = memberRows.map((m) => `@${m.handle}`).join("、");
       const systemBody =
         memberRows.length > 0
@@ -18019,6 +18071,15 @@ export class PlatformStore {
           ? deriveEditorialTitle(nextBody)
           : existing.title;
 
+    // The editor copies the first 400 characters into goal when publishing.
+    // Keep independently authored criteria and existing session snapshots intact.
+    const oldGoal = existing.screening_goal ?? "";
+    const nextGoal = oldGoal && oldGoal === existing.body.slice(0, 400).trim()
+      ? nextBody.slice(0, 400).trim()
+      : oldGoal && oldGoal === existing.title
+        ? nextTitle.slice(0, 600)
+        : oldGoal;
+
     const existingTags = safeJsonParse<string[]>(existing.tags_json, []);
     let prevExplicitTags: readonly string[];
     if (
@@ -18111,12 +18172,13 @@ export class PlatformStore {
       this.db
         .prepare(
           `UPDATE social_posts
-           SET title = ?, body = ?, tags_json = ?, explicit_tags_json = ?, edited_at = ?, updated_at = ?
+           SET title = ?, body = ?, screening_goal = ?, tags_json = ?, explicit_tags_json = ?, edited_at = ?, updated_at = ?
            WHERE post_id = ?`,
         )
         .run(
           nextTitle,
           nextBody,
+          nextGoal,
           JSON.stringify(nextTags),
           JSON.stringify(nextExplicitTags),
           nowIso,
@@ -32879,6 +32941,75 @@ export class PlatformStore {
 
   // ─── Clean Workspace Bootstrap (default live workspace: zero fake use cases) ───
 
+  // Shared task assistants are a product feature even on a server with demo
+  // data disabled. Server onboarding initializes the guide independently.
+  private ensureWorkspaceAssistants(nowIso: string, includeGuide: boolean): void {
+    const insertCleanBot = this.db.prepare(
+      `INSERT OR IGNORE INTO platform_actors (
+         actor_id, handle, display_name, kind, avatar_hue, avatar_emoji,
+         bio, role_title, password_hash, is_demo_account, owner_actor_id,
+         bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
+         cloud_model, system_prompt, default_permission_profile,
+         slash_commands_json, online_state, created_at, updated_at
+       ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, NULL, 'builtin', NULL, ?, NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
+    );
+
+    insertCleanBot.run(
+      "act_bot_doc_writer",
+      "doc_helper",
+      "文档助手",
+      206,
+      "📝",
+      "协助整理资料、起草文稿与提炼要点。",
+      "文档与写作助手",
+      null,
+      "你是文档助手，协助用户整理资料、起草文稿、润色表达并提炼清晰要点。",
+      JSON.stringify([
+        { cmd: "/draft", desc: "起草或整理文稿" },
+        { cmd: "/summarize", desc: "提炼核心要点" },
+      ]),
+      nowIso,
+      nowIso,
+    );
+
+    insertCleanBot.run(
+      "act_bot_data_analyst",
+      "data_helper",
+      "分析助手",
+      162,
+      "📊",
+      "协助梳理表格、对比方案与归纳结论。",
+      "分析与对比助手",
+      null,
+      "你是分析助手，协助用户分析数据表格、对比多套方案并输出结构化结论。",
+      JSON.stringify([
+        { cmd: "/analyze", desc: "分析数据或对比方案" },
+        { cmd: "/review", desc: "复核细节与完整性" },
+      ]),
+      nowIso,
+      nowIso,
+    );
+
+    if (!includeGuide) return;
+    insertCleanBot.run(
+      "act_bot_guide",
+      "guide",
+      "接待助手",
+      168,
+      "🧭",
+      "协助接待来访咨询、了解需求与解答常见问题。",
+      "接待与咨询助手",
+      "builtin-guide",
+      "你是接待助手，礼貌清晰地接待来访咨询、了解对方需求并协助整理要点。",
+      JSON.stringify([
+        { cmd: "/help", desc: "查看常用协助能力" },
+        { cmd: "/status", desc: "查看当前助手状态" },
+      ]),
+      nowIso,
+      nowIso,
+    );
+  }
+
   /**
    * Minimal clean workspace bootstrap for local live launches (`cleanWorkspaceBootstrap: true`):
    * - Ensures ONLY 1 clean default human owner (`act_alice` / `@alice`, display_name `"Me"`,
@@ -32922,69 +33053,7 @@ export class PlatformStore {
       this.ensureSavedMessagesThread(ownerRow.actor_id);
 
       // 3. Three clean general-purpose built-in shared assistants (owner_actor_id = NULL, 0 fake threads/tasks)
-      const insertCleanBot = this.db.prepare(
-        `INSERT OR IGNORE INTO platform_actors (
-           actor_id, handle, display_name, kind, avatar_hue, avatar_emoji,
-           bio, role_title, password_hash, is_demo_account, owner_actor_id,
-           bot_engine, oar_runtime_family, connector_id, cloud_provider_id,
-           cloud_model, system_prompt, default_permission_profile,
-           slash_commands_json, online_state, created_at, updated_at
-         ) VALUES (?, ?, ?, 'bot', ?, ?, ?, ?, NULL, 0, NULL, 'builtin', NULL, ?, NULL, NULL, ?, 'read_only_probe', ?, 'online', ?, ?)`,
-      );
-
-      insertCleanBot.run(
-        "act_bot_doc_writer",
-        "doc_helper",
-        "文档助手",
-        206,
-        "📝",
-        "协助整理资料、起草文稿与提炼要点。",
-        "文档与写作助手",
-        null,
-        "你是文档助手，协助用户整理资料、起草文稿、润色表达并提炼清晰要点。",
-        JSON.stringify([
-          { cmd: "/draft", desc: "起草或整理文稿" },
-          { cmd: "/summarize", desc: "提炼核心要点" },
-        ]),
-        nowIso,
-        nowIso,
-      );
-
-      insertCleanBot.run(
-        "act_bot_data_analyst",
-        "data_helper",
-        "分析助手",
-        162,
-        "📊",
-        "协助梳理表格、对比方案与归纳结论。",
-        "分析与对比助手",
-        null,
-        "你是分析助手，协助用户分析数据表格、对比多套方案并输出结构化结论。",
-        JSON.stringify([
-          { cmd: "/analyze", desc: "分析数据或对比方案" },
-          { cmd: "/review", desc: "复核细节与完整性" },
-        ]),
-        nowIso,
-        nowIso,
-      );
-
-      insertCleanBot.run(
-        "act_bot_guide",
-        "guide",
-        "接待助手",
-        168,
-        "🧭",
-        "协助接待来访咨询、了解需求与解答常见问题。",
-        "接待与咨询助手",
-        "builtin-guide",
-        "你是接待助手，礼貌清晰地接待来访咨询、了解对方需求并协助整理要点。",
-        JSON.stringify([
-          { cmd: "/help", desc: "查看常用协助能力" },
-          { cmd: "/status", desc: "查看当前助手状态" },
-        ]),
-        nowIso,
-        nowIso,
-      );
+      this.ensureWorkspaceAssistants(nowIso, true);
 
       // Migrate pre-existing clean-workspace system bots that were previously attributed to `act_alice`
       this.db.exec(`
@@ -42921,10 +42990,11 @@ export class PlatformStore {
     totalWeeks: number,
     stageCount: number,
   ): readonly string[] {
-    const W = Math.max(1, Math.round(totalWeeks));
+    const unit = Number.isInteger(totalWeeks) ? "周" : "天";
+    const W = Math.max(1, Math.round(unit === "周" ? totalWeeks : totalWeeks * 7));
     const K = Math.max(1, stageCount);
     if (K === 1) {
-      return Object.freeze([W === 1 ? "第 1 周" : `第 1–${String(W)} 周`]);
+      return Object.freeze([W === 1 ? `第 1 ${unit}` : `第 1–${String(W)} ${unit}`]);
     }
     const ranges: string[] = [];
     let cursor = 1;
@@ -42933,8 +43003,8 @@ export class PlatformStore {
         const start = Math.min(cursor, W);
         ranges.push(
           start === W
-            ? `第 ${String(W)} 周`
-            : `第 ${String(start)}–${String(W)} 周`,
+            ? `第 ${String(W)} ${unit}`
+            : `第 ${String(start)}–${String(W)} ${unit}`,
         );
       } else {
         const remainingStages = K - i;
@@ -42946,8 +43016,8 @@ export class PlatformStore {
         const end = Math.min(W, cursor + span - 1);
         ranges.push(
           cursor === end
-            ? `第 ${String(cursor)} 周`
-            : `第 ${String(cursor)}–${String(end)} 周`,
+            ? `第 ${String(cursor)} ${unit}`
+            : `第 ${String(cursor)}–${String(end)} ${unit}`,
         );
         cursor = Math.min(W, end + 1);
       }
@@ -43532,7 +43602,7 @@ export class PlatformStore {
             quoted_total_minor: t.quoted_total_minor,
             delivery_weeks:
               typeof t.delivery_weeks === "number" && Number.isFinite(t.delivery_weeks)
-                ? Math.max(1, Math.min(104, Math.round(t.delivery_weeks)))
+                ? commercialDeliveryWeeks(t.delivery_weeks)
                 : params.deliveryWeeks,
             payment_splits_pct: Object.freeze(splits),
             max_free_revisions:
@@ -44131,10 +44201,7 @@ export class PlatformStore {
       params.deliveryWeeksOverride !== undefined &&
       Number.isFinite(params.deliveryWeeksOverride)
     ) {
-      deliveryWeeks = Math.min(
-        104,
-        Math.max(1, Math.round(params.deliveryWeeksOverride)),
-      );
+      deliveryWeeks = commercialDeliveryWeeks(params.deliveryWeeksOverride);
       latestParametricClauseByCategory.delete("delivery_duration");
     }
 
@@ -44380,7 +44447,7 @@ export class PlatformStore {
         {
           topic: "目标排期与关键里程碑窗口",
           critKey: "timeline" as const,
-          fallbackGap: `建议按 ${String(deliveryWeeks)} 周标准周期锁定关键节点`,
+          fallbackGap: `建议按 ${formatCommercialDuration(deliveryWeeks)}标准周期锁定关键节点`,
         },
       ].map((item) => {
         const crit = params.scorecard.criteria.find(
@@ -44420,7 +44487,7 @@ export class PlatformStore {
             ].join("\n");
 
       pendingConfirmations.push(...gapItems.slice(0, 4));
-      firstMilestoneSummary = `尽调核验备忘录 ${revTag} · 建议排期 ${String(deliveryWeeks)} 周`;
+      firstMilestoneSummary = `尽调核验备忘录 ${revTag} · 建议排期 ${formatCommercialDuration(deliveryWeeks)}`;
       kickoffNextStepNote = `备忘录确认后，请与 ${params.host.display_name} 对齐待补证事项并转入正式合作报价单签署。`;
 
       markdown = [
@@ -44429,7 +44496,7 @@ export class PlatformStore {
         `> **合作对象**：${params.clientName}  `,
         `> **出具主理方**：${params.host.display_name}（@${params.host.handle}）  `,
         `> **联络方式**：${params.contactLine}  `,
-        `> **参考预算 / 核定口径**：${totalAmountDisplay} · **建议排期**：共 ${String(deliveryWeeks)} 周`,
+        `> **参考预算 / 核定口径**：${totalAmountDisplay} · **建议排期**：共 ${formatCommercialDuration(deliveryWeeks)}`,
         "",
         "---",
         "",
@@ -44467,7 +44534,7 @@ export class PlatformStore {
         "",
         "### 建议推进路径",
         `1. 双方就上述第 三 节待补证缺口完成书面或会议对齐；`,
-        `2. 锁定精确工作量边界与 ${String(deliveryWeeks)} 周执行排期；`,
+        `2. 锁定精确工作量边界与 ${formatCommercialDuration(deliveryWeeks)}执行排期；`,
         `3. 出具正式《客户合作方案与报价核定单》并完成在线防篡改签批锁单。`,
         "",
       ].join("\n");
@@ -44566,12 +44633,12 @@ export class PlatformStore {
           ? `${String(firstPct)}%（${this.formatMinorCurrencyAmount(firstMinor, quotedCurrency)}）`
           : `${String(firstPct)}%`;
 
-      firstMilestoneSummary = `首期启动款 ${firstAmtInline} · 总工期 ${String(deliveryWeeks)} 周`;
-      kickoffNextStepNote = `签批锁定后，请按 M1 节点支付首期款 ${firstAmtInline}，${params.host.display_name} 将立即为您锁定 ${String(deliveryWeeks)} 周交付档期并启动项目。`;
+      firstMilestoneSummary = `首期启动款 ${firstAmtInline} · 总工期 ${formatCommercialDuration(deliveryWeeks)}`;
+      kickoffNextStepNote = `签批锁定后，请按 M1 节点支付首期款 ${firstAmtInline}，${params.host.display_name} 将立即为您锁定 ${formatCommercialDuration(deliveryWeeks)}交付档期并启动项目。`;
 
       // Unified Section 三 clauses (polite B2B partnership language — ZERO confrontational "业务红线" heading!)
       const compiledCoreClauses: string[] = [
-        `- **[付款与排期生效]** 本单按 **${paymentSplitsPct.map((p) => `${String(p)}%`).join(" / ")}** 分阶段结算${quotedTotalMinor !== null ? `（合同核定总价 ${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）` : ""}；收到首期 **${firstAmtInline}** 启动首付款后正式锁定 **${String(deliveryWeeks)} 周**交付排期。`,
+        `- **[付款与排期生效]** 本单按 **${paymentSplitsPct.map((p) => `${String(p)}%`).join(" / ")}** 分阶段结算${quotedTotalMinor !== null ? `（合同核定总价 ${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）` : ""}；收到首期 **${firstAmtInline}** 启动首付款后正式锁定 **${formatCommercialDuration(deliveryWeeks)}**交付排期。`,
         `- **[修订轮次与范围变更边界]** 项目周期内${revisionNoteZh}；超出本单锁定范围的新增${vocab.clauseScopeNounZh}或额外轮次大改，均通过独立《范围变更增补单（Change Order Δ）》另行核算工期与费用，不影响已锁主合同效力。`,
         `- **[成果移交与质保约定]** ${handoverPolicy === "after_100pct_payment" ? `正式${vocab.handoverAssetNounZh}须在收到 **100% 合同全款**后解锁移交` : `终验确认通过后移交正式${vocab.handoverAssetNounZh}`}；终验交付后提供 **${String(warrantyDays)} 天**质保支持。`,
         `- **[税务与第三方费用说明]** ${taxPolicyLabel}。`,
@@ -44597,7 +44664,7 @@ export class PlatformStore {
         `确认 M1 启动首付款（${firstAmtInline}）付款安排与开票主体信息`,
       );
       pendingConfirmations.push(
-        `确认 ${String(deliveryWeeks)} 周交付排期起点及双方唯一验收签字代表`,
+        `确认 ${formatCommercialDuration(deliveryWeeks)}交付排期起点及双方唯一验收签字代表`,
       );
 
       const archSectionLines: string[] = sanitizedDomainIr
@@ -44644,7 +44711,7 @@ export class PlatformStore {
                   : t.badge_label
                     ? `（${t.badge_label}）`
                     : "";
-                return `| **${t.name}**${badge} | ${t.summary.replace(/\|/g, "｜")} | **${this.formatMinorCurrencyAmount(t.quoted_total_minor, quotedCurrency)}** | ${String(t.delivery_weeks)} 周 | ${t.payment_splits_pct.map((p) => `${String(p)}%`).join("/")} | ${String(t.max_free_revisions)} 轮 / ${String(t.warranty_days)} 天 |`;
+                return `| **${t.name}**${badge} | ${t.summary.replace(/\|/g, "｜")} | **${this.formatMinorCurrencyAmount(t.quoted_total_minor, quotedCurrency)}** | ${formatCommercialDuration(t.delivery_weeks)} | ${t.payment_splits_pct.map((p) => `${String(p)}%`).join("/")} | ${String(t.max_free_revisions)} 轮 / ${String(t.warranty_days)} 天 |`;
               }),
             ]
           : [];
@@ -44675,7 +44742,7 @@ export class PlatformStore {
         `> **合作对象**：${params.clientName}  `,
         `> **交付主理方**：${params.host.display_name}（@${params.host.handle}）  `,
         `> **客户联络通道**：${params.contactLine}  `,
-        `> **核定合同总价**：${totalAmountDisplay} · **计划交付周期**：共 **${String(deliveryWeeks)} 周**`,
+        `> **核定合同总价**：${totalAmountDisplay} · **计划交付周期**：共 **${formatCommercialDuration(deliveryWeeks)}**`,
         "",
         "---",
         "",
@@ -44683,7 +44750,7 @@ export class PlatformStore {
         "",
         `- **客户诉求概述**：${params.applicantSummary}`,
         `- **承接交付范围**：${params.publicScopeSummary || "围绕核心业务目标按阶段里程碑高质量交付"}`,
-        `- **核定报价与工期**：${quotedTotalMinor !== null ? `${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}（${quotedCurrency}）` : "待锁定具体档位"} · 预计总工期 ${String(deliveryWeeks)} 周`,
+        `- **核定报价与工期**：${quotedTotalMinor !== null ? `${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}（${quotedCurrency}）` : "待锁定具体档位"} · 预计总工期 ${formatCommercialDuration(deliveryWeeks)}`,
         "",
         "### 关键合作要点",
         highlightsBlock,
@@ -45986,7 +46053,7 @@ export class PlatformStore {
         ...currentMeta,
         checked_items: [
           `分阶段付款比例（${compiled.compilation.payment_splits_pct.map((p) => `${String(p)}%`).join("/")}）与精确金额核对`,
-          `交付周期（${String(compiled.compilation.delivery_weeks)} 周）与修订/移交条款同源对齐`,
+          `交付周期（${formatCommercialDuration(compiled.compilation.delivery_weeks)}）与修订/移交条款同源对齐`,
           `已套用 ${String(compiled.compilation.applied_rules.length)} 条商业红线且零内部评估底牌外露`,
         ],
         pending_confirmations: [...compiled.pendingConfirmations.slice(0, 4)],
@@ -46647,7 +46714,7 @@ export class PlatformStore {
         summary: `已结合 ${String(appliedMemoryRulesCount)} 条生效商业红线编译《${compiled.artifactFilename}》（v1），支持直接核定报价重编或生成防篡改客户签批外链。`,
         checkedItems: [
           `分阶段付款比例（${compiled.compilation.payment_splits_pct.map((p) => `${String(p)}%`).join("/")}）与里程碑金额核对`,
-          `交付周期（${String(compiled.compilation.delivery_weeks)} 周）与修订/移交条款同源对齐`,
+          `交付周期（${formatCommercialDuration(compiled.compilation.delivery_weeks)}）与修订/移交条款同源对齐`,
           `已融合 ${String(appliedMemoryRulesCount)} 条商业红线且零内部评估底牌外露`,
         ],
         pendingConfirmations: [...compiled.pendingConfirmations.slice(0, 4)],
@@ -48061,7 +48128,7 @@ export class PlatformStore {
       const lockedDeliveryWeeks: number | null =
         decision === "accept_scope"
           ? Math.max(
-              1,
+              1 / 7,
               baseWeeksForLock +
                 selectedAddons.reduce((sum, a) => sum + a.delta_delivery_weeks, 0),
             )
@@ -49002,6 +49069,7 @@ export class PlatformStore {
       currency: row.currency,
       planned_week_range: row.planned_week_range,
       preview_note_md: row.preview_note_md,
+      preview_sha256: sha256HexUtf8(row.preview_note_md),
       delivery_status: row.delivery_status,
       payment_status: row.payment_status,
       payment_channel: row.payment_channel,
@@ -49157,7 +49225,7 @@ export class PlatformStore {
             `重签基准核定剩余尾款与正式${vocab.handoverAssetNounZh}移交${coSuffix}`,
             remainingToSchedule,
             targetCurrency,
-            `共 ${String(Math.max(1, params.deliveryWeeks))} 周内终验`,
+            `共 ${formatCommercialDuration(params.deliveryWeeks)}内终验`,
             params.nowIso,
             params.nowIso,
           );
@@ -49199,7 +49267,7 @@ export class PlatformStore {
       }
     }
     const weekRanges = this.buildMilestoneWeekRanges(
-      Math.max(1, params.deliveryWeeks),
+      params.deliveryWeeks,
       splits.length,
     );
     const vocab = this.resolveIndustryTemplateVocabulary(
@@ -50253,8 +50321,7 @@ export class PlatformStore {
           : null,
       quotedTotalMinorOverride: compRow.quoted_total_minor,
       quotedCurrencyOverride: compRow.quoted_currency,
-      deliveryWeeksOverride:
-        domainIr.recommended_delivery_weeks || compRow.delivery_weeks,
+      deliveryWeeksOverride: compRow.delivery_weeks,
       disabledRuleIds: savedDisabledIds,
       ...(Array.isArray(savedSplitsOverride) && savedSplitsOverride.length > 0
         ? { paymentSplitsPctOverride: savedSplitsOverride }
@@ -51249,6 +51316,30 @@ export class PlatformStore {
             )
           : existing.preview_note_md;
 
+      const samePreview = nextPreviewNote === existing.preview_note_md;
+      const alreadyAccepted = existing.delivery_status === "client_accepted" && samePreview;
+      if (params.input.delivery_status === "client_accepted" && !alreadyAccepted) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.INVALID_STATE_TRANSITION,
+          409,
+          "阶段交付需要客户本人确认，主理人不能代为签收。",
+        );
+      }
+      if (alreadyAccepted && nextDeliveryStatus === "preview_submitted") {
+        // A retry of the exact same submission must not reopen an accepted stage.
+        nextDeliveryStatus = "client_accepted";
+      } else if (!samePreview && nextDeliveryStatus === "client_accepted") {
+        nextDeliveryStatus = "preview_submitted";
+      }
+      if (nextDeliveryStatus === "preview_submitted" && !nextPreviewNote.trim()) {
+        throw new BotCampApiError(
+          API_ERROR_CODES.VALIDATION_FAILED,
+          400,
+          "请填写本阶段的实际交付预览后再提交验收。",
+        );
+      }
+      const retainReceipt = alreadyAccepted && nextDeliveryStatus === "client_accepted";
+
       let nextPaymentChannel: DealMilestonePaymentChannel | null =
         existing.payment_channel;
       if (params.input.payment_channel !== undefined) {
@@ -51362,6 +51453,8 @@ export class PlatformStore {
           `UPDATE commercial_deal_milestones
            SET preview_note_md = ?,
                delivery_status = ?,
+               client_accepted_at = ?,
+               client_acceptance_receipt_code = ?,
                payment_status = ?,
                payment_channel = ?,
                payment_reference = ?,
@@ -51372,6 +51465,8 @@ export class PlatformStore {
         .run(
           nextPreviewNote,
           nextDeliveryStatus,
+          retainReceipt ? existing.client_accepted_at : null,
+          retainReceipt ? existing.client_acceptance_receipt_code : null,
           nextPaymentStatus,
           nextPaymentChannel,
           nextPaymentRef,
@@ -51458,6 +51553,15 @@ export class PlatformStore {
       const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
 
       if (action === "accept_stage_delivery") {
+        if (!existing.preview_note_md.trim() ||
+            (params.input.expected_preview_sha256 !== undefined &&
+             params.input.expected_preview_sha256 !== sha256HexUtf8(existing.preview_note_md))) {
+          throw new BotCampApiError(
+            API_ERROR_CODES.INVALID_STATE_TRANSITION,
+            409,
+            "阶段预览为空或已更新，请刷新并核对当前交付内容后再验收。",
+          );
+        }
         if (
           existing.delivery_status !== "preview_submitted" &&
           existing.delivery_status !== "client_accepted"
@@ -51468,10 +51572,11 @@ export class PlatformStore {
             `里程碑「${existing.stage_code}」当前交付状态为 "${existing.delivery_status}"；需主理人提交阶段交付预览（preview_submitted）后方可由客户确认验收。`,
           );
         }
+        const repeat = existing.delivery_status === "client_accepted";
         const receiptCode =
-          existing.client_acceptance_receipt_code ??
+          (repeat ? existing.client_acceptance_receipt_code : null) ??
           `MS-CA-${dateCompact}-${randomBytes(4).toString("hex").toUpperCase()}`;
-        const acceptedAt = existing.client_accepted_at ?? nowIso;
+        const acceptedAt = repeat ? existing.client_accepted_at ?? nowIso : nowIso;
         this.db
           .prepare(
             `UPDATE commercial_deal_milestones

@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   type CollabExecutionMode,
   type LocalRuntimeInspection,
@@ -616,14 +616,21 @@ export function FirstRunOnboardingModal({
   const [taskText, setTaskText] = useState<string>(
     DEFAULT_COMMERCIAL_FIRST_TASK_PROMPT,
   );
-  const [selectedTaskTitle, setSelectedTaskTitle] = useState<string>(
-    DEFAULT_COMMERCIAL_FIRST_TASK_TITLE,
-  );
   const [selectedSampleAttachments, setSelectedSampleAttachments] = useState<
     readonly MessageAttachment[]
   >([]);
   const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
   const [submitting, setSubmitting] = useState(false);
+
+  const activeStarter =
+    starterIndex !== null ? (FIRST_RUN_STARTERS[starterIndex] ?? null) : null;
+
+  const task = useMemo<FirstRunSubmitParams>(() => {
+    const body = taskText.trim();
+    const title = activeStarter?.title ?? (body === DEFAULT_COMMERCIAL_FIRST_TASK_PROMPT
+      ? DEFAULT_COMMERCIAL_FIRST_TASK_TITLE : Array.from(body).slice(0, 18).join(""));
+    return { body, collabMode, title, attachments: selectedSampleAttachments };
+  }, [taskText, activeStarter, collabMode, selectedSampleAttachments]);
 
   useEffect(() => {
     if (open) {
@@ -649,29 +656,19 @@ export function FirstRunOnboardingModal({
     (item) => item.tone === "needs_login",
   );
   const readyLocalCount = readyLocalItems.length;
-  const activeStarter =
-    starterIndex !== null ? (FIRST_RUN_STARTERS[starterIndex] ?? null) : null;
-
   const pickStarter = (index: number): void => {
     const starter = FIRST_RUN_STARTERS[index];
     if (!starter) return;
     setStarterIndex(index);
     setTaskText(starter.prompt);
-    setSelectedTaskTitle(starter.title);
     setSelectedSampleAttachments(starter.sampleAttachments);
   };
 
   const handleSubmit = async (): Promise<void> => {
-    const body = taskText.trim();
-    if (!body || submitting) return;
+    if (!task.body || submitting) return;
     setSubmitting(true);
     try {
-      await onSubmitTask({
-        body,
-        collabMode,
-        title: selectedTaskTitle.trim() || body.slice(0, 18),
-        attachments: selectedSampleAttachments,
-      });
+      await onSubmitTask(task);
     } finally {
       setSubmitting(false);
     }
@@ -883,7 +880,7 @@ export function FirstRunOnboardingModal({
                     {onOpenIntakeSetup ? (
                       <button
                         type="button"
-                        className="bc-btn bc-wedge-btn-primary"
+                        className="bc-btn primary bc-wedge-btn-primary"
                         data-testid="first-run-open-intake-setup-btn"
                         style={{ justifyContent: "center" }}
                         onClick={onOpenIntakeSetup}

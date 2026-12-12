@@ -9,6 +9,7 @@ import {
   setStoredSession,
 } from "./api.js";
 import { readFileAsBase64 } from "./utils.js";
+import { uploadedAttachment, validateUploadSizes } from "./composer-uploads.js";
 import { CampSharePosterModal } from "./components/CampSharePosterModal.js";
 import {
   CliMemoryHubModal,
@@ -32,7 +33,7 @@ import {
   GoldenPathModals,
   type GoldenPathModalState,
 } from "./components/GoldenPathModals.js";
-import { ImStage, type OnboardingCoachState } from "./components/ImStage.js";
+import { ImStage, type OnboardingCoachState, type PendingUploads } from "./components/ImStage.js";
 import { InspectorDrawer } from "./components/InspectorDrawer.js";
 import { IntakeGatekeeperModal } from "./components/IntakeGatekeeperModal.js";
 import { Modals, type ActiveModalState } from "./components/Modals.js";
@@ -40,7 +41,7 @@ import {
   NewTaskHomeStage,
   type HomeStartTaskParams,
 } from "./components/NewTaskHomeStage.js";
-import { CreateCircleModal, PlazaStage } from "./components/PlazaStage.js";
+import { CreateCircleModal, PlazaStage, type PlazaComposerDraft } from "./components/PlazaStage.js";
 import { OpportunityHome } from "./components/OpportunityHome.js";
 import { WorkspaceStage } from "./components/WorkspaceStage.js";
 import { needsFollowup } from "./components/WorkspaceInbox.js";
@@ -292,6 +293,14 @@ function isTyperActiveNow(typer: ActiveTyper, nowMs: number): boolean {
   return parsed > nowMs;
 }
 
+interface StartTaskParams {
+  readonly body: string;
+  readonly collabMode: CollabExecutionMode;
+  readonly title?: string;
+  readonly attachments?: readonly MessageAttachment[];
+  readonly files?: readonly File[];
+}
+
 interface BotCampHistoryEntry {
   readonly owned: true;
   readonly seq: number;
@@ -354,6 +363,12 @@ export function App() {
     actorId: string;
     draft: HomeStartTaskParams;
   } | null>(null);
+  // Keep retry state only for the unchanged draft, never in storage or across accounts.
+  const homeAttempts = useRef(new WeakMap<StartTaskParams, {
+    uploads: MessageAttachment[];
+    threadId: string | undefined;
+    messageId: string;
+  }>());
   const [sendingHomeTask, setSendingHomeTask] = useState<HomeStartTaskParams | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [coachBarState, setCoachBarState] =
@@ -411,6 +426,8 @@ export function App() {
     useState<ScreeningFilterTab>("all");
   const [workspaceFilter, setWorkspaceFilter] =
     useState<WorkspaceFilterTab>("all");
+  const [plazaDraft, setPlazaDraft] = useState<PlazaComposerDraft | null>(null);
+  const [publishingPost, setPublishingPost] = useState(false);
   const [autoOpenScreeningSignal, setAutoOpenScreeningSignal] = useState<{
     readonly nonce: number;
     readonly botHandle?: string | null;
@@ -441,6 +458,7 @@ export function App() {
   const [stopRequestedTaskIds, setStopRequestedTaskIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  const [uploadsByThread, setUploadsByThread] = useState<Record<string, PendingUploads>>({});
   const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>(
     () => loadThreadDrafts(),
   );
@@ -525,6 +543,10 @@ export function App() {
     () => typeof navigator !== "undefined" && navigator.onLine === false,
   );
   const [bootError, setBootError] = useState<string | null>(null);
+  const retryBoot = useCallback(() => {
+    setBootError(null);
+    setServerSwitchNonce((n) => n + 1);
+  }, []);
   const [highlightedMessageId, setHighlightedMessageId] = useState<
     string | null
   >(null);
@@ -671,6 +693,7 @@ export function App() {
     setMe(null);
     setSwitchableHumans([]);
     setHomeTaskDraft(null);
+    homeAttempts.current = new WeakMap();
     setSendingHomeTask(null);
     setCollaborationId(null);
     setProfiles([]);
@@ -678,6 +701,7 @@ export function App() {
     setProfileLoading(false);
     setThreads([]);
     setMessagesByThread({});
+    setUploadsByThread({});
     setTypingByThread({});
     setCommentsByPost({});
     selectedThreadRef.current = null;
@@ -698,6 +722,9 @@ export function App() {
     setFeedHasMore(false);
     setFeedRefreshing(false);
     setFeedNotifications([]);
+    setPlazaDraft(null);
+    setPublishingPost(false);
+    setAutoOpenScreeningSignal(null);
     setPlazaSearchQuery("");
     setDebouncedPlazaSearch("");
     setJoinedCircles([]);
@@ -1024,7 +1051,10 @@ export function App() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const handleOnline = (): void => setIsOffline(false);
+    const handleOnline = (): void => {
+      setIsOffline(false);
+      if (bootError !== null) retryBoot();
+    };
     const handleOffline = (): void => setIsOffline(true);
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
@@ -1032,7 +1062,7 @@ export function App() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, []);
+  }, [bootError, retryBoot]);
 
   const writeHistoryEntry = useCallback(
     (
@@ -3977,7 +4007,7 @@ export function App() {
 
   const handleUploadFile = async (
     file: File,
-    threadId: string,
+    threadId: string | null,
   ): Promise<PlatformUploadView> => {
     const uploadGen = sessionGenerationRef.current;
     const contentBase64 = await readFileAsBase64(file);
@@ -4662,8 +4692,9 @@ export function App() {
       body: dueDiligencePrompt,
       collabMode: "single",
       title: `尽调：${headline}`,
+    }).then((threadId) => {
+      if (threadId) showToast("已创建尽调评估任务，助手正在生成核实清单");
     }).catch(() => undefined);
-    showToast("已创建尽调评估任务，助手正在生成核实清单");
   };
 
   const handleVisitHostCamp = (hostHandle: string): void => {
@@ -4869,73 +4900,51 @@ export function App() {
     }
   };
 
-  /**
-   * v1.6 task-first entry: create a clean group with the built-in helpers
-   * (`doc_helper` + `data_helper`), upload dropped files, then dispatch the
-   * first message with the chosen collaboration mode and jump into it.
-   */
-  const handleStartNewTaskThread = async (params: {
-    readonly body: string;
-    readonly collabMode: CollabExecutionMode;
-    readonly title?: string;
-    readonly attachments?: readonly MessageAttachment[];
-    readonly files?: readonly File[];
-  }): Promise<string | null> => {
+  // Unbound uploads belong only to the sender. The service binds them atomically
+  // with the first message. Never create a visible group for a failed upload.
+  const handleStartNewTaskThread = async (
+    params: StartTaskParams,
+    draft: StartTaskParams = params,
+  ): Promise<string | null> => {
     const taskGen = sessionGenerationRef.current;
     if (!meRef.current) {
       const authErr = new Error("请先登录账号后再创建任务");
       showToast(authErr.message);
       throw authErr;
     }
+    const attempt = homeAttempts.current.get(draft) ?? {
+      uploads: [] as MessageAttachment[],
+      messageId: globalThis.crypto?.randomUUID?.() ??
+        `local_${String(Date.now())}_${Math.random().toString(36).slice(2, 12)}`,
+      threadId: undefined,
+    };
+    homeAttempts.current.set(draft, attempt);
     let threadId: string;
     try {
-      const res = await platformApi.createGroupThread({
-        title: deriveNewTaskTitle(params.title ?? params.body, "新任务"),
-        description: "由「开始新任务」创建：内置助手协作完成并交付可批注成果卡",
-        member_handles: NEW_TASK_HELPER_HANDLES,
-        avatar_emoji: "📝",
-      });
-      threadId = res.thread.thread_id;
-      if (sessionGenerationRef.current !== taskGen) return null;
-    } catch (err) {
-      if (sessionGenerationRef.current !== taskGen) return null;
-      const createErr =
-        err instanceof Error ? err : new Error("创建新任务失败，请重试");
-      showToast(createErr.message);
-      throw createErr;
-    }
-
-    const uploadedAttachments: MessageAttachment[] = [];
-    for (const file of (params.files ?? []).slice(0, 6)) {
-      try {
-        const up = await handleUploadFile(file, threadId);
+      const files = params.files ?? [];
+      validateUploadSizes(files);
+      for (const file of files.slice(attempt.uploads.length)) {
+        const up = await handleUploadFile(file, null);
         if (sessionGenerationRef.current !== taskGen) return null;
-        uploadedAttachments.push({
-          kind: up.is_image ? "image" : "file",
-          title: up.filename,
-          filename: up.filename,
-          upload_id: up.upload_id,
-          mime_type: up.mime_type,
-          byte_length: up.byte_length,
-          sha256: up.sha256,
-          url: up.url,
-        });
-      } catch (err) {
-        if (sessionGenerationRef.current !== taskGen) return null;
-        const uploadErr =
-          err instanceof Error
-            ? err
-            : new Error(`上传「${file.name}」失败，已保留你的草稿和附件`);
-        showToast(uploadErr.message);
-        throw uploadErr;
+        attempt.uploads.push(uploadedAttachment(up));
       }
-    }
-
-    const attachments = [...(params.attachments ?? []), ...uploadedAttachments];
-    try {
+      if (!attempt.threadId) {
+        const res = await platformApi.createGroupThread({
+          client_thread_id: attempt.messageId,
+          title: deriveNewTaskTitle(params.title ?? params.body, "新任务"),
+          description: "由「开始新任务」创建：内置助手协作完成并交付可批注成果卡",
+          member_handles: NEW_TASK_HELPER_HANDLES,
+          avatar_emoji: "📝",
+        });
+        if (sessionGenerationRef.current !== taskGen) return null;
+        attempt.threadId = res.thread.thread_id;
+      }
+      threadId = attempt.threadId;
+      const attachments = [...(params.attachments ?? []), ...attempt.uploads];
       await handleSendMessageOptimistic({
         threadId,
         body: params.body,
+        reuseLocalId: attempt.messageId,
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(params.collabMode !== "single"
           ? { collab_execution_mode: params.collabMode }
@@ -4943,16 +4952,14 @@ export function App() {
       });
     } catch (err) {
       if (sessionGenerationRef.current !== taskGen) return null;
-      const sendErr =
-        err instanceof Error
-          ? err
-          : new Error("消息发送失败，已保留你的草稿和附件，请重试");
-      showToast(sendErr.message);
-      throw sendErr;
+      const taskError = err instanceof Error ? err : new Error("创建任务失败，已保留草稿和附件，请重试");
+      showToast(taskError.message);
+      throw taskError;
     }
 
     if (sessionGenerationRef.current !== taskGen) return null;
     // The send is acknowledged. A failed follow-up read must not invite a duplicate send.
+    homeAttempts.current.delete(draft);
     handleSelectThread(threadId);
     void refreshMessages(threadId, taskGen).catch(() => undefined);
     void refreshCommercialRoi(taskGen).catch(() => undefined);
@@ -4963,12 +4970,7 @@ export function App() {
     params: FirstRunSubmitParams,
   ): Promise<void> => {
     try {
-      const threadId = await handleStartNewTaskThread({
-        body: params.body,
-        collabMode: params.collabMode,
-        title: params.title,
-        attachments: params.attachments,
-      });
+      const threadId = await handleStartNewTaskThread(params);
       if (!threadId) return;
       markFirstRunDone();
       setManualFirstRunOpen(false);
@@ -4986,7 +4988,7 @@ export function App() {
     if (sendingHomeTask || !me || me.actor_id !== meRef.current?.actor_id) return;
     setSendingHomeTask(params);
     try {
-      const threadId = await handleStartNewTaskThread(params);
+      const threadId = await handleStartNewTaskThread(params, homeTaskDraft?.draft ?? params);
       if (!threadId) return;
       // Keep any edits made after submission, including after a page switch.
       setHomeTaskDraft((current) => current === homeTaskDraft ? null : current);
@@ -5864,31 +5866,6 @@ export function App() {
     ],
   );
 
-  if (bootError) {
-    return (
-      <div
-        style={{
-          height: "100vh",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          flexDirection: "column",
-          gap: 12,
-        }}
-      >
-        <div style={{ fontSize: "18px", fontWeight: 700 }}>BotCamp 启动遇到问题</div>
-        <div style={{ color: "var(--text-secondary)" }}>{bootError}</div>
-        <button
-          type="button"
-          className="bc-btn primary"
-          onClick={() => window.location.reload()}
-        >
-          重试连接
-        </button>
-      </div>
-    );
-  }
-
   const openCollaboration = (projectId: string) => {
     stripDeepLinkParamsFromUrl(["circle", "host", "post"]);
     setCollaborationId(projectId);
@@ -5968,6 +5945,35 @@ export function App() {
     setFocusedPostStatus("idle");
     stripDeepLinkParamsFromUrl(["post"]);
   }, [stripDeepLinkParamsFromUrl]);
+
+  if (bootError !== null) {
+    return (
+      <div
+        style={{
+          height: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flexDirection: "column",
+          gap: 12,
+        }}
+      >
+        <div style={{ fontSize: "18px", fontWeight: 700 }}>
+          {isOffline ? "当前处于离线状态" : "BotCamp 启动遇到问题"}
+        </div>
+        <div style={{ color: "var(--text-secondary)" }} role="status">
+          {isOffline ? "网络恢复后将自动重试连接。" : bootError}
+        </div>
+        <button
+          type="button"
+          className="bc-btn primary"
+          onClick={retryBoot}
+        >
+          重试连接
+        </button>
+      </div>
+    );
+  }
 
   const isWorkbenchOpen = drawer.kind === "workspace_task";
   const isUnauthenticated = me === null && sessionToken === null;
@@ -6293,7 +6299,21 @@ export function App() {
               ? (activeActorDraftsByThread[selectedThread.thread_id] ?? "")
               : ""
           }
-          onChangeDraft={handleChangeDraft}
+          onChangeDraft={(threadId, text) => {
+            if (sessionGenerationRef.current === renderSessionGen) handleChangeDraft(threadId, text);
+          }}
+          uploads={(selectedThread && uploadsByThread[selectedThread.thread_id]) ?? { files: [], busy: false }}
+          onChangeUploads={(change) => {
+            if (!selectedThread || sessionGenerationRef.current !== renderSessionGen) return;
+            const id = selectedThread.thread_id;
+            setUploadsByThread((prev) => {
+              const next = change(prev[id] ?? { files: [], busy: false });
+              const result = { ...prev };
+              if (next.busy || next.files.length) result[id] = next;
+              else Reflect.deleteProperty(result, id);
+              return result;
+            });
+          }}
           onSendMessage={handleSendMessageOptimistic}
           localOutboundMessages={
             selectedThread && me
@@ -6422,12 +6442,17 @@ export function App() {
             handleToggleGroupCollabMode(tid, nextMode)
           }
           highlightedMessageId={highlightedMessageId}
-          onUploadFile={handleUploadFile}
+          onUploadFile={async (file, threadId) => {
+            if (sessionGenerationRef.current !== renderSessionGen) throw new Error("账号已切换，已取消上传");
+            return handleUploadFile(file, threadId);
+          }}
           onEditMessage={handleEditMessage}
           onRetractMessage={handleRetractMessage}
           onPinMessage={handlePinMessage}
           onCollectMessageToSaved={handleCollectMessageToSaved}
-          onNotifyError={(msg) => showToast(msg)}
+          onNotifyError={(msg) => {
+            if (sessionGenerationRef.current === renderSessionGen) showToast(msg);
+          }}
           onboardingState={onboardingState}
           onRunOnboardingAction={handleRunOnboardingAction}
           onGoAdoptBot={handleGoAdoptBot}
@@ -6469,6 +6494,10 @@ export function App() {
         />
       ) : section === "plaza" ? (
         <PlazaStage
+          draft={plazaDraft}
+          onDraftChange={setPlazaDraft}
+          publishing={publishingPost}
+          onScreeningOpened={() => setAutoOpenScreeningSignal(null)}
           onOpenOpportunities={() => { setCollaborationId(null); setOpportunitiesOpen(true); }}
           me={me}
           tab={socialTab}
@@ -6493,6 +6522,7 @@ export function App() {
           onSelectTag={(tag) => setSelectedTag(tag)}
           onPublishPost={async (params) => {
             const publishGen = sessionGenerationRef.current;
+            setPublishingPost(true);
             try {
               const targetCircleId = params.circle_id?.trim() || null;
               const prevCircleSummary = targetCircleId
@@ -6512,6 +6542,9 @@ export function App() {
 
               const created = await platformApi.createPost(params);
               if (sessionGenerationRef.current !== publishGen) return;
+              // The write is acknowledged. Preserve newer edits even if the user
+              // switched sections while waiting, and never resubmit on a read error.
+              setPlazaDraft((current) => current === plazaDraft ? null : current);
               const intercepted = isStewardFilteredPost(created.post);
               if (intercepted) {
                 ownStewardFilteredPostsRef.current.set(
@@ -6545,7 +6578,7 @@ export function App() {
                 setCircleDetail(nextCircleDetail);
               }
 
-              await Promise.all([
+              await Promise.allSettled([
                 refreshFeed(undefined, undefined, undefined, {
                   expectedGen: publishGen,
                 }),
@@ -6640,6 +6673,8 @@ export function App() {
                 );
               }
               throw err;
+            } finally {
+              if (sessionGenerationRef.current === publishGen) setPublishingPost(false);
             }
           }}
           onInquirePost={handleInquirePost}

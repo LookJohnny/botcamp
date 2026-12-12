@@ -195,7 +195,9 @@ esac
     expect(await detected(base)).toContain("0.177.10");
   });
 
-  it("2) probes, authenticates, and executes controlled turns for all 6 custom mainstream CLI adapters (gemini, cursor, aider, copilot, goose, cline) installed in NVM bin", async () => {
+  // Six adapters launch multiple Node processes in sequence. Allow for cold
+  // starts under parallel CI while retaining the individual turn deadlines.
+  it("2) probes, authenticates, and executes controlled turns for all 6 custom mainstream CLI adapters (gemini, cursor, aider, copilot, goose, cline) installed in NVM bin", { timeout: 20_000 }, async () => {
     const fakeHome = makeTempDir("bc-v48-fake-home-");
     const nvmBinDir = path.join(
       fakeHome,

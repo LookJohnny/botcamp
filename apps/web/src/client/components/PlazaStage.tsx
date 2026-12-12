@@ -1203,7 +1203,21 @@ export function CreateCircleModal({
   );
 }
 
+export interface PlazaComposerDraft {
+  readonly body: string;
+  readonly composerCircleId: string;
+  readonly composerChannelThreadId: string;
+  readonly screeningEnabled: boolean;
+  readonly screeningBotHandle: string;
+  readonly screeningQuestions: string;
+  readonly screeningRejectRules: string;
+}
+
 export interface PlazaStageProps {
+  readonly draft: PlazaComposerDraft | null;
+  readonly onDraftChange: (draft: PlazaComposerDraft | null) => void;
+  readonly publishing: boolean;
+  readonly onScreeningOpened: () => void;
   readonly onOpenOpportunities?: () => void;
   readonly me: ActorView | null;
   readonly tab: SocialFeedTab;
@@ -1411,6 +1425,10 @@ function isCertifiedSupplyPost(post: SocialPostView): boolean {
 }
 
 export function PlazaStage({
+  draft,
+  onDraftChange,
+  publishing,
+  onScreeningOpened,
   onOpenOpportunities,
   me,
   tab,
@@ -1482,17 +1500,23 @@ export function PlazaStage({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const discoveryTopbarRef = useRef<HTMLElement | null>(null);
   const publishingRef = useRef(false);
-  const [body, setBody] = useState("");
-  const [composerCircleId, setComposerCircleId] = useState<string>(
-    selectedCircleId ?? "",
-  );
-  const [composerChannelThreadId, setComposerChannelThreadId] =
-    useState<string>("");
-  const [screeningEnabled, setScreeningEnabled] = useState(false);
-  const [screeningBotHandle, setScreeningBotHandle] = useState<string>("");
-  const [screeningQuestions, setScreeningQuestions] = useState<string>("");
-  const [screeningRejectRules, setScreeningRejectRules] = useState<string>("");
-  const [publishing, setPublishing] = useState(false);
+  // Keep the explicit destination with a draft. Navigating elsewhere must
+  // never silently change a circle-only post into a public post.
+  const composer = draft ?? {
+    body: "",
+    composerCircleId: selectedCircleId ?? "",
+    composerChannelThreadId: "",
+    screeningEnabled: false,
+    screeningBotHandle: "",
+    screeningQuestions: "",
+    screeningRejectRules: "",
+  };
+  const {
+    body, composerCircleId, composerChannelThreadId, screeningEnabled,
+    screeningBotHandle, screeningQuestions, screeningRejectRules,
+  } = composer;
+  const updateDraft = (patch: Partial<PlazaComposerDraft>) =>
+    onDraftChange({ ...composer, ...patch });
   const [localPlazaSearchQuery, setLocalPlazaSearchQuery] =
     useState<string>("");
   const plazaSearchQuery =
@@ -1587,7 +1611,6 @@ export function PlazaStage({
   }, [selectedCircleId, circleDetail, allKnownCircles]);
 
   useEffect(() => {
-    setComposerCircleId(selectedCircleId ?? "");
     setCircleTab("stream");
     setStewardPopoverOpen(false);
     setOpenMenuPostId(null);
@@ -1704,21 +1727,17 @@ export function PlazaStage({
   }, [selectableScreeningBots, me]);
 
   const applyScreeningBotDefaults = (nextHandle: string): void => {
-    setScreeningBotHandle(nextHandle);
     const chosen = selectableScreeningBots.find((b) => b.handle === nextHandle);
-    if (chosen) {
-      if (!screeningQuestions.trim() && chosen.bot_ask_questions?.trim()) {
-        setScreeningQuestions(chosen.bot_ask_questions.trim());
-      }
-      if (!screeningRejectRules.trim() && chosen.bot_reject_rules?.trim()) {
-        setScreeningRejectRules(chosen.bot_reject_rules.trim());
-      }
-    }
+    updateDraft({
+      screeningEnabled: true,
+      screeningBotHandle: nextHandle,
+      screeningQuestions: screeningQuestions.trim() ? screeningQuestions : chosen?.bot_ask_questions?.trim() ?? "",
+      screeningRejectRules: screeningRejectRules.trim() ? screeningRejectRules : chosen?.bot_reject_rules?.trim() ?? "",
+    });
   };
 
   useEffect(() => {
     if (!autoOpenScreeningSignal || autoOpenScreeningSignal.nonce === 0) return;
-    setScreeningEnabled(true);
     const candidateHandle =
       autoOpenScreeningSignal.botHandle &&
       selectableScreeningBots.some(
@@ -1727,13 +1746,18 @@ export function PlazaStage({
         ? autoOpenScreeningSignal.botHandle
         : (preferredDefaultScreeningBot?.handle ?? "");
     applyScreeningBotDefaults(candidateHandle);
+    onScreeningOpened();
     composerTextareaRef.current?.focus();
   }, [autoOpenScreeningSignal, selectableScreeningBots, preferredDefaultScreeningBot]);
 
   const handlePublish = async (): Promise<void> => {
     if (body.trim().length === 0 || publishing || publishingRef.current) return;
+    if ((composerCircleId && !allKnownCircles.some((c) => c.circle_id === composerCircleId)) ||
+        (composerChannelThreadId && !manageableChannels.some((c) => c.thread_id === composerChannelThreadId))) {
+      onNotifyToast?.("原发布位置不可用，请重新选择后再发布");
+      return;
+    }
     publishingRef.current = true;
-    setPublishing(true);
     try {
       const trimmedBody = body.trim();
       const targetCircleId =
@@ -1778,16 +1802,10 @@ export function PlazaStage({
             }
           : {}),
       });
-      setBody("");
-      setComposerChannelThreadId("");
-      setScreeningEnabled(false);
-      setScreeningQuestions("");
-      setScreeningRejectRules("");
     } catch {
       // Error feedback is displayed via App toast; preserve composer draft for retry.
     } finally {
       publishingRef.current = false;
-      setPublishing(false);
     }
   };
 
@@ -1882,7 +1900,7 @@ export function PlazaStage({
         data-testid="plaza-body-input"
         placeholder="分享动态、合作需求或项目进展…"
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        onChange={(e) => updateDraft({ body: e.target.value })}
       />
 
       {screeningEnabled ? (
@@ -1921,7 +1939,7 @@ export function PlazaStage({
                 data-testid="plaza-screening-questions-input"
                 placeholder="例如：起订量、预算范围、期望交期"
                 value={screeningQuestions}
-                onChange={(e) => setScreeningQuestions(e.target.value)}
+                onChange={(e) => updateDraft({ screeningQuestions: e.target.value })}
               />
             </label>
 
@@ -1933,7 +1951,7 @@ export function PlazaStage({
                 data-testid="plaza-screening-reject-input"
                 placeholder="例如：纯广告推销或预算低于门槛请礼貌致谢"
                 value={screeningRejectRules}
-                onChange={(e) => setScreeningRejectRules(e.target.value)}
+                onChange={(e) => updateDraft({ screeningRejectRules: e.target.value })}
               />
             </label>
           </div>
@@ -1946,7 +1964,7 @@ export function PlazaStage({
             className="bc-minimal-circle-select"
             data-testid="plaza-circle-select"
             value={composerCircleId}
-            onChange={(e) => setComposerCircleId(e.target.value)}
+            onChange={(e) => updateDraft({ composerCircleId: e.target.value })}
             aria-label="选择发布位置"
           >
             <option value="">广场</option>
@@ -1962,7 +1980,7 @@ export function PlazaStage({
               className="bc-minimal-circle-select"
               data-testid="plaza-channel-destination-select"
               value={composerChannelThreadId}
-              onChange={(e) => setComposerChannelThreadId(e.target.value)}
+              onChange={(e) => updateDraft({ composerChannelThreadId: e.target.value })}
               aria-label="同步至广播频道"
               title="选择是否同时发布/同步至你管理的公开广播频道"
             >
@@ -1982,13 +2000,11 @@ export function PlazaStage({
             aria-pressed={screeningEnabled}
             aria-expanded={screeningEnabled}
             onClick={() => {
-              setScreeningEnabled((prev) => {
-                const next = !prev;
-                if (next && !screeningBotHandle && preferredDefaultScreeningBot) {
-                  applyScreeningBotDefaults(preferredDefaultScreeningBot.handle);
-                }
-                return next;
-              });
+              if (!screeningEnabled && !screeningBotHandle && preferredDefaultScreeningBot) {
+                applyScreeningBotDefaults(preferredDefaultScreeningBot.handle);
+              } else {
+                updateDraft({ screeningEnabled: !screeningEnabled });
+              }
             }}
           >
             <span className="bc-minimal-assist-dot" aria-hidden="true" />
@@ -2001,14 +2017,18 @@ export function PlazaStage({
             testIdPrefix="plaza"
             onOpenSavedMessages={onOpenSavedMessages}
             onInsertNote={(noteText) => {
-              setBody((prev) =>
-                prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${noteText}` : noteText,
-              );
+              updateDraft({ body: body.trim() ? `${body.trimEnd()}\n\n${noteText}` : noteText });
               composerTextareaRef.current?.focus();
             }}
           />
         </div>
 
+        {draft && (
+          <button type="button" className="bc-btn sm" disabled={publishing}
+            onClick={() => onDraftChange(null)}>
+            清空草稿
+          </button>
+        )}
         <button
           type="button"
           className="bc-btn sm primary bc-minimal-publish-btn"

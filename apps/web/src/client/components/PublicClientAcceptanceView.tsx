@@ -1,3 +1,4 @@
+import { formatCommercialDuration } from "@botcamp/contracts";
 import {
   AlertTriangle,
   ArrowRight,
@@ -1458,6 +1459,9 @@ export function PublicClientAcceptanceView({
         {
           action,
           actor_name: actorName,
+          ...(action === "accept_stage_delivery" && ms.preview_sha256
+            ? { expected_preview_sha256: ms.preview_sha256 }
+            : {}),
           ...(action === "submit_payment_proof"
             ? {
                 payment_channel: chosenChannel,
@@ -1621,7 +1625,7 @@ export function PublicClientAcceptanceView({
       const m1 = liveHamiltonSplits[0];
       const m1Money = formatMoneyMinor(m1.amountMinor, landing.quoted_currency);
       if (m1Money) {
-        return `首期 ${m1.stageCode}（${String(m1.pct)}%）：${m1Money}${liveCpqDeliveryWeeks ? ` · 总工期 ${String(liveCpqDeliveryWeeks)} 周` : ""}`;
+        return `首期 ${m1.stageCode}（${String(m1.pct)}%）：${m1Money}${liveCpqDeliveryWeeks ? ` · 总工期 ${formatCommercialDuration(liveCpqDeliveryWeeks)}` : ""}`;
       }
     }
     return (
@@ -2108,7 +2112,7 @@ export function PublicClientAcceptanceView({
                     <span className="bc-wedge-badge bc-wedge-badge--live">
                       当前选定总额：{liveSignTotalLabel}
                       {liveCpqDeliveryWeeks
-                        ? ` · ${String(liveCpqDeliveryWeeks)} 周`
+                        ? ` · ${formatCommercialDuration(liveCpqDeliveryWeeks)}`
                         : ""}
                     </span>
                   ) : null}
@@ -2191,7 +2195,7 @@ export function PublicClientAcceptanceView({
                                 color: "var(--cw-accent-blue-fg)",
                               }}
                             >
-                              工期 {String(tier.delivery_weeks)} 周 · 付款{" "}
+                              工期 {formatCommercialDuration(tier.delivery_weeks)} · 付款{" "}
                               {tier.payment_splits_pct
                                 .map((p) => `${String(p)}%`)
                                 .join("/")}
@@ -2373,7 +2377,7 @@ export function PublicClientAcceptanceView({
                     <strong style={{ color: "var(--cw-text-primary)" }}>
                       当前选配总额 {liveSignTotalLabel}
                       {liveCpqDeliveryWeeks
-                        ? `（${String(liveCpqDeliveryWeeks)} 周）`
+                        ? `（${formatCommercialDuration(liveCpqDeliveryWeeks)}）`
                         : ""}{" "}
                       · 实时分期付款测算（精确到分）：
                     </strong>

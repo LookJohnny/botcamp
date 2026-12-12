@@ -24,6 +24,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { platformApi } from "../api.js";
+import { selectComposerFiles } from "../composer-uploads.js";
 import { formatCliFamilyLabel } from "../cli-memory-helpers.js";
 import type {
   ActorView,
@@ -482,9 +483,8 @@ export function NewTaskHomeStage({
   }, [me?.display_name]);
 
   const addFiles = (list: FileList | readonly File[]): void => {
-    const incoming = Array.from(list);
-    if (incoming.length === 0) return;
-    updateDraft({ files: [...files, ...incoming].slice(0, 6) });
+    const incoming = selectComposerFiles(list, files.length, onNotifyToast);
+    if (incoming.length) updateDraft({ files: [...files, ...incoming] });
   };
 
   useLayoutEffect(() => {
@@ -1639,7 +1639,7 @@ export function NewTaskHomeStage({
                     本机私密方案与尽调工作台
                   </div>
                   <div style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginTop: 2 }}>
-                    今天想把什么事交给助手？
+                    今天想把什么事交给助手？内置助手使用规则和模板，复杂附件请连接本机或云端助手。
                   </div>
                 </div>
                 <span className="bc-wedge-badge bc-wedge-badge--cli">

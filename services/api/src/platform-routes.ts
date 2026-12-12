@@ -10,6 +10,7 @@ import {
 import {
   API_ERROR_CODES,
   BotCampApiError,
+  commercialDeliveryWeeks,
   OAR_RUNTIME_CATALOG,
   isCliEntryTier,
   isCliEventCategory,
@@ -549,16 +550,16 @@ function parseOptionalPositiveWeeks(
   if (
     typeof value !== "number" ||
     !Number.isFinite(value) ||
-    value < 1 ||
+    value < 1 / 7 ||
     value > 104
   ) {
     throw new BotCampApiError(
       API_ERROR_CODES.VALIDATION_FAILED,
       400,
-      `Invalid "${fieldName}": expected a number between 1 and 104.`,
+      `Invalid "${fieldName}": expected a duration between 1 day and 104 weeks.`,
     );
   }
-  return Math.round(value);
+  return commercialDeliveryWeeks(value);
 }
 
 function parseOptionalIndustryTemplateKind(
@@ -2651,11 +2652,16 @@ export async function handlePlatformRoute(
       );
       const note = asStrictOptionalString(payload["note"], "note");
 
+      const expectedPreview = asStrictOptionalString(
+        payload["expected_preview_sha256"],
+        "expected_preview_sha256",
+      );
       const submitted = ctx.store.submitPublicDealMilestoneAction({
         token,
         milestoneId,
         input: {
           action: rawAction,
+          ...(expectedPreview !== undefined ? { expected_preview_sha256: expectedPreview } : {}),
           ...(actorName !== undefined ? { actor_name: actorName } : {}),
           ...(paymentChannel !== undefined
             ? { payment_channel: paymentChannel }
@@ -3360,8 +3366,13 @@ export async function handlePlatformRoute(
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
     const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
 
+    const clientThreadId = payload["client_thread_id"];
+    if (clientThreadId !== undefined && typeof clientThreadId !== "string") {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "Invalid client_thread_id.");
+    }
     const res = ctx.store.createGroupThread({
       creatorActorId: me.actor_id,
+      ...(clientThreadId !== undefined ? { clientThreadId } : {}),
       title,
       ...(description !== undefined ? { description } : {}),
       ...(memberHandles !== undefined ? { memberHandles } : {}),
@@ -3370,6 +3381,7 @@ export async function handlePlatformRoute(
       ...(avatarHue !== undefined ? { avatarHue } : {}),
       ...(avatarEmoji !== undefined ? { avatarEmoji } : {}),
     });
+    if (!res.created) return { status: 200, body: Object.freeze(res) };
 
     ctx.events.publish({
       type: "im.thread.updated",
