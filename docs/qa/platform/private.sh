@@ -11,7 +11,8 @@ sha=e66d5b853d227e9f0ee5d2351772b2437f2fe4b53092783db4d6dd22e1511497
 curl --fail --silent --show-error --location --proto '=https' --retry 3 \
   "https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/$archive" -o "$archive"
 printf '%s  %s\n' "$sha" "$archive" | sha256sum --check -
-tar -xzf "$archive"
+# Preserve executable and read bits when Docker copies files as root.
+(umask 022; tar -xzf "$archive")
 cd "${archive%.tar.gz}"
 
 # Keep the published image and network. Use sibling directories on this job's
@@ -38,7 +39,7 @@ previous_api=''
 previous_worker=''
 recreate() {
   local api worker id
-  "${stack[@]}" up --detach --force-recreate --wait --wait-timeout 120 "$@"
+  "${stack[@]}" up --detach --force-recreate --wait --wait-timeout 120 "$@" || { "${stack[@]}" logs --tail=14 api; return 1; }
   api="$("${stack[@]}" ps -q api)"
   worker="$("${stack[@]}" ps -q worker)"
   [[ -n "$api" && -n "$worker" && "$api" != "$previous_api" && "$worker" != "$previous_worker" ]]

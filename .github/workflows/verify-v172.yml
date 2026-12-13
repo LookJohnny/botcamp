@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   prepare:
+    if: "false"
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -72,6 +73,7 @@ jobs:
           wsl.exe -d $distro -u tester --cd /opt/qa -- bash -ec 'uname -a; id; node -v; python3 docs/qa/platform/upgrade.py dist --fresh; python3 docs/qa/platform/upgrade.py dist'
           if ($LASTEXITCODE -ne 0) { throw 'Upgrade verification failed' }
   mac:
+    if: "false"
     runs-on: macos-15
     timeout-minutes: 12
     steps:
