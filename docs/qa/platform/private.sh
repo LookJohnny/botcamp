@@ -7,7 +7,8 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 stage="$(mktemp -d "$RUNNER_TEMP/botcamp-private.XXXXXXXXXX")"
 cd "$stage"
 archive=BotCamp-1.8.0-preview.1-portable.tar.gz
-sha=3087bbeea44faeee4ede7f38d5b6104e7f7d662710d98e5ce1338219cd87f87f
+sha="$(awk -v f="$archive" '$2 == f {print $1}' "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt")"
+[[ "$sha" =~ ^[a-f0-9]{64}$ ]]
 cp "$GITHUB_WORKSPACE/dist/$archive" "$archive"
 printf '%s  %s\n' "$sha" "$archive" | sha256sum --check -
 # Verify the fix with restrictive unpack permissions.

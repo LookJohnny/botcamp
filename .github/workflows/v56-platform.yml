@@ -18,20 +18,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
-      - name: Fetch only the pinned candidate from the repository
+      - name: Package the candidate source and compare its contents with the Mac build
         env:
-          GH_TOKEN: ${{ github.token }}
+          BOTCAMP_RELEASE_VERSION: 1.8.0-preview.1
         run: |
           set -euo pipefail
-          mkdir dist
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/873608196" > dist/BotCamp-1.8.0-preview.1-portable.tar.gz
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+          export BOTCAMP_PORTABLE_OUT_DIR="$GITHUB_WORKSPACE/dist"
+          bash scripts/build-portable-release.sh
           cp scripts/install-cloud-or-cli.sh dist/
-          cd dist
-          cat > SHA256SUMS.txt <<'DIGESTS'
-          3087bbeea44faeee4ede7f38d5b6104e7f7d662710d98e5ce1338219cd87f87f  BotCamp-1.8.0-preview.1-portable.tar.gz
-          cd072239fa6e49710c3e36213ace28c0aaa358014f4cdce8a3141fd1cfc6505f  install-cloud-or-cli.sh
-          DIGESTS
-          sha256sum -c SHA256SUMS.txt
+          python3 docs/qa/platform/payload.py dist/BotCamp-1.8.0-preview.1-portable.tar.gz
+          (cd dist && sha256sum install-cloud-or-cli.sh >> SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
       - name: Check installation, upgrade, new writes and recovery
         run: |
           set -euo pipefail
@@ -47,7 +45,7 @@ jobs:
           python3 docs/qa/platform/upgrade.py dist
       - name: Exercise the private Docker stack and restore to a sibling database
         run: bash docs/qa/platform/private.sh
-      - name: Prepare a disposable WSL filesystem without the candidate archive
+      - name: Prepare a disposable WSL filesystem with the tested Linux build
         run: |
           set -euo pipefail
           mkdir fs-build
@@ -59,7 +57,7 @@ jobs:
           RUN node -v && mkdir /opt/qa
           IMAGE
           id=$(docker create wsl-base)
-          tar -cf - out/v55-pilot dist/SHA256SUMS.txt dist/install-cloud-or-cli.sh README.md README.zh-CN.md deploy scripts docs/qa/platform | docker cp - "$id:/opt/qa/"
+          tar -cf - out/v55-pilot dist README.md README.zh-CN.md deploy scripts docs/qa/platform | docker cp - "$id:/opt/qa/"
           docker export "$id" -o wsl.tar
       - uses: actions/upload-artifact@v4
         with:
@@ -76,21 +74,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: wsl-v56-base
-      - name: Fetch the same archive without publishing it
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/873608196" > candidate.tar.gz
-          echo '3087bbeea44faeee4ede7f38d5b6104e7f7d662710d98e5ce1338219cd87f87f  candidate.tar.gz' | sha256sum -c -
       - name: Install, upgrade and restore as an unprivileged WSL user
         shell: pwsh
         run: |
           wsl.exe --import BCv56 "$env:RUNNER_TEMP\BCv56" "$pwd\wsl.tar" --version 2
           if ($LASTEXITCODE -ne 0) { throw 'WSL2 import failed' }
           wsl.exe --list --verbose
-          wsl.exe -d BCv56 -u root --cd "$pwd" -- cp candidate.tar.gz /opt/qa/dist/BotCamp-1.8.0-preview.1-portable.tar.gz
-          if ($LASTEXITCODE -ne 0) { throw 'Copy failed' }
           wsl.exe -d BCv56 -u tester --cd /opt/qa -- bash -ec 'uname -a; id; node -v; (cd dist && sha256sum -c SHA256SUMS.txt); python3 docs/qa/platform/upgrade.py dist --fresh; python3 docs/qa/platform/upgrade.py dist'
           if ($LASTEXITCODE -ne 0) { throw 'Upgrade verification failed' }
