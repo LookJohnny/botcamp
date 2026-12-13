@@ -263,12 +263,47 @@ it("gives parallel relays a bounded batch per configured slot without breaking a
   expect(sender.backlog().pending).toBe(0);
 });
 
-it("does not multiply per-tick failed requests during an outage", async () => {
-  const sender = new RegionRelay(db(), cn, vi.fn());
+it("keeps the v1 FIFO boundary at 64 events and delivers the 65th on the next flush", async () => {
+  const sender = new RegionRelay(db(), { ...cn, concurrency: 1 }, vi.fn());
+  const received: unknown[] = [];
+  const peer = new RegionRelay(db(), { ...us, concurrency: 1 }, value => { received.push(value); });
+  transport(packet => peer.handle(packet));
+  const messages = Array.from({ length: 65 }, (_, index) => ({ projectId: String(index % 2), index }));
+  const ids = messages.map(message => sender.enqueue(message));
+  await sender.flush();
+  expect(received).toEqual(messages.slice(0, 64));
+  expect(sender.backlog()).toMatchObject({ pending: 1, maxAttempts: 0 });
+  expect(ids.map(id => sender.status(id))).toEqual([...Array(64).fill("delivered"), "pending"]);
+  await sender.flush();
+  expect(received).toEqual(messages);
+  expect(sender.backlog().pending).toBe(0);
+  expect(ids.every(id => sender.status(id) === "delivered")).toBe(true);
+});
+
+it("limits an outage to exactly 64 of 300 ready lanes and drains every lane once after recovery", async () => {
+  const source = db(), destination = db();
+  const sender = new RegionRelay(source, cn, vi.fn());
+  const received: number[] = [];
+  const peer = new RegionRelay(destination, us, value => {
+    received.push((value as { index: number }).index);
+  });
   const failed = vi.fn(() => { throw Error("offline"); });
   transport(failed);
-  for (let i=0; i<300; i++) sender.enqueue({projectId:"project-"+i});
+  const expected = Array.from({ length: 300 }, (_, index) => index);
+  const ids = expected.map(index => sender.enqueue({ projectId: "project-" + index, index }));
   await sender.flush();
-  expect(sender.backlog()).toMatchObject({pending:300,maxAttempts:1});
-  expect(failed.mock.calls.length).toBeLessThanOrEqual(64);
+  expect(failed).toHaveBeenCalledTimes(64);
+  expect(sender.backlog()).toMatchObject({ pending: 300, maxAttempts: 1 });
+  expect(source.prepare("SELECT attempts, count(*) AS n FROM region_outbox GROUP BY attempts ORDER BY attempts").all())
+    .toEqual([{ attempts: 0, n: 236 }, { attempts: 1, n: 64 }]);
+  expect(received).toHaveLength(0);
+
+  transport(packet => peer.handle(packet));
+  await sender.flush();
+  expect(sender.backlog().pending).toBe(44);
+  await sender.flush();
+  expect(sender.backlog().pending).toBe(0);
+  expect(ids.every(id => sender.status(id) === "delivered")).toBe(true);
+  expect(received.sort((a, b) => a - b)).toEqual(expected);
+  expect(destination.prepare("SELECT count(*) AS n FROM region_inbox WHERE state='delivered'").get()?.n).toBe(300);
 });

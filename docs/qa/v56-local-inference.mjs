@@ -6,6 +6,7 @@ import { appendFileSync, createReadStream, mkdirSync, mkdtempSync, realpathSync,
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
+import { setTimeout as wait } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { LocalBotJobWorker } from "../../apps/runner/dist/bot-job-worker.js";
 import { localTextRequest } from "../../apps/runner/dist/v55-text.js";
@@ -48,7 +49,9 @@ const cleanup = [];
 try {
   const {cn, us, start, root, sites} = await isolatedPair({after:fn => cleanup.push(fn)});
   await start();
-  let pending;
+  let pending, heartbeatError;
+  let heartbeats = 0;
+  const holdFirst = process.env.BOTCAMP_QA_HOLD_FIRST === "1";
   for (const site of sites) {
     const {session_token:token} = await site.session("model" + site.region);
     site.home = body => site.api("/v1/platform/region", token, body &&
@@ -76,12 +79,41 @@ try {
           save(pending.name + ".response.json", raw);
           pending.output = JSON.parse(raw).choices[0].message.content.trim();
           pending.requestSha256 = sha(init.body);
+          if (pending.holdMs) await wait(pending.holdMs, undefined, {signal:init.signal});
           return response;
         }
         assert.ok(String(input).startsWith(site.origin() + "/v1/runner/"));
         return globalThis.fetch(input, init);
       },
     });
+    // Match the CLI cadence and renew only this synthetic Runner's active leases.
+    site.renewed = 0;
+    const heartbeat = async () => {
+      const response = await globalThis.fetch(site.origin() + "/v1/runner/heartbeat", {
+        method:"POST", redirect:"error", signal:globalThis.AbortSignal.timeout(10_000),
+        headers:{"content-type":"application/json", "x-device-credential":device.credential_token},
+        body:JSON.stringify({paused_locally:false, v55_text_only:true, active_workspace_roots:[],
+          runtime_inspections:[], active_jobs:site.worker.getActiveJobLeases()}),
+      });
+      assert.equal(response.status, 200, site.region + " heartbeat");
+      const ack = await response.json();
+      assert.ok(ack.ok && !ack.paused && ack.device_id === site.target.deviceId);
+      assert.ok(Number.isSafeInteger(ack.renewed_job_leases));
+      site.renewed += ack.renewed_job_leases;
+      heartbeats++;
+    };
+    await heartbeat();
+    let inFlight;
+    const timer = globalThis.setInterval(() => {
+      if (inFlight || heartbeatError) return;
+      inFlight = heartbeat().catch(error => { heartbeatError ??= error; })
+        .finally(() => { inFlight = undefined; });
+    }, 10_000);
+    site.stopHeartbeat = async () => {
+      globalThis.clearInterval(timer);
+      await inFlight;
+    };
+    cleanup.unshift(site.stopHeartbeat);
     const db = new DatabaseSync(site.env.BOTCAMP_PLATFORM_DB_PATH, {readOnly:true});
     cleanup.unshift(() => db.close());
     site.count = () => db.prepare("SELECT count(*) n FROM v55_execution_jobs").get().n;
@@ -108,16 +140,22 @@ try {
         assert.equal(site.count(), round);
         const role = site === cn ? "host" : "guest";
         const name = [trial, id, role].join("-");
-        pending = {name, region:site.region, goal, calls:0};
+        if (heartbeatError) throw heartbeatError;
+        const holdMs = holdFirst && round === 1 && site === cn ? 46_000 : 0;
+        const before = site.renewed;
+        pending = {name, region:site.region, goal, calls:0, holdMs};
         const begin = performance.now();
         const receipt = await site.worker.pollOnce();
         const elapsedMs = Math.round(performance.now() - begin);
+        if (heartbeatError) throw heartbeatError;
+        const renewed = site.renewed - before;
+        if (holdMs) assert.ok(elapsedMs > 45_000 && renewed > 0, "Missing long-run lease renewal");
         assert.equal(receipt.status, "completed", name);
         const work = await eventually(site.view, w => w.phase === "preview");
         assert.equal(pending.calls, 1);
         assert.ok(work.draft.text === pending.output && work.draft.hash === sha(pending.output));
         assert.ok(!work.myShared && !work.peerShared && !work.artifact);
-        const record = {trial, id, role, region:site.region, elapsedMs,
+        const record = {trial, id, role, region:site.region, elapsedMs, holdMs, renewed,
           requestSha256:pending.requestSha256, draftSha256:work.draft.hash, phase:work.phase};
         appendFileSync(join(dir, "receipts.jsonl"), JSON.stringify(record) + "\n");
         process.stdout.write(name + " " + elapsedMs + "ms preview\n");
@@ -131,7 +169,10 @@ try {
       }
     }
   }
-  save("complete.json", JSON.stringify({privateDrafts:round*2, shares:0, approvals:0, semanticReview:"required"}));
+  await Promise.all(sites.map(site => site.stopHeartbeat()));
+  if (heartbeatError) throw heartbeatError;
+  save("complete.json", JSON.stringify({privateDrafts:round*2, shares:0, approvals:0,
+    heartbeats, renewed:cn.renewed + us.renewed, semanticReview:"required"}));
 } finally {
   for (const fn of cleanup) await fn();
 }
