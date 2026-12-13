@@ -89,10 +89,10 @@ function side(isHost: boolean) {
   };
 }
 
-function setup() {
+function setup(goal = "制作活动手册") {
   const a = side(true);
   const b = side(false);
-  a.act("propose", 0, { goal: "制作活动手册" });
+  a.act("propose", 0, { goal });
   const proposal = a.take();
   b.receive(proposal);
   const grantBoth = (round = 1) => {
@@ -118,6 +118,19 @@ function setup() {
 }
 
 describe("Regional co-delivery using isolated member stores", () => {
+  it("preserves the agreed scope without assigning extra responsibilities to either writer", () => {
+    const goal = "发起方只写流程。受邀方只写报名和验收，限20人，每人交1件作品。";
+    const { a, b, grantBoth } = setup(goal);
+    grantBoth();
+    for (const [owner, role] of [[a, "发起方"], [b, "受邀方"]] as const) {
+      const prompt = owner.claim()?.prompt;
+      expect(prompt).toContain("你是" + role);
+      expect(prompt).toContain(goal);
+      expect(prompt).not.toMatch(/负责方案与具体实施|负责配套细节、验证方法与风险/);
+      expect(prompt).toContain("不得自行指定责任人");
+    }
+  });
+
   it.each([0, 1, 2, 3])("queues work only for both grants (mask %i)", (mask) => {
     const { a, b } = setup();
     if (mask & 1) { a.grant(); b.receive(a.take()); }

@@ -152,14 +152,16 @@ export class RegionWork {
       try {
         execution.assertTarget(target);
         if (r.peerUntil && !r.job) {
-          const role = ctx.isHost ? "发起方，负责方案与具体实施" : "受邀方，负责配套细节、验证方法与风险";
+          const role = ctx.isHost ? "发起方" : "受邀方";
           r.job = execution.enqueue({
             ...target, provider: "local", executionKey: "region:" + binding(ctx, r),
             expiresAt: new Date(until(r)).toISOString(),
             prompt: [
-              `你是${role}。请按以下共同目标直接完成自己的贡献。`,
-              "只使用提供的目标，不使用工具、文件、私有上下文或外部服务。输出可独立阅读的纯文本，不代人授权或验收。",
+              `你是${role}。请严格按照共同目标中给${role}的分工写作，只交付这一部分的正文。`,
+              "只使用提供的目标，不使用工具、文件、私有上下文或外部服务。不代人授权或验收。",
+              "仅保留本方任务明确要求的事实和数字。不得自行指定责任人、增加流程、承诺、建议或风险提示。未约定的内容省略。",
               JSON.stringify({ 目标: r.goal }),
+              `仅输出${role}负责的纯文本正文，不复述任务或分工，不加前言、解释或附注。`,
             ].join("\n"),
           });
         }

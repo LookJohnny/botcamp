@@ -33,6 +33,6 @@ print("Application outputs", len(dist), digest(dist))
 print("Application and packaging", len(own), digest(own))
 print("Entire payload including dependencies", len(entries), digest(entries))
 
-assert digest(own) == "4b8533ba8a6f6bc92050e0b79f4f2a94dc6a48d9948ba72d5793fca97065df52"
-if digest(entries) != "4ca47912f8c14c484af17799d6d045584c6fd47968c5f06904f4e6db6c0f8961":
+assert digest(own) == "a2becd910f6f48750d2f29975855c9cf15bc57f20fc3f47e2c05501d07de6766"
+if digest(entries) != "d5819b9ccae8da3af514255343c78d894d29250d89fee116f1e73d0c714a5c99":
     print("Platform dependency trees differ. Record this as a separate Linux build.")
