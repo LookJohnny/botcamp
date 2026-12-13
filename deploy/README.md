@@ -2,7 +2,7 @@
 
 For a paired CN and US installation, follow the [regional deployment and recovery guide](./REGIONS.md). The three standalone stacks below leave regional exchange off.
 
-For AWS, see the [two-site implementation plan and Terraform setup](./aws/README.md). The current stack uses one API writer per site. The managed stack is reserved for a future PostgreSQL runtime.
+For AWS, see the [two-site plan](./aws/README.md). The existing single-writer deployment uses SQLite. The managed Terraform stack still needs an application deployment and site-specific failover checks.
 
 On each Runner, `BOTCAMP_RUNNER_JOB_POLL_MS` starts at 800 ms and `BOTCAMP_RUNNER_JOB_POLL_MAX_MS` defaults to 10,000 ms. Idle and failed claims back off with jitter. Set both values equal for fixed polling. A device-scoped hint on the existing heartbeat can wake an idle Runner early. Claim authorization is still required. With these defaults an idle Runner may wait up to 10 seconds between retries, plus network and server time.
 
@@ -171,10 +171,10 @@ BOTCAMP_PLATFORM_DB_PATH="$restore/botcamp.sqlite" bin/botcamp server --host 127
 
 The snapshot database is named `botcamp.sqlite`. Keep `botcamp.sqlite.blobs` beside it when present. To use the default live filename `platform.sqlite`, rename **both** fileset paths together in a fresh offline copy. Stop writers before switching data directories. Confirm account ownership, message order and accepted tasks. Download a known nonempty attachment, compare its SHA-256 with the original, write a test message and confirm it survives a restart. If anything fails, retain both copies and investigate before switching.
 
-## Storage Architecture & Horizontal PostgreSQL Roadmap
+## Storage options
 
-- **BotCamp v1.x (Current — Single-Node Durable SQLite WAL)**: Platform records live in `platform.sqlite` with WAL journaling. External attachment bytes live in `platform.sqlite.blobs/`. Earlier compose templates included an unused `postgres` container (`DATABASE_URL` / `POSTGRES_PASSWORD`); this has been removed in v1.1 so operators do not run or back up an idle database container.
-- **BotCamp v2.x Roadmap (Horizontal Multi-Replica PostgreSQL)**: For multi-region active-active API replicas and horizontal write sharding beyond a single node's NVMe IOPS, a native PostgreSQL storage adapter (`DATABASE_URL` + Row-Level Security policies) and automated `platform.sqlite -> PostgreSQL` migration tool are planned on the v2.x enterprise roadmap.
+- **SQLite WAL** remains the default. Platform records live in `platform.sqlite` and external attachment bytes live in `platform.sqlite.blobs/`. Keep both on durable storage.
+- **PostgreSQL 17** is available on this branch. See the [local Compose stack](./postgres/README.md), [runtime and tests](../docs/postgres/README.md) and [offline migration and rollback](../docs/postgres/migration.md). Set `BOTCAMP_STORAGE_DRIVER=postgres` and supply `BOTCAMP_POSTGRES_URL` privately. Each site owns its schema, regional identity, files and event namespace. A generic `DATABASE_URL` does not switch storage. Keep the default SQLite bootstrap for local installations.
 
 ## Key Environment Variables
 

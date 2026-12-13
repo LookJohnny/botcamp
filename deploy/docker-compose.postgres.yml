@@ -1,0 +1,124 @@
+# Local self-hosting. Prepare images and private secrets as in postgres/README.md.
+# Neither PostgreSQL nor Redis is published to the host.
+name: botcamp-local-pg
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: botcamp_admin
+      POSTGRES_DB: botcamp
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --encoding=UTF8"
+    secrets: [pg_admin, pg_app]
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init-app.sh:/docker-entrypoint-initdb.d/10-botcamp.sh:ro
+    networks: [backend]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$(cat /run/secrets/pg_app)"
+          psql -X -h 127.0.0.1 -U botcamp_app -d botcamp -Atqc
+          "SELECT current_schema()='botcamp' AND to_regtype('public.vector') IS NOT NULL"
+          | grep -qx t
+      interval: 5s
+      timeout: 5s
+      start_period: 15s
+      retries: 20
+  redis:
+    image: redis:8.0-alpine
+    pull_policy: never
+    restart: unless-stopped
+    user: redis
+    secrets: [redis_app]
+    tmpfs: ["/tmp:mode=1777,noexec,nosuid,size=2m"]
+    networks: [backend]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        password="$$(cat /run/secrets/redis_app)"
+        printf %s "$$password" | grep -Eq '^[a-f0-9]{64}$$'
+        digest="$$(printf %s "$$password" | sha256sum | cut -d ' ' -f1)"
+        printf '%s\n' 'user default off' \
+          "user botcamp on #$$digest -@all +ping +publish +subscribe +unsubscribe &botcamp:invalidate:v1:local" > /tmp/botcamp.acl
+        unset password digest
+        exec redis-server --aclfile /tmp/botcamp.acl --save "" --appendonly no
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$(cat /run/secrets/redis_app)" redis-cli --user botcamp ping | grep -qx PONG
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  api:
+    image: botcamp:local-postgres
+    pull_policy: never
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4020"
+      BOTCAMP_DEPLOYMENT_MODE: private
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      BOTCAMP_CLEAN_WORKSPACE: "true"
+      BOTCAMP_PUBLIC_DIRECTORY_ENABLED: "false"
+      BOTCAMP_EXTERNAL_SAAS_SYNC: "false"
+      BOTCAMP_STORAGE_DRIVER: postgres
+      BOTCAMP_POSTGRES_SCHEMA: botcamp
+      BOTCAMP_PG_BLOB_DIR: /app/.botcamp-data/pg-botcamp.blobs
+      BOTCAMP_REDIS_NAMESPACE: local
+    secrets: [pg_app, redis_app, notification_key]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        for file in pg_app redis_app notification_key; do
+          value="$$(cat /run/secrets/$$file)"
+          printf %s "$$value" | grep -Eq '^[a-f0-9]{64}$$'
+        done
+        unset value
+        export BOTCAMP_POSTGRES_URL="postgresql://botcamp_app:$$(cat /run/secrets/pg_app)@db:5432/botcamp"
+        export BOTCAMP_REDIS_URL="redis://botcamp:$$(cat /run/secrets/redis_app)@redis:6379"
+        export BOTCAMP_REDIS_SECRET="$$(cat /run/secrets/notification_key)"
+        exec node services/api/dist/cli.js
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [backend, web]
+    ports:
+      - "127.0.0.1:${BOTCAMP_LOCAL_PORT:-4020}:4020"
+    volumes:
+      - api_data:/app/.botcamp-data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4020/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 15
+
+networks:
+  backend:
+    internal: true
+  web:
+    driver: bridge
+volumes:
+  pg_data:
+  api_data:
+secrets:
+  pg_admin:
+    file: ${BOTCAMP_SECRETS_DIR:?Set BOTCAMP_SECRETS_DIR}/admin.pass
+  pg_app:
+    file: ${BOTCAMP_SECRETS_DIR:?Set BOTCAMP_SECRETS_DIR}/app.pass
+  redis_app:
+    file: ${BOTCAMP_SECRETS_DIR:?Set BOTCAMP_SECRETS_DIR}/redis.pass
+  notification_key:
+    file: ${BOTCAMP_SECRETS_DIR:?Set BOTCAMP_SECRETS_DIR}/key.pass

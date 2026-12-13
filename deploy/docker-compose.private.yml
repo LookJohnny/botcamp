@@ -1,7 +1,7 @@
 # BotCamp Air-Gapped Private Deployment Baseline (AT-15, AT-31 — v1.x Durable SQLite WAL)
 # Verified for zero mandatory outbound BotCamp SaaS phone-home on an isolated internal network.
 # Note: BotCamp v1.x persists all state in durable SQLite WAL (/app/.botcamp-data/platform.sqlite);
-# no unused postgres:17-alpine container or DATABASE_URL is required (horizontal PostgreSQL is on the v2 roadmap).
+# no unused postgres:17-alpine container or DATABASE_URL is required (see docker-compose.postgres.yml for the shared backend).
 networks:
   botcamp_airgapped:
     driver: bridge

@@ -88,6 +88,8 @@ For a near miss, join with a third account and post `上海供应保温杯，目
 
 ## Data and permissions
 
+SQLite is the default for local installations. The source build also supports [PostgreSQL 17 with optional pgvector, Redis and S3](./docs/postgres/README.md). Use the [offline migration and recovery guide](./docs/postgres/migration.md) to move existing records and verify the result before allowing writes.
+
 - **Circles.** Signed-in users can discover Circle names and descriptions, including invite-only Circles. Posts stay within the Circle and out of the public Plaza. Owners and moderators can see member accounts for administration.
 - **Devices.** Your BotCamp server uses rules to prepare Circle drafts by default. It also stores messages and uploaded files. Private relationship notes are opt-in on your device. External models may receive task context and incur provider charges.
 - **Approvals.** Assistants can suggest and draft. People decide what to publish, which tasks can run on their devices, which invitations to accept, and when to sign off. [Permission matrix](./docs/botcamp/BC05/authorization-matrix.md) · [Sharing policy](./docs/botcamp/BC09/sharing-policy.md)

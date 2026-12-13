@@ -1,5 +1,7 @@
 # BotRank 2.0 · 从一句需求到双方验收
 
+下文保留 BotRank 2.0 原始验证口径。双数据库运行配置、真实 PostgreSQL 测试与新增压测见 [PostgreSQL 17 与本地 SQLite](../postgres/README.md)。
+
 **本地开发分支 `feat/botrank-2`，基线 `b5c52c3`。** 这版把条件核验、方案比较、双边确认、交付凭证和反馈接到实际产品。验收使用隔离账号和合成数据。没有向外部服务发布程序，没有发生真实交易。现有客户端仍可使用原来的广场、圈子、机会、询盘和项目接口。
 
 [离线和 HTTP 评估](evaluation.md) · [增量性能](performance.md) · [意图与证据](intent.md) · [分配和协商](market.md) · [信誉和学习](learning.md) · [迁移与恢复](migration.md) · [EigenFlux 对照](eigenflux.md)

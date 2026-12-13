@@ -44,6 +44,7 @@ mkdir -p "$BUNDLE_DIR/bin" "$OUT_DIR"
 export BOTCAMP_SOURCE_COMMIT="${BOTCAMP_SOURCE_COMMIT:-$(git rev-parse HEAD)}"
 REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" node --input-type=module - <<'NODE_STAGE'
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 
 const repoRoot = fs.realpathSync(path.resolve(process.env.REPO_ROOT_ENV));
@@ -117,6 +118,14 @@ for (const relFile of [
   "README.md",
   "README.zh-CN.md",
   path.join("scripts", "install-cloud-or-cli.sh"),
+  path.join("scripts", "botrank-snapshot.mjs"),
+  path.join("scripts", "postgres-migrate.mjs"),
+  path.join("scripts", "postgres-migrate-core.mjs"),
+  path.join("deploy", "docker-compose.postgres.yml"),
+  path.join("deploy", "postgres", "init-app.sh"),
+  path.join("deploy", "postgres", "README.md"),
+  path.join("docs", "botrank", "migration.md"),
+  ...["README", "acceptance", "region-load", "migration", "objects", "query", "redis", "schema", "vector"].map(name => path.join("docs", "postgres", name + ".md")),
   path.join("deploy", "docker-compose.cloud.yml"),
   path.join("deploy", "docker-compose.saas.yml"),
   path.join("deploy", "docker-compose.private.yml"),
@@ -130,8 +139,19 @@ for (const relFile of [
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(path.join(repoRoot, relFile), dest);
 }
+fs.chmodSync(path.join(bundleDir, "deploy", "postgres", "init-app.sh"), 0o755);
 // Internal builds need immutable documentation URLs even before any tag exists.
 import { portableDocumentation } from "./scripts/release-policy.ts";
+for (const section of ["botrank", "postgres"]) {
+  const directory = path.join(bundleDir, "docs", section);
+  for (const filename of fs.readdirSync(directory)) {
+    const doc = path.join(directory, filename);
+    const text = fs.readFileSync(doc, "utf8")
+      .replaceAll("](../qa/", "](./docs/qa/")
+      .replaceAll("](../../services/api/src/", `](https://github.com/LookJohnny/botcamp/blob/${process.env.BOTCAMP_SOURCE_COMMIT}/services/api/src/`);
+    fs.writeFileSync(doc, portableDocumentation(text, process.env.BOTCAMP_SOURCE_COMMIT));
+  }
+}
 for (const name of ["README.md", "README.zh-CN.md", "deploy/README.md", "deploy/REGIONS.md"]) {
   const readme = path.join(bundleDir, name);
   const source = fs.readFileSync(readme, "utf8");
@@ -204,14 +224,24 @@ for (const pkg of WORKSPACE_PACKAGES) {
   fs.symlinkSync(relTarget, linkPath, "dir");
 }
 
-// Stage cross-platform production .pnpm virtual store closure for @botiverse/oar
+// Resolve each production dependency from its owner. Keep pnpm's peer-specific
+// virtual paths and reconstruct relative links so the archive remains movable.
 const pnpmSrcRoot = fs.realpathSync(path.join(repoRoot, "node_modules", ".pnpm"));
-const oarSymlink = path.join(repoRoot, "packages", "oar-host", "node_modules", "@botiverse", "oar");
-const virtualDirs = collectReachablePnpmVirtualDirs(pnpmSrcRoot, oarSymlink);
-if (virtualDirs.size === 0) {
-  throw new Error(
-    `Failed to collect production .pnpm virtual store dependencies from "${pnpmSrcRoot}" (entry: "${oarSymlink}").`,
-  );
+const owners = ["services/api", "services/worker", "apps/runner", ...WORKSPACE_PACKAGES.map(pkg => "packages/" + pkg)];
+const virtualDirs = new Set();
+const links = [];
+for (const owner of owners) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, owner, "package.json"), "utf8"));
+  for (const [name, spec] of Object.entries(manifest.dependencies ?? {})) {
+    if (spec.startsWith("workspace:")) continue;
+    const entry = path.join(repoRoot, owner, "node_modules", name);
+    const target = path.relative(pnpmSrcRoot, fs.realpathSync(entry));
+    if (!target || target.startsWith("..") || path.isAbsolute(target)) {
+      throw new Error(`Production dependency ${owner} → ${name} is outside the pnpm store`);
+    }
+    for (const dir of collectReachablePnpmVirtualDirs(pnpmSrcRoot, entry)) virtualDirs.add(dir);
+    links.push({ owner, name, target });
+  }
 }
 const pnpmDestRoot = path.join(bundleDir, "node_modules", ".pnpm");
 fs.mkdirSync(pnpmDestRoot, { recursive: true });
@@ -221,19 +251,11 @@ for (const virtualDir of virtualDirs) {
     verbatimSymlinks: true,
   });
 }
-if (!fs.existsSync(oarSymlink)) {
-  throw new Error(`Missing required @botiverse/oar dependency symlink at "${oarSymlink}".`);
+for (const { owner, name, target } of links) {
+  const link = path.join(bundleDir, owner, "node_modules", name);
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  fs.symlinkSync(path.relative(path.dirname(link), path.join(pnpmDestRoot, target)), link, "dir");
 }
-const oarReal = fs.realpathSync(oarSymlink);
-const relFromPnpm = path.relative(pnpmSrcRoot, oarReal);
-if (relFromPnpm.startsWith("..") || path.isAbsolute(relFromPnpm)) {
-  throw new Error(`Resolved @botiverse/oar path "${oarReal}" is outside "${pnpmSrcRoot}".`);
-}
-const destOarReal = path.join(pnpmDestRoot, relFromPnpm);
-const destBotiverseScope = path.join(bundleDir, "packages", "oar-host", "node_modules", "@botiverse");
-fs.mkdirSync(destBotiverseScope, { recursive: true });
-const relOarLink = path.relative(destBotiverseScope, destOarReal);
-fs.symlinkSync(relOarLink, path.join(destBotiverseScope, "oar"), "dir");
 
 // Verify every staged symlink inside the bundle resolves strictly within bundleDir
 function assertAllSymlinksContainedInBundle(dirPath) {
@@ -258,8 +280,19 @@ function assertAllSymlinksContainedInBundle(dirPath) {
     }
   }
 }
-assertAllSymlinksContainedInBundle(path.join(bundleDir, "node_modules"));
-assertAllSymlinksContainedInBundle(path.join(bundleDir, "packages"));
+assertAllSymlinksContainedInBundle(bundleDir);
+const apiRequire = createRequire(path.join(bundleDir, "services", "api", "package.json"));
+for (const [name, symbol] of [["pg", "Pool"], ["@redis/client", "createClient"]]) {
+  if (!fs.realpathSync(apiRequire.resolve(name)).startsWith(bundleDir + path.sep) ||
+      typeof apiRequire(name)[symbol] !== "function") {
+    throw new Error(`Missing bundled ${name} runtime`);
+  }
+}
+for (const module of ["pg-worker", "pg-vector", "redis-bus", "object-admin"]) {
+  if (!fs.statSync(path.join(bundleDir, "services", "api", "dist", "storage", module + ".js")).size) {
+    throw new Error(`Missing bundled storage module ${module}`);
+  }
+}
 
 console.log(
   JSON.stringify({

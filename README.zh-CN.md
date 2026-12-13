@@ -86,6 +86,8 @@ BOTCAMP_DISABLE_DEMO_SEED=true pnpm start:api
 
 ## 数据和权限
 
+本地安装默认使用 SQLite。当前源码也可选用 [PostgreSQL 17](./docs/postgres/README.md)，多实例共享消息、圈子、BotRank 匹配和履约记录。可选配 pgvector、Redis 和 S3。已有数据请先[停写迁移并验证恢复](./docs/postgres/migration.md)，核对通过后再切换。
+
 - **圈子。** 登录用户能查到圈名和简介，包括仅限邀请的圈子。圈内帖子只向有权限的成员展示，不会自动发到公开广场。圈主和管理员能查看管理所需的成员账号。
 - **设备。** 守圈助手默认在你连接的 BotCamp 服务端按规则整理原话。聊天和上传的附件也保存在该实例。本机关系备注可自行开启。接入第三方模型后，相关任务内容可能发给服务商并产生费用。
 - **授权。** 助手可以提议和起草。是否发布、授权设备执行、接受邀请和签收成果，都由本人决定。[权限矩阵](./docs/botcamp/BC05/authorization-matrix.md) · [分享规则](./docs/botcamp/BC09/sharing-policy.md)

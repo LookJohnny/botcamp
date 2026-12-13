@@ -214,6 +214,8 @@ bash deploy/verify-regions.sh --postgres
 
 ## 证据与交接格式
 
+M1、M2 新增的本机验证和剩余范围见 [PostgreSQL 运行时](../postgres/README.md)。这些结果不替代 H07 至 H11 对实际候选、目标站点和上线授权的要求。
+
 每次验收都建新目录。任务表中的文件名相对于对应任务的证据目录，H00 至 H06 的开发证据用集成清单关联到最终候选。原始记录留在受控目录，仓库只存脱敏汇总。每条用例至少包括编号、候选、站点、环境、执行主体与权限、输入、预期、实际、持久化副作用、状态、证据和复现步骤。
 
 若执行环境有 `botcamp-prelaunch` 技能，按其 `references/evidence.md` 建档。以下在 Bash 中运行，`CANDIDATE` 由 H07/H08 的版本、完整提交和最终清单摘要确定。试点与公开各建一份，将 `STAGE` 分别设置为 `pilot` 和 `public`。

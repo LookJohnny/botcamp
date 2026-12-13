@@ -1,6 +1,6 @@
 # BotCamp SaaS Production Deployment Baseline (v1.x Durable SQLite WAL)
 # Note: BotCamp v1.x persists all state in durable SQLite WAL (/app/.botcamp-data/platform.sqlite);
-# no unused postgres:17-alpine container or DATABASE_URL is required (horizontal PostgreSQL is on the v2 roadmap).
+# no unused postgres:17-alpine container or DATABASE_URL is required (see docker-compose.postgres.yml for the shared backend).
 services:
   api:
     build:

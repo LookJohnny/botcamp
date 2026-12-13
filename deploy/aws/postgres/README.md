@@ -1,5 +1,7 @@
 # 区域数据迁移演练
 
+此目录保留早期区域表演练。迁移现有服务请用[全平台迁移和反向恢复](../../../docs/postgres/migration.md)，按[验收说明](../../../docs/postgres/README.md)验证实际 PostgreSQL 运行时。
+
 在来源区域的隔离测试机上使用 Node 24 和 PostgreSQL 17 的 `initdb`、`pg_ctl`、`psql`。用普通用户运行，确保本地临时目录加密且有足够空间容纳快照、导出数据和临时数据库。先在源码根目录用合成数据验证。
 
 ```sh

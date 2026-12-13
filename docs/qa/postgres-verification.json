@@ -1,0 +1,259 @@
+{
+  "database": "PostgreSQL 17.12",
+  "vector": "0.8.0",
+  "node": "24.22.3",
+  "fullCheck": {
+    "passed": 2006,
+    "skipped": 3,
+    "filesPassed": 143,
+    "pgStatements": 2087
+  },
+  "replicas": {
+    "processes": 3,
+    "accounts": 2,
+    "duplicatePublishes": 12,
+    "activeOffers": 1,
+    "confirmedMatches": 1,
+    "rls": true,
+    "sharedPostLimit": true,
+    "sharedFeedCursor": true,
+    "singleUseTicket": true,
+    "revocation": true,
+    "crashRecovery": true,
+    "exclusiveSchedule": true,
+    "rollback": true,
+    "concurrentExpiry": true
+  },
+  "migration": {
+    "ok": true,
+    "server": 170012,
+    "imported": {
+      "tables": 162,
+      "rows": 92,
+      "objects": 386,
+      "sequences": 171,
+      "files": 1,
+      "protected": 14
+    },
+    "exported": {
+      "tables": 164,
+      "rows": 99,
+      "objects": 388,
+      "sequences": 173,
+      "files": 2,
+      "protected": 14
+    },
+    "vectors": 2
+  },
+  "replay": {
+    "passed": 360,
+    "failed": 0,
+    "pending": 0,
+    "suites": {
+      "v55-circle-scopes.test.ts": {
+        "postgresStores": 10,
+        "sqliteFiles": 0,
+        "passed": 10,
+        "durationMs": 5121
+      },
+      "v55-discovery.test.ts": {
+        "postgresStores": 61,
+        "sqliteFiles": 0,
+        "passed": 54,
+        "durationMs": 20672
+      },
+      "circle-governance.test.ts": {
+        "postgresStores": 8,
+        "sqliteFiles": 0,
+        "passed": 8,
+        "durationMs": 2510
+      },
+      "region-work.test.ts": {
+        "postgresStores": 44,
+        "sqliteFiles": 0,
+        "passed": 23,
+        "durationMs": 62061
+      },
+      "region-projects.test.ts": {
+        "postgresStores": 27,
+        "sqliteFiles": 7,
+        "passed": 11,
+        "durationMs": 43003
+      },
+      "bc08-bc09-handoff-and-governance.test.ts": {
+        "postgresStores": 9,
+        "sqliteFiles": 0,
+        "passed": 10,
+        "durationMs": 2297
+      },
+      "circle-scenarios.test.ts": {
+        "postgresStores": 21,
+        "sqliteFiles": 0,
+        "passed": 21,
+        "durationMs": 31868
+      },
+      "v55-projects.test.ts": {
+        "postgresStores": 20,
+        "sqliteFiles": 0,
+        "passed": 20,
+        "durationMs": 29889
+      },
+      "botrank-service.test.ts": {
+        "postgresStores": 13,
+        "sqliteFiles": 0,
+        "passed": 10,
+        "durationMs": 18520
+      },
+      "v52-true-demand-commercial-wedge.test.ts": {
+        "postgresStores": 9,
+        "sqliteFiles": 0,
+        "passed": 10,
+        "durationMs": 23373
+      },
+      "v55-commercial-regressions.test.ts": {
+        "postgresStores": 12,
+        "sqliteFiles": 0,
+        "passed": 36,
+        "durationMs": 17861
+      },
+      "botrank-sampling.test.ts": {
+        "postgresStores": 12,
+        "sqliteFiles": 0,
+        "passed": 12,
+        "durationMs": 14784
+      },
+      "circle-hub.test.ts": {
+        "postgresStores": 10,
+        "sqliteFiles": 0,
+        "passed": 10,
+        "durationMs": 12017
+      },
+      "v14-golden-paths-backend.test.ts": {
+        "postgresStores": 6,
+        "sqliteFiles": 0,
+        "passed": 5,
+        "durationMs": 9613
+      },
+      "v40-sovereign-distribution-and-circles.test.ts": {
+        "postgresStores": 8,
+        "sqliteFiles": 0,
+        "passed": 7,
+        "durationMs": 8916
+      },
+      "botrank-offline-http.test.ts": {
+        "postgresStores": 1,
+        "sqliteFiles": 0,
+        "passed": 1,
+        "durationMs": 6054
+      },
+      "region-admission.test.ts": {
+        "postgresStores": 17,
+        "sqliteFiles": 0,
+        "passed": 12,
+        "durationMs": 17665
+      },
+      "v53-deal-os-moat-and-escrow.test.ts": {
+        "postgresStores": 8,
+        "sqliteFiles": 0,
+        "passed": 8,
+        "durationMs": 10143
+      },
+      "circle-hub-controls.test.ts": {
+        "postgresStores": 6,
+        "sqliteFiles": 0,
+        "passed": 6,
+        "durationMs": 7217
+      },
+      "botrank-commerce.test.ts": {
+        "postgresStores": 6,
+        "sqliteFiles": 0,
+        "passed": 6,
+        "durationMs": 6856
+      },
+      "bc05-bc06-isolation-and-idempotency.test.ts": {
+        "postgresStores": 7,
+        "sqliteFiles": 0,
+        "passed": 6,
+        "durationMs": 9537
+      },
+      "v54-a2a-five-pillars-and-sdk.test.ts": {
+        "postgresStores": 5,
+        "sqliteFiles": 0,
+        "passed": 6,
+        "durationMs": 6062
+      },
+      "v55-execution.test.ts": {
+        "postgresStores": 22,
+        "sqliteFiles": 0,
+        "passed": 14,
+        "durationMs": 13269
+      },
+      "botrank-policy.test.ts": {
+        "postgresStores": 5,
+        "sqliteFiles": 0,
+        "passed": 5,
+        "durationMs": 6424
+      },
+      "v09-step1-workspace-loop.test.ts": {
+        "postgresStores": 3,
+        "sqliteFiles": 1,
+        "passed": 5,
+        "durationMs": 6384
+      },
+      "v55-builtin-delivery.test.ts": {
+        "postgresStores": 6,
+        "sqliteFiles": 0,
+        "passed": 6,
+        "durationMs": 7720
+      },
+      "botrank-plaza.test.ts": {
+        "postgresStores": 5,
+        "sqliteFiles": 0,
+        "passed": 5,
+        "durationMs": 6103
+      },
+      "v09-step2-multi-bot-handoff.test.ts": {
+        "postgresStores": 3,
+        "sqliteFiles": 2,
+        "passed": 5,
+        "durationMs": 5407
+      },
+      "v09-step3-rich-im-search-uploads.test.ts": {
+        "postgresStores": 3,
+        "sqliteFiles": 1,
+        "passed": 5,
+        "durationMs": 4426
+      },
+      "circle-public-boundaries.test.ts": {
+        "postgresStores": 3,
+        "sqliteFiles": 0,
+        "passed": 3,
+        "durationMs": 3035
+      },
+      "region-sync.test.ts": {
+        "postgresStores": 6,
+        "sqliteFiles": 0,
+        "passed": 6,
+        "durationMs": 6085
+      },
+      "circle-public-matching.test.ts": {
+        "postgresStores": 0,
+        "sqliteFiles": 0,
+        "passed": 3,
+        "durationMs": 19
+      },
+      "circle-matching-edge.test.ts": {
+        "postgresStores": 0,
+        "sqliteFiles": 0,
+        "passed": 9,
+        "durationMs": 17
+      },
+      "v55-group-retry.test.ts": {
+        "postgresStores": 4,
+        "sqliteFiles": 0,
+        "passed": 2,
+        "durationMs": 2598
+      }
+    }
+  }
+}
