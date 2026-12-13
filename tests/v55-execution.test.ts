@@ -341,7 +341,7 @@ describe("Headless V55 entry points", () => {
     });
     const host = person("v55_cli_host");
     const guest = person("v55_cli_guest");
-    const local = ["--db-path", db, "--token", host.session_token];
+    const local = [...(gw.platformStore.getStorageBackendMetadata().driver==="postgres"?["--postgres"]:["--db-path",db]), "--token", host.session_token];
     const remote = ["--api-url", apiUrl, "--token", host.session_token];
     const peer = ["--api-url", apiUrl, "--token", guest.session_token];
     const cli = (auth: string[], action: string, input?: object) =>

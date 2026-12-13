@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import { objectStore, sha256 } from "../storage/s3-objects.js";
 
 export const FEATURE_VERSION = "botrank-v2.1";
 export const RULES = "botrank-rules-2";
@@ -141,11 +142,22 @@ export function readModelConfig(env = process.env): ModelConfig {
   const rules: ModelConfig = { mode: "rules", exploration: mode === "shadow" ? 0 : exploration };
   if (mode !== "shadow" && mode !== "ab" && mode !== "live") return rules;
   const file = env["BOTRANK_MODEL_FILE"];
-  if (!file) return rules;
+  const pin = env["BOTRANK_MODEL_SHA256"];
+  if ((!file && !pin) || (pin !== undefined && !/^[a-f0-9]{64}$/.test(pin))) return rules;
   try {
-    const info = statSync(file);
-    if (!info.isFile() || info.size > 65_536) return rules;
-    const model = validateModel(JSON.parse(readFileSync(file, "utf8")));
+    let bytes: Buffer | undefined;
+    if (file) {
+      try {
+        const info = statSync(file);
+        if (info.isFile() && info.size <= 65_536) {
+          const local = readFileSync(file);
+          if (local.length <= 65_536 && (!pin || sha256(local) === pin)) bytes = local;
+        }
+      } catch { /* A pinned object may still be available to this replica. */ }
+    }
+    if (!bytes && pin) bytes = objectStore(env)?.getSync({ kind: "model", sha256: pin });
+    if (!bytes) return rules;
+    const model = validateModel(JSON.parse(bytes.toString("utf8")));
     const percent = Number(env["BOTRANK_MODEL_PERCENT"] ?? 10);
     if (!Number.isFinite(percent) || percent < 0 || percent > 100) return rules;
     return { mode, model, percent, exploration };

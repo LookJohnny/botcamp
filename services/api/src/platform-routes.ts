@@ -4578,13 +4578,13 @@ export async function handlePlatformRoute(
     const contentBase64 = asOptionalString(payload["content_base64"]) ?? "";
     const threadId = asOptionalString(payload["thread_id"]) ?? null;
 
-    const upload = ctx.store.createUpload({
+    const upload = await ctx.store.createUploadForRequest({
       uploaderActorId: me.actor_id,
       filename,
       mimeType,
       contentBase64,
       threadId,
-    });
+    }, () => resolvePlatformActor({ ctx, headers, bearerToken, searchParams, method }).actor_id === me.actor_id);
 
     return {
       status: 201,
@@ -4597,8 +4597,10 @@ export async function handlePlatformRoute(
   );
   if (method === "GET" && uploadRawMatch) {
     const uploadId = decodeSegment(uploadRawMatch[1]);
-    const meta = ctx.store.getUploadMetadataForActor(uploadId, me.actor_id);
-    if (!ctx.store.hasReadableUploadBlob(uploadId)) {
+    const object = await ctx.store.getObjectUploadForActor(uploadId, me.actor_id,
+      () => resolvePlatformActor({ ctx, headers, bearerToken, searchParams, method }).actor_id === me.actor_id);
+    const meta = object?.upload ?? ctx.store.getUploadMetadataForActor(uploadId, me.actor_id);
+    if (!object && !ctx.store.hasReadableUploadBlob(uploadId)) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
         404,
@@ -4617,7 +4619,7 @@ export async function handlePlatformRoute(
         body: "",
       };
     }
-    const raw = ctx.store.getUploadRawForActor(uploadId, me.actor_id);
+    const raw = object ?? ctx.store.getUploadRawForActor(uploadId, me.actor_id);
     const safeAsciiName = raw.upload.filename.replace(/[^\x20-\x7e]|["\\]/g, "_");
     return {
       status: 200,
@@ -12509,6 +12511,10 @@ export async function handlePlatformRoute(
         403,
         "仅平台管理员可执行在线数据备份。",
       );
+    }
+    if(ctx.store.getStorageBackendMetadata().driver==="postgres"){
+      throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION,409,
+        "此服务使用 PostgreSQL，请由运维执行数据库与附件联合备份。");
     }
     const configuredBackupDir = (process.env["BOTCAMP_BACKUP_DIR"] ?? "").trim();
     const isLoopback = req.isLoopbackRequest === true;

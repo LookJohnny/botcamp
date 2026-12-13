@@ -1,3 +1,4 @@
+import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
 import {sampleProgress} from "./sampling.js";
 import {agreementRequest} from "./agreements.js";
 import { canUseCommerceRecommendation } from "./market-commerce.js";
@@ -65,6 +66,7 @@ function checkOffer(mine:BotRankIntent,peer:BotRankIntent,t:BotRankTerms) {
   return evaluatePair(buyer,seller).status;
 }
 
+
 export class BotRankService {
   readonly db:DatabaseSync;
   private readonly store:PlatformStore;
@@ -74,6 +76,7 @@ export class BotRankService {
     this.store=store;
     this.db=store.getDatabaseHandle();
     migrate(this.db);
+    initRankPolicies(this.db);
     learning(this.db);
     this.index=new BotRankIndex(this.db);
     this.talks=new BotRankNegotiations(this.db);
@@ -127,19 +130,19 @@ export class BotRankService {
         }else{
           const draftId=randomUUID();
           const now=Date.now();
-          atomic(this.db,()=>{
+          atomic(this.db,()=>rankContext(this.db,owner,g.scope,()=>{
             this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
             this.db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,capability,previous,form,created)
               VALUES(?,?,?,?,'draft',?,?,?,?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),
               cap?JSON.stringify(cap):"",a.previousId??"",JSON.stringify(a.fields??{}),now);
-          });
+          }));
           result={...empty(),draftId,draft,...(cap?{draftCapability:cap}:{})};
           if(a.model&&!draft.evidence.some(e=>e.source==="agent"))result.notice="模型没有补充可核验字段，已保留规则结果。";
         }
       }else{
         result=atomic(this.db,()=>{
           if(!sessionCheck() || access(this.db,owner,g.circle,write).version!==g.version)denied();
-          return this.execute(owner,g,a,delegated);
+          return rankContext(this.db,owner,g.scope,()=>this.execute(owner,g,a,delegated));
         });
       }
       if(g.circle)result.circleId=g.circle;

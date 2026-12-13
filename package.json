@@ -14,6 +14,7 @@
     "typecheck": "pnpm -r typecheck && tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:postgres": "bash scripts/test-postgres-local.sh",
     "verify:clean-room": "node scripts/verify-clean-room.ts",
     "generate:manifest": "node scripts/generate-dependency-manifest.ts",
     "start:api": "node services/api/dist/cli.js",

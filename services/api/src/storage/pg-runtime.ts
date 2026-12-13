@@ -1,0 +1,91 @@
+import type { DatabaseSync } from "node:sqlite";
+import { isPostgres, pgNative } from "./postgres.js";
+
+// Only the trusted server owns connections. An actor context further restricts
+// its normal matching operations. A raw connection without a context sees no
+// protected rows. Admin and cross-party lifecycle operations use the backend.
+const backend = "current_setting('botcamp.mode',true)='backend'";
+const own = "current_setting('botcamp.mode',true)='request' AND owner=current_setting('botcamp.actor',true)";
+function policy(table:string, read:string, write:string) {
+  return `
+    ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE ${table} FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS bc_read ON ${table};
+    DROP POLICY IF EXISTS bc_owner ON ${table};
+    CREATE POLICY bc_read ON ${table} FOR SELECT USING (${backend} OR (${read}));
+    CREATE POLICY bc_owner ON ${table} FOR ALL USING (${backend} OR (${write}))
+        WITH CHECK (${backend} OR (${write}));`;
+}
+
+const actor="current_setting('botcamp.actor',true)";
+const requesting="current_setting('botcamp.mode',true)='request'";
+const membership=`thread_id IN (SELECT m.thread_id FROM im_members m WHERE m.actor_id=${actor})`;
+const thread=`thread_id IN (SELECT t.thread_id FROM im_threads t)`;
+const workspace=`task_id IN (SELECT w.task_id FROM workspace_tasks w)`;
+const readers:Record<string,string>={
+  platform_sessions:`actor_id=${actor}`,
+  im_members:`actor_id=${actor}`,
+  im_threads:`(thread_kind='channel' AND is_public=1) OR ${membership}`,
+  im_messages:thread,
+  platform_uploads:`uploader_actor_id=${actor} OR ${membership}`,
+  workspace_tasks:`requested_by_actor_id=${actor} OR ${membership}`,
+  workspace_artifacts:workspace,
+  workspace_task_reviews:workspace,
+  platform_task_scoped_grants:"false",
+};
+export const protectedTables=[...Object.keys(readers),"__bc_sse_ticket","__bc_feed_snapshot","br_intents","br_exchange","br_identity"];
+
+export function initSharedState(db:DatabaseSync) {
+  pgNative(db,`
+    CREATE TABLE IF NOT EXISTS __bc_post_quota(
+      owner text NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,expires bigint NOT NULL);
+    CREATE INDEX IF NOT EXISTS __bc_quota_actor ON __bc_post_quota(owner,expires);
+    CREATE INDEX IF NOT EXISTS __bc_quota_expiry ON __bc_post_quota(expires);
+    CREATE TABLE IF NOT EXISTS __bc_sse_ticket(
+      digest text PRIMARY KEY,owner text NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      session_token text REFERENCES platform_sessions(session_token) ON DELETE CASCADE,expires bigint NOT NULL);
+    CREATE INDEX IF NOT EXISTS __bc_ticket_expiry ON __bc_sse_ticket(expires);
+    CREATE INDEX IF NOT EXISTS __bc_ticket_session ON __bc_sse_ticket(session_token);
+    CREATE TABLE IF NOT EXISTS __bc_feed_snapshot(
+      id text PRIMARY KEY,owner text NOT NULL,filter_key text NOT NULL,ids text NOT NULL,expires bigint NOT NULL);
+    CREATE INDEX IF NOT EXISTS __bc_feed_expiry ON __bc_feed_snapshot(expires);
+    ${Object.entries(readers).map(([table,read])=>policy(table,`${requesting} AND (${read})`,"false")).join("\n")}
+    ${policy("__bc_sse_ticket","false","false")}
+    ${policy("__bc_feed_snapshot",own,own)}`);
+}
+export function initRankPolicies(db:DatabaseSync) {
+  if (!isPostgres(db)) return;
+  // A peer's active intent is evaluated by the server only inside the
+  // authorized scope. Disclosure is a separate, narrower projection.
+  const visible = `(${own}) OR (current_setting('botcamp.mode',true)='request'
+    AND scope=current_setting('botcamp.scope',true) AND status='active')`;
+  pgNative(db,policy("br_intents",visible,own)+policy("br_identity",own,own)+policy("br_exchange",own,own));
+}
+
+export function rankContext<T>(db:DatabaseSync,actor:string,scope:string,fn:()=>T):T {
+  if (!isPostgres(db)) return fn();
+  if (!db.isTransaction || !actor || !scope) throw new Error("Expected a scoped ranking transaction");
+  const last=pgNative(db,`SELECT current_setting('botcamp.mode',true) AS mode,
+    current_setting('botcamp.actor',true) AS actor,current_setting('botcamp.scope',true) AS scope`).rows[0];
+  if(!last)throw new Error("Missing PostgreSQL context");
+  const set="SELECT set_config('botcamp.mode',$1,true), set_config('botcamp.actor',$2,true), set_config('botcamp.scope',$3,true)";
+  pgNative(db,set,["request",actor,scope]);
+  // No await is permitted inside this callback. On errors atomic() rolls
+  // back to its savepoint, restoring SET LOCAL even after a failed query.
+  const result=fn();
+  if(result instanceof Promise) throw new TypeError("Expected synchronous ranking transaction");
+  pgNative(db,set,[last.mode??"",last.actor??"",last.scope??""]);
+  return result;
+}
+export function policiesReady(db:DatabaseSync) {
+  return pgNative(db,`SELECT (NOT (r.rolbypassrls OR r.rolsuper) AND
+    (SELECT count(*)=${protectedTables.length} FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace
+      AND c.relname IN (${protectedTables.map(t=>"'"+t+"'").join(",")})
+      AND c.relrowsecurity AND c.relforcerowsecurity))::int AS ready
+    FROM pg_roles r WHERE r.rolname=current_user`).rows[0]?.ready===1;
+}
+
+export function postgresSize(db:DatabaseSync){
+  return Number(pgNative(db,`SELECT COALESCE(sum(pg_total_relation_size(oid)),0)::bigint AS bytes
+    FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','m','S')`).rows[0]?.bytes);
+}

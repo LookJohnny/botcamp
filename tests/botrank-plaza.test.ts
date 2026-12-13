@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PlatformStore } from "../services/api/src/platform-store.js";
 import { botRankFor } from "../services/api/src/botrank/service.js";
-import { canUsePlazaRecommendation, plazaMatchId } from "../services/api/src/botrank/plaza.js";
+import { canUsePlazaRecommendation, plazaMatchId, PlazaRanking } from "../services/api/src/botrank/plaza.js";
 
 import { learning } from "../services/api/src/botrank/store.js";
 import { FEATURE_VERSION } from "../services/api/src/botrank/learning-ranker.js";
@@ -112,4 +112,32 @@ it("keeps the shadow model, experiment cohort and score only for consenting view
   expect(sample(other)).toMatchObject({shadow_version:null,cohort:null,shadow:null});
   ledger.setConsent(viewer,"members",false);
   expect(sample(viewer)).toMatchObject({shadow_version:null,cohort:null,shadow:null});
+});
+
+it("batches all visible positions, rechecks blocked authors before recording, and preserves cursor retries", () => {
+  const db = store.getDatabaseHandle(), ledger = learning(db);
+  const posts = [post(author, 1), post(other, 2), post(author, 3), post(other, 4)];
+  const signals = vi.spyOn(ledger, "signals"), record = vi.spyOn(ledger, "recordRecommendations");
+  try {
+    const rank = new PlazaRanking(db, viewer, "a-page");
+    const visible = rank.filter(posts);
+    expect(visible).toHaveLength(4);
+    expect(signals).toHaveBeenCalledTimes(1);
+    expect(signals.mock.calls[0]?.[0]).toHaveLength(4);
+    const ids = visible.map(p => p.post_id);
+    for (const id of ids) rank.score(id, 0.75, { lexical: 1 });
+    store.governance.blockActor({blocker_actor_id: viewer, blocked_actor_id: author});
+    const refs = rank.record(ids);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]?.[0].map(r => r.position)).toEqual([2, 4]);
+    expect([...refs.keys()]).toEqual([ids[1], ids[3]]);
+    expect([...refs.values()].map(ref => exposure(ref.recommendationId)?.position)).toEqual([2, 4]);
+    const retry = new PlazaRanking(db, viewer, "a-page");
+    retry.filter(posts);
+    expect([...retry.record(ids, true).values()].map(ref => ref.recommendationId))
+      .toEqual([...refs.values()].map(ref => ref.recommendationId));
+  } finally {
+    signals.mockRestore();
+    record.mockRestore();
+  }
 });

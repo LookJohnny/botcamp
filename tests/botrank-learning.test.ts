@@ -439,3 +439,68 @@ it("trains on the exact rule score used for serving, isolating shared request id
   expect(rows.map(row => row.features.base)).toEqual([0.65, 0.65]);
   expect(readModelConfig({BOTRANK_MODEL_MODE:"shadow",BOTRANK_EXPLORE_PROBABILITY:"0.05"}).exploration).toBe(0);
 });
+
+describe("Bounded multi-viewer slate reads and writes", () => {
+  function item<T>(rows: T[], index: number): T {
+    const value = rows[index];
+    if (value === undefined) throw Error("Missing slate item");
+    return value;
+  }
+  it("keeps arbitrary input order, duplicate keys, scopes, task-specific feedback and posterior limits across chunks", () => {
+    const cards = Array.from({ length: 290 }, (_, n) => ({
+      ...card, viewerId: "u" + (n % 5), peerId: "peer" + n, subjectKind: n % 2 ? "agent" as const : "human" as const,
+      peerOwnerId: "owner" + n, matchId: "match" + n, task: n % 2 ? "audio" : "video",
+      position: n + 1, requestId: "slate", scope: n % 3 ? scope : "members",
+    }));
+    for (const event of cards) if (event.viewerId === "u0") store.setConsent(event.viewerId, event.scope, true);
+    const ids = store.recordRecommendations([...cards, item(cards, 1), item(cards, 1)]);
+    expect(ids.slice(-2)).toEqual([ids[1], ids[1]]);
+    expect(store.recordRecommendations(cards)).toEqual(ids.slice(0, cards.length));
+    expect(store.recordRecommendations([])).toEqual([]);
+    expect(store.signals([])).toEqual([]);
+    for (const i of [0, 1, 5, 30, 32, 128, 150, 258, 289]) {
+      const current = item(cards, i);
+      store.recordFeedback(current.viewerId, item(ids, i), i % 2 ? "mismatch" : "useful");
+      store.outcome({ ...current, kind: "delivered", evidenceId: "receipt" + i });
+    }
+    const changed = [...cards, { ...item(cards, 1), peerId: "other" }, { ...item(cards, 5), task: "translation" }].reverse();
+    now += DAY;
+    const signals = store.signals(changed);
+    expect(signals).toEqual(changed.map(x => store.signal(x)));
+    expect(signals.slice(0, 2).every(x => x.samples === 0 && !x.hidden && x.reliabilityLower === undefined)).toBe(true);
+    expect(signals.at(-1)).toMatchObject({ samples: 1, latestFeedback: "useful", hidden: false,
+      reliabilityLower: store.posterior(item(cards, 0), "reliability").interval[0] });
+    expect(signals.at(-1)?.preference).toBeGreaterThan(0.5);
+    expect(signals.at(-2)).toMatchObject({ samples: 1, latestFeedback: "mismatch", hidden: true, preference: 0.5 });
+    expect(db.prepare("SELECT COUNT(*) n FROM botrank_subject_owners").get()?.n).toBe(145);
+  });
+
+  it("rolls back every previous chunk if a retry changes the configured subject", () => {
+    const exposures = Array.from({ length: 70 }, (_, n) => ({
+      ...card, subjectKind: "agent" as const, peerOwnerId: "org", requestId: "query" + n,
+    }));
+    expect(() => store.recordRecommendations([...exposures, { ...item(exposures, 0), peerId: "another" }])).toThrow();
+    for (const name of ["botrank_recommendations", "botrank_subject_owners"]) {
+      expect(db.prepare("SELECT COUNT(*) n FROM " + name).get()?.n).toBe(0);
+    }
+  });
+});
+
+it("limits shared model consent to the original synchronous slate and reacts to revocation", () => {
+  const model = validateModel({ kind: "logistic", featureVersion: FEATURE_VERSION, version: "batch.1", scope,
+    fields: ["base"], weights: [1], intercept: 0, trainedThrough: 10, examples: 48 });
+  store.reload({ mode: "live", model });
+  store.setConsent(viewer, scope, true);
+  db.exec("BEGIN");
+  const rescore = store.makeRescorer(viewer, scope);
+  for (const base of [0.1, 0.5, 0.7]) {
+    expect(rescore(base, { base })).toEqual(store.rescore(viewer, base, { base }, ctx.matchId, scope));
+    expect(rescore(base, { base }).modelVersion).toBe("batch.1");
+  }
+  new LearningStore(db, () => now).setConsent(viewer, scope, false);
+  expect(rescore(0.5, { base: 0.5 }).modelVersion).toBe(RULES);
+  db.exec("ROLLBACK");
+  expect(rescore(0.5, { base: 0.5 }).modelVersion).toBe("batch.1");
+  new LearningStore(db, () => now).setConsent(viewer, scope, false);
+  expect(rescore(0.5, { base: 0.5 }).modelVersion).toBe(RULES);
+});

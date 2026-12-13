@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 from playwright.sync_api import expect, sync_playwright
+from postgres_web import test_storage
 
 CLI = Path(__file__).resolve().parents[2] / "services/api/dist/cli.js"
 
@@ -153,10 +154,13 @@ def exercise(browser, origin, width, height, theme):
         page.close()
 
 
-def run(root):
+def run(root, storage):
     env = dict(HOME=str(root), PATH=os.environ["PATH"], NODE_ENV="production",
                HOST="127.0.0.1", PORT="0", BOTCAMP_PLATFORM_DB_PATH=str(root / "test.sqlite"),
                BOTCAMP_DISABLE_DEMO_SEED="true")
+    if storage:
+        env.pop("BOTCAMP_PLATFORM_DB_PATH")
+        env.update(storage)
     proc = subprocess.Popen(["node", str(CLI)], env=env, cwd=root, stdout=subprocess.PIPE, text=True)
     try:
         if not select.select([proc.stdout], [], [], 20)[0]:
@@ -179,4 +183,5 @@ def run(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="botcamp-ui-") as tmp:
-        run(Path(tmp))
+        with test_storage(tmp) as storage:
+            run(Path(tmp), storage)

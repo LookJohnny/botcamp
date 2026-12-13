@@ -1,6 +1,8 @@
-// Synthetic clients only. No endpoint, identity or credential can be supplied.
+// Synthetic clients only. No command-line endpoint, identity or credential.
+// PostgreSQL uses the loopback-only test sandbox and fresh isolated schemas.
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import {join} from "node:path";
 import {monitorEventLoopDelay, performance} from "node:perf_hooks";
 import process from "node:process";
 import {DatabaseSync} from "node:sqlite";
@@ -12,7 +14,7 @@ import {isolatedPair, eventually} from "../../deploy/aws/isolated-pair.mjs";
 const {values} = parseArgs({options: {
   ...Object.fromEntries(["environment","site","tier","concurrency","seconds","max-errors","max-age-ms",
     "outage-ms","outage-messages","pattern","hot-percent"].map(name=>[name,{type:"string"}])),
-  sse:{type:"boolean"},
+  sse:{type:"boolean"}, postgres:{type:"boolean"},
 }});
 assert.equal(values.environment,"isolated","Only --environment isolated is supported");
 const tier = values.tier ?? "smoke";
@@ -94,16 +96,47 @@ async function prepare({cn,us,sites}) {
   for (const s of sites) assert.equal(count(s,"active"),projects);
 }
 
+async function attachPostgres({root,sites}) {
+  const {postgresSandbox} = await import("./postgres-sandbox.mjs");
+  const {openPostgres,pgNative} = await import("../../services/api/dist/storage/postgres.js");
+  report.storage = "postgres";
+  const schemas = new Set();
+  for (const site of sites) {
+    const sandbox = postgresSandbox(join(root,site.region));
+    // Stop the pair before dropping either schema, including on partial startup.
+    cleanup.push(()=>sandbox.close());
+    const {url,schema,blobDirectory} = sandbox.options;
+    assert.ok(!schemas.has(schema),"Expected separate regional schemas");
+    schemas.add(schema);
+    site.db = openPostgres({url,schema,createSchema:false,bootstrap:false});
+    cleanup.unshift(()=>site.db.close());
+    pgNative(site.db,"SET default_transaction_read_only=on");
+    const status = pgNative(site.db,`SELECT current_schema() AS active,
+      current_setting('transaction_read_only') AS reading,
+      NOT (rolsuper OR rolbypassrls) AS restricted FROM pg_roles WHERE rolname=current_user`).rows[0];
+    assert.ok(status?.active===schema && status.reading==="on","Expected an isolated read-only observer");
+    assert.ok(status.restricted,"Use a restricted test role without SUPERUSER or BYPASSRLS");
+    Object.assign(site.env,{
+      BOTCAMP_STORAGE_DRIVER:"postgres",BOTCAMP_POSTGRES_URL:url,
+      BOTCAMP_POSTGRES_SCHEMA:schema,BOTCAMP_PG_BLOB_DIR:blobDirectory,
+    });
+    site.verifyStorage = sandbox.verify;
+  }
+}
+
 let errors = 0;
 try {
   const pair = await isolatedPair({after:fn=>cleanup.unshift(fn)});
   const {cn,us,start,sites} = pair;
+  if (values.postgres) await attachPostgres(pair);
   await start();
   const targets = sites.filter(s=>site==="both" || site===s.region);
   const expected = new Map();
   for (const s of sites) {
-    s.db = new DatabaseSync(s.env.BOTCAMP_PLATFORM_DB_PATH,{readOnly:true,timeout:2000});
-    cleanup.unshift(()=>s.db.close());
+    if (!values.postgres) {
+      s.db = new DatabaseSync(s.env.BOTCAMP_PLATFORM_DB_PATH,{readOnly:true,timeout:2000});
+      cleanup.unshift(()=>s.db.close());
+    }
     s.pending = s.db.prepare("SELECT count(*) n,min(enqueued_at) oldest FROM region_outbox WHERE done=0");
     // The sender timestamp is preserved on the peer. Observe committed inserts
     // incrementally with a read-only cursor, never changing either database.
@@ -118,6 +151,7 @@ try {
     cleanup.unshift(()=>{s.stats.latency=summary(s.times);});
   }
   await prepare(pair);
+  if (values.postgres) for (const s of sites) s.verifyStorage();
   function sample(s) {
     const row = s.pending.get();
     s.stats.peakQueue = Math.max(s.stats.peakQueue,row.n);
@@ -351,6 +385,13 @@ try {
   report.failure = error.code==="ERR_ASSERTION" ? error.message.split("\n")[0] : error.code ?? error.message;
   process.exitCode=1;
 } finally {
-  for (const fn of cleanup) await fn();
+  for (const fn of cleanup) {
+    try { await fn(); }
+    catch {
+      report.ok = false;
+      report.cleanupFailed = true;
+      process.exitCode=1;
+    }
+  }
   process.stdout.write(JSON.stringify(report)+"\n");
 }

@@ -1,4 +1,4 @@
-// Node 24, after pnpm build. Only temporary files, in-memory SQLite and loopback HTTP.
+// Node 24, after pnpm build. Uses temporary SQLite by default, or a private local schema with --postgres.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { log } from "node:console";
@@ -10,6 +10,8 @@ import { join } from "node:path";
 import process from "node:process";
 import { mock } from "node:test";
 import { URL } from "node:url";
+import { parseArgs } from "node:util";
+import { postgresSandbox } from "./postgres-sandbox.mjs";
 import { LocalReverseMcpBridge } from "../../apps/runner/dist/a2a-mcp-bridge.js";
 import { LocalBotJobWorker } from "../../apps/runner/dist/bot-job-worker.js";
 import { collaborationMcpStatus } from "../../packages/contracts/dist/index.js";
@@ -330,14 +332,18 @@ async function checkEntries(gateway, host, guest, opportunityId) {
   }
 }
 
+const { values } = parseArgs({ options: { postgres: { type: "boolean" } } });
 const original = process.cwd();
 const home = process.env.HOME;
 const root = mkdtempSync(join(realpathSync(tmpdir()), "botcamp-v55-qa-"));
+let sandbox;
 try {
   process.chdir(root);
   process.env.HOME = root;
+  if (values.postgres) sandbox = postgresSandbox(root);
   const gateway = new BotCampApiGateway({
-    autoSeedPlatform: false, cleanWorkspaceBootstrap: true, platformDbPath: ":memory:",
+    autoSeedPlatform: false, cleanWorkspaceBootstrap: true,
+    ...(sandbox ? { postgres: sandbox.options } : { platformDbPath: ":memory:" }),
     defaultBrowserPrincipalId: null, allowDevImpersonation: false, deploymentMode: "saas",
   });
   try {
@@ -351,6 +357,7 @@ try {
     await checkRunner(root);
     checkLauncher(root);
     await checkEntries(gateway, host, guest, opportunityId);
+    sandbox?.verify();
   } finally {
     gateway.close();
   }
@@ -358,6 +365,6 @@ try {
   process.chdir(original);
   if (home === undefined) delete process.env.HOME;
   else process.env.HOME = home;
-  rmSync(root, { recursive: true, force: true });
+  try { sandbox?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
 }
 log("V55 验收通过，已清理临时文件并关闭本地服务。");

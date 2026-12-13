@@ -5,6 +5,8 @@ import {
   extractFts5Tokens, serializeFloat32Embedding,
 } from "@botcamp/content";
 import type { BotRankRole } from "@botcamp/contracts";
+import { isPostgres } from "../storage/postgres.js";
+import { analyzeRankImport, ensurePgCatalog, PgCandidateIndex, pgVectorValue, type PgEntry, type Posting } from "../storage/pg-vector.js";
 
 export interface BotRankIndexDocument {
   id: string;
@@ -90,16 +92,30 @@ function prefix(doc: BotRankIndexDocument, role: BotRankRole) {
   return createHash("sha256").update(JSON.stringify([doc.scope, doc.domain, role]));
 }
 
+function pgEncode(doc: BotRankIndexDocument, role: BotRankRole) {
+  const {model, vector, keys} = encode(doc);
+  const base = prefix(doc, role);
+  const terms: Posting[] = keys.map(([key, strength]) =>
+    [base.copy().update(key).digest().subarray(0,16).toString("hex"), strength]);
+  return {model, vector, terms};
+}
+
+function strongest(hits: BotRankHit[], limit: number) {
+  hits.sort((a,b) => b.score-a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return hits.slice(0,limit);
+}
+
 /** Candidate generation only. Always re-check authorization, actor blocks and
  * hard constraints against current records after hydration and before exposure. */
 export class BotRankIndex {
   private readonly db: DatabaseSync;
   private readonly cache = new Map<string, Entry>();
   private readonly sql;
+  private readonly pg?: PgCandidateIndex;
 
   constructor(db: DatabaseSync) {
     this.db = db;
-    db.exec(`
+    const ddl = `
       CREATE TABLE IF NOT EXISTS botrank_catalog (
         seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL,
         domain TEXT NOT NULL, role TEXT NOT NULL, expires INTEGER NOT NULL,
@@ -121,7 +137,11 @@ export class BotRankIndex {
       CREATE TRIGGER IF NOT EXISTS botrank_remove AFTER DELETE ON botrank_catalog BEGIN
         UPDATE botrank_generation SET revision=revision+1 WHERE scope=OLD.scope;
       END;
-    `);
+    `;
+    if (isPostgres(db)) {
+      ensurePgCatalog(db,ddl);
+      this.pg = new PgCandidateIndex(db);
+    } else db.exec(ddl);
     const filters = "c.scope=? AND c.domain=? AND c.role=? AND c.owner<>? AND c.id<>? AND c.expires>?";
     this.sql = {
       find: db.prepare("SELECT fingerprint FROM botrank_catalog WHERE scope=? AND id=?"),
@@ -148,9 +168,23 @@ export class BotRankIndex {
   putMany(documents: Iterable<BotRankIndexDocument>) {
     this.db.exec("SAVEPOINT botrank_index_write");
     try {
+      const batch = new Map<string,PgEntry>();
       for (const doc of documents) {
         validate(doc);
         const hash = signature(doc);
+        if (this.pg) {
+          const {model,vector,terms} = pgEncode(doc,doc.role);
+          const key = doc.scope+"\0"+doc.id;
+          batch.delete(key);
+          batch.set(key,{id:doc.id,owner:doc.ownerId,scope:doc.scope,role:doc.role,domain:doc.domain,
+            expires:doc.expiresAt,fingerprint:hash,model,embedding:Buffer.from(serializeFloat32Embedding(vector)).toString("base64"),
+            value:this.pg.native ? pgVectorValue(vector) : null,terms:terms.map(t=>t[0])});
+          if(batch.size>=128){
+            this.pg.write([...batch.values()]);
+            batch.clear();
+          }
+          continue;
+        }
         const prior = this.sql.find.get(doc.scope, doc.id);
         if (prior?.fingerprint === hash) continue;
         const {model, vector, keys} = encode(doc);
@@ -162,6 +196,7 @@ export class BotRankIndex {
           this.sql.term.run(base.copy().update(key).digest().subarray(0, 16), row.lastInsertRowid);
         }
       }
+      if (this.pg && batch.size) this.pg.write([...batch.values()]);
       this.db.exec("RELEASE botrank_index_write");
     } catch (e) {
       this.db.exec("ROLLBACK TO botrank_index_write; RELEASE botrank_index_write");
@@ -173,10 +208,12 @@ export class BotRankIndex {
     if (this.db.isTransaction || !Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000)
       throw new TypeError("Background indexing requires independent, bounded batches");
     const queue: BotRankIndexDocument[] = [];
+    let indexed=0;
     const flush = () => {
       signal?.throwIfAborted();
       if (this.db.isTransaction) throw new TypeError("Cannot join another writer's transaction");
       this.putMany(queue);
+      indexed+=queue.length;
       queue.length = 0;
     };
     for (const doc of docs) {
@@ -188,6 +225,7 @@ export class BotRankIndex {
       }
     }
     if (queue.length) flush();
+    if (this.pg && indexed>=512) analyzeRankImport(this.db);
   }
 
   remove(scope: string, id: string) { this.sql.del.run(scope, id); }
@@ -199,6 +237,22 @@ export class BotRankIndex {
     if (!Number.isSafeInteger(now) || !Number.isInteger(limit) || limit < 1 || limit > 1000)
       throw new TypeError("Invalid retrieval time or candidate budget");
     if (doc.expiresAt <= now) return [];
+    if (this.pg) {
+      const role = reciprocal[doc.role];
+      const query = {...pgEncode(doc,role),scope:doc.scope,domain:doc.domain,
+        ownerId:doc.ownerId,id:doc.id,role,now,limit};
+      // One statement snapshot for all channels. Never cache across PG sessions.
+      if (this.db.isTransaction) return strongest(this.pg.search(query),limit);
+      this.db.exec("SAVEPOINT botrank_index_read");
+      try {
+        const hits=strongest(this.pg.search(query),limit);
+        this.db.exec("RELEASE botrank_index_read");
+        return hits;
+      } catch(err) {
+        this.db.exec("ROLLBACK TO botrank_index_read; RELEASE botrank_index_read");
+        throw err;
+      }
+    }
     // Outside a transaction only cache committed results. A separate connection
     // changing this scope updates revision atomically with its writes.
     const alreadyOpen = this.db.isTransaction;
@@ -262,7 +316,6 @@ export class BotRankIndex {
         cosineSimilarity256(vector, deserializeFloat32Embedding(row.embedding as Uint8Array))) : 0;
       return {id:String(row.id), score: lexical * 0.55 + cosine * 0.45};
     });
-    hits.sort((a,b) => b.score-a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    return {hits:hits.slice(0,limit), until};
+    return {hits:strongest(hits,limit), until};
   }
 }

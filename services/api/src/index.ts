@@ -1,6 +1,10 @@
 import { assertRegionLock, relayConfigFromEnv, type RelayConfig } from "./a2a/region-relay.js";
 import { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
+import {PostgresTasks} from "./storage/pg-async.js";
+import {botRankFor} from "./botrank/service.js";
+import {isPostgres} from "./storage/postgres.js";
+import {postgresSize} from "./storage/pg-runtime.js";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import {
@@ -1101,6 +1105,7 @@ export interface BotCampApiGatewayOptions {
   readonly webClientDir?: string;
   readonly devBootstrapDeviceCredential?: DevBootstrapDeviceCredentialConfig;
   readonly platformDbPath?: string;
+  readonly postgres?:PlatformStoreOptions["postgres"];
   readonly platformStore?: PlatformStore;
   readonly platformEvents?: PlatformEventHub;
   readonly externalEventBus?: ExternalEventBusAdapter;
@@ -1917,6 +1922,7 @@ export class BotCampApiGateway {
   private lastBackupSuccessTimestampSec = 0;
   private scheduleRunnerTimer: ReturnType<typeof setInterval> | null = null;
   private scheduleTickInFlight = false;
+  private readonly postgresTasks?:PostgresTasks;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   private readonly stagingArtifactTtlMs: number;
   private readonly pairExchangeFailures = new Map<
@@ -2019,6 +2025,7 @@ export class BotCampApiGateway {
       new PlatformStore({
         ...(regionConfig ? {regionConfig, autoSeed:false} : {}),
         deploymentMode: this.deploymentMode,
+        ...(options?.postgres ? {postgres:options.postgres}:{}),
         ...(options?.platformDbPath !== undefined
           ? { dbPath: options.platformDbPath }
           : {}),
@@ -2210,6 +2217,12 @@ export class BotCampApiGateway {
       return count;
     };
 
+    if (options?.postgres && !options.platformStore) {
+      // Finish schema changes and RLS installation before accepting traffic.
+      botRankFor(this.platformStore);
+      this.postgresTasks=new PostgresTasks(options.postgres);
+    }
+
     // Sweep expired Runner job leases immediately on startup (`r07_a` #1)
     try {
       this.runMaintenanceSweep();
@@ -2242,6 +2255,13 @@ export class BotCampApiGateway {
     this.maintenanceTimer = setInterval(() => {
       try {
         this.runMaintenanceSweep();
+        void this.postgresTasks?.cleanup().catch((err:unknown)=>{
+          // Closing a gateway cancels outstanding pool checkouts.
+          if(!this.gatewayClosed){
+            const code=(err as {code?:string})?.code;
+            process.emitWarning("PostgreSQL expiry sweep failed ("+(code??"pool unavailable")+")");
+          }
+        });
       } catch {
         // Isolate background maintenance tick errors from HTTP gateway lifecycle
       }
@@ -2605,13 +2625,15 @@ export class BotCampApiGateway {
   }
 
   async tickDueBotSchedules(nowMs?: number): Promise<number> {
-    const res =
-      await this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
+    const run=()=>this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
+    const res = this.postgresTasks ? await this.postgresTasks.coordinate("schedules",run) : await run();
+    if(!res)return 0;
     return res.scheduleRuns.length + res.memoryPulsesEnqueued;
   }
 
   close(): void {
     this.gatewayClosed = true;
+    void this.postgresTasks?.close();
     if (this.scheduleRunnerTimer !== null) {
       clearInterval(this.scheduleRunnerTimer);
       this.scheduleRunnerTimer = null;
@@ -2641,6 +2663,12 @@ export class BotCampApiGateway {
     } catch {
       // Ignore already-closed search SQLite DB
     }
+  }
+
+  /** Await before replacing a database, dropping a schema or terminating a CLI. */
+  async closeAndDrain():Promise<void> {
+    this.close();
+    await this.postgresTasks?.close();
   }
 
   private resolveOwnerKey(ownerActorOrPrincipalId: string): string {
@@ -3307,7 +3335,10 @@ export class BotCampApiGateway {
 
     let dbBytes = 0;
     let walBytes = 0;
-    if (this.platformStore.dbPath !== ":memory:") {
+    const handle=this.platformStore.getDatabaseHandle();
+    if (isPostgres(handle)) {
+      lines.push("# TYPE botcamp_postgres_schema_bytes gauge",`botcamp_postgres_schema_bytes ${postgresSize(handle)}`);
+    } else if (this.platformStore.dbPath !== ":memory:") {
       try {
         if (fs.existsSync(this.platformStore.dbPath)) {
           dbBytes = fs.statSync(this.platformStore.dbPath).size;
@@ -4290,7 +4321,7 @@ export class BotCampApiGateway {
       }
 
       if (req.method === "GET" && pathname === "/readyz") {
-        const dbOk = this.platformStore.pingDatabaseWritable();
+        const dbOk = this.platformStore.pingDatabaseWritable() && (!this.postgresTasks || await this.postgresTasks.writable());
         return {
           status: dbOk ? 200 : 503,
           body: {

@@ -5,10 +5,10 @@ import type { RegionHome, RegionProject, RegionSyncResult } from "@botcamp/contr
 type Metadata = Omit<RegionHome, "cards" | "projects">;
 interface Checkpoint { globalId: string; dataVersion: number; revision: number; targets: string }
 
-/** One writer per regional database. TEMP triggers share its transactions
- * (including rollbacks), and never become part of the schema or a backup.
- * The table keeps one integer per changed project. No polling writes, message
- * scans or per-client change logs. A restart forces a new snapshot. */
+/** SQLite TEMP triggers track one local writer. On PostgreSQL pg-schema.ts
+ * makes this table and its triggers persistent across all writer sessions.
+ * Revisions roll back with project changes. Only one row per project is
+ * needed, and process-local cursor keys force fresh snapshots on restart. */
 export class RegionRevisions {
   private readonly key = randomBytes(32);
   private readonly checkpoints = new Map<string, Checkpoint>();
@@ -53,8 +53,8 @@ export class RegionRevisions {
 
   read(owner: string, metadata: Metadata, cursor: string | undefined, cards: RegionHome["cards"] | undefined,
     load: (id: string) => RegionProject): RegionSyncResult {
-    // Other connections cannot run the TEMP triggers. If an external writer
-    // commits, invalidate all prior checkpoints for that connection version.
+    // External SQLite writers bypass local TEMP triggers. PostgreSQL instead
+    // invalidates old checkpoints when the shared revision table is replaced.
     const dataVersion = Number(this.db.prepare("PRAGMA data_version").get()?.data_version);
     const rows = this.db.prepare(`SELECT p.id, coalesce(v.revision,0) AS revision
       FROM region_projects p LEFT JOIN temp.region_revisions v ON v.project=p.id

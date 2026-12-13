@@ -722,7 +722,9 @@ describe("BotCamp v0.9 Step N3 (TASK-V09-STEP3): Uploads, Runner Read-Only Input
     expect(retractBody.deleted_upload_ids).toContain(upload.upload_id);
 
     // Raw SQLite inspection confirms physical erasure of body & attachments_json
-    const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
+    const handle=gateway.platformStore.getDatabaseHandle();
+    const inspectDb = gateway.platformStore.getStorageBackendMetadata().driver==="postgres"
+      ? handle : new DatabaseSync(dbPath, { readOnly: true });
     try {
       const rawRow = inspectDb
         .prepare(
@@ -737,7 +739,7 @@ describe("BotCamp v0.9 Step N3 (TASK-V09-STEP3): Uploads, Runner Read-Only Input
       expect(rawRow.attachments_json).toBe("[]");
       expect(rawRow.retracted_at).toBeTruthy();
     } finally {
-      inspectDb.close();
+      if(inspectDb!==handle)inspectDb.close();
     }
 
     // Search returns 0 hits after retract (both message body and deleted upload excerpt)

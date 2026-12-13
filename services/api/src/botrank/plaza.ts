@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { RankReference } from "@botcamp/contracts";
-import type { RankContext } from "./feedback.js";
+import type { RankContext, RankExposure } from "./feedback.js";
 import type { Features, RankDecision } from "./learning-ranker.js";
 import { atomic, digest, learning, table } from "./store.js";
 
@@ -60,25 +60,31 @@ export class PlazaRanking {
   private readonly snapshots = new Map<string, Snapshot>();
   private readonly intentId: string;
   private readonly requestId: string;
+  private readonly rescore: (base: number, features: Features) => RankDecision;
 
   constructor(db: DatabaseSync, viewerId: string, cursor?: string) {
     this.db = db;
     this.viewerId = viewerId;
     this.intentId = "brp_" + digest("discover", viewerId);
+    this.rescore = learning(db).makeRescorer(viewerId, "members");
     this.requestId = cursor ? digest("plaza-page", viewerId, cursor) : randomUUID();
   }
 
   filter<T extends {post_id: string}>(rows: readonly T[]): T[] {
     const hidden = new Set<string>();
-    const ledger = learning(this.db);
-    for (const item of sources(this.db, this.viewerId, rows.map(r => r.post_id))) {
-      const context: RankContext = {
-        scope: "members", domain: "plaza", viewerId: this.viewerId, peerId: item.peer,
-        matchId: plazaMatchId(this.viewerId, item.id), subjectKind: item.subject, task: item.task,
-      };
-      const signal = ledger.signal(context);
-      if (signal.hidden) hidden.add(item.id);
-      else this.candidates.set(item.id, {context, signal});
+    const visible = sources(this.db, this.viewerId, [...new Set(rows.map(r => r.post_id))]);
+    const contexts = visible.map((item): RankContext => ({
+      scope: "members", domain: "plaza", viewerId: this.viewerId, peerId: item.peer,
+      matchId: plazaMatchId(this.viewerId, item.id), subjectKind: item.subject, task: item.task,
+    }));
+    const signals = learning(this.db).signals(contexts);
+    for (const [index, item] of visible.entries()) {
+      const signal = signals[index], context = contexts[index];
+      if (!signal || !context) throw Error("Missing plaza signal");
+      if (signal.hidden) {
+        this.candidates.delete(item.id);
+        hidden.add(item.id);
+      } else this.candidates.set(item.id, {context, signal});
     }
     return rows.filter(row => !hidden.has(row.post_id));
   }
@@ -86,7 +92,7 @@ export class PlazaRanking {
   score(postId: string, base: number, features: Features) {
     const candidate = this.candidates.get(postId);
     if (!candidate) return base;
-    const {context, signal} = candidate;
+    const {signal} = candidate;
     // Only direct feedback for this post can influence recommendations without
     // learning consent. Self-reported completion never counts as a delivery proof.
     const feedback = signal.latestFeedback;
@@ -97,8 +103,7 @@ export class PlazaRanking {
     const snapshot = {...features, base, boost: Math.max(0, explicit), penalty: Math.max(0, -explicit),
       reputation: signal.reputation,
       affinity: signal.affinity, preference: signal.preference};
-    const model = learning(this.db).rescore(this.viewerId, base + prior + explicit, snapshot,
-      context.matchId, context.scope);
+    const model = this.rescore(base + prior + explicit, snapshot);
     const reason = explicit > 0 ? "你曾标记有用或希望继续协商" :
       features.complement ? "与你在广场发布的供需方向互补" :
       features.lexical ? "与搜索关键词相关" :
@@ -115,10 +120,12 @@ export class PlazaRanking {
     const ledger = learning(this.db);
     return atomic(this.db, () => {
       const visible = new Map(sources(this.db, this.viewerId, [...ids]).map(r => [r.id, r]));
+      const exposures: RankExposure[] = [];
       for (const [i, id] of ids.entries()) {
         const candidate = this.candidates.get(id);
         const row = visible.get(id);
-        if (!row || !candidate || candidate.context.peerId !== row.peer) continue;
+        if (!row || !candidate || candidate.context.peerId !== row.peer ||
+          candidate.context.subjectKind !== row.subject || candidate.context.task !== row.task) continue;
         const {context} = candidate;
         const snapshot = this.snapshots.get(id) ?? {
           modelVersion: continuation ? "plaza-cursor-1" : "plaza-recent-1",
@@ -127,11 +134,16 @@ export class PlazaRanking {
         };
         // Leave a small margin between the final read and the ledger write.
         if (row.expires !== null && row.expires <= Date.now() + 1000) continue;
-        const recommendationId = ledger.recordRecommendation({
+        exposures.push({
           ...context, ...snapshot, requestId: this.requestId, intentId: this.intentId,
           candidateId: id, position: i + 1, ...(row.expires === null ? {} : {expiresAt: row.expires}),
         });
-        refs.set(id,{recommendationId, matchId: context.matchId, reason:snapshot.reason});
+      }
+      const recorded = ledger.recordRecommendations(exposures);
+      for (const [index, exposure] of exposures.entries()) {
+        const recommendationId = recorded[index];
+        if (!recommendationId) throw Error("Missing plaza impression");
+        refs.set(exposure.candidateId, { recommendationId, matchId: exposure.matchId, reason: exposure.reason });
       }
       return refs;
     });

@@ -10,6 +10,8 @@ import {
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
+import {postgresFromEnv} from "./storage/postgres.js";
+import {redisBusFromEnv} from "./storage/redis-bus.js";
 import { botRankFor } from "./botrank/service.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
 import { runAdmissionCli } from "./registration-admission.js";
@@ -272,12 +274,12 @@ const regionalReads = ["home", "sync", "messages"];
 
 async function collabCommand(args: readonly string[]) {
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
-    usage:"collab botrank (--db-path FILE | --api-url URL) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
+    usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
     actions:["list","preview","publish","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
     example:{kind:"preview",text:"周六上午在杭州找网球搭子，只打单打，水平3.5"},
   };
   if (args[0] === "circle" && ["--help", "-h"].includes(args[1] ?? "")) return {
-    usage: "collab circle (--db-path FILE | --api-url URL) [--json CircleHubAction] (BOTCAMP_SESSION_TOKEN)",
+    usage: "collab circle (--db-path FILE | --api-url URL | --postgres) [--json CircleHubAction] (BOTCAMP_SESSION_TOKEN)",
     reads: [{kind: "discover"}, {kind: "view", circleId: "…"}, {kind: "suggest", circleId: "…", text: "周六找网球搭子"}],
     decisions: "Use confirmed:true only after personal review. Suggestions are drafts and never publish.",
     model: "For an optional local model draft, personally confirm useModel:true and confirmed:true on suggest. Check suggestion.method and warnings for fallback.",
@@ -293,7 +295,7 @@ async function collabCommand(args: readonly string[]) {
     decisions: "Only a human can authorize a transfer, grant a Runner or accept a revision. suggest stays local.",
   };
   if (args[0] === "--help" || args[0] === "-h") return {
-    usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL>) --token <human session> [--json <object>]",
+    usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL> | --postgres) --token <human session> [--json <object>]",
     actions: ["home", ...collabActions, "shelf"],
     regional: "collab region --help",
     circles: "collab circle --help",
@@ -308,7 +310,7 @@ async function collabCommand(args: readonly string[]) {
   };
   const [action, ...flags] = args;
   const { values } = parseArgs({ args: flags, options: {
-    "api-url": { type: "string" }, "db-path": { type: "string" }, token: { type: "string" },
+    "api-url": { type: "string" }, "db-path": { type: "string" }, postgres: {type:"boolean"}, token: { type: "string" },
     json: { type: "string" }, "shelf-file": { type: "string" },
   } });
   const dbPath = values["db-path"]?.trim();
@@ -316,7 +318,10 @@ async function collabCommand(args: readonly string[]) {
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
   if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf","circle","botrank",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
-  if (!!apiUrl === !!dbPath) invalidCli("Choose exactly one of --api-url and --db-path.");
+  if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
+    invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
+  const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
+  if(values.postgres && !pg) invalidCli("Set BOTCAMP_STORAGE_DRIVER and BOTCAMP_POSTGRES_URL.");
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
@@ -381,7 +386,8 @@ async function collabCommand(args: readonly string[]) {
     return result;
   }
 
-  const local = dbPath ? new PlatformStore({ dbPath: fs.realpathSync(collaborationPath(dbPath)), autoSeed: false }) : null;
+  const local = pg ? new PlatformStore({postgres:{...pg,createSchema:false},autoSeed:false})
+    : dbPath ? new PlatformStore({ dbPath: fs.realpathSync(collaborationPath(dbPath)), autoSeed: false }) : null;
   try {
     // No dev impersonation or caller-provided actor IDs on either path.
     const actor = local ? local.resolveActorBySessionToken(token)
@@ -561,6 +567,10 @@ function runServerCli() {
         `  HOST                               Bind address (default: ${DEFAULT_HOST})`,
         `  PORT / BOTCAMP_API_PORT            HTTP port (default: ${String(DEFAULT_PORT)})`,
         "  BOTCAMP_DEPLOYMENT_MODE            saas | private (default: saas)",
+        "  BOTCAMP_STORAGE_DRIVER             sqlite (default) or postgres",
+        "  BOTCAMP_POSTGRES_URL               Private connection string for PostgreSQL mode",
+        "  BOTCAMP_POSTGRES_SCHEMA            Dedicated schema, defaults to botcamp",
+        "  BOTCAMP_PG_BLOB_DIR                Local attachment directory or S3 cache",
         "  BOTCAMP_PLATFORM_DB_PATH           SQLite path (default: .botcamp-data/platform.sqlite)",
         "  BOTCAMP_REGION_ADMISSION           Regional registration cap closed (default) | invite | open",
         "  BOTCAMP_ADMISSION_OPERATOR         Set to 1 for an authorized host-only admission command",
@@ -582,12 +592,14 @@ function runServerCli() {
     process.exit(0);
   }
 
+  const postgres=postgresFromEnv(process.env);
   const platformDbPath =
     (process.env["BOTCAMP_PLATFORM_DB_PATH"] ?? "").trim() ||
     path.resolve(process.cwd(), ".botcamp-data", "platform.sqlite");
 
   if (parsedCli.backupDir !== null) {
     try {
+      if(postgres)throw Error("PostgreSQL mode requires a PostgreSQL dump or postgres-migrate export");
       const manifest = PlatformStore.backupExistingDbFileToDir(
         platformDbPath,
         parsedCli.backupDir,
@@ -690,12 +702,14 @@ function runServerCli() {
     isLocalLoopback && (isExplicitLocalWorkstation || bootstrapToken.length >= 12);
 
   const regionConfig = relayConfigFromEnv();
-  if (regionConfig && platformDbPath !== ":memory:") holdRegionalWriter(platformDbPath);
+  if (!postgres && regionConfig && platformDbPath !== ":memory:") holdRegionalWriter(platformDbPath);
+  const redisBus=postgres?redisBusFromEnv(process.env):undefined;
 
   const gateway = new BotCampApiGateway({
     ...(regionConfig ? { regionConfig } : {}),
     deploymentMode,
-    platformDbPath,
+    ...(postgres?{postgres}:{platformDbPath}),
+    ...(redisBus?{externalEventBus:redisBus,nodeId:"pg_"+randomUUID()}:{}),
     autoSeedPlatform: !disableDemoSeed,
     cleanWorkspaceBootstrap,
     defaultBrowserPrincipalId: disableDemoSeed
@@ -758,6 +772,7 @@ function runServerCli() {
       // Ignore errors while aborting active runs during shutdown
     }
     gateway.platformEvents.close();
+    redisBus?.close();
     const forceExitTimer = setTimeout(() => {
       try {
         server.closeAllConnections?.();
@@ -774,9 +789,10 @@ function runServerCli() {
       // Ignore closeIdleConnections errors
     }
     server.close(() => {
-      clearTimeout(forceExitTimer);
-      gateway.close();
-      process.exit(0);
+      void gateway.closeAndDrain().then(()=>{
+        clearTimeout(forceExitTimer);
+        process.exit(0);
+      },()=>process.exit(1));
     });
   }
 

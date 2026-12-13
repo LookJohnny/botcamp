@@ -20,11 +20,16 @@
     "@botcamp/provider-clients": "workspace:*",
     "@botcamp/runtime-extensions": "workspace:*",
     "@botcamp/sync": "workspace:*",
-    "@botcamp/task-core": "workspace:*"
+    "@botcamp/task-core": "workspace:*",
+    "@redis/client": "^5.12.5",
+    "pg": "^8.23.1"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').copyFileSync('../../docs/a2a-openapi-v1.json', 'dist/a2a-openapi-v1.json')\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
   }
 }

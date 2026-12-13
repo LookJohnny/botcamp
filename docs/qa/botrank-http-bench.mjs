@@ -1,8 +1,9 @@
 /**
  * Node 24, after pnpm build: node docs/qa/botrank-http-bench.mjs
- * One clean child process and temporary SQLite file per size. All traffic is
+ * Add --postgres for a disposable schema in BOTCAMP_TEST_POSTGRES_URL.
+ * One clean child process and temporary store per size. All traffic is
  * authenticated loopback. Unlike a load generator, the client and the API
- * share a single event loop; CPU, wall time and RSS include both.
+ * share a single event loop. CPU and RSS include both but exclude the PG server.
  */
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
@@ -15,6 +16,10 @@ import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+const pg=process.argv.includes("--postgres");
+const url=process.env.BOTCAMP_PG_APP_URL??process.env.BOTCAMP_TEST_POSTGRES_URL;
+const schema="bench_"+randomBytes(12).toString("hex");
+if(pg) assert.ok(url,"Expected isolated PostgreSQL test URL");
 const sizes=[1000,10000,100000];
 const iterations=100, concurrent=4, warmup=8;
 const day=86400000;
@@ -52,7 +57,7 @@ function aggregate() {
 }
 
 async function serve(path,Gateway){
-  const gateway=new Gateway({platformDbPath:path,deploymentMode:"saas",autoSeedPlatform:false,
+  const gateway=new Gateway({...(pg?{postgres:{schema,url,blobDirectory:path+".blobs"}}:{platformDbPath:path}),deploymentMode:"saas",autoSeedPlatform:false,
     cleanWorkspaceBootstrap:true,allowDevImpersonation:false});
   const server=gateway.createNodeHttpServer();
   server.listen(0,"127.0.0.1");
@@ -74,7 +79,7 @@ async function serve(path,Gateway){
     async close(){
       server.closeAllConnections();
       await new Promise(resolve=>server.close(resolve));
-      gateway.close();
+      await gateway.closeAndDrain();
     },
   };
 }
@@ -86,9 +91,16 @@ async function measure(size,dir) {
   const {indexDocument}=await import("../../services/api/dist/botrank/store.js");
   const {BotRankIndex}=await import("../../services/api/dist/botrank/retrieval.js");
   const {parseIntent}=await import("../../services/api/dist/botrank/intent.js");
+  const {pgNative,openPostgres}=await import("../../services/api/dist/storage/postgres.js");
+  const {analyzeRankImport}=await import("../../services/api/dist/storage/pg-vector.js");
+  const {postgresSize}=await import("../../services/api/dist/storage/pg-runtime.js");
   const loadedMs=since(start);
   const path=join(dir,"platform.sqlite");
-  closeSync(openSync(path,"wx"));
+  if(!pg)closeSync(openSync(path,"wx"));
+  else openPostgres({schema,url,createSchema:"exclusive"}).close();
+  const sizeOf=db=>(pg?postgresSize(db):statSync(path).size)/mib;
+  let initialDbMiB,finalDbMiB;
+  try {
   const gw=await serve(path,BotCampApiGateway);
   const accounts=[];
   let buildMs,buildCpuMs;
@@ -110,12 +122,12 @@ async function measure(size,dir) {
     const now=Date.now(),expires=now+30*day,stamp=new Date(now).toISOString();
     const seeding=performance.now(),cpu0=process.cpuUsage();
     for(let offset=0;offset<size;offset+=500) {
-      const docs=[];
+      const docs=[],offers=[];
       db.exec("BEGIN IMMEDIATE");
       try {
         for(let i=offset;i<Math.min(size,offset+500);i++) {
           const owner="synthetic_factory_"+String(i),id="offer-"+i,alias="工厂"+i;
-          actor.run(owner,owner,alias,stamp,stamp);
+          if(!pg)actor.run(owner,owner,alias,stamp,stamp);
           const sku=i%3===0?"陶瓷杯":"保温杯";
           const packaging=i%6===1?"不支持定制包装":i%7===1?"包装待定":"可定制包装";
           const summary=`供应${sku}，单价${16+i%9}元，${1+(i*7)%33}天交货，${(i%8+1)*100}个起订，${packaging}`;
@@ -123,8 +135,18 @@ async function measure(size,dir) {
           const structured=JSON.stringify(parsed);
           const disclosed=JSON.stringify(Object.keys(parsed.facts));
           const row={id,owner,scope:"members",expires,structured,summary,alias,disclosed};
-          intent.run(id,owner,expires,structured,alias,summary,disclosed,now-size+i,id);
+          if(pg)offers.push({...row,created:now-size+i});
+          else intent.run(id,owner,expires,structured,alias,summary,disclosed,now-size+i,id);
           docs.push(indexDocument(row));
+        }
+        if(pg){
+          const payload=JSON.stringify(offers);
+          pgNative(db,`INSERT INTO platform_actors(actor_id,handle,display_name,kind,created_at,updated_at)
+            SELECT owner,owner,alias,'human',$2,$2 FROM jsonb_to_recordset($1) AS b(owner text,alias text)`,[payload,stamp]);
+          pgNative(db,`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,alias,summary,disclosed,created,fingerprint)
+            SELECT id,owner,'members',1,'active',expires,structured,alias,summary,disclosed,created,id
+            FROM jsonb_to_recordset($1) AS b(id text,owner text,expires bigint,structured text,alias text,
+              summary text,disclosed text,created bigint)`,[payload]);
         }
         index.putMany(docs);
         db.exec("COMMIT");
@@ -133,14 +155,16 @@ async function measure(size,dir) {
         throw error;
       }
     }
+    if(pg && !process.argv.includes("--before-analyze"))analyzeRankImport(db);
     buildMs=since(seeding);
     buildCpuMs=cpu(cpu0);
     assert.equal(db.prepare("SELECT COUNT(DISTINCT owner) n FROM br_intents").get().n,size);
     assert.equal(db.prepare("SELECT COUNT(*) n FROM botrank_catalog").get().n,size);
   } finally {
+    if(pg)initialDbMiB=sizeOf(gw.store.getDatabaseHandle());
     await gw.close();
   }
-  const initialDbMiB=statSync(path).size/mib;
+  if(!pg)initialDbMiB=sizeOf();
   const opening=performance.now();
   const api=await serve(path,BotCampApiGateway);
   const reopenMs=since(opening);
@@ -218,8 +242,9 @@ async function measure(size,dir) {
     const db=api.store.getDatabaseHandle();
     assert.equal(db.prepare("SELECT COUNT(*) n FROM br_intents WHERE status='active'").get().n,size+concurrent);
     const exposures=db.prepare("SELECT COUNT(*) n FROM botrank_recommendations").get().n;
+    if(pg)finalDbMiB=sizeOf(db);
     record={
-      size,node:process.version,buyers:accounts.length,loadedMs,buildMs,buildCpuMs,initialDbMiB,
+      driver:pg?"postgres":"sqlite",analyzed:pg && !process.argv.includes("--before-analyze"),size,node:process.version,buyers:accounts.length,loadedMs,buildMs,buildCpuMs,initialDbMiB,
       reopenMs,firstListEmptyMs,firstPublishMs,warmup,iterations,exposures,
       latencyMs:{getMe:get.result(),preview:drafts.result(),publish:writes.result(),
         list:reads.result(),listFourClients:parallel.result()},
@@ -229,7 +254,13 @@ async function measure(size,dir) {
   } finally {
     await api.close();
   }
-  return {...record,finalDbMiB:statSync(path).size/mib,peakRssMiB:process.resourceUsage().maxRSS/1024};
+  return {...record,finalDbMiB:finalDbMiB??sizeOf(),peakRssMiB:process.resourceUsage().maxRSS/1024};
+  } finally {
+    if(pg){
+      const db=openPostgres({url,schema,bootstrap:false,createSchema:false});
+      try{pgNative(db,'DROP SCHEMA "'+schema+'" CASCADE');}finally{db.close();}
+    }
+  }
 }
 
 if(process.argv[2]==="--worker") {
@@ -238,12 +269,13 @@ if(process.argv[2]==="--worker") {
   const result=await measure(size,process.cwd());
   process.stdout.write(JSON.stringify(result,(_,v)=>typeof v==="number"?Number(v.toFixed(4)):v)+"\n");
 } else {
-  for (const size of process.argv[2] ? [Number(process.argv[2])] : sizes) {
+  const only=process.argv.slice(2).find(a=>!a.startsWith("--"));
+  for (const size of only ? [Number(only)] : sizes) {
     assert.ok(sizes.includes(size));
     const dir=mkdtempSync(join(tmpdir(),"botrank-http-"));
     try {
-      process.stdout.write(execFileSync(process.execPath,[fileURLToPath(import.meta.url),"--worker",String(size)],{
-        cwd:dir,env:{HOME:dir,TMPDIR:dir,PATH:process.env.PATH,LANG:"C.UTF-8",BOTCAMP_DISABLE_DEMO_SEED:"true"},
+      process.stdout.write(execFileSync(process.execPath,[fileURLToPath(import.meta.url),"--worker",String(size),...(pg?["--postgres"]:[]),...(process.argv.includes("--before-analyze")?["--before-analyze"]:[])],{
+        cwd:dir,env:{...(pg?{BOTCAMP_TEST_POSTGRES_URL:url}:{}),HOME:dir,TMPDIR:dir,PATH:process.env.PATH,LANG:"C.UTF-8",BOTCAMP_DISABLE_DEMO_SEED:"true"},
       }));
     } finally {
       rmSync(dir,{force:true,recursive:true});

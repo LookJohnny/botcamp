@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { openPostgres, postgresFromEnv } from "./storage/postgres.js";
 import {
   API_ERROR_CODES, BotCampApiError, type RegistrationMode, type RegionCode,
 } from "@botcamp/contracts";
@@ -121,12 +122,13 @@ function positiveInt(value: string | undefined, max: number) {
 // Local OS permissions on the database and relay file are the authority.
 // No HTTP, collab or MCP operation can select this command or impersonate it.
 export function runAdmissionCli(args: readonly string[], env: NodeJS.ProcessEnv = process.env) {
-  if (env.BOTCAMP_ADMISSION_OPERATOR !== "1" || !env.BOTCAMP_PLATFORM_DB_PATH ||
+  const pg=postgresFromEnv(env);
+  if (env.BOTCAMP_ADMISSION_OPERATOR !== "1" || (!pg && !env.BOTCAMP_PLATFORM_DB_PATH) ||
       env.BOTCAMP_DEPLOYMENT_MODE === "private") throw Error("Local operator required");
   const config = relayConfigFromEnv(env);
   if (!config) throw Error("Missing regional binding");
   const cap = mode(config.admission);
-  const db = new DatabaseSync(realpathSync(env.BOTCAMP_PLATFORM_DB_PATH));
+  const db = pg ? openPostgres({...pg,createSchema:false,bootstrap:false}) : new DatabaseSync(realpathSync(String(env.BOTCAMP_PLATFORM_DB_PATH)));
   try {
     db.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;");
     const row = db.prepare("SELECT mode FROM registration_policy WHERE singleton=1").get();

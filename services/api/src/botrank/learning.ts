@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   RANK_OUTCOMES, type RankDimension, type RankFeedback, type RankEvidence, type RankOutcome, type RankPosterior, type RankSubject,
 } from "@botcamp/contracts";
-import { ExposureLedger, invalidRank, type ExposureRow, type RankContext } from "./feedback.js";
+import { ExposureLedger, invalidRank, rankInputs, type ExposureRow, type RankContext } from "./feedback.js";
 import { nodeKey, ScopedGraph, type RankEdge, type RankNode, type Relation, type WalkResult, type WalkSeed } from "./graph.js";
 import {
   decide, hashFraction, readModelConfig, RULES, validateModel,
@@ -30,6 +30,16 @@ const dimensionWeights = {
 };
 const bounded = (n: number) => Math.max(0, Math.min(1, n));
 const subject: RankSubject = "human";
+type SignalInput = RankContext & { intentId?: string; agentId?: string };
+type Signal = {
+  hidden: boolean;
+  latestFeedback: RankFeedback | undefined;
+  reputation: number;
+  samples: number;
+  reliabilityLower: number | undefined;
+  preference: number;
+  affinity: number;
+};
 type Subject = Pick<RankContext, "scope" | "peerId" | "domain" | "task" | "subjectKind">;
 function keys(context: Subject) {
   return [context.scope, context.subjectKind ?? subject, context.peerId, context.domain, context.task ?? ""] as const;
@@ -66,14 +76,28 @@ export class LearningStore extends ExposureLedger {
     this.config = config;
   }
 
+  /** Capture consent once per synchronous slate. A retained scorer falls back to live
+   * checks outside its transaction, after an event loop turn or a consent change. */
+  makeRescorer(viewerId: string, scope: string): (base: number, features: Features) => RankDecision {
+    const config = this.config;
+    let reusable = config.mode !== "rules" && this.db.isTransaction;
+    const generation = this.consentGeneration;
+    const authorized = reusable && this.consent(viewerId, scope);
+    if (reusable) queueMicrotask(() => { reusable = false; });
+    return (base, features) => {
+      const ruleScore = bounded(base);
+      const useModel = this.config.mode !== "rules" &&
+        (reusable && this.db.isTransaction && generation === this.consentGeneration && config === this.config
+          ? authorized : this.consent(viewerId, scope));
+      const decision = useModel ? decide(this.config, viewerId, scope, base, features) :
+        { score: ruleScore, modelVersion: RULES };
+      // Train on the adjusted rule score used at serving, never the blended prediction.
+      return features.base === ruleScore ? decision : { ...decision, ruleScore };
+    };
+  }
+
   rescore(viewerId: string, base: number, features: Features, _key: string, scope = ""): RankDecision {
-    const ruleScore = bounded(base);
-    const decision = this.config.mode === "rules" || !this.consent(viewerId, scope)
-      ? { score: ruleScore, modelVersion: RULES }
-      : decide(this.config, viewerId, scope, base, features);
-    // Feed and legacy sources may apply their own boosts before calling the ranker.
-    // Train with exactly the numeric input used at serving time, never the blended prediction.
-    return features.base === ruleScore ? decision : { ...decision, ruleScore };
+    return this.makeRescorer(viewerId, scope)(base, features);
   }
 
   /** Adjacent pairs are fixed before drawing. Never move a pending card above a verified one. */
@@ -211,13 +235,12 @@ export class LearningStore extends ExposureLedger {
     return true;
   }
 
-  private affinity(input: RankContext & {intentId?: string; agentId?: string}, session: string): number {
+  private affinity(input: SignalInput, session: string, version: string): number {
     const now = this.now();
     const { viewerId, scope } = input;
     const actor = { kind: "human", id: viewerId } satisfies RankNode;
     // The revision lives in the same savepoint as an edge change. A concurrent write or a
     // rollback therefore invalidates stale walks without discarding all walks after every card.
-    const version = this.sql("SELECT stamp FROM botrank_graph_epoch WHERE scope=?").get(scope)?.stamp;
     const identity = JSON.stringify([session, input.intentId, input.agentId, version]);
     let cached = this.cache.get(identity);
     if (!cached || cached.until <= now) {
@@ -251,38 +274,67 @@ export class LearningStore extends ExposureLedger {
     return 0.5 + 0.5 * link.probabilityScore;
   }
 
-  signal(input: RankContext & { intentId?: string; agentId?: string }) {
-    const { viewerId, scope, matchId } = input;
+  signal(input: SignalInput): Signal {
+    return this.signals([input])[0] ?? invalidRank();
+  }
+
+  /** Both sides of a slate share two indexed reads per chunk. A preference is considered
+   * only if the exposure bears the current viewer's exact learning grant. */
+  signals(inputs: readonly SignalInput[]): Signal[] {
+    const result: Signal[] = [];
     const now = this.now();
-    const feedback = this.sql(`SELECT e.kind,e.at FROM botrank_events e
-      JOIN botrank_recommendations r ON r.id=e.recommendation WHERE e.viewer=? AND e.scope=? AND e.match_id=?
-      AND r.subject=? AND r.peer=? AND r.domain=? AND r.task=? AND e.source='human' AND e.kind<>'viewed'
-      ORDER BY e.at DESC,e.rowid DESC LIMIT 1`).get(viewerId, scope, matchId,
-      input.subjectKind ?? subject, input.peerId, input.domain, input.task ?? "");
-    const latestFeedback = feedback?.kind as RankFeedback | undefined;
-    const hidden = feedback?.kind === "mismatch" || (feedback?.kind === "later" && now - Number(feedback.at) < 7 * DAY);
-    const row = this.sql(`SELECT * FROM botrank_reputation WHERE scope=? AND subject=? AND peer=? AND domain=? AND task=?`)
-      .all(...keys(input));
-    let reputation = 0.5;
-    let samples = 0;
-    for (const metric of row) {
-      const decay = 2 ** (-Math.max(0, now - Number(metric.as_of)) / (180 * DAY));
-      const a = (Number(metric.alpha) - 2) * decay;
-      const b = (Number(metric.beta) - 2) * decay;
-      const key = metric.dimension as RankDimension;
-      reputation += dimensionWeights[key] * ((2 + a) / (4 + a + b) - 0.5);
-      if (key === "reliability") samples = Number(metric.samples);
+    for (let start = 0; start < inputs.length; start += 128) {
+      const batch = inputs.slice(start, start + 128);
+      const cte = rankInputs(batch.length, ["viewer", "match_id", "scope", "subject", "peer", "domain", "task"]);
+      const bound = batch.flatMap(x => [x.viewerId, x.matchId, ...keys(x)]);
+      const rows = this.sql(cte + `SELECT x.ordinal,c.session,h.kind AS feedback,h.at AS feedback_at,
+          p.kind AS prior,p.source AS prior_source,p.at AS prior_at,
+          CASE WHEN c.session IS NOT NULL AND EXISTS(SELECT 1 FROM botrank_relationships g
+            WHERE g.viewer=x.viewer AND g.scope=x.scope AND g.expires>?) THEN v.stamp ELSE NULL END AS stamp
+        FROM inputs x LEFT JOIN botrank_consent c ON c.viewer=x.viewer AND c.scope=x.scope
+        LEFT JOIN botrank_graph_epoch v ON v.scope=x.scope
+        LEFT JOIN botrank_events h ON h.id=(
+          SELECT a.id FROM botrank_events a JOIN botrank_recommendations r ON r.id=a.recommendation
+          WHERE a.viewer=x.viewer AND a.scope=x.scope AND a.match_id=x.match_id AND a.source='human'
+            AND a.kind<>'viewed' AND r.subject=x.subject AND r.peer=x.peer AND r.domain=x.domain AND r.task=x.task
+          ORDER BY a.at DESC,a.rowid DESC LIMIT 1)
+        LEFT JOIN botrank_events p ON p.id=(
+          SELECT b.id FROM botrank_recommendations t JOIN botrank_events b ON b.recommendation=t.id
+          WHERE c.session IS NOT NULL AND t.viewer=x.viewer AND t.scope=x.scope AND t.session=c.session
+            AND t.subject=x.subject AND t.peer=x.peer AND t.domain=x.domain AND t.task=x.task
+            AND b.source IN ('human','agent') AND b.kind NOT IN ('viewed','later')
+          ORDER BY b.at DESC,b.rowid DESC LIMIT 1)
+        ORDER BY x.ordinal`).all(...bound, now);
+      for (const row of rows) {
+        const input = batch[Number(row.ordinal)];
+        if (!input) invalidRank();
+        const latestFeedback = (row.feedback ?? undefined) as RankFeedback | undefined;
+        const hidden = latestFeedback === "mismatch" ||
+          (latestFeedback === "later" && now - Number(row.feedback_at) < 7 * DAY);
+        const effect = !row.prior ? 0 : (row.prior === "mismatch" ? -1 : 1) * (row.prior_source === "agent" ? 0.08 : 0.25)
+          * 2 ** (-Math.max(0, now - Number(row.prior_at)) / (30 * DAY));
+        const affinity = row.session && row.stamp ? this.affinity(input, String(row.session), String(row.stamp)) : 0.5;
+        result.push({ hidden, latestFeedback, reputation: 0.5, samples: 0, reliabilityLower: undefined,
+          preference: 0.5 + effect, affinity });
+      }
+      const metrics = this.sql(cte + `SELECT x.ordinal,m.dimension,m.as_of,m.alpha,m.beta,m.samples
+        FROM inputs x JOIN botrank_reputation m ON m.scope=x.scope AND m.subject=x.subject AND m.peer=x.peer
+          AND m.domain=x.domain AND m.task=x.task ORDER BY x.ordinal,m.dimension`).all(...bound);
+      for (const metric of metrics) {
+        const signal = result[start + Number(metric.ordinal)];
+        if (!signal) invalidRank();
+        const decay = 2 ** (-Math.max(0, now - Number(metric.as_of)) / (180 * DAY));
+        const a = (Number(metric.alpha) - 2) * decay;
+        const b = (Number(metric.beta) - 2) * decay;
+        const key = metric.dimension as RankDimension;
+        signal.reputation += dimensionWeights[key] * ((2 + a) / (4 + a + b) - 0.5);
+        if (key === "reliability" && Number(metric.samples) > 0) {
+          signal.samples = Number(metric.samples);
+          signal.reliabilityLower = betaPosterior(a, b, signal.samples).interval[0];
+        }
+      }
     }
-    const session = this.session(viewerId, scope);
-    if (!session) return { hidden, latestFeedback, reputation, samples, affinity: 0.5, preference: 0.5 };
-    const affinity = this.affinity(input, session);
-    const prior = this.sql(`SELECT e.kind,e.source,e.at FROM botrank_recommendations r
-      JOIN botrank_events e ON e.recommendation=r.id WHERE r.viewer=? AND r.session=? AND r.scope=? AND r.subject=?
-      AND r.peer=? AND r.domain=? AND r.task=? AND e.source IN ('human','agent') AND e.kind NOT IN ('viewed','later')
-      ORDER BY e.at DESC,e.rowid DESC LIMIT 1`).get(viewerId, session, ...keys(input));
-    const effect = !prior ? 0 : (prior.kind === "mismatch" ? -1 : 1) * (prior.source === "agent" ? 0.08 : 0.25)
-      * 2 ** (-Math.max(0, now - Number(prior.at)) / (30 * DAY));
-    return { hidden, latestFeedback, reputation, samples, preference: 0.5 + effect, affinity };
+    return result;
   }
 
   /** Leaving a scope removes both directions of personal history and recomputes affected posteriors. */

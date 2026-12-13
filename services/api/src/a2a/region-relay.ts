@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import { readFileSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
+import { isPostgres, pgNative } from "../storage/postgres.js";
 
 export interface RelayConfig {
   readonly region: "cn" | "us";
@@ -241,8 +242,21 @@ export class RegionRelay {
 
   enqueue(body: unknown): string {
     const id = randomUUID();
-    this.#db.prepare("INSERT INTO region_outbox(id,payload,enqueued_at,lane) VALUES (?,?,?,?)")
-      .run(id, serialize(body), Date.now(), this.#concurrency > 1 ? projectLane(body) : "");
+    const db = this.#db;
+    const fields = [id, serialize(body), Date.now(), this.#concurrency > 1 ? projectLane(body) : ""] as const;
+    if (isPostgres(db)) {
+      // V1 requires contiguous committed numbers. PostgreSQL sequences advance on
+      // rollback. Serialize assignment with the enclosing transaction and use
+      // the retained outbox (including cancellations) as the committed cursor.
+      savepoint(db, "region_frame", () => {
+        pgNative(db, "SELECT pg_advisory_xact_lock(hashtextextended('relay-enqueue:' || current_schema(),0))");
+        pgNative(db, `INSERT INTO region_outbox(seq,id,payload,enqueued_at,lane)
+          SELECT coalesce(max(seq),0)+1,$1,$2,$3,$4 FROM region_outbox
+          RETURNING nextval(pg_get_serial_sequence('region_outbox','seq'))`, [...fields]);
+      });
+    } else {
+      db.prepare("INSERT INTO region_outbox(id,payload,enqueued_at,lane) VALUES (?,?,?,?)").run(...fields);
+    }
     return id;
   }
 
@@ -262,11 +276,21 @@ export class RegionRelay {
     return state === "pending" || state === "delivered" ? state : "rejected";
   }
 
+  // Revision cursors advance by a high-water mark. Standalone receipts must
+  // join the same PG writer order as project edits, so a lower revision cannot
+  // commit behind an already visible higher one. Never hold it across fetch.
+  #recordReceipt(write: () => void) {
+    if (isPostgres(this.#db) && !this.#db.isTransaction) savepoint(this.#db, "region_frame", write);
+    else write();
+  }
+
   // Keep a content-free cancellation in sequence. If a request already committed
   // but its response was lost, the peer returns the original receipt.
   cancel(id: string): void {
-    this.#db.prepare(`UPDATE region_outbox SET payload=NULL, state='rejected', retry_after=0
-      WHERE id=? AND state='pending'`).run(id);
+    this.#recordReceipt(() => {
+      this.#db.prepare(`UPDATE region_outbox SET payload=NULL, state='rejected', retry_after=0
+        WHERE id=? AND state='pending'`).run(id);
+    });
   }
 
   close(): void {
@@ -447,9 +471,8 @@ export class RegionRelay {
     await Promise.all(this.#workers);
   }
 
-  #next(): QueueRow | undefined {
+  #candidate(excluded: ReadonlySet<string>): QueueRow | undefined {
     const db = this.#db;
-    if (this.#stop.signal.aborted || !db.isOpen || this.#paused()) return;
     if (this.#concurrency === 1) {
       const head = db.prepare("SELECT * FROM region_outbox WHERE done=0 ORDER BY seq LIMIT 1").get();
       return head && Number(head.retry_after) <= Date.now() ? head : undefined;
@@ -461,7 +484,45 @@ export class RegionRelay {
       FROM region_outbox o
       WHERE o.done=0 AND o.retry_after<=? AND o.lane NOT IN (SELECT value FROM json_each(?))
         AND NOT EXISTS (SELECT 1 FROM region_outbox p WHERE p.lane=o.lane AND p.done=0 AND p.seq<o.seq)
-      ORDER BY o.seq LIMIT 1`).get(Date.now(), JSON.stringify([...this.#busy, ...this.#failed]));
+      ORDER BY o.seq LIMIT 1`).get(Date.now(), JSON.stringify([...excluded]));
+  }
+
+  #unlock(lane: string): void {
+    if (this.#db.isOpen && isPostgres(this.#db)) {
+      pgNative(this.#db, "SELECT pg_advisory_unlock(hashtextextended('relay-lane:' || current_schema() || ':' || $1,0))", [lane]);
+    }
+  }
+
+  #next(): QueueRow | undefined {
+    const db = this.#db;
+    if (this.#stop.signal.aborted || !db.isOpen || this.#paused()) return;
+    const excluded = new Set([...this.#busy, ...this.#failed]);
+    if (!isPostgres(db)) return this.#candidate(excluded);
+    // A session lock covers the network round trip without an open transaction.
+    // The dedicated connection releases it on process loss. Re-read after
+    // acquisition in case the previous worker already committed the receipt.
+    while (excluded.size < 64) {
+      const row = this.#candidate(excluded);
+      if (!row) return;
+      const lane = String(row.lane);
+      const acquired = pgNative(db, `SELECT pg_try_advisory_lock(
+        hashtextextended('relay-lane:' || current_schema() || ':' || $1,0)) AS claimed`, [lane]);
+      if (acquired.rows[0]?.claimed) {
+        let keep = false;
+        try {
+          const live = db.prepare("SELECT * FROM region_outbox WHERE id=? AND done=0 AND retry_after<=?")
+            .get(String(row.id), Date.now());
+          if (live) {
+            keep = true;
+            return { ...live, previous: row.previous ?? 0 };
+          }
+        } finally {
+          if (!keep) this.#unlock(lane);
+        }
+      }
+      if (this.#concurrency === 1) return;
+      excluded.add(lane);
+    }
   }
 
   async #drain(first: QueueRow, next: () => QueueRow | undefined): Promise<void> {
@@ -469,32 +530,38 @@ export class RegionRelay {
     for (let row: QueueRow | undefined = first; row; row = next()) {
       const lane = String(row.lane);
       this.#busy.add(lane);
-      const id = String(row.id);
-      const seq = Number(row.seq);
-      const cancelled = row.payload === null;
-      let state: unknown;
       try {
-        state = await this.#exchange({
-          op: cancelled ? "cancel" : "deliver", seq, id, nonce: randomUUID(),
-          ...(this.#concurrency > 1 ? { lane, previous: Number(row.previous) } : {}),
-          body: cancelled ? null : JSON.parse(String(row.payload)),
-        });
-        if (state !== "delivered" && state !== "rejected") unavailable();
-      } catch {
+        const id = String(row.id);
+        const seq = Number(row.seq);
+        const cancelled = row.payload === null;
+        let state: unknown;
+        try {
+          state = await this.#exchange({
+            op: cancelled ? "cancel" : "deliver", seq, id, nonce: randomUUID(),
+            ...(this.#concurrency > 1 ? { lane, previous: Number(row.previous) } : {}),
+            body: cancelled ? null : JSON.parse(String(row.payload)),
+          });
+          if (state !== "delivered" && state !== "rejected") unavailable();
+        } catch {
+          if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
+          const backoff = Number(row.attempts) === 0 ? 0 : Math.min(60_000, 500 * 2 ** Number(row.attempts));
+          db.prepare("UPDATE region_outbox SET attempts=attempts+1,retry_after=? WHERE id=? AND done=0")
+            .run(Date.now() + backoff, id);
+          if (this.#concurrency === 1) break;
+          this.#failed.add(lane);
+          continue;
+        }
+        // A backup may have started while awaiting the peer. Replaying the same
+        // envelope after it finishes retrieves the committed peer receipt.
         if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
-        const backoff = Number(row.attempts) === 0 ? 0 : Math.min(60_000, 500 * 2 ** Number(row.attempts));
-        db.prepare("UPDATE region_outbox SET attempts=attempts+1,retry_after=? WHERE id=? AND done=0")
-          .run(Date.now() + backoff, id);
-        if (this.#concurrency === 1) break;
-        this.#failed.add(lane);
-        continue;
+        const acknowledged = state;
+        this.#recordReceipt(() => {
+          db.prepare("UPDATE region_outbox SET payload=NULL,state=?,done=1 WHERE id=? AND done=0").run(acknowledged, id);
+        });
       } finally {
         this.#busy.delete(lane);
+        this.#unlock(lane);
       }
-      // A backup may have started while awaiting the peer. Replaying the same
-      // envelope after it finishes retrieves the committed peer receipt.
-      if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
-      db.prepare("UPDATE region_outbox SET payload=NULL,state=?,done=1 WHERE id=? AND done=0").run(state, id);
     }
   }
 }

@@ -46,4 +46,4 @@ tmp/
 *.tfbackend
 deploy/aws/*.tar*
 deploy/aws/*.env
-deploy/aws/__pycache__/
+__pycache__/

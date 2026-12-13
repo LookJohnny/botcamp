@@ -45,11 +45,22 @@ export function invalidRank(): never {
   throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "无效的推荐记录或反馈。");
 }
 
+/** Positional inputs give a stable projection even when PostgreSQL returns a different row order.
+ * Only column names from this module and learning.ts are interpolated. All data remains bound. */
+export function rankInputs(count: number, columns: readonly string[]) {
+  const bind = columns.map(() => "CAST(? AS TEXT)").join(",");
+  const rows = Array.from({ length: count }, (_, index) => "(" + index + "," + bind + ")");
+  return "WITH inputs(ordinal," + columns.join(",") + ") AS (VALUES " + rows.join(",") + ") ";
+}
+
+const consentVersions = new WeakMap<DatabaseSync, number>();
+
 /** This server-side ledger stores only a minimal reason safe for the viewer, never a draft or raw evidence.
  * Callers must validate the live visibility of each underlying post before returning a trace or accepting feedback. */
 export class ExposureLedger {
   protected readonly db: DatabaseSync;
   protected readonly now: () => number;
+  protected get consentGeneration(): number { return consentVersions.get(this.db) ?? 0; }
   private readonly queries = new Map<string, StatementSync>();
 
   constructor(db: DatabaseSync, now = Date.now) {
@@ -150,6 +161,7 @@ export class ExposureLedger {
 
   setConsent(viewerId: string, scope: string, enabled: boolean): void {
     if (typeof enabled !== "boolean") invalidRank();
+    consentVersions.set(this.db, this.consentGeneration + 1);
     if (enabled) {
       this.sql("INSERT OR IGNORE INTO botrank_consent VALUES(?,?,?,?)").run(viewerId, scope, randomUUID(), this.now());
       return;
@@ -161,37 +173,64 @@ export class ExposureLedger {
   }
 
   recordRecommendation(input: RankExposure): string {
-    const { viewerId, scope, intentId, matchId, peerId, candidateId, domain, reason, position } = input;
-    const now = this.now();
-    const expires = input.expiresAt ?? now + 365 * DAY;
-    const propensity = input.propensity ?? 1;
-    if (!viewerId || !peerId || !intentId || !candidateId || !matchId || !domain ||
-      !Number.isInteger(position) || position < 1 || !(propensity > 0 && propensity <= 1)
-      || !Number.isSafeInteger(expires) || expires <= now || typeof reason !== "string") invalidRank();
-    const id = randomUUID();
-    const request = input.requestId ?? id;
-    const features = input.ruleScore === undefined ? input.features : { ...input.features, base: input.ruleScore };
-    const changes = this.sql(`INSERT INTO botrank_recommendations(
-      id,viewer,scope,request_id,intent,match_id,candidate,peer,domain,task,subject,feature_schema,features,
-      model,position,reason,exposed,expires,propensity,negotiation,session,shadow,shadow_version,cohort)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(viewer,scope,request_id,intent,match_id,candidate) DO NOTHING`)
-      .run(id, viewerId, scope, request, intentId, matchId, candidateId, peerId, domain, input.task ?? "",
-        input.subjectKind ?? "human", FEATURE_VERSION, JSON.stringify(snapshot(features)),
-        input.modelVersion ?? RULES, position, reason.slice(0, 512), now, expires, propensity,
-        input.negotiationId ?? null, this.session(viewerId, scope), input.shadowScore ?? null,
-        input.shadowVersion ?? null, input.cohort ?? null).changes;
-    if (changes && input.peerOwnerId && input.subjectKind && input.subjectKind !== "human") {
-      this.sql("INSERT OR IGNORE INTO botrank_subject_owners VALUES(?,?,?,?)")
-        .run(scope, input.peerOwnerId, input.subjectKind, peerId);
-    }
-    if (changes) return id;
-    const previous = this.sql(`SELECT id,peer,domain,subject,task FROM botrank_recommendations
-      WHERE viewer=? AND scope=? AND request_id=? AND intent=? AND match_id=? AND candidate=?`)
-      .get(viewerId, scope, request, intentId, matchId, candidateId);
-    if (!previous || previous.peer !== peerId || previous.domain !== domain ||
-      previous.subject !== (input.subjectKind ?? "human") || previous.task !== (input.task ?? "")) invalidRank();
-    return String(previous.id);
+    return this.recordRecommendations([input])[0] ?? invalidRank();
+  }
+
+  /** One round trip per slate for ordinary new exposures. Keep retries, subject-owner mappings,
+   * and all chunks of a single page atomic. Never infer which row was inserted by result order. */
+  recordRecommendations(inputs: readonly RankExposure[]): string[] {
+    if (!inputs.length) return [];
+    const write = () => {
+      const now = this.now();
+      const result: string[] = [];
+      for (let start = 0; start < inputs.length; start += 32) {
+        const batch = inputs.slice(start, start + 32).map(input => ({ ...input, id: randomUUID() }));
+        const ids: string[] = batch.map(x => x.id);
+        const bound = batch.flatMap(input => {
+          const { viewerId, scope, intentId, matchId, peerId, candidateId, domain, reason, position } = input;
+          const expires = input.expiresAt ?? now + 365 * DAY;
+          const propensity = input.propensity ?? 1;
+          if (!viewerId || !peerId || !intentId || !candidateId || !matchId || !domain ||
+            !Number.isInteger(position) || position < 1 || !(propensity > 0 && propensity <= 1)
+            || !Number.isSafeInteger(expires) || expires <= now || typeof reason !== "string") invalidRank();
+          const features = input.ruleScore === undefined ? input.features : { ...input.features, base: input.ruleScore };
+          return [input.id, viewerId, scope, input.requestId ?? input.id, intentId, matchId, candidateId, peerId,
+            domain, input.task ?? "", input.subjectKind ?? "human", FEATURE_VERSION, JSON.stringify(snapshot(features)),
+            input.modelVersion ?? RULES, position, reason.slice(0, 512), now, expires, propensity,
+            input.negotiationId ?? null, viewerId, scope, input.shadowScore ?? null,
+            input.shadowVersion ?? null, input.cohort ?? null];
+        });
+        const values = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT session FROM botrank_consent WHERE viewer=? AND scope=?),?,?,?)";
+        const inserted = this.sql(`INSERT INTO botrank_recommendations(
+          id,viewer,scope,request_id,intent,match_id,candidate,peer,domain,task,subject,feature_schema,features,
+          model,position,reason,exposed,expires,propensity,negotiation,session,shadow,shadow_version,cohort)
+          VALUES ${batch.map(() => values).join(",")}
+          ON CONFLICT(viewer,scope,request_id,intent,match_id,candidate) DO NOTHING RETURNING id`).all(...bound);
+        const created = new Set(inserted.map(row => String(row.id)));
+        const owners = batch.flatMap(item => item.peerOwnerId && item.subjectKind && item.subjectKind !== "human"
+          && created.has(item.id) ? [[item.scope, item.peerOwnerId, item.subjectKind, item.peerId]] : []);
+        if (owners.length) this.sql(`INSERT INTO botrank_subject_owners(scope,owner,subject,peer)
+          VALUES ${owners.map(() => "(?,?,?,?)").join(",")} ON CONFLICT DO NOTHING`).run(...owners.flat());
+
+        if (created.size !== batch.length) {
+          const cte = rankInputs(batch.length, ["viewer", "scope", "request_id", "intent", "match_id", "candidate"]);
+          const prior = this.sql(cte + `SELECT x.ordinal,r.id,r.peer,r.domain,r.subject,r.task
+            FROM inputs x JOIN botrank_recommendations r ON r.viewer=x.viewer AND r.scope=x.scope
+            AND r.request_id=x.request_id AND r.intent=x.intent AND r.match_id=x.match_id AND r.candidate=x.candidate`)
+            .all(...batch.flatMap(x => [x.viewerId, x.scope, x.requestId ?? x.id, x.intentId, x.matchId, x.candidateId]));
+          if (prior.length !== batch.length) invalidRank();
+          for (const row of prior) {
+            const index = Number(row.ordinal), item = batch[index];
+            if (!item || item.domain !== row.domain || item.peerId !== row.peer ||
+              (item.subjectKind ?? "human") !== row.subject || (item.task ?? "") !== row.task) invalidRank();
+            ids[index] = String(row.id);
+          }
+        }
+        result.push(...ids);
+      }
+      return result;
+    };
+    return inputs.length === 1 && !inputs[0]?.peerOwnerId ? write() : this.atomic(write);
   }
 
   private exposure(viewerId: string, recommendationId: string) {

@@ -206,11 +206,12 @@ export class V55Discovery {
           until_ms INTEGER NOT NULL, circle_id TEXT NOT NULL DEFAULT '',
           PRIMARY KEY (owner, peer, reason, mode, circle_id)
         ) WITHOUT ROWID;
-        INSERT INTO v55_discovery_feedback SELECT *, '' FROM v55_feedback_legacy;
+        INSERT INTO v55_discovery_feedback(owner,peer,reason,mode,until_ms,circle_id)
+          SELECT owner,peer,reason,mode,until_ms,'' FROM v55_feedback_legacy;
         -- Old pauses and dismissals had no recorded origin. Respect them in all
         -- the author's existing scopes, without carrying them to new circles.
         INSERT OR IGNORE INTO v55_discovery_feedback
-          SELECT f.*,i.circle_id FROM v55_feedback_legacy f JOIN v55_discovery_intents i ON i.owner=f.owner
+          SELECT f.owner,f.peer,f.reason,f.mode,f.until_ms,i.circle_id FROM v55_feedback_legacy f JOIN v55_discovery_intents i ON i.owner=f.owner
           WHERE f.reason<>'block' AND i.circle_id<>'';
         DROP TABLE v55_feedback_legacy;
         CREATE INDEX v55_busy_due ON v55_discovery_feedback(until_ms) WHERE reason='busy';

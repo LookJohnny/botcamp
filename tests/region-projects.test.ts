@@ -1,4 +1,6 @@
 import { once } from "node:events";
+import { createRequire } from "node:module";
+import { pgNative } from "../services/api/src/storage/postgres.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -95,8 +97,27 @@ async function pair(concurrency: number) {
   cn.start(us.url);
   us.start(cn.url);
   const shadowCn = async () => {
-    const path = join(dir,randomUUID()+".sqlite");
-    cn.store().getDatabaseHandle().prepare("VACUUM INTO ?").run(path);
+    let path = join(dir,randomUUID()+".sqlite");
+    if(cn.store().getStorageBackendMetadata().driver==="postgres"){
+      // Both endpoints are quiescent between manual pumps. Restore the same
+      // owner state into SQLite through the production export and hash checks.
+      const db=cn.store().getDatabaseHandle();
+      const url=process.env.BOTCAMP_PG_APP_URL??process.env.BOTCAMP_TEST_POSTGRES_URL;
+      const namespace=pgNative(db,"SELECT current_schema() AS n").rows[0]?.n;
+      const blobs=cn.store().blobStoreDir;
+      if(!url || typeof namespace!=="string" || !blobs)throw new Error("Missing test export configuration");
+      const {migrate}=createRequire(import.meta.url)("../scripts/postgres-migrate.mjs") as {
+        migrate(input:object):{manifestSha256:string};
+      };
+      const root=mkdtempSync(join(tmpdir(),"bc-region-export-"));
+      cleanups.push(()=>rmSync(root,{recursive:true,force:true}));
+      const bundle=join(root,"snapshot");
+      const exported=migrate({mode:"export",url,namespace,blobs,bundle,offline:true});
+      expect(exported.manifestSha256).toMatch(/^[0-9a-f]{64}$/);
+      path=join(bundle,"botcamp.sqlite");
+    }else{
+      cn.store().getDatabaseHandle().prepare("VACUUM INTO ?").run(path);
+    }
     const copy = await endpoint("cn",path);
     copy.start(us.url);
     return copy;
@@ -434,7 +455,8 @@ it("keeps owner HTTP and CLI writes equivalent, scopes MCP at preview and blocks
   expect(await a.cli("grant",{...host,...alice.target})).toMatchObject({ok:false,error:{http_status:401}});
   expect(await rpc("region.status",{projectId})).toMatchObject({error:{data:{http_status:401}}});
   expect(writes(cn)).toEqual(stopped);
-},15000);
+// PostgreSQL replay also exports and verifies seven full backup bundles.
+},process.env.BOTCAMP_TEST_POSTGRES_URL?120000:15000);
 
 it.each([1,4])("reconciles a delayed grant receipt after an offline stop and a new goal without replaying work (concurrency %i)",async concurrency=>{
   vi.spyOn(RegionService.prototype,"start").mockImplementation(() => {});

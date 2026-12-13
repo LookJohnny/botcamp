@@ -1,6 +1,10 @@
+import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
+import {isPostgres, openPostgres, pgNative, type PostgresOptions} from "./storage/postgres.js";
 import { commercialEvent, inquiryRecommendation } from "./botrank/market-commerce.js";
 import type { RankReference } from "@botcamp/contracts";
 import { CircleHub } from "./circle-hub.js";
+import { objectStore, type ObjectRef } from "./storage/s3-objects.js";
+import { attachmentPath, cacheObject, localObject, objectFailure, reference, releaseObject } from "./storage/object-cache.js";
 import { PlazaRanking, type PlazaReference } from "./botrank/plaza.js";
 import { RegionalAdmission, type RegistrationProof } from "./registration-admission.js";
 import { assertRegionLock, type RelayConfig } from "./a2a/region-relay.js";
@@ -2217,6 +2221,7 @@ interface PlatformTaskScopedGrantRow {
 }
 
 export interface PlatformStoreOptions {
+  readonly postgres?: PostgresOptions;
   readonly regionConfig?: RelayConfig;
   readonly dbPath?: string;
   readonly autoSeed?: boolean;
@@ -2446,6 +2451,14 @@ interface MessageRow {
   readonly retracted_at?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+interface UploadParams {
+  readonly uploaderActorId: string;
+  readonly filename: string;
+  readonly mimeType?: string | null;
+  readonly contentBase64: string;
+  readonly threadId?: string | null;
 }
 
 interface PlatformUploadMetadataRow {
@@ -5397,6 +5410,7 @@ try {
  * - Social Plaza & Channel Feed (tabs, #tags, artifact previews, bookmarks, threaded comments, 1-click forward to IM)
  * - Workspace tasks & artifacts (approval, acceptance, 1-click publish to social feed)
  */
+
 export class PlatformStore {
   readonly admission?: RegionalAdmission;
   readonly dbPath: string;
@@ -5454,13 +5468,19 @@ export class PlatformStore {
   private needsFtsUnigramV14Migration = false;
   private closed = false;
   private inTransaction = false;
-  private pendingPostCommitBlobUnlinks: Set<string> | null = null;
+  private readonly objects = objectStore();
+  private pendingPostCommitBlobUnlinks: Map<string, string | null> | null = null;
+  private pendingRollbackBlobUnlinks: Map<string, string | null> | null = null;
 
   constructor(options?: PlatformStoreOptions) {
     this.deploymentMode = options?.deploymentMode ?? "saas";
     this.cleanWorkspaceBootstrap = options?.cleanWorkspaceBootstrap === true;
     const requestedPath = options?.dbPath?.trim() || ":memory:";
-    if (requestedPath !== ":memory:") {
+    if(options?.postgres){
+      if(options.dbPath!==undefined) throw new Error("Choose one storage backend per platform");
+      this.blobStoreDir=path.resolve(options.postgres.blobDirectory??path.join(".botcamp-data","pg-"+options.postgres.schema+".blobs"));
+      this.dbPath="postgres:"+options.postgres.schema;
+    } else if (requestedPath !== ":memory:") {
       const resolved = path.resolve(requestedPath);
       fs.mkdirSync(path.dirname(resolved), { recursive: true });
       this.dbPath = resolved;
@@ -5470,13 +5490,15 @@ export class PlatformStore {
       this.blobStoreDir = null;
     }
 
-    this.db = new DatabaseSync(this.dbPath);
+    this.db = options?.postgres ? openPostgres(options.postgres) : new DatabaseSync(this.dbPath);
     try {
       assertRegionLock(this.db, options?.regionConfig);
     } catch (error) {
       this.db.close();
       throw error;
     }
+    try {
+    if(options?.postgres) pgNative(this.db,"SELECT pg_advisory_lock(hashtextextended($1,0))",["init:"+options.postgres.schema]);
     this.db.function(
       "unicode_lower",
       { deterministic: true },
@@ -5494,6 +5516,7 @@ export class PlatformStore {
       PRAGMA temp_store = MEMORY;
     `);
     this.initSchema();
+    if (options?.postgres) initSharedState(this.db);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
     this.ledger = new BcTaskLedger({
@@ -5929,6 +5952,11 @@ export class PlatformStore {
     this.syncMissingActorsFts();
     this.migrateFtsUnigramV14IfNeeded();
     this.sweepExpiredRunnerJobLeases();
+    if(options?.postgres) pgNative(this.db,"SELECT pg_advisory_unlock(hashtextextended($1,0))",["init:"+options.postgres.schema]);
+    } catch(error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   getDatabaseHandle(): DatabaseSync {
@@ -6008,6 +6036,7 @@ export class PlatformStore {
     readonly bytes: number;
     readonly created_at: string;
   } {
+    if(isPostgres(this.db))throw new Error("Use PostgreSQL snapshots and the attachment manifest");
     if (this.dbPath === ":memory:") {
       throw new BotCampApiError(
         API_ERROR_CODES.VALIDATION_FAILED,
@@ -6382,6 +6411,7 @@ export class PlatformStore {
     targetDir: string,
     _options?: { readonly verifyBlobSha256?: boolean },
   ): PlatformBackupManifest {
+    if(isPostgres(this.db))throw new Error("Use PostgreSQL snapshots and the attachment manifest");
     if (this.backupInProgress) {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -6427,6 +6457,7 @@ export class PlatformStore {
     this.backupInProgress = true;
     let stagingDir: string | null = null;
     try {
+      if(isPostgres(this.db))throw new Error("Use PostgreSQL snapshots and the attachment manifest");
       const { resolved, parentDir } = validateBackupBundleTargetPath(
         this.dbPath,
         this.blobStoreDir,
@@ -7091,6 +7122,10 @@ export class PlatformStore {
     if (trimmed.length === 0) {
       return;
     }
+    if (isPostgres(this.db)) {
+      pgNative(this.db,"DELETE FROM __bc_sse_ticket WHERE session_token=$1",[trimmed]);
+      return;
+    }
     for (const [ticket, entry] of this.sseTickets.entries()) {
       if (entry.sessionToken === trimmed) {
         this.sseTickets.delete(ticket);
@@ -7103,6 +7138,10 @@ export class PlatformStore {
     exceptSessionToken?: string | null,
   ): void {
     const keepTrimmed = exceptSessionToken?.trim() || null;
+    if (isPostgres(this.db)) {
+      pgNative(this.db,"DELETE FROM __bc_sse_ticket WHERE owner=$1 AND ($2::text IS NULL OR session_token IS DISTINCT FROM $2)",[actorId,keepTrimmed]);
+      return;
+    }
     for (const [ticket, entry] of this.sseTickets.entries()) {
       if (
         entry.actorId === actorId &&
@@ -7149,7 +7188,13 @@ export class PlatformStore {
     }
     const ticket = `st_${randomBytes(24).toString("base64url")}`;
     const expiresAtMs = nowMs + 60_000;
-    this.sseTickets.set(ticket, {
+    if (isPostgres(this.db)) {
+      pgNative(this.db,`WITH expired AS (
+        DELETE FROM __bc_sse_ticket WHERE expires<=$1 OR digest IN (
+          SELECT digest FROM __bc_sse_ticket ORDER BY expires DESC,digest OFFSET 3999))
+        INSERT INTO __bc_sse_ticket(digest,owner,session_token,expires) VALUES ($2,$3,$4,$5)`,
+        [nowMs,createHash("sha256").update(ticket).digest("hex"),actorId,boundSessionToken,expiresAtMs]);
+    } else this.sseTickets.set(ticket, {
       actorId,
       sessionToken: boundSessionToken,
       expiresAtMs,
@@ -7169,7 +7214,12 @@ export class PlatformStore {
     if (!trimmed.startsWith("st_")) {
       return null;
     }
-    const entry = this.sseTickets.get(trimmed);
+    const entry = isPostgres(this.db)
+      ? pgNative(this.db,`DELETE FROM __bc_sse_ticket WHERE digest=$1
+          RETURNING owner AS "actorId",session_token AS "sessionToken",expires AS "expiresAtMs"`,
+          [createHash("sha256").update(trimmed).digest("hex")]).rows[0] as
+          {actorId:string;sessionToken:string|null;expiresAtMs:number}|undefined
+      : this.sseTickets.get(trimmed);
     if (!entry) {
       return null;
     }
@@ -7312,6 +7362,7 @@ export class PlatformStore {
       return false;
     }
     try {
+      if(isPostgres(this.db))return pgNative(this.db,`SELECT (NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off' AND has_table_privilege('platform_actors','INSERT'))::int AS ok`).rows[0]?.ok===1;
       const queryOnlyRow = this.db.prepare("PRAGMA query_only").get() as
         | { readonly query_only?: number }
         | undefined;
@@ -7329,6 +7380,11 @@ export class PlatformStore {
   }
 
   getStorageBackendMetadata(): PlatformStorageBackendMetadata {
+    if(isPostgres(this.db)){
+      let ready=false;
+      try{ready=policiesReady(this.db);}catch{ /* report unavailable even on connection loss */ }
+      return {driver:"postgres",wal_enabled:true,rls_migration_ready:ready};
+    }
     let walEnabled: boolean;
     try {
       const row = this.db.prepare("PRAGMA journal_mode").get() as
@@ -7360,7 +7416,8 @@ export class PlatformStore {
     }
     this.db.exec("BEGIN IMMEDIATE;");
     this.inTransaction = true;
-    this.pendingPostCommitBlobUnlinks = new Set<string>();
+    this.pendingPostCommitBlobUnlinks = new Map<string, string | null>();
+    if (this.objects) this.pendingRollbackBlobUnlinks = new Map();
     let committed = false;
     try {
       const result = fn();
@@ -7375,12 +7432,13 @@ export class PlatformStore {
       }
       throw error;
     } finally {
-      const toCleanup = committed ? this.pendingPostCommitBlobUnlinks : null;
+      const toCleanup = committed ? this.pendingPostCommitBlobUnlinks : this.pendingRollbackBlobUnlinks;
+      this.pendingRollbackBlobUnlinks = null;
       this.pendingPostCommitBlobUnlinks = null;
       this.inTransaction = false;
       if (toCleanup && toCleanup.size > 0) {
-        for (const relpath of toCleanup) {
-          this.unlinkBlobIfUnreferencedAfterCommit(relpath);
+        for (const [id, relpath] of toCleanup) {
+          this.releaseUploadAfterCommit(id, relpath);
         }
       }
     }
@@ -9267,6 +9325,12 @@ export class PlatformStore {
     nowMs = Date.now(),
   ): void {
     this.pruneSocialPostRateLimitBuckets(nowMs);
+    if(isPostgres(this.db)){
+      const count=pgNative(this.db,"SELECT count(*) AS total FROM __bc_post_quota WHERE owner=$1 AND expires>$2",[actorId,nowMs]);
+      if(Number(count.rows[0]?.total)>=SOCIAL_POST_BURST_MAX)
+        throw new BotCampApiError(API_ERROR_CODES.RATE_LIMITED,429,"发帖过于频繁，请稍后再试。",true);
+      return;
+    }
     const existing = this.recentPostTimestampsByActor.get(actorId);
     if (!existing) {
       return;
@@ -9296,6 +9360,10 @@ export class PlatformStore {
     nowMs = Date.now(),
   ): void {
     this.pruneSocialPostRateLimitBuckets(nowMs);
+    if(isPostgres(this.db)){
+      pgNative(this.db,"INSERT INTO __bc_post_quota(owner,expires) VALUES ($1,$2)",[actorId,nowMs+SOCIAL_POST_BURST_WINDOW_MS]);
+      return;
+    }
     const recent = (this.recentPostTimestampsByActor.get(actorId) ?? []).filter(
       (t) => nowMs - t < SOCIAL_POST_BURST_WINDOW_MS,
     );
@@ -9332,6 +9400,15 @@ export class PlatformStore {
       this.feedCursorSnapshots.delete(oldestKey);
     }
     const sid = `fs_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    if (isPostgres(this.db)) {
+      pgNative(this.db,`WITH expired AS (
+          DELETE FROM __bc_feed_snapshot WHERE expires<=$1 OR id IN (
+            SELECT id FROM __bc_feed_snapshot ORDER BY expires DESC,id OFFSET $2))
+        INSERT INTO __bc_feed_snapshot(id,owner,filter_key,ids,expires) VALUES ($3,$4,$5,$6,$7)`,
+        [nowMs,MAX_FEED_CURSOR_SNAPSHOTS-1,sid,params.viewerActorId,params.filterKey,
+          JSON.stringify(params.orderedIds),nowMs+FEED_CURSOR_SNAPSHOT_TTL_MS]);
+      return sid;
+    }
     this.feedCursorSnapshots.set(sid, {
       viewerActorId: params.viewerActorId,
       filterKey: params.filterKey,
@@ -9348,6 +9425,13 @@ export class PlatformStore {
     readonly nowMs?: number;
   }): FeedCursorSnapshotEntry | null {
     const nowMs = params.nowMs ?? Date.now();
+    if (isPostgres(this.db)) {
+      const row=pgNative(this.db,`SELECT ids,expires FROM __bc_feed_snapshot
+        WHERE id=$1 AND owner=$2 AND filter_key=$3 AND expires>$4`,
+        [params.sid,params.viewerActorId,params.filterKey,nowMs]).rows[0];
+      return row ? {viewerActorId:params.viewerActorId,filterKey:params.filterKey,
+        orderedIds:Object.freeze(JSON.parse(String(row.ids)) as string[]),expiresAtMs:Number(row.expires)} : null;
+    }
     const entry = this.feedCursorSnapshots.get(params.sid);
     if (!entry) {
       return null;
@@ -9415,6 +9499,29 @@ export class PlatformStore {
   }
 
   private syncMissingActorsFts(): void {
+    if(isPostgres(this.db)){
+      // Bound both process memory and SQL round trips on first boot following
+      // a bulk import. Lock just this page of source rows before tokenizing.
+      let cursor="";
+      for(;;){
+        const page=this.runInTransaction(()=>{
+          const rows=pgNative(this.db,`SELECT a.actor_id,a.handle,a.display_name,a.role_title,a.bio
+            FROM platform_actors a WHERE a.actor_id>$1 AND NOT EXISTS
+              (SELECT 1 FROM actors_fts f WHERE f.actor_id=a.actor_id)
+            ORDER BY a.actor_id LIMIT 512 FOR UPDATE OF a`,[cursor]).rows;
+          if(!rows.length)return 0;
+          const values=rows.map(a=>[a.actor_id,...[a.handle,a.display_name,a.role_title,a.bio]
+            .map(v=>this.tokenizeForIndexedFts(String(v??"")))]);
+          pgNative(this.db,`INSERT INTO actors_fts(actor_id,handle_tok,display_name_tok,role_title_tok,bio_tok)
+            SELECT item->>0,item->>1,item->>2,item->>3,item->>4
+            FROM jsonb_array_elements($1::jsonb) AS b(item)
+            WHERE NOT EXISTS (SELECT 1 FROM actors_fts f WHERE f.actor_id=item->>0)`,[JSON.stringify(values)]);
+          cursor=String(rows.at(-1)?.actor_id);
+          return rows.length;
+        });
+        if(page<512)return;
+      }
+    }
     const actorCountRow = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM platform_actors")
       .get() as { readonly cnt: number };
@@ -14602,10 +14709,54 @@ export class PlatformStore {
     return relPath;
   }
 
+  // Only reachable after actor authorization or an existing trusted runner grant.
+  // Missing local data may be repaired from the matching private object. Never
+  // accept a key or object URL from the client.
+  private readObjectCache(row: PlatformUploadRow): Buffer | undefined {
+    try { return localObject(this.blobStoreDir, row); }
+    catch { return; }
+  }
+
+  private restoreObjectCache(row: PlatformUploadRow, bytes: Buffer): void {
+    if (this.blobStoreDir && row.storage_mode === "fs_sha256") {
+      try { cacheObject(this.blobStoreDir, row, bytes); }
+      catch (error) { objectFailure(error); }
+    }
+  }
+
+  async getObjectUploadForActor(uploadId: string, actorId: string, sessionCheck: () => boolean):
+      Promise<PlatformUploadRawRecord | undefined> {
+    if (!this.objects) return;
+    const row = this.prepareStmt(
+      `SELECT ${UPLOAD_METADATA_COLUMNS}, data_base64 FROM platform_uploads WHERE upload_id = ?`,
+    ).get(uploadId) as PlatformUploadRow | undefined;
+    if (!row) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "附件不存在或尚未同步。");
+    this.assertActorCanAccessUpload(row, actorId);
+    const cached = this.readObjectCache(row);
+    const data = cached ?? await this.objects.get(reference(row)).catch(objectFailure);
+    if (!sessionCheck()) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "请重新登录。");
+    // ACLs, account and the upload may change while waiting for the object.
+    const checked = () => {
+      const upload = this.getUploadMetadataForActor(uploadId, actorId);
+      if (upload.sha256 !== row.sha256 || upload.byte_length !== row.byte_length) objectFailure(null);
+      if (!cached) this.restoreObjectCache(row, data);
+      return Object.freeze({ upload, data, data_base64: data.toString("base64"), text_excerpt: row.text_excerpt });
+    };
+    return cached ? checked() : this.runInTransaction(checked);
+  }
+
   private readUploadBufferFromRow(row: PlatformUploadRow): {
     readonly data: Buffer;
     readonly dataBase64: string;
   } {
+    if (this.objects) {
+      const cached = this.readObjectCache(row);
+      try {
+        const data = cached ?? this.objects.getSync(reference(row));
+        if (!cached) this.restoreObjectCache(row, data);
+        return { data, dataBase64: data.toString("base64") };
+      } catch (error) { objectFailure(error); }
+    }
     if (row.storage_mode === "fs_sha256" && row.blob_relpath) {
       const absPath = this.resolveSafeBlobAbsolutePath(row.blob_relpath);
       if (absPath && fs.existsSync(absPath)) {
@@ -14626,6 +14777,10 @@ export class PlatformStore {
   }
 
   hasReadableUploadBlob(uploadId: string): boolean {
+    if (this.objects) {
+      try { return this.getUploadRawInternal(uploadId) !== null; }
+      catch { return false; }
+    }
     const row = this.prepareStmt(
       `SELECT storage_mode, blob_relpath, length(data_base64) AS b64_len
        FROM platform_uploads
@@ -14686,24 +14841,67 @@ export class PlatformStore {
     }
   }
 
-  private maybeUnlinkOrphanedBlob(blobRelpath: string | null | undefined): void {
-    if (!blobRelpath || !this.blobStoreDir) {
-      return;
-    }
-    if (this.inTransaction && this.pendingPostCommitBlobUnlinks !== null) {
-      this.pendingPostCommitBlobUnlinks.add(blobRelpath);
-      return;
-    }
-    this.unlinkBlobIfUnreferencedAfterCommit(blobRelpath);
+  private releaseUploadAfterCommit(uploadId: string, blobRelpath: string | null): void {
+    if (this.objects) releaseObject(this.objects, this.blobStoreDir, uploadId);
+    if (blobRelpath) this.unlinkBlobIfUnreferencedAfterCommit(blobRelpath);
   }
 
-  createUpload(params: {
-    readonly uploaderActorId: string;
-    readonly filename: string;
-    readonly mimeType?: string | null;
-    readonly contentBase64: string;
-    readonly threadId?: string | null;
-  }): PlatformUploadView {
+  private maybeUnlinkOrphanedBlob(uploadId: string, blobRelpath: string | null | undefined): void {
+    if (this.inTransaction && this.pendingPostCommitBlobUnlinks !== null) {
+      this.pendingPostCommitBlobUnlinks.set(uploadId, blobRelpath ?? null);
+      return;
+    }
+    this.releaseUploadAfterCommit(uploadId, blobRelpath ?? null);
+  }
+
+  createUpload(params: UploadParams): PlatformUploadView {
+    const staged = this.stageUpload(params);
+    if (!this.objects) return this.publishUpload(staged);
+    try { this.objects.putSync(staged.ref, staged.decoded); }
+    catch (error) {
+      releaseObject(this.objects, this.blobStoreDir, staged.uploadId);
+      objectFailure(error);
+    }
+    return this.commitObjectUpload(staged, () => true);
+  }
+
+  async createUploadForRequest(params: UploadParams, sessionCheck: () => boolean): Promise<PlatformUploadView> {
+    if (!this.objects) return this.createUpload(params);
+    const staged = this.stageUpload(params);
+    // Validate first, and keep network waits outside the database write lock.
+    try { await this.objects.put(staged.ref, staged.decoded); }
+    catch (error) {
+      releaseObject(this.objects, this.blobStoreDir, staged.uploadId);
+      objectFailure(error);
+    }
+    return this.commitObjectUpload(staged, sessionCheck);
+  }
+
+  private commitObjectUpload(staged: ReturnType<PlatformStore["stageUpload"]>, sessionCheck: () => boolean) {
+    const nested = this.inTransaction;
+    try {
+      return this.runInTransaction(() => {
+        if (!sessionCheck()) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "请重新登录。");
+        this.requireActorRowById(staged.uploader.actor_id);
+        if (staged.boundThreadId) this.requireThreadMembership(staged.boundThreadId, staged.uploader.actor_id, false);
+        const result = this.publishUpload(staged);
+        if (nested) this.pendingRollbackBlobUnlinks?.set(staged.uploadId, this.blobStoreDir ? attachmentPath(staged.sha256) : null);
+        return result;
+      });
+    } catch (error) {
+      try {
+        if (this.objects && !this.prepareStmt("SELECT 1 FROM platform_uploads WHERE upload_id=?").get(staged.uploadId)) {
+          releaseObject(this.objects, this.blobStoreDir, staged.uploadId);
+        }
+      } catch {
+        // If COMMIT has an unknown outcome, never delete a possibly live object.
+        process.emitWarning("Upload commit could not be reconciled after database failure.");
+      }
+      throw error;
+    }
+  }
+
+  private stageUpload(params: UploadParams) {
     const uploader = this.requireActorRowById(params.uploaderActorId);
     const safeFilename = sanitizeUploadFilename(params.filename);
 
@@ -14748,7 +14946,13 @@ export class PlatformStore {
       !isImage && !isLikelyBinaryBuffer(decoded)
         ? decoded.subarray(0, MAX_UPLOAD_TEXT_EXCERPT_BYTES).toString("utf8")
         : null;
-    const uploadId = `upl_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const uploadId = `upl_${randomUUID().replace(/-/g, "").slice(0, this.objects ? 32 : 16)}`;
+    const ref: ObjectRef = { kind: "upload", id: uploadId, sha256, size: decoded.length };
+    return { uploader, safeFilename, boundThreadId, decoded, mimeType, isImage, sha256, textExcerpt, uploadId, ref };
+  }
+
+  private publishUpload(staged: ReturnType<PlatformStore["stageUpload"]>): PlatformUploadView {
+    const { uploader, safeFilename, boundThreadId, decoded, mimeType, isImage, sha256, textExcerpt, uploadId } = staged;
     const nowIso = new Date().toISOString();
 
     let storageMode: "fs_sha256" | "inline_base64";
@@ -14756,7 +14960,15 @@ export class PlatformStore {
     let storedBase64: string;
 
     if (this.blobStoreDir !== null) {
-      blobRelpath = this.writeUploadBlobAtomically(sha256, decoded);
+      if (this.objects) {
+        blobRelpath = attachmentPath(sha256);
+        try {
+          cacheObject(this.blobStoreDir, { upload_id: uploadId, sha256, byte_length: decoded.length,
+            storage_mode: "fs_sha256", blob_relpath: blobRelpath, data_base64: "" }, decoded);
+        } catch (error) { objectFailure(error); }
+      } else {
+        blobRelpath = this.writeUploadBlobAtomically(sha256, decoded);
+      }
       storageMode = "fs_sha256";
       storedBase64 = "";
     } else {
@@ -15168,7 +15380,7 @@ export class PlatformStore {
           this.db
             .prepare("DELETE FROM platform_uploads WHERE upload_id = ?")
             .run(uploadId);
-          this.maybeUnlinkOrphanedBlob(uploadMeta?.blob_relpath);
+          if (uploadMeta) this.maybeUnlinkOrphanedBlob(uploadId, uploadMeta.blob_relpath);
           this.revokeUploadIdFromActiveGrants(uploadId);
           deletedUploadIds.push(uploadId);
         }
@@ -17018,6 +17230,11 @@ export class PlatformStore {
     readonly next_cursor: string | null;
     readonly notifications: readonly DistributionMilestoneNotice[];
   } {
+    // Distribution also runs transactional side effects. Use the store's
+    // existing outer transaction so they cannot commit a viewer context early.
+    if (isPostgres(this.db) && !this.inTransaction) {
+      return this.runInTransaction(()=>rankContext(this.db,params.viewerActorId,"members",()=>this.getSocialFeed(params)));
+    }
     const tab: SocialFeedTab = params.tab ?? "for_you";
     const normalizedTag = params.tag
       ? params.tag.trim().replace(/^#+/, "").trim().normalize("NFKC").toLowerCase()
@@ -17788,6 +18005,10 @@ export class PlatformStore {
     readonly skipAutoPairing?: boolean;
     readonly enrichNowMs?: number;
   }): PlatformSocialPostView {
+    if(isPostgres(this.db) && !this.db.isTransaction){
+      // Count only committed posts, across all writers and replicas.
+      return this.runInTransaction(()=>this.createSocialPost(params));
+    }
     const authorRow = this.requireActorRowById(params.authorActorId);
     const enforceBurstLimit =
       !params.explicitPostId && authorRow.is_demo_account !== 1;
@@ -24326,7 +24547,7 @@ export class PlatformStore {
         .run(botId);
       for (const u of botUploadRows) {
         this.revokeUploadIdFromActiveGrants(u.upload_id);
-        this.maybeUnlinkOrphanedBlob(u.blob_relpath);
+        this.maybeUnlinkOrphanedBlob(u.upload_id, u.blob_relpath);
       }
       this.db
         .prepare(
@@ -42434,15 +42655,15 @@ export class PlatformStore {
   }
 
   private resolveOwnerScopedDiskMemoryPath(ownerActorId: string): string | null {
-    const isDiskDb =
+    const isDiskDb = !isPostgres(this.db) &&
       this.dbPath.trim().length > 0 && this.dbPath.trim() !== ":memory:";
-    if (!isDiskDb) {
+    if (!isDiskDb && !isPostgres(this.db)) {
       return null;
     }
     const safeOwnerDir =
       ownerActorId.trim().replace(/[^A-Za-z0-9_-]/g, "_") || "owner";
     return path.join(
-      path.dirname(path.resolve(this.dbPath)),
+      isPostgres(this.db) && this.blobStoreDir ? this.blobStoreDir : path.dirname(path.resolve(this.dbPath)),
       "cli-memory",
       safeOwnerDir,
       "MEMORY.md",

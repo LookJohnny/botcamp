@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 
 from playwright.sync_api import expect, sync_playwright
+from postgres_web import test_storage
 
 CLI = Path(__file__).resolve().parents[2] / "services/api/dist/cli.js"
 PRIVATE = "内部记录不得上传"
@@ -528,9 +529,12 @@ def journeys(browser, origin):
         third.close()
 
 
-def run(home):
+def run(home, storage):
     env = dict(PATH=os.environ["PATH"], HOME=home, NODE_ENV="production", PORT="0", HOST="127.0.0.1",
                BOTCAMP_PLATFORM_DB_PATH=str(Path(home) / "local.sqlite"), BOTCAMP_DISABLE_DEMO_SEED="true")
+    if storage:
+        env.pop("BOTCAMP_PLATFORM_DB_PATH")
+        env.update(storage)
     proc = subprocess.Popen(["node", str(CLI)], cwd=home, env=env, stdout=subprocess.PIPE, text=True)
     try:
         if not select.select([proc.stdout], [], [], 20)[0]:
@@ -550,4 +554,5 @@ def run(home):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="botrank-web-") as root:
-        run(root)
+        with test_storage(root) as storage:
+            run(root, storage)

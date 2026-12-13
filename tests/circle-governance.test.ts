@@ -25,6 +25,7 @@ function setup(admission: CirclePolicy["admission"] = "open") {
     INSERT INTO platform_actors VALUES ('a','alice','human'),('b','bob','human'),
       ('c','chai','human'),('d','dora','human'),('e','helper','bot');
     CREATE TABLE bc_actor_blocks(blocker_actor_id TEXT, blocked_actor_id TEXT);
+    CREATE TABLE social_posts(post_id TEXT PRIMARY KEY);
   `);
   const distribution = new DistributionService({
     db, runInTransaction: fn => fn(),

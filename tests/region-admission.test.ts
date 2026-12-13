@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { BotCampApiGateway } from "../services/api/src/index.js";
+import { pgNative } from "../services/api/src/storage/postgres.js";
 import { runAdmissionCli } from "../services/api/src/registration-admission.js";
 import { relayConfigFromEnv } from "../services/api/src/a2a/region-relay.js";
 
@@ -34,6 +35,13 @@ function fixture(admission?: string, region = "cn") {
       autoSeedPlatform: false, allowDevImpersonation: false, cleanWorkspaceBootstrap: false});
   }
   let gateway = start();
+  if(gateway.platformStore.getStorageBackendMetadata().driver==="postgres"){
+    const url=process.env.BOTCAMP_PG_APP_URL??process.env.BOTCAMP_TEST_POSTGRES_URL;
+    const db=gateway.platformStore.getDatabaseHandle();
+    const schema=pgNative(db,"SELECT current_schema() AS n").rows[0]?.n;
+    if(!url || typeof schema!=="string")throw new Error("Missing isolated regional PostgreSQL connection");
+    Object.assign(env,{BOTCAMP_STORAGE_DRIVER:"postgres",BOTCAMP_POSTGRES_URL:url,BOTCAMP_POSTGRES_SCHEMA:schema});
+  }
   cleanups.push(() => gateway.close());
   const operator = (...args: string[]) => runAdmissionCli(args, env);
   const issue = (uses = 1) => {

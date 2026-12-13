@@ -49,7 +49,7 @@ async function network(){
       return (tool:string,args:object)=>bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
         params:{name:"botrank."+tool,arguments:args}});
     };
-    const cli=(json:object,local=false)=>runCollabCli(["botrank",local?"--db-path":"--api-url",local?path:apiUrl,"--token",token,"--json",JSON.stringify(json)]);
+    const cli=(json:object,local=false)=>runCollabCli(["botrank",...(local?(store.getStorageBackendMetadata().driver==="postgres"?["--postgres"]:["--db-path",path]):["--api-url",apiUrl]),"--token",token,"--json",JSON.stringify(json)]);
     async function post(text:string,summary:string,preview:object={},options:object={},circleId?:string){
       const scope=circleId?{circleId}:{};
       const {draftId}=await send({kind:"preview",text,...scope,...preview});
