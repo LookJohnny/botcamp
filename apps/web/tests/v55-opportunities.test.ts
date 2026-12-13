@@ -410,8 +410,10 @@ describe("V55 — mounted client state", () => {
     await act(async () => root.render(element));
     return container;
   }
-  async function openApp(offline = false) {
+  async function openApp(offline = false, regionAvailable = true) {
     vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      // The non-regional gateway resolves admission separately from workspace reads.
+      if (path === "/v1/regions/info" && regionAvailable) return Response.json({ region: null });
       if (offline && path === "/v1/platform/ai/providers") return Response.json({ items: [] });
       if (path === "/v1/platform/im/threads" && init?.method === "POST") {
         return Response.json({ thread: { thread_id: "new-task" } });
@@ -453,6 +455,17 @@ describe("V55 — mounted client state", () => {
     await fill("password", "test-pass");
     await view.click(mode + "-submit-btn");
   }
+  it("blocks registration on a failed region lookup but still allows existing users to sign in", async () => {
+    const view = await openApp(false, false);
+    await authenticate(view, "register");
+    expect(view.find("button", "register-submit-btn").attributes).toHaveProperty("disabled");
+    expect(platformApi.register).not.toHaveBeenCalled();
+    expect(view.find("button", "已有账号登录")).toBeDefined();
+    await view.click("已有账号登录");
+    await authenticate(view, "login");
+    expect(platformApi.getMe).toHaveBeenCalled();
+    expect(view.find("main", "opportunity-home")).toBeDefined();
+  });
   it.each(["login", "register"] as const)("closes the original %s dialog after verification even if workspace loading fails", async (mode) => {
     const view = await openApp();
     await authenticate(view, mode);
