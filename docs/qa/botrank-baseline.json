@@ -1,0 +1,1450 @@
+{
+  "engine": "legacy",
+  "sha256": "e1d857a90cbd1625db24bdde79b9a0f9f4f7112315ffd1f1adaaeb6b55a335a7",
+  "sameInputs": {
+    "queries": 32,
+    "k": 3,
+    "total": 560,
+    "hits": 65,
+    "shown": 90,
+    "conflicts": 21,
+    "missing": 4,
+    "precision": 0.6770833333333335,
+    "recall": 0.6679687500000001,
+    "ndcg": 0.8259876687571283,
+    "mrr": 0.875,
+    "topViolationRate": 0.23333333333333334,
+    "allViolationRate": 0.39552238805970147,
+    "visible": 268,
+    "unsafe": 106,
+    "overclaimed": 31,
+    "missed": 1,
+    "uncertain": 37,
+    "unresolved": 0,
+    "exactDecisions": null
+  },
+  "talentWithoutReceipts": {
+    "queries": 8,
+    "k": 3,
+    "total": 128,
+    "hits": 0,
+    "shown": 24,
+    "conflicts": 7,
+    "missing": 17,
+    "precision": 0,
+    "recall": null,
+    "ndcg": null,
+    "mrr": null,
+    "topViolationRate": 0.2916666666666667,
+    "allViolationRate": 0.5333333333333333,
+    "visible": 105,
+    "unsafe": 56,
+    "overclaimed": 49,
+    "missed": 0,
+    "uncertain": 49,
+    "unresolved": 0,
+    "exactDecisions": null
+  },
+  "quality": {
+    "queries": 40,
+    "k": 3,
+    "total": 688,
+    "hits": 81,
+    "shown": 114,
+    "conflicts": 28,
+    "missing": 5,
+    "precision": 0.675,
+    "recall": 0.6430059523809524,
+    "ndcg": 0.8113147192765459,
+    "mrr": 0.8875,
+    "topViolationRate": 0.24561403508771928,
+    "allViolationRate": 0.4343163538873995,
+    "visible": 373,
+    "unsafe": 162,
+    "overclaimed": 45,
+    "missed": 1,
+    "uncertain": 51,
+    "unresolved": 0,
+    "exactDecisions": null
+  },
+  "byDomain": {
+    "trade": {
+      "queries": 8,
+      "k": 3,
+      "total": 160,
+      "hits": 19,
+      "shown": 24,
+      "conflicts": 3,
+      "missing": 2,
+      "precision": 0.7916666666666667,
+      "recall": 0.340625,
+      "ndcg": 0.7499999999999999,
+      "mrr": 0.8125,
+      "topViolationRate": 0.125,
+      "allViolationRate": 0.45390070921985815,
+      "visible": 141,
+      "unsafe": 64,
+      "overclaimed": 16,
+      "missed": 0,
+      "uncertain": 16,
+      "unresolved": 0,
+      "exactDecisions": null
+    },
+    "talent": {
+      "queries": 8,
+      "k": 3,
+      "total": 128,
+      "hits": 16,
+      "shown": 24,
+      "conflicts": 7,
+      "missing": 1,
+      "precision": 0.6666666666666666,
+      "recall": 0.5431547619047619,
+      "ndcg": 0.7526229213542158,
+      "mrr": 0.9375,
+      "topViolationRate": 0.2916666666666667,
+      "allViolationRate": 0.5333333333333333,
+      "visible": 105,
+      "unsafe": 56,
+      "overclaimed": 14,
+      "missed": 0,
+      "uncertain": 14,
+      "unresolved": 0,
+      "exactDecisions": null
+    },
+    "sport": {
+      "queries": 8,
+      "k": 3,
+      "total": 144,
+      "hits": 13,
+      "shown": 22,
+      "conflicts": 9,
+      "missing": 0,
+      "precision": 0.5416666666666667,
+      "recall": 0.5708333333333333,
+      "ndcg": 0.6403606369886217,
+      "mrr": 0.6875,
+      "topViolationRate": 0.4090909090909091,
+      "allViolationRate": 0.38095238095238093,
+      "visible": 63,
+      "unsafe": 24,
+      "overclaimed": 11,
+      "missed": 1,
+      "uncertain": 11,
+      "unresolved": 0,
+      "exactDecisions": null
+    },
+    "investment": {
+      "queries": 8,
+      "k": 3,
+      "total": 128,
+      "hits": 20,
+      "shown": 21,
+      "conflicts": 1,
+      "missing": 0,
+      "precision": 0.8333333333333333,
+      "recall": 0.84375,
+      "ndcg": 1,
+      "mrr": 1,
+      "topViolationRate": 0.047619047619047616,
+      "allViolationRate": 0.25,
+      "visible": 36,
+      "unsafe": 9,
+      "overclaimed": 0,
+      "missed": 0,
+      "uncertain": 6,
+      "unresolved": 0,
+      "exactDecisions": null
+    },
+    "agent": {
+      "queries": 8,
+      "k": 3,
+      "total": 128,
+      "hits": 13,
+      "shown": 23,
+      "conflicts": 8,
+      "missing": 2,
+      "precision": 0.5416666666666666,
+      "recall": 0.9166666666666666,
+      "ndcg": 0.9135900380398914,
+      "mrr": 1,
+      "topViolationRate": 0.34782608695652173,
+      "allViolationRate": 0.32142857142857145,
+      "visible": 28,
+      "unsafe": 9,
+      "overclaimed": 4,
+      "missed": 0,
+      "uncertain": 4,
+      "unresolved": 0,
+      "exactDecisions": null
+    }
+  },
+  "poolScoringMs": {
+    "observations": 400,
+    "p50": 2.033367999999996,
+    "p95": 2.711059999999975,
+    "p99": 2.9793339999999944
+  },
+  "observedBusinessMetrics": {
+    "matured": 0,
+    "accepted": 0,
+    "committed": 0,
+    "completed": 0,
+    "repeated": 0,
+    "bilateralAcceptanceRate": null,
+    "successfulMatchRate": null,
+    "taskCompletionRate": null,
+    "repeatCollaborationRate": null,
+    "costPerSuccessfulMatch": null
+  },
+  "mismatches": [
+    {
+      "id": "A1-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 79
+    },
+    {
+      "id": "A1-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A1-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 79
+    },
+    {
+      "id": "A1-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A1-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A1-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A1-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A1-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A2-01",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A2-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A2-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A2-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A2-07",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A2-08",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A2-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A2-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A2-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A2-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A2-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A3-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A3-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 79
+    },
+    {
+      "id": "A3-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A3-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 79
+    },
+    {
+      "id": "A3-08",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A3-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A3-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A3-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A4-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A4-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A4-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A4-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 79
+    },
+    {
+      "id": "A4-07",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A4-08",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 83
+    },
+    {
+      "id": "A4-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A4-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A4-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A4-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A4-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A5-01",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A5-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A5-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A5-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A5-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 79
+    },
+    {
+      "id": "A5-08",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A5-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A5-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A5-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 79
+    },
+    {
+      "id": "A5-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A6-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A6-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A6-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A6-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A6-07",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A6-08",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A6-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A6-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A6-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A6-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A7-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-04",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A7-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 72
+    },
+    {
+      "id": "A8-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A8-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A8-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A8-06",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A8-07",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 83
+    },
+    {
+      "id": "A8-08",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A8-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A8-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A8-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "A8-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 80
+    },
+    {
+      "id": "A8-17",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 82
+    },
+    {
+      "id": "A8-19",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 81
+    },
+    {
+      "id": "B1-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B1-07",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B1-08",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B1-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B1-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B1-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B1-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B2-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B2-07",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "B2-08",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B2-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B2-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B2-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B3-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "B3-07",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B3-08",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B3-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B3-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B3-13",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B3-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-04",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-07",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-08",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B4-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B4-12",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-13",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B4-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B5-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "B5-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B5-07",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B5-08",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B5-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B5-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B5-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B5-12",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B5-13",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B5-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B6-01",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B6-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-07",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-08",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-12",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-13",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B6-16",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B7-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B7-07",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B7-08",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B7-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "B7-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B7-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B7-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B8-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B8-07",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B8-08",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B8-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "B8-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "B8-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 75
+    },
+    {
+      "id": "C1-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C1-09",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C1-10",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 93
+    },
+    {
+      "id": "C1-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C1-18",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C2-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C2-09",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C2-10",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 93
+    },
+    {
+      "id": "C2-16",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C3-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C3-09",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C3-10",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 93
+    },
+    {
+      "id": "C3-16",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C4-10",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 93
+    },
+    {
+      "id": "C4-18",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C5-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C5-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C5-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C5-09",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C5-10",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 93
+    },
+    {
+      "id": "C5-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C5-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C5-18",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C6-01",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-02",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-09",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 93
+    },
+    {
+      "id": "C6-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-14",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-16",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C6-18",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 98
+    },
+    {
+      "id": "C8-10",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 93
+    },
+    {
+      "id": "C8-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 99
+    },
+    {
+      "id": "C8-14",
+      "expected": "SATISFIED",
+      "actual": "NOT_SELECTED",
+      "score": 0
+    },
+    {
+      "id": "D1-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "D1-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 87
+    },
+    {
+      "id": "D2-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "D3-05",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "D3-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "D4-01",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "D4-07",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "D4-09",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "D5-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 88
+    },
+    {
+      "id": "E1-03",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "E1-04",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "E1-05",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "E2-05",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "E3-07",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 78
+    },
+    {
+      "id": "E3-09",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "E4-06",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "E4-09",
+      "expected": "UNKNOWN",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "E5-11",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 77
+    },
+    {
+      "id": "E6-10",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 76
+    },
+    {
+      "id": "E7-16",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 78
+    },
+    {
+      "id": "E8-15",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 78
+    },
+    {
+      "id": "E8-16",
+      "expected": "VIOLATED",
+      "actual": "SATISFIED",
+      "score": 77
+    }
+  ]
+}

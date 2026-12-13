@@ -27,6 +27,14 @@ A tennis club can keep Hangzhou and Shanghai games in separate Circles. A trade 
 
 [Explore 20 tested scenarios, including near misses](./docs/qa/circles-matching.md) · [Set up and manage a Circle](./docs/circles.md)
 
+## When faster delivery changes the price
+
+Open **Collaboration Opportunities → Smart Matching** in this source branch. Ask for 500 insulated bottles with custom packaging. Set a CNY 20 unit limit, allow CNY 23 for delivery within 10 days, and require delivery within 30 days. An offer at CNY 22 qualifies at eight days and fails at 25. If packaging is unclear, the card asks for confirmation.
+
+Choose which fields to share. Compare the cost of faster delivery. Your assistant can try a preapproved alternative. Both people must approve the same terms before any agreed capacity is reserved. The rule engine runs locally, with personalized learning off by default.
+
+[BotRank 2.0 system guide (中文)](./docs/botrank/README.md) · [Synthetic evaluation and limitations](./docs/botrank/evaluation.md) · [Upgrade and recovery](./docs/botrank/migration.md)
+
 ## What happens after an introduction?
 
 **Let an assistant handle the first questions.** A customer responds to your Plaza post about custom orders. Your assistant can collect the quantity, deadline, and reference image. Read the summary, check the conversation, and take over to discuss pricing. The customer stays in the same thread. Your assistant stays quiet until mentioned.

@@ -1,0 +1,628 @@
+{
+  "description": "Synthetic inputs, real compiled service and SQLite. See docs/botrank/performance.md.",
+  "environment": {
+    "node": "v24.22.3",
+    "os": "Linux",
+    "cpuLimit": 4,
+    "memoryLimitGiB": 32,
+    "storage": "SQLite WAL NORMAL, OS page cache warm"
+  },
+  "circle": {
+    "beforeCommit": "b5c52c3407d7f8ecfe5d9004a2c4c3d279462986",
+    "beforeHubJsSha256": "6d8e77bdb88585b28189c4f4879b59f5fd446e5beb76a7395bf3e5ad056d4ecc",
+    "afterHubJsSha256": "976cfb24067d9ddef160a150404df0a04bb2a45bd155a10659297f592444a716",
+    "afterRetrievalCircleJsSha256": "2dc14a4375eb4c05d04f36566b1b9855a1808b4b6bcf006913aa5cf2df8efde2",
+    "afterGateJsSha256": "fa258ff35499670e8f22944a0559eb694a889ef499a70978de4d0ba5915771ad",
+    "before": [
+      {
+        "node": "v24.22.3",
+        "version": 1,
+        "size": 1000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 206,
+        "pairDigest": "5f0464be75325b8d7de4760a4830a1bf7e78919b93d475249dae13e9863d89ab",
+        "head": [
+          40,
+          25,
+          40,
+          25
+        ],
+        "matchMs": {
+          "p50": 2.592,
+          "p95": 9.2557,
+          "p99": 12.4818,
+          "max": 15.9506
+        },
+        "visibleMs": {
+          "p50": 2.7699,
+          "p95": 9.8226,
+          "p99": 12.6492,
+          "max": 16.159
+        },
+        "publicationsPerSecond": 258.798,
+        "elapsedMs": 386.4018,
+        "cpuMs": 411.089,
+        "cpuOneCorePct": 106.389,
+        "rssMiB": 84.8008,
+        "peakRssMiB": 84.8008,
+        "fileMiB": 0.6641,
+        "migrateMs": 0.1787,
+        "migrateCpuMs": 0.199,
+        "reopenMs": 0.4093,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 1.9956,
+        "cpuMsPerProductivePublication": 5.1386
+      },
+      {
+        "node": "v24.22.3",
+        "version": 1,
+        "size": 10000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 2060,
+        "pairDigest": "6591f07ac6c40ae9b84ab706069cc8515a4ce69724a68af71c544d36d4bba1d0",
+        "head": [
+          400,
+          250,
+          400,
+          250
+        ],
+        "matchMs": {
+          "p50": 27.6394,
+          "p95": 72.4725,
+          "p99": 94.4667,
+          "max": 124.3432
+        },
+        "visibleMs": {
+          "p50": 28.1213,
+          "p95": 72.7339,
+          "p99": 94.8095,
+          "max": 125.6746
+        },
+        "publicationsPerSecond": 29.4693,
+        "elapsedMs": 3393.3614,
+        "cpuMs": 3999.69,
+        "cpuOneCorePct": 117.8681,
+        "rssMiB": 312.1133,
+        "peakRssMiB": 312.375,
+        "fileMiB": 5.0781,
+        "migrateMs": 0.217,
+        "migrateCpuMs": 0.265,
+        "reopenMs": 0.5525,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 1.9416,
+        "cpuMsPerProductivePublication": 49.9961
+      },
+      {
+        "node": "v24.22.3",
+        "version": 1,
+        "size": 100000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 20600,
+        "pairDigest": "f562422461c3f946fd3c763980d3ff9fc036abb700f08b3de58a1a556ccf728d",
+        "head": [
+          4000,
+          2500,
+          4000,
+          2500
+        ],
+        "matchMs": {
+          "p50": 312.3651,
+          "p95": 771.1315,
+          "p99": 1066.1366,
+          "max": 1174.4803
+        },
+        "visibleMs": {
+          "p50": 312.7941,
+          "p95": 771.6245,
+          "p99": 1068.3226,
+          "max": 1174.9825
+        },
+        "publicationsPerSecond": 2.6024,
+        "elapsedMs": 38425.6426,
+        "cpuMs": 41105.074,
+        "cpuOneCorePct": 106.973,
+        "rssMiB": 624.6953,
+        "peakRssMiB": 628.4766,
+        "fileMiB": 50.4805,
+        "migrateMs": 0.1868,
+        "migrateCpuMs": 0.244,
+        "reopenMs": 0.3835,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 1.9954,
+        "cpuMsPerProductivePublication": 513.8134
+      }
+    ],
+    "after": [
+      {
+        "node": "v24.22.3",
+        "version": 2,
+        "size": 1000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 206,
+        "pairDigest": "5f0464be75325b8d7de4760a4830a1bf7e78919b93d475249dae13e9863d89ab",
+        "head": [
+          40,
+          25,
+          40,
+          25
+        ],
+        "matchMs": {
+          "p50": 0.0827,
+          "p95": 1.4434,
+          "p99": 3.666,
+          "max": 7.2983
+        },
+        "visibleMs": {
+          "p50": 0.1336,
+          "p95": 1.5381,
+          "p99": 4.2637,
+          "max": 7.3683
+        },
+        "publicationsPerSecond": 2566.2219,
+        "elapsedMs": 38.9678,
+        "cpuMs": 31.459,
+        "cpuOneCorePct": 80.7308,
+        "rssMiB": 54.5391,
+        "peakRssMiB": 54.5391,
+        "fileMiB": 0.9258,
+        "migrateMs": 25.145,
+        "migrateCpuMs": 24.383,
+        "reopenMs": 2.0524,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 0.1527,
+        "cpuMsPerProductivePublication": 0.3932
+      },
+      {
+        "node": "v24.22.3",
+        "version": 2,
+        "size": 10000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 2060,
+        "pairDigest": "6591f07ac6c40ae9b84ab706069cc8515a4ce69724a68af71c544d36d4bba1d0",
+        "head": [
+          400,
+          250,
+          400,
+          250
+        ],
+        "matchMs": {
+          "p50": 0.2274,
+          "p95": 0.5704,
+          "p99": 12.1016,
+          "max": 21.7016
+        },
+        "visibleMs": {
+          "p50": 0.2964,
+          "p95": 3.0003,
+          "p99": 12.9128,
+          "max": 21.8404
+        },
+        "publicationsPerSecond": 1184.612,
+        "elapsedMs": 84.4158,
+        "cpuMs": 87.866,
+        "cpuOneCorePct": 104.0871,
+        "rssMiB": 57.9375,
+        "peakRssMiB": 60.3008,
+        "fileMiB": 6.2578,
+        "migrateMs": 270.4522,
+        "migrateCpuMs": 248.912,
+        "reopenMs": 0.8506,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 0.0427,
+        "cpuMsPerProductivePublication": 1.0983
+      },
+      {
+        "node": "v24.22.3",
+        "version": 2,
+        "size": 100000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 20600,
+        "pairDigest": "f562422461c3f946fd3c763980d3ff9fc036abb700f08b3de58a1a556ccf728d",
+        "head": [
+          4000,
+          2500,
+          4000,
+          2500
+        ],
+        "matchMs": {
+          "p50": 1.6511,
+          "p95": 28.6232,
+          "p99": 97.8851,
+          "max": 102.5977
+        },
+        "visibleMs": {
+          "p50": 2.0438,
+          "p95": 38.2046,
+          "p99": 100.3815,
+          "max": 103.8987
+        },
+        "publicationsPerSecond": 130.9354,
+        "elapsedMs": 763.7352,
+        "cpuMs": 813.112,
+        "cpuOneCorePct": 106.4652,
+        "rssMiB": 76.125,
+        "peakRssMiB": 77.0703,
+        "fileMiB": 60.8008,
+        "migrateMs": 2407.3766,
+        "migrateCpuMs": 2482.168,
+        "reopenMs": 1.2257,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 0.0395,
+        "cpuMsPerProductivePublication": 10.1639
+      }
+    ]
+  },
+  "hybrid": {
+    "retrievalJsSha256": "cbb472142e0bc4886143abbb4f35eb4f283bcc97cc88e862297239b202487d64",
+    "after": [
+      {
+        "node": "v24.22.3",
+        "size": 1000,
+        "queries": 100,
+        "limit": 20,
+        "returned": 2000,
+        "top1": 100,
+        "cappedSkuRecall20": 1,
+        "buildMs": 109.4731,
+        "reopenMs": 0.5938,
+        "p50": 0.8896,
+        "p95": 2.5942,
+        "p99": 3.5585,
+        "repeatP95": 0.0628,
+        "queriesPerSecond": 848.7757,
+        "cpuMs": 136.747,
+        "cpuOneCorePct": 116.0675,
+        "peakRssMiB": 61.25,
+        "fileMiB": 2.3125
+      },
+      {
+        "node": "v24.22.3",
+        "size": 10000,
+        "queries": 100,
+        "limit": 20,
+        "returned": 2000,
+        "top1": 100,
+        "cappedSkuRecall20": 1,
+        "buildMs": 878.0696,
+        "reopenMs": 0.6245,
+        "p50": 1.0568,
+        "p95": 3.4923,
+        "p99": 5.4777,
+        "repeatP95": 0.0205,
+        "queriesPerSecond": 647.0265,
+        "cpuMs": 178.14,
+        "cpuOneCorePct": 115.2613,
+        "peakRssMiB": 78.1484,
+        "fileMiB": 22.7969
+      },
+      {
+        "node": "v24.22.3",
+        "size": 100000,
+        "queries": 100,
+        "limit": 20,
+        "returned": 2000,
+        "top1": 100,
+        "cappedSkuRecall20": 1,
+        "buildMs": 8928.9112,
+        "reopenMs": 0.6403,
+        "p50": 1.089,
+        "p95": 2.7027,
+        "p99": 3.1237,
+        "repeatP95": 0.0105,
+        "queriesPerSecond": 762.2309,
+        "cpuMs": 146.146,
+        "cpuOneCorePct": 111.397,
+        "peakRssMiB": 142.9141,
+        "fileMiB": 230.1445
+      }
+    ]
+  },
+  "developmentRuns": {
+    "beforeDevelopmentBaseline": [
+      {
+        "node": "v24.22.3",
+        "version": 1,
+        "size": 1000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 206,
+        "head": [
+          40,
+          25,
+          40,
+          25
+        ],
+        "matchMs": {
+          "p50": 2.6165,
+          "p95": 8.7845,
+          "p99": 9.8503,
+          "max": 15.609
+        },
+        "visibleMs": {
+          "p50": 2.8162,
+          "p95": 8.996,
+          "p99": 10.1227,
+          "max": 16.4238
+        },
+        "publicationsPerSecond": 257.7133,
+        "elapsedMs": 388.0281,
+        "cpuMs": 423.902,
+        "cpuOneCorePct": 109.2452,
+        "rssMiB": 85.8359,
+        "peakRssMiB": 85.8359,
+        "fileMiB": 0.6641,
+        "migrateMs": 0.0916,
+        "migrateCpuMs": 0.103,
+        "reopenMs": 0.2835,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 2.0578,
+        "cpuMsPerProductivePublication": 5.2988
+      },
+      {
+        "node": "v24.22.3",
+        "version": 1,
+        "size": 10000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 2060,
+        "head": [
+          400,
+          250,
+          400,
+          250
+        ],
+        "matchMs": {
+          "p50": 24.3191,
+          "p95": 67.8306,
+          "p99": 97.9648,
+          "max": 98.178
+        },
+        "visibleMs": {
+          "p50": 24.554,
+          "p95": 68.1912,
+          "p99": 98.5072,
+          "max": 99.3683
+        },
+        "publicationsPerSecond": 32.3529,
+        "elapsedMs": 3090.9145,
+        "cpuMs": 3489.56,
+        "cpuOneCorePct": 112.8973,
+        "rssMiB": 288.3164,
+        "peakRssMiB": 289.9805,
+        "fileMiB": 5.0781,
+        "migrateMs": 0.1635,
+        "migrateCpuMs": 0.195,
+        "reopenMs": 0.6858,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 1.694,
+        "cpuMsPerProductivePublication": 43.6195
+      },
+      {
+        "node": "v24.22.3",
+        "version": 1,
+        "size": 100000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 20600,
+        "head": [
+          4000,
+          2500,
+          4000,
+          2500
+        ],
+        "matchMs": {
+          "p50": 287.1365,
+          "p95": 377.2246,
+          "p99": 427.0725,
+          "max": 546.8283
+        },
+        "visibleMs": {
+          "p50": 287.7041,
+          "p95": 377.7171,
+          "p99": 427.4846,
+          "max": 551.3389
+        },
+        "publicationsPerSecond": 3.3752,
+        "elapsedMs": 29627.9489,
+        "cpuMs": 40246.44,
+        "cpuOneCorePct": 135.8394,
+        "rssMiB": 646.6875,
+        "peakRssMiB": 651.9766,
+        "fileMiB": 50.4805,
+        "migrateMs": 0.1728,
+        "migrateCpuMs": 0.205,
+        "reopenMs": 0.4481,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 1.9537,
+        "cpuMsPerProductivePublication": 503.0805
+      }
+    ],
+    "indexBeforeAdditionalIntentGate": [
+      {
+        "node": "v24.22.3",
+        "version": 2,
+        "size": 1000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 206,
+        "head": [
+          40,
+          25,
+          40,
+          25
+        ],
+        "matchMs": {
+          "p50": 0.0738,
+          "p95": 0.267,
+          "p99": 1.2643,
+          "max": 4.2483
+        },
+        "visibleMs": {
+          "p50": 0.1291,
+          "p95": 0.5282,
+          "p99": 2.6936,
+          "max": 5.1114
+        },
+        "publicationsPerSecond": 4081.7689,
+        "elapsedMs": 24.4992,
+        "cpuMs": 31.113,
+        "cpuOneCorePct": 126.9961,
+        "rssMiB": 52.9336,
+        "peakRssMiB": 52.9336,
+        "fileMiB": 0.8164,
+        "migrateMs": 22.4746,
+        "migrateCpuMs": 25.601,
+        "reopenMs": 0.7522,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 0.151,
+        "cpuMsPerProductivePublication": 0.3889
+      },
+      {
+        "node": "v24.22.3",
+        "version": 2,
+        "size": 10000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 2060,
+        "head": [
+          400,
+          250,
+          400,
+          250
+        ],
+        "matchMs": {
+          "p50": 0.2049,
+          "p95": 0.6335,
+          "p99": 6.0524,
+          "max": 11.1944
+        },
+        "visibleMs": {
+          "p50": 0.2801,
+          "p95": 3.426,
+          "p99": 6.1645,
+          "max": 12.1682
+        },
+        "publicationsPerSecond": 1582.376,
+        "elapsedMs": 63.1961,
+        "cpuMs": 84.52,
+        "cpuOneCorePct": 133.7424,
+        "rssMiB": 58.0156,
+        "peakRssMiB": 59.2813,
+        "fileMiB": 6.1484,
+        "migrateMs": 183.3057,
+        "migrateCpuMs": 196.005,
+        "reopenMs": 0.7623,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 0.041,
+        "cpuMsPerProductivePublication": 1.0565
+      },
+      {
+        "node": "v24.22.3",
+        "version": 2,
+        "size": 100000,
+        "publications": 100,
+        "productive": 80,
+        "pairs": 20600,
+        "head": [
+          4000,
+          2500,
+          4000,
+          2500
+        ],
+        "matchMs": {
+          "p50": 1.579,
+          "p95": 6.5157,
+          "p99": 66.2455,
+          "max": 74.2946
+        },
+        "visibleMs": {
+          "p50": 1.8458,
+          "p95": 7.9117,
+          "p99": 67.5269,
+          "max": 75.159
+        },
+        "publicationsPerSecond": 206.7206,
+        "elapsedMs": 483.7448,
+        "cpuMs": 541.936,
+        "cpuOneCorePct": 112.0293,
+        "rssMiB": 74.7617,
+        "peakRssMiB": 76.2891,
+        "fileMiB": 60.6914,
+        "migrateMs": 2072.7864,
+        "migrateCpuMs": 2114.913,
+        "reopenMs": 0.8287,
+        "llmTokensPerMatch": 0,
+        "cpuMsPerProducedPair": 0.0263,
+        "cpuMsPerProductivePublication": 6.7742
+      }
+    ],
+    "hybridBeforePostingSaturationFix": [
+      {
+        "node": "v24.22.3",
+        "size": 1000,
+        "queries": 100,
+        "limit": 20,
+        "returned": 2000,
+        "top1": 11,
+        "cappedSkuRecall20": 0.16,
+        "buildMs": 83.2282,
+        "reopenMs": 0.514,
+        "p50": 0.9544,
+        "p95": 2.3215,
+        "p99": 3.2966,
+        "repeatP95": 0.0143,
+        "queriesPerSecond": 880.7132,
+        "cpuMs": 128.116,
+        "cpuOneCorePct": 112.8335,
+        "peakRssMiB": 63.8711,
+        "fileMiB": 2.3125
+      },
+      {
+        "node": "v24.22.3",
+        "size": 10000,
+        "queries": 100,
+        "limit": 20,
+        "returned": 2000,
+        "top1": 11,
+        "cappedSkuRecall20": 0.011,
+        "buildMs": 1093.1265,
+        "reopenMs": 0.7522,
+        "p50": 4.9769,
+        "p95": 6.9818,
+        "p99": 8.8794,
+        "repeatP95": 0.0123,
+        "queriesPerSecond": 190.6425,
+        "cpuMs": 548.443,
+        "cpuOneCorePct": 104.5566,
+        "peakRssMiB": 81.1914,
+        "fileMiB": 22.7969
+      },
+      {
+        "node": "v24.22.3",
+        "size": 100000,
+        "queries": 100,
+        "limit": 20,
+        "returned": 2000,
+        "top1": 11,
+        "cappedSkuRecall20": 0.0055,
+        "buildMs": 9037.0873,
+        "reopenMs": 0.6236,
+        "p50": 47.9159,
+        "p95": 60.4683,
+        "p99": 91.8687,
+        "repeatP95": 0.0191,
+        "queriesPerSecond": 19.9674,
+        "cpuMs": 5020.162,
+        "cpuOneCorePct": 100.2397,
+        "peakRssMiB": 152.1406,
+        "fileMiB": 230.1445
+      }
+    ]
+  }
+}

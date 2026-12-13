@@ -1,0 +1,70 @@
+{
+  "implementation": "139f89e7d47cfafb0486a1499849471d98aa9f0b",
+  "runtime": "Node.js v24.22.3, Linux, SQLite, Chromium, synthetic accounts, loopback",
+  "pnpm check": [
+    "✓ tests/v54-macos-single-instance.test.ts (14 tests | 3 skipped) 520ms",
+    "Test Files  136 passed (136)",
+    "Tests  1962 passed | 3 skipped (1965)",
+    "Duration  64.90s (tests 80%, import 18%, transform 1%)"
+  ],
+  "browser": {
+    "RankWeb": [
+      "PASS supplier dispatch and buyer sample receipt separate from delivery",
+      "PASS A two-account matching and explicit feedback",
+      "PASS B two-account matching and explicit feedback",
+      "PASS C two-account matching and explicit feedback",
+      "PASS D two-account matching and explicit feedback",
+      "PASS private policy and two authorized alternatives, single trial, takeover and stop",
+      "PASS E two-account matching and explicit feedback",
+      "PASS trade violation rejected, pending bidirectional clarification, resubmission",
+      "PASS three accounts, published quotes, cost vs time, advisory capacity without commitment",
+      "PASS signed introduction and withdrawal between two accounts, no implicit consent",
+      "PASS opt-in founder attribution, revocation-only exchange and mandatory sampling",
+      "PASS circle admission, separate member scopes, feedback, membership withdrawal",
+      "PASS accept after leaving, issue credential, select for another listing, revoke it"
+    ],
+    "Circles": [
+      "PASS create, draft, review, publish",
+      "PASS mobile enrollment, recommendations, contact consent and statistics",
+      "PASS withdrawal",
+      "PASS trade circle, no geographic restriction, pending member isolation and owner approval",
+      "PASS two-way trade, Hangzhou supply and Shanghai demand, explicit quantity and MOQ",
+      "PASS switching circles separates listings, recommendations and previously accepted contacts",
+      "PASS Hangzhou dating preset, assisted drafts and no recommendation for one-sided age preferences",
+      "PASS only the mutually compatible pair is recommended to both accounts with age reasoning"
+    ],
+    "UI": [
+      "PASS 1366 854 daylight",
+      "PASS 1366 854 night",
+      "PASS 1024 768 daylight",
+      "PASS 1024 768 night",
+      "PASS 768 900 daylight",
+      "PASS 768 900 night",
+      "PASS 667 375 daylight",
+      "PASS 667 375 night",
+      "PASS 390 844 daylight",
+      "PASS 390 844 night",
+      "PASS 375 667 daylight",
+      "PASS 375 667 night",
+      "PASS 320 640 daylight",
+      "PASS 320 640 night"
+    ]
+  },
+  "migration": {
+    "baseline": "b5c52c3407d7f8ecfe5d9004a2c4c3d279462986",
+    "ok": true,
+    "syntheticUsers": 3,
+    "tablesCompared": 7,
+    "cards": 2,
+    "restoredBlobs": 1,
+    "matcher": [
+      1,
+      2,
+      1
+    ],
+    "upgradedRestart": true,
+    "upgradedRestore": true,
+    "rollbackWriteRestart": true,
+    "originalUnchangedAfterSnapshot": true
+  }
+}
