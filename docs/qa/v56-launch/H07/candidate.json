@@ -1,0 +1,109 @@
+{
+  "version": "1.8.0-preview.2",
+  "date": "2026-12-13",
+  "timezone": "Asia/Tokyo",
+  "local_evidence_id": "1.8.0-preview.2@15f159cd0288eb2ed8810b8af1cdac29c840971d+linux-sha256:8c79f08617053d42c19444ff9d6fb1516ba585268bd3c18459604a16cf5f86e1",
+  "source": "15f159cd0288eb2ed8810b8af1cdac29c840971d",
+  "branch": "work",
+  "remote_baseline": "05082d8f01d50e7f9c3482b0146f2babd3420d8d",
+  "tree": "beb8216d04604b296160bc6ca603d4d1338a0dc0",
+  "git_archive_sha256": "ab317ba8ba5d5429a49aed86ab5e82c16a2e101ab09e79d4d9fb1146b0e6ce7e",
+  "clean_at_build": true,
+  "remote_tag_created": false,
+  "release_approved": false,
+  "published": false,
+  "final_manifest_sha256": null,
+  "check_status": "BLOCKED",
+  "blockers": [
+    "专用 agy 与真实模型回执",
+    "目标环境审批和双站安装",
+    "签名、公证与最终制品清单"
+  ],
+  "development_evidence": [
+    "../H00/baseline.md",
+    "../H01/release-policy.md",
+    "../H02/model-cases.md",
+    "../H03/access.md",
+    "../H04/admission.md",
+    "../H04/ingress.md",
+    "../H05/harness.md",
+    "../H05/load.md",
+    "../H06/approvals.md"
+  ],
+  "tools": {
+    "host": "Debian 13.7 linux/amd64",
+    "cpus": 4,
+    "memory_GiB": 32,
+    "node": "24.22.3",
+    "pnpm": "10.34.9",
+    "postgres": "17.12",
+    "terraform": "1.12.2",
+    "aws_provider": "6.75.0",
+    "docker": "29.9.2",
+    "compose": "v2.40.3",
+    "caddy": "2.11.9",
+    "chromium": "156.0.8078.79"
+  },
+  "input_sha256": {
+    "pnpm-lock.yaml": "4cbc880e9b143b7ba7caa53bfe2fa0697fb4c94b4e52612f5de5e99bdb35bc38",
+    "third-party/dependency-manifest.json": "046cd08bb8e9b4ade2de8bee25d9a34e21d1dca5e9bbaf73521519641378e530",
+    "deploy/aws/cn.tfvars.json.example": "dea91176bacdd0b60dbc502687d9b0d937e473f1e9c4910e6ecdff162ef1f7ac",
+    "deploy/aws/us.tfvars.json.example": "44e6f00d0f6b8a2aa5f8140ff1f40563b534861b94c504f7b632eb6310f3add0"
+  },
+  "live_config_sha256": {
+    "cn": null,
+    "us": null
+  },
+  "docker": {
+    "platform": "linux/amd64",
+    "base": "node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4",
+    "ci_id": "sha256:a30764b22421cb89211eb06b81ca019d52db8c534a81f40764159a1aa554a5bf",
+    "caddy": "caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+    "caddy_id": "sha256:5813f7eb9b94fac4970f9f576695fe1ed1d53d41586fd3eaa350caf7c4627d9c",
+    "packaged_id": "sha256:c799be71508682b6249aa1d484f1af413c92b5a14c5362b9b0a2b27393099fa3",
+    "compose_sha256": "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372",
+    "archive": "out/release.kWPx1JKN/release.tar",
+    "bytes": 693729280,
+    "archive_sha256": "869ea6b46b13605a04e88fc7d1452d3098a19a9e18f412aff58f035b0e100386"
+  },
+  "linux_diagnostic": {
+    "directory": "out/qa/v56.mVVMIsfc/portable",
+    "archive": "BotCamp-1.8.0-preview.2-portable.tar.gz",
+    "archive_sha256": "0e74d54936b16fa806569b9c8e41acf23f40995b61aea4b766e7dd78da24bb4e",
+    "installer_sha256": "2ac212eb19c99e5da9d5309ebf906f5c4fba1c8394d278c6f755fdd5c5adf2a0",
+    "manifest_sha256": "8c79f08617053d42c19444ff9d6fb1516ba585268bd3c18459604a16cf5f86e1",
+    "final": false
+  },
+  "local_checks": {
+    "vitest": {
+      "files": 108,
+      "passed": 805,
+      "failed": 0,
+      "skipped_macos": 3
+    },
+    "pair_ingress": 3,
+    "postgres_live_subset": 5,
+    "pg17_import_tests": 3,
+    "terraform_mock": {
+      "validation_stack": 8,
+      "managed": 6
+    },
+    "compose_matrix": 4,
+    "harness": 14,
+    "ci_pair": {
+      "protocol": 2,
+      "cn_to_us": 3,
+      "us_to_cn": 3,
+      "pg17_tables_per_site": 11
+    },
+    "packaged_pair": {
+      "protocol": 2,
+      "cn_to_us": 3,
+      "us_to_cn": 3,
+      "pg17_tables_per_site": 11
+    },
+    "paired_restore_with_attachments": 1
+  },
+  "notes": "verification.md",
+  "gate": "../H13/readiness-report.md"
+}

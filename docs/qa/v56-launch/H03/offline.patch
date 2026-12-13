@@ -1,0 +1,168 @@
+--- a/docs/qa/v56-web.mjs
++++ b/docs/qa/v56-web.mjs
+@@ -0,0 +1,3 @@
++import { writeFileSync, existsSync } from "node:fs";
++import { DatabaseSync } from "node:sqlite";
++import { createServer, request } from "node:http";
+@@ -23,0 +27,27 @@
++    let modelCalls=0;
++    const proxy = createServer((req,res)=>{
++      const late = req.url.endsWith('/complete') && modelCalls === 1;
++      const data = [];
++      req.on('data',b=>data.push(b));
++      req.on('end',async()=>{
++        if (late) {
++          writeFileSync(join(root,site.region+'-queued'),'1');
++          for(let i=0;i<350 && !existsSync(join(root,'release-runner'));i++) await wait(50);
++        }
++        const target=request(url+req.url,{method:req.method,headers:req.headers},upstream=>{
++          if(late) {
++            writeFileSync(join(root,site.region+'-late'),String(upstream.statusCode));
++            console.log(site.region+" late runner status",upstream.statusCode);
++          }
++          if(res.destroyed){upstream.resume();return;}
++          res.writeHead(upstream.statusCode,upstream.headers);
++          upstream.pipe(res);
++        });
++        target.on('error',()=>res.destroy());
++        target.end(Buffer.concat(data));
++      });
++    });
++    proxy.listen(0,'127.0.0.1');
++    await once(proxy,'listening');
++    cleanup.unshift(()=>{proxy.closeAllConnections(); proxy.close()});
++    const local="http://127.0.0.1:"+proxy.address().port;
+@@ -25 +55 @@
+-      apiUrl:url,deviceCredential:device.credential_token,env:{},defaultSourceProjectDir:root,
++      apiUrl:local,deviceCredential:device.credential_token,env:{},defaultSourceProjectDir:root,
+@@ -28,0 +59 @@
++          modelCalls++;
+@@ -30 +61 @@
+-            role:"assistant",content:site.region==="cn"?"甲方测试正文":"乙方测试正文",
++            role:"assistant",content:modelCalls===1 ? "过期旧稿" : site.region==="cn"?"甲方测试正文":"乙方测试正文",
+@@ -33 +64 @@
+-        assert.ok(String(input).startsWith(url+"/v1/runner/"));
++        assert.ok(String(input).startsWith(local+"/v1/runner/"));
+@@ -42 +73 @@
+-  child.stdin.end(JSON.stringify(users));
++  child.stdin.end(JSON.stringify({root,users}));
+@@ -45,3 +76,20 @@
+-    while (child.exitCode===null && !child.signalCode) {
+-      for (const worker of workers) await worker.pollOnce();
+-      await wait(350);
++    await Promise.all(workers.map(async worker=>{
++      while (child.exitCode===null && !child.signalCode) {
++        await worker.pollOnce();
++        await wait(150);
++      }
++    }));
++    assert.equal((await done)[0],0);
++    for (const site of sites){
++      const db=new DatabaseSync(site.env.BOTCAMP_PLATFORM_DB_PATH,{readOnly:true});
++      const count=(sql)=>db.prepare('SELECT COUNT(*) AS n FROM '+sql).get().n;
++      const report={tasks:count('v55_execution_jobs'), completed:count('v55_execution_jobs WHERE output_text IS NOT NULL'),
++        messages:count('region_messages'), shares:count("region_dispatch WHERE action='share'"), votes:count("region_dispatch WHERE action='approve'"),
++        staleShares:count("region_dispatch WHERE action='share' AND round=1"),staleVotes:count("region_dispatch WHERE action='approve' AND round=1"), pending:count('region_outbox WHERE done=0')};
++      console.log(site.region,JSON.stringify(report));
++      assert.deepEqual(report,{tasks:2,completed:1,messages:3,shares:1,votes:1,staleShares:0,staleVotes:0,pending:0});
++      if(site.region==="cn") {
++         assert.equal(count("region_decisions WHERE action='message'"),2);
++         assert.equal(count("region_outbox WHERE id IN (SELECT event FROM region_dispatch WHERE action='grant' AND round=1) AND state='delivered' AND done=1"),1);
++      }
++      db.close();
+@@ -49 +96,0 @@
+-    assert.equal((await done)[0],0);
+--- a/docs/qa/v56-web.py
++++ b/docs/qa/v56-web.py
+@@ -49 +49,10 @@
+-    users = json.load(sys.stdin)
++    from pathlib import Path
++    payload = json.load(sys.stdin)
++    users=payload['users']
++    root=Path(payload['root'])
++    def marker(name):
++        for i in range(200):
++            if (root/name).exists():
++                return (root/name).read_text()
++            cn.wait_for_timeout(50)
++        raise RuntimeError('timeout '+name)
+@@ -65,0 +75,3 @@
++    grant(us)
++    expect(cn.get_by_text("我待授权 · 伙伴已授权", exact=False)).to_be_visible()
++    (root/'hold-ack').touch()
+@@ -67,2 +79,11 @@
+-    expect(us.get_by_text("我待授权 · 伙伴已授权", exact=False)).to_be_visible()
+-    click(us, "停止本轮", "确认停止")
++    marker('held')
++    marker('cn-queued')
++    marker('us-queued')
++    def current(page, index):
++        u=users[index]
++        return page.request.get(u['url']+'/v1/platform/region',headers={"Authorization":"Bearer "+u['token']}).json()['projects'][0]
++    assert current(cn,0)['delivery']=='pending'
++    assert current(cn,0)['work']['phase']=='running'
++    assert current(us,1)['work']['phase']=='running'
++    print('Both round-1 receipts in transit; CN grant acknowledged remotely but still pending locally.', flush=True)
++    click(cn, "停止本轮", "确认停止")
+@@ -70,0 +92,39 @@
++    expect(cn.get_by_text("第 2 轮 · 待我授权")).to_be_visible()
++    assert current(us,1)['work']['round']==1
++    assert current(cn,0)['work']['round']==2
++    print('Offline stop and revised goal, US still round 1, CN round 2.',flush=True)
++    (root/'release-ack').touch()
++    marker('released')
++    us.evaluate('window.dispatchEvent(new Event("focus"))')
++    expect(us.get_by_text("第 2 轮 · 待我授权")).to_be_visible(timeout=12000)
++    (root/'release-runner').touch()
++    for tag in ['cn','us']:
++        assert marker(tag+'-late') in ['403','409']
++    for index,page in enumerate([cn,us]):
++        w=current(page,index)['work']
++        assert w['phase']=='proposal' and w['round']==2 and not w['myGranted'] and not w['peerGranted']
++        assert w['draft'] is None and w['artifact'] is None
++        expect(page.get_by_text("过期旧稿")).to_have_count(0)
++    replay=[]
++    def retry(route):
++        if route.request.method!='POST' or route.request.post_data_json.get('kind')!='message':
++            return route.fallback()
++        payload=route.request.post_data_json
++        replay.append(payload)
++        if len(replay)==1:
++            response=route.fetch()
++            assert response.status==200
++            response.dispose()
++            return route.abort('failed')
++        return route.continue_()
++    cn.route("**/v1/platform/region/sync*",retry)
++    replaytext="断线后同一消息"
++    cn.get_by_placeholder("发送前会显示完整内容供你确认").fill(replaytext)
++    click(cn, "预览消息", "同意并发送")
++    expect(cn.get_by_text("未收到确认。",exact=False)).to_be_visible()
++    click(cn,"同意并发送")
++    expect(cn.get_by_role("button",name="同意并发送",exact=True)).to_have_count(0)
++    assert len(replay)==2 and replay[0]==replay[1] and replay[0]['requestId']
++    for page in [cn,us]:
++        expect(page.get_by_role("log").get_by_text(replaytext)).to_have_count(1)
++    print("HTTP reply lost after 200. Browser confirmed identical payload and requestId twice, both peers show one copy.",flush=True)
+--- a/deploy/aws/isolated-pair.mjs
++++ b/deploy/aws/isolated-pair.mjs
+@@ -56,0 +57,4 @@
++      const exchange=incoming.url === "/v1/regions/exchange";
++      if (exchange && existsSync(join(root,'hold-ack')) && existsSync(join(root,'held')) && !existsSync(join(root,'release-ack'))) {
++        res.writeHead(503).end(); return;
++      }
+@@ -57,0 +62,14 @@
++        if (exchange && region==="us" && existsSync(join(root,'hold-ack')) && !existsSync(join(root,'held'))) {
++          assert.equal(response.statusCode,200);
++          const chunks=[];
++          response.on("data",chunk=>chunks.push(chunk));
++          response.on("end", async ()=>{
++            writeFileSync(join(root,"held"),"1");
++            await eventually(()=>existsSync(join(root,'release-ack')),Boolean);
++            assert.ok(!res.destroyed,"Original acknowledgement timed out");
++            res.writeHead(response.statusCode,response.headers);
++            res.end(Buffer.concat(chunks));
++            writeFileSync(join(root,"released"),"1");
++          });
++          return;
++        }
