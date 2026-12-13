@@ -136,10 +136,21 @@
   border: 1px solid var(--v-line);
   border-radius: 12px;
 }
+.ch-hub .ch-field .ch-pair {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.ch-hub .ch-pair select { margin-top: 0; }
+.ch-hub .ch-guide { font-size: 14px; margin-block: 8px; }
+.ch-hub .ch-guide p { color: var(--v-accent); }
 .ch-hub .ch-line button { font-size: 13px; padding-inline: 10px; }
 .ch-hub .ch-line small, .ch-hub .ch-line button { font-weight: 450; }
 @media (max-width: 560px) {
-  .ch-hub .ch-field { display: grid; grid-template-columns: 1fr 1fr; }
+  .ch-hub .ch-field .ch-inline { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .ch-hub .ch-field .ch-pair { grid-template-columns: minmax(0,1fr); gap: 4px; }
   .ch-hub .ch-field .v55-check { margin-bottom: 8px; }
   .ch-hub .ch-field button { justify-self: end; }
 }

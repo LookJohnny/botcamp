@@ -78,6 +78,53 @@ describe("Managed circle governance", () => {
     expect(db.prepare("SELECT title FROM dist_circles WHERE circle_id=?").get(id)?.title).toBe("杭州外贸");
   });
 
+  it("preserves legacy fields and accepts same-name ranges and reciprocal links in either field order", () => {
+    const { service, db, id, confirm } = setup();
+    const stored = (circleId: string) => {
+      const row = db.prepare("SELECT policy_json FROM circle_policies WHERE circle_id=?").get(circleId);
+      return JSON.parse(String(row?.policy_json)) as CirclePolicy;
+    };
+    expect(stored(id)).toEqual(policy);
+    const fields: CirclePolicy["fields"] = [
+      { name: "月薪", match: "range", required: false },
+      { name: "我能提供", match: "exact", required: true, counterpart: "我想学习" },
+      { name: "我想学习", match: "display", required: true },
+      { name: "本人年龄", match: "display", required: true },
+      { name: "期望年龄", match: "range", required: true, counterpart: "本人年龄" },
+    ];
+    const create = service.handle("a", { ...settings, kind: "create", policy: { ...policy, fields } });
+    expect(stored(create).fields).toEqual(fields);
+    const reversed = [...fields].reverse();
+    service.handle("a", { ...settings, ...confirm, kind: "configure", version: 1,
+      policy: { ...policy, fields: reversed.map(f => f.counterpart ? { ...f, counterpart: " " + f.counterpart + " " } : f) },
+    });
+    expect(stored(id).fields).toEqual(reversed);
+  });
+
+  it("rejects invalid field links before creating a circle or updating the policy version", () => {
+    const { service, db, id, confirm } = setup();
+    const source = { name: "价格", match: "range", required: true, counterpart: "预算" } as const;
+    const target = { name: "预算", match: "display", required: true } as const;
+    const examples = [
+      [source], [source, target, target], [source, { ...target, required: false }],
+      [source, { ...target, match: "exact" }], [source, { ...target, counterpart: "价格" }],
+      [source, { ...target, match: "range", counterpart: "另一项" }, { ...target, name: "另一项" }],
+      [source, { ...target, match: "range", counterpart: "价格" }],
+      [source, target, { ...source, name: "运费" }],
+      [{ ...source, required: false }, target], [{ ...source, match: "prefer" }, target],
+      [{ ...source, match: "display" }, target], [{ ...source, counterpart: "价格" }, target],
+      [{ ...source, counterpart: "  " }, target], [{ ...source, counterpart: null }, target],
+      [{ ...source, counterpart: 3 }, target],
+    ];
+    for (const fields of examples) {
+      const next = { ...settings, policy: { ...policy, fields } as CirclePolicy };
+      expect(() => service.handle("a", { ...next, kind: "create" })).toThrow(error(400));
+      expect(() => service.handle("a", { ...next, ...confirm, kind: "configure", version: 1 })).toThrow(error(400));
+    }
+    expect(db.prepare("SELECT circle_id,version FROM circle_policies").all()).toEqual([{ circle_id: id, version: 1 }]);
+    expect(service.governance("a", id).audit.map(record => record.action)).toEqual(["create"]);
+  });
+
   it("keeps requests private, allows withdrawal, and applies each review once", () => {
     const { service, id, act, view, manage } = setup("review");
     act("b", "join");

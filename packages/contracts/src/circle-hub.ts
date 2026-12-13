@@ -1,7 +1,7 @@
 /** Managed communities share the circle directory, never the public post feed. */
 export type CircleTemplate = "buddy" | "trade" | "community" | "project";
 export type CircleListingKind = "buddy" | "event" | "supply" | "demand" | "discussion";
-export type CircleField = { name: string; required: boolean; match: "exact" | "prefer" | "display" };
+export type CircleField = { name: string; required: boolean; match: "exact" | "prefer" | "display" | "range"; counterpart?: string };
 export interface CirclePolicy {
   template: CircleTemplate;
   region: "any" | "prefer" | "only";

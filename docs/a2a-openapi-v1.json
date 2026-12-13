@@ -151,10 +151,41 @@
           "city": { "type": "string", "description": "Required and non-empty for region=only." },
           "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
           "admission": { "enum": ["open", "review", "invite"] },
-          "fields": { "type": "array", "maxItems": 12, "items": {
-            "type": "object", "required": ["name", "required", "match"],
-            "properties": { "name": { "type": "string" }, "required": { "type": "boolean" }, "match": { "enum": ["exact", "prefer", "display"] } }
-          } },
+          "fields": {
+            "type": "array",
+            "maxItems": 12,
+            "description": "Names must be unique after trimming, Unicode NFKC normalization and lowercasing. The server checks all links together on create and configure, independent of field order. Missing targets, repeated targets, self-links, chains and cycles return HTTP 400.",
+            "items": {
+              "type": "object", "required": ["name", "required", "match"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 24 },
+                "required": { "type": "boolean" },
+                "match": {
+                  "enum": ["exact", "prefer", "display", "range"],
+                  "description": "Without counterpart, compare the same field across listings. exact requires agreement, prefer rewards agreement, display does not initiate a comparison, and range requires overlapping numeric intervals in compatible units. A single numeric value denotes a point."
+                },
+                "counterpart": {
+                  "type": "string", "minLength": 1, "maxLength": 24,
+                  "description": "Optional exact name of the other field after trimming. The source must be required with match=exact or range. The target must be a distinct required display field with no counterpart and cannot be reused. Each listing supplies both fields. The source of each listing must match the target of the other in both directions."
+                }
+              },
+              "if": { "required": ["counterpart"] },
+              "then": { "properties": { "required": { "const": true }, "match": { "enum": ["exact", "range"] } } }
+            },
+            "examples": [
+              [
+                { "name": "我能提供", "required": true, "match": "exact", "counterpart": "我想学习" },
+                { "name": "我想学习", "required": true, "match": "display" }
+              ],
+              [
+                { "name": "本人年龄", "required": true, "match": "display" },
+                { "name": "期望年龄", "required": true, "match": "range", "counterpart": "本人年龄" }
+              ],
+              [
+                { "name": "月薪", "required": true, "match": "range" }
+              ]
+            ]
+          },
           "rules": { "type": "string" },
           "kinds": { "type": "array", "minItems": 1, "items": { "enum": ["buddy", "event", "supply", "demand", "discussion"] } },
           "autoMatch": { "type": "boolean" },
@@ -166,7 +197,17 @@
         "properties": {
           "kind": { "enum": ["buddy", "event", "supply", "demand", "discussion"] },
           "title": { "type": "string" }, "body": { "type": "string" }, "city": { "type": "string" },
-          "fields": { "type": "object", "additionalProperties": { "type": "string" } }
+          "fields": {
+            "type": "object",
+            "description": "String values keyed by the current circle policy's field names. The two skill examples below are complementary listings. Both fields of a paired rule are supplied by each participant.",
+            "additionalProperties": { "type": "string", "maxLength": 100 },
+            "examples": [
+              { "我能提供": "英语", "我想学习": "网球" },
+              { "我能提供": "网球", "我想学习": "英语" },
+              { "本人年龄": "28", "期望年龄": "25-35" },
+              { "月薪": "1.8万-2.5万/月" }
+            ]
+          }
         }
       },
       "CircleHubAction": {

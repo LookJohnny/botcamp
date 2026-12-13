@@ -169,6 +169,77 @@ def trade_journey(host, guest, tennis):
     print("PASS switching circles separates listings, recommendations and previously accepted contacts")
 
 
+def dating_post(page, text, age, preferred):
+    page.locator(".ch-lead button").click()
+    editor = page.get_by_role("dialog")
+    editor.get_by_text("让守圈助手整理草稿", exact=False).click()
+    editor.get_by_label("一句话说说你的想法").fill(text)
+    click(editor, "整理成草稿")
+    click(editor, "用此草稿替换下方内容")
+    expect(editor.get_by_role("button", name="找搭子", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(editor.get_by_label("本次活动或业务所在城市")).to_have_value(re.compile("^杭州市?$"))
+    for label, value in (("交往目标", "长期交往"), ("本人年龄", age), ("期望年龄", preferred)):
+        expect(editor.get_by_label(label, exact=True)).to_have_value(value)
+    click(editor, "预览帖子")
+    expect(editor).to_contain_text("找搭子 杭州")
+    confirm(page, "确认发布")
+    expect(editor).not_to_be_visible()
+    expect(page.get_by_test_id("hub-listing").filter(has_text=text)).to_have_count(1)
+
+
+def dating_journey(host, guest):
+    name = "杭州相亲交友圈"
+    original = "杭州相亲，我今年30岁，希望对方28-32岁，交往目标：长期交往"
+    one_way = "杭州相亲，本人31岁，希望对方33-38岁，交往目标：长期交往"
+    mutual = "杭州找相亲对象，我29岁，想找29-35岁，交往目标：长期交往"
+    click(host, "返回圈子列表")
+    host.get_by_test_id("hub-new-circle").click()
+    editor = host.get_by_role("dialog")
+    editor.get_by_label("圈子名称").fill(name)
+    editor.get_by_label("匹配预设", exact=True).select_option("相亲交友")
+    expect(editor.get_by_role("button", name="限定地区", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(editor.get_by_label("行业与主题标签")).to_have_value("相亲交友")
+    for field in ("本人年龄", "期望年龄"):
+        expect(editor.get_by_label(field + "必填")).to_be_checked()
+    editor.get_by_label("城市", exact=True).fill("杭州")
+    click(editor, "确认创建")
+    expect(host.get_by_role("heading", name=name)).to_be_visible()
+    dating_post(host, original, "30岁", "28-32岁")
+
+    click(guest, "返回圈子列表")
+    click(guest, "查看圈子 " + name)
+    click(guest, "加入圈子")
+    confirm(guest, "加入圈子")
+    expect(guest.get_by_test_id("hub-listing")).to_contain_text(original)
+    dating_post(guest, one_way, "31岁", "33-38岁")
+    click(host, "刷新圈子")
+    for page in (host, guest):
+        listings = page.get_by_test_id("hub-listing")
+        expect(listings).to_have_count(2)
+        nav = page.get_by_role("navigation", name="圈内栏目")
+        nav.get_by_role("button", name=re.compile("^推荐")).click()
+        expect(page.get_by_test_id("circle-hub")).to_contain_text("还没有相匹配的帖子。")
+        expect(listings).to_have_count(0)
+        click(nav, "圈内动态")
+    print("PASS Hangzhou dating preset, assisted drafts and no recommendation for one-sided age preferences")
+
+    dating_post(guest, mutual, "29岁", "29-35岁")
+    click(host, "刷新圈子")
+    for page, other, screen in ((host, mutual, "desktop"), (guest, original, "mobile")):
+        listings = page.get_by_test_id("hub-listing")
+        expect(listings).to_have_count(3)
+        nav = page.get_by_role("navigation", name="圈内栏目")
+        nav.get_by_role("button", name=re.compile("^推荐")).click()
+        expect(listings).to_have_count(1)
+        expect(listings).to_contain_text(other)
+        expect(listings).not_to_contain_text(one_way)
+        reason = listings.locator(".v55-quote")
+        expect(reason).to_contain_text("本人年龄与期望年龄双向相符")
+        listings.evaluate("(e) => e.scrollIntoView({block:'center', behavior:'instant'})")
+        capture(page, screen + "-dating-match")
+    print("PASS only the mutually compatible pair is recommended to both accounts with age reasoning")
+
+
 def run(root):
     env = dict(HOME=str(root), PATH=os.environ["PATH"], NODE_ENV="production", HOST="127.0.0.1",
                PORT="0", BOTCAMP_PLATFORM_DB_PATH=str(root / "test.sqlite"),
@@ -224,6 +295,7 @@ def run(root):
                 expect(guest.get_by_test_id("hub-listing")).to_have_count(0)
                 print("PASS withdrawal")
                 trade_journey(host, guest, name)
+                dating_journey(host, guest)
             except Exception:
                 for i, context in enumerate(browser.contexts):
                     if os.getenv("CIRCLE_QA_IMAGES"):

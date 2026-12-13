@@ -1,5 +1,8 @@
 import { API_ERROR_CODES, BotCampApiError, type CircleDraft, type CircleHubView, type CirclePolicy } from "@botcamp/contracts";
 import { computeSemanticEmbedding256, cosineSimilarity256, evaluateStewardAdmissionAndQuality, fastEnrichPost } from "@botcamp/content";
+import { inferIntent, inferField } from "./circle-intent.js";
+import { matchesRange, validRange } from "./circle-range.js";
+import { activityFromText, normalizeActivity } from "./circle-activities.js";
 import { extractBlacklistFromRules } from "./distribution-service.js";
 
 export function invalid(message: string): never {
@@ -14,6 +17,17 @@ export function clean(raw: unknown, limit: number, field: string, optional = fal
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/g,"");
 export const cityKey = (s: string) => normalize(s).replace(/市$/,"");
 
+// The paired age fields describe one adult and their preferred age interval.
+// Bare ages are also accepted. Do not interpret currencies or durations as ages.
+function adultAge(value:string, self:boolean):string {
+  const text=value.normalize("NFKC").trim();
+  const age=/^(\d{2,3})\s*岁?(?:\s*[-–—~至到]\s*(\d{2,3})\s*岁?|(以上|以下|\+))?$/.exec(text);
+  if (!age || Number(age[1])<18 || (self && (age[2] || age[3]))) {
+    invalid(self ? "请填写年满 18 岁的本人年龄，例如 30岁。" : "请填写成年人的期望年龄范围，例如 28-32岁。");
+  }
+  return (age[2] ? age[1]+"-"+age[2] : age[1])+"岁"+(age[3] ?? "");
+}
+
 export function parseDraft(raw: CircleDraft, policy: CirclePolicy): CircleDraft {
   if (!raw || !policy.kinds.includes(raw.kind)) invalid("请选择本圈允许的发布类型。");
   const title = clean(raw.title,90,"标题");
@@ -25,9 +39,19 @@ export function parseDraft(raw: CircleDraft, policy: CirclePolicy): CircleDraft 
   if (!raw.fields || typeof raw.fields !== "object" || Array.isArray(raw.fields) ||
       Object.keys(raw.fields).some(key => !policy.fields.some(f => f.name === key))) invalid("发布字段已变更，请重新核对。");
   const fields: Record<string,string> = {};
+  const agePair=policy.fields.some(f=>f.match==="range" && (
+    (f.name==="本人年龄" && f.counterpart==="期望年龄") || (f.name==="期望年龄" && f.counterpart==="本人年龄")
+  ));
   for (const field of policy.fields) {
     const value = Object.hasOwn(raw.fields,field.name) ? raw.fields[field.name] : "";
-    const label = clean(value,100,field.name,raw.kind === "discussion" || !field.required);
+    let label = clean(value,100,field.name,raw.kind === "discussion" || !field.required);
+    if (label && agePair && (field.name==="本人年龄" || field.name==="期望年龄")) {
+      label=adultAge(label,field.name==="本人年龄");
+    }
+    if (label && (field.match==="range" || policy.fields.some(f=>f.match==="range" && f.counterpart===field.name)) &&
+        !validRange(label)) {
+      invalid("请核对"+field.name+"，填写单个数值或从小到大的区间，并注明一致的单位，例如 10-20小时。");
+    }
     if (label) fields[field.name] = label;
   }
   return {kind:raw.kind,title,body,city,fields};
@@ -57,7 +81,6 @@ const scheduleHint = new RegExp(datePattern.source + partPattern.source + "?(?:"
 const minimum = /(?:起订量?|最低订购量|MOQ)\s*[:：]?\s*(\d+(?:\.\d+)?\s*[万千]?\s*(?:件|套|个|箱|只|双|台)?)|(\d+(?:\.\d+)?\s*[万千]?\s*(?:件|套|个|箱|只|双|台)?)\s*起订/gi;
 
 const hints: Record<string,RegExp> = {
-  "活动": /网球|羽毛球|篮球|乒乓球|徒步|跑步|骑行|游泳|登山|桌游|足球|瑜伽|攀岩/,
   "水平": /(?:水平\s*)?([0-7]\.[05]|初级|中级|高级|新手|入门|进阶|高手)/,
   "目标市场": /北美|欧盟|欧洲|东南亚|中东|南美|非洲|南亚|日本|美国|英国|澳洲|全球/,
   "品类": /保温杯(?!盖|套|刷|袋|配件|垫)|家居用品|服装|鞋帽|电子元器件|玩具|箱包|陶瓷|包装盒|家具|灯具/,
@@ -71,13 +94,9 @@ export function suggest(raw: unknown, policy: CirclePolicy, name: string): NonNu
   const body = clean(raw,2000,"要整理的内容");
   const title = body.split(/[。\n！!？?]/).find(t => t.trim())?.trim().slice(0,60) || body.slice(0,60);
   const enriched = fastEnrichPost({post_id:"draft",author_actor_id:"self",title,body,now_ms:Date.now()});
-  const inferred = /组局|余\d+位|招募球友|缺一/.test(body) ? "event" :
-    /约球|找.{0,10}(?:搭子|球友|伙伴)|约伴/.test(body) ||
-      (hints["活动"]?.test(body) && /想约|求约|找人|一起打|找.{0,8}一起|约.{0,3}球|球友/.test(body)) ? "buddy" :
-    /求购|采购|求供应|需要供应/.test(body) ? "demand" : /供应|可提供|供货|承接/.test(body) ? "supply" :
-    enriched.content_modality === "event" || enriched.content_modality === "supply" || enriched.content_modality === "demand"
-      ? enriched.content_modality : "discussion";
-  const kind = policy.kinds.includes(inferred) ? inferred : policy.kinds[0] ?? "discussion";
+  const inferred = inferIntent(body,enriched.content_modality);
+  const kind = policy.kinds.includes(inferred) ? inferred :
+    policy.kinds.includes("discussion") ? "discussion" : policy.kinds[0] ?? "discussion";
   const city = enriched.geo_city ?? (policy.region === "only" ? policy.city : "");
   const fields: Record<string,string> = {};
   const missing: string[] = [];
@@ -97,7 +116,9 @@ export function suggest(raw: unknown, policy: CirclePolicy, name: string): NonNu
     const source = key === "数量" ? body.replace(minimum," ") : body;
     const match = Object.hasOwn(hints,key) ? hints[key]?.exec(source) : undefined;
     const inferredValue = key === "起订量" ? moq?.[1] ?? moq?.[2] :
-      key === "时间" ? times.join("、") : key === "片区" ? enriched.geo_district : match?.[1] ?? match?.[0];
+      key === "活动" ? activityFromText(body) :
+      key === "时间" ? times.join("、") : key === "片区" ? enriched.geo_district :
+      match?.[1] ?? match?.[0] ?? inferField(key,parts,city);
     const value = (named[0] ? named[0].slice(key.length+1) : inferredValue)?.trim();
     if (value && value.length<=100) fields[key] = value;
     else {
@@ -207,19 +228,38 @@ export function matchDrafts(a: CircleDraft,b: CircleDraft,policy: CirclePolicy,e
   if (trade) {
     const [supply,demand] = a.kind==="supply" ? [a,b] : [b,a];
     const min=quantity(supply.fields["起订量"]),order=quantity(demand.fields["数量"]);
-    if (min && order && (!min.unit || !order.unit || min.unit===order.unit)) {
-      if (order.count<min.count) return null;
+    if (min && order) {
+      if ((min.unit && order.unit && min.unit!==order.unit) || order.count<min.count) return null;
       reasons.push("达到起订量");
       score+=6;
     }
   }
   let agreements=0;
   for (const f of policy.fields) {
-    const x=normalize(Object.hasOwn(a.fields,f.name) ? a.fields[f.name] ?? "" : "");
-    const y=normalize(Object.hasOwn(b.fields,f.name) ? b.fields[f.name] ?? "" : "");
-    if (f.required && (!x || !y)) return null;
-    if (f.match==="display" || !x || !y) continue;
-    const timing = buddy && f.name==="时间";
+    const read = (draft:CircleDraft, name:string) =>
+      Object.hasOwn(draft.fields,name) ? draft.fields[name]?.trim() ?? "" : "";
+    const left=read(a,f.name), right=read(b,f.name);
+    if (f.required && (!left || !right)) return null;
+    if (f.match==="display" || !left || !right) continue;
+    if (f.counterpart) {
+      const agrees=(actual:string, wanted:string) => f.match==="range" ? matchesRange(actual,wanted) :
+        !!wanted && normalize(actual)===normalize(wanted);
+      if (!agrees(left,read(b,f.counterpart)) || !agrees(right,read(a,f.counterpart))) return null;
+      agreements++;
+      score+=15;
+      reasons.push(f.name+"与"+f.counterpart+"双向相符");
+      continue;
+    }
+    if (f.match==="range") {
+      if (!matchesRange(left,right)) return null;
+      agreements++;
+      score+=10;
+      reasons.push(f.name+"区间相符");
+      continue;
+    }
+    const canonical = buddy && f.name==="活动" ? normalizeActivity : normalize;
+    const x=canonical(left), y=canonical(right);
+    const timing = f.name==="时间";
     let same = x===y || (timing && matchesTime(x,y));
     let near = false;
     if (buddy && f.name==="水平") {

@@ -142,6 +142,72 @@ it("limits the bridge to explicitly delegated active circles and pending drafts"
   expect(await call(bridge, "circle.view", view)).toMatchObject({error:{data:{http_status:401}}});
 });
 
+it("matches project partners by reciprocal roles and overlapping ranges across HTTP, CLI and MCP", async () => {
+  const { owner, guest } = await fixture();
+  const policy: CirclePolicy = {
+    template: "project", region: "any", city: "", tags: ["创业"], admission: "open",
+    rules: "按实际可投入时间寻找合作伙伴", kinds: ["buddy", "discussion"], autoMatch: true, moderate: false,
+    fields: [
+      { name: "行业", required: true, match: "exact" },
+      { name: "我的角色", required: true, match: "exact", counterpart: "寻找角色" },
+      { name: "寻找角色", required: true, match: "display" },
+      { name: "投入时间", required: true, match: "range" },
+    ],
+  };
+  const created = await owner.hub({
+    kind: "create", confirmed: true, name: "跨城项目合作伙伴", description: "远程组队", policy,
+  });
+  if (!created.circle) throw new Error("Missing project circle");
+  const circleId = created.circle.id;
+  const view = { kind: "view", circleId };
+  await guest.hub({ kind: "join", circleId, confirmed: true });
+  const post = (title: string, role: string, seeking: string, hours: string, industry = "教育") => ({
+    kind: "publish", circleId, confirmed: true,
+    draft: {
+      title, kind: "buddy", city: role === "技术" ? "上海" : "杭州", body: "远程协作开发课程平台",
+      fields: { 行业: industry, 我的角色: role, 寻找角色: seeking, 投入时间: hours },
+    },
+  });
+  await guest.hub(post("技术找产品", "技术", "产品", "10-20小时"));
+  const reciprocal = post("产品找技术", "产品", "技术", "15-25小时");
+  const oneWay = post("产品找运营", "产品", "运营", "15-25小时");
+  expect(await owner.cli(true, "circle", reciprocal)).toMatchObject({ ok: true });
+  expect(await owner.cli(false, "circle", oneWay)).toMatchObject({ ok: true });
+  await owner.hub(post("投入时间不同", "产品", "技术", "30-40小时"));
+  await owner.hub(post("行业不同", "产品", "技术", "15-25小时", "物流"));
+
+  const home = await guest.hub(view);
+  expect(home.circle?.policy.fields).toEqual(policy.fields);
+  expect(home.listings.filter(item => item.state === "active")).toHaveLength(5);
+  const mine = home.listings.find(item => item.mine);
+  const partner = home.listings.find(item => item.title === reciprocal.draft.title);
+  if (!mine || !partner) throw new Error("Expected both partner listings");
+  expect(home.recommendations).toMatchObject([{
+    mineId: mine.id, listingId: partner.id,
+    reasons: expect.arrayContaining(["行业相符", "我的角色与寻找角色双向相符", "投入时间区间相符"]),
+  }]);
+  expect(home.notices).toMatchObject([{ circleId, listingId: partner.id }]);
+  const hostHome = await owner.hub(view);
+  expect(hostHome.stats?.matches).toBe(1);
+  expect(hostHome.recommendations).toMatchObject([{ mineId: partner.id, listingId: mine.id }]);
+  for (const local of [true, false]) {
+    expect(await guest.cli(local, "circle", view)).toEqual({ ok: true, data: home });
+  }
+
+  expect(await call(guest.bridge(), "circle.view", { circleId })).toMatchObject(forbidden);
+  const bridge = guest.bridge([circleId]);
+  await bridge.start();
+  cleanup.push(() => bridge.stop());
+  const agent = bridge.createLocalClient();
+  const read = () => agent.callTool({ tool_name: "circle.view", arguments: { circleId } });
+  const response = await read();
+  expect(response.data).toMatchObject({ circleId, recommendations: home.recommendations });
+  expect(JSON.stringify(response.data)).not.toMatch(/governance|contacts|alias|circle_host|circle_guest/);
+  await owner.hub({ kind: "remove", circleId, handle: guest.handle, confirmed: true });
+  await expect(read()).rejects.toMatchObject({ statusCode: 403 });
+  expect((await owner.hub(view)).recommendations).toEqual([]);
+});
+
 it("binds collaboration reads, suggestions and private local goals to their requested circle", async () => {
   const { owner, guest, create, root } = await fixture();
   const circleId = await create("西湖网球");

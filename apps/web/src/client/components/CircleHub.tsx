@@ -3,7 +3,7 @@ import {
   ArrowLeft, ArrowRight, Bell, CirclePlus, Compass, Globe2, Handshake, LockKeyhole,
   MapPin, MessageCircle, Pin, Plus, RefreshCw, Search, Sparkles, UsersRound,
 } from "lucide-react";
-import { matchesCircleQuery } from "@botcamp/contracts";
+import { circleMatchPresets, matchesCircleQuery } from "@botcamp/contracts";
 import type { CircleHubAction, CircleHubView, CirclePolicy, CircleField, CircleTemplate, CircleListingKind, CircleDirectoryItem, CircleDraft, CircleListing, CircleProfile, CircleGovernanceView } from "@botcamp/contracts";
 import { ApiHttpError, platformApi } from "../api.js";
 import { ConfirmSheet, Sheet, when } from "./OpportunityKit.js";
@@ -55,6 +55,7 @@ const visibleKinds = Object.keys(kinds) as CircleListingKind[];
 const admission = { open: "自由加入", review: "申请审核", invite: "仅限邀请" };
 const regions = { any: "不限地区", prefer: "同城优先", only: "限定地区" };
 const roles = { founder: "圈主", moderator: "管理员", member: "成员" };
+const matchModes = { exact:"必须相符", range:"区间重叠", prefer:"优先相符", display:"仅展示" };
 
 function defaultPolicy(template: CircleTemplate): CirclePolicy {
   const field = (name: string, match: CircleField["match"] = "display"): CircleField =>
@@ -70,11 +71,48 @@ function defaultPolicy(template: CircleTemplate): CirclePolicy {
   }
 }
 
-function PolicyEditor({ policy, update }: { policy: CirclePolicy; update: (next: CirclePolicy) => void }) {
-  const change = (patch: Partial<CirclePolicy>) => update({ ...policy, ...patch });
+// Use positions while editing so temporarily blank or duplicate names never move a pairing.
+type FieldEditor = Omit<CircleField,"counterpart"> & { counterpart?: number };
+type PolicyDraft = Omit<CirclePolicy,"fields"> & { fields: FieldEditor[] };
+
+function editPolicy(policy: CirclePolicy): PolicyDraft {
+  return { ...policy, fields:policy.fields.map(({counterpart,...field}) => counterpart
+    ? { ...field, counterpart: policy.fields.findIndex(f=>f.name===counterpart) } : field) };
+}
+
+// Derive the locked fields instead of overwriting them so unlinking restores the draft.
+function namedFields(fields: FieldEditor[]): CircleField[] {
+  return fields.map(({counterpart,...field}, index)=>{
+    const other = counterpart === undefined ? undefined : fields[counterpart];
+    const name = field.name.trim();
+    if (other) return {...field,name,required:true,counterpart:other.name.trim()};
+    if (fields.some(f=>f.counterpart===index)) return {name,match:"display",required:true};
+    return {...field,name};
+  });
+}
+
+function PolicyEditor({ policy, update }: { policy: PolicyDraft; update: (next: PolicyDraft) => void }) {
+  const change = (patch: Partial<PolicyDraft>) => update({ ...policy, ...patch });
   const fields = policy.fields;
-  const updateField = (index: number, patch: Partial<CircleField>) =>
-    change({ fields: fields.map((f,i) => i === index ? { ...f,...patch } : f) });
+  const updateField = (index: number, patch: Partial<FieldEditor>) =>
+    change({fields:fields.map((field,i)=>{
+      if (index !== i) return field;
+      const next = {...field,...patch};
+      if (next.match !== "exact" && next.match !== "range") delete next.counterpart;
+      return next;
+    })});
+  const pair = (index:number, target:number) => change({fields:fields.map((field,i)=>{
+    if (i !== index) return field;
+    const next = {...field};
+    if (target < 0) delete next.counterpart;
+    else next.counterpart = target;
+    return next;
+  })});
+  const remove = (index:number) => change({fields:fields.filter((_,i)=>index!==i).map(({counterpart,...field})=>
+    counterpart === undefined || counterpart === index ? field :
+      {...field,counterpart:counterpart > index ? counterpart-1 : counterpart})});
+  const targets = new Set(fields.map(f=>f.counterpart));
+  const effectiveFields = namedFields(fields);
   return <>
     <Choices name="地域规则" options={regions} value={policy.region} select={region => change({ region, city: region === "any" ? "" : policy.city })}>
       {policy.region === "any" ? "成员在不同城市也可以互相推荐。" :
@@ -100,16 +138,35 @@ function PolicyEditor({ policy, update }: { policy: CirclePolicy; update: (next:
     </fieldset>
     <fieldset className="ch-stack">
       <legend>发布字段与匹配条件</legend>
-      {fields.map((field, index) => <div key={index} className="ch-inline ch-field">
-        <label><span>字段 {index + 1}</span><input value={field.name} placeholder="如产品品类" required maxLength={24}
-          onChange={e => updateField(index,{ name:e.target.value })}/></label>
-        <label>匹配方式<select value={field.match} onChange={e => updateField(index,{ match:e.target.value as CircleField["match"] })}>
-          <option value="exact">必须相符</option><option value="prefer">优先相符</option><option value="display">仅展示</option>
-        </select></label>
-        <label className="v55-check"><input type="checkbox" checked={field.required} aria-label={field.name+"必填"}
-          onChange={e => updateField(index,{required:e.target.checked})}/>必填</label>
-        <button type="button" className="v55-link" aria-label={"移除字段 "+(index+1)} onClick={() => change({fields:fields.filter((_,i)=>index!==i)})}>移除</button>
-      </div>)}
+      <small>默认比较同名字段。选另一项可双向匹配，例如让双方能提供的技能分别满足对方所需。配对后两项都必填。</small>
+      {fields.map((field, index) => {
+        const source = fields.findIndex(f=>f.counterpart===index);
+        const linked = source >= 0 || field.counterpart !== undefined;
+        const match = effectiveFields[index]?.match;
+        return <div key={index} className="ch-field">
+          <div className="ch-inline">
+            <label><span>字段 {index + 1}</span><input value={field.name} placeholder="如产品品类" required maxLength={24}
+              onChange={e => updateField(index,{ name:e.target.value })}/></label>
+            <label>匹配方式<select value={match} disabled={source>=0} onChange={e => updateField(index,{ match:e.target.value as CircleField["match"] })}>
+              {Object.entries(matchModes).map(([key,label])=><option key={key} value={key}>{key==="display" && source>=0 ? "已配对" : label}</option>)}
+            </select></label>
+            <label className="v55-check"><input type="checkbox" checked={effectiveFields[index]?.required} disabled={linked} aria-label={field.name+"必填"}
+              onChange={e => updateField(index,{required:e.target.checked})}/>必填</label>
+            <button type="button" className="v55-link" aria-label={"移除字段 "+(index+1)} onClick={()=>remove(index)}>移除</button>
+          </div>
+          {(match==="exact" || match==="range") && <label className="ch-pair">与对方哪一项比较
+            <select value={field.counterpart ?? -1} onChange={e=>pair(index,Number(e.target.value))}>
+              <option value={-1}>同名字段</option>
+              {fields.map((other,i)=>i!==index && other.counterpart===undefined && (!targets.has(i) || field.counterpart===i)
+                ? <option key={i} value={i}>{other.name.trim() || "字段 "+(i+1)}</option> : null)}
+            </select>
+          </label>}
+          {match==="range" && <small>单个数值或范围有交集即可，例如 100万 和 50万-200万。</small>}
+          {source>=0 && <div className="v55-between"><small>与「{fields[source]?.name || "字段 "+(source+1)}」双向匹配</small>
+            <button type="button" className="v55-link" onClick={()=>pair(source,-1)}>解除配对</button>
+          </div>}
+        </div>;
+      })}
       <button type="button" className="v55-link" disabled={fields.length >= 12}
         onClick={() => change({fields:[...fields,{name:"",match:"display",required:false}]})}><Plus/>添加字段</button>
     </fieldset>
@@ -124,17 +181,28 @@ function PolicyEditor({ policy, update }: { policy: CirclePolicy; update: (next:
 }
 
 function ConfigureCircle({ existing, close, busy, error, commit }: SheetProps & { existing?: CircleDirectoryItem }) {
-  const [policy, setPolicy] = useState(() => existing?.policy ?? defaultPolicy("buddy"));
+  const [policy, setPolicy] = useState(() => editPolicy(existing?.policy ?? defaultPolicy("buddy")));
+  const [preset, setPreset] = useState("");
   const [name, setName] = useState(existing?.name ?? "");
   const [description, setDescription] = useState(existing?.description ?? "");
   const [tags, setTags] = useState(policy.tags.join("、"));
   const [validation, setValidation] = useState("");
+  const choosePreset = (label:string, template = policy.template) => {
+    const next = circleMatchPresets.find(p=>p.label===label)?.policy ?? defaultPolicy(template);
+    setPreset(label);
+    setPolicy(editPolicy({...next,city:""}));
+    setTags(next.tags.join("、"));
+    setValidation("");
+  };
   return <Sheet title={existing ? "圈子设置" : "创建圈子"} close={close} busy={busy} error={validation || error}>
     <form className="v55-form" onChange={() => setValidation("")} onSubmit={e => {
       e.preventDefault();
       const labels = searchTerms(tags);
       if (labels.length > 8 || labels.some(t => t.length > 24)) return setValidation("最多 8 个标签，每个标签不超过 24 字。");
-      const attrs = {name:name.trim(),description:description.trim(),policy:{...policy,tags:labels},confirmed:true} as const;
+      const fields = namedFields(policy.fields);
+      if (fields.some(f=>!f.name) || new Set(fields.map(f=>f.name)).size!==fields.length)
+        return setValidation("请为每一项填写不同的字段名。");
+      const attrs = {name:name.trim(),description:description.trim(),policy:{...policy,fields,tags:labels},confirmed:true} as const;
       if (existing) void commit({kind:"configure",circleId:existing.id,version:existing.version,...attrs},"已保存圈子设置");
       else void commit({kind:"create",...attrs},"圈子已创建");
     }}>
@@ -142,12 +210,22 @@ function ConfigureCircle({ existing, close, busy, error, commit }: SheetProps & 
         onChange={e=>setName(e.target.value)}/></label>
       <label>圈子简介<textarea rows={2} maxLength={300} value={description} onChange={e=>setDescription(e.target.value)}
         placeholder="你希望哪些人来这里交流？"/></label>
+      {!existing && <section className="v55-soft">
+        <label>快速设置
+          <select aria-label="匹配预设" value={preset} onChange={e=>choosePreset(e.target.value)}>
+            <option value="">使用原模板设置</option>
+            {circleMatchPresets.map(p=><option key={p.label} value={p.label}>{p.label}</option>)}
+          </select>
+        </label>
+        <small>{preset && policy.rules ? policy.rules : "选择预设会替换下方设置，套用后可逐项调整。"}</small>
+      </section>}
       <label>行业与主题标签<input placeholder="如网球、单打、双打" value={tags} onChange={e=>setTags(e.target.value)}/></label>
       <Choices name="圈子模板" options={templates} value={policy.template} select={template => {
+        if (preset) return choosePreset("",template);
         if (template === policy.template) return;
-        const next = defaultPolicy(template);
+        const next = editPolicy(defaultPolicy(template));
         setPolicy({...policy,template,region:next.region,kinds:next.kinds,fields:next.fields,city:""});
-      }}>切换模板会重置地域、发布类型及自定义字段。</Choices>
+      }}>{preset ? "点击模板将清除预设并重置下方设置与标签。" : "切换模板会重置地域、发布类型及自定义字段。"}</Choices>
       <PolicyEditor policy={policy} update={setPolicy}/>
       {existing && <p className="v55-quote">保存后原合作目标需重新确认。改变模板、放宽入圈范围或改动限定城市时，旧帖将仅作者可见，需要重新发布。不再符合字段规则的帖子也会暂停。</p>}
       <Submit busy={busy} close={close}>{existing ? "确认保存" : "确认创建"}</Submit>
@@ -196,7 +274,8 @@ function Assistant({ circle, apply }: { circle: CircleDirectoryItem; apply: (dra
     <summary><Sparkles/> 让守圈助手整理草稿</summary>
     <p>按本圈规则提取信息。点击整理会将原话交给当前服务处理，只有确认发布后其他成员才看得到帖子。</p>
     <label>一句话说说你的想法<textarea rows={3} value={text} disabled={busy} maxLength={2000}
-      placeholder={circle.policy.template === "trade" ? "如采购 3000 个保温杯，目标市场北美" : "如本周六下午想在滨江找人打网球，水平 3.0"}
+      placeholder={circle.policy.fields.some(f=>f.counterpart || f.match==="range") ? "请说明你能提供什么、对另一方有哪些期待，数值请带上单位。" :
+        circle.policy.template === "trade" ? "如采购 3000 个保温杯，目标市场北美" : "如本周六下午想在滨江找人打网球，水平 3.0"}
       onChange={e=>{setText(e.target.value);setSuggestion(undefined);}}/></label>
     {circle.localModelAvailable && <label className="v55-check">
       <input type="checkbox" disabled={busy} checked={useModel} onChange={e=>{setUseModel(e.target.checked);setSuggestion(undefined);}}/>
@@ -220,6 +299,23 @@ function Facts({ fields }: { fields: Record<string,string> }) {
   return pairs.length ? <dl className="ch-facts">
     {pairs.map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
   </dl> : null;
+}
+
+function matchHint(field:CircleField, fields:CircleField[]) {
+  const source = fields.find(f=>f.counterpart===field.name);
+  const mode = matchModes[source?.match ?? field.match];
+  const other = source?.name ?? field.counterpart;
+  return other ? "与对方的「"+other+"」"+mode : mode;
+}
+
+function MatchGuide({fields}:{fields:CircleField[]}) {
+  const pairs = fields.filter(f=>f.counterpart);
+  const range = fields.some(f=>f.match==="range");
+  if (!pairs.length && !range) return null;
+  return <div className="ch-guide">
+    {pairs.map(f=><p key={f.name}>双方的「{f.name}」都要与对方的「{f.counterpart}」{f.match==="range" ? "有重叠" : "相符"}。</p>)}
+    {range && <p>区间可填单个数值或范围，请注明单位。例如 30岁 与 28-32岁、100万 与 50万-200万 都能匹配。</p>}
+  </div>;
 }
 
 function Compose({ circle, alias, close, busy, error, commit }: SheetProps & { circle: CircleDirectoryItem; alias: string }) {
@@ -247,16 +343,17 @@ function Compose({ circle, alias, close, busy, error, commit }: SheetProps & { c
     </div> : <form className="v55-form" onSubmit={e=>{e.preventDefault();setPreview(true);}}>
       <Assistant circle={circle} apply={setDraft}/>
       <Choices name="发布类型" options={options} value={draft.kind} select={kind=>change({kind})}/>
+      {policy.rules && <p className="v55-quote">圈规 · {policy.rules}</p>}
       <label>标题<input required maxLength={90} value={draft.title} onChange={e=>change({title:e.target.value})}/></label>
       <label>内容<textarea rows={3} value={draft.body} maxLength={2000} onChange={e=>change({body:e.target.value})}/></label>
       <label>本次活动或业务所在城市{policy.region !== "only" && "（选填）"}
         <input value={draft.city} maxLength={32} required={policy.region==="only"} placeholder={policy.city}
           onChange={e=>change({city:e.target.value})}/></label>
+      {draft.kind!=="discussion" && <MatchGuide fields={policy.fields}/>}
       <div className="ch-form-grid">{policy.fields.map(f=><label key={f.name}>{f.name}{(!f.required || draft.kind==="discussion") && "（选填）"}
         <input value={Object.hasOwn(draft.fields,f.name) ? draft.fields[f.name] : ""} required={f.required && draft.kind!=="discussion"} maxLength={100}
-          placeholder={draft.kind==="discussion" ? "" : f.match==="exact" ? "须与对方相符" : f.match==="prefer" ? "相符时优先推荐" : ""}
+          placeholder={draft.kind==="discussion" ? "" : matchHint(f,policy.fields)}
           onChange={e=>change({fields:{...draft.fields,[f.name]:e.target.value}})}/></label>)}</div>
-      {policy.rules && <p className="v55-quote">圈规 · {policy.rules}</p>}
       <Submit busy={busy} close={close}>预览帖子</Submit>
     </form>}
   </Sheet>;
@@ -614,9 +711,10 @@ function Room({ data, circle, viewerHandle, confirm, open, opportunities }: {
       <summary>圈规与匹配方式</summary>
       <p className="ch-copy">{policy.rules || "圈主还没有补充圈规。"}</p>
       <p>{policy.autoMatch ? "按本圈的地域和字段规则推荐互补供需或约伴信息。" : "本圈未开启自动推荐。"}</p>
+      <MatchGuide fields={policy.fields}/>
       {policy.fields.length>0 && policy.kinds.includes("discussion") && <small>发布交流帖时，以下字段均可选填。</small>}
       {policy.fields.length>0 && <Facts fields={Object.fromEntries(policy.fields.map(f=>[f.name,
-        (f.required?"必填 · ":"")+({exact:"必须相符",prefer:"优先相符",display:"仅展示"}[f.match])]))}/>}
+        (f.required?"必填 · ":"")+matchHint(f,policy.fields)]))}/>}
     </details>
     {!role ? <Enrollment circle={circle} confirm={confirm}/> : <>
       {transfer && (recipient || role==="founder") && <div className="v55-soft v55-between">

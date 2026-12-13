@@ -426,9 +426,23 @@ function settings(action: Extract<CircleHubAction, { policy: CirclePolicy }>) {
         invalid("请勿使用重复或保留的字段名。");
       }
       fields.add(key);
-      return { name, required: field.required, match: choice(field.match, ["exact", "prefer", "display"] as const) };
+      const match = choice(field.match, ["exact", "prefer", "display", "range"] as const);
+      if (field.counterpart === undefined) return { name, required: field.required, match };
+      if (!field.required || (match !== "exact" && match !== "range")) {
+        invalid("只有必填的“必须相符”或“区间重叠”字段可以指定配对项。");
+      }
+      return { name, required: true, match, counterpart: text(field.counterpart, "配对字段名", 24) };
     }),
   };
+
+  // Resolve links after parsing both ends. Only unlinked display fields can be
+  // targets, so this also prevents self-references, chains and cycles.
+  const targets = new Set(policy.fields.filter(f => f.required && f.match === "display").map(f => f.name));
+  for (const field of policy.fields) {
+    if (field.counterpart !== undefined && !targets.delete(field.counterpart)) {
+      invalid(`“${field.name}”的配对项必须是另一个未被配对的必填展示字段。`);
+    }
+  }
   return {
     policy,
     name: text(action.name, "圈名", 48, 2),
