@@ -44,6 +44,7 @@ import {
 } from "./components/NewTaskHomeStage.js";
 import { CreateCircleModal, PlazaStage, type PlazaComposerDraft } from "./components/PlazaStage.js";
 import { OpportunityHome } from "./components/OpportunityHome.js";
+import { CircleHub } from "./components/CircleHub.js";
 import { notifyRegionChange } from "./components/region-sync.js";
 import { WorkspaceStage } from "./components/WorkspaceStage.js";
 import { needsFollowup } from "./components/WorkspaceInbox.js";
@@ -375,10 +376,18 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [coachBarState, setCoachBarState] =
     useState<OnboardingCoachState>(INACTIVE_COACH_STATE);
-  const [opportunitiesOpen, setOpportunitiesOpen] = useState(true);
+  const [opportunitiesOpen, showOpportunities] = useState(true);
+  const [opportunityCircleId, setOpportunityCircleId] = useState<string | null>(null);
+  const [sourceOpportunityId, setSourceOpportunityId] = useState<string | null>(null);
+  const [circleHub, setCircleHub] = useState<{ id: string | null; create: boolean } | null>(null);
+  const setOpportunitiesOpen = useCallback((open: boolean) => {
+    setCircleHub(null);
+    showOpportunities(open);
+  }, []);
   const [collaborationId, setCollaborationId] = useState<string | null>(null);
   const [section, setSection] = useState<RailSection>("plaza");
-  const showingOpportunities = section === "plaza" && opportunitiesOpen;
+  const showingCircleHub = section === "plaza" && !!circleHub;
+  const showingOpportunities = section === "plaza" && opportunitiesOpen && !showingCircleHub;
   const [imFolder, setImFolder] = useState<ImFolderTab>(
     () => initialNavRef.current.imFolder,
   );
@@ -428,7 +437,17 @@ export function App() {
     useState<ScreeningFilterTab>("all");
   const [workspaceFilter, setWorkspaceFilter] =
     useState<WorkspaceFilterTab>("all");
-  const [plazaDraft, setPlazaDraft] = useState<PlazaComposerDraft | null>(null);
+  // A draft stays with the view where it was started, including its explicit destination.
+  const [plazaDrafts, setPlazaDrafts] = useState(() => new Map<string | null, PlazaComposerDraft>());
+  const plazaDraft = plazaDrafts.get(selectedCircleId) ?? null;
+  const updatePlazaDraft = (draft: PlazaComposerDraft | null) => {
+    setPlazaDrafts((previous) => {
+      const next = new Map(previous);
+      if (draft) next.set(selectedCircleId, draft);
+      else next.delete(selectedCircleId);
+      return next;
+    });
+  };
   const [publishingPost, setPublishingPost] = useState(false);
   const [autoOpenScreeningSignal, setAutoOpenScreeningSignal] = useState<{
     readonly nonce: number;
@@ -575,6 +594,7 @@ export function App() {
   const postDispatchTimersRef = useRef<Set<number>>(new Set());
   const messageReqSeqByThreadRef = useRef<Map<string, number>>(new Map());
   const circleRequestSeqRef = useRef<number>(0);
+  const circlesListSeqRef = useRef(0);
   const feedRequestSeqRef = useRef<number>(0);
   const feedNextCursorRef = useRef<{
     readonly filterKey: string;
@@ -698,6 +718,9 @@ export function App() {
     homeAttempts.current = new WeakMap();
     setSendingHomeTask(null);
     setCollaborationId(null);
+    setOpportunityCircleId(null);
+    setSourceOpportunityId(null);
+    setCircleHub(null);
     setProfiles([]);
     setProfileDetail(null);
     setProfileLoading(false);
@@ -724,7 +747,7 @@ export function App() {
     setFeedHasMore(false);
     setFeedRefreshing(false);
     setFeedNotifications([]);
-    setPlazaDraft(null);
+    setPlazaDrafts(new Map());
     setPublishingPost(false);
     setAutoOpenScreeningSignal(null);
     setPlazaSearchQuery("");
@@ -1575,9 +1598,11 @@ export function App() {
 
   const refreshCircles = useCallback(
     async (expectedGen = sessionGenerationRef.current) => {
+      if (sessionGenerationRef.current !== expectedGen) return;
+      const seq = ++circlesListSeqRef.current;
       try {
         const res = await platformApi.listCircles();
-        if (sessionGenerationRef.current !== expectedGen) return;
+        if (sessionGenerationRef.current !== expectedGen || seq !== circlesListSeqRef.current) return;
         setJoinedCircles(res.joined);
         setDiscoverCircles(res.discover);
       } catch {
@@ -2113,7 +2138,7 @@ export function App() {
       const resolvedCircleKey = matchedCircle
         ? matchedCircle.circle_id
         : rawCircle;
-      const signature = `actor=${currentActor.actor_id}&circle=${resolvedCircleKey}&post=${rawPost}&host=${rawHost}`;
+      const signature = `actor=${currentActor.actor_id}&circle=${resolvedCircleKey}&managed=${matchedCircle?.managed === true}&post=${rawPost}&host=${rawHost}`;
       if (!forceReparse && lastAppliedDeepLinkKeyRef.current === signature) {
         return;
       }
@@ -2125,6 +2150,10 @@ export function App() {
       setOpportunitiesOpen(false);
       setSection("plaza");
 
+      if (matchedCircle?.managed) {
+        setCircleHub({ id: matchedCircle.circle_id, create: false });
+        return;
+      }
       if (rawCircle) {
         selectedCircleIdRef.current = resolvedCircleKey;
         setSelectedCircleId(resolvedCircleKey);
@@ -2145,7 +2174,7 @@ export function App() {
         }
       }
     },
-    [joinedCircles, discoverCircles],
+    [joinedCircles, discoverCircles, setOpportunitiesOpen],
   );
 
   // Deep-link URL routing (`?circle=...`, `?post=...`, `?host=...`, `?setup_intake=1`) once initial session bootstrap finishes
@@ -4421,6 +4450,12 @@ export function App() {
 
   const handleSelectCircle = useCallback(
     (circleId: string | null): void => {
+      if (circleId && joinedCircles.some((c) => c.circle_id === circleId && c.managed)) {
+        setSection("plaza");
+        setCircleHub({ id: circleId, create: false });
+        stripDeepLinkParamsFromUrl(["circle", "post"]);
+        return;
+      }
       setOpportunitiesOpen(false);
       setSection("plaza");
       selectedCircleIdRef.current = circleId;
@@ -4436,19 +4471,38 @@ export function App() {
         setCircleSort("editorial");
       }
     },
-    [stripDeepLinkParamsFromUrl],
+    [stripDeepLinkParamsFromUrl, joinedCircles, setOpportunitiesOpen],
   );
 
+  const openCircleHub = (id: string | null = null, create = false) => {
+    stripDeepLinkParamsFromUrl(["circle", "post", "host"]);
+    setDrawer({ kind: "closed" });
+    setSection("plaza");
+    setCircleHub({ id, create });
+  };
+
+  const openOpportunities = (circleId: string | null, sourceId?: string) => {
+    stripDeepLinkParamsFromUrl(["circle", "post", "host"]);
+    setCollaborationId(null);
+    setOpportunityCircleId(circleId);
+    setSourceOpportunityId(sourceId ?? null);
+    setOpportunitiesOpen(true);
+    setSection("plaza");
+  };
+
   const handleCreateCircle = async (req: CreateCircleRequest): Promise<void> => {
+    const generation = sessionGenerationRef.current;
     const res = await platformApi.createCircle(req);
-    await refreshCircles();
+    await refreshCircles(generation);
+    if (sessionGenerationRef.current !== generation) return;
     setCreateCircleModalOpen(false);
     setOpportunitiesOpen(false);
     setSection("plaza");
     setSelectedCircleId(res.circle.circle_id);
     setCircleModalityFilter("all");
     setCircleSort("editorial");
-    await refreshCircleDetail(res.circle.circle_id, "all", "editorial");
+    await refreshCircleDetail(res.circle.circle_id, "all", "editorial", generation);
+    if (sessionGenerationRef.current !== generation) return;
     showToast(
       `◎ 已创建「${res.circle.title}」，守圈助理 ${res.circle.steward_bot_display_name} 已上岗并固定至常驻栏`,
     );
@@ -5873,6 +5927,8 @@ export function App() {
   const openCollaboration = (projectId: string) => {
     stripDeepLinkParamsFromUrl(["circle", "host", "post"]);
     setCollaborationId(projectId);
+    setOpportunityCircleId(null);
+    setSourceOpportunityId(null);
     setOpportunitiesOpen(true);
     setDrawer({ kind: "closed" });
     setSection("plaza");
@@ -6033,6 +6089,7 @@ export function App() {
           if (resolvedNext === "plaza") {
             stripDeepLinkParamsFromUrl(["circle", "post", "host"]);
             setCollaborationId(null);
+            setSourceOpportunityId(null);
             setOpportunitiesOpen(true);
           }
           setSection(resolvedNext);
@@ -6107,7 +6164,7 @@ export function App() {
       />
 
       {/* Pane 2: Dynamic Context Sidebar (hidden on Docking Center & unauthenticated login wall) */}
-      {!isUnauthenticated && section !== "workspace" && !showingOpportunities ? (
+      {!isUnauthenticated && section !== "workspace" && !showingOpportunities && !showingCircleHub ? (
         <ContextSidebar
           onOpenCollaboration={openCollaboration}
           key={sidebarScopeKey}
@@ -6166,6 +6223,7 @@ export function App() {
           selectedCircleId={selectedCircleId}
           onSelectCircle={handleSelectCircle}
           onJoinCircle={(cid) => void handleJoinCircle(cid)}
+          onOpenCircleHub={(create) => openCircleHub(null, create)}
           onOpenCreateCircleModal={() => setCreateCircleModalOpen(true)}
           directoryTab={directoryTab}
           onSelectDirectoryTab={setDirectoryTab}
@@ -6484,25 +6542,46 @@ export function App() {
           onPublishTaskToDealSpace={handlePublishTaskToDealSpace}
           onBatchScheduleCliIntents={handleBatchScheduleCliIntents}
         />
+      ) : showingCircleHub && circleHub && me ? (
+        <CircleHub
+          key={sidebarScopeKey}
+          viewerHandle={me.handle}
+          initialCircleId={circleHub.id}
+          startCreating={circleHub.create}
+          onClose={() => {
+            setCircleHub(null);
+            stripDeepLinkParamsFromUrl(["circle", "post"]);
+          }}
+          onMembershipChange={() => void refreshCircles(renderSessionGen)}
+          onOpenOpportunities={openOpportunities}
+          onOpenPlazaCircle={handleSelectCircle}
+        />
       ) : showingOpportunities ? (
         <OpportunityHome
           initialProjectId={collaborationId}
+          initialOpportunityId={sourceOpportunityId}
           {...(!switchableHumans.length && { onOpenAccountSwitch: () => setModal({ kind: "register" }) })}
           key={sidebarScopeKey}
           me={me}
           apiBaseUrl={apiBaseUrl}
           joinedCircles={joinedCircles}
+          circleId={opportunityCircleId}
+          onSelectCircle={openOpportunities}
+          onOpenCircleHub={(id, create) => openCircleHub(id, create)}
+          onOpenCirclePosts={handleSelectCircle}
           onOpenSetup={openSetupWizardFresh}
-          onOpenPlaza={() => setOpportunitiesOpen(false)}
+          onOpenPlaza={() => handleSelectCircle(null)}
           onNotifyToast={showToast}
         />
       ) : section === "plaza" ? (
         <PlazaStage
+          key={JSON.stringify([sidebarScopeKey, selectedCircleId])}
           draft={plazaDraft}
-          onDraftChange={setPlazaDraft}
+          onDraftChange={updatePlazaDraft}
           publishing={publishingPost}
           onScreeningOpened={() => setAutoOpenScreeningSignal(null)}
-          onOpenOpportunities={() => { setCollaborationId(null); setOpportunitiesOpen(true); }}
+          onOpenOpportunities={() => openOpportunities(selectedCircleId)}
+          onOpenCircleHub={(create) => openCircleHub(null, create)}
           me={me}
           tab={socialTab}
           onSelectTab={(nextTab) => {
@@ -6548,7 +6627,12 @@ export function App() {
               if (sessionGenerationRef.current !== publishGen) return;
               // The write is acknowledged. Preserve newer edits even if the user
               // switched sections while waiting, and never resubmit on a read error.
-              setPlazaDraft((current) => current === plazaDraft ? null : current);
+              setPlazaDrafts((current) => {
+                if (current.get(selectedCircleId) !== plazaDraft) return current;
+                const next = new Map(current);
+                next.delete(selectedCircleId);
+                return next;
+              });
               const intercepted = isStewardFilteredPost(created.post);
               if (intercepted) {
                 ownStewardFilteredPostsRef.current.set(
@@ -7381,6 +7465,7 @@ export function App() {
       />
 
       <CreateCircleModal
+        key={"create-public-" + sidebarScopeKey}
         open={createCircleModalOpen}
         onClose={() => setCreateCircleModalOpen(false)}
         onCreateCircle={handleCreateCircle}

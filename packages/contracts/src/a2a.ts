@@ -339,6 +339,8 @@ export type ReverseMcpToolName =
   | "artifact.submit_version"
   | "collaboration.status"
   | "collaboration.propose"
+  | "circle.view"
+  | "circle.suggest"
   | "region.status"
   | "region.suggest"
   | "region.search";
@@ -347,6 +349,9 @@ export type ReverseMcpToolName =
 export interface CollaborationMcpScope {
   readonly projectIds: readonly string[];
   readonly readOpportunities?: boolean;
+  /** Explicit, immutable delegation for reading member listings and proposing private drafts.
+   * Neither a project grant nor readOpportunities implies access to a circle. */
+  readonly circleIds?: readonly string[];
   readonly allowPropose?: boolean;
   /** Only the trusted host can preselect the literal search and destination. */
   readonly regional?: {
@@ -354,6 +359,20 @@ export interface CollaborationMcpScope {
     readonly allowSuggest?: boolean;
     readonly search?: {readonly query: string; readonly consentTo: RegionCode};
   };
+}
+
+/** A dedicated route prevents an old server from silently treating a circle action as global. */
+export function collaborationEndpoint(options: {
+  circleId?: string | undefined;
+  cursor?: string | undefined;
+  links?: boolean;
+} = {}): string {
+  const scoped = options.circleId !== undefined;
+  const query = new URLSearchParams();
+  if (options.circleId !== undefined) query.set("circleId", options.circleId);
+  if (options.cursor) query.set("cursor", options.cursor);
+  if (options.links) query.set("view", "links");
+  return "/v1/platform/collaboration" + (scoped ? "/circle" : "") + (query.size ? "?" + query : "");
 }
 
 /** An allow-list projection keeps messages, drafts, contact details and device grants private. */
@@ -374,13 +393,16 @@ export function collaborationProjectStatus(project: V55Project) {
 
 export function collaborationMcpStatus(home: V55Home, scope: CollaborationMcpScope) {
   const ids = new Set(scope.projectIds);
-  const { opportunities, nextCursor } = home.discovery;
+  const { opportunities, nextCursor, circleId } = home.discovery;
+  // A delegation predating circle support can only read unaffiliated opportunities.
+  const canRead = scope.readOpportunities === true &&
+    (circleId === undefined || scope.circleIds?.includes(circleId) === true);
   return {
     projects: home.projects.filter(project => ids.has(project.id)).map(collaborationProjectStatus),
-    opportunities: scope.readOpportunities === true
-      ? opportunities.map(({ opportunityId, title, mode, status, deliverable, updatedAt }) =>
+    opportunities: canRead
+      ? opportunities.filter(op => op.circleId === circleId).map(({ opportunityId, title, mode, status, deliverable, updatedAt }) =>
         ({ opportunityId, title, mode, status, deliverable, updatedAt })) : [],
-    nextCursor: scope.readOpportunities === true ? nextCursor : null,
+    nextCursor: canRead ? nextCursor : null,
   };
 }
 

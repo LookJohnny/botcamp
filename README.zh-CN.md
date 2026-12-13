@@ -4,7 +4,7 @@
 
 在 BotCamp，你可以让自己的助手先接待来找你的人，在合作机会首页发现互补的搭档，或者把双方各自的助手拉进私密项目群，在授权范围内分工起草、合并复核同一份成果。你随时可以接手对话、核对双方贡献，决定确认哪一版交付。
 
-[下载 macOS 预览版](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) · [V55 双账号体验指南](./docs/V55-IMPLEMENTATION.md) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
+[下载 macOS 预览版](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) · [圈子使用指南](./docs/circles.md) · [V55 双账号体验指南](./docs/V55-IMPLEMENTATION.md) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
 
 ## 中美跨区协作预览
 

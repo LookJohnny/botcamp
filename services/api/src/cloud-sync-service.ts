@@ -3730,7 +3730,7 @@ export class CloudSyncService {
       CREATE TRIGGER trg_sync_circle_left
       AFTER DELETE ON dist_circle_members
       WHEN EXISTS (SELECT 1 FROM platform_actors WHERE actor_id = OLD.actor_id)
-        AND EXISTS (SELECT 1 FROM dist_circles WHERE circle_id = OLD.circle_id)
+        AND EXISTS (SELECT 1 FROM dist_public_circles WHERE circle_id = OLD.circle_id)
       BEGIN
         INSERT INTO platform_sync_tombstones (
           actor_id, entity_kind, entity_key, deleted_at, sync_seq, payload_json
@@ -3771,6 +3771,7 @@ export class CloudSyncService {
       DROP TRIGGER IF EXISTS trg_sync_circle_joined;
       CREATE TRIGGER trg_sync_circle_joined
       AFTER INSERT ON dist_circle_members
+      WHEN EXISTS (SELECT 1 FROM dist_public_circles WHERE circle_id = NEW.circle_id)
       BEGIN
         UPDATE dist_circle_members
         SET joined_at = COALESCE(
@@ -4365,7 +4366,7 @@ export class CloudSyncService {
 
     const circleRow = this.db
       .prepare(
-        "SELECT COUNT(*) AS cnt FROM dist_circle_members WHERE actor_id = ?",
+        "SELECT COUNT(*) AS cnt FROM dist_circle_members JOIN dist_public_circles USING (circle_id) WHERE actor_id = ?",
       )
       .get(actorId) as { readonly cnt: number } | undefined;
 
@@ -4469,6 +4470,11 @@ export class CloudSyncService {
     });
   }
 
+  private managedCircleLookup(): ReturnType<DatabaseSync["prepare"]> {
+    return this.db.prepare(`SELECT 1 FROM circle_policies
+      JOIN dist_circles c USING (circle_id) WHERE c.circle_id = ? OR LOWER(c.slug) = LOWER(?)`);
+  }
+
   private buildCircleTombstoneItem(
     tombstone: SyncTombstoneRow,
   ): SyncCircleItem {
@@ -4481,7 +4487,7 @@ export class CloudSyncService {
       readonly geo_city?: string | null;
     }>(tombstone.payload_json, {});
     const circleRow = this.db
-      .prepare("SELECT * FROM dist_circles WHERE LOWER(slug) = LOWER(?)")
+      .prepare("SELECT * FROM dist_public_circles WHERE LOWER(slug) = LOWER(?)")
       .get(tombstone.entity_key) as unknown as CircleSyncRow | undefined;
     const slug = circleRow?.slug ?? payload.slug ?? tombstone.entity_key;
     const title = circleRow?.title ?? payload.title ?? slug;
@@ -5241,7 +5247,7 @@ export class CloudSyncService {
                 c.synced_founder_handle, c.updated_at,
                 m.joined_at, m.role AS member_role,
                 fa.handle AS founder_handle
-         FROM dist_circles c
+         FROM dist_public_circles c
          JOIN dist_circle_members m ON m.circle_id = c.circle_id
          LEFT JOIN platform_actors fa ON fa.actor_id = c.creator_actor_id
          WHERE m.actor_id = ?
@@ -5759,11 +5765,15 @@ export class CloudSyncService {
     readonly actorMaxSeq: number;
   } {
     const entities = this.collectCurrentActorEntities(actorId);
+    // A cached legacy tombstone or sequence must not expose a Hub membership
+    // even if an old client had used the same slug.
+    const managedCircle = this.managedCircleLookup();
     const existingRows = this.db
       .prepare("SELECT * FROM platform_sync_entity_seq WHERE actor_id = ?")
       .all(actorId) as unknown as SyncEntitySeqRow[];
     const seqMap = new Map<string, SyncEntitySeqRow>();
     for (const row of existingRows) {
+      if (row.entity_kind === "circle" && managedCircle.get(row.entity_key, row.entity_key)) continue;
       seqMap.set(`${row.entity_kind}::${row.entity_key}`, row);
     }
 
@@ -5772,6 +5782,7 @@ export class CloudSyncService {
       .all(actorId) as unknown as SyncTombstoneRow[];
     const tombstoneMap = new Map<string, SyncTombstoneRow>();
     for (const row of existingTombstones) {
+      if (row.entity_kind === "circle" && managedCircle.get(row.entity_key, row.entity_key)) continue;
       tombstoneMap.set(`${row.entity_kind}::${row.entity_key}`, row);
     }
 
@@ -7645,7 +7656,11 @@ export class CloudSyncService {
         return { item, effectiveUpdatedAt };
       };
 
+      // Hub membership is server-authoritative. Imported legacy metadata,
+      // roles, tombstones and snapshots must not modify or expose it.
+      const managedCircle = this.managedCircleLookup();
       for (const circle of bundle.circles) {
+        if (managedCircle.get(circle.slug, circle.slug)) continue;
         const slugKey = circle.slug.toLowerCase();
         const existingTombstone = findTombstoneStmt.get(
           actorId,
@@ -8062,7 +8077,7 @@ export class CloudSyncService {
            WHERE post_id = ? AND author_actor_id = ?`,
         );
         const findCircleStmt = this.db.prepare(
-          "SELECT circle_id FROM dist_circles WHERE circle_id = ? OR LOWER(slug) = LOWER(?)",
+          "SELECT circle_id FROM dist_public_circles WHERE circle_id = ? OR LOWER(slug) = LOWER(?)",
         );
         const hasEnrichTable =
           this.db
@@ -8093,6 +8108,7 @@ export class CloudSyncService {
         );
 
         for (const bp of bundle.bookmarked_posts ?? []) {
+          if (bp.circle_id && managedCircle.get(bp.circle_id, bp.circle_id)) continue;
           incomingBookmarkedPostById.set(bp.post_id, bp);
           const createdAt = toCanonicalIso(bp.created_at);
           const updatedAt = toCanonicalIso(bp.updated_at);

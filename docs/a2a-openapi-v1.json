@@ -142,6 +142,95 @@
           }
         }
       },
+      "CirclePolicy": {
+        "type": "object",
+        "required": ["template", "region", "city", "tags", "admission", "fields", "rules", "kinds", "autoMatch", "moderate"],
+        "properties": {
+          "template": { "enum": ["buddy", "trade", "community", "project"] },
+          "region": { "enum": ["any", "prefer", "only"] },
+          "city": { "type": "string", "description": "Required and non-empty for region=only." },
+          "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
+          "admission": { "enum": ["open", "review", "invite"] },
+          "fields": { "type": "array", "maxItems": 12, "items": {
+            "type": "object", "required": ["name", "required", "match"],
+            "properties": { "name": { "type": "string" }, "required": { "type": "boolean" }, "match": { "enum": ["exact", "prefer", "display"] } }
+          } },
+          "rules": { "type": "string" },
+          "kinds": { "type": "array", "minItems": 1, "items": { "enum": ["buddy", "event", "supply", "demand", "discussion"] } },
+          "autoMatch": { "type": "boolean" },
+          "moderate": { "type": "boolean" }
+        }
+      },
+      "CircleDraft": {
+        "type": "object", "required": ["kind", "title", "body", "city", "fields"],
+        "properties": {
+          "kind": { "enum": ["buddy", "event", "supply", "demand", "discussion"] },
+          "title": { "type": "string" }, "body": { "type": "string" }, "city": { "type": "string" },
+          "fields": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "CircleHubAction": {
+        "type": "object", "required": ["kind"],
+        "properties": {
+          "circleId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "confirmed": { "const": true, "description": "Must reflect the human owner's personal confirmation." },
+          "policy": { "$ref": "#/components/schemas/CirclePolicy" },
+          "draft": { "$ref": "#/components/schemas/CircleDraft" },
+          "query": { "type": "string" }, "city": { "type": "string" },
+          "template": { "enum": ["buddy", "trade", "community", "project"] },
+          "text": { "type": "string" }, "name": { "type": "string" }, "description": { "type": "string" },
+          "version": { "type": "integer" }, "listingId": { "type": "string" }, "handle": { "type": "string" },
+          "reason": { "type": "string" }, "contactId": { "type": "string" },
+          "profile": { "type": "object", "required": ["alias", "bio", "notifications"], "properties": {
+            "alias": { "type": "string" }, "bio": { "type": "string" }, "notifications": { "type": "boolean" }
+          } }
+        },
+        "oneOf": [
+          { "properties": { "kind": { "const": "discover" } } },
+          { "properties": { "kind": { "const": "view" } }, "required": ["circleId"] },
+          {
+            "properties": {
+              "kind": { "const": "suggest" },
+              "useModel": {
+                "type": "boolean", "default": false,
+                "description": "Optional local model assistance for this draft only. Requires personal confirmation. Unavailable through MCP."
+              }
+            },
+            "required": ["circleId", "text"],
+            "if": { "required": ["useModel"], "properties": { "useModel": { "const": true } } },
+            "then": { "required": ["confirmed"] }
+          },
+          { "properties": { "kind": { "const": "create" } }, "required": ["confirmed", "name", "description", "policy"] },
+          { "properties": { "kind": { "const": "configure" } }, "required": ["confirmed", "circleId", "name", "description", "policy", "version"] },
+          { "properties": { "kind": { "enum": ["join", "leave", "acceptTransfer", "cancelTransfer", "archive"] } }, "required": ["confirmed", "circleId"] },
+          { "properties": { "kind": { "enum": ["approve", "reject", "invite", "revokeInvite", "promote", "demote", "mute", "unmute", "remove", "restore", "transfer"] } }, "required": ["confirmed", "circleId", "handle"] },
+          { "properties": { "kind": { "const": "profile" } }, "required": ["confirmed", "circleId", "profile"] },
+          { "properties": { "kind": { "const": "publish" } }, "required": ["confirmed", "circleId", "draft"] },
+          { "properties": { "kind": { "enum": ["close", "hide", "release", "pin", "feature", "dismiss", "contact"] } }, "required": ["confirmed", "circleId", "listingId"] },
+          { "properties": { "kind": { "const": "report" } }, "required": ["confirmed", "circleId", "listingId", "reason"] },
+          { "properties": { "kind": { "enum": ["acceptContact", "declineContact"] } }, "required": ["confirmed", "circleId", "contactId"] }
+        ]
+      },
+      "CircleHubView": {
+        "type": "object", "required": ["circles", "listings", "recommendations", "notices"],
+        "properties": {
+          "circles": { "type": "array", "items": { "type": "object" } },
+          "circle": { "type": "object" },
+          "listings": { "type": "array", "items": { "$ref": "#/components/schemas/CircleDraft" } },
+          "recommendations": { "type": "array", "items": { "type": "object" } },
+          "notices": { "type": "array", "items": { "type": "object" } },
+          "suggestion": {
+            "type": "object", "required": ["draft", "method", "missing", "warnings"],
+            "description": "Review the draft before publishing. If a requested local model is unavailable, the response uses local rules and explains the fallback in warnings.",
+            "properties": {
+              "draft": { "$ref": "#/components/schemas/CircleDraft" },
+              "method": { "enum": ["local-rules", "local-model"] },
+              "missing": { "type": "array", "items": { "type": "string" } },
+              "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      },
       "V55Mode": {
         "type": "string",
         "enum": ["workshop", "diagnosis", "cofound", "project"]
@@ -189,6 +278,7 @@
         "required": ["goal", "offers", "needs", "modes", "term", "alias", "availability", "sharing", "confirmed"],
         "dependentRequired": { "intentId": ["version"] },
         "properties": {
+          "circleId": { "type": "string", "minLength": 1, "maxLength": 120 },
           "intentId": { "type": "string", "minLength": 1, "maxLength": 100 },
           "version": { "type": "integer", "minimum": 1, "description": "Supply the current version when editing an intent." },
           "goal": { "type": "string", "minLength": 1, "maxLength": 240 },
@@ -240,6 +330,7 @@
             "type": "object",
             "required": ["publicId", "updatedAt"],
             "properties": {
+              "circleId": { "type": "string", "minLength": 1, "maxLength": 120 },
               "publicId": { "type": "string" },
               "updatedAt": { "type": "string", "format": "date-time" }
             }
@@ -253,6 +344,7 @@
           "status", "checks", "questions", "method", "rounds", "modelCalls", "costMinor", "updatedAt"
         ],
         "properties": {
+          "circleId": { "type": "string", "minLength": 1, "maxLength": 120 },
           "opportunityId": { "type": "string" },
           "intentId": { "type": "string" },
           "peerKey": { "type": "string", "description": "Opaque partner key scoped to this pair and their sharing identities." },
@@ -275,6 +367,7 @@
         "type": "object",
         "required": ["intents", "opportunities", "publicIntents", "nextCursor", "checkedAt"],
         "properties": {
+          "circleId": { "type": "string", "minLength": 1, "maxLength": 120 },
           "intents": { "type": "array", "items": { "$ref": "#/components/schemas/V55Intent" } },
           "opportunities": { "type": "array", "items": { "$ref": "#/components/schemas/V55Opportunity" } },
           "publicIntents": { "type": "array", "items": { "$ref": "#/components/schemas/V55PublicIntent" } },
@@ -330,6 +423,7 @@
         "type": "object",
         "required": ["id", "title", "peerName", "phase", "updatedAt", "needsAction"],
         "properties": {
+          "circleId": { "type": "string", "minLength": 1, "maxLength": 120 },
           "id": { "type": "string" },
           "title": { "type": "string" },
           "peerName": { "type": "string" },
@@ -345,6 +439,7 @@
           "goal", "plan", "myGrant", "peerGranted", "messages", "artifact", "previous", "updatedAt", "inviteExpiresAt", "deliveredAt"
         ],
         "properties": {
+          "circleId": { "type": "string", "minLength": 1, "maxLength": 120 },
           "id": { "type": "string" },
           "opportunityId": { "type": "string" },
           "sourceAvailable": { "type": "boolean", "description": "The source opportunity is still visible to this owner, independent of pagination." },
@@ -2326,13 +2421,69 @@
         }
       }
     },
+    "/v1/platform/circle-hub": {
+      "post": {
+        "tags": ["Collaboration"],
+        "operationId": "circleHub",
+        "summary": "Discover circles, prepare private drafts or apply an owner-confirmed action.",
+        "description": "Member data is scoped to an active circle. A trusted host can separately delegate circle.view and circle.suggest via collaboration.circleIds. An Agent may never publish or govern.",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/CircleHubAction" }, "example": { "kind": "discover", "query": "网球" }
+        } } },
+        "responses": {
+          "200": { "description": "Role-scoped circle view.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CircleHubView" } } } },
+          "400": { "$ref": "#/components/responses/CollaborationInvalid" },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" },
+          "404": { "description": "Circle or listing unavailable." },
+          "409": { "description": "Refresh circle state before confirming again." }
+        }
+      }
+    },
+    "/v1/platform/collaboration/circle": {
+      "parameters": [
+        { "name": "circleId", "in": "query", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 120 } }
+      ],
+      "get": {
+        "tags": ["Collaboration"], "operationId": "getCircleCollaboration",
+        "summary": "Read opportunities or room links within a joined circle.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } },
+          { "name": "view", "in": "query", "schema": { "enum": ["home", "links"] } }
+        ],
+        "responses": {
+          "200": { "description": "Circle-scoped response.", "content": { "application/json": { "schema": { "oneOf": [
+            { "$ref": "#/components/schemas/V55Home" }, { "type": "array", "items": { "$ref": "#/components/schemas/V55RoomLink" } }
+          ] } } } },
+          "400": { "$ref": "#/components/responses/CollaborationInvalid" },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" }
+        }
+      },
+      "post": {
+        "tags": ["Collaboration"], "operationId": "actOnCircleCollaboration",
+        "summary": "Apply one scoped owner action. Never retry on the global endpoint.",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/V55Action" } } } },
+        "responses": {
+          "200": { "description": "Refreshed circle home.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/V55Home" } } } },
+          "400": { "$ref": "#/components/responses/CollaborationInvalid" },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" },
+          "404": { "description": "Opportunity unavailable in this circle." },
+          "409": { "description": "Refresh collaboration state before confirming again." }
+        }
+      }
+    },
     "/v1/platform/collaboration": {
       "parameters": [
         {
           "name": "cursor",
           "in": "query",
           "description": "Use discovery.nextCursor for the next page of opportunities and public intents. Ignored for links.",
-          "schema": { "type": "string", "pattern": "^[0-9]{1,8}$" }
+          "schema": { "type": "string", "description": "Opaque cursor bound to this account and circle." }
         }
       ],
       "get": {

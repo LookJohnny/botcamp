@@ -24,6 +24,7 @@ type Pair<T> = Record<V55Side, T>;
 interface Room {
   id: string;
   opportunityId: string;
+  circleId?: string;
   owners: Pair<string>;
   profiles: Pair<{ name: string; key: string; title: string }>;
   invitation: string;
@@ -178,6 +179,7 @@ export class V55Collaboration {
     const artifact = (r.phase === "review" || r.phase === "delivered") ? history.shift() : null;
     return {
       id: r.id, side, opportunityId: r.opportunityId,
+      ...(r.circleId ? { circleId: r.circleId } : {}),
       sourceAvailable: r.phase === "invited" || this.sourceAvailable(r),
       peerName: r.profiles[side].name, peerKey: r.profiles[side].key, title: r.profiles[side].title,
       invitation: r.invitation, inviteExpiresAt: r.inviteExpiresAt, phase: r.phase, round: r.round,
@@ -188,33 +190,38 @@ export class V55Collaboration {
     };
   }
 
-  private rooms(owner: string) {
+  private rooms(owner: string, circleId?: string) {
     return this.db.prepare("SELECT state FROM v55_rooms WHERE host=? OR guest=? ORDER BY updated DESC")
       .all(owner, owner).map(raw)
+      .filter(r => circleId === undefined || r.circleId === circleId)
       .filter(r => !this.store.isBlockedEitherDirection(r.owners.host, r.owners.guest)
         && (r.phase !== "invited" || this.authorizedInvitation(r)));
   }
 
-  links(owner: string): V55RoomLink[] {
-    return this.rooms(owner).map(r => {
+  links(owner: string, circleId?: string): V55RoomLink[] {
+    if (circleId !== undefined) this.discovery.assertCircle(owner, circleId);
+    return this.rooms(owner, circleId).map(r => {
       const side = owner === r.owners.host ? "host" : "guest";
       const needsAction = (r.phase === "invited" && side === "guest") ||
         (r.phase === "proposal" && !r.grants[side]) ||
         (r.phase === "review" && !r.approved.includes(side));
-      return {id:r.id, phase:r.phase, title:r.profiles[side].title, peerName:r.profiles[side].name,
+      return {id:r.id, ...(r.circleId ? { circleId: r.circleId } : {}),
+        phase:r.phase, title:r.profiles[side].title, peerName:r.profiles[side].name,
         updatedAt:r.updatedAt, needsAction};
     });
   }
 
-  home(owner: string, cursor?: string): V55Home {
-    const discovery = this.discovery.list(owner, cursor ? { cursor } : {});
-    const projects = this.rooms(owner).map(r => this.view(r,owner));
+  home(owner: string, cursor?: string, circleId?: string): V55Home {
+    const discovery = this.discovery.list(owner, { circleId: circleId ?? null, ...(cursor ? { cursor } : {}) });
+    // An accepted room retains its own two-party grant even after leaving a circle.
+    const projects = this.rooms(owner, circleId).map(r => this.view(r,owner));
     return { discovery, projects, devices: this.store.v55Execution.listDevices(owner),
       bots: this.store.v55Execution.listBots(owner) };
   }
 
-  private invite(owner: string, id: string, invitation: string) {
+  private invite(owner: string, id: string, invitation: string, circleId?: string) {
     const pair = this.discovery.resolve(owner, id, "invitation");
+    if (circleId !== undefined && pair.opportunity.circleId !== circleId) denied();
     if (pair.peerOwnerId === owner || this.store.isBlockedEitherDirection(owner, pair.peerOwnerId)) denied();
     if (pair.opportunity.status !== "verified") conflict("请先完成双方核对。");
     const old = this.db.prepare("SELECT state FROM v55_rooms WHERE source=?").get(id);
@@ -235,6 +242,7 @@ export class V55Collaboration {
     if (typeof deadline !== "number" || deadline <= current) conflict("合作意向已失效。");
     const r: Room = {
       id: randomUUID(), owners: { host:owner, guest:pair.peerOwnerId }, opportunityId:id,
+      ...(pair.opportunity.circleId ? { circleId: pair.opportunity.circleId } : {}),
       profiles: { host:profile(pair.opportunity), guest:profile(pair.peerOpportunity) },
       invitation, phase:"invited", round:0, goal:"", plan:"", grants:{}, approved:[], jobs:{},
       inviteExpiresAt:new Date(Math.min(current + 7 * day, deadline)).toISOString(),
@@ -243,22 +251,25 @@ export class V55Collaboration {
     this.save(r);
   }
 
-  act(owner: string, data: Record<string, unknown>): void {
+  act(owner: string, data: Record<string, unknown>, circleId?: string): void {
+    if (circleId !== undefined) this.discovery.assertCircle(owner, circleId);
+    if (data["circleId"] !== undefined && data["circleId"] !== circleId) invalid("请求与当前圈子不一致。");
     const kind = data["kind"];
-    if (kind === "save") { this.discovery.save(owner, data["intent"]); return; }
-    if (kind === "remove") { this.discovery.remove(owner, field(data["intentId"])); return; }
+    if (kind === "save") { this.discovery.save(owner, data["intent"], circleId); return; }
+    if (kind === "remove") { this.discovery.remove(owner, field(data["intentId"]), circleId); return; }
     if (kind === "feedback") {
       const f = data["feedback"];
       if (f !== "direction" && f !== "busy" && f !== "block" && f !== "check") invalid("未知的反馈选项。");
-      this.discovery.feedback(owner, field(data["opportunityId"]), f);
+      this.discovery.feedback(owner, field(data["opportunityId"]), f, circleId);
       return;
     }
     this.store.runAtomicTransaction(() => {
-      if (kind === "invite") return this.invite(owner, field(data["opportunityId"]), field(data["text"], 2000));
+      if (kind === "invite") return this.invite(owner, field(data["opportunityId"]), field(data["text"], 2000), circleId);
       const row = this.db.prepare("SELECT state FROM v55_rooms WHERE id=? AND (host=? OR guest=?)")
         .get(field(data["projectId"]), owner, owner);
       if (!row) denied();
       const r = raw(row);
+      if (circleId !== undefined && r.circleId !== circleId) denied();
       const side: V55Side = r.owners.host === owner ? "host" : "guest";
       if (kind !== "stop" && this.store.isBlockedEitherDirection(r.owners.host, r.owners.guest)) denied();
       if (kind === "withdraw" || kind === "decline") {

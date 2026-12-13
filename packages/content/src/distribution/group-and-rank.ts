@@ -8,6 +8,7 @@ import type {
   DiscoveryRerankOutput,
   DiscoveryScoreInput,
   GroupDedupInput,
+  KnownCircleSignature,
   ModalityFreshnessInput,
   PairablePostInput,
   RankedDiscoveryCandidate,
@@ -69,7 +70,8 @@ export function resolveModalitySemanticGroupId(input: GroupDedupInput): string {
     );
 
   for (const neighbor of candidates) {
-    if (neighbor.content_modality !== input.content_modality) {
+    if (neighbor.primary_circle_id !== input.primary_circle_id ||
+        neighbor.content_modality !== input.content_modality) {
       continue;
     }
 
@@ -81,19 +83,10 @@ export function resolveModalitySemanticGroupId(input: GroupDedupInput): string {
         break;
       }
       case "supply":
-      case "demand": {
-        if (
-          neighbor.author_actor_id === input.author_actor_id &&
-          neighbor.cosine >= 0.84
-        ) {
-          return neighbor.semantic_group_id;
-        }
-        break;
-      }
+      case "demand":
       case "event": {
         if (
           neighbor.author_actor_id === input.author_actor_id &&
-          neighbor.primary_circle_id === input.primary_circle_id &&
           neighbor.cosine >= 0.84
         ) {
           return neighbor.semantic_group_id;
@@ -648,6 +641,29 @@ function hasDealbreakerCollision(
   return false;
 }
 
+// Legacy public posts have free text only. Require an explicit, shared
+// leisure activity on both sides before considering two seeker posts.
+function buddyActivity(a: PairablePostInput, b: PairablePostInput): string | null {
+  if (a.content_modality !== "demand" || b.content_modality !== "demand") return null;
+  const texts = [a, b].map(p => (p.title + " " + p.body).normalize("NFKC")
+    .replace(/(?:星期|礼拜)/g, "周").replace(/周天/g, "周日")
+    .replace(/周末/g, "周六周日").replace(/早上/g, "上午").replace(/夜间/g, "晚上"));
+  if (!texts.every(text => /(?:找|寻|求|约)[^。！？,，]{0,10}搭子/.test(text) &&
+      !/(?:不|别|无需|谢绝)(?:再|想)?(?:找|寻|求|约)|求购|采购|求租/.test(text))) return null;
+  const [left, right] = texts;
+  if (!left || !right) return null;
+  const activity = [
+    "网球", "乒乓球", "羽毛球", "篮球", "足球", "排球", "跑步", "骑行", "游泳", "徒步", "爬山", "健身", "桌游", "滑雪", "露营",
+  ].find(name => left.includes(name) && right.includes(name));
+  if (!activity) return null;
+  for (const pattern of [/周[一二三四五六日]/g, /上午|下午|晚上/g, /单打|双打/g, /(?<!\d)[1-6]\.[05](?!\d)/g]) {
+    const lhs = left.match(pattern);
+    const rhs = right.match(pattern);
+    if (lhs && rhs && !lhs.some(v => rhs.includes(v))) return null;
+  }
+  return activity;
+}
+
 function evaluateGeoFit(
   postA: PairablePostInput,
   postB: PairablePostInput,
@@ -698,7 +714,7 @@ function evaluateGeoFit(
 }
 
 /**
- * Evaluates intra-Circle complementary pairing (`Supply <-> Demand` or `Event <-> Buddy Demand`).
+ * Evaluates intra-circle supply, event and mutual activity matches.
  * Returns `null` if incompatible, same-author, cross-circle, expired, budget-disjoint,
  * geo-city-mismatched, dealbreaker-conflicted, or below the `0.62` pairing threshold.
  */
@@ -706,6 +722,7 @@ export function evaluateCirclePostPairing(
   postA: PairablePostInput,
   postB: PairablePostInput,
   nowMs: number,
+  circle?: Pick<KnownCircleSignature, "title" | "domain_tags" | "geo_city">,
 ): CirclePairEvaluation | null {
   if (
     postA.post_id === postB.post_id ||
@@ -722,15 +739,24 @@ export function evaluateCirclePostPairing(
     return null;
   }
 
+  const activity = buddyActivity(postA, postB);
   const pairKind = areModalitiesComplementary(
     postA.content_modality,
     postB.content_modality,
   );
-  if (!pairKind) {
+  if (!pairKind && !activity) return null;
+  if (circle?.geo_city && [postA, postB].some(p => p.geo_city && p.geo_city !== circle.geo_city)) {
     return null;
   }
 
-  const geo = evaluateGeoFit(postA, postB);
+  // An exporter and a buyer can be based in different cities. Only bypass
+  // distance for trade, never for a local circle or an in-person activity.
+  const trade = /外贸|跨境|进出口|国际贸易/;
+  const remote = !circle?.geo_city && pairKind === "supply_demand" && (
+    (circle && trade.test([circle.title, ...circle.domain_tags].join(" "))) ||
+    [postA, postB].every(p => trade.test(p.title + " " + p.body))
+  );
+  const geo = remote ? { compatible: true, score: 0.78, highlight: null } : evaluateGeoFit(postA, postB);
   if (!geo.compatible) {
     return null;
   }
@@ -818,6 +844,7 @@ export function evaluateCirclePostPairing(
   }
 
   const highlights: string[] = [];
+  if (activity) highlights.push(`双方都在寻找${activity}搭子`);
   if (geo.highlight) {
     highlights.push(geo.highlight);
   }
@@ -837,7 +864,7 @@ export function evaluateCirclePostPairing(
   }
 
   const prefix =
-    pairKind === "event_buddy" ? "同城组局与约伴高度契合" : "圈内供需高度互补";
+    activity ? "圈内约伴" : pairKind === "event_buddy" ? "同城组局与约伴高度契合" : "圈内供需高度互补";
   const reasonZh = `${prefix}：${highlights.slice(0, 3).join("，")}。`;
 
   return Object.freeze({

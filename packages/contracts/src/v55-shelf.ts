@@ -4,6 +4,7 @@ import type { V55Project } from "./v55.js";
 /** Local inputs deliberately have no publish flag, recipient or execution permissions. */
 export interface LocalGoal {
   id: string;
+  circleId?: string;
   original: string;
   goal: string;
   offers: string;
@@ -52,7 +53,7 @@ export function emptyShelf(): PrivateShelf {
 
 export type ShelfChange =
   | { kind: "goal"; goal: LocalGoal; replaceId?: string }
-  | { kind: "deleteGoal"; id: string }
+  | { kind: "deleteGoal"; id: string; circleId?: string }
   | { kind: "bookmark"; id: string }
   | { kind: "enable"; value: boolean }
   | { kind: "note"; peerKey: string; alias: string; reason: string; restore: boolean }
@@ -66,10 +67,16 @@ export function changeShelf(s: PrivateShelf, action: ShelfChange, now = Date.now
     peerKey, alias, reason: "", muted: false, since, seen: [], projects: [],
   });
   switch (action.kind) {
-    case "goal":
-      return { ...s, goals: [action.goal, ...s.goals.filter((g) => g.id !== action.goal.id && g.id !== action.replaceId)] };
+    case "goal": {
+      const { circleId, id } = action.goal;
+      if (circleId !== undefined && (typeof circleId !== "string" || !circleId.trim() || circleId.length > 120)) {
+        throw new Error("圈子标识无效。");
+      }
+      return { ...s, goals: [action.goal, ...s.goals.filter(g =>
+        g.circleId !== circleId || (g.id !== id && g.id !== action.replaceId))] };
+    }
     case "deleteGoal":
-      return { ...s, goals: s.goals.filter((g) => g.id !== action.id) };
+      return { ...s, goals: s.goals.filter(g => g.id !== action.id || g.circleId !== action.circleId) };
     case "bookmark":
       return { ...s, bookmarks: s.bookmarks.includes(action.id)
         ? s.bookmarks.filter((id) => id !== action.id) : [...s.bookmarks, action.id] };

@@ -205,7 +205,7 @@ const DEMAND_SOFT_NEED_REGEX =
   /(?<!不)需要(?!注意|穿|带|提前|核对|确认|拍照|准备|预约|留意|防滑|警惕|小心|区分|了解)/g;
 
 const SUPPLY_STRONG_REGEX =
-  /(个人转租|房东直租|直租|无中介费|转手|闲置出|可接单|可提供|本人提供|团队提供|我们提供|对外提供|(?<!(?:需要|希望|要求|必须|能否|可否))提供[^\n。！？]{0,24}(?:服务|方案|开发|设计|拍摄|咨询|辅导|租住|房源|样机|POC|合作|产品|设备|场地|技术|打样|代工|包装|产能|供应链)|出票|急转|转租|整租出租|主卧出租|次卧出租|原价出|低价出|转让|可承接|开源发布|开放合作)/gi;
+  /(个人转租|房东直租|直租|无中介费|转手|闲置出|可接单|可提供|(?<!求|找|需|不|无)供应(?!商|链|量|端|方|不足|紧张)|本人提供|团队提供|我们提供|对外提供|(?<!(?:需要|希望|要求|必须|能否|可否))提供[^\n。！？]{0,24}(?:服务|方案|开发|设计|拍摄|咨询|辅导|租住|房源|样机|POC|合作|产品|设备|场地|技术|打样|代工|包装|产能|供应链)|出票|急转|转租|整租出租|主卧出租|次卧出租|原价出|低价出|转让|可承接|开源发布|开放合作)/gi;
 
 const SUPPLY_TITLE_PROVIDE_REGEX = /(?<!(?:需要|希望|要求|必须|能否|可否))提供/g;
 
@@ -391,6 +391,9 @@ const DOMAIN_KEYWORD_LEXICON: readonly string[] = Object.freeze([
   "避坑",
   "组局",
   "搭子",
+  "网球",
+  "羽毛球",
+  "乒乓球",
   "露营",
   "夜跑",
   "独立咖啡",
@@ -599,12 +602,13 @@ function computeCircleAffinities(
 
   matches.sort((a, b) => b.score - a.score || a.circle_id.localeCompare(b.circle_id));
 
-  const primaryCircleId =
-    explicitCircleId && explicitCircleId.trim().length > 0
-      ? explicitCircleId.trim()
-      : matches[0] && matches[0].score >= 0.35
-        ? matches[0].circle_id
-        : null;
+  // Keep ambiguous or location-incompatible suggestions available to the
+  // composer. Neither alphabetic ID order nor a guessed city grants ownership.
+  const first = matches[0];
+  const city = first && knownCircles.find(c => c.circle_id === first.circle_id)?.geo_city;
+  const inferred = first && first.score >= 0.35 && first.score !== matches[1]?.score &&
+    (!city || city === geoCity) ? first.circle_id : null;
+  const primaryCircleId = explicitCircleId?.trim() || inferred;
 
   return {
     affinities: Object.freeze(matches),

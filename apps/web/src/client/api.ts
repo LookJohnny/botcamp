@@ -1,3 +1,4 @@
+import { collaborationEndpoint, type CircleHubAction, type CircleHubView } from "@botcamp/contracts";
 import type { RegistrationMode, RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
   A2AAgentCard,
@@ -413,19 +414,24 @@ export const regionApi = {
 };
 
 export const v55Api = {
-  links(): Promise<V55RoomLink[]> {
-    return apiRequest("/v1/platform/collaboration?view=links");
+  links(circleId?: string): Promise<V55RoomLink[]> {
+    return apiRequest(collaborationEndpoint({ circleId, links: true }));
   },
-  home(cursor?: string): Promise<V55Home> {
-    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-    return apiRequest(`/v1/platform/collaboration${query}`);
+  home(cursor?: string, circleId?: string): Promise<V55Home> {
+    return apiRequest(collaborationEndpoint({ cursor, circleId }));
   },
-  act(action: V55Action): Promise<V55Home> {
-    return apiRequest("/v1/platform/collaboration", { method: "POST", body: action });
+  act(action: V55Action, circleId?: string): Promise<V55Home> {
+    const intent = action.kind === "save" ? action.intent : undefined;
+    const scope = circleId ?? intent?.circleId ?? (intent?.sharing.audience === "circle" ? intent.sharing.target : undefined);
+    return apiRequest(collaborationEndpoint({ circleId: scope }), { method: "POST", body: action });
   },
 };
 
 export const platformApi = {
+  circleHub(action: CircleHubAction): Promise<CircleHubView> {
+    return apiRequest("/v1/platform/circle-hub", { method: "POST", body: action });
+  },
+
   // ─── Auth & Multi-Account ────────────────────────────────────────────────
   listAccounts(): Promise<{
     readonly humans: readonly SwitchableAccount[];

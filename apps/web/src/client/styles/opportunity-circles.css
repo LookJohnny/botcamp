@@ -1,0 +1,38 @@
+.v55-home .v55-circles-link {
+  background: var(--v-wash);
+  color: var(--v-accent);
+  border-color: color-mix(in srgb, var(--v-line), var(--v-accent) 28%);
+}
+.v55-circle-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 0 0 18px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--v-line);
+}
+.v55-circle-bar label {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 12px;
+  flex: 1 1 220px;
+  color: var(--v-muted);
+  font-size: 14px;
+}
+.v55-circle-bar label span { flex: none; }
+.v55-home .v55-circle-bar select {
+  max-width: 360px;
+  margin: 0;
+  padding-block: 7px;
+  color: var(--v-ink);
+  text-overflow: ellipsis;
+}
+@container opportunities (max-width: 525px) {
+  .v55-circle-bar { gap: 4px 8px; margin-bottom: 12px; padding-bottom: 6px; }
+  .v55-circle-bar label { flex-basis: 100%; }
+  .v55-circle-bar select { flex: 1; }
+  .v55-home .v55-toolbar > .v55-row { gap: 3px; }
+  .v55-home .v55-toolbar .v55-circles-link { padding-inline: 8px; }
+}

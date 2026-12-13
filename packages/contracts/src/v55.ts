@@ -21,6 +21,7 @@ export interface V55Artifact {
 }
 export interface V55Project {
   id: string;
+  circleId?: string;
   opportunityId: string;
   /** Current access to the source opportunity, independent of discovery pagination. */
   sourceAvailable?: boolean;
@@ -59,6 +60,6 @@ export type V55Action =
   | { kind: "stop"; projectId: string; round: number }
   | { kind: "approve" | "revise"; projectId: string; round: number; hash: string };
 
-export type V55RoomLink = Pick<V55Project, "id" | "phase" | "updatedAt" | "title" | "peerName"> & {
+export type V55RoomLink = Pick<V55Project, "id" | "circleId" | "phase" | "updatedAt" | "title" | "peerName"> & {
   needsAction: boolean;
 };

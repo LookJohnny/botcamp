@@ -81,6 +81,7 @@ export interface PostDistributionMeta {
 }
 
 export interface CircleSummaryView {
+  readonly managed?: boolean;
   readonly circle_id: string;
   readonly slug: string;
   readonly title: string;

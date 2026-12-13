@@ -16,6 +16,7 @@ import {
   type OarRuntime,
 } from "@botcamp/oar-host";
 import {
+  BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS,
   LocalReverseMcpBridge,
   REVERSE_MCP_TOOL_NAMES,
   ReverseMcpClient,
@@ -2422,7 +2423,7 @@ export class LocalBotJobWorker {
       }
       if (reverseMcpBridgeInfo !== null) {
         promptBlocks.push(
-          `[BotCamp 受控 Reverse MCP 本地回环桥接]\n- MCP JSON-RPC / HTTP 端点：${reverseMcpBridgeInfo.mcpUrl}\n- 本地鉴权请求头：x-botcamp-bridge-secret（从当前进程环境变量 BOTCAMP_REVERSE_MCP_LOCAL_AUTH 读取，严禁打印或外传）\n- 白名单工具：${REVERSE_MCP_TOOL_NAMES.join(", ")}`,
+          `[BotCamp 受控 Reverse MCP 本地回环桥接]\n- MCP JSON-RPC / HTTP 端点：${reverseMcpBridgeInfo.mcpUrl}\n- 本地鉴权请求头：x-botcamp-bridge-secret（从当前进程环境变量 BOTCAMP_REVERSE_MCP_LOCAL_AUTH 读取，严禁打印或外传）\n- 白名单工具：${BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS.map(tool => tool.name).join(", ")}`,
         );
       }
       const effectivePrompt = promptBlocks.join("\n\n");

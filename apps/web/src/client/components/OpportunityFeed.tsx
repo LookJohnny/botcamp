@@ -69,7 +69,7 @@ export function OpportunityFeed({ data, shelf, busy, edit, openProject, note, in
   selected: string; select: (id: string) => void; write: UpdateLocal;
   paginate: (forward: boolean) => void; canGoBack: boolean; openGoals: () => void;
 }) {
-  const { opportunities, publicIntents, intents, nextCursor, checkedAt } = data.discovery;
+  const { circleId, opportunities, publicIntents, intents, nextCursor, checkedAt } = data.discovery;
   const [more, setMore] = useState(false);
   const [savedOnly, setSavedOnly] = useState(false);
   const pinned = (id: string) => shelf.bookmarks.includes(id);
@@ -81,7 +81,7 @@ export function OpportunityFeed({ data, shelf, busy, edit, openProject, note, in
   const linked = data.projects.find((p) => p.opportunityId === op?.opportunityId);
   const reminder = findReminder(shelf, opportunities.filter((o) =>
     !data.projects.some((p) => p.opportunityId === o.opportunityId)));
-  const draft = shelf.goals.find((g) => !intents.some((i) => g.id === i.intentId));
+  const draft = shelf.goals.find((g) => g.circleId === circleId && !intents.some((i) => g.id === i.intentId));
   const dismiss = () => {
     if (reminder) void write({ kind: "seen", peerKey: reminder.note.peerKey, opportunityId: reminder.opportunity.opportunityId });
   };
@@ -90,7 +90,7 @@ export function OpportunityFeed({ data, shelf, busy, edit, openProject, note, in
     onClick={() => void write({ kind: "bookmark", id })}><Bookmark fill={pinned(id) ? "currentColor" : "none"} /></button>;
   return <>
     <div className="v55-between v55-heading">
-      <h1>今天可以一起做什么？</h1>
+      <h1>{circleId ? "圈内合作机会" : "今天可以一起做什么？"}</h1>
       <div className="v55-row">
         <button aria-pressed={savedOnly} onClick={() => setSavedOnly(!savedOnly)}><Bookmark /> 我的收藏</button>
         <button onClick={openGoals}>我的目标{intents.length ? " · " + String(intents.length) : ""}</button>
@@ -160,7 +160,8 @@ export function OpportunityFeed({ data, shelf, busy, edit, openProject, note, in
         {alternatives.length > 2 && <button className="v55-link" onClick={() => setMore(!more)}>{more ? "收起" : "更多可能"}</button>}
       </>}
     </>}
-    <div className="v55-between v55-section"><h3>{savedOnly ? "本页收藏的公开提议" : "公开合作提议"}</h3>
+    <div className="v55-between v55-section"><h3>{circleId ? (savedOnly ? "本页收藏的圈内提议" : "圈内可见的提议")
+      : (savedOnly ? "本页收藏的公开提议" : "公开合作提议")}</h3>
       {savedOnly && <button className="v55-link" onClick={() => setSavedOnly(false)}>查看全部</button>}</div>
     {publicOffers.length ? publicOffers.map((item) => <article className="v55-panel" key={item.publicId}>
       <div className="v55-between"><small>{item.displayName || item.alias} · {terms[item.term]} · {item.modes.map((k) => modes[k]).join("、")}</small>
@@ -173,7 +174,8 @@ export function OpportunityFeed({ data, shelf, busy, edit, openProject, note, in
         <small>{item.availability || "时间待定"} · 尚未核对</small>
         <button onClick={() => edit({ ...draftGoal(), modes: [...item.modes], term: item.term })}>按这个方向起草 <ArrowRight /></button>
       </div>
-    </article>) : <p className="v55-empty">{savedOnly ? "本页没有仍可查看的收藏。" : "暂时没有可浏览的公开提议。"}</p>}
+    </article>) : <p className="v55-empty">{savedOnly ? "本页没有仍可查看的收藏。"
+      : circleId ? "这个圈子还没有可浏览的合作提议。" : "暂时没有可浏览的公开提议。"}</p>}
     {(canGoBack || nextCursor) && <div className="v55-between">
       <button disabled={!canGoBack || busy} onClick={() => paginate(false)}>上一页</button>
       <button disabled={!nextCursor || busy} onClick={() => paginate(true)}>更多可能 <ChevronRight /></button>

@@ -1,3 +1,4 @@
+import { CircleHub } from "./circle-hub.js";
 import { RegionalAdmission, type RegistrationProof } from "./registration-admission.js";
 import { assertRegionLock, type RelayConfig } from "./a2a/region-relay.js";
 import {
@@ -27,6 +28,7 @@ import {
   isOarRuntimeFamily,
   type OarRuntimeFamily,
   type V55Provider,
+  type CircleHubView,
   type CircleBadgeView,
   type CircleMemberRole,
   type CircleMineralTone,
@@ -5400,6 +5402,7 @@ export class PlatformStore {
   readonly capabilities: ConnectorCapabilityRegistry;
   readonly governance: GovernanceAndSharingService;
   readonly billing: BillingAndEntitlementsSandbox;
+  private readonly circles: CircleHub;
   readonly distribution: DistributionService;
   readonly cloudSync: CloudSyncService;
   readonly a2a: A2AKernelService;
@@ -5614,6 +5617,7 @@ export class PlatformStore {
           this.syncPostFtsIndexesForCircle(circleId),
       },
     });
+    this.circles = new CircleHub(this.db);
     this.cloudSync = new CloudSyncService({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
@@ -16311,7 +16315,7 @@ export class PlatformStore {
         circleTokenArgs.push(pat, pat, pat, pat, pat, pat);
       }
       const circleWhereSql = `
-        FROM dist_circles
+        FROM dist_public_circles AS dist_circles
         WHERE ${circleTokenPredicates.join(" AND ")}
       `;
       circlesCount = (
@@ -16769,6 +16773,7 @@ export class PlatformStore {
 
   private sampleRecentAccessibleFeedTags(
     viewerActorId: string,
+    circleId?: string,
   ): readonly string[] {
     const tagRows = this.prepareStmt(
       `SELECT p.tags_json
@@ -16795,9 +16800,10 @@ export class PlatformStore {
            ORDER BY ma.rowid DESC LIMIT 1
          ), '') != 'admin_remove'
          AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
+         AND (? IS NULL OR e.primary_circle_id = ?)
        ORDER BY p.created_at DESC, p.post_id DESC
        LIMIT 200`,
-    ).all(viewerActorId, viewerActorId, viewerActorId) as { readonly tags_json: string }[];
+    ).all(viewerActorId, viewerActorId, viewerActorId, circleId ?? null, circleId ?? null) as { readonly tags_json: string }[];
     return this.computeAvailableTagsFromRows(tagRows);
   }
 
@@ -17020,8 +17026,13 @@ export class PlatformStore {
     const limit = Math.min(Math.max(params.limit ?? 50, 1), 150);
     const CANDIDATE_WINDOW_LIMIT = 400;
 
+    const resolvedCircleFilter = params.circleId?.trim()
+      ? this.distribution.resolveCircleRow(params.circleId)
+      : null;
+    const sampleTags = () => params.circleId?.trim() && !resolvedCircleFilter
+      ? [] : this.sampleRecentAccessibleFeedTags(params.viewerActorId, resolvedCircleFilter?.circle_id);
     const notifications = this.distribution.buildMilestoneNotices(
-      params.viewerActorId,
+      params.viewerActorId, params.circleId,
     );
 
     const authorFilterActor = params.authorHandle
@@ -17032,9 +17043,7 @@ export class PlatformStore {
         tab,
         tag: normalizedTag,
         category: params.category ?? null,
-        available_tags: this.sampleRecentAccessibleFeedTags(
-          params.viewerActorId,
-        ),
+        available_tags: sampleTags(),
         items: Object.freeze([]),
         has_more: false,
         next_cursor: null,
@@ -17042,10 +17051,6 @@ export class PlatformStore {
       });
     }
 
-    const resolvedCircleFilter =
-      params.circleId && params.circleId.trim().length > 0
-        ? this.distribution.resolveCircleRow(params.circleId)
-        : null;
     if (
       params.circleId &&
       params.circleId.trim().length > 0 &&
@@ -17055,9 +17060,7 @@ export class PlatformStore {
         tab,
         tag: normalizedTag,
         category: params.category ?? null,
-        available_tags: this.sampleRecentAccessibleFeedTags(
-          params.viewerActorId,
-        ),
+        available_tags: sampleTags(),
         items: Object.freeze([]),
         has_more: false,
         next_cursor: null,
@@ -17196,9 +17199,7 @@ export class PlatformStore {
           tab,
           tag: normalizedTag,
           category: params.category ?? null,
-          available_tags: this.sampleRecentAccessibleFeedTags(
-            params.viewerActorId,
-          ),
+          available_tags: sampleTags(),
           items: Object.freeze(pageItems),
           has_more: hasMore,
           next_cursor: nextCursor,
@@ -17270,9 +17271,7 @@ export class PlatformStore {
           tab,
           tag: normalizedTag,
           category: params.category ?? null,
-          available_tags: this.sampleRecentAccessibleFeedTags(
-            params.viewerActorId,
-          ),
+          available_tags: sampleTags(),
           items: Object.freeze(pageItems),
           has_more: hasMore,
           next_cursor: nextCursor,
@@ -17311,9 +17310,7 @@ export class PlatformStore {
             tab,
             tag: normalizedTag,
             category: params.category ?? null,
-            available_tags: this.sampleRecentAccessibleFeedTags(
-              params.viewerActorId,
-            ),
+            available_tags: sampleTags(),
             items: Object.freeze([]),
             has_more: false,
             next_cursor: null,
@@ -17564,7 +17561,7 @@ export class PlatformStore {
       Boolean(decodedKeysetCursor);
 
     const availableTags = hasAnyFilter
-      ? this.sampleRecentAccessibleFeedTags(params.viewerActorId)
+      ? sampleTags()
       : this.computeAvailableTagsFromRows(candidateRows);
 
     let orderedPostIds: string[];
@@ -17583,6 +17580,7 @@ export class PlatformStore {
       if (useFullDiscoveryRanking) {
         const ranked = this.distribution.rankDiscoveryCandidates({
           viewerActorId: params.viewerActorId,
+          ...(resolvedCircleFilter ? { circleId: resolvedCircleFilter.circle_id } : {}),
           candidatePostIds: candidateRows.map((r) => r.post_id),
           limit,
           ...(params.action ? { action: params.action } : {}),
@@ -37707,6 +37705,14 @@ export class PlatformStore {
   }): { readonly ok: true; readonly score: number } {
     this.requireActorRowById(params.viewerActorId);
     return this.distribution.recordPostFeedback(params);
+  }
+
+  circleHubRequest(actorId: string, input: unknown): Promise<CircleHubView> {
+    return this.circles.request(actorId, input);
+  }
+
+  circleHub(actorId: string, input: unknown): CircleHubView {
+    return this.circles.execute(actorId, input);
   }
 
   listCircles(params: {

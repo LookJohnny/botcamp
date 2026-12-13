@@ -2,9 +2,11 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
-import { collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction } from "@botcamp/contracts";
+import { collaborationEndpoint, collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction } from "@botcamp/contracts";
 import type {
   A2ADirectorySearchParams,
+  CircleHubAction,
+  CircleHubView,
   CollaborationMcpScope,
   ReverseMcpToolCallInput,
   ReverseMcpToolCallResult,
@@ -151,7 +153,7 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
       name: "collaboration.status",
       description: "Read permitted opportunity summaries, project phases and pending human decisions.",
       inputSchema: Object.freeze({
-        type: "object", properties: { cursor: { type: "string" } }, additionalProperties: false,
+        type: "object", properties: { cursor: { type: "string" }, circleId: { type: "string" } }, additionalProperties: false,
       }),
     }),
     Object.freeze({
@@ -163,6 +165,14 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
       }),
     }),
   ]);
+
+const circleTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
+  { name: "circle.view", description: "Read active listings and match reasons in one explicitly delegated circle.",
+    inputSchema: { type: "object", required: ["circleId"], additionalProperties: false, properties: { circleId: { type: "string" } } } },
+  { name: "circle.suggest", description: "Prepare a private listing draft for the owner to review. Never publishes or sends.",
+    inputSchema: { type: "object", required: ["circleId", "text"], additionalProperties: false,
+      properties: { circleId: { type: "string" }, text: { type: "string", minLength: 1 } } } },
+]);
 
 const regionalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   { name: "region.status", description: "Read phase and approval status of a delegated regional project.",
@@ -178,6 +188,7 @@ export const BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS_BY_SCOPE = Object.freeze({
   task: taskTools,
   collaboration: collaborationTools,
   regional: regionalTools,
+  circle: circleTools,
 });
 // The V54 SDK exports the six task tools. Collaboration requires a separate delegation.
 export const BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS = BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS_BY_SCOPE.task;
@@ -233,14 +244,15 @@ const humanOnly = () => new ReverseMcpError(
 );
 
 function disallowedTool(name: unknown) {
-  if (typeof name === "string" && (name.startsWith("collaboration.") || name.startsWith("region.") ||
+  if (typeof name === "string" && (name.startsWith("collaboration.") || name.startsWith("region.") || name.startsWith("circle.") ||
       ["grant", "accept", "approve", "sharing"].includes(name))) return humanOnly();
   return new ReverseMcpError("Unknown or disallowed Reverse MCP tool.", 400, "VALIDATION_FAILED");
 }
 
 function checkCollaborationArguments({ tool_name, arguments: args }: ReverseMcpToolCallInput) {
   const allowed = tool_name === "region.search" ? [] : tool_name === "region.status" ? ["projectId"]
-    : tool_name === "region.suggest" || tool_name === "collaboration.propose" ? ["projectId", "text"] : ["cursor"];
+    : tool_name === "circle.view" ? ["circleId"] : tool_name === "circle.suggest" ? ["circleId", "text"]
+    : tool_name === "region.suggest" || tool_name === "collaboration.propose" ? ["projectId", "text"] : ["cursor", "circleId"];
   if (Object.keys(args).some(key => !allowed.includes(key))) throw humanOnly();
 }
 
@@ -454,7 +466,7 @@ export class ReverseMcpClient {
     if (!isReverseMcpToolName(input.tool_name)) {
       throw disallowedTool(input.tool_name);
     }
-    if (input.tool_name.startsWith("collaboration.") || input.tool_name.startsWith("region.")) {
+    if (input.tool_name.startsWith("collaboration.") || input.tool_name.startsWith("region.") || input.tool_name.startsWith("circle.")) {
       checkCollaborationArguments(input);
       if (!this.#localBridgeSecret || this.#reverseMcpToken) {
         throw new ReverseMcpError("A task grant does not delegate collaboration.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
@@ -741,22 +753,23 @@ class CollaborationTools {
         projectIds: [...scope.regional.projectIds], allowSuggest: scope.regional.allowSuggest === true,
         ...(scope.regional.search ? {search: {...scope.regional.search}} : {}),
       }} : {}),
+      circleIds: Array.isArray(scope.circleIds) ? [...scope.circleIds] : [],
       readOpportunities: scope.readOpportunities === true,
       allowPropose: scope.allowPropose === true && scope.projectIds.length > 0,
     };
-    this.#endpoint = options.apiUrl.trim().replace(/\/+$/, "") + "/v1/platform/collaboration";
+    this.#endpoint = options.apiUrl.trim().replace(/\/+$/, "");
     this.#token = token;
     this.#fetch = options.fetchImpl ?? globalThis.fetch;
     this.#timeout = options.timeoutMs ?? DEFAULT_BRIDGE_TIMEOUT_MS;
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(query: string, message?: Extract<V55Action, { kind: "message" }> | RegionAction, regional = false) {
+  async #request(path: string, message?: Extract<V55Action, { kind: "message" }> | RegionAction |
+    Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
     try {
-      const endpoint = regional ? this.#endpoint.replace(/collaboration$/, "region") : this.#endpoint;
-      response = await this.#fetch(endpoint + query, {
+      response = await this.#fetch(this.#endpoint + path, {
         method: message ? "POST" : "GET",
         redirect: "error", signal: AbortSignal.timeout(this.#timeout),
         headers: { authorization: `Bearer ${this.#token}`, "content-type": "application/json" },
@@ -777,14 +790,47 @@ class CollaborationTools {
   }
 
   async listTools() {
-    await this.#request("?view=links");
+    await this.#request(collaborationEndpoint({links:true}));
     const tools = collaborationTools.filter(tool =>
       tool.name === "collaboration.status" || this.#scope.allowPropose);
+    if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const regional = this.#scope.regional;
     if (!regional) return tools;
-    await this.#request("", undefined, true);
+    await this.#request("/v1/platform/region");
     return tools.concat(regionalTools.filter(tool => tool.name === "region.search" ? !!regional.search
       : regional.projectIds.length > 0 && (tool.name === "region.status" || regional.allowSuggest)));
+  }
+
+  #delegatedCircle(value: unknown): string {
+    if (typeof value !== "string" || !value.trim() || !this.#scope.circleIds?.includes(value)) {
+      throw new ReverseMcpError("Circle is outside the delegation.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+    }
+    return value;
+  }
+
+  async #circle(input: ReverseMcpToolCallInput): Promise<ReverseMcpToolCallResult> {
+    checkCollaborationArguments(input);
+    const { tool_name, arguments: args } = input;
+    const circleId = this.#delegatedCircle(args.circleId);
+    const text = args.text;
+    const action = tool_name === "circle.view" ? { kind: "view", circleId } as const :
+      tool_name === "circle.suggest" && typeof text === "string" ? { kind: "suggest", circleId, text } as const : null;
+    if (!action) throw new ReverseMcpError("Supply text.", 400, "VALIDATION_FAILED");
+    const hub = await this.#request("/v1/platform/circle-hub", action) as CircleHubView;
+    if (hub.circle?.id !== circleId || !hub.circle.role || hub.circle.status !== "joined" || hub.circle.archived) {
+      throw new ReverseMcpError("Active circle membership required.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+    }
+    const trace_id = "trc_" + randomUUID();
+    if (action.kind === "suggest") {
+      return { ok: true, tool_name, trace_id, data: { circleId, suggestion: hub.suggestion, status: "pending_owner_review" } };
+    }
+    // Never expose management queues, held posts, identities, contact requests or personal profiles.
+    const listings = hub.listings.filter(item => item.circleId === circleId && item.state === "active")
+      .map(({id, kind, title, body, city, fields, mine, createdAt}) => ({id, kind, title, body, city, fields, mine, createdAt}));
+    const ids = new Set(listings.map(item => item.id));
+    const recommendations = hub.recommendations.filter(rec => ids.has(rec.mineId) && ids.has(rec.listingId))
+      .map(({mineId,listingId,score,reasons}) => ({mineId,listingId,score,reasons}));
+    return { ok: true, tool_name, trace_id, data: { circleId, name: hub.circle.name, listings, recommendations } };
   }
 
   async #regional(input: ReverseMcpToolCallInput): Promise<ReverseMcpToolCallResult> {
@@ -797,7 +843,7 @@ class CollaborationTools {
     if (tool_name === "region.search") {
       if (!scope.search) throw forbidden();
       const {query, consentTo} = scope.search;
-      const {cards} = await this.#request("", {kind:"search", query, consentTo}, true) as RegionHome;
+      const {cards} = await this.#request("/v1/platform/region", {kind:"search", query, consentTo}) as RegionHome;
       return {ok:true, tool_name, trace_id, data:{cards}};
     }
     if (typeof projectId !== "string" || !scope.projectIds.includes(projectId)) throw forbidden();
@@ -807,7 +853,7 @@ class CollaborationTools {
       if (typeof text !== "string") throw new ReverseMcpError("Supply text.", 400, "VALIDATION_FAILED");
       message = {kind:"suggest", projectId, text};
     } else if (tool_name !== "region.status") throw forbidden();
-    const home = await this.#request("", message, true) as RegionHome;
+    const home = await this.#request("/v1/platform/region", message) as RegionHome;
     const project = home.projects.find(p => p.id === projectId);
     if (!project || project.state === "closed") throw forbidden();
     return {ok:true, tool_name, trace_id, data:{project:regionProjectStatus(project),
@@ -817,6 +863,7 @@ class CollaborationTools {
   async callTool(input: ReverseMcpToolCallInput): Promise<ReverseMcpToolCallResult> {
     const { tool_name, arguments: args } = input;
     if (tool_name.startsWith("region.")) return this.#regional(input);
+    if (tool_name.startsWith("circle.")) return this.#circle(input);
     if (tool_name !== "collaboration.status" && tool_name !== "collaboration.propose") {
       throw new ReverseMcpError("No task grant on a collaboration bridge.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
     }
@@ -835,8 +882,11 @@ class CollaborationTools {
     if (cursor !== undefined && (typeof cursor !== "string" || !this.#scope.readOpportunities)) {
       throw new ReverseMcpError("Invalid opportunity cursor.", 400, "VALIDATION_FAILED");
     }
-    const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
-    const home = await this.#request(query, message) as V55Home;
+    const circleId = args.circleId === undefined ? undefined : this.#delegatedCircle(args.circleId);
+    const home = await this.#request(collaborationEndpoint({cursor, circleId}), message) as V55Home;
+    if (home.discovery.circleId !== circleId) {
+      throw new ReverseMcpError("Unexpected opportunity scope.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+    }
     const status = collaborationMcpStatus(home, this.#scope);
     const project = status.projects.find(p => p.id === projectId);
     if (message && !project) {

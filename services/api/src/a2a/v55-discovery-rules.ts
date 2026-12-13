@@ -53,8 +53,12 @@ export function parseIntent(raw: unknown, now: number): V55IntentInput {
   if (input.confirmed !== true || typeof share.prechat !== "boolean") invalid("请先预览并确认本次分享。");
   const audience = choice(share.audience, ["public", "members", "circle", "person", "matching"]);
   const identity = choice(share.identity, ["recommendation", "invitation", "accepted", "alias"]);
-  const target = audience === "circle" || audience === "person"
-    ? text(share.target, "指定接收者", 120).replace(/^@/, "") : undefined;
+  const explicit = input.circleId === undefined ? undefined : text(input.circleId, "圈子标识", 120);
+  const target = audience === "circle" ? text(share.target ?? explicit, "圈子标识", 120)
+    : audience === "person" ? text(share.target, "指定接收者", 120).replace(/^@/, "") : undefined;
+  const circleId = explicit ?? (audience === "circle" ? target : undefined);
+  if (circleId?.includes("\0")) invalid("请检查圈子标识。");
+  if (audience === "circle" && target !== circleId) invalid("分享圈子与当前圈子不一致。");
   const relay = fields(share.relay);
   const assistantFields = share.prechat
     ? fields(share.assistantFields ?? relay) : [];
@@ -79,6 +83,7 @@ export function parseIntent(raw: unknown, now: number): V55IntentInput {
   }
   return {
     ...(intentId ? { intentId, version: Number(input.version) } : {}),
+    ...(circleId ? { circleId } : {}),
     goal: text(input.goal, "目标", 240),
     offers: items(input.offers, "能提供的资源"),
     needs: items(input.needs, "希望得到的支持"),

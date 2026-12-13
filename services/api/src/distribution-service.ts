@@ -47,6 +47,8 @@ import {
   type PostDistributionMeta,
 } from "@botcamp/contracts";
 
+import { ensureCirclePolicyTable } from "./circle-governance.js";
+
 export { CIRCLE_STEWARD_PRESETS };
 
 const VALID_MINERAL_TONES = new Set<CircleMineralTone>([
@@ -496,8 +498,13 @@ function deriveCircleDomainTags(
     tags.add(geoCity.trim());
   }
   const combined = `${title} ${manifesto}`;
+  for (const sport of combined.match(/网球|羽毛球|乒乓球|篮球|足球/g) ?? []) {
+    tags.add(sport);
+    tags.add("搭子");
+  }
   const hints: readonly [RegExp, readonly string[]][] = [
     [/找房|租房|转租|直租|合租|买房/, ["租房", "个人转租", "房东直租", "避坑"]],
+    [/外贸|进出口|跨境/, ["外贸", "采购", "供应"]],
     [/徒步|山野|登山|露营|户外/, ["徒步", "山野路线", "周末约伴", "户外"]],
     [/咖啡|美食|探店|手冲|甜品/, ["独立咖啡", "美食探店", "手冲风味", "自费实测"]],
     [/具身|创投|硬科技|创业|种子轮|POC|AI/, ["具身智能", "硬科技", "早期创投", "POC"]],
@@ -752,7 +759,9 @@ export class DistributionService {
       `((ea.content_modality = 'supply' AND eb.content_modality = 'demand')
         OR (ea.content_modality = 'demand' AND eb.content_modality = 'supply')
         OR (ea.content_modality = 'event' AND eb.content_modality = 'demand')
-        OR (ea.content_modality = 'demand' AND eb.content_modality = 'event'))`,
+        OR (ea.content_modality = 'demand' AND eb.content_modality = 'event')
+        OR (ea.content_modality = 'demand' AND eb.content_modality = 'demand'
+            AND (pa.title || pa.body) LIKE '%搭子%' AND (pb.title || pb.body) LIKE '%搭子%'))`,
       `COALESCE((
         SELECT ma.action FROM bc_moderation_actions ma
         WHERE ma.target_kind = 'post' AND ma.target_id = pa.post_id
@@ -994,6 +1003,15 @@ export class DistributionService {
         ON dist_feed_filter_sessions(expires_at_ms);
     `);
 
+    // Hub circles have their own access controls and posts. The legacy
+    // directory, enrichment and sync code can only resolve public circles.
+    ensureCirclePolicyTable(this.db);
+    this.db.exec(`
+      CREATE VIEW IF NOT EXISTS dist_public_circles AS
+      SELECT c.* FROM dist_circles c
+      WHERE NOT EXISTS (SELECT 1 FROM circle_policies p WHERE p.circle_id = c.circle_id);
+    `);
+
     const ensureDistColumn = (
       tableName: string,
       columnName: string,
@@ -1044,11 +1062,8 @@ export class DistributionService {
     this.impressionBloom.pruneOlderThan(minDayKey);
   }
 
-  private getKnownCircleSignatures(): readonly KnownCircleSignature[] {
-    const rows = this.db
-      .prepare("SELECT * FROM dist_circles ORDER BY updated_at DESC")
-      .all() as unknown as DistCircleRow[];
-    return rows.map((row) => ({
+  private circleSignature(row: DistCircleRow): KnownCircleSignature {
+    return {
       circle_id: row.circle_id,
       slug: row.slug,
       title: row.title,
@@ -1056,7 +1071,14 @@ export class DistributionService {
       domain_tags: safeJsonParse<string[]>(row.domain_tags_json, []),
       steward_rules_zh: row.steward_rules_zh,
       steward_blacklist: safeJsonParse<string[]>(row.steward_blacklist_json, []),
-    }));
+    };
+  }
+
+  private getKnownCircleSignatures(): readonly KnownCircleSignature[] {
+    const rows = this.db
+      .prepare("SELECT * FROM dist_public_circles ORDER BY updated_at DESC")
+      .all() as unknown as DistCircleRow[];
+    return rows.map(row => this.circleSignature(row));
   }
 
   resolveCircleRow(circleIdOrSlug: string): DistCircleRow | null {
@@ -1065,13 +1087,13 @@ export class DistributionService {
       return null;
     }
     const byId = this.prepareStmt(
-      "SELECT * FROM dist_circles WHERE circle_id = ? LIMIT 1",
+      "SELECT * FROM dist_public_circles WHERE circle_id = ? LIMIT 1",
     ).get(trimmed) as DistCircleRow | undefined;
     if (byId) {
       return byId;
     }
     const bySlug = this.prepareStmt(
-      "SELECT * FROM dist_circles WHERE LOWER(slug) = LOWER(?) LIMIT 1",
+      "SELECT * FROM dist_public_circles WHERE LOWER(slug) = LOWER(?) LIMIT 1",
     ).get(trimmed) as DistCircleRow | undefined;
     return bySlug ?? null;
   }
@@ -1217,10 +1239,11 @@ export class DistributionService {
       .prepare(
         `SELECT * FROM dist_post_enrichments
          WHERE post_id != ? AND circle_admission = 'admitted'
+           AND primary_circle_id IS ?
          ORDER BY created_at_ms DESC
          LIMIT 80`,
       )
-      .all(params.postId) as unknown as DistPostEnrichmentRow[];
+      .all(params.postId, primaryCircle?.circle_id ?? null) as unknown as DistPostEnrichmentRow[];
 
     const neighbors: GroupClusterNeighbor[] = [];
     for (const neighborRow of recentRows) {
@@ -1572,6 +1595,7 @@ export class DistributionService {
     if (!editedRow || editedRow.primary_circle_id !== primaryCircleId) {
       return deactivateAllExisting();
     }
+    const rules = this.circleSignature(this.requireCircleRow(primaryCircleId));
     const editedInput = this.buildPairablePostInput(editedRow);
     if (!editedInput) {
       return deactivateAllExisting();
@@ -1625,6 +1649,7 @@ export class DistributionService {
         editedInput,
         candInput,
         nowMs,
+        rules,
       );
       if (!evalResult) continue;
 
@@ -1696,6 +1721,7 @@ export class DistributionService {
                 editedInput,
                 partnerInput,
                 nowMs,
+                rules,
               );
             }
           }
@@ -1822,6 +1848,7 @@ export class DistributionService {
     if (!newRow || newRow.primary_circle_id !== circleId) {
       return 0;
     }
+    const rules = this.circleSignature(this.requireCircleRow(circleId));
     const newInput = this.buildPairablePostInput(newRow);
     if (!newInput) {
       return 0;
@@ -1856,7 +1883,7 @@ export class DistributionService {
       const candInput = this.buildPairablePostInput(candRow);
       if (!candInput) continue;
 
-      const evalResult = evaluateCirclePostPairing(newInput, candInput, nowMs);
+      const evalResult = evaluateCirclePostPairing(newInput, candInput, nowMs, rules);
       if (!evalResult) continue;
 
       // Canonical ordering: supply/event as postA, demand as postB; else lexicographical
@@ -2110,8 +2137,9 @@ export class DistributionService {
   private hydrateCircleSummary(
     row: DistCircleRow,
     viewerActorId: string | null,
+    managed = false,
   ): CircleSummaryView {
-    const creator = this.host.getActorSnapshot(row.creator_actor_id);
+    const creator = managed ? null : this.host.getActorSnapshot(row.creator_actor_id);
     const stewardBot = row.steward_bot_actor_id
       ? this.host.getActorSnapshot(row.steward_bot_actor_id)
       : null;
@@ -2229,6 +2257,7 @@ export class DistributionService {
       manifesto: row.manifesto,
       geo_city: row.geo_city,
       domain_tags: Object.freeze(safeJsonParse<string[]>(row.domain_tags_json, [])),
+      ...(managed ? { managed: true } : {}),
       creator_handle: creator?.handle ?? "unknown",
       creator_display_name: creator?.display_name ?? "主理人",
       steward_bot_handle: stewardBot?.handle ?? null,
@@ -2269,8 +2298,14 @@ export class DistributionService {
     const cityFilter = (params.geoCity ?? "").trim().toLowerCase();
 
     const rows = this.db
-      .prepare("SELECT * FROM dist_circles ORDER BY updated_at DESC, circle_id ASC")
-      .all() as unknown as DistCircleRow[];
+      .prepare(`SELECT c.*, p.circle_id IS NOT NULL AS managed
+        FROM dist_circles c
+        LEFT JOIN circle_policies p ON c.circle_id = p.circle_id
+        WHERE p.circle_id IS NULL OR (p.archived = 0 AND EXISTS (
+          SELECT 1 FROM dist_circle_members m WHERE m.circle_id = c.circle_id AND m.actor_id = ?
+        ))
+        ORDER BY c.updated_at DESC, c.circle_id ASC`)
+      .all(params.viewerActorId) as unknown as (DistCircleRow & { managed: number })[];
 
     const joined: CircleSummaryView[] = [];
     const discover: CircleSummaryView[] = [];
@@ -2289,7 +2324,7 @@ export class DistributionService {
           continue;
         }
       }
-      const summary = this.hydrateCircleSummary(row, params.viewerActorId);
+      const summary = this.hydrateCircleSummary(row, params.viewerActorId, row.managed === 1);
       if (summary.joined_by_me) {
         joined.push(summary);
       } else if (!params.joinedOnly) {
@@ -3880,6 +3915,7 @@ export class DistributionService {
   private buildViewerInterestVector(
     viewerActorId: string,
     queryText?: string,
+    circleId?: string,
   ): Float32Array | null {
     const sum = new Float32Array(256);
     let totalWeight = 0;
@@ -3897,9 +3933,10 @@ export class DistributionService {
        FROM dist_feedback_logs f
        JOIN dist_post_enrichments e ON e.post_id = f.post_id
        WHERE f.viewer_actor_id = ? AND f.score > 0
+         AND (? IS NULL OR e.primary_circle_id = ?)
        ORDER BY f.created_at_ms DESC
        LIMIT 25`,
-    ).all(viewerActorId) as {
+    ).all(viewerActorId, circleId ?? null, circleId ?? null) as {
       readonly post_id: string;
       readonly score: number;
       readonly embedding_f32: Uint8Array | Buffer | null;
@@ -3923,7 +3960,7 @@ export class DistributionService {
     return normalizeL2Vector(sum);
   }
 
-  queryFts5PostScores(queryText: string, limit = 120): ReadonlyMap<string, number> {
+  queryFts5PostScores(queryText: string, limit = 120, circleId?: string): ReadonlyMap<string, number> {
     const matchExpr = buildFts5MatchQuery(queryText);
     const scores = new Map<string, number>();
     if (!matchExpr) {
@@ -3935,10 +3972,12 @@ export class DistributionService {
           `SELECT post_id, bm25(dist_posts_fts, 4.0, 1.5, 3.0, 2.5, 2.0) AS rank
            FROM dist_posts_fts
            WHERE dist_posts_fts MATCH ?
+             AND (? IS NULL OR EXISTS (SELECT 1 FROM dist_post_enrichments e
+               WHERE e.post_id = dist_posts_fts.post_id AND e.primary_circle_id = ?))
            ORDER BY rank ASC
            LIMIT ?`,
         )
-        .all(matchExpr, limit) as {
+        .all(matchExpr, circleId ?? null, circleId ?? null, limit) as {
         readonly post_id: string;
         readonly rank: number;
       }[];
@@ -4084,6 +4123,7 @@ export class DistributionService {
   rankDiscoveryCandidates(params: {
     readonly viewerActorId: string;
     readonly candidatePostIds: readonly string[];
+    readonly circleId?: string;
     readonly limit: number;
     readonly action?: FeedPaginationAction;
     readonly queryText?: string;
@@ -4102,11 +4142,13 @@ export class DistributionService {
     // Deduplicate candidate IDs and bound batch fetches strictly to candidates (never full-table scans!)
     const uniqueCandidateIds = [...new Set(params.candidatePostIds)];
 
+    const scope = params.circleId ?? null;
     const joinedCircles = new Set<string>(
       (
         this.prepareStmt(
-          "SELECT circle_id FROM dist_circle_members WHERE actor_id = ?",
-        ).all(params.viewerActorId) as { readonly circle_id: string }[]
+          `SELECT circle_id FROM dist_circle_members JOIN dist_public_circles USING (circle_id)
+           WHERE actor_id = ? AND (? IS NULL OR circle_id = ?)`,
+        ).all(params.viewerActorId, scope, scope) as { readonly circle_id: string }[]
       ).map((r) => r.circle_id),
     );
     const joinedCities = new Set<string>();
@@ -4115,7 +4157,7 @@ export class DistributionService {
     }
     if (joinedCircles.size > 0) {
       const circleRows = this.prepareStmt(
-        "SELECT circle_id, geo_city FROM dist_circles WHERE geo_city IS NOT NULL",
+        "SELECT circle_id, geo_city FROM dist_public_circles WHERE geo_city IS NOT NULL",
       ).all() as { readonly circle_id: string; readonly geo_city: string }[];
       for (const c of circleRows) {
         if (joinedCircles.has(c.circle_id)) {
@@ -4128,9 +4170,10 @@ export class DistributionService {
     const viewerVector = this.buildViewerInterestVector(
       params.viewerActorId,
       params.queryText,
+      params.circleId,
     );
     const ftsScores = params.queryText
-      ? this.queryFts5PostScores(params.queryText)
+      ? this.queryFts5PostScores(params.queryText, 120, params.circleId)
       : new Map<string, number>();
 
     // Collect viewer's complementary active modalities (uses idx_dist_enrich_author_mod)
@@ -4138,8 +4181,9 @@ export class DistributionService {
       (
         this.prepareStmt(
           `SELECT DISTINCT content_modality FROM dist_post_enrichments
-           WHERE author_actor_id = ? AND content_modality IN ('supply', 'demand', 'event')`,
-        ).all(params.viewerActorId) as { readonly content_modality: string }[]
+           WHERE author_actor_id = ? AND content_modality IN ('supply', 'demand', 'event')
+             AND (? IS NULL OR primary_circle_id = ?)`,
+        ).all(params.viewerActorId, scope, scope) as { readonly content_modality: string }[]
       ).map((r) => normalizeModality(r.content_modality)),
     );
 
@@ -4212,7 +4256,7 @@ export class DistributionService {
     for (const postId of uniqueCandidateIds) {
       const enrich = enrichMap.get(postId);
       const postMeta = postMetaMap.get(postId);
-      if (!postMeta) continue;
+      if (!postMeta || (scope && enrich?.primary_circle_id !== scope)) continue;
 
       const modality = normalizeModality(enrich?.content_modality);
       const createdAtMs =
@@ -4382,8 +4426,14 @@ export class DistributionService {
 
   buildMilestoneNotices(
     viewerActorId: string,
+    circleIdOrSlug?: string,
   ): readonly DistributionMilestoneNotice[] {
     const notices: DistributionMilestoneNotice[] = [];
+    const scope = circleIdOrSlug?.trim();
+    const circleId = scope ? this.resolveCircleRow(scope)?.circle_id : undefined;
+    if (scope && !circleId) return notices;
+    const scopeFilter = circleId ? "AND c.circle_id = ?" : "";
+    const scopeArgs = circleId ? [circleId] : [];
 
     // 1. Active circle pairings involving viewer (only valid, admitted, non-removed, non-blocked, accessible pairings)
     const pairingFilter = this.buildValidPairingSqlFilter(viewerActorId);
@@ -4391,15 +4441,16 @@ export class DistributionService {
       .prepare(
         `SELECT p.pairing_id, p.post_a_id, p.post_b_id, p.actor_a_id, p.match_score_100, p.created_at, c.title AS circle_title
          FROM dist_circle_pairings p
-         JOIN dist_circles c ON c.circle_id = p.circle_id
+         JOIN dist_public_circles c ON c.circle_id = p.circle_id
          ${pairingFilter.joinsSql}
          WHERE (p.actor_a_id = ? OR p.actor_b_id = ?)
+           ${scopeFilter}
            AND p.status = 'suggested'
            AND ${pairingFilter.whereSql}
          ORDER BY p.pair_score DESC, p.created_at DESC, p.pairing_id ASC
          LIMIT 2`,
       )
-      .all(viewerActorId, viewerActorId, ...pairingFilter.args) as {
+      .all(viewerActorId, viewerActorId, ...scopeArgs, ...pairingFilter.args) as {
       readonly pairing_id: string;
       readonly post_a_id: string;
       readonly post_b_id: string;
@@ -4427,8 +4478,9 @@ export class DistributionService {
     const essenceRows = this.prepareStmt(
       `SELECT e.post_id, e.updated_at_ms, c.title AS circle_title
        FROM dist_post_enrichments e
-       JOIN dist_circles c ON c.circle_id = e.primary_circle_id
+       JOIN dist_public_circles c ON c.circle_id = e.primary_circle_id
        WHERE e.author_actor_id = ?
+         ${scopeFilter}
          AND e.is_circle_essence = 1
          AND e.circle_admission = 'admitted'
          AND COALESCE((
@@ -4438,7 +4490,7 @@ export class DistributionService {
          ), '') != 'admin_remove'
        ORDER BY e.updated_at_ms DESC, e.post_id DESC
        LIMIT 2`,
-    ).all(viewerActorId) as {
+    ).all(viewerActorId, ...scopeArgs) as {
       readonly post_id: string;
       readonly updated_at_ms: number;
       readonly circle_title: string;

@@ -1043,6 +1043,8 @@ export function CreateCircleModal({
   onCreateCircle,
 }: CreateCircleModalProps) {
   const [title, setTitle] = useState("");
+  const [city, setCity] = useState("");
+  const [tags, setTags] = useState("");
   const [manifesto, setManifesto] = useState("");
   const [stewardRules, setStewardRules] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -1087,10 +1089,14 @@ export function CreateCircleModal({
       await onCreateCircle({
         title: cleanTitle,
         manifesto: cleanManifesto,
+        geo_city: city.trim() || null,
+        domain_tags: tags.split(/[,，、\s]+/).map(t => t.replace(/^#/, "")).filter(Boolean),
         steward_rules_zh: cleanRules,
         mineral_tone: "slate",
       });
       setTitle("");
+      setCity("");
+      setTags("");
       setManifesto("");
       setStewardRules("");
     } catch (err) {
@@ -1120,7 +1126,7 @@ export function CreateCircleModal({
       >
         <div className="bc-minimal-modal-head">
           <h2 id="create-circle-heading" className="bc-minimal-modal-title">
-            新建圈子
+            创建公开动态圈
           </h2>
           <button
             type="button"
@@ -1134,6 +1140,7 @@ export function CreateCircleModal({
 
         <div className="bc-minimal-modal-body">
           <div className="bc-minimal-field">
+            <p>动态可在广场公开展示。需要限制入圈或按条件撮合，请使用「圈子」中的新建入口。</p>
             <label className="bc-minimal-label" htmlFor="circle-name-input">
               圈子名称
             </label>
@@ -1164,6 +1171,16 @@ export function CreateCircleModal({
             />
           </div>
 
+          <label className="bc-minimal-field">
+            <span className="bc-minimal-label">城市（选填）</span>
+            <input type="text" className="bc-field-input bc-minimal-input" placeholder="例如杭州"
+              value={city} onChange={(e) => setCity(e.target.value)} />
+          </label>
+          <label className="bc-minimal-field">
+            <span className="bc-minimal-label">主题标签（选填）</span>
+            <input type="text" className="bc-field-input bc-minimal-input" placeholder="用顿号分隔"
+              value={tags} onChange={(e) => setTags(e.target.value)} />
+          </label>
           <div className="bc-minimal-field">
             <label className="bc-minimal-label" htmlFor="circle-rules-input">
               AI 自动过滤规则（选填，如：过滤广告与中介）
@@ -1219,6 +1236,7 @@ export interface PlazaStageProps {
   readonly publishing: boolean;
   readonly onScreeningOpened: () => void;
   readonly onOpenOpportunities?: () => void;
+  readonly onOpenCircleHub?: (create: boolean) => void;
   readonly me: ActorView | null;
   readonly tab: SocialFeedTab;
   readonly onSelectTab?: (tab: SocialFeedTab) => void;
@@ -1430,6 +1448,7 @@ export function PlazaStage({
   publishing,
   onScreeningOpened,
   onOpenOpportunities,
+  onOpenCircleHub,
   me,
   tab,
   onSelectTab,
@@ -1600,6 +1619,9 @@ export function PlazaStage({
     return [...byId.values()];
   }, [joinedCircles, discoverCircles, circleDetail]);
 
+  // Managed listings are published in CircleHub, never through the public composer.
+  const publicCircles = allKnownCircles.filter(c => !c.managed);
+
   const activeCircle: CircleSummaryView | null = useMemo(() => {
     if (!selectedCircleId) return null;
     if (circleDetail && circleDetail.circle.circle_id === selectedCircleId) {
@@ -1752,7 +1774,7 @@ export function PlazaStage({
 
   const handlePublish = async (): Promise<void> => {
     if (body.trim().length === 0 || publishing || publishingRef.current) return;
-    if ((composerCircleId && !allKnownCircles.some((c) => c.circle_id === composerCircleId)) ||
+    if ((composerCircleId && !publicCircles.some((c) => c.circle_id === composerCircleId)) ||
         (composerChannelThreadId && !manageableChannels.some((c) => c.thread_id === composerChannelThreadId))) {
       onNotifyToast?.("原发布位置不可用，请重新选择后再发布");
       return;
@@ -1968,7 +1990,9 @@ export function PlazaStage({
             aria-label="选择发布位置"
           >
             <option value="">广场</option>
-            {allKnownCircles.map((c) => (
+            {composerCircleId && !publicCircles.some(c => c.circle_id === composerCircleId) &&
+              <option value={composerCircleId} disabled>原发布位置不可用</option>}
+            {publicCircles.map((c) => (
               <option key={c.circle_id} value={c.circle_id}>
                 # {c.title}
               </option>
@@ -3241,22 +3265,26 @@ export function PlazaStage({
           value={selectedCircleId ?? ""}
           onChange={(e) => {
             const val = e.target.value;
-            onSelectCircle?.(val || null);
+            if (val === ":directory") onOpenCircleHub?.(false);
+            else if (val === ":create-public") onOpenCreateCircleModal?.();
+            else onSelectCircle?.(val || null);
           }}
         >
-          <option value="">全部圈子</option>
+          <option value="">广场动态</option>
+          {onOpenCircleHub && <option value=":directory">发现圈子</option>}
+          {onOpenCreateCircleModal && <option value=":create-public">创建公开动态圈</option>}
           {allKnownCircles.map((c) => (
             <option key={c.circle_id} value={c.circle_id}>
               # {c.title}
             </option>
           ))}
         </select>
-        {onOpenCreateCircleModal ? (
+        {onOpenCircleHub || onOpenCreateCircleModal ? (
           <button
             type="button"
             className="bc-btn sm"
             data-testid="mobile-create-circle-btn"
-            onClick={onOpenCreateCircleModal}
+            onClick={() => onOpenCircleHub ? onOpenCircleHub(true) : onOpenCreateCircleModal?.()}
           >
             + 新建
           </button>
@@ -3318,6 +3346,8 @@ export function PlazaStage({
                     </button>
 
                     <div className="bc-minimal-circle-actions">
+                      {activeCircle.joined_by_me && onOpenOpportunities &&
+                        <button type="button" className="bc-btn sm" onClick={onOpenOpportunities}>圈内机会</button>}
                       <button
                         type="button"
                         className={`bc-minimal-join-pill ${activeCircle.joined_by_me ? "joined" : "primary"}`}
@@ -3827,6 +3857,9 @@ export function PlazaStage({
         <div className="bc-minimal-discovery-topbar-inner">
           <div className="bc-minimal-discovery-heading">
             <h1 className="bc-minimal-discovery-title">{discoveryTitle}</h1>
+            {onOpenCircleHub && (
+              <button className="bc-btn" type="button" onClick={() => onOpenCircleHub(false)}>圈子</button>
+            )}
             {onOpenOpportunities ? (
               <button className="bc-btn" type="button" onClick={onOpenOpportunities}>合作机会</button>
             ) : null}

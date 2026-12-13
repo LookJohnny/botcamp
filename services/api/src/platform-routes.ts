@@ -2861,18 +2861,42 @@ export async function handlePlatformRoute(
     return {status:200,headers:{"cache-control":"private, no-store"},body:result};
   }
 
-  if (pathname === "/v1/platform/collaboration" && (method === "GET" || method === "POST")) {
+  if (pathname === "/v1/platform/circle-hub" && method === "POST") {
+    if (me.kind !== "human" || searchParams.has("token")) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录的客户端。");
+    }
+    assertJsonContentTypeForAuth(headers, req.rawBody);
+    const body = await ctx.store.circleHubRequest(me.actor_id, asObject(req.body));
+    if (resolvePlatformActor({ctx, headers, bearerToken, searchParams, method}).actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
+    }
+    return {status:200, headers:{"cache-control":"private, no-store"},body};
+  }
+
+  const scopedCollaboration = pathname === "/v1/platform/collaboration/circle";
+  if ((pathname === "/v1/platform/collaboration" || scopedCollaboration) &&
+      (method === "GET" || method === "POST")) {
     if (me.kind !== "human") {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
     }
+    const circleId = searchParams.get("circleId")?.trim();
+    if (scopedCollaboration || circleId !== undefined) {
+      if (!circleId || circleId.length > 120 || searchParams.getAll("circleId").length !== 1) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请指定一个有效的圈子。");
+      }
+      if (searchParams.has("token")) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录的客户端。");
+      }
+      if (method === "POST") assertJsonContentTypeForAuth(headers, req.rawBody);
+    }
     const service = collaborationFor(ctx.store);
-    if (method === "POST") service.act(me.actor_id, asObject(req.body));
+    if (method === "POST") service.act(me.actor_id, asObject(req.body), circleId);
     return {
       status: 200,
       headers: { "cache-control": "private, no-store" },
       body: method === "GET" && searchParams.get("view") === "links"
-        ? service.links(me.actor_id)
-        : service.home(me.actor_id, searchParams.get("cursor") ?? undefined),
+        ? service.links(me.actor_id, circleId)
+        : service.home(me.actor_id, searchParams.get("cursor") ?? undefined, circleId),
     };
   }
 

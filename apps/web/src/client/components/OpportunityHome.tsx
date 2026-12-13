@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronRight, Compass, Globe2, LockKeyhole, MessagesSquare, Plus, RefreshCw, Users } from "lucide-react";
+import { ArrowRight, ChevronRight, Compass, Globe2, LockKeyhole, MessagesSquare, Plus, RefreshCw, Users, UsersRound } from "lucide-react";
 import type { V55Action, V55Home, V55Intent, V55Opportunity } from "@botcamp/contracts";
-import { v55Api } from "../api.js";
+import { ApiHttpError, v55Api } from "../api.js";
 import type { ActorView, CircleSummaryView } from "../types.js";
 import { ConfirmSheet, Sheet, modes, when } from "./OpportunityKit.js";
-import { audiences, draftGoal, IntentEditor, publishedGoalId } from "./OpportunityIntent.js";
+import { audiences, circleAudiences, circleLabel, draftGoal, IntentEditor, publishedGoalId } from "./OpportunityIntent.js";
 import { GoalStarter, InviteEditor, OpportunityFeed } from "./OpportunityFeed.js";
 import { NoteEditor, People } from "./OpportunityPeople.js";
 import { needsMe, ProjectRoom, requestLabel } from "./OpportunityProject.js";
@@ -12,11 +12,17 @@ import { useRegionInfo } from "./region-connection.js";
 import { RegionWorkspace } from "./RegionWorkspace.js";
 import { accessShelf, emptyShelf, findReminder, shelfScope, type LocalGoal, type ShelfChange } from "./opportunity-memory.js";
 import "../styles/v55-opportunities.css";
+import "../styles/opportunity-circles.css";
 
 export interface OpportunityHomeProps {
   me: ActorView | null;
   apiBaseUrl: string;
   joinedCircles?: readonly CircleSummaryView[];
+  circleId?: string | null;
+  onSelectCircle?: (id: string | null, opportunityId?: string) => void;
+  onOpenCircleHub?: (id: string | null, create: boolean) => void;
+  onOpenCirclePosts?: (id: string) => void;
+  initialOpportunityId?: string | null;
   onOpenPlaza: () => void;
   onOpenSetup?: () => void;
   onOpenAccountSwitch?: () => void;
@@ -42,23 +48,48 @@ const tabs = [
 export function OpportunityHome(props: OpportunityHomeProps) {
   if (!props.me) return <main className="bc-stage v55-home"><p className="v55-empty">请先登录查看合作机会。</p></main>;
   const scope = shelfScope(props.apiBaseUrl, props.me.actor_id);
-  return <Home {...props} key={scope + (props.initialProjectId ?? "")} scope={scope} name={props.me.display_name} />;
+  const viewKey = JSON.stringify([scope, props.circleId, props.initialProjectId, props.initialOpportunityId]);
+  return <Home {...props} key={viewKey} scope={scope} name={props.me.display_name} />;
 }
 
-function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, joinedCircles = [], onNotifyToast, initialProjectId }:
+class CircleScopeError extends Error {}
+
+function invalidScope(error: unknown) {
+  return error instanceof CircleScopeError ||
+    (error instanceof ApiHttpError && [401, 403, 404].includes(error.status));
+}
+
+// Never present an unscoped response as a circle result, including from an older server.
+function verifyCircle(home: V55Home, circleId: string | undefined) {
+  const { discovery } = home;
+  if (discovery.circleId !== circleId || discovery.intents.some(i => i.circleId !== circleId ||
+      (i.sharing.audience === "circle" && (!circleId || i.sharing.target !== circleId)))
+    || discovery.opportunities.some(o => o.circleId !== circleId)
+    || discovery.publicIntents.some(i => i.circleId !== circleId)
+    || (circleId && home.projects.some(p => p.circleId !== circleId))) {
+    throw new CircleScopeError("服务端未确认当前圈子，已停止显示和发布。请刷新后再试。");
+  }
+  return home;
+}
+
+function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, joinedCircles = [], onNotifyToast, initialProjectId,
+  circleId: selectedCircle, onSelectCircle, onOpenCircleHub, onOpenCirclePosts, initialOpportunityId }:
   OpportunityHomeProps & { scope: string; name: string }) {
+  const circleId = selectedCircle ?? undefined;
+  const circle = circleId ? joinedCircles.find(c => c.circle_id === circleId) : undefined;
   const [view, setView] = useState<View>(initialProjectId ? "work" : "home");
   const regionActive = view === "region";
   const { region } = useRegionInfo(true);
   const [regionRefresh, setRegionRefresh] = useState(0);
   const [popup, setPopup] = useState<Popup | null>(null);
   const [idea, setIdea] = useState("");
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(initialOpportunityId ?? "");
   const [room, setRoom] = useState(initialProjectId ?? "");
   const [data, setData] = useState<V55Home | null>(null);
   const [loadedCursor, setLoadedCursor] = useState<string>();
   const [pages, setPages] = useState<string[]>([]);
-  const [shelf, setShelf] = useState(emptyShelf);
+  const [privateShelf, setShelf] = useState(emptyShelf);
+  const shelf = { ...privateShelf, goals: privateShelf.goals.filter(g => g.circleId === circleId) };
   const [diskError, setDiskError] = useState("");
   const [error, setError] = useState("");
   const [connectionError, setConnectionError] = useState("");
@@ -70,6 +101,14 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
   const diskRequests = useRef(0);
   const forgotten = useRef(shelf.forgotten);
   const channel = useRef<BroadcastChannel | null>(null);
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      ++diskRequests.current;
+    };
+  }, []);
   const cursor = pages.at(-1);
   const project = data?.projects.find((p) => p.id === room);
   const pendingProjects = data?.projects.filter(needsMe) ?? [];
@@ -90,7 +129,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
         setDiskError("");
       }
       if (change && (change.kind !== "history" || notesChanged)) channel.current?.postMessage("changed");
-      return true;
+      return active.current;
     } catch {
       setDiskError("本机存储不可用，草稿与私人记录无法保存。请检查应用的存储权限。");
       return false;
@@ -113,7 +152,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     const seq = ++requests.current;
     if (manual) setLoading(true);
     try {
-      const next = await v55Api.home(cursor);
+      const next = verifyCircle(await (circleId ? v55Api.home(cursor, circleId) : v55Api.home(cursor)), circleId);
       if (requests.current === seq) {
         setData(next);
         setLoadedCursor(cursor);
@@ -122,12 +161,16 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
       }
     } catch (err) {
       if (requests.current === seq) {
+        if (invalidScope(err)) {
+          setData(null);
+          setPopup(null);
+        }
         setConnectionError(err instanceof Error ? err.message : "暂时无法读取合作机会。");
       }
     } finally {
       if (requests.current === seq) setLoading(false);
     }
-  }, [cursor]);
+  }, [cursor, circleId]);
   useEffect(() => {
     if (regionActive) return;
     void refresh();
@@ -144,14 +187,23 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
   }, [refresh, room, regionActive]);
   const act = async (action: V55Action) => {
     if (pending.current) return null;
+    if (circleId && (!circle || data?.discovery.circleId !== circleId)) {
+      setError("请先确认当前圈子和成员资格。");
+      return null;
+    }
     pending.current = true;
     ++requests.current;
     setError(""); setBusy(true); setLoading(false);
     try {
-      const next = await v55Api.act(action);
+      const next = verifyCircle(await (circleId ? v55Api.act(action, circleId) : v55Api.act(action)), circleId);
+      if (!active.current) return null;
       setPages([]); setLoadedCursor(undefined); setData(next); setConnectionError("");
       return next;
     } catch (err) {
+      if (circleId && invalidScope(err)) {
+        setData(null);
+        setPopup(null);
+      }
       setError(err instanceof Error ? err.message : "未能完成操作，请刷新后重试。");
       return null;
     } finally {
@@ -164,7 +216,8 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
   const edit = (goal: LocalGoal, prior?: V55Intent) => {
     const local = shelf.goals.find((i) => i.id === goal.id);
     const previous = prior ?? discovery?.intents.find((i) => i.intentId === goal.id);
-    open({ kind: "edit", goal: local ? { ...goal, original: local.original } : goal, ...(previous ? { prior: previous } : {}) });
+    const scopedGoal = { ...goal, ...(circleId ? { circleId } : {}), ...(local ? { original: local.original } : {}) };
+    open({ kind: "edit", goal: scopedGoal, ...(previous ? { prior: previous } : {}) });
   };
   const note = (alias: string, peerKey: string) => open({ kind: "note", alias, peerKey });
   const top = () => scroller.current?.scrollTo({ top: 0 });
@@ -194,6 +247,8 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
           onClick={() => navigate("region")}><Globe2 /> 跨区协作</button>}
       </nav>
       <div className="v55-row">
+        {onOpenCircleHub && <button type="button" className="v55-circles-link" data-testid="open-circle-hub"
+          onClick={() => onOpenCircleHub(null, false)}><UsersRound /> 圈子</button>}
         {onOpenAccountSwitch && <button onClick={onOpenAccountSwitch}>登录其他账号</button>}
         <button aria-label={view === "region" ? "刷新跨区协作" : "刷新合作机会"} title="刷新" className="v55-icon"
           disabled={view !== "region" && (loading || busy)} onClick={() => {
@@ -205,6 +260,26 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     </header>
     <div className="v55-scroll" ref={scroller}>
       <div className="v55-content">
+        {onSelectCircle && (view === "home" || view === "goals" || (!!circleId && view === "work")) &&
+          <div className="v55-circle-bar">
+            <label>
+              <span>机会范围</span>
+              <select aria-label="切换机会圈子" data-testid="opportunity-circle-select" value={circleId ?? ""}
+                disabled={busy} onChange={e => onSelectCircle(e.target.value || null)}>
+                <option value="">圈外机会</option>
+                {circleId && !circle && <option disabled value={circleId}>圈子暂不可用</option>}
+                {joinedCircles.map(c => <option value={c.circle_id} key={c.circle_id}>
+                  {circleLabel(c)}
+                </option>)}
+              </select>
+            </label>
+            {circle ? <button type="button" className="v55-link" onClick={() => onOpenCirclePosts?.(circle.circle_id)}>
+              {circle.managed ? "圈内供需" : "圈内动态"} <ArrowRight /></button>
+              : onOpenCircleHub && <button type="button" className="v55-link" onClick={() => onOpenCircleHub(null, false)}>
+                发现圈子 <ArrowRight /></button>}
+            {onOpenCircleHub && <button type="button" className="v55-link" onClick={() => onOpenCircleHub(null, true)}>
+              <Plus /> 创建圈子</button>}
+          </div>}
         {view !== "region" && errorText && <p className="v55-alert" role="alert">{errorText}</p>}
         {region && <RegionWorkspace key={region} region={region} active={regionActive}
           refresh={regionRefresh} setup={onOpenSetup} top={top} />}
@@ -241,6 +316,10 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
           busy={busy} error={error} act={act} back={() => navigate("work")} onOpenSetup={onOpenSetup}
           onSource={() => {
             const id = project.opportunityId;
+            if (project.circleId !== circleId && onSelectCircle) {
+              onSelectCircle(project.circleId ?? null, id);
+              return;
+            }
             if (!discovery?.opportunities.some((o) => o.opportunityId === id)) setPages([]);
             setSelected(id);
             navigate("home");
@@ -269,7 +348,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
             </div>
           </article>)}
           {discovery?.intents.map((i) => <article key={i.intentId} className="v55-panel">
-            <small>{i.alias} · {audiences[i.sharing.audience]} · 有效至 {when(i.sharing.expiresAt)}</small>
+            <small>{i.alias} · {(circleId ? circleAudiences : audiences)[i.sharing.audience]} · 有效至 {when(i.sharing.expiresAt)}</small>
             <h3>{i.goal}</h3>
             <p>{i.modes.map((m) => modes[m]).join("、")} · {i.sharing.prechat ? "已授权规则核对" : "未授权规则核对"}</p>
             {i.sharingNotice && <p>{i.sharingNotice}</p>}
@@ -291,6 +370,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
         }
       }}
       publish={async (intent, draft) => {
+        if (intent.circleId !== circleId) return setError("目标所属圈子已更改，请重新确认。");
         const next = await act({ kind: "save", intent });
         if (next) {
           if (popup.goal.original === idea.trim()) setIdea("");
@@ -298,6 +378,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
             const id = publishedGoalId(intent, next.discovery.intents) ?? draft.id;
             await loadPrivate({ kind: "goal", goal: { ...draft, id }, replaceId: draft.id });
           }
+          if (!active.current) return;
           setSelected(""); navigate("home"); onNotifyToast?.("已更新目标和分享范围");
         }
       }} />}
@@ -305,7 +386,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
       shelf={shelf} write={loadPrivate} close={close} error={diskError} />}
     {popup?.kind === "delete" && <ConfirmSheet title="删除这份本机草稿？" close={close} label="删除草稿"
       busy={busy} error={diskError} confirm={() => {
-        void loadPrivate({ kind: "deleteGoal", id: popup.id }).then((saved) => { if (saved) close(); });
+        void loadPrivate({ kind: "deleteGoal", id: popup.id, ...(circleId ? { circleId } : {}) }).then((saved) => { if (saved) close(); });
       }}>将删除这份草稿和原话。此前发布的目标需另行撤回。</ConfirmSheet>}
     {popup?.kind === "remove" && <ConfirmSheet title="撤回分享？" close={close} label="确认撤回"
       busy={busy} error={error} confirm={() => {
@@ -325,9 +406,10 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     {popup?.kind === "feedback" && current && <Sheet title="调整推荐" close={close} busy={busy} error={error}>
       <div className="v55-form">
         <p>{current.title} · {current.peer.alias}</p>
+        {circleId && <p>跳过和暂停仅在当前圈子生效。停止推荐这位伙伴会同时影响其他圈子和圈外机会。</p>}
         <button disabled={busy} onClick={() => void feedback(current, "direction")}>方向不对，跳过与这位伙伴的这种合作</button>
         <button disabled={busy} onClick={() => void feedback(current, "busy")}>这次没空，暂停推荐这位伙伴 7 天</button>
-        <button disabled={busy} onClick={() => void feedback(current, "block")}>别再推荐这位伙伴</button>
+        <button disabled={busy} onClick={() => void feedback(current, "block")}>别再推荐这位伙伴{circleId && "（所有圈子）"}</button>
       </div>
     </Sheet>}
     {((popup?.kind === "invite" && current?.status !== "verified") || (popup?.kind === "feedback" && !current))

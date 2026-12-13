@@ -20,6 +20,8 @@ export interface V55Sharing {
 }
 
 export interface V55IntentInput {
+  /** Circle membership bounds discovery independently of any narrower sharing choice. */
+  readonly circleId?: string;
   readonly intentId?: string;
   /** Required for edits. A conflicting revision is rejected. */
   readonly version?: number;
@@ -58,6 +60,7 @@ export interface V55DiscoveryParty {
 }
 
 export interface V55Opportunity {
+  readonly circleId?: string;
   readonly opportunityId: string;
   readonly intentId: string;
   /** Pair- and identity-scoped. Never an actor ID, email, handle, or network-wide ID. */
@@ -78,11 +81,14 @@ export interface V55Opportunity {
 }
 
 export interface V55PublicIntent extends V55DiscoveryParty {
+  readonly circleId?: string;
   readonly publicId: string;
   readonly updatedAt: string;
 }
 
 export interface V55DiscoveryView {
+  /** Present only on a response restricted to this circle. */
+  readonly circleId?: string;
   readonly intents: readonly V55Intent[];
   readonly opportunities: readonly V55Opportunity[];
   readonly publicIntents: readonly V55PublicIntent[];

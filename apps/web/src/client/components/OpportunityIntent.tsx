@@ -9,6 +9,17 @@ import { Sheet, modes, terms, when } from "./OpportunityKit.js";
 export const audiences: Record<V55Audience, string> = {
   matching: "仅平台匹配", person: "指定一位伙伴", circle: "指定圈子", members: "平台成员", public: "允许公开浏览",
 };
+export const circleAudiences: Record<V55Audience, string> = {
+  matching: "仅平台匹配", person: "指定圈内伙伴", circle: "仅向圈内匹配对象展示",
+  members: "圈内成员匹配", public: "允许圈内成员浏览",
+};
+// Managed circles omit the owner's handle. The short code still distinguishes identical names.
+export function circleLabel(circle: CircleSummaryView) {
+  const identity = circle.managed || !circle.creator_handle || circle.creator_handle === "unknown"
+    ? "#" + circle.circle_id.slice(-6) : "@" + circle.creator_handle;
+  return circle.title + " · " + identity;
+}
+
 const identities: Record<V55Identity, string> = {
   alias: "始终使用化名", accepted: "双方接受后", invitation: "发出邀请时", recommendation: "推荐时",
 };
@@ -25,6 +36,7 @@ const growthIdeas = [
 
 export function draftGoal(original = "", intent?: V55Intent): LocalGoal {
   return {
+    ...(intent?.circleId ? { circleId: intent.circleId } : {}),
     id: intent?.intentId ?? crypto.getRandomValues(new Uint32Array(4)).join("-"), original,
     goal: intent?.goal ?? "", offers: intent?.offers.join("、") ?? "", needs: intent?.needs.join("、") ?? "",
     modes: intent ? [...intent.modes] : [], term: intent?.term ?? "either",
@@ -73,7 +85,7 @@ function sameScope(first: V55Sharing, second: V55Sharing) {
 
 /** The server may return a pre-existing record for an identical publish. */
 export function publishedGoalId(input: V55IntentInput, intents: readonly V55Intent[]) {
-  return input.intentId ?? intents.find((i) => sameScope(input.sharing, i.sharing)
+  return input.intentId ?? intents.find((i) => input.circleId === i.circleId && sameScope(input.sharing, i.sharing)
     && i.alias === input.alias && i.term === input.term && i.modes.join() === input.modes.join()
     && i.goal === input.goal && i.availability === input.availability && (i.proof ?? "") === (input.proof ?? "")
     && JSON.stringify(i.offers) === JSON.stringify(input.offers) && JSON.stringify(i.needs) === JSON.stringify(input.needs)
@@ -82,7 +94,9 @@ export function publishedGoalId(input: V55IntentInput, intents: readonly V55Inte
 
 /** Explicit allowlist. Do not spread a LocalGoal into an API payload. */
 export function sharedGoal(draft: LocalGoal, sharing: V55Sharing, previous?: V55Intent): V55IntentInput {
+  const circleId = previous?.circleId ?? draft.circleId;
   return {
+    ...(circleId ? { circleId } : {}),
     ...(previous ? { intentId: previous.intentId, version: previous.version } : {}),
     alias: draft.alias.trim(), term: draft.term, modes: draft.modes,
     goal: draft.goal.trim(), offers: splitTags(draft.offers), needs: splitTags(draft.needs),
@@ -116,6 +130,9 @@ export function IntentEditor({ initial, previous, circles, close, publish, keep,
   const [warning, setWarning] = useState("");
   const [ok, setOk] = useState(false);
   const old = previous?.sharing;
+  const circleId = previous?.circleId ?? initial.circleId;
+  const circle = circleId ? circles.find(c => c.circle_id === circleId) : undefined;
+  const labels = circleId ? circleAudiences : audiences;
   const [audience, setAudience] = useState<V55Audience | "local">(old?.audience ?? "local");
   const [target, setTarget] = useState(old?.target ?? "");
   const [identity, setIdentity] = useState<V55Identity>(old?.identity ?? "alias");
@@ -128,13 +145,13 @@ export function IntentEditor({ initial, previous, circles, close, publish, keep,
   const allowedPrechat = peerVisible && prechat;
   const scope: V55Sharing = {
     audience: audience === "local" ? "matching" : audience, expiresAt,
-    ...(audience === "circle" || audience === "person" ? { target: target.trim().replace(/^@/, "") } : {}),
+    ...(audience === "circle" && circleId ? { target: circleId } :
+      audience === "person" ? { target: target.trim().replace(/^@/, "") } : {}),
     identity: peerVisible ? identity : "alias", prechat: allowedPrechat,
     relay: peerVisible ? relay : [], assistantFields: allowedPrechat ? assistant : [],
   };
   const selected = sharedGoal(draft, scope, previous);
-  const scopeName = audience === "circle" ? circles.find((c) => c.circle_id === target)?.title
-    : audience === "person" ? "@" + scope.target : audiences[scope.audience];
+  const scopeName = audience === "person" ? "@" + scope.target : labels[scope.audience];
   const shown = viewer === "platform" ? fieldKeys : viewer === "peer" ? scope.relay : scope.assistantFields ?? [];
   const scopeChanged = previous && !sameScope(previous.sharing, scope);
   const fieldsChanged = previous ? fieldKeys.filter((k) => JSON.stringify(selected[k] ?? "") !== JSON.stringify(previous[k] ?? "")) : [];
@@ -150,7 +167,7 @@ export function IntentEditor({ initial, previous, circles, close, publish, keep,
       setStep("scope");
     } else if (step === "scope") {
       if (audience === "local") return keep(draft);
-      if ((audience === "person" && !scope.target) || (audience === "circle" && !scopeName)) {
+      if ((audience === "person" && !scope.target) || (audience === "circle" && !circle)) {
         return setWarning("请选择有效的接收对象。");
       }
       if (Date.parse(expiresAt) <= Date.now()) return setWarning("请重新设置有效期。");
@@ -162,6 +179,10 @@ export function IntentEditor({ initial, previous, circles, close, publish, keep,
   return <Sheet title={step === "edit" ? previous ? "编辑目标" : "写下合作目标"
     : step === "scope" ? "谁能看到什么" : "确认分享内容"} close={close} busy={busy} error={error}>
     <div className="v55-form" key={step}>
+      {circleId && <p className="v55-soft">
+        <b>{circle ? circleLabel(circle) : "正在确认圈子资格"}</b>
+        <br />此目标仅在该圈内匹配，原话和未发布的草稿留在本机。
+      </p>}
       {step === "edit" && <>
         <div className="v55-soft">
           <label><span><LockKeyhole /> 我的原话 · 仅本机</span>
@@ -205,12 +226,12 @@ export function IntentEditor({ initial, previous, circles, close, publish, keep,
           setAudience(e.target.value as V55Audience | "local"); setTarget(""); setIdentity("alias"); setPrechat(false);
         }}>
           <option value="local">仅本机 · 不上传</option>
-          {(Object.keys(audiences) as V55Audience[]).map((k) => <option key={k} value={k}>{audiences[k]}</option>)}
+          {(Object.keys(labels) as V55Audience[]).filter(k =>
+            circleId ? (k !== "members" || old?.audience === "members") : k !== "circle"
+          ).map((k) => <option key={k} value={k}>{labels[k]}</option>)}
         </select></label>
         {audience === "person" && <label>对方账号<input value={target} maxLength={80} placeholder="@账号" onChange={(e) => setTarget(e.target.value)} /></label>}
-        {audience === "circle" && <label>已加入的圈子<select value={target} onChange={(e) => setTarget(e.target.value)}>
-          <option value="">{circles.length ? "选择圈子" : "请先在广场加入圈子"}</option>
-          {circles.map((c) => <option value={c.circle_id} key={c.circle_id}>{c.title}</option>)}</select></label>}
+        {!circleId && <small>当前为圈外目标。需要圈内匹配时，请先保存草稿，再到合作机会选择圈子单独起草。</small>}
         {audience === "local" ? <p>草稿保存在这台设备当前账号下。{previous ? "原有分享继续生效，可在「我的目标」单独撤回。" : "准备好后可从「我的目标」继续编辑。"}</p>
           : <p className="v55-hint">平台会收到合作目标、供需、时间、经验、化名和方式，用于双向匹配。原话与私人备注留在本机。</p>}
         {audience === "matching" && <p className="v55-soft">平台将保存这份目标并建立匹配索引，不向他人或助手展示。开启双向展示后才能收到推荐。</p>}
@@ -240,7 +261,7 @@ export function IntentEditor({ initial, previous, circles, close, publish, keep,
         {previous && <div className="v55-soft"><b>本次修改</b>
           <p>{[...fieldsChanged.map((k) => fields[k]), previousTags ? "化名或合作方式" : "", scopeChanged ? "可见范围或授权" : ""].filter(Boolean).join("、") || "内容未变"}</p>
           <details><summary>查看上次分享</summary>
-            <p>{previous.alias} · {audiences[previous.sharing.audience]} · {when(previous.sharing.expiresAt)}</p>
+            <p>{previous.alias} · {labels[previous.sharing.audience]} · {when(previous.sharing.expiresAt)}</p>
             {fieldKeys.map((k) => <p key={k}>{fields[k]} {String(previous[k] || "未填写")}</p>)}
             <p>本人可见 {previous.sharing.relay.map((k) => fields[k]).join("、") || "无"}</p>
             <p>助手可见 {previous.sharing.prechat ? (previous.sharing.assistantFields ?? previous.sharing.relay).map((k) => fields[k]).join("、") : "未开启"}</p>
@@ -266,7 +287,7 @@ export function IntentEditor({ initial, previous, circles, close, publish, keep,
         <Save /> 仅存本机</button> : <button type="button" disabled={busy} onClick={() => {
           setWarning(""); setStep(step === "confirm" ? "scope" : "edit");
         }}><ArrowLeft /> 上一步</button>}
-      <button type="button" className="v55-primary" disabled={busy || (step === "confirm" && !ok)} onClick={advance}>
+      <button type="button" className="v55-primary" disabled={busy || (step === "confirm" && (!ok || !!circleId && !circle))} onClick={advance}>
         {step === "edit" ? <>设置分享 <ArrowRight /></> : step === "scope" ? audience === "local" ? "保存草稿" : <><Eye /> 预览分享</>
           : audience === "matching" ? "确认用于匹配" : "确认发布"}</button>
     </footer>

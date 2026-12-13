@@ -605,6 +605,88 @@ describe("V55 — mounted client state", () => {
     return mount(createElement(OpportunityHome, { me, apiBaseUrl: "", initialProjectId, onOpenPlaza: noop }));
   }
 
+  it("isolates drafts and rejects a late page when switching between circles", async () => {
+    const view = await openApp();
+    const joined = ["杭州", "上海"].map((city) => ({
+      circle_id: city, slug: city, title: city + "网球", geo_city: city, monogram: "", mineral_tone: "slate" as const,
+      creator_handle: me.handle, creator_display_name: me.display_name, manifesto: "", domain_tags: ["网球"],
+      steward_bot_handle: null, steward_bot_display_name: "", steward_rules_zh: "", member_count: 2,
+      post_count: 0, essence_count: 0, viewer_pairing_count: 0, active_pairing_count: 0,
+      steward_intercepted_7d: 0, steward_paired_7d: 0, steward_whisper_zh: "", joined_by_me: true,
+      managed: true, my_role: "member" as const, my_reputation_score: null, created_at: at(0), updated_at: at(0),
+    }));
+    vi.spyOn(platformApi, "listCircles").mockResolvedValue({ joined, discover: [], total: 2 });
+    const goals = joined.map(c => ({ ...draftGoal(c.title + "草稿"), id: "same-local-id", circleId: c.circle_id }));
+    vi.mocked(memory.accessShelf).mockResolvedValue({ shelf: { ...emptyShelf(), goals }, notesChanged: false });
+    const late = Promise.withResolvers<V55Home>();
+    const page = (circleId: string): V55Home => ({
+      ...home, discovery: { ...home.discovery, circleId, opportunities: [], intents: [],
+        nextCursor: circleId === "杭州" ? "hz-next" : null },
+    });
+    let legacyServer = false;
+    const requests = vi.mocked(v55Api.home).mockImplementation(async (cursor, circleId) => {
+      if (legacyServer || !circleId) return home;
+      return cursor ? late.promise : page(circleId);
+    });
+    await authenticate(view, "login");
+    const choose = async (id: string) => {
+      const picker = view.find("select", "切换机会圈子");
+      picker.value = id;
+      await view.emit("change", picker);
+    };
+    await choose("杭州");
+    expect(view.find("strong", "杭州网球草稿")).toBeDefined();
+    await view.click("更多可能");
+    expect(v55Api.home).toHaveBeenLastCalledWith("hz-next", "杭州");
+    await choose("上海");
+    expect(v55Api.home).toHaveBeenLastCalledWith(undefined, "上海");
+    await act(async () => late.resolve(page("杭州")));
+    expect(view.find("strong", "上海网球草稿")).toBeDefined();
+    expect(view.nodes().some(n => n.textContent === "杭州网球草稿")).toBe(false);
+    expect(view.nodes().filter(n => n.attributes["aria-label"] === "刷新合作机会").length).toBe(1);
+    legacyServer = true;
+    requests.mockClear();
+    const expectBlocked = () => {
+      expect(view.find("p", "服务端未确认当前圈子，已停止显示和发布。请刷新后再试。")).toBeDefined();
+      expect(view.nodes().some(n => n.textContent === op.title)).toBe(false);
+      expect(view.nodes().some(n => n.attributes["data-testid"] === "opportunity-card")).toBe(false);
+    };
+    await view.click("刷新合作机会");
+    expect(requests.mock.calls).toEqual([[undefined, "上海"]]);
+    expectBlocked();
+    await act(async () => timers.get(15000)?.());
+    expect(requests.mock.calls).toEqual([[undefined, "上海"], [undefined, "上海"]]);
+    expectBlocked();
+    const hub = vi.spyOn(platformApi, "circleHub").mockResolvedValue({
+      circles: [], listings: [], recommendations: [], notices: [],
+    });
+    const legacy = vi.spyOn(platformApi, "getCircleDetail");
+    await view.click("广场动态");
+    expect(view.find("select", "plaza-circle-select").options.map(o => o.attributes.value)).toEqual([""]);
+    await view.click("sidebar-circle-上海");
+    expect(view.find("main", "circle-hub")).toBeDefined();
+    expect(hub).toHaveBeenCalledWith({ kind: "view", circleId: "上海" });
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
+  it("sends scoped goals to the circle endpoint and only associates same-circle acknowledgements", async () => {
+    const goal = { ...draftGoal("私人草稿", intent), circleId: "hz" };
+    const shared = sharedGoal(goal, { ...intent.sharing, audience: "circle", target: "hz" });
+    const other = { ...intent, ...shared, circleId: "sh" };
+    expect(publishedGoalId(shared, [other])).toBeUndefined();
+    const mine = { ...intent, ...shared, intentId: "mine-hz" };
+    expect(publishedGoalId(shared, [other, mine])).toBe(mine.intentId);
+    const request = vi.fn(async () => Response.json({ ...home, discovery: {
+      ...home.discovery, circleId: "hz", intents: [mine], opportunities: [],
+    } }));
+    vi.stubGlobal("fetch", request);
+    await v55Api.act({ kind: "save", intent: shared });
+    expect(request).toHaveBeenCalledWith("/v1/platform/collaboration/circle?circleId=hz", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ kind: "save", intent: shared }),
+    }));
+    expect(JSON.stringify(request.mock.calls)).not.toContain("私人草稿");
+  });
+
   it("keeps a long chat draft and open authorization sheet through polling and manual failures", async () => {
     const view = await opportunities({ ...home, projects: [{ ...project, phase: "proposal", artifact: null }] }, project.id);
     const chat = view.find("textarea");

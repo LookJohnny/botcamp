@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import {
-  API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope,
+  API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint,
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
@@ -155,6 +155,7 @@ function jsonObject(value: unknown): value is Record<string, unknown> {
 
 function isLocalGoal(goal: unknown): goal is LocalGoal {
   return jsonObject(goal) && typeof goal.id === "string" && !!goal.id.trim() &&
+    (goal.circleId === undefined || (typeof goal.circleId === "string" && !!goal.circleId.trim())) &&
     Array.isArray(goal.modes) && goal.modes.every(mode => ["workshop", "diagnosis", "cofound", "project"].includes(mode)) &&
     (goal.term === "short" || goal.term === "long" || goal.term === "either") &&
     ["original", "goal", "offers", "needs", "alias", "availability", "proof"].every(k => typeof goal[k] === "string");
@@ -168,8 +169,11 @@ function shelfChange(input: Record<string, unknown>, projects: V55Home["projects
       if (typeof value === "boolean") return { kind, value };
       break;
     case "bookmark":
-    case "deleteGoal":
       if (key(id)) return { kind, id };
+      break;
+    case "deleteGoal":
+      if (key(id) && input.circleId === undefined) return { kind, id };
+      if (key(id) && key(input.circleId)) return { kind, id, circleId: input.circleId };
       break;
     case "note":
       if (key(peerKey) && key(input.alias) && typeof input.reason === "string") {
@@ -189,7 +193,8 @@ function shelfChange(input: Record<string, unknown>, projects: V55Home["projects
       if (isLocalGoal(goal)) {
         const { id, original, goal: text, offers, needs, modes, term, alias, availability, proof } = goal;
         return {
-          kind, goal: { id, original, goal: text, offers, needs, modes, term, alias, availability, proof },
+          kind, goal: { id, original, goal: text, offers, needs, modes, term, alias, availability, proof,
+            ...(goal.circleId ? { circleId: goal.circleId } : {}) },
           ...(key(input.replaceId) ? { replaceId: input.replaceId } : {}),
         };
       }
@@ -265,6 +270,12 @@ const regionActions = [
 const regionalReads = ["home", "sync", "messages"];
 
 async function collabCommand(args: readonly string[]) {
+  if (args[0] === "circle" && ["--help", "-h"].includes(args[1] ?? "")) return {
+    usage: "collab circle (--db-path FILE | --api-url URL) [--json CircleHubAction] (BOTCAMP_SESSION_TOKEN)",
+    reads: [{kind: "discover"}, {kind: "view", circleId: "…"}, {kind: "suggest", circleId: "…", text: "周六找网球搭子"}],
+    decisions: "Use confirmed:true only after personal review. Suggestions are drafts and never publish.",
+    model: "For an optional local model draft, personally confirm useModel:true and confirmed:true on suggest. Check suggestion.method and warnings for fallback.",
+  };
   const regional = args[0] === "region";
   if (regional) args = args.slice(1);
   if (regional && (!args.length || args[0] === "--help" || args[0] === "-h")) return {
@@ -279,7 +290,8 @@ async function collabCommand(args: readonly string[]) {
     usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL>) --token <human session> [--json <object>]",
     actions: ["home", ...collabActions, "shelf"],
     regional: "collab region --help",
-    input: "Use the V55Action fields for the chosen command. home accepts cursor or projectId. BOTCAMP_SESSION_TOKEN can replace --token.",
+    circles: "collab circle --help",
+    input: "Use the V55Action fields for the chosen command. Add circleId to restrict an operation to one circle. home accepts cursor or projectId. BOTCAMP_SESSION_TOKEN can replace --token.",
     shelf: "Use one private JSON file per account outside the installation. Relative paths use the calling directory, then an existing legacy file. Omit --json to read, or supply a ShelfChange. history uses your visible projects.",
     examples: [
       'collab home --db-path platform.sqlite',
@@ -296,7 +308,7 @@ async function collabCommand(args: readonly string[]) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf","circle",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if (!!apiUrl === !!dbPath) invalidCli("Choose exactly one of --api-url and --db-path.");
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
@@ -312,17 +324,18 @@ async function collabCommand(args: readonly string[]) {
   if (!token) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "A human session token is required.");
   const input: unknown = JSON.parse(values.json ?? "{}");
   if (!jsonObject(input)) invalidCli("--json must contain an object.");
-  if (action !== "shelf" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
+  if (action !== "shelf" && action !== "circle" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
   if (action === "home" && input.cursor !== undefined && typeof input.cursor !== "string") invalidCli("Invalid cursor.");
   const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
-  const body = action === "home" || action === "shelf" ? undefined : { ...input, kind: action };
+  const body = ["home", "shelf", "circle"].includes(action) ? undefined : { ...input, kind: action };
 
   async function request(route: string, payload?: Record<string, unknown>) {
     let response: Response;
     let result: unknown;
     try {
       response = await fetch(apiUrl + route, {
-        method: payload ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(30_000),
+        method: payload ? "POST" : "GET", redirect: "error",
+        signal: AbortSignal.timeout(action === "circle" && payload?.useModel === true ? 50_000 : 30_000),
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         ...(payload ? { body: JSON.stringify(payload) } : {}),
       });
@@ -372,14 +385,30 @@ async function collabCommand(args: readonly string[]) {
     if (actor && actor.kind !== "human") {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
     }
+    if (action === "circle") {
+      const circleAction = values.json === undefined ? { kind: "discover" } : input;
+      if (!local || !actor) return await request("/v1/platform/circle-hub", circleAction);
+      const result = await local.circleHubRequest(actor.actor_id, circleAction);
+      if (local.resolveActorBySessionToken(token)?.actor_id !== actor.actor_id) {
+        throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "The session has changed.");
+      }
+      return result;
+    }
+    const intent = action === "save" && jsonObject(input.intent) ? input.intent : undefined;
+    const sharing = intent && jsonObject(intent.sharing) ? intent.sharing : undefined;
+    const intentCircle = intent?.circleId ?? (sharing?.audience === "circle" ? sharing.target : undefined);
+    const scope = input.circleId === undefined ? intentCircle : input.circleId;
+    if (scope !== undefined && (typeof scope !== "string" || !scope.trim() || scope.length > 120)) {
+      invalidCli("Invalid circleId.");
+    }
+    const circleId = scope?.trim();
     async function home(): Promise<V55Home> {
       if (local && actor) {
         const service = collaborationFor(local);
-        if (body) service.act(actor.actor_id, body);
-        return service.home(actor.actor_id, cursor);
+        if (body) service.act(actor.actor_id, body, circleId);
+        return service.home(actor.actor_id, cursor, circleId);
       }
-      const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
-      return await request("/v1/platform/collaboration" + query, body) as V55Home;
+      return await request(collaborationEndpoint({ circleId, cursor }), body) as V55Home;
     }
     if (file && actor) {
       const projects = input.kind === "history" ? (await home()).projects : [];

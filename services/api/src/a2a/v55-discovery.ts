@@ -41,6 +41,7 @@ interface Pair {
   b: string;
   a_owner: string;
   b_owner: string;
+  circle_id: string;
   mode: V55Mode;
   status: V55Opportunity["status"];
   updated: string;
@@ -78,11 +79,6 @@ function readEntry(row: IntentRow): Entry {
   };
 }
 
-function ordinal(value: string): number {
-  if (!/^[0-9]{1,8}$/.test(value)) invalid("分页标识无效。");
-  return Number(value);
-}
-
 /** All mutations including mutual quota reservations are atomic, also inside a caller's transaction. */
 export class V55Discovery {
   private readonly db: DatabaseSync;
@@ -100,21 +96,22 @@ export class V55Discovery {
       CREATE TABLE IF NOT EXISTS v55_discovery_intents (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL,
         expires INTEGER NOT NULL, recipient TEXT NOT NULL, policy TEXT NOT NULL, tokens TEXT NOT NULL,
-        audience TEXT NOT NULL, updated TEXT NOT NULL, fingerprint TEXT NOT NULL
+        audience TEXT NOT NULL, updated TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        circle_id TEXT NOT NULL DEFAULT ''
       );
       CREATE INDEX IF NOT EXISTS v55_intents_owner ON v55_discovery_intents(owner, fingerprint);
       CREATE INDEX IF NOT EXISTS v55_intents_expiry ON v55_discovery_intents(expires);
       CREATE INDEX IF NOT EXISTS v55_intents_public ON v55_discovery_intents(audience, updated DESC, id);
       CREATE TABLE IF NOT EXISTS v55_discovery_terms (
         side TEXT NOT NULL, token TEXT NOT NULL, intent TEXT NOT NULL,
-        recommendable INTEGER NOT NULL,
+        recommendable INTEGER NOT NULL, circle_id TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (side, token, intent)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS v55_terms_intent ON v55_discovery_terms(intent);
       CREATE TABLE IF NOT EXISTS v55_discovery_pairs (
         id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, a_owner TEXT NOT NULL,
         b_owner TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
-        score INTEGER NOT NULL, updated TEXT NOT NULL, UNIQUE (a, b, mode)
+        score INTEGER NOT NULL, updated TEXT NOT NULL, circle_id TEXT NOT NULL DEFAULT '', UNIQUE (a, b, mode)
       );
       CREATE INDEX IF NOT EXISTS v55_pairs_b ON v55_discovery_pairs(b);
       CREATE INDEX IF NOT EXISTS v55_pairs_owner_a ON v55_discovery_pairs(a_owner, b_owner);
@@ -132,17 +129,94 @@ export class V55Discovery {
       END;
       CREATE TABLE IF NOT EXISTS v55_discovery_feedback (
         owner TEXT NOT NULL, peer TEXT NOT NULL, reason TEXT NOT NULL, mode TEXT NOT NULL,
-        until_ms INTEGER NOT NULL, PRIMARY KEY (owner, peer, reason, mode)
+        until_ms INTEGER NOT NULL, circle_id TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (owner, peer, reason, mode, circle_id)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS v55_busy_due ON v55_discovery_feedback(until_ms) WHERE reason='busy';
     `);
     this.sql("INSERT OR IGNORE INTO v55_discovery_meta VALUES ('salt', ?)").run(randomBytes(32).toString("hex"));
     this.salt = String(this.sql("SELECT value FROM v55_discovery_meta WHERE name='salt'").get()?.value);
+    if (!this.sql("SELECT 1 FROM pragma_table_info('v55_discovery_intents') WHERE name='circle_id'").get()) {
+      this.upgradeCircles();
+    }
     if (!this.sql("SELECT 1 FROM pragma_table_info('v55_discovery_terms') WHERE name='recommendable'").get()) {
       this.upgradeTerms();
     }
-    db.exec(`CREATE INDEX IF NOT EXISTS v55_recommendable_terms ON v55_discovery_terms(side, token, intent)
-      WHERE recommendable=1`);
+    db.exec(`CREATE INDEX IF NOT EXISTS v55_recommendable_terms ON v55_discovery_terms(circle_id, side, token, intent)
+        WHERE recommendable=1;
+      CREATE INDEX IF NOT EXISTS v55_feed ON v55_discovery_intents(circle_id, audience, updated DESC, id);
+      CREATE INDEX IF NOT EXISTS v55_scope_owner ON v55_discovery_intents(circle_id, owner);
+      CREATE INDEX IF NOT EXISTS v55_scope_a ON v55_discovery_pairs(circle_id, a_owner);
+      CREATE INDEX IF NOT EXISTS v55_scope_b ON v55_discovery_pairs(circle_id, b_owner);`);
+    this.installScopeCleanup();
+  }
+
+  // Membership can change through governance or sync, outside collaboration routes.
+  // Keep the author's own intent editable and accepted rooms intact. Removing a pair
+  // also drops its pending retry via v55_pair_forget_retry.
+  private installScopeCleanup(): void {
+    if (this.table("dist_circle_members")) {
+      this.db.exec(`CREATE TRIGGER IF NOT EXISTS v55_member_exit AFTER DELETE ON dist_circle_members BEGIN
+        DELETE FROM v55_discovery_pairs WHERE circle_id=OLD.circle_id
+          AND (a_owner=OLD.actor_id OR b_owner=OLD.actor_id);
+        DELETE FROM v55_discovery_terms WHERE intent IN (
+          SELECT id FROM v55_discovery_intents WHERE circle_id=OLD.circle_id
+            AND (owner=OLD.actor_id OR recipient=OLD.actor_id));
+        UPDATE v55_discovery_intents SET policy='', fingerprint=id WHERE circle_id=OLD.circle_id
+          AND (owner=OLD.actor_id OR recipient=OLD.actor_id);
+      END;`);
+    }
+    if (this.table("circle_policies")) {
+      this.db.exec(`CREATE TRIGGER IF NOT EXISTS v55_policy_change
+        AFTER UPDATE OF version, archived ON circle_policies
+        WHEN OLD.version<>NEW.version OR OLD.archived<>NEW.archived BEGIN
+          DELETE FROM v55_discovery_pairs WHERE circle_id=OLD.circle_id;
+          DELETE FROM v55_discovery_terms WHERE circle_id=OLD.circle_id;
+          UPDATE v55_discovery_intents SET policy='', fingerprint=id WHERE circle_id=OLD.circle_id;
+        END;`);
+    }
+  }
+
+  // Only a previously confirmed circle audience may become a scoped intent.
+  // Preserve valid source IDs for pending invitations. The delete trigger cancels
+  // old cross-scope retries without refunding the daily verification budget.
+  private upgradeCircles(): void {
+    this.atomic(() => {
+      this.db.exec(`
+        ALTER TABLE v55_discovery_intents ADD COLUMN circle_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE v55_discovery_terms ADD COLUMN circle_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE v55_discovery_pairs ADD COLUMN circle_id TEXT NOT NULL DEFAULT '';
+        UPDATE v55_discovery_intents SET circle_id=json_extract(payload,'$.sharing.target'),
+          payload=json_set(payload,'$.circleId',json_extract(payload,'$.sharing.target'))
+          WHERE audience='circle';
+        UPDATE v55_discovery_terms AS t SET circle_id=i.circle_id FROM v55_discovery_intents i
+          WHERE t.intent=i.id AND i.circle_id<>'';
+        UPDATE v55_discovery_pairs AS p SET circle_id=i.circle_id FROM v55_discovery_intents i
+          WHERE p.a=i.id AND i.circle_id<>'';
+        DELETE FROM v55_discovery_pairs AS p WHERE NOT EXISTS (
+          SELECT 1 FROM v55_discovery_intents i WHERE i.id=p.b AND i.circle_id=p.circle_id);
+        DROP INDEX IF EXISTS v55_recommendable_terms;
+
+        ALTER TABLE v55_discovery_feedback RENAME TO v55_feedback_legacy;
+        CREATE TABLE v55_discovery_feedback (
+          owner TEXT NOT NULL, peer TEXT NOT NULL, reason TEXT NOT NULL, mode TEXT NOT NULL,
+          until_ms INTEGER NOT NULL, circle_id TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (owner, peer, reason, mode, circle_id)
+        ) WITHOUT ROWID;
+        INSERT INTO v55_discovery_feedback SELECT *, '' FROM v55_feedback_legacy;
+        -- Old pauses and dismissals had no recorded origin. Respect them in all
+        -- the author's existing scopes, without carrying them to new circles.
+        INSERT OR IGNORE INTO v55_discovery_feedback
+          SELECT f.*,i.circle_id FROM v55_feedback_legacy f JOIN v55_discovery_intents i ON i.owner=f.owner
+          WHERE f.reason<>'block' AND i.circle_id<>'';
+        DROP TABLE v55_feedback_legacy;
+        CREATE INDEX v55_busy_due ON v55_discovery_feedback(until_ms) WHERE reason='busy';
+      `);
+      if (this.table("v55_rooms")) {
+        this.db.exec(`UPDATE v55_rooms AS r SET state=json_set(state,'$.circleId',p.circle_id)
+          FROM v55_discovery_pairs p WHERE r.source=p.id AND p.circle_id<>''`);
+      }
+    });
   }
 
   private sql(query: string): StatementSync {
@@ -184,9 +258,9 @@ export class V55Discovery {
   private indexTerms(intent: V55Intent): V55Terms {
     const tokens = { needs: resourceTokens(intent.needs, "needs"), offers: resourceTokens(intent.offers, "offers") };
     const eligible = Number(canRecommend(intent) && tokens.needs.length > 0 && tokens.offers.length > 0);
-    const insert = this.sql("INSERT INTO v55_discovery_terms (side,token,intent,recommendable) VALUES (?,?,?,?)");
+    const insert = this.sql("INSERT INTO v55_discovery_terms (side,token,intent,recommendable,circle_id) VALUES (?,?,?,?,?)");
     for (const side of ["needs", "offers"] as const) {
-      for (const token of tokens[side]) insert.run(side, token, intent.intentId, eligible);
+      for (const token of tokens[side]) insert.run(side, token, intent.intentId, eligible, intent.circleId ?? "");
     }
     return tokens;
   }
@@ -234,26 +308,48 @@ export class V55Discovery {
     return row ? readEntry(row) : null;
   }
 
-  private circlePolicy(circleId: string, owner: string): string {
+  /** Membership and policies are always read from the current server, including on replay. */
+  private circlePolicy(circleId: string, owner: string, readOnly = false): string {
     if (!this.table("dist_circles") || !this.table("dist_circle_members")) return "";
     const row = this.sql(`SELECT c.manifesto, c.steward_rules_zh, c.steward_blacklist_json,
       c.steward_custom_blacklist_json, m.joined_at FROM dist_circles c
       JOIN dist_circle_members m ON m.circle_id=c.circle_id
       WHERE c.circle_id=? AND m.actor_id=?`).get(circleId, owner);
-    return row ? this.key("policy", JSON.stringify(row)) : "";
+    if (!row) return "";
+    const policy = this.table("circle_policies") &&
+      this.sql("SELECT archived,version FROM circle_policies WHERE circle_id=?").get(circleId);
+    if (!policy) return this.key("policy", JSON.stringify(row));
+    if (policy.archived) return "";
+    if (this.table("circle_sanctions")) {
+      const penalty = this.sql("SELECT muted,removed FROM circle_sanctions WHERE circle_id=? AND actor_id=?")
+        .get(circleId, owner);
+      if (penalty?.removed || (penalty?.muted && !readOnly)) return "";
+    }
+    return this.key("policy", JSON.stringify(row), String(policy.version));
+  }
+
+  assertCircle(owner: string, circleId: string): void {
+    if (!circleId || !this.circlePolicy(circleId, owner, true)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "当前账号不能访问该圈子。");
+    }
+  }
+
+  private grantPolicy(circleId: string, owner: string, recipient: string): string {
+    const author = this.circlePolicy(circleId, owner);
+    if (!recipient || !author) return author;
+    const receiver = this.circlePolicy(circleId, recipient, true);
+    return receiver ? this.key("direct", author, receiver) : "";
   }
 
   private permits(side: Entry, peer: string): boolean {
-    const share = side.intent.sharing;
+    const { sharing, circleId } = side.intent;
     if (!canRecommend(side.intent)) return false;
-    if (share.audience === "person") return side.recipient === peer;
-    if (share.audience !== "circle") return true;
-    return Boolean(share.target && side.policy &&
-      this.circlePolicy(share.target, side.owner) === side.policy &&
-      this.circlePolicy(share.target, peer));
+    if (sharing.audience === "person" && side.recipient !== peer) return false;
+    if (sharing.audience === "circle" && (!circleId || sharing.target !== circleId)) return false;
+    return !circleId || (!!side.policy && this.grantPolicy(circleId, side.owner, side.recipient) === side.policy);
   }
 
-  private excluded(a: string, b: string, now: number, mode: V55Mode | "" = ""): boolean {
+  private excluded(a: string, b: string, now: number, circle: string, mode: V55Mode | "" = ""): boolean {
     if (a === b) return true;
     if (this.table("bc_actor_blocks") &&
         this.sql(`SELECT 1 FROM bc_actor_blocks WHERE
@@ -261,26 +357,28 @@ export class V55Discovery {
           (blocker_actor_id=? AND blocked_actor_id=?) LIMIT 1`).get(a, b, b, a)) return true;
     return Boolean(this.sql(`SELECT 1 FROM v55_discovery_feedback
       WHERE ((owner=? AND peer=?) OR (owner=? AND peer=?))
-      AND (mode='' OR mode=?) AND until_ms>? LIMIT 1`).get(a, b, b, a, mode, now));
+      AND (reason='block' OR circle_id=?) AND (mode='' OR mode=?) AND until_ms>? LIMIT 1`)
+      .get(a, b, b, a, circle, mode, now));
   }
 
   private bilateral(a: Entry, b: Entry): boolean {
-    const left = a.intent.sharing;
-    const right = b.intent.sharing;
-    if (left.audience === "circle" && right.audience === "circle" && left.target !== right.target) return false;
-    return this.permits(a, b.owner) && this.permits(b, a.owner);
+    return a.intent.circleId === b.intent.circleId && this.permits(a, b.owner) && this.permits(b, a.owner);
   }
 
-  save(ownerId: string, raw: unknown): V55Intent {
+  save(ownerId: string, raw: unknown, scope?: string): V55Intent {
     const now = this.now();
     const input = parseIntent(raw, now);
     if (!ownerId) notFound();
+    if (scope !== undefined && scope !== input.circleId) invalid("请选择本圈的合作目标。");
     return this.atomic(() => {
       this.ranked = 0;
       this.prune(now);
       const existing = input.intentId ? this.entry(input.intentId, now) : null;
       if (input.intentId && (!existing || existing.owner !== ownerId)) notFound();
       if (existing && existing.intent.version !== input.version) conflict("目标已经更新，请重新核对分享范围。");
+      if (existing && input.circleId !== existing.intent.circleId) {
+        conflict("已有目标不可跨圈移动。请在新圈预览并另行发布。");
+      }
       const { audience, target, expiresAt } = input.sharing;
       let recipient = "";
       let policy = "";
@@ -290,12 +388,14 @@ export class V55Discovery {
         if (!actor || actor.actor_id === ownerId) invalid("请选择其他用户的账号。");
         recipient = String(actor.actor_id);
       }
-      if (audience === "circle") {
-        policy = this.circlePolicy(target ?? "", ownerId);
-        if (!policy) invalid("只能向自己所在的圈子分享。");
+      if (input.circleId) {
+        policy = this.grantPolicy(input.circleId, ownerId, recipient);
+        if (!policy) invalid("请确认圈子、成员身份和发言权限。");
       }
+      // A legacy circle audience already included the confirmed circle in target.
       const fingerprint = this.key("intent", recipient, policy,
-        JSON.stringify({ ...input, version: undefined, intentId: undefined }));
+        JSON.stringify({ ...input, version: undefined, intentId: undefined,
+          circleId: audience === "circle" ? undefined : input.circleId }));
       const duplicate = this.sql(`SELECT id, payload FROM v55_discovery_intents
         WHERE owner=? AND fingerprint=? LIMIT 1`).get(ownerId, fingerprint);
       if (duplicate && (!existing || duplicate.id === input.intentId)) {
@@ -314,13 +414,13 @@ export class V55Discovery {
       if (existing) this.removeIndexes(id);
       const tokens = this.indexTerms(intent);
       this.sql(`INSERT INTO v55_discovery_intents
-        (id,owner,payload,expires,recipient,policy,tokens,audience,updated,fingerprint)
-        VALUES (?,?,?,?,?,?,?,?,?,?)
+        (id,owner,payload,expires,recipient,policy,tokens,audience,updated,fingerprint,circle_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, expires=excluded.expires,
         recipient=excluded.recipient, policy=excluded.policy, tokens=excluded.tokens,
         audience=excluded.audience, updated=excluded.updated, fingerprint=excluded.fingerprint`)
         .run(id, ownerId, JSON.stringify(intent), Date.parse(expiresAt), recipient, policy,
-          JSON.stringify(tokens), audience, intent.updatedAt, fingerprint);
+          JSON.stringify(tokens), audience, intent.updatedAt, fingerprint, intent.circleId ?? "");
       if (canRecommend(intent) && tokens.needs.length && tokens.offers.length) {
         this.discover({ owner: ownerId, recipient, policy, tokens, intent }, now);
       }
@@ -328,8 +428,9 @@ export class V55Discovery {
     });
   }
 
-  remove(ownerId: string, intentId: string): { removed: boolean } {
+  remove(ownerId: string, intentId: string, scope?: string): { removed: boolean } {
     return this.atomic(() => {
+      if (scope !== undefined && this.entry(intentId, this.now())?.intent.circleId !== scope) notFound();
       const result = this.sql("DELETE FROM v55_discovery_intents WHERE id=? AND owner=?").run(intentId, ownerId);
       if (!result.changes) notFound();
       this.removeIndexes(intentId);
@@ -342,16 +443,17 @@ export class V55Discovery {
   private candidates(current: Entry): Set<string> {
     const ids = new Set<string>();
     const { needs, offers } = current.tokens;
+    const circle = current.intent.circleId ?? "";
     const perToken = Math.max(1, Math.floor(RANK_LIMIT / (needs.length + offers.length)));
     const pivot = current.intent.version === 1 ? current.intent.intentId : randomUUID();
     for (const [side, tokens] of [["offers", needs], ["needs", offers]] as const) {
       for (const token of tokens) {
         const first = this.sql(`SELECT intent FROM v55_discovery_terms
-          WHERE recommendable=1 AND side=? AND token=? AND intent>? ORDER BY intent LIMIT ?`).all(side, token, pivot, perToken);
+          WHERE recommendable=1 AND circle_id=? AND side=? AND token=? AND intent>? ORDER BY intent LIMIT ?`).all(circle, side, token, pivot, perToken);
         const last = first.length === perToken ? [] :
           this.sql(`SELECT intent FROM v55_discovery_terms
-            WHERE recommendable=1 AND side=? AND token=? AND intent<? ORDER BY intent LIMIT ?`)
-            .all(side, token, pivot, perToken - first.length);
+            WHERE recommendable=1 AND circle_id=? AND side=? AND token=? AND intent<? ORDER BY intent LIMIT ?`)
+            .all(circle, side, token, pivot, perToken - first.length);
         for (const row of [...first, ...last]) {
           if (row.intent === current.intent.intentId) continue;
           ids.add(String(row.intent));
@@ -373,7 +475,7 @@ export class V55Discovery {
         Number(Boolean(current.intent.availability && peer.intent.availability)) +
         Number(Boolean(current.intent.proof && peer.intent.proof));
       for (const mode of compatibleModes(current.intent, peer.intent, [...incoming, ...outgoing])) {
-        if (this.excluded(current.owner, peer.owner, now, mode)) continue;
+        if (this.excluded(current.owner, peer.owner, now, current.intent.circleId ?? "", mode)) continue;
         // Unchanged cards survive a pause, including checks already in the retry queue.
         if (resumedPeers && this.sql(`SELECT 1 FROM v55_discovery_pairs
           WHERE ((a=? AND b=?) OR (a=? AND b=?)) AND mode=?`)
@@ -398,9 +500,9 @@ export class V55Discovery {
         const id = randomUUID();
         const status = this.reserveAndCheck(current, peer, id, now, mode);
         if (status !== "unchecked") checked++;
-        this.sql("INSERT INTO v55_discovery_pairs VALUES (?,?,?,?,?,?,?,?,?)").run(
+        this.sql("INSERT INTO v55_discovery_pairs VALUES (?,?,?,?,?,?,?,?,?,?)").run(
           id, current.intent.intentId, peer.intent.intentId, current.owner, peer.owner, mode, status,
-          score, new Date(now).toISOString(),
+          score, new Date(now).toISOString(), current.intent.circleId ?? "",
         );
         if (seen.size >= 12) return checked;
       }
@@ -426,20 +528,21 @@ export class V55Discovery {
   }
 
   private resumePaused(now: number, limit: number): number {
-    const due = this.sql(`SELECT owner,peer FROM v55_discovery_feedback
+    const due = this.sql(`SELECT owner,peer,circle_id FROM v55_discovery_feedback
       WHERE reason='busy' AND until_ms<=? ORDER BY until_ms LIMIT ?`).all(now, limit);
     let checked = 0;
     for (const row of due) {
       const owner = String(row.owner);
       const peer = String(row.peer);
-      this.sql("DELETE FROM v55_discovery_feedback WHERE reason='busy' AND owner=? AND peer=? AND until_ms<=?")
-        .run(owner, peer, now);
-      if (this.excluded(owner, peer, now)) continue;
+      const circle = String(row.circle_id);
+      this.sql("DELETE FROM v55_discovery_feedback WHERE reason='busy' AND owner=? AND peer=? AND circle_id=? AND until_ms<=?")
+        .run(owner, peer, circle, now);
+      if (this.excluded(owner, peer, now, circle)) continue;
       // Only reconsider this relationship. Searching hot topics again could miss
       // the paused partner and charge uninvolved accounts for duplicate checks.
-      const peers = this.sql("SELECT id FROM v55_discovery_intents WHERE owner=? AND expires>?")
-        .all(peer, now).map(item => String(item.id));
-      const own = this.sql("SELECT * FROM v55_discovery_intents WHERE owner=? AND expires>?").all(owner, now);
+      const peers = this.sql("SELECT id FROM v55_discovery_intents WHERE owner=? AND circle_id=? AND expires>?")
+        .all(peer, circle, now).map(item => String(item.id));
+      const own = this.sql("SELECT * FROM v55_discovery_intents WHERE owner=? AND circle_id=? AND expires>?").all(owner, circle, now);
       for (const item of own) {
         const current = readEntry(item as unknown as IntentRow);
         if (canRecommend(current.intent)) checked += this.discover(current, now, peers);
@@ -527,11 +630,16 @@ export class V55Discovery {
       unchecked ? ["等待双方授权或下一次可用的核对名额"] :
         ["请核对自己的时间安排及授权范围，双方信息完整且时间相容后再试"];
     return {
+      ...(pair.circle_id ? { circleId: pair.circle_id } : {}),
       opportunityId: pair.id,
       intentId: mine.intent.intentId,
+      // Legacy circle targets already contribute their ID to the key. Preserve
+      // those keys so private partner notes continue to work after migration.
       peerKey: this.key("partner", mine.owner, peer.owner, peer.intent.alias,
         peer.intent.sharing.audience, peer.intent.sharing.target ?? "",
-        mine.intent.alias, mine.intent.sharing.audience, mine.intent.sharing.target ?? ""),
+        mine.intent.alias, mine.intent.sharing.audience, mine.intent.sharing.target ?? "",
+        ...(pair.circle_id && mine.intent.sharing.audience !== "circle" &&
+          peer.intent.sharing.audience !== "circle" ? [pair.circle_id] : [])),
       mode: pair.mode,
       ...methods[pair.mode],
       mine: mineView, peer: peerView, status: pair.status, checks, questions,
@@ -545,7 +653,8 @@ export class V55Discovery {
     const a = this.entry(pair.a, now);
     const b = this.entry(pair.b, now);
     if (!a || !b || a.owner !== pair.a_owner || b.owner !== pair.b_owner ||
-        !this.bilateral(a, b) || this.excluded(a.owner, b.owner, now, pair.mode)) return null;
+        (a.intent.circleId ?? "") !== pair.circle_id || !this.bilateral(a, b) ||
+        this.excluded(a.owner, b.owner, now, pair.circle_id, pair.mode)) return null;
     return a.owner === owner ? { mine: a, peer: b } : { mine: b, peer: a };
   }
 
@@ -569,11 +678,12 @@ export class V55Discovery {
     };
   }
 
-  feedback(ownerId: string, opportunityId: string, action: V55Feedback): { ok: true } {
+  feedback(ownerId: string, opportunityId: string, action: V55Feedback, scope?: string): { ok: true } {
     return this.atomic(() => {
       const now = this.now();
       this.prune(now);
       const { pair, mine, peer } = this.lookup(ownerId, opportunityId, now);
+      if (scope !== undefined && pair.circle_id !== scope) notFound();
       if (action === "check") {
         if (pair.status === "unchecked") {
           const status = this.reserveAndCheck(mine, peer, pair.id, now, pair.mode);
@@ -586,39 +696,61 @@ export class V55Discovery {
       if (action !== "direction" && action !== "busy" && action !== "block") invalid("不支持此反馈。");
       const mode = action === "direction" ? pair.mode : "";
       const until = action === "busy" ? now + 7 * DAY : Number.MAX_SAFE_INTEGER;
-      this.sql("INSERT OR REPLACE INTO v55_discovery_feedback VALUES (?,?,?,?,?)")
-        .run(ownerId, peer.owner, action, mode, until);
+      this.sql("INSERT OR REPLACE INTO v55_discovery_feedback VALUES (?,?,?,?,?,?)")
+        .run(ownerId, peer.owner, action, mode, until, action === "block" ? "" : pair.circle_id);
       // A temporary pause suppresses existing results without losing their verification.
       if (action === "busy") {
         this.sql(`UPDATE v55_discovery_retry SET due=MAX(due, ?) WHERE id IN (
           SELECT id FROM v55_discovery_pairs WHERE
-            (a_owner=? AND b_owner=?) OR (a_owner=? AND b_owner=?)
-        )`).run(until, ownerId, peer.owner, peer.owner, ownerId);
+            ((a_owner=? AND b_owner=?) OR (a_owner=? AND b_owner=?)) AND circle_id=?
+        )`).run(until, ownerId, peer.owner, peer.owner, ownerId, pair.circle_id);
       } else {
         this.sql(`DELETE FROM v55_discovery_pairs WHERE
           ((a_owner=? AND b_owner=?) OR (a_owner=? AND b_owner=?))
-          AND (?='' OR mode=?)`).run(ownerId, peer.owner, peer.owner, ownerId, mode, mode);
+          AND (?='block' OR (circle_id=? AND mode=?))`)
+          .run(ownerId, peer.owner, peer.owner, ownerId, action, pair.circle_id, mode);
       }
       return { ok: true };
     });
   }
 
-  list(ownerId: string, options: { cursor?: string | null; limit?: number } = {}): V55DiscoveryView {
+  // A null scope explicitly selects uncategorized intents. No scope is the
+  // owner's aggregate view used by direct legacy callers, never by the API.
+  list(ownerId: string, options: { cursor?: string | null; limit?: number; circleId?: string | null } = {}): V55DiscoveryView {
     const now = this.now();
-    const offset = options.cursor ? ordinal(options.cursor) : 0;
+    const { circleId } = options;
+    if (typeof circleId === "string") this.assertCircle(ownerId, circleId);
+    const scope = circleId === undefined ? null : circleId ?? "";
+    const scopeQuery = scope === null ? "" : "AND circle_id=?";
+    const scopeArgs = scope === null ? [] : [scope];
+    const encode = (position: number) => position + "." + this.key("page", ownerId, JSON.stringify(scope), String(position));
+    let offset = 0;
+    if (options.cursor) {
+      const match = /^(\d{1,8})\./.exec(options.cursor);
+      if (!match || encode(Number(match[1])) !== options.cursor) invalid("分页标识无效，请刷新当前圈子。");
+      offset = Number(match[1]);
+    }
     const limit = options.limit ?? 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) invalid("每页可读取 1 到 100 条。");
     return this.atomic(() => {
       this.prune(now);
-      const intents = this.sql("SELECT payload FROM v55_discovery_intents WHERE owner=? ORDER BY updated DESC,id")
-        .all(ownerId).map(row => JSON.parse(String(row.payload)) as V55Intent);
+      const intents = this.sql(`SELECT payload,policy,recipient FROM v55_discovery_intents
+        WHERE owner=? ${scopeQuery} ORDER BY updated DESC,id`)
+        .all(ownerId, ...scopeArgs).map(row => {
+          const item = JSON.parse(String(row.payload)) as V55Intent;
+          if (item.circleId && (!row.policy || row.policy !== this.grantPolicy(item.circleId, ownerId, String(row.recipient)))) {
+            return { ...item, sharingNotice: "分享已暂停。请核对圈规和成员权限，重新确认后再发布。" };
+          }
+          return item;
+        });
       const opportunities: V55Opportunity[] = [];
       const seen = new Set<string>();
       // Keep a different eligible method in the first three results when available.
-      const pairs = this.sql(`SELECT * FROM v55_discovery_pairs WHERE a_owner=? OR b_owner=?
+      const pairs = this.sql(`SELECT * FROM v55_discovery_pairs
+        WHERE (a_owner=? OR b_owner=?) ${scopeQuery}
         ORDER BY (status='verified') DESC, updated DESC, score DESC, id`);
       const uniqueModes = new Set<V55Mode>();
-      for (const row of pairs.iterate(ownerId, ownerId)) {
+      for (const row of pairs.iterate(ownerId, ownerId, ...scopeArgs)) {
         const pair = row as unknown as Pair;
         const entries = this.current(ownerId, pair, now);
         if (!entries) continue;
@@ -642,12 +774,14 @@ export class V55Discovery {
         }
       }
       const publicIntents: V55PublicIntent[] = [];
-      const publicRows = this.sql(`SELECT * FROM v55_discovery_intents WHERE audience='public' AND owner<>?
+      const publicRows = this.sql(`SELECT * FROM v55_discovery_intents WHERE circle_id=? AND audience='public' AND owner<>?
         ORDER BY updated DESC,id`);
-      for (const row of publicRows.iterate(ownerId)) {
+      for (const row of publicRows.iterate(circleId ?? "", ownerId)) {
         const entry = readEntry(row as unknown as IntentRow);
-        if (!entry.intent.sharing.relay.length || this.excluded(ownerId, entry.owner, now)) continue;
+        if (!entry.intent.sharing.relay.length || this.excluded(ownerId, entry.owner, now, circleId ?? "")) continue;
+        if (circleId && (!entry.policy || this.circlePolicy(circleId, entry.owner) !== entry.policy)) continue;
         publicIntents.push({
+          ...(circleId ? { circleId } : {}),
           ...this.project(entry, "public"),
           publicId: this.key("public", entry.intent.intentId, String(entry.intent.version)),
           updatedAt: entry.intent.updatedAt,
@@ -656,10 +790,11 @@ export class V55Discovery {
       }
       const end = offset + limit;
       return {
+        ...(circleId ? { circleId } : {}),
         intents,
         opportunities: opportunities.slice(offset, end),
         publicIntents: publicIntents.slice(offset, end),
-        nextCursor: opportunities.length > end || publicIntents.length > end ? String(end) : null,
+        nextCursor: opportunities.length > end || publicIntents.length > end ? encode(end) : null,
         checkedAt: opportunities.find(view => view.status !== "unchecked")?.updatedAt ?? null,
       };
     });

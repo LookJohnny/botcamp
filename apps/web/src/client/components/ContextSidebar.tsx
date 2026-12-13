@@ -45,6 +45,7 @@ import type {
   WorkspaceTask,
 } from "../types.js";
 import { formatShortTime, stripMarkdownToPlainText } from "../utils.js";
+import { circleLabel } from "./OpportunityIntent.js";
 import { Avatar } from "./Avatar.js";
 
 export interface ContextSidebarProps {
@@ -82,6 +83,7 @@ export interface ContextSidebarProps {
   readonly onSelectCircle?: (circleId: string | null) => void;
   readonly onJoinCircle?: (circleId: string) => void;
   readonly onOpenCreateCircleModal?: () => void;
+  readonly onOpenCircleHub?: (create: boolean) => void;
   // Directory props
   readonly directoryTab: DirectoryTab;
   readonly onSelectDirectoryTab: (tab: DirectoryTab) => void;
@@ -295,6 +297,7 @@ export function ContextSidebar({
   onSelectCircle,
   onJoinCircle,
   onOpenCreateCircleModal,
+  onOpenCircleHub,
   directoryTab,
   onSelectDirectoryTab,
   onOpenBotDirectory,
@@ -1156,6 +1159,12 @@ export function ContextSidebar({
   }
 
   if (section === "plaza") {
+    const titles = new Set<string>();
+    const duplicated = new Set<string>();
+    for (const { title } of joinedCircles) {
+      if (titles.has(title)) duplicated.add(title);
+      titles.add(title);
+    }
     return (
       <section className="bc-sidebar bc-plaza-editorial-sidebar" aria-label="广场与圈子导航">
         <div className="bc-sidebar-top bc-plaza-sidebar-header">
@@ -1219,12 +1228,12 @@ export function ContextSidebar({
 
           <div className="bc-circles-dock-section" data-testid="my-circles-dock">
             <div className="bc-circles-section-head">
-              <span className="bc-circles-section-title">圈子</span>
+              <span className="bc-circles-section-title">我的圈子</span>
               <button
                 type="button"
                 className="bc-circles-add-btn"
                 data-testid="open-create-circle-btn"
-                onClick={() => onOpenCreateCircleModal?.()}
+                onClick={() => onOpenCircleHub ? onOpenCircleHub(true) : onOpenCreateCircleModal?.()}
                 title="新建圈子"
               >
                 <Plus size={12} strokeWidth={2} />
@@ -1232,6 +1241,12 @@ export function ContextSidebar({
               </button>
             </div>
 
+            {onOpenCircleHub && (
+              <button type="button" className="bc-plaza-nav-btn" onClick={() => onOpenCircleHub(false)}>
+                <Search size={15} strokeWidth={1.65} />
+                <span>发现圈子</span>
+              </button>
+            )}
             {joinedCircles.length === 0 ? (
               <div className="bc-circles-empty-quiet">暂无已加入圈子</div>
             ) : (
@@ -1253,7 +1268,9 @@ export function ContextSidebar({
                       <span className="bc-circle-monogram xs" aria-hidden="true">
                         {circle.monogram || circle.title.slice(0, 1)}
                       </span>
-                      <span className="bc-circle-row-title">{circle.title}</span>
+                      <span className="bc-circle-row-title" title={circleLabel(circle)}>
+                        {duplicated.has(circle.title) ? circleLabel(circle) : circle.title}
+                      </span>
                       {pairingCount > 0 ? (
                         <span
                           className="bc-circle-row-count"
@@ -1273,6 +1290,13 @@ export function ContextSidebar({
               </div>
             )}
           </div>
+
+          {onOpenCircleHub && onOpenCreateCircleModal && (
+            <button type="button" className="bc-circles-add-btn" onClick={onOpenCreateCircleModal}>
+              <Plus size={12} strokeWidth={2} />
+              <span>创建公开动态圈</span>
+            </button>
+          )}
 
           {discoverCircles.length > 0 ? (
             <div className="bc-circles-discover-section" data-testid="discover-circles-list">
@@ -1311,7 +1335,7 @@ export function ContextSidebar({
                           </span>
                         ) : null}
                       </button>
-                      {onJoinCircle ? (
+                      {onJoinCircle && !circle.managed ? (
                         <button
                           type="button"
                           className="bc-circle-join-quiet-btn"
