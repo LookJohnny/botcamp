@@ -286,17 +286,11 @@ export function DeterministicSetupModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="bc-modal-header">
-          <div className="bc-setup-header-text" style={{ minWidth: 0 }}>
-            <div
-              className="bc-setup-header-title"
-              style={{ fontSize: "15.5px", fontWeight: 700 }}
-            >
+          <div className="bc-setup-header-text">
+            <div className="bc-setup-header-title">
               连接电脑助手
             </div>
-            <div
-              className="bc-setup-header-subtitle"
-              style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: 2 }}
-            >
+            <div className="bc-setup-header-subtitle">
               一键复制终端命令或输入 8 位配对码连接电脑助手 · 不用复制 Token、不用改配置
             </div>
           </div>
@@ -315,20 +309,8 @@ export function DeterministicSetupModal({
           <section
             className={`bc-setup-pair-card ${assistantsReady ? "connected" : ""}`}
             data-testid="setup-pair-section"
-            style={{
-              padding: "16px 18px",
-              borderRadius: 14,
-              border: "1px solid var(--border-subtle)",
-              background: "var(--bg-elevated)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
           >
-            <div
-              className="bc-setup-pair-status"
-              style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
-            >
+            <div className="bc-setup-pair-status">
               <span
                 className={`bc-status-dot ${
                   assistantsReady
@@ -339,10 +321,7 @@ export function DeterministicSetupModal({
                 }`}
                 aria-hidden="true"
               />
-              <span
-                className="bc-setup-pair-status-label"
-                style={{ fontSize: "13.5px", fontWeight: 650 }}
-              >
+              <span className="bc-setup-pair-status-label">
                 {assistantsReady
                   ? "本机 Runner 已在线"
                   : snapshot.runnerPaused
@@ -352,30 +331,15 @@ export function DeterministicSetupModal({
                       : "还没有连接电脑助手"}
               </span>
               {snapshot.lastHeartbeatAt ? (
-                <span
-                  className="bc-setup-pair-status-meta"
-                  style={{ fontSize: "12px", color: "var(--text-muted)" }}
-                >
+                <span className="bc-setup-pair-status-meta">
                   最近在线 {formatShortTime(snapshot.lastHeartbeatAt)}
                 </span>
               ) : null}
             </div>
 
             {snapshot.runnerPaused ? (
-              <div
-                className="bc-setup-pair-row"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  flexWrap: "wrap",
-                }}
-              >
-                <span
-                  className="bc-setup-pair-hint"
-                  style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}
-                >
+              <div className="bc-setup-pair-row">
+                <span className="bc-setup-pair-hint">
                   暂停期间不会领取新任务，恢复后即可继续使用本机助手。
                 </span>
                 <button
@@ -393,14 +357,6 @@ export function DeterministicSetupModal({
               <ul
                 className="bc-setup-assistant-chips"
                 aria-label="助手状态"
-                style={{
-                  listStyle: "none",
-                  margin: 0,
-                  padding: 0,
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: 6,
-                }}
               >
                 {snapshot.tools
                   .filter((tool) => {
@@ -416,16 +372,6 @@ export function DeterministicSetupModal({
                     <li
                       key={tool.toolId}
                       className="bc-setup-assistant-chip"
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "4px 9px",
-                        borderRadius: 999,
-                        background: "var(--bg-surface)",
-                        border: "1px solid var(--border-subtle)",
-                        fontSize: "12px",
-                      }}
                     >
                       <span
                         className={`bc-status-dot ${
@@ -439,10 +385,7 @@ export function DeterministicSetupModal({
                         aria-hidden="true"
                       />
                       <span style={{ fontWeight: 550 }}>{tool.displayName}</span>
-                      <span
-                        className="bc-setup-assistant-chip-state"
-                        style={{ color: "var(--text-muted)", fontSize: "11.5px" }}
-                      >
+                      <span className="bc-setup-assistant-chip-state">
                         {tool.ready ? "已就绪" : tool.badgeLabel}
                       </span>
                     </li>
@@ -459,7 +402,6 @@ export function DeterministicSetupModal({
                       type="button"
                       className="bc-btn sm ghost"
                       data-testid="toggle-all-cli-chips-btn"
-                      style={{ borderRadius: 999, padding: "3px 10px", fontSize: "11.5px" }}
                       onClick={() => setShowAllLocalCliChips((prev) => !prev)}
                     >
                       {showAllLocalCliChips ? "收起未安装项" : "展开全部 18 款主流 CLI"}
@@ -470,10 +412,7 @@ export function DeterministicSetupModal({
             ) : null}
 
             {!assistantsReady || pairIntent ? (
-              <div
-                className="bc-setup-pair-main"
-                style={{ display: "flex", flexDirection: "column", gap: 10 }}
-              >
+              <div className="bc-setup-pair-main">
                 {pairIntent && pairStatus === "claimed" ? (
                   <div
                     className={`bc-setup-callout ${snapshot.runnerOnline ? "ok" : "warn"}`}
@@ -506,40 +445,16 @@ export function DeterministicSetupModal({
                     </div>
                   </div>
                 ) : pairIntent ? (
-                  <div
-                    className="bc-setup-pair-grid"
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 14,
-                      flexWrap: "wrap",
-                      padding: "14px 16px",
-                      borderRadius: 12,
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
+                  <div className="bc-setup-pair-grid">
                     <LocalCliPairEmblem />
-                    <div
-                      className="bc-setup-pair-code-col"
-                      style={{
-                        flex: "1 1 240px",
-                        minWidth: 0,
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                      }}
-                    >
+                    <div className="bc-setup-pair-code-col">
                       <span
                         className="bc-setup-pair-code-label"
                         style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-primary)" }}
                       >
                         复制下方终端命令在本机执行（自动完成配对并建立连接）
                       </span>
-                      <div
-                        className="bc-setup-pair-cmd-row"
-                        style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
-                      >
+                      <div className="bc-setup-pair-cmd-row">
                         <code
                           className="bc-inline-code bc-setup-pair-cmd"
                           data-testid="runner-pair-cli-command"
@@ -569,10 +484,7 @@ export function DeterministicSetupModal({
                           <span>{copiedPairField === "cmd" ? "已复制命令" : "一键复制命令"}</span>
                         </button>
                       </div>
-                      <div
-                        className="bc-setup-pair-code-row"
-                        style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
-                      >
+                      <div className="bc-setup-pair-code-row">
                         <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
                           8 位短码：
                         </span>
@@ -607,16 +519,7 @@ export function DeterministicSetupModal({
                           <span>{copiedPairField === "code" ? "已复制" : "复制短码"}</span>
                         </button>
                       </div>
-                      <div
-                        className="bc-setup-pair-waiting"
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: "11.5px",
-                          color: "var(--text-muted)",
-                        }}
-                      >
+                      <div className="bc-setup-pair-waiting">
                         <span className="bc-status-dot missing" aria-hidden="true" />
                         <span>等待电脑终端执行命令，每 3 秒自动检测，进程在线后自动变绿</span>
                       </div>
@@ -639,10 +542,7 @@ export function DeterministicSetupModal({
               </div>
             ) : null}
 
-            <div
-              className="bc-setup-pair-actions"
-              style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
-            >
+            <div className="bc-setup-pair-actions">
               {!assistantsReady || pairIntent ? (
                 <button
                   type="button"

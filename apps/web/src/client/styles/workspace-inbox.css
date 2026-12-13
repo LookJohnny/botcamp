@@ -3,16 +3,8 @@
   container: workspace / inline-size;
 }
 
-.bc-workspace-stage .bc-stage-header.bc-workspace-header {
-  justify-content: flex-start;
-  gap: 10px 22px;
-  padding-inline: 24px;
-}
-
-.bc-workspace-stage .bc-workspace-header h1 {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 700;
+@container workspace (max-width: 425px) {
+  .bc-workspace-header .bc-inbox-view > svg { display: none; }
 }
 
 .bc-workspace-stage .bc-workspace-header > button {
@@ -34,11 +26,7 @@
 
 .bc-inbox {
   margin: 0 auto;
-  max-width: 1000px;
   min-width: 0;
-  line-height: 1.6;
-  font-size: 14px;
-  color: var(--text-primary);
   overflow-wrap: anywhere;
 }
 
@@ -46,56 +34,48 @@
 .bc-inbox-controls {
   justify-content: space-between;
   gap: 14px;
-  padding-block: 4px 16px;
+  padding-bottom: 12px;
 }
 
 .bc-inbox > .bc-inbox-toolbar {
   border-bottom: 1px solid var(--border-strong);
-  margin-bottom: 18px;
+  margin-bottom: 20px;
 }
 
+.bc-workspace-stage .bc-workspace-header-actions,
 .bc-inbox-pages {
-  column-gap: 22px;
+  gap: 3px;
 }
 
 .bc-inbox-pages button,
 .bc-inbox-view {
-  font-size: 13px;
+  font-size: var(--ui-font-control);
   font-weight: 550;
   line-height: 1.5;
-  border: none;
-  color: var(--text-secondary);
+  border: 1px solid transparent;
+  color: var(--ui-muted);
   background: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-height: 34px;
-  border-radius: 8px;
-  padding: 6px 11px;
-}
-
-.bc-inbox-pages button {
-  font-size: 15px;
-  border-radius: 0;
-  padding: 6px 0;
-  border-block: 2px solid transparent;
+  gap: 7px;
+  min-height: var(--ui-control-height);
+  border-radius: var(--ui-control-radius);
+  padding: 7px 13px;
 }
 
 .bc-inbox-view:hover,
-.bc-inbox-view[aria-pressed="true"] {
-  background: var(--bg-active);
-  color: var(--text-primary);
+.bc-inbox-pages button:hover {
+  background: var(--ui-light);
+  color: var(--ui-ink);
+  border-color: var(--ui-line);
 }
 
-.bc-inbox-pages button:hover,
+.bc-inbox-view[aria-pressed="true"],
 .bc-inbox-pages button[aria-pressed="true"] {
-  color: var(--text-primary);
-}
-
-.bc-inbox-pages button[aria-pressed="true"] {
-  font-weight: 700;
-  border-bottom-color: currentColor;
+  color: var(--ui-accent);
+  background: var(--ui-wash);
+  font-weight: 650;
 }
 
 .bc-inbox-count,
@@ -113,45 +93,43 @@
 }
 
 .bc-inbox-count {
-  color: var(--bc-ink-fg);
-  background: var(--bc-ink);
+  color: white;
+  background: var(--ui-primary);
   padding: 1px 6px;
   border-radius: 12px;
 }
 
 .bc-inbox-empty {
-  padding: clamp(32px, 10vh, 112px) 0 28px;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
   text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
+  padding: 30px 16px;
+  border: 1px dashed var(--ui-line);
+  border-radius: var(--ui-radius);
 }
 
 .bc-inbox-empty-icon {
-  color: var(--text-secondary);
+  color: var(--ui-accent);
   display: grid;
   place-items: center;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  width: 56px;
-  height: 56px;
-  border-radius: 18px;
+  background: var(--ui-wash);
+  width: 48px;
+  height: 48px;
+  border-radius: var(--ui-radius);
   margin-bottom: 6px;
 }
 
-.bc-inbox h2,
-.bc-inbox h3,
-.bc-inbox p,
-.bc-inbox dl,
-.bc-inbox dd {
+.bc-inbox-empty :is(h2, p),
+.bc-inbox :is(h2, h3, p, dl, dd) {
   margin: 0;
 }
 
+.bc-inbox-empty h2,
 .bc-inbox h2 {
-  font-size: 21px;
-  line-height: 1.4;
-  font-weight: 700;
+  font-size: 20px;
+  line-height: 1.45;
+  letter-spacing: -0.02em;
 }
 
 .bc-inbox h3 {
@@ -159,17 +137,36 @@
   font-weight: 650;
 }
 
+.bc-inbox-empty p,
 .bc-inbox p {
-  color: var(--text-secondary);
+  color: var(--ui-muted);
+}
+
+/* The first inquiry has two direct entry points, like the home goal starter. */
+.bc-inbox-empty:has(.bc-inbox-start) {
+  position: relative;
+  justify-items: stretch;
+  text-align: left;
+  padding: clamp(18px, 3.5cqi, 32px);
+  border: 1px solid var(--ui-hero-line);
+  background: var(--ui-hero-bg);
+  box-shadow: var(--ui-shadow);
+}
+
+.bc-inbox-empty:has(.bc-inbox-start) h2 {
+  font-size: clamp(21px, 2.8cqi, 26px);
+}
+
+.bc-inbox-empty:has(.bc-inbox-start) .bc-inbox-empty-icon {
+  position: absolute;
+  inset: 28px 32px auto auto;
 }
 
 .bc-inbox-start {
-  width: min(100%, 540px);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
   margin-top: 16px;
-  border: 1px solid var(--border-strong);
-  border-radius: 16px;
-  background: var(--bg-surface);
-  overflow: hidden;
 }
 
 .bc-inbox-start > button {
@@ -177,21 +174,26 @@
   width: 100%;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 18px;
-  padding: 20px 22px;
-  color: var(--text-primary);
-  background: transparent;
-  border: 0;
+  gap: 12px;
+  padding: 16px;
+  color: var(--ui-ink);
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-line);
+  border-radius: 13px;
   text-align: left;
-}
-
-.bc-inbox-start button + button {
-  border-top: 1px solid var(--border-subtle);
 }
 
 .bc-inbox-start button:hover,
 .bc-inbox-summary:hover {
-  background: var(--bg-hover);
+  background: var(--ui-light);
+}
+
+.bc-inbox-start button:hover {
+  border-color: var(--ui-accent);
+}
+
+.bc-inbox-start svg {
+  color: var(--ui-accent);
 }
 
 .bc-inbox-start strong,
@@ -201,17 +203,16 @@
 }
 
 .bc-inbox-start strong {
-  font-size: 15px;
+  font-size: var(--ui-font-body);
   font-weight: 650;
 }
 
 .bc-inbox-start small {
-  font-size: 13px;
+  font-size: var(--ui-font-note);
   color: var(--text-secondary);
   margin-top: 3px;
 }
 
-.bc-inbox-start button svg:last-child,
 .bc-inbox-summary > svg {
   color: var(--text-muted);
 }
@@ -229,7 +230,7 @@
   background: color-mix(in srgb, var(--accent-amber) 8%, var(--bg-surface));
   color: var(--text-primary);
   border: 1px solid color-mix(in srgb, var(--accent-amber) 24%, transparent);
-  font-size: 14px;
+  font-size: var(--ui-font-control);
 }
 
 .bc-inbox-attention:hover {
@@ -265,10 +266,10 @@
   gap: 6px;
   align-items: center;
   padding: 6px 10px;
-  min-height: 34px;
+  min-height: var(--ui-control-height);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  font-size: 13px;
+  border-radius: var(--ui-control-radius);
+  font-size: var(--ui-font-control);
   color: var(--text-secondary);
   background: var(--bg-surface);
   min-width: 0;
@@ -286,8 +287,8 @@
 
 .bc-workspace-stage :is(.bc-inbox-view, .bc-inbox button, .bc-inbox summary, .bc-inbox select):focus-visible,
 .bc-inbox-search:focus-within {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -2px;
+  outline: 3px solid var(--ui-focus);
+  outline-offset: 2px;
 }
 
 .bc-inbox-row {
@@ -320,7 +321,7 @@
 
 .bc-inbox-person strong {
   color: var(--text-primary);
-  font-size: 15px;
+  font-size: var(--ui-font-body);
 }
 
 .bc-inbox-excerpt {
@@ -388,7 +389,7 @@
 
 .bc-inbox .bc-a2a-empty {
   padding: 36px 14px;
-  font-size: 14px;
+  font-size: var(--ui-font-control);
   text-align: center;
   border: 0;
   color: var(--text-secondary);
@@ -407,7 +408,7 @@
 .bc-inbox .bc-a2a-offer-box {
   padding: 12px;
   line-height: 1.65;
-  font-size: 14px;
+  font-size: var(--ui-font-control);
   border: 0;
 }
 
@@ -419,7 +420,7 @@
 
 .bc-inbox-ledger {
   padding: 20px;
-  border-radius: 14px;
+  border-radius: var(--ui-radius);
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
 }
@@ -458,63 +459,43 @@
 }
 
 .bc-inbox-progress dd {
-  font-size: 15px;
+  font-size: var(--ui-font-body);
 }
 
-@container workspace (max-width: 620px) {
-  .bc-workspace-stage .bc-stage-header.bc-workspace-header {
-    gap: 8px;
-    padding: 8px 12px;
-  }
-
-  .bc-workspace-stage .bc-workspace-header h1 {
-    display: none;
-  }
-
-  .bc-workspace-stage .bc-stage-scroll {
-    padding: 12px 15px 28px;
-  }
-
-  .bc-workspace-stage .bc-workspace-header-actions,
+@container workspace (max-width: 670px) {
   .bc-inbox-tools {
     gap: 6px;
   }
 
-  .bc-inbox > .bc-inbox-toolbar {
-    padding-bottom: 12px;
-    margin-bottom: 14px;
-  }
-
   .bc-inbox-pages {
+    display: grid;
     width: 100%;
-    justify-content: space-between;
-    column-gap: 10px;
+    grid-template-columns: 1.25fr 1fr 1fr 1fr;
   }
 
-  .bc-inbox-pages button {
-    font-size: 14px;
-    gap: 3px;
-  }
-
+  .bc-inbox-pages button,
   .bc-inbox-view {
-    padding: 6px 9px;
+    font-size: var(--ui-font-note);
+    gap: 3px;
+    padding-inline: 3px;
   }
 
-  .bc-inbox-empty {
-    padding-top: 36px;
+  .bc-workspace-header .bc-inbox-view {
+    padding-inline: 8px;
   }
 
-  .bc-inbox-empty h2 {
-    font-size: 19px;
+  .bc-inbox-empty:has(.bc-inbox-start) .bc-inbox-empty-icon {
+    display: none;
   }
 
-  .bc-inbox-empty p {
-    font-size: 13px;
+  .bc-inbox-start {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    margin-top: 10px;
   }
 
   .bc-inbox-start > button {
-    padding: 15px 14px;
-    gap: 12px;
+    padding: 13px 12px;
   }
 
   .bc-inbox-filters {
@@ -570,7 +551,6 @@
 
 @container workspace (max-width: 350px) {
   .bc-inbox-pages {
-    display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 

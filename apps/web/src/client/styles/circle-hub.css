@@ -1,8 +1,8 @@
 /* The circle workspace shares the collaboration typography, buttons and native sheets. */
 .ch-hub .ch-top {
-  padding: 11px clamp(12px, 3cqi, 32px);
-  background: var(--v-surface);
-  border-bottom: 1px solid var(--v-line);
+  padding: var(--ui-toolbar-padding);
+  background: var(--ui-toolbar-bg);
+  border-bottom: 1px solid var(--ui-line);
 }
 .ch-hub .ch-top select {
   margin: 0;
@@ -11,7 +11,6 @@
   max-width: 340px;
 }
 .ch-hub .ch-top .v55-link { padding-inline: 3px; }
-.ch-hub .ch-body { max-width: 980px; }
 .ch-hub .ch-lead {
   display: flex;
   align-items: flex-start;
@@ -24,11 +23,11 @@
   width: 46px; height: 46px;
   display: grid; place-items: center; flex: none;
   border-radius: 15px;
-  color: var(--v-accent);
-  background: var(--v-wash);
+  color: var(--ui-accent);
+  background: var(--ui-wash);
 }
-.ch-hub .ch-stamp[data-tone="trade"] { color: var(--accent-sky); background: color-mix(in srgb, currentColor 9%, var(--v-surface)); }
-.ch-hub .ch-stamp[data-tone="community"] { color: var(--accent-amber); background: color-mix(in srgb, currentColor 9%, var(--v-surface)); }
+.ch-hub .ch-stamp[data-tone="trade"] { color: var(--accent-sky); background: color-mix(in srgb, currentColor 9%, var(--ui-surface)); }
+.ch-hub .ch-stamp[data-tone="community"] { color: var(--accent-amber); background: color-mix(in srgb, currentColor 9%, var(--ui-surface)); }
 .ch-hub .ch-stamp svg { width: 24px; height: 24px; }
 .ch-hub .ch-search {
   flex: 1;
@@ -36,7 +35,7 @@
   min-width: min(210px, 100%);
 }
 .ch-hub .ch-search > svg {
-  color: var(--v-muted);
+  color: var(--ui-muted);
   position: absolute;
   left: 13px;
   top: calc(50% - 9px);
@@ -47,21 +46,8 @@
   flex-wrap: wrap;
   align-items: center;
   margin-block: 16px;
-  gap: 0 14px;
-  border-bottom: 1px solid var(--v-line);
-}
-.ch-hub .ch-tabs button {
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--v-muted);
-  border-radius: 0;
-  padding: 10px 3px;
-}
-.ch-hub .ch-tabs button[aria-current=page] {
-  color: var(--v-accent);
-  border-bottom-color: currentColor;
-  font-weight: 650;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ui-line);
 }
 .ch-hub .ch-grid {
   display: grid;
@@ -76,17 +62,17 @@
 }
 .ch-card > .v55-row > div { min-width: 0; flex: 1; }
 .ch-card > footer { margin-top: auto; }
-.ch-hub .ch-status { color: var(--v-accent); margin-bottom: 12px; }
+.ch-hub .ch-status { color: var(--ui-accent); margin-bottom: 12px; }
 .ch-hub .ch-tags { gap: 6px; }
 .ch-hub .ch-tags span {
   font-size: 13px;
-  color: var(--v-muted);
+  color: var(--ui-muted);
   padding: 3px 9px;
-  background: var(--v-light);
+  background: var(--ui-light);
   border-radius: 6px;
 }
 .ch-hub .ch-line {
-  border-top: 1px solid var(--v-line);
+  border-top: 1px solid var(--ui-line);
   padding-block: 14px;
 }
 .ch-hub .ch-line:last-child { padding-bottom: 0; }
@@ -94,17 +80,17 @@
 .ch-hub .ch-copy { white-space: pre-wrap; }
 .ch-hub .ch-facts { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0; }
 .ch-facts > div { min-width: 0; }
-.ch-facts dt { color: var(--v-muted); font-size: 13px; }
+.ch-facts dt { color: var(--ui-muted); font-size: 13px; }
 .ch-facts dd { margin: 0; font-weight: 550; }
 .ch-hub .ch-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(100px,1fr)); gap: 14px; }
-.ch-hub .ch-metrics dd { font-size: 26px; color: var(--v-accent); font-variant-numeric: tabular-nums; }
+.ch-hub .ch-metrics dd { font-size: 26px; color: var(--ui-accent); font-variant-numeric: tabular-nums; }
 .ch-hub .ch-danger { color: var(--accent-rose); }
 .ch-hub .ch-form-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
 .ch-hub .ch-inline { display: flex; align-items: end; gap: 8px; }
 .ch-hub .ch-inline > label { min-width: 0; flex: 1; }
 .ch-hub .ch-inline > button { min-height: 44px; }
 .ch-hub .ch-sheet-actions {
-  border-top: 1px solid var(--v-line);
+  border-top: 1px solid var(--ui-line);
   padding-top: 16px;
   justify-content: flex-end;
 }
@@ -115,25 +101,24 @@
 .ch-hub .v55-form .v55-check { align-items: flex-start; }
 .ch-hub .ch-stack > * + * { margin-top: 12px; }
 @container opportunities (max-width: 530px) {
-  .ch-hub .ch-top { gap: 6px; }
+  .ch-hub .ch-top { gap: 6px; padding: 8px 12px; }
   .ch-hub .ch-top button { padding-inline: 7px; }
   .ch-hub .ch-lead { gap: 10px; }
   .ch-hub .ch-card { padding: 16px; }
-  .ch-hub .ch-tabs { gap: 0 8px; }
+  .ch-hub .ch-tabs button { flex: 1 0 auto; padding-inline: 5px; }
   .ch-hub .ch-form-grid { grid-template-columns: 1fr; }
   .ch-hub .ch-stamp { width: 40px; height: 40px; border-radius: 12px; }
   .ch-hub :is(input:not([type=checkbox]),textarea,select) { font-size: 16px; }
 }
 @container opportunities (max-width: 400px) {
   .ch-hub .ch-optional { display: none; }
-  .ch-hub .ch-tabs button { padding-inline: 1px; }
 }
 .ch-hub select.ch-template-select { margin: 0; }
 .ch-hub .ch-status:empty { margin: 0; }
 .ch-hub .ch-inline .v55-check { flex: none; margin-bottom: 10px; }
 .ch-hub .ch-field {
   padding: 12px;
-  border: 1px solid var(--v-line);
+  border: 1px solid var(--ui-line);
   border-radius: 12px;
 }
 .ch-hub .ch-field .ch-pair {
@@ -145,7 +130,7 @@
 }
 .ch-hub .ch-pair select { margin-top: 0; }
 .ch-hub .ch-guide { font-size: 14px; margin-block: 8px; }
-.ch-hub .ch-guide p { color: var(--v-accent); }
+.ch-hub .ch-guide p { color: var(--ui-accent); }
 .ch-hub .ch-line button { font-size: 13px; padding-inline: 10px; }
 .ch-hub .ch-line small, .ch-hub .ch-line button { font-weight: 450; }
 @media (max-width: 560px) {

@@ -32,7 +32,7 @@ function Paths() {
     <g stroke="currentColor" strokeWidth="1.3">
       <ellipse cx="100" cy="60" rx="88" ry="31" transform="rotate(24 100 60)" />
       <ellipse cx="100" cy="60" rx="88" ry="31" transform="rotate(-24 100 60)" />
-      <circle cx="20" cy="24" r="5" fill="var(--v-surface)" />
+      <circle cx="20" cy="24" r="5" fill="var(--ui-surface)" />
       <circle cx="174" cy="85" r="4" fill="currentColor" />
     </g>
     <path d="M100 35Q101 59 125 60Q101 61 100 85Q99 61 75 60Q99 59 100 35" fill="currentColor"/>

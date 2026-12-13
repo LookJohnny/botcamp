@@ -26,7 +26,7 @@ function collectFiles(dirPath: string, exts: readonly string[]): string[] {
   return results;
 }
 
-describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Warm-Stone & Obsidian-Ink Daylight, Editorial Chat, Restrained Deliverable Card & 56% Split-Screen Paper Workbench", () => {
+describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Shared home theme, Editorial Chat, Restrained Deliverable Card & 56% Split-Screen Paper Workbench", () => {
   const repoRoot = process.cwd();
   const webRoot = path.join(repoRoot, "apps/web");
   const clientRoot = path.join(webRoot, "src/client");
@@ -78,7 +78,7 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Warm-Stone & O
     }
   });
 
-  it("2) defaults App.tsx to Warm-Stone & Obsidian-Ink Daylight theme, wires 56% Split-Screen Workbench class, and keeps ux-state loadStoredTheme untouched", () => {
+  it("2) defaults App.tsx to the shared opportunity home Daylight theme, wires 56% Split-Screen Workbench class, and keeps ux-state loadStoredTheme untouched", () => {
     const emptyStore: StorageLike = {
       getItem: () => null,
       setItem: () => undefined,
@@ -102,23 +102,26 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Warm-Stone & O
       path.join(clientRoot, "styles.css"),
       "utf8",
     );
-    const daylightIdx = stylesSrc.indexOf('[data-theme="daylight"]');
-    expect(daylightIdx).toBeGreaterThan(-1);
-    const daylightSection = stylesSrc.slice(daylightIdx, daylightIdx + 1800);
-    expect(daylightSection).toContain("--bg-rail: #F2F1ED;");
-    expect(daylightSection).toContain("--bg-sidebar: #F7F6F2;");
-    expect(daylightSection).toContain("--bg-stage: #FFFFFF;");
-    expect(daylightSection).toContain("--bg-surface: #FFFFFF;");
-    expect(daylightSection).toContain("--bg-elevated: #FAF9F6;");
-    expect(daylightSection).toContain("--bg-input: #F4F3EF;");
-    expect(daylightSection).toContain("--bg-bubble-me: #F1F0EC;");
-    expect(daylightSection).toContain("--bg-bubble-other: transparent;");
-    expect(daylightSection).toContain("--text-primary: #18181B;");
-    expect(daylightSection).toContain("--chat-pattern: none;");
-
-    // Obsidian-ink primary button & 56% split-screen paper workbench
-    expect(stylesSrc).toContain('[data-theme="daylight"] .bc-btn.primary');
-    expect(stylesSrc).toContain("background: #18181B;");
+    const theme = fs.readFileSync(path.join(clientRoot, "styles/theme.css"), "utf8");
+    expect(stylesSrc).toContain('@import "./styles/theme.css"');
+    const daylight = theme.match(/\[data-theme="daylight"\][^{]*\{([^}]+)\}/)?.[1];
+    const night = theme.match(/\[data-theme="night"\][^{]*\{([^}]+)\}/)?.[1];
+    expect(daylight).toContain("--ui-canvas: #fbfaf7;");
+    expect(daylight).toContain("--ui-surface: #fff;");
+    expect(daylight).toContain("--ui-light: #f6f7f3;");
+    expect(daylight).toContain("--ui-ink: #1c2c25;");
+    expect(daylight).toContain("--ui-primary: #175940;");
+    expect(daylight).toContain("--ui-wash: #eaf4eb;");
+    expect(night).toContain("--ui-primary: #116044;");
+    expect(night).toContain("--ui-accent: #8de0b5;");
+    expect(theme).toContain("--bg-stage: var(--ui-canvas);");
+    expect(theme).toContain("--bg-input: var(--ui-surface);");
+    expect(theme).toContain("--bg-bubble-me: var(--ui-wash);");
+    expect(theme).toContain("--bg-bubble-other: var(--ui-surface);");
+    expect(theme).toContain("--text-primary: var(--ui-ink);");
+    expect(theme).toContain("--chat-pattern: none;");
+    expect(stylesSrc).toMatch(/\.bc-btn\.primary\s*\{[^}]*background: var\(--ui-primary\)/);
+    // Preserve the 56% split-screen paper workbench.
     expect(stylesSrc).toContain(".bc-shell.bc-shell-workbench-open .bc-sidebar");
     expect(stylesSrc).toContain(".bc-shell.bc-shell-workbench-open .bc-im-stage");
     expect(stylesSrc).toContain(".bc-shell.bc-shell-workbench-open .bc-drawer");
@@ -126,7 +129,7 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Warm-Stone & O
     expect(stylesSrc).toContain(".bc-workbench-paper");
   });
 
-  it("3) verifies minimal 52px Warm-Stone GlobalRail (4 top items + 设置 popover + Avatar) and banner-free 244px ContextSidebar with 待处理 & 收藏 filters", () => {
+  it("3) verifies GlobalRail (4 top items + 设置 popover + Avatar) and banner-free ContextSidebar with 待处理 & 收藏 filters", () => {
     const railSrc = fs.readFileSync(
       path.join(componentsRoot, "GlobalRail.tsx"),
       "utf8",

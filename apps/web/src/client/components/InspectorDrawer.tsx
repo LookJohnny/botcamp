@@ -2149,17 +2149,9 @@ export function InspectorDrawer({
                   {!minimalistMode && onVisitHostCamp ? (
                     <button
                       type="button"
-                      className="bc-btn"
+                      className="bc-btn primary"
                       data-testid="profile-visit-camp-btn"
-                      style={{
-                        flex: "1 1 140px",
-                        background:
-                          "linear-gradient(135deg, #4da66d 0%, #3a8d59 100%)",
-                        borderColor: "#357f50",
-                        color: "#ffffff",
-                        boxShadow: "0 3px 10px rgba(58, 141, 89, 0.28)",
-                        padding: "9px 14px",
-                      }}
+                      style={{ flex: "1 1 140px" }}
                       onClick={() =>
                         onVisitHostCamp(
                           actor.kind === "bot" && actor.owner_handle

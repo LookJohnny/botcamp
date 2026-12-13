@@ -1,0 +1,211 @@
+/* Match the home sheets for account dialogs, assistant setup and the welcome flow. */
+.bc-modal-backdrop,
+.bc-cli-memory-backdrop,
+[data-theme] .bc-first-run-backdrop {
+  background: var(--ui-backdrop);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.bc-modal,
+.bc-cli-memory-modal,
+[data-theme] .bc-first-run-modal {
+  background: var(--ui-surface);
+  color: var(--ui-ink);
+  border-color: var(--ui-line);
+  border-radius: var(--ui-radius);
+  box-shadow: var(--ui-dialog-shadow);
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.bc-modal-header {
+  flex: none;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--ui-line);
+}
+
+.bc-modal-header,
+.bc-first-run-title,
+.bc-cli-memory-title {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.45;
+  letter-spacing: -.02em;
+}
+
+.bc-modal-header .bc-setup-header-title { font: inherit; }
+.bc-modal-header > span > svg { color: var(--ui-accent); flex: none; }
+.bc-modal-header .bc-hover-btn { flex: none; }
+.bc-modal-header :is(.bc-setup-header-subtitle, .bc-cloud-sync-subtitle) {
+  margin-top: 3px;
+  font-size: var(--ui-font-note);
+  line-height: 1.6;
+  font-weight: 400;
+  color: var(--ui-muted);
+  letter-spacing: normal;
+}
+
+/* With no signed-in account the form is the entire page. */
+.bc-auth-gate { background: var(--ui-hero-bg); }
+.bc-auth-modal { padding: clamp(16px, 4vw, 26px); gap: 16px; }
+.bc-auth-modal .bc-modal-header { border: none; padding: 0; }
+.bc-auth-title { display: inline-flex; align-items: center; gap: 12px; }
+.bc-auth-mark {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ui-control-radius);
+  background: var(--ui-primary);
+  color: white;
+}
+.bc-auth-modes {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: var(--ui-light);
+  border: 1px solid var(--ui-line);
+  border-radius: calc(var(--ui-control-radius) + 4px);
+}
+
+.bc-auth-modes button {
+  flex: 1;
+  min-height: var(--ui-control-height);
+  padding: 7px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--ui-control-radius);
+  font-size: var(--ui-font-control);
+  font-weight: 550;
+  color: var(--ui-muted);
+}
+
+.bc-auth-modes button:hover,
+.bc-first-run-step-pill:hover { color: var(--ui-accent); }
+
+.bc-auth-modes [aria-pressed=true],
+.bc-first-run-step-pill.active,
+.bc-setup-step-tab.active {
+  color: var(--ui-accent);
+  font-weight: 650;
+  background: var(--ui-wash);
+  border-color: color-mix(in srgb, var(--ui-line), var(--ui-accent) 32%);
+}
+
+.bc-auth-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.bc-auth-actions .bc-btn:only-child { width: 100%; min-height: 42px; }
+.bc-auth-modal .bc-field-input[aria-invalid=true] { border-color: var(--accent-rose); }
+
+.bc-first-run-backdrop[hidden] { display: none; }
+
+/* One scroll area keeps the complete guide reachable on short screens. */
+.bc-first-run-modal {
+  overflow-y: auto;
+  max-height: min(90dvh, 840px);
+  width: min(var(--ui-page-width), 100%);
+  max-width: none;
+}
+
+.bc-welcome-studio-grid { flex: none; }
+.bc-welcome-studio-main { justify-content: flex-start; gap: 0; padding: 0 clamp(16px, 3vw, 26px); }
+.bc-first-run-header { gap: 6px; padding: 14px 0; border-color: var(--ui-line); }
+.bc-first-run-steps { gap: 3px; }
+.bc-first-run-step-pill,
+.bc-first-run-mode-pill {
+  min-height: var(--ui-control-height);
+  border-radius: var(--ui-control-radius);
+  font-size: var(--ui-font-note);
+  padding: 5px 8px;
+}
+
+.bc-first-run-step-pill:not(.active) { border-color: transparent; }
+.bc-first-run-skip-link { color: var(--ui-accent); min-height: var(--ui-control-height); }
+.bc-first-run-body { padding: 18px 0 20px; }
+.bc-first-run-footer { padding-top: 14px; border-top: 1px solid var(--ui-line); }
+.bc-first-run-modal .bc-btn { max-width: 100%; white-space: normal; }
+
+.bc-welcome-studio-preview {
+  min-width: 0;
+  background: var(--ui-hero-bg);
+  border-color: var(--ui-line);
+}
+.bc-welcome-preview-card { transform: none; box-shadow: var(--ui-shadow); border-color: var(--ui-line); }
+.bc-welcome-flow-caption { font-size: var(--ui-font-note); line-height: 1.55; }
+.bc-first-run-assistant-card,
+.bc-first-run-assistant-card.builtin {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  border-color: var(--ui-line);
+  border-radius: var(--ui-radius);
+  background: var(--ui-surface);
+}
+
+.bc-first-run-assistant-card .bc-first-run-assistant-desc { font-size: var(--ui-font-note); line-height: 1.55; }
+.bc-first-run-assistant-card > div:last-child { flex-wrap: wrap; max-width: 140px; }
+.bc-first-run-starter-card.active,
+.bc-first-run-mode-pill.active {
+  color: var(--ui-accent);
+  background: var(--ui-wash);
+  box-shadow: none;
+  border-color: var(--ui-accent);
+}
+
+.bc-welcome-flow-icon,
+.bc-first-run-assistant-icon,
+.bc-cloud-sync-icon-badge { color: var(--ui-accent); background: var(--ui-wash); }
+.bc-first-run-task-input { border-radius: var(--ui-control-radius); }
+.bc-first-run-task-input:focus { border-color: var(--ui-accent); }
+
+/* Device, account and sync settings. */
+.bc-modal.bc-setup-wizard-modal { max-width: 680px; }
+.bc-setup-body { min-height: 0; }
+.bc-setup-pair-card {
+  border-color: var(--ui-hero-line);
+  border-radius: var(--ui-radius);
+  background: var(--ui-hero-bg);
+}
+
+.bc-setup-pair-status-label, .bc-setup-panel-title { font-size: 16px; font-weight: 650; }
+.bc-setup-advanced-details > summary { color: var(--ui-accent); }
+.bc-setup-step-tab, .bc-setup-assistant-chip { border-radius: var(--ui-control-radius); }
+.bc-setup-pair-cmd { white-space: normal; }
+.bc-setup-step-title { white-space: normal; }
+.bc-setup-footer { flex: none; border-color: var(--ui-line); }
+.bc-runner-control-actions, .bc-runner-matrix-row { flex-wrap: wrap; }
+.bc-runner-matrix-row > * { min-width: 0; }
+.bc-runner-overview-card, .bc-cloud-telemetry-card {
+  border-color: var(--ui-line);
+  background: var(--ui-light);
+  border-radius: var(--ui-radius);
+}
+
+.bc-cloud-status-actions { display: flex; align-items: center; gap: 6px; letter-spacing: normal; }
+.bc-cloud-sync-tabs .bc-segmented-item { white-space: normal; min-width: 0; line-height: 1.55; }
+.bc-cloud-telemetry-top, .bc-cloud-actions-row { flex-wrap: wrap; }
+.bc-cloud-secret-toggle { font-size: var(--ui-font-note); color: var(--ui-accent); }
+
+@media (max-width: 600px) {
+  .bc-first-run-modal { max-height: calc(100dvh - 20px); }
+  .bc-first-run-steps { flex: 1; }
+  .bc-first-run-step-pill { gap: 3px; padding-inline: 4px; }
+  .bc-first-run-assistant-card,
+  .bc-first-run-assistant-card.builtin { grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px; }
+  .bc-first-run-assistant-card > :last-child { grid-column: 2; justify-self: start; }
+  .bc-first-run-assistant-card > div:last-child { max-width: 100%; }
+  .bc-setup-pair-card { padding: 14px; }
+  .bc-setup-footer > div { margin-left: auto; }
+  .bc-cloud-sync-modal .bc-modal-header { flex-wrap: wrap; }
+  .bc-cloud-status-actions { width: 100%; justify-content: space-between; }
+  .bc-cli-memory-modal { border-radius: var(--ui-radius) var(--ui-radius) 0 0; }
+}
+
+@media (max-width: 380px) {
+  .bc-first-run-step-index { display: none; }
+}
+
+@media (max-height: 520px) {
+  .bc-modal.bc-setup-wizard-modal { overflow-y: auto; }
+  .bc-setup-body { flex: none; }
+}

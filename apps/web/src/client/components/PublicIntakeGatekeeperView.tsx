@@ -32,6 +32,7 @@ import type {
   PublicIntakeTrack,
 } from "../types.js";
 import { avatarGradient, formatShortTime } from "../utils.js";
+import { BrandMark } from "./BrandMark.js";
 
 export interface PublicIntakeGatekeeperViewProps {
   readonly slug: string;
@@ -1504,11 +1505,13 @@ export function PublicIntakeGatekeeperView({
         {/* Top utility bar */}
         <header className="bc-public-intake-topbar bc-no-print">
           <div className="bc-public-intake-brand-chip">
-            <span className="bc-public-intake-brand-mark">BC</span>
+            <span className="bc-public-intake-brand-mark" aria-hidden="true">
+              <BrandMark />
+            </span>
             <span>
               {previewMode
                 ? "界面交互沙盒预览（不计入访问量与真实商机台账）"
-                : "BotCamp · 免登录顾问式商务接洽席"}
+                : "BotCamp · 免登录商务咨询"}
             </span>
           </div>
 
@@ -1576,15 +1579,15 @@ export function PublicIntakeGatekeeperView({
             aria-busy="true"
             aria-live="polite"
           >
-            <div style={{ fontSize: 13.5, color: "var(--cw-text-secondary)" }}>
+            <div className="bc-wedge-subhead">
               正在连接主理人专属商务接洽席…
             </div>
           </section>
         ) : linkUnavailable ? (
           <section className="bc-public-intake-host-card" role="alert">
-            <div className="bc-wedge-headline" style={{ fontSize: 18 }}>
+            <h1 className="bc-public-intake-headline">
               该商务接洽外链暂未开放或已更新
-            </div>
+            </h1>
             <p className="bc-wedge-subhead">
               {landingError ||
                 "主理人已暂停当前外链接待，请联系主理人获取最新免登录接洽地址。"}
@@ -1783,7 +1786,7 @@ export function PublicIntakeGatekeeperView({
                   }}
                 />
                 <span>
-                  对齐 2–3 个关键合作要素后即刻生成《合作接洽立项摘要》并直呈主理人；急单客户亦可直接走下方绿色直通留资
+                  确认合作需求后，提交联系方式即可生成立项摘要，交给主理人跟进。
                 </span>
               </div>
             </section>
@@ -1793,9 +1796,9 @@ export function PublicIntakeGatekeeperView({
               <div className="bc-public-intake-vip-bar bc-no-print">
                 <div style={{ fontSize: 12.5, color: "var(--cw-text-secondary)" }}>
                   <strong style={{ color: "var(--cw-text-primary)" }}>
-                    熟客转介绍 / 高优急单？
+                    有急单或熟人推荐？
                   </strong>{" "}
-                  无需多轮对话，直接附一句话诉求与联系方式直呈主理人：
+                  可以直接留下需求和联系方式。
                 </div>
                 <button
                   type="button"
@@ -1818,8 +1821,8 @@ export function PublicIntakeGatekeeperView({
                   <Zap size={14} />
                   <span>
                     {isVipCardActive
-                      ? "收起 VIP 绿色直通卡"
-                      : "⚡ VIP / 急单绿色直通：跳过问答，一句话附需求直约主理人"}
+                      ? "收起表单"
+                      : "直接联系主理人"}
                   </span>
                 </button>
               </div>
@@ -2072,7 +2075,7 @@ export function PublicIntakeGatekeeperView({
                       }}
                     >
                       {isVipCardActive
-                        ? `⚡ VIP / 急单绿色直通 · 一句话附需求直约「${effectiveLanding.host.display_name}」`
+                        ? `直接联系「${effectiveLanding.host.display_name}」`
                         : `登记联系方式，生成《合作接洽立项摘要》直呈「${effectiveLanding.host.display_name}」`}
                     </div>
                     <div
@@ -2363,7 +2366,7 @@ export function PublicIntakeGatekeeperView({
                       {submittingContact
                         ? "正在生成立项摘要回执…"
                         : isVipCardActive
-                          ? "⚡ 直呈主理人并生成立项回执 →"
+                          ? "提交需求并生成回执 →"
                           : "递交合作简报 →"}
                     </span>
                   </button>
@@ -2525,7 +2528,7 @@ export function PublicIntakeGatekeeperView({
                           ? "已复制立项摘要纪要"
                           : copiedBriefState === "failed"
                             ? "复制受限，请手动选中上方摘要保存"
-                            : "📋 复制立项摘要纪要留档"}
+                            : "复制立项摘要纪要留档"}
                       </span>
                     </button>
 

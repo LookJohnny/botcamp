@@ -949,7 +949,7 @@ export function CliMemoryHubModal({
             >
               <Scale size={14} strokeWidth={1.75} />
               <span>
-                ⚖️ 商业红线库
+                商业红线库
                 {rulesOverview && rulesOverview.rules.length > 0
                   ? ` (${String(rulesOverview.rules.filter((r) => r.enabled).length)})`
                   : ""}
@@ -2853,14 +2853,7 @@ export function CliMemoryHubModal({
               </section>
 
               <div className="bc-cli-memory-meta-bar">
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
+                <div>
                   <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                     小本本文件：
                   </span>
@@ -2877,7 +2870,7 @@ export function CliMemoryHubModal({
                   ) : null}
                 </div>
 
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <div>
                   <button
                     type="button"
                     className="bc-btn sm ghost"

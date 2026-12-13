@@ -1,5 +1,7 @@
 import {
   ArrowUp,
+  BellOff,
+  Bookmark,
   BookmarkPlus,
   BrainCircuit,
   Check,
@@ -730,23 +732,10 @@ export function ImStage({
             </button>
           </header>
         ) : null}
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "var(--text-muted)",
-            gap: 10,
-            padding: "0 16px",
-            textAlign: "center",
-          }}
-        >
-          <MessageCircle size={28} strokeWidth={1.5} color="var(--text-muted)" />
-          <div style={{ fontSize: "14px", fontWeight: 560, color: "var(--text-secondary)" }}>
-            选择一个会话开始协作，或点击左侧 + 新建协作群
-          </div>
+        <div className="bc-chat-empty">
+          <MessageCircle size={24} strokeWidth={1.8} aria-hidden="true" />
+          <h2>选择一个会话开始协作</h2>
+          <p>也可以点击会话列表的「+」新建协作群。</p>
         </div>
       </main>
     );
@@ -1650,7 +1639,8 @@ export function ImStage({
             <PanelLeft size={16} strokeWidth={1.75} />
           </button>
         ) : null}
-        <div
+        <button
+          type="button"
           className="bc-stage-header-left"
           onClick={() => {
             if (thread.thread_kind === "direct" && thread.peer_actor) {
@@ -1680,8 +1670,8 @@ export function ImStage({
                   : undefined
             }
           />
-          <div style={{ minWidth: 0 }}>
-            <div className="bc-stage-title">
+          <span className="bc-chat-identity">
+            <span className="bc-stage-title">
               <span>
                 {thread.title.replace(/^[^\p{L}\p{N}#@]+/u, "").trim() || thread.title}
               </span>
@@ -1692,7 +1682,7 @@ export function ImStage({
                   title="已置顶会话"
                   aria-label="已置顶"
                 >
-                  📌
+                  <Pin size={13} aria-hidden="true" />
                 </span>
               ) : null}
               {thread.muted ? (
@@ -1702,17 +1692,17 @@ export function ImStage({
                   title="已开启消息免打扰"
                   aria-label="已免打扰"
                 >
-                  🔕
+                  <BellOff size={13} aria-hidden="true" />
                 </span>
               ) : null}
-            </div>
-            <div
+            </span>
+            <span
               className={`bc-stage-subtitle ${othersTyping.length > 0 ? "typing" : ""}`}
             >
               {headerSubtitle}
-            </div>
-          </div>
-        </div>
+            </span>
+          </span>
+        </button>
 
         <div className="bc-stage-actions">
           {isUnsubscribedPublicChannel && onJoinChannel ? (
@@ -1809,9 +1799,6 @@ export function ImStage({
                         type="button"
                         className="bc-rail-menu-item bc-touch-menu-item bc-dropdown-item"
                         data-testid="chat-menu-pin-thread-btn"
-                        aria-label={
-                          thread.pinned ? "📌 取消置顶" : "📌 置顶会话"
-                        }
                         style={{ minHeight: 44 }}
                         onClick={() => {
                           setHeaderMoreOpen(false);
@@ -1821,16 +1808,14 @@ export function ImStage({
                         }}
                       >
                         <span className="bc-rail-menu-label">
-                          {thread.pinned ? "📌 取消置顶" : "📌 置顶会话"}
+                          <Pin size={16} aria-hidden="true" />
+                          {thread.pinned ? "取消置顶" : "置顶会话"}
                         </span>
                       </button>
                       <button
                         type="button"
                         className="bc-rail-menu-item bc-touch-menu-item bc-dropdown-item"
                         data-testid="chat-menu-mute-thread-btn"
-                        aria-label={
-                          thread.muted ? "🔕 取消免打扰" : "🔕 消息免打扰"
-                        }
                         style={{ minHeight: 44 }}
                         onClick={() => {
                           setHeaderMoreOpen(false);
@@ -1840,7 +1825,8 @@ export function ImStage({
                         }}
                       >
                         <span className="bc-rail-menu-label">
-                          {thread.muted ? "🔕 取消免打扰" : "🔕 消息免打扰"}
+                          <BellOff size={16} aria-hidden="true" />
+                          {thread.muted ? "取消免打扰" : "消息免打扰"}
                         </span>
                       </button>
                     </>
@@ -2093,7 +2079,7 @@ export function ImStage({
           <div className="bc-guide-card-top">
             <div className="bc-guide-card-title-row">
               <span className="bc-guide-card-title">
-                🧭 1 分钟上手：以人为主 · AI 帮你做信息初筛
+                <Compass size={17} aria-hidden="true" /> 1 分钟上手 · AI 帮你做信息初筛
               </span>
               <span className="bc-guide-progress-pill">
                 已完成 {String(onboardingState?.completed_count ?? 0)} / 3 步
@@ -2105,7 +2091,7 @@ export function ImStage({
                   data-testid="guide-open-setup-wizard-btn"
                   onClick={onOpenSetupWizard}
                 >
-                  🔌 连接电脑上的助手（可跳过）
+                  连接电脑上的助手（可跳过）
                 </button>
               ) : null}
             </div>
@@ -2378,10 +2364,20 @@ export function ImStage({
           const renderMessageRows = () => (
             <>
               {messages.length === 0 ? (
-                <div className="bc-system-pill">
-                  {isCliMemoryThread
-                    ? "在下方直接发消息与本机 CLI 对话，补充近期事项或更新记忆账本。"
-                    : "直接拖入参考资料，或用一句话告诉助手你想整理什么吧！"}
+                <div className="bc-chat-empty">
+                  {isSavedMessagesThread ? (
+                    <>
+                      <Bookmark size={24} strokeWidth={1.8} aria-hidden="true" />
+                      <h2>把常用资料留在这里</h2>
+                      <p>保存项目介绍、报价或备忘，聊天和发帖时可以直接引用。</p>
+                    </>
+                  ) : (
+                    <p>
+                      {isCliMemoryThread
+                        ? "在下方直接发消息与本机 CLI 对话，补充近期事项或更新记忆账本。"
+                        : "直接拖入参考资料，或用一句话告诉助手你想整理什么吧！"}
+                    </p>
+                  )}
                 </div>
               ) : (
                 messages.map((msg) => {
@@ -2720,7 +2716,7 @@ export function ImStage({
                                   style={{
                                     marginTop: 6,
                                     fontSize: "11.5px",
-                                    color: "var(--accent-sky)",
+                                    color: "var(--ui-accent)",
                                     display: "inline-flex",
                                     alignItems: "center",
                                     gap: 5,
@@ -3624,7 +3620,7 @@ export function ImStage({
           {replyTarget ? (
             <div className="bc-composer-reply-bar">
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 700, color: "var(--accent-sky)" }}>
+                <div style={{ fontWeight: 700, color: "var(--ui-accent)" }}>
                   正在回复 {replyTarget.sender.display_name} (@{replyTarget.sender.handle})
                 </div>
                 <div style={{ color: "var(--text-secondary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -3693,7 +3689,7 @@ export function ImStage({
                 </div>
               ))}
               {uploadingFiles ? (
-                <span style={{ fontSize: "12px", color: "var(--accent-sky)" }}>
+                <span style={{ fontSize: "12px", color: "var(--ui-accent)" }}>
                   正在添加文件...
                 </span>
               ) : null}
@@ -3809,7 +3805,6 @@ export function ImStage({
                 <SavedNotesQuickPicker
                   savedNotes={savedNotes}
                   buttonClassName="bc-composer-mode-btn"
-                  label="📚 引用我的收藏"
                   testIdPrefix="im"
                   onOpenSavedMessages={onOpenSavedMessages}
                   onInsertNote={(noteText) => {
@@ -3829,10 +3824,11 @@ export function ImStage({
                 ref={textareaRef}
                 className="bc-composer-textarea"
                 data-testid="im-composer-input"
+                aria-label={isSavedMessagesThread ? "记录收藏" : "输入消息"}
                 rows={1}
                 placeholder={
                   isSavedMessagesThread
-                    ? "记录一条常用资料、项目介绍或备忘（仅自己可见，发帖与派活时可一键引用）…"
+                    ? "保存资料或备忘…"
                     : isCliMemoryThread
                       ? "直接说句话，让助手记进小本本、改掉记错的事，或者顺手帮你办了..."
                       : isGuideDirectThread

@@ -1,6 +1,8 @@
 import {
+  ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Archive,
   Bell,
   Check,
   CheckCircle2,
@@ -8,16 +10,21 @@ import {
   Compass,
   Copy,
   ExternalLink,
+  FileCheck2,
   FileText,
+  Inbox,
   Layout,
   Link2,
+  LockKeyhole,
   MessageSquarePlus,
   PanelLeft,
   Paperclip,
+  SearchCheck,
   Share2,
   SlidersHorizontal,
   Table2,
   UserCircle2,
+  Wallet,
   X,
   Zap,
 } from "lucide-react";
@@ -75,23 +82,27 @@ const HOME_COLLAB_OPTIONS: readonly {
 
 export const COMMERCIAL_SCENARIO_PILLS: readonly {
   readonly label: string;
+  readonly icon: LucideIcon;
   readonly prompt: string;
   readonly mode: CollabExecutionMode;
 }[] = [
   {
-    label: "📋 客户报价与实施里程碑方案",
+    label: "报价与里程碑",
+    icon: ClipboardPaste,
     prompt:
       "请结合我提供的客户需求记录与业务交付标准，起草一份《客户合作方案与分项报价核定单》：包含需求范围界定、三阶段实施里程碑与周期表、分项报价与付款节点、以及不含项与验收边界红线，方便我逐行划词批注。",
     mode: "single",
   },
   {
-    label: "🔍 投融资/供应商尽调核验表",
+    label: "尽调核验表",
+    icon: SearchCheck,
     prompt:
       "请基于我拖入的项目资料或供应商介绍，生成一份《关键硬门槛与风险尽调核验表》：按商业真实性、交付能力、报价与财务合理性、合规风险逐项核查，并列出需要对方补充证据的 5 个关键追问。",
     mode: "single",
   },
   {
-    label: "📑 带验收条款的服务交付协议",
+    label: "交付协议",
+    icon: FileCheck2,
     prompt:
       "请帮我起草一份《专业服务交付与阶段验收协议草稿》：明确交付物清单、修改迭代轮次边界、阶段验收确认标准、知识产权归属与尾款结算触发条件，方便我在右侧纸面工作台逐条批注定稿。",
     mode: "single",
@@ -896,6 +907,7 @@ export function NewTaskHomeStage({
       showcaseThread &&
       showcaseThread.thread_id !== "thr_v15_product_showcase",
   );
+  const assistantStatus = resolveHomeAssistantStatusLabel(runnerOnline, localRuntimes);
   const canSend = !sending && (text.trim().length > 0 || files.length > 0);
 
   return (
@@ -928,7 +940,7 @@ export function NewTaskHomeStage({
               aria-label="返回会话列表"
               onClick={onMobileBackToThreads}
             >
-              ← 会话
+              <ArrowLeft size={16} aria-hidden="true" /> 会话
             </button>
           ) : null}
           <button
@@ -949,27 +961,24 @@ export function NewTaskHomeStage({
               type="button"
               className="bc-home-account-pill"
               data-testid="home-account-switch-btn"
-              title="切换已有账号或创建你自己的专属身份"
+              title={`当前身份：${cleanDisplayName || me.display_name} (@${me.handle}) · 登录其他账号 / 注册`}
               onClick={onOpenAccountSwitch}
             >
               <UserCircle2 size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span className="bc-home-account-pill-label">
-                当前身份：{cleanDisplayName || me.display_name} (@{me.handle}) · 登录其他账号 / 注册
-              </span>
+              <span className="bc-home-account-pill-label">切换账号</span>
             </button>
           ) : null}
           <button
             type="button"
             className={`bc-home-status-pill ${runnerOnline ? "online" : ""}`}
             data-testid="home-assistant-status-btn"
-            title="查看或连接电脑上的助手"
-            style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
+            title={assistantStatus}
+            aria-label={`助手状态 · ${assistantStatus}，查看或连接电脑上的助手`}
             onClick={onOpenSetupWizard}
           >
             <span className="bc-status-dot ready" aria-hidden="true" />
-            <span className="bc-home-status-label">
-              {resolveHomeAssistantStatusLabel(runnerOnline, localRuntimes)}
-            </span>
+            <span className="bc-home-status-label">{assistantStatus}</span>
+            <span className="bc-home-compact-status">助手状态</span>
           </button>
           <button
             type="button"
@@ -985,170 +994,186 @@ export function NewTaskHomeStage({
 
       <div className="bc-home-scroll">
         <div className="bc-home-hero bc-home-command-deck">
-          {/* Zone A · Commercial Value Proposition + 4-Cell Real Deal Pipeline Ledger */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              flexWrap: "wrap",
-            }}
-          >
-            <span className="bc-wedge-eyebrow">
-              AI 商务接洽席 × 规则编译报价与 SHA-256 客户签批工作台
-            </span>
+          <div className="bc-home-heading">
+            <h1 className="bc-home-title bc-wedge-headline">今天想把什么事交给助手？</h1>
             <span className="bc-home-greeting" data-testid="home-greeting-pill">
               {`${greetingByHour()}${cleanDisplayName ? `，${cleanDisplayName}` : ""}`}
             </span>
           </div>
 
-          <h1 className="bc-home-title bc-wedge-headline">
-            让 AI 接洽席先筛高意向询盘，按商业红线编译报价并锁单
-          </h1>
-          <p className="bc-home-subtitle bc-wedge-subhead">
-            对外发一条免登录接洽链接自动核清客户预算与交期；高意向线索按你的付款比例与范围红线确定性编译报价单，并生成防篡改免登录签批回执。
-          </p>
-
-          <div
-            className="bc-wedge-roi-strip"
-            data-testid="home-roi-strip"
-            style={{
-              gridTemplateColumns: "repeat(auto-fit, minmax(172px, 1fr))",
-            }}
-          >
-            <button
-              type="button"
-              className="bc-wedge-roi-cell"
-              data-testid="home-roi-qualified-btn"
-              style={{ textAlign: "left", cursor: "pointer" }}
-              onClick={() => {
-                if (onJumpToScreeningCenter) {
-                  onJumpToScreeningCenter();
-                } else {
-                  onJumpToNeedsAction();
-                }
-              }}
-            >
-              <div className="bc-wedge-roi-label">🎯 待追问 / 拦噪线索</div>
-              <div className="bc-wedge-roi-value">
-                待追问 {String(collectingFollowupCount)} · 合格 {String(qualifiedCount)}
-              </div>
-              <div className="bc-wedge-roi-meta">
-                {collectingFollowupCount > 0
-                  ? `已婉拒 ${String(interceptedCount)} · 点此续接半截微信线索 →`
-                  : unpricedQualifiedCount > 0
-                    ? `已婉拒 ${String(interceptedCount)} · ${String(unpricedQualifiedCount)} 笔待核预算 →`
-                    : `已婉拒不符 ${String(interceptedCount)} · 直达对接中心 →`}
-              </div>
-            </button>
-
-            <div className="bc-wedge-roi-cell" data-testid="home-roi-quoted-cell">
-              <div className="bc-wedge-roi-label">📄 在途方案报价池</div>
-              <div className="bc-wedge-roi-value">{quotedProposalsDisplay}</div>
-              <div className="bc-wedge-roi-meta">
-                {`${String(proposalsGeneratedCount)} 份方案${
-                  identifiedBudgetDisplay
-                    ? ` · 询盘预算 ${identifiedBudgetDisplay}`
-                    : medianInquiryToQuoteMinutes !== null
-                      ? ` · 中位 ${String(Math.round(medianInquiryToQuoteMinutes))} 分钟出单`
-                      : activeCommercialRulesCount > 0
-                        ? ` · ${String(activeCommercialRulesCount)} 条商业红线生效`
-                        : ""
-                }`}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              className="bc-wedge-roi-cell"
-              data-testid="home-roi-cli-btn"
-              style={{ textAlign: "left", cursor: "pointer" }}
-              onClick={() => {
-                if (pendingRevisionDealsCount > 0) {
-                  onJumpToNeedsAction();
-                  return;
-                }
-                if (onJumpToScreeningCenter) {
-                  onJumpToScreeningCenter();
-                } else {
-                  onOpenSetupWizard();
-                }
-              }}
-            >
-              <div className="bc-wedge-roi-label">🔒 客户已锁主合同 + Δ增补额</div>
-              <div className="bc-wedge-roi-value">
-                {changeOrdersLockedDisplay
-                  ? `${clientLockedDisplay} (${changeOrdersLockedDisplay})`
-                  : clientLockedDisplay}
-              </div>
-              <div
-                className="bc-wedge-roi-meta"
-                style={
-                  pendingRevisionDealsCount > 0 || pendingChangeOrdersCount > 0
-                    ? { color: "var(--accent-amber, #b45309)", fontWeight: 700 }
-                    : undefined
-                }
-              >
-                {pendingChangeOrdersCount > 0
-                  ? `➕ ${String(pendingChangeOrdersCount)} 份增补单待客户确认`
-                  : pendingRevisionDealsCount > 0
-                    ? `📝 ${String(pendingRevisionDealsCount)} 份待按客户意见改稿 →`
-                    : amendmentResignCount > 0
-                      ? `⚠️ ${String(amendmentResignCount)} 份修订版待确认`
-                      : `${String(lockedDealsCount)} 单主合同已签锁 · 增补 ${changeOrdersLockedDisplay ?? "¥0"}`}
-              </div>
-            </button>
-
-            <div
-              className="bc-wedge-roi-cell"
-              data-testid="home-roi-verified-paid-cell"
-            >
-              <div className="bc-wedge-roi-label">💰 已核销实收 / 待收里程碑</div>
-              <div className="bc-wedge-roi-value">{paidVerifiedDisplay}</div>
-              <div className="bc-wedge-roi-meta">
-                {`待收里程碑 ${remainingReceivableDisplay}（原币种分桶）`}
-              </div>
-            </div>
-
-            <div
-              className="bc-wedge-roi-cell"
-              data-testid="home-roi-escrow-released-cell"
-            >
-              <div className="bc-wedge-roi-label">📦 款清已移交归档</div>
-              <div className="bc-wedge-roi-value">
-                {String(escrowReleasedDealsCount)} 单
-              </div>
-              <div className="bc-wedge-roi-meta">
-                {escrowReleasedDealsCount > 0
-                  ? "100% 款清核销并签发 #HO 移交证书"
-                  : "402 托管款清后自动解锁交付包"}
-              </div>
-            </div>
-          </div>
-
-          {/* Zone B · Dual Primary Commercial Weapons */}
           <div className="bc-wedge-dual-grid">
-            {/* Left Card: Public AI Intake Gatekeeper & Instant Inquiry Verification */}
+            <div
+              className={`bc-home-composer-card ${dragging ? "dragging" : ""}`}
+              data-testid="home-composer-card"
+            >
+              <div className="bc-wedge-card-header">
+                <div>
+                  <h2>起草一份文档</h2>
+                  <p>可以直接描述任务，也可以从模板开始。处理复杂附件时，请连接本机或云端助手。</p>
+                </div>
+                <span className="bc-wedge-badge bc-wedge-badge--cli">
+                  {runnerOnline && readyRuntimeLabels.length > 0
+                    ? `本机 CLI 协同 (${readyRuntimeLabels.slice(0, 2).join(" / ")})`
+                    : "内置助手 · 规则与模板"}
+                </span>
+              </div>
+
+              <div className="bc-wedge-scenario-pills">
+                {COMMERCIAL_SCENARIO_PILLS.map((pill) => (
+                  <button
+                    key={pill.label}
+                    type="button"
+                    className="bc-wedge-scenario-pill"
+                    onClick={() => fillComposerPrompt(pill.prompt, pill.mode)}
+                  >
+                    <pill.icon size={15} aria-hidden="true" /> {pill.label}
+                  </button>
+                ))}
+              </div>
+
+              {files.length > 0 ? (
+                <div className="bc-home-file-chips">
+                  {files.map((file, index) => (
+                    <span key={`${file.name}-${String(index)}`} className="bc-home-file-chip">
+                      <Paperclip size={12} strokeWidth={1.75} aria-hidden="true" />
+                      <span title={file.name}>{file.name}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${file.name}`}
+                        onClick={() =>
+                          updateDraft({ files: files.filter((_, i) => i !== index) })
+                        }
+                      >
+                        <X size={12} strokeWidth={2} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+
+              <textarea
+                ref={textareaRef}
+                className="bc-home-composer-input"
+                data-testid="home-composer-input"
+                rows={3}
+                value={text}
+                aria-label="任务描述"
+                placeholder="例如，根据客户需求起草一份报价单。可直接拖入资料。"
+                onChange={(e) => updateDraft({ body: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+
+              <div className="bc-home-composer-bar">
+                <div className="bc-home-composer-left">
+                  <button
+                    type="button"
+                    className="bc-home-attach-btn"
+                    data-testid="home-attach-btn"
+                    title="添加资料（也可直接拖入）"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Paperclip size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>添加资料</span>
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      if (e.target.files) addFiles(e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
+                  <SavedNotesQuickPicker
+                    savedNotes={savedNotes}
+                    buttonClassName="bc-home-attach-btn"
+                    testIdPrefix="home"
+                    onOpenSavedMessages={onOpenSavedMessages}
+                    onInsertNote={(noteText) => {
+                      updateDraft({ body: text.trim() ? `${text.trimEnd()}\n\n${noteText}` : noteText });
+                      window.requestAnimationFrame(() => textareaRef.current?.focus());
+                    }}
+                  />
+                  <div className="bc-home-mode-pills" role="radiogroup" aria-label="协作方式">
+                    {HOME_COLLAB_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={collabMode === opt.mode}
+                        className={`bc-home-mode-pill ${collabMode === opt.mode ? "active" : ""}`}
+                        data-testid={`home-collab-mode-${opt.mode}`}
+                        onClick={() => updateDraft({ collabMode: opt.mode })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  {collabMode === "compare_two" ? (
+                    <span className="bc-home-mode-hint">约双倍用量</span>
+                  ) : null}
+                  {draft && (text || files.length > 0 || collabMode !== "single") && (
+                    <button type="button" className="bc-home-attach-btn" disabled={sending}
+                      onClick={() => onDraftChange(null)}>清空草稿</button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="bc-btn primary bc-home-send-btn"
+                  data-testid="home-composer-send-btn"
+                  aria-label={sending ? "正在准备" : "发送"}
+                  title={sending ? "正在准备..." : "发送（Enter）"}
+                  disabled={!canSend}
+                  onClick={() => void send()}
+                >
+                  <ArrowUp size={16} strokeWidth={2.25} />
+                </button>
+              </div>
+
+              <details className="bc-home-more-examples">
+                <summary>更多文档模板</summary>
+                <div className="bc-home-quick-row">
+                  {HOME_QUICK_STARTERS.map((starter) => {
+                    const Icon = starter.icon;
+                    return (
+                      <button
+                        key={starter.label}
+                        type="button"
+                        className="bc-home-quick-chip"
+                        onClick={() =>
+                          fillComposerPrompt(starter.prompt, starter.mode)
+                        }
+                      >
+                        <Icon size={13} strokeWidth={1.75} aria-hidden="true" />
+                        <span>{starter.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </details>
+            </div>
             <section
               className="bc-wedge-gatekeeper-card"
               data-testid="home-gatekeeper-card"
             >
               <div className="bc-wedge-card-header">
                 <div>
-                  <div style={{ fontWeight: 750, fontSize: "15px", color: "var(--text-primary)" }}>
-                    对外获客门神 &amp; 存量询盘秒级核验
-                  </div>
-                  <div style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginTop: 2 }}>
-                    外部微信/邮件客户零注册点开即聊，先核清预算与交期再递交你本人
-                  </div>
+                  <h2>接待客户询盘</h2>
+                  <p>让助手先问清预算和交期，再由你接手报价。客户打开咨询链接即可提问，无需注册。</p>
                 </div>
                 <span
                   className={`bc-wedge-badge ${
                     activeIntakeLink ? "bc-wedge-badge--live" : "bc-wedge-badge--external"
                   }`}
                 >
-                  {activeIntakeLink ? "免登录外链在线" : "零注册单边获客"}
+                  {activeIntakeLink ? "咨询链接已启用" : "免登录咨询"}
                 </span>
               </div>
 
@@ -1165,7 +1190,7 @@ export function NewTaskHomeStage({
                       onClick={handleCopyActiveIntakeUrl}
                     >
                       {copiedIntakeLink ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedIntakeLink ? "已复制外链" : "📋 复制外链"}</span>
+                      <span>{copiedIntakeLink ? "已复制外链" : "复制链接"}</span>
                     </button>
                     <button
                       type="button"
@@ -1174,7 +1199,7 @@ export function NewTaskHomeStage({
                       onClick={handlePreviewActiveIntakeUrl}
                     >
                       <ExternalLink size={13} />
-                      <span>👁️ 沙盒预览</span>
+                      <span>预览</span>
                     </button>
                     <button
                       type="button"
@@ -1183,7 +1208,7 @@ export function NewTaskHomeStage({
                       onClick={() => onOpenIntakeModal?.("link_setup")}
                     >
                       <SlidersHorizontal size={13} />
-                      <span>⚙️ 门槛规则</span>
+                      <span>初筛条件</span>
                     </button>
                   </div>
                 </div>
@@ -1196,7 +1221,7 @@ export function NewTaskHomeStage({
                   onClick={() => onOpenIntakeModal?.("link_setup")}
                 >
                   <Link2 size={15} />
-                  <span>🔗 10 秒生成免登录 AI 门神接待链接</span>
+                  <span>获取咨询链接</span>
                 </button>
               )}
 
@@ -1208,44 +1233,28 @@ export function NewTaskHomeStage({
                 onClick={() => onOpenIntakeModal?.("paste_triage")}
               >
                 <ClipboardPaste size={15} />
-                <span>📋 粘贴微信/邮件询盘 → 秒级核验硬门槛</span>
+                <span>粘贴微信或邮件询盘</span>
               </button>
 
               <div className="bc-wedge-lead-mini-list">
-                <div
-                  style={{
-                    fontSize: "12px",
-                    fontWeight: 700,
-                    color: "var(--text-muted)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                  }}
-                >
-                  <span>最新高意向与待追问微信线索</span>
+                <div className="bc-home-heading">
+                  <span>最近的询盘</span>
                   {onJumpToScreeningCenter ? (
                     <button
                       type="button"
                       className="bc-btn sm ghost"
-                      style={{ padding: "2px 6px", fontSize: "11.5px" }}
                       onClick={onJumpToScreeningCenter}
                     >
-                      全部漏斗 →
+                      对接中心 <ArrowRight size={15} aria-hidden="true" />
                     </button>
                   ) : null}
                 </div>
 
                 {topQualifiedLeads.length === 0 ? (
                   <div
-                    className="bc-wedge-lead-mini-item"
-                    style={{
-                      fontSize: "12.5px",
-                      color: "var(--text-secondary)",
-                      lineHeight: 1.5,
-                    }}
+                    className="bc-wedge-lead-mini-item bc-home-no-leads"
                   >
-                    暂无待跟进或出方案的实盘线索。点上方「粘贴微信/邮件询盘」即可 3 秒跑出六维证据评分卡、复制追问话术或一键起草报价单。
+                    还没有待跟进的询盘。粘贴聊天记录后，可以查看匹配理由、复制追问话术或起草报价单。
                   </div>
                 ) : (
                   topQualifiedLeads.map((lead) => {
@@ -1295,10 +1304,10 @@ export function NewTaskHomeStage({
                             >
                               <span className="bc-wedge-badge bc-wedge-badge--external">
                                 {lead.sourceKind === "public_link"
-                                  ? "🌐 外部免登录访客"
+                                  ? "免登录访客"
                                   : lead.sourceKind === "pasted_inquiry"
-                                    ? "📋 微信/邮件导入"
-                                    : "🤝 站内初筛"}
+                                    ? "微信/邮件导入"
+                                    : "站内初筛"}
                               </span>
                               <strong style={{ fontSize: "13px" }}>
                                 {lead.displayName}
@@ -1406,7 +1415,7 @@ export function NewTaskHomeStage({
                                 <span>
                                   {isCopiedFollowup
                                     ? "已复制追问"
-                                    : "📋 复制微信追问话术"}
+                                    : "复制微信追问话术"}
                                 </span>
                               </button>
                             ) : null}
@@ -1422,7 +1431,7 @@ export function NewTaskHomeStage({
                                 }
                               >
                                 <MessageSquarePlus size={12} />
-                                <span>➕ 追加客户微信回复</span>
+                                <span>追加客户微信回复</span>
                               </button>
                             ) : null}
 
@@ -1435,7 +1444,7 @@ export function NewTaskHomeStage({
                                 onClick={() => openOverflowFormForLead(lead)}
                               >
                                 <Share2 size={12} />
-                                <span>🤝 脱敏转包至广场</span>
+                                <span>脱敏转包至广场</span>
                               </button>
                             ) : null}
 
@@ -1449,7 +1458,7 @@ export function NewTaskHomeStage({
                                   onInspectTask(linkedProposalTaskId)
                                 }
                               >
-                                <span>📄 打开方案</span>
+                                <FileText size={14} aria-hidden="true" /> 打开方案
                               </button>
                             ) : !isMismatchedOrDeclined &&
                               onDraftCommercialProposal ? (
@@ -1471,7 +1480,7 @@ export function NewTaskHomeStage({
                               >
                                 <Zap size={13} />
                                 <span>
-                                  {isDraftingThis ? "生成中…" : "⚡ 出报价方案"}
+                                  {isDraftingThis ? "生成中…" : "起草报价方案"}
                                 </span>
                               </button>
                             ) : null}
@@ -1501,7 +1510,7 @@ export function NewTaskHomeStage({
                               }}
                             >
                               <strong style={{ fontSize: "12.5px" }}>
-                                🤝 脱敏转包至广场同行（自动剥离微信号 / 手机 / 邮箱 / 姓名）
+                                脱敏转包至广场同行（自动剥离微信号 / 手机 / 邮箱 / 姓名）
                               </strong>
                               <button
                                 type="button"
@@ -1521,7 +1530,7 @@ export function NewTaskHomeStage({
                                   );
                                 }}
                               >
-                                📋 复制征询同意话术
+                                <Copy size={14} aria-hidden="true" /> 复制征询同意话术
                               </button>
                             </div>
                             <div
@@ -1628,180 +1637,122 @@ export function NewTaskHomeStage({
               </div>
             </section>
 
-            {/* Right Card: Private Local CLI Proposal & Due-Diligence Workbench */}
-            <div
-              className={`bc-home-composer-card ${dragging ? "dragging" : ""}`}
-              data-testid="home-composer-card"
+          </div>
+
+          <h2 className="bc-home-summary-title">询盘、报价与收款</h2>
+          <div
+            className="bc-wedge-roi-strip"
+            data-testid="home-roi-strip"
+          >
+            <button
+              type="button"
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-qualified-btn"
+              onClick={() => {
+                if (onJumpToScreeningCenter) {
+                  onJumpToScreeningCenter();
+                } else {
+                  onJumpToNeedsAction();
+                }
+              }}
             >
-              <div className="bc-wedge-card-header">
-                <div>
-                  <div style={{ fontWeight: 750, fontSize: "15px", color: "var(--text-primary)" }}>
-                    本机私密方案与尽调工作台
-                  </div>
-                  <div style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginTop: 2 }}>
-                    今天想把什么事交给助手？内置助手使用规则和模板，复杂附件请连接本机或云端助手。
-                  </div>
-                </div>
-                <span className="bc-wedge-badge bc-wedge-badge--cli">
-                  {runnerOnline && readyRuntimeLabels.length > 0
-                    ? `⚡ 本机 CLI 协同 (${readyRuntimeLabels.slice(0, 2).join(" / ")})`
-                    : "内置方案编译器就绪"}
-                </span>
+              <div className="bc-wedge-roi-label"><Inbox size={16} aria-hidden="true" /> 询盘初筛</div>
+              <div className="bc-wedge-roi-value bc-home-lead-counts">
+                <span>待追问 {String(collectingFollowupCount)}</span>
+                <span>合格 {String(qualifiedCount)}</span>
               </div>
-
-              <div className="bc-wedge-scenario-pills">
-                {COMMERCIAL_SCENARIO_PILLS.map((pill) => (
-                  <button
-                    key={pill.label}
-                    type="button"
-                    className="bc-wedge-scenario-pill"
-                    onClick={() => fillComposerPrompt(pill.prompt, pill.mode)}
-                  >
-                    {pill.label}
-                  </button>
-                ))}
+              <div className="bc-wedge-roi-meta">
+                {collectingFollowupCount > 0
+                  ? `已婉拒 ${String(interceptedCount)} · 继续追问 →`
+                  : unpricedQualifiedCount > 0
+                    ? `已婉拒 ${String(interceptedCount)} · ${String(unpricedQualifiedCount)} 笔待核预算 →`
+                    : `已婉拒 ${String(interceptedCount)} · 对接中心 →`}
               </div>
+            </button>
 
-              {files.length > 0 ? (
-                <div className="bc-home-file-chips">
-                  {files.map((file, index) => (
-                    <span key={`${file.name}-${String(index)}`} className="bc-home-file-chip">
-                      <Paperclip size={12} strokeWidth={1.75} aria-hidden="true" />
-                      <span title={file.name}>{file.name}</span>
-                      <button
-                        type="button"
-                        aria-label={`移除 ${file.name}`}
-                        onClick={() =>
-                          updateDraft({ files: files.filter((_, i) => i !== index) })
-                        }
-                      >
-                        <X size={12} strokeWidth={2} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-
-              <textarea
-                ref={textareaRef}
-                className="bc-home-composer-input"
-                data-testid="home-composer-input"
-                rows={3}
-                value={text}
-                placeholder="输入报价/尽调/合同起草目标，或直接拖入本机历史合同与客户需求文档…"
-                onChange={(e) => updateDraft({ body: e.target.value })}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void send();
-                  }
-                }}
-              />
-
-              <div className="bc-home-composer-bar">
-                <div className="bc-home-composer-left">
-                  <button
-                    type="button"
-                    className="bc-home-attach-btn"
-                    data-testid="home-attach-btn"
-                    title="添加资料（也可直接拖入）"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <Paperclip size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>添加资料</span>
-                  </button>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    style={{ display: "none" }}
-                    onChange={(e) => {
-                      if (e.target.files) addFiles(e.target.files);
-                      e.target.value = "";
-                    }}
-                  />
-                  <SavedNotesQuickPicker
-                    savedNotes={savedNotes}
-                    buttonClassName="bc-home-attach-btn"
-                    testIdPrefix="home"
-                    onOpenSavedMessages={onOpenSavedMessages}
-                    onInsertNote={(noteText) => {
-                      updateDraft({ body: text.trim() ? `${text.trimEnd()}\n\n${noteText}` : noteText });
-                      window.requestAnimationFrame(() => textareaRef.current?.focus());
-                    }}
-                  />
-                  <div className="bc-home-mode-pills" role="radiogroup" aria-label="协作方式">
-                    {HOME_COLLAB_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.mode}
-                        type="button"
-                        role="radio"
-                        aria-checked={collabMode === opt.mode}
-                        className={`bc-home-mode-pill ${collabMode === opt.mode ? "active" : ""}`}
-                        data-testid={`home-collab-mode-${opt.mode}`}
-                        onClick={() => updateDraft({ collabMode: opt.mode })}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                  {collabMode === "compare_two" ? (
-                    <span className="bc-home-mode-hint">约双倍用量</span>
-                  ) : null}
-                  {draft && (text || files.length > 0 || collabMode !== "single") && (
-                    <button type="button" className="bc-home-attach-btn" disabled={sending}
-                      onClick={() => onDraftChange(null)}>清空草稿</button>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  className="bc-btn primary bc-home-send-btn"
-                  data-testid="home-composer-send-btn"
-                  aria-label={sending ? "正在准备" : "发送"}
-                  title={sending ? "正在准备..." : "发送（Enter）"}
-                  style={{
-                    width: 34,
-                    height: 34,
-                    padding: 0,
-                    borderRadius: 999,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
-                  disabled={!canSend}
-                  onClick={() => void send()}
-                >
-                  <ArrowUp size={16} strokeWidth={2.25} />
-                </button>
+            <div className="bc-wedge-roi-cell" data-testid="home-roi-quoted-cell">
+              <div className="bc-wedge-roi-label"><FileText size={16} aria-hidden="true" /> 方案报价</div>
+              <div className="bc-wedge-roi-value">{quotedProposalsDisplay}</div>
+              <div className="bc-wedge-roi-meta">
+                {`${String(proposalsGeneratedCount)} 份方案${
+                  identifiedBudgetDisplay
+                    ? ` · 询盘预算 ${identifiedBudgetDisplay}`
+                    : medianInquiryToQuoteMinutes !== null
+                      ? ` · 中位 ${String(Math.round(medianInquiryToQuoteMinutes))} 分钟出单`
+                      : activeCommercialRulesCount > 0
+                        ? ` · ${String(activeCommercialRulesCount)} 条商业红线生效`
+                        : ""
+                }`}
               </div>
+            </div>
 
-              <details className="bc-home-more-examples">
-                <summary>日常通用文档模板</summary>
-                <div className="bc-home-quick-row">
-                  {HOME_QUICK_STARTERS.map((starter) => {
-                    const Icon = starter.icon;
-                    return (
-                      <button
-                        key={starter.label}
-                        type="button"
-                        className="bc-home-quick-chip"
-                        onClick={() =>
-                          fillComposerPrompt(starter.prompt, starter.mode)
-                        }
-                      >
-                        <Icon size={13} strokeWidth={1.75} aria-hidden="true" />
-                        <span>{starter.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </details>
+            <button
+              type="button"
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-cli-btn"
+              onClick={() => {
+                if (pendingRevisionDealsCount > 0) {
+                  onJumpToNeedsAction();
+                  return;
+                }
+                if (onJumpToScreeningCenter) {
+                  onJumpToScreeningCenter();
+                } else {
+                  onOpenSetupWizard();
+                }
+              }}
+            >
+              <div className="bc-wedge-roi-label"><LockKeyhole size={16} aria-hidden="true" /> 已签合同与增补</div>
+              <div className="bc-wedge-roi-value">
+                {changeOrdersLockedDisplay
+                  ? `${clientLockedDisplay} (${changeOrdersLockedDisplay})`
+                  : clientLockedDisplay}
+              </div>
+              <div
+                className="bc-wedge-roi-meta"
+                style={
+                  pendingRevisionDealsCount > 0 || pendingChangeOrdersCount > 0
+                    ? { color: "var(--accent-amber, #b45309)", fontWeight: 700 }
+                    : undefined
+                }
+              >
+                {pendingChangeOrdersCount > 0
+                  ? `${String(pendingChangeOrdersCount)} 份增补单待客户确认`
+                  : pendingRevisionDealsCount > 0
+                    ? `${String(pendingRevisionDealsCount)} 份待按客户意见改稿 →`
+                    : amendmentResignCount > 0
+                      ? `${String(amendmentResignCount)} 份修订版待确认`
+                      : `${String(lockedDealsCount)} 单主合同已签锁 · 增补 ${changeOrdersLockedDisplay ?? "¥0"}`}
+              </div>
+            </button>
+
+            <div
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-verified-paid-cell"
+            >
+              <div className="bc-wedge-roi-label"><Wallet size={16} aria-hidden="true" /> 已核销实收</div>
+              <div className="bc-wedge-roi-value">{paidVerifiedDisplay}</div>
+              <div className="bc-wedge-roi-meta">
+                {`待收里程碑 ${remainingReceivableDisplay}（原币种分桶）`}
+              </div>
+            </div>
+
+            <div
+              className="bc-wedge-roi-cell"
+              data-testid="home-roi-escrow-released-cell"
+            >
+              <div className="bc-wedge-roi-label"><Archive size={16} aria-hidden="true" /> 已移交归档</div>
+              <div className="bc-wedge-roi-value">
+                {String(escrowReleasedDealsCount)} 单
+              </div>
+              <div className="bc-wedge-roi-meta">
+                {escrowReleasedDealsCount > 0
+                  ? "100% 款清核销并签发 #HO 移交证书"
+                  : "402 托管款清后自动解锁交付包"}
+              </div>
             </div>
           </div>
 
-          {/* Zone C · Recent Deliverable & Pending Action Strip */}
           {hasDeliverableCard || needsActionCount > 0 ? (
             <div className="bc-home-summary">
               {hasDeliverableCard ? (
@@ -1832,22 +1783,7 @@ export function NewTaskHomeStage({
                         flex: "1 1 240px",
                       }}
                     >
-                      <span
-                        className="bc-home-recent-icon"
-                        aria-hidden="true"
-                        style={{
-                          width: 32,
-                          height: 32,
-                          borderRadius: 8,
-                          border: "1px solid var(--border-subtle)",
-                          background: "var(--bg-elevated)",
-                          color: "var(--text-secondary)",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
+                      <span className="bc-home-recent-icon" aria-hidden="true">
                         <FileText size={15} strokeWidth={1.75} />
                       </span>
                       <div className="bc-home-recent-text" style={{ minWidth: 0 }}>

@@ -1,0 +1,280 @@
+/* Use the available pane width with or without a sidebar or a task inspector. */
+.bc-home-stage { container: taskhome / inline-size; }
+.bc-home-stage,
+.bc-workspace-stage {
+  background: var(--ui-canvas);
+  color: var(--ui-ink);
+  font-size: var(--ui-font-body);
+  line-height: 1.66;
+  overflow-wrap: anywhere;
+}
+
+.bc-home-topbar,
+.bc-workspace-stage .bc-stage-header.bc-workspace-header {
+  height: auto;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 9px;
+  padding: var(--ui-toolbar-padding);
+  background: var(--ui-toolbar-bg);
+  border-bottom: 1px solid var(--ui-line);
+}
+
+.bc-home-stage .bc-home-scroll { display: block; }
+.bc-home-stage .bc-home-scroll,
+.bc-workspace-stage > .bc-stage-scroll {
+  padding: 0;
+  overscroll-behavior: contain;
+}
+
+.bc-workspace-stage :is(.bc-inbox, .bc-feed-container),
+.bc-home-stage .bc-home-command-deck {
+  width: 100%;
+  min-width: 0;
+  max-width: var(--ui-page-width);
+  margin: 0 auto;
+  padding: var(--ui-page-padding);
+}
+
+.bc-workspace-header-actions svg,
+.bc-home-stage button > svg,
+.bc-workspace-header > button svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  stroke-width: 1.8;
+}
+
+/* Shared surfaces for inquiries, task results and drafts. */
+.bc-workspace-stage .bc-result-card,
+.bc-workspace-stage .bc-project-links,
+.bc-inbox .bc-a2a-card,
+.bc-home-stage :is(.bc-home-composer-card, .bc-wedge-gatekeeper-card, .bc-wedge-roi-cell, .bc-home-summary-card:where(:not(.attention))) {
+  min-width: 0;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius);
+  box-shadow: var(--ui-shadow);
+}
+
+.bc-inbox .bc-a2a-card--attention { border-color: var(--accent-amber); }
+.bc-inbox .bc-a2a-panel .bc-a2a-empty {
+  border: 1px dashed var(--ui-line);
+  border-radius: var(--ui-radius);
+  background: transparent;
+  color: var(--ui-muted);
+}
+
+.bc-workspace-stage .bc-project-links { margin: 0; padding: 16px; }
+.bc-workspace-stage .bc-project-links h3 { font-size: 16px; color: var(--ui-ink); }
+.bc-workspace-stage .bc-project-links svg { color: var(--ui-accent); }
+.bc-workspace-stage .bc-project-links strong { font-size: var(--ui-font-body); }
+.bc-workspace-stage .bc-project-links small { font-size: var(--ui-font-note); }
+.bc-workspace-stage .bc-feed-container > .bc-inbox-attention { margin: 0; }
+.bc-inbox-attention[data-pending=false] {
+  background: var(--ui-wash);
+  color: var(--ui-accent);
+  border-color: transparent;
+}
+.bc-inbox-attention[data-pending=false]:hover { border-color: var(--ui-accent); }
+
+.bc-workspace-stage .bc-result-card { padding: var(--ui-card-padding); }
+.bc-workspace-stage .bc-result-card[data-selected=true] { border-color: var(--ui-accent); }
+.bc-result-header,
+.bc-result-title,
+.bc-result-badges,
+.bc-home-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.bc-result-title { flex: 1 1 295px; flex-wrap: nowrap; justify-content: flex-start; }
+.bc-result-title h2 { margin: 0; font-size: 16px; font-weight: 650; }
+.bc-result-badges { gap: 6px; }
+.bc-result-meta, .bc-review-note { color: var(--ui-muted); font-size: var(--ui-font-note); }
+.bc-result-card > p { margin: 10px 0; color: var(--ui-muted); }
+.bc-result-card .bc-btn { max-width: 100%; white-space: normal; }
+.bc-result-card .bc-btn > svg { flex: none; }
+.bc-result-card .bc-btn span { min-width: 0; overflow-wrap: anywhere; }
+
+/* This same review panel also appears in the conversation and inspector. */
+.bc-reviews-panel .bc-review-item {
+  background: var(--ui-light);
+  border-color: var(--ui-line);
+  border-radius: var(--ui-control-radius);
+  padding: 12px;
+}
+.bc-review-header { color: var(--ui-accent); }
+.bc-review-title, .bc-review-summary { font-size: var(--ui-font-note); }
+.bc-review-title > svg { flex: none; }
+.bc-review-title > span { overflow: hidden; text-overflow: ellipsis; }
+.bc-review-header[aria-expanded="true"] .bc-review-title { white-space: normal; overflow-wrap: anywhere; }
+
+/* Task starter */
+.bc-home-topbar-left { flex: none; }
+.bc-home-topbar-right { flex-wrap: wrap; }
+.bc-home-breadcrumb { font-size: var(--ui-font-body); color: var(--ui-ink); }
+.bc-home-stage .bc-home-title {
+  font-size: var(--ui-page-title-size);
+  font-weight: 700;
+  letter-spacing: -.04em;
+  line-height: 1.4;
+  color: var(--ui-ink);
+}
+.bc-home-stage .bc-home-greeting,
+.bc-home-stage .bc-wedge-badge {
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--ui-accent);
+  background: var(--ui-wash);
+  font-size: var(--ui-font-note);
+  font-weight: 600;
+  white-space: normal;
+}
+
+.bc-home-stage .bc-wedge-dual-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.bc-home-stage :is(.bc-home-composer-card, .bc-wedge-gatekeeper-card) {
+  padding: clamp(16px, 2.4cqi, 22px);
+  gap: 12px;
+}
+.bc-home-stage .bc-home-composer-card {
+  background: var(--ui-hero-bg);
+  border-color: var(--ui-hero-line);
+}
+.bc-home-stage .bc-home-composer-card:is(:focus-within, .dragging) {
+  border-color: var(--ui-accent);
+  box-shadow: var(--ui-shadow);
+}
+.bc-home-stage .bc-wedge-card-header h2 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.45;
+  letter-spacing: -.02em;
+}
+.bc-home-stage .bc-wedge-card-header p { margin: 6px 0 0; color: var(--ui-muted); font-size: var(--ui-font-control); }
+.bc-home-stage .bc-home-composer-input {
+  min-height: 102px;
+  padding: 10px 12px;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-control-radius);
+}
+.bc-home-stage .bc-home-composer-bar {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+}
+.bc-home-stage .bc-btn.bc-home-send-btn { width: 37px; height: 37px; padding: 0; }
+.bc-home-stage :is(.bc-home-icon-btn, .bc-home-status-pill, .bc-home-account-pill,
+  .bc-home-mode-pill, .bc-home-attach-btn, .bc-home-quick-chip, .bc-wedge-scenario-pill) {
+  min-height: var(--ui-control-height);
+  max-width: 100%;
+  padding: 6px 9px;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-control-radius);
+  color: var(--ui-ink);
+  font-size: var(--ui-font-note);
+  font-weight: 550;
+  line-height: 1.5;
+}
+.bc-home-stage .bc-home-status-pill { display: inline-flex; align-items: center; gap: 7px; max-width: 320px; }
+.bc-home-compact-status { display: none; }
+.bc-home-stage .bc-home-composer-input::placeholder { color: var(--ui-muted); }
+.bc-home-stage .bc-home-composer-input:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
+.bc-home-composer-card .bc-saved-picker-wrap { position: static; max-width: 100%; }
+.bc-home-composer-card .bc-saved-picker-popover {
+  width: min(100%, 340px);
+  max-height: min(320px, 42dvh);
+  top: auto;
+  bottom: calc(100% + 8px);
+}
+.bc-home-stage .bc-home-quick-chip { display: inline-flex; align-items: center; gap: 6px; }
+.bc-home-stage .bc-home-quick-row { justify-content: flex-start; }
+.bc-home-stage :is(.bc-home-icon-btn, .bc-home-status-pill, .bc-home-account-pill,
+  .bc-home-mode-pill, .bc-home-attach-btn, .bc-home-quick-chip, .bc-wedge-scenario-pill, button.bc-wedge-roi-cell):hover {
+  background: var(--ui-light);
+  border-color: var(--ui-accent);
+}
+.bc-home-stage .bc-home-mode-pill.active {
+  color: var(--ui-accent);
+  background: var(--ui-wash);
+  border-color: var(--ui-accent);
+}
+.bc-home-stage .bc-home-more-examples { background: transparent; border: 0; padding: 0; }
+.bc-home-stage .bc-home-more-examples > summary { font-size: var(--ui-font-control); color: var(--ui-accent); }
+.bc-home-stage .bc-wedge-lead-mini-list .bc-home-heading { font-weight: 650; }
+.bc-home-stage .bc-home-no-leads {
+  padding: 16px;
+  color: var(--ui-muted);
+  background: transparent;
+  border: 1px dashed var(--ui-line);
+  font-size: var(--ui-font-control);
+}
+.bc-home-stage .bc-home-summary-title {
+  margin: 6px 0 0;
+  font-size: 16px;
+  color: var(--ui-ink);
+  letter-spacing: normal;
+}
+.bc-home-stage .bc-wedge-roi-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.bc-home-stage .bc-wedge-roi-cell { gap: 8px; padding: 14px; justify-content: start; }
+.bc-home-stage button.bc-wedge-roi-cell { text-align: left; }
+.bc-home-stage .bc-wedge-roi-label { white-space: normal; }
+.bc-home-stage .bc-wedge-roi-label svg { color: var(--ui-accent); flex: none; }
+.bc-home-stage .bc-wedge-roi-label, .bc-home-stage .bc-wedge-roi-meta { color: var(--ui-muted); font-size: var(--ui-font-note); }
+.bc-home-stage .bc-wedge-roi-value { font-size: 18px; color: var(--ui-ink); }
+.bc-home-stage .bc-home-lead-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  font-size: 16px;
+}
+.bc-home-stage .bc-home-recent-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ui-control-radius);
+  color: var(--ui-accent);
+  background: var(--ui-wash);
+}
+.bc-home-recent-title { white-space: normal; }
+
+@container taskhome (max-width: 895px) {
+  .bc-home-stage .bc-wedge-dual-grid { grid-template-columns: minmax(0, 1fr); }
+  .bc-home-stage .bc-wedge-roi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .bc-home-topbar-right { gap: 6px; }
+  .bc-home-compact-status { display: inline; }
+  .bc-home-status-label { display: none; }
+}
+
+@container taskhome (max-width: 670px) {
+  .bc-home-topbar { padding: 8px 12px; }
+  .bc-home-topbar-right { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .bc-home-topbar-right > button { justify-content: center; min-width: 0; gap: 4px; padding-inline: 4px; }
+  .bc-home-stage .bc-home-heading .bc-home-greeting { display: none; }
+  .bc-home-stage .bc-wedge-scenario-pills { gap: 5px; }
+  .bc-home-stage .bc-wedge-scenario-pill { padding-inline: 7px; }
+  .bc-home-stage .bc-wedge-roi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bc-home-stage .bc-wedge-roi-cell:first-child { grid-column: 1 / -1; }
+}
+@container taskhome (max-width: 430px) {
+  .bc-home-stage .bc-wedge-scenario-pill svg { display: none; }
+  .bc-home-topbar .bc-home-topbar-right > button { padding-inline: 3px; gap: 4px; font-size: var(--ui-font-note); }
+}
+@container taskhome (max-width: 345px) {
+  .bc-home-stage .bc-home-topbar-right > button > svg { display: none; }
+}
+@container workspace (max-width: 670px) {
+  .bc-workspace-stage .bc-stage-header.bc-workspace-header { min-height: 52px; padding: 8px 12px; gap: 5px; }
+}

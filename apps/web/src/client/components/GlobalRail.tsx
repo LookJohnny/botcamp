@@ -27,6 +27,7 @@ import type {
   ThemeMode,
 } from "../types.js";
 import { Avatar } from "./Avatar.js";
+import { BrandMark } from "./BrandMark.js";
 
 /*
  * Legacy copy anchors (v1.0 / v1.6 source contracts) — the v2.0 rail renders
@@ -152,19 +153,7 @@ export function GlobalRail({
         title="BotCamp · 清爽自然的人与 AI 协作空间"
         aria-label="BotCamp"
       >
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M12 3.5c.4 3.9 2.6 6.1 6.5 6.5-3.9.4-6.1 2.6-6.5 6.5-.4-3.9-2.6-6.1-6.5-6.5 3.9-.4 6.1-2.6 6.5-6.5Z"
-            fill="currentColor"
-          />
-          <circle cx="18.25" cy="18.25" r="1.75" fill="currentColor" opacity="0.55" />
-        </svg>
+        <BrandMark />
       </div>
 
       <nav className="bc-rail-nav" aria-label="主导航">
@@ -172,6 +161,7 @@ export function GlobalRail({
           type="button"
           className={`bc-rail-btn ${section === "im" ? "active" : ""}`}
           data-testid="rail-im"
+          aria-current={section === "im" ? "page" : undefined}
           aria-label="消息"
           onClick={() => onSelectSection("im")}
           title="聊天消息与协作会话"
@@ -189,6 +179,7 @@ export function GlobalRail({
           type="button"
           className={`bc-rail-btn ${section === "plaza" ? "active" : ""}`}
           data-testid="rail-plaza"
+          aria-current={section === "plaza" ? "page" : undefined}
           aria-label="广场"
           onClick={() => onSelectSection("plaza")}
           title="发现合作机会，查看邀请和进行中的项目"
@@ -201,6 +192,7 @@ export function GlobalRail({
           type="button"
           className={`bc-rail-btn ${section === "workspace" ? "active" : ""}`}
           data-testid="rail-workspace"
+          aria-current={section === "workspace" ? "page" : undefined}
           aria-label="待办"
           onClick={() => onSelectSection("workspace")}
           title="查看待处理的合作邀请、咨询与交付"
@@ -363,6 +355,7 @@ export function GlobalRail({
                     section === "directory" ? "active" : ""
                   }`}
                   data-testid="rail-directory"
+                  aria-current={section === "directory" ? "page" : undefined}
                   onClick={() => {
                     setSettingsMenuOpen(false);
                     onSelectSection("directory");

@@ -314,19 +314,14 @@ export function CloudSyncModal({
               {isCloudConnected ? <Cloud size={16} strokeWidth={1.75} /> : <CloudOff size={16} strokeWidth={1.75} />}
             </span>
             <div style={{ minWidth: 0 }}>
-              <div
-                id="cloud-sync-modal-title"
-                style={{ fontSize: "15px", fontWeight: 700, color: "var(--text-primary)" }}
-              >
-                云端同步与服务器
-              </div>
-              <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: 1 }}>
+              <div id="cloud-sync-modal-title">云端同步与服务器</div>
+              <div className="bc-cloud-sync-subtitle">
                 跨桌面、Web 与移动端无缝同步收藏、助手、圈子与成果
               </div>
             </div>
           </div>
 
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <div className="bc-cloud-status-actions">
             <span className={`bc-cloud-status-pill ${isCloudConnected ? "connected" : "local"}`}>
               <span
                 className={`bc-status-dot ${isCloudConnected ? "ready" : "missing"}`}

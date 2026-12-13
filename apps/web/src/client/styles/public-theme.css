@@ -1,0 +1,129 @@
+/* Standalone consultation, its embedded preview and the client review room.
+   Printed agreements keep the independent paper palette in commercial-wedge.css. */
+@media screen {
+  .bc-public-intake-page,
+  .bc-public-accept-page {
+    font-size: var(--ui-font-body);
+    line-height: 1.66;
+    overflow-wrap: anywhere;
+  }
+
+  .bc-public-intake-brand-chip {
+    color: var(--ui-ink);
+    font-size: var(--ui-font-control);
+    font-weight: 650;
+    gap: 9px;
+  }
+  .bc-public-intake-brand-mark {
+    width: 32px;
+    height: 32px;
+    flex: none;
+    border-radius: var(--ui-control-radius);
+  }
+
+  .bc-public-intake-shell > :is(section, footer),
+  .bc-public-accept-shell > :is(section, footer) {
+    border-radius: var(--ui-radius);
+  }
+  .bc-public-intake-host-card,
+  .bc-public-accept-header-card {
+    background: var(--ui-hero-bg);
+    border-color: var(--ui-hero-line);
+    padding: clamp(16px, 3vw, 26px);
+  }
+  .bc-public-intake-headline,
+  .bc-public-accept-title {
+    font-size: clamp(21px, 2.8vw, 26px);
+    line-height: 1.4;
+    letter-spacing: -.02em;
+    font-weight: 700;
+  }
+  .bc-public-intake-page.is-preview .bc-public-intake-headline { font-size: 20px; }
+
+  .bc-public-intake-bubble,
+  .bc-public-accept-paper-body,
+  :is(.bc-public-intake-page, .bc-public-accept-page) .bc-wedge-subhead {
+    font-size: var(--ui-font-body);
+    line-height: 1.66;
+  }
+  .bc-public-intake-host-role,
+  .bc-public-intake-service-summary,
+  .bc-public-intake-turn-hint,
+  .bc-public-intake-quick-label,
+  .bc-public-accept-summary-label,
+  .bc-public-accept-mode-desc {
+    font-size: var(--ui-font-note);
+    line-height: 1.6;
+  }
+
+  .bc-public-intake-service-card {
+    background: var(--ui-surface);
+    border: 1px solid var(--ui-line);
+    border-radius: var(--ui-control-radius);
+  }
+  .bc-public-intake-service-card:hover:not(:disabled) {
+    background: var(--ui-light);
+    border-color: var(--ui-hover-line);
+  }
+  .bc-public-intake-service-meta,
+  .bc-public-intake-direct-contact-link {
+    color: var(--ui-accent);
+    font-size: var(--ui-font-note);
+  }
+
+  .bc-public-intake-vip-bar {
+    border-radius: var(--ui-radius);
+    box-shadow: var(--ui-shadow);
+  }
+  .bc-public-intake-contact-tabs {
+    flex-wrap: wrap;
+    max-width: 100%;
+    background: var(--ui-surface);
+  }
+  .bc-public-intake-contact-tab,
+  .bc-public-accept-artifact-tab,
+  .bc-public-intake-quick-pill {
+    font-size: var(--ui-font-control);
+    font-weight: 550;
+    line-height: 1.5;
+    min-height: var(--ui-control-height);
+    border-radius: var(--ui-control-radius);
+  }
+  .bc-public-intake-contact-tab.active,
+  .bc-public-accept-artifact-tab.active {
+    background: var(--ui-wash);
+    color: var(--ui-accent);
+    border-color: transparent;
+    font-weight: 650;
+    box-shadow: none;
+  }
+
+  :is(.bc-public-intake-page, .bc-public-accept-page) .bc-public-intake-label {
+    color: var(--ui-ink);
+    font-size: var(--ui-font-control);
+    font-weight: 600;
+  }
+  :where(.bc-public-intake-page, .bc-public-accept-page) :is(
+    .bc-public-intake-input, .bc-public-intake-text-input, .bc-intake-textarea,
+    .bc-public-accept-input, .bc-public-accept-textarea
+  ) {
+    padding: 10px 12px;
+    border-radius: var(--ui-control-radius);
+    line-height: 1.5;
+    font-size: var(--ui-font-body);
+  }
+  :is(.bc-public-intake-page, .bc-public-accept-page) input[type="checkbox"] {
+    accent-color: var(--ui-primary);
+  }
+  :is(.bc-public-intake-page, .bc-public-accept-page) :is(input:not(.bc-sr-only), textarea, select):focus-visible {
+    outline: 3px solid var(--ui-focus);
+    outline-offset: 3px;
+  }
+
+  @media (max-width: 768px) {
+    .bc-public-intake-topbar { gap: 6px; }
+    :is(.bc-public-intake-page, .bc-public-accept-page) :is(input, textarea, select) {
+      font-size: 16px;
+    }
+  }
+}

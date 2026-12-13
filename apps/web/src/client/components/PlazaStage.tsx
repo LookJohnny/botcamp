@@ -2,16 +2,26 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   Bookmark,
+  Bot,
   CornerDownRight,
   FileText,
+  Flame,
+  Handshake,
   Heart,
+  Link2,
+  List,
+  LockKeyhole,
   MessageSquare,
   MoreHorizontal,
+  PackageCheck,
+  Plus,
   RefreshCw,
   Search,
   Settings,
   Sparkles,
+  UsersRound,
   X,
+  Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { platformApi } from "../api.js";
@@ -403,26 +413,15 @@ function PlazaA2ANegotiationModal({
               </h2>
               <span
                 data-testid="plaza-a2a-firewall-badge"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  padding: "2px 8px",
-                  borderRadius: 999,
-                  fontSize: 11,
-                  fontWeight: 600,
-                  background: "rgba(16, 185, 129, 0.14)",
-                  color: "var(--bc-success, #059669)",
-                  border: "1px solid rgba(16, 185, 129, 0.34)",
-                }}
+                className="bc-plaza-badge"
               >
-                🔒 底牌防泄密网关已生效
+                <LockKeyhole size={14} aria-hidden="true" /> 底牌防泄密网关已生效
               </span>
             </div>
             <span
               style={{
                 fontSize: 12,
-                color: "var(--bc-text-muted, #64748b)",
+                color: "var(--ui-muted)",
               }}
             >
               目标主理人：@{post.author.handle} · 对端守门：{gatekeeperName}
@@ -602,7 +601,7 @@ function PlazaA2ANegotiationModal({
                 </span>
                 <div
                   data-testid="plaza-a2a-max-turns-group"
-                  style={{ display: "flex", gap: 8 }}
+                  className="bc-plaza-turn-options"
                 >
                   {([3, 4, 5] as const).map((turnOpt) => {
                     const active = maxTurns === turnOpt;
@@ -614,15 +613,6 @@ function PlazaA2ANegotiationModal({
                         data-testid={`plaza-a2a-max-turns-${String(turnOpt)}`}
                         aria-pressed={active}
                         onClick={() => setMaxTurns(turnOpt)}
-                        style={
-                          active
-                            ? {
-                                fontWeight: 700,
-                                borderColor: "var(--bc-accent, #2563eb)",
-                                background: "rgba(37, 99, 235, 0.14)",
-                              }
-                            : undefined
-                        }
                       >
                         最多 {String(turnOpt)} 轮
                         {turnOpt === 4 ? "（推荐）" : ""}
@@ -646,7 +636,7 @@ function PlazaA2ANegotiationModal({
                   gap: 8,
                   padding: "8px 10px",
                   borderRadius: 8,
-                  background: "rgba(148, 163, 184, 0.12)",
+                  background: "var(--ui-light)",
                   fontSize: 12,
                 }}
               >
@@ -692,12 +682,8 @@ function PlazaA2ANegotiationModal({
                         maxWidth: "88%",
                         padding: "9px 12px",
                         borderRadius: 10,
-                        border: isDelegate
-                          ? "1px solid rgba(37, 99, 235, 0.32)"
-                          : "1px solid rgba(148, 163, 184, 0.34)",
-                        background: isDelegate
-                          ? "rgba(37, 99, 235, 0.09)"
-                          : "rgba(148, 163, 184, 0.1)",
+                        border: "1px solid var(--ui-line)",
+                        background: isDelegate ? "var(--ui-wash)" : "var(--ui-light)",
                         display: "flex",
                         flexDirection: "column",
                         gap: 5,
@@ -722,7 +708,7 @@ function PlazaA2ANegotiationModal({
                           style={{
                             padding: "1px 6px",
                             borderRadius: 999,
-                            background: "rgba(15, 23, 42, 0.08)",
+                            background: "var(--ui-surface)",
                           }}
                         >
                           {formatA2ATurnKindLabel(turn.kind)}
@@ -742,7 +728,7 @@ function PlazaA2ANegotiationModal({
                             flexWrap: "wrap",
                             gap: 6,
                             fontSize: 11,
-                            color: "var(--bc-text-muted, #475569)",
+                            color: "var(--ui-muted)",
                           }}
                         >
                           {turnPriceText !== null ? (
@@ -764,7 +750,7 @@ function PlazaA2ANegotiationModal({
                       <div
                         style={{
                           fontSize: 10.5,
-                          color: "var(--bc-success, #059669)",
+                          color: "var(--ui-accent)",
                         }}
                       >
                         {turn.reserve_firewall_scrubbed
@@ -782,8 +768,8 @@ function PlazaA2ANegotiationModal({
                   style={{
                     padding: "11px 13px",
                     borderRadius: 10,
-                    border: "1px solid rgba(16, 185, 129, 0.38)",
-                    background: "rgba(16, 185, 129, 0.08)",
+                    border: "1px solid var(--ui-line)",
+                    background: "var(--ui-wash)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 8,
@@ -854,7 +840,7 @@ function PlazaA2ANegotiationModal({
                     >
                       <button
                         type="button"
-                        className="bc-minimal-primary-btn"
+                        className="bc-btn primary"
                         data-testid="plaza-a2a-accept-conclusion-btn"
                         disabled={decidingConclusion}
                         onClick={() => void handleConclusionDecision("accept")}
@@ -865,7 +851,7 @@ function PlazaA2ANegotiationModal({
                       </button>
                       <button
                         type="button"
-                        className="bc-minimal-ghost-btn"
+                        className="bc-btn"
                         data-testid="plaza-a2a-reject-conclusion-btn"
                         disabled={decidingConclusion}
                         onClick={() => void handleConclusionDecision("reject")}
@@ -897,7 +883,7 @@ function PlazaA2ANegotiationModal({
           {session ? (
             <button
               type="button"
-              className="bc-minimal-ghost-btn"
+              className="bc-btn"
               data-testid="plaza-a2a-reset-btn"
               disabled={decidingConclusion}
               onClick={() => {
@@ -914,7 +900,7 @@ function PlazaA2ANegotiationModal({
           ) : null}
           <button
             type="button"
-            className="bc-minimal-ghost-btn"
+            className="bc-btn"
             onClick={onClose}
           >
             关闭
@@ -922,7 +908,7 @@ function PlazaA2ANegotiationModal({
           {!session ? (
             <button
               type="button"
-              className="bc-minimal-primary-btn"
+              className="bc-btn primary"
               data-testid="plaza-a2a-start-btn"
               disabled={submitting}
               onClick={() => void handleLaunchNegotiation()}
@@ -1915,7 +1901,9 @@ export function PlazaStage({
 
   const renderMinimalComposer = () => (
     <section className="bc-minimal-composer" data-testid="plaza-composer">
+      <label className="bc-plaza-composer-title" htmlFor="plaza-post-body">发布动态</label>
       <textarea
+        id="plaza-post-body"
         ref={composerTextareaRef}
         className="bc-minimal-composer-textarea"
         rows={2}
@@ -2031,13 +2019,14 @@ export function PlazaStage({
               }
             }}
           >
-            <span className="bc-minimal-assist-dot" aria-hidden="true" />
+            <Sparkles size={16} strokeWidth={1.8} aria-hidden="true" />
             <span>AI 代接待</span>
           </button>
 
           <SavedNotesQuickPicker
             savedNotes={savedNotes}
             buttonClassName="bc-minimal-assist-toggle"
+            label="引用我的收藏"
             testIdPrefix="plaza"
             onOpenSavedMessages={onOpenSavedMessages}
             onInsertNote={(noteText) => {
@@ -2047,21 +2036,23 @@ export function PlazaStage({
           />
         </div>
 
-        {draft && (
-          <button type="button" className="bc-btn sm" disabled={publishing}
-            onClick={() => onDraftChange(null)}>
-            清空草稿
+        <div className="bc-plaza-publish-actions">
+          {draft && (
+            <button type="button" className="bc-btn" disabled={publishing}
+              onClick={() => onDraftChange(null)}>
+              清空草稿
+            </button>
+          )}
+          <button
+            type="button"
+            className="bc-btn primary"
+            data-testid="plaza-publish-btn"
+            disabled={publishing || body.trim().length === 0}
+            onClick={() => void handlePublish()}
+          >
+            {publishing ? "发布中…" : "发布"}
           </button>
-        )}
-        <button
-          type="button"
-          className="bc-btn sm primary bc-minimal-publish-btn"
-          data-testid="plaza-publish-btn"
-          disabled={publishing || body.trim().length === 0}
-          onClick={() => void handlePublish()}
-        >
-          {publishing ? "发布中…" : "发布"}
-        </button>
+        </div>
       </div>
     </section>
   );
@@ -2227,63 +2218,21 @@ export function PlazaStage({
                 }}
               >
                 {commercialProof.verified_locked_deals_count > 0 ? (
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 999,
-                      fontSize: "11.5px",
-                      fontWeight: 700,
-                      background: "rgba(16, 185, 129, 0.13)",
-                      border: "1px solid rgba(16, 185, 129, 0.36)",
-                      color: "var(--accent-green, #059669)",
-                      lineHeight: 1.4,
-                    }}
-                  >
-                    🔒 已存证签批{" "}
+                  <span className="bc-plaza-badge">
+                    <LockKeyhole size={14} aria-hidden="true" /> 已存证签批{" "}
                     {String(commercialProof.verified_locked_deals_count)} 单
                   </span>
                 ) : null}
 
                 {responseTimingLabel ? (
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 3,
-                      padding: "2px 7px",
-                      borderRadius: 999,
-                      fontSize: "11px",
-                      fontWeight: 600,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                      color: "var(--text-secondary)",
-                      lineHeight: 1.4,
-                    }}
-                  >
-                    ⚡ {responseTimingLabel}
+                  <span className="bc-plaza-badge muted">
+                    <Zap size={14} aria-hidden="true" /> {responseTimingLabel}
                   </span>
                 ) : null}
 
                 {commercialProof.certified_service_titles[0] ? (
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 3,
-                      padding: "2px 8px",
-                      borderRadius: 999,
-                      fontSize: "11px",
-                      fontWeight: 600,
-                      background: "rgba(59, 130, 246, 0.1)",
-                      border: "1px solid rgba(59, 130, 246, 0.28)",
-                      color: "var(--text-primary)",
-                      lineHeight: 1.4,
-                    }}
-                  >
-                    📦 {commercialProof.certified_service_titles[0]}
+                  <span className="bc-plaza-badge">
+                    <PackageCheck size={14} aria-hidden="true" /> {commercialProof.certified_service_titles[0]}
                     {commercialProof.certified_service_titles.length > 1
                       ? ` +${String(commercialProof.certified_service_titles.length - 1)}`
                       : ""}
@@ -2704,20 +2653,8 @@ export function PlazaStage({
                       flexWrap: "wrap",
                     }}
                   >
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        padding: "2px 9px",
-                        borderRadius: 999,
-                        fontSize: "12px",
-                        fontWeight: 800,
-                        background: "rgba(245, 158, 11, 0.2)",
-                        color: "var(--accent-amber, #b45309)",
-                      }}
-                    >
-                      🔥 主理人实盘核验转单
+                    <span className="bc-plaza-badge warning">
+                      <Flame size={14} aria-hidden="true" /> 主理人实盘核验转单
                     </span>
                     <span
                       style={{
@@ -2784,7 +2721,7 @@ export function PlazaStage({
                       ? "查看揭榜对接"
                       : inquiringPostId === post.post_id
                         ? "接通中…"
-                        : "🤝 一键揭榜接洽"}
+                        : <><Handshake size={16} aria-hidden="true" /> 一键揭榜接洽</>}
                   </button>
                 </div>
 
@@ -2799,31 +2736,17 @@ export function PlazaStage({
                 >
                   <span
                     data-testid="plaza-overflow-budget-band"
-                    style={{
-                      padding: "3px 9px",
-                      borderRadius: 8,
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      fontWeight: 700,
-                      color: "var(--text-primary)",
-                    }}
+                    className="bc-plaza-badge muted"
                   >
-                    💰 核实预算：{overflowMeta.budget_band_label}
+                    核实预算：{overflowMeta.budget_band_label}
                   </span>
 
                   {overflowMeta.timeline_label.trim().length > 0 ? (
                     <span
                       data-testid="plaza-overflow-timeline"
-                      style={{
-                        padding: "3px 9px",
-                        borderRadius: 8,
-                        background: "var(--bg-surface)",
-                        border: "1px solid var(--border-subtle)",
-                        fontWeight: 600,
-                        color: "var(--text-primary)",
-                      }}
+                      className="bc-plaza-badge muted"
                     >
-                      🗓️ 交付周期：{overflowMeta.timeline_label}
+                      交付周期：{overflowMeta.timeline_label}
                     </span>
                   ) : null}
 
@@ -2831,16 +2754,9 @@ export function PlazaStage({
                   overflowMeta.referral_fee_note.trim().length > 0 ? (
                     <span
                       data-testid="plaza-overflow-referral-note"
-                      style={{
-                        padding: "3px 9px",
-                        borderRadius: 8,
-                        background: "rgba(16, 185, 129, 0.1)",
-                        border: "1px solid rgba(16, 185, 129, 0.3)",
-                        fontWeight: 600,
-                        color: "var(--accent-green, #059669)",
-                      }}
+                      className="bc-plaza-badge"
                     >
-                      🤝 转介绍分润约定：{overflowMeta.referral_fee_note.trim()}
+                      转介绍分润约定：{overflowMeta.referral_fee_note.trim()}
                     </span>
                   ) : null}
                 </div>
@@ -2981,7 +2897,7 @@ export function PlazaStage({
                 >
                   {generatingPostIntakeId === post.post_id
                     ? "生成外链中…"
-                    : "🔗 免登录接待外链"}
+                    : <><Link2 size={16} aria-hidden="true" /> 免登录接待外链</>}
                 </button>
                 <button
                   type="button"
@@ -3022,7 +2938,7 @@ export function PlazaStage({
                   data-testid="plaza-a2a-delegate-btn"
                   onClick={() => setA2aTargetPost(post)}
                 >
-                  🤖 派我的助手自动接洽
+                  <Bot size={16} aria-hidden="true" /> 派我的助手自动接洽
                 </button>
               </div>
             )}
@@ -3286,7 +3202,7 @@ export function PlazaStage({
             data-testid="mobile-create-circle-btn"
             onClick={() => onOpenCircleHub ? onOpenCircleHub(true) : onOpenCreateCircleModal?.()}
           >
-            + 新建
+            <Plus size={16} aria-hidden="true" /> 新建
           </button>
         ) : null}
       </div>
@@ -3856,13 +3772,16 @@ export function PlazaStage({
       >
         <div className="bc-minimal-discovery-topbar-inner">
           <div className="bc-minimal-discovery-heading">
-            <h1 className="bc-minimal-discovery-title">{discoveryTitle}</h1>
-            {onOpenCircleHub && (
-              <button className="bc-btn" type="button" onClick={() => onOpenCircleHub(false)}>圈子</button>
-            )}
             {onOpenOpportunities ? (
-              <button className="bc-btn" type="button" onClick={onOpenOpportunities}>合作机会</button>
+              <button className="bc-btn" type="button" onClick={onOpenOpportunities}>
+                <ArrowLeft aria-hidden="true" /> 合作机会
+              </button>
             ) : null}
+            {onOpenCircleHub && (
+              <button className="bc-btn bc-plaza-circles" type="button" onClick={() => onOpenCircleHub(false)}>
+                <UsersRound aria-hidden="true" /> 圈子
+              </button>
+            )}
             {selectedTag ? (
               <button
                 type="button"
@@ -3882,7 +3801,8 @@ export function PlazaStage({
                 type="search"
                 className="bc-plaza-search-input"
                 data-testid="plaza-search-input"
-                placeholder="搜索动态、圈子或关键词…"
+                placeholder="搜索动态"
+                title="搜索动态、圈子或关键词"
                 aria-label="搜索广场动态"
                 value={plazaSearchQuery}
                 onChange={(e) => updatePlazaSearchQuery(e.target.value)}
@@ -4005,74 +3925,53 @@ export function PlazaStage({
 
       <div className="bc-stage-scroll">
         <div className="bc-minimal-plaza-container">
-          <nav
-            data-testid="plaza-commercial-filter-bar"
-            aria-label="广场商业流动性筛选"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              flexWrap: "wrap",
-              marginBottom: 10,
-            }}
-          >
-            {(
-              [
+          <div className="bc-plaza-feed-heading">
+            <h1 className="bc-minimal-discovery-title">{discoveryTitle}动态</h1>
+            <nav
+              className="bc-plaza-filters"
+              data-testid="plaza-commercial-filter-bar"
+              aria-label="广场商业流动性筛选"
+            >
+              {([
                 {
                   key: "all",
                   label: "全部动态",
+                  Icon: List,
                   count: null,
                   testId: "plaza-commercial-filter-all",
                 },
                 {
                   key: "overflow_leads",
-                  label: "🔥 实盘转包商机",
+                  label: "实盘转包商机",
+                  Icon: Flame,
                   count: overflowLeadsCount,
                   testId: "plaza-commercial-filter-overflow",
                 },
                 {
                   key: "certified_supply",
-                  label: "📦 认证服务供给",
+                  label: "认证服务供给",
+                  Icon: PackageCheck,
                   count: certifiedSupplyCount,
                   testId: "plaza-commercial-filter-supply",
                 },
-              ] as const
-            ).map((pill) => {
-              const active = commercialStreamFilter === pill.key;
-              return (
+              ] as const).map(({ key, Icon, count, label, testId }) => (
                 <button
-                  key={pill.key}
+                  key={key}
                   type="button"
-                  className={`bc-plaza-filter-chip ${active ? "active" : ""}`}
-                  data-testid={pill.testId}
-                  aria-pressed={active}
-                  onClick={() => setCommercialStreamFilter(pill.key)}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontWeight: active ? 700 : 600,
-                  }}
+                  className="bc-plaza-filter-chip"
+                  data-testid={testId}
+                  aria-pressed={commercialStreamFilter === key}
+                  onClick={() => setCommercialStreamFilter(key)}
                 >
-                  <span>{pill.label}</span>
-                  {pill.count !== null && pill.count > 0 ? (
-                    <span
-                      style={{
-                        fontSize: "11px",
-                        padding: "0 6px",
-                        borderRadius: 999,
-                        background: active
-                          ? "rgba(255, 255, 255, 0.22)"
-                          : "var(--bg-elevated)",
-                      }}
-                    >
-                      {String(pill.count)}
-                    </span>
-                  ) : null}
+                  <Icon aria-hidden="true" />
+                  <span>{label}</span>
+                  {count !== null && count > 0 && (
+                    <span className="bc-plaza-count">{String(count)}</span>
+                  )}
                 </button>
-              );
-            })}
-          </nav>
+              ))}
+            </nav>
+          </div>
 
           {renderMinimalComposer()}
 

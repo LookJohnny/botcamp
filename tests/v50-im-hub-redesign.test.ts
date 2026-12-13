@@ -208,7 +208,7 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
     expect(excerpt).not.toContain("hidden_machine_id");
   });
 
-  it("4) wires standalone <IntentTaskPostCard /> stream in ImStage & CliMemoryHubModal on a widened 1040px #f3f2ee gallery with zero raw 600-char <pre> dumps", () => {
+  it("4) wires standalone <IntentTaskPostCard /> stream in ImStage & CliMemoryHubModal on a widened 1040px themed gallery with zero raw 600-char <pre> dumps", () => {
     const imSrc = read(path.join(componentsRoot, "ImStage.tsx"));
     expect(imSrc).toContain("<EventTaskPostCard");
     expect(imSrc).toContain('data-testid="cli-memory-intent-feed"');
@@ -245,7 +245,8 @@ describe("v5.0 CLI Callback Conversation & Trigger Hub Readability Redesign", ()
 
     const cssSrc = read(path.join(clientRoot, "styles/cli-memory.css"));
     expect(cssSrc).toContain("width: min(1040px, calc(100vw - 32px));");
-    expect(cssSrc).toContain("background: #f3f2ee;");
+    expect(cssSrc).toMatch(/\.bc-cli-memory-body\s*\{[^}]*background: var\(--ui-canvas\)/);
+    expect(cssSrc).toMatch(/\.bc-cli-memory-feed-canvas\s*\{[^}]*background: var\(--ui-canvas\)/);
     expect(cssSrc).toContain("max-width: 920px;");
     expect(cssSrc).toContain("gap: 20px;");
     expect(cssSrc).toContain(".bc-doc-preview-card");

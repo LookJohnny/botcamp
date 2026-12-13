@@ -1,5 +1,7 @@
 import {
+  Bot,
   CheckCircle2,
+  Compass,
   Cpu,
   KeyRound,
   MessageCircle,
@@ -9,6 +11,7 @@ import {
   Sparkles,
   Stethoscope,
   Trash2,
+  UsersRound,
   Zap,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -409,12 +412,14 @@ export function DirectoryStage({
     };
 
     return (
-      <main className="bc-stage">
+      <main className="bc-stage bc-directory-stage">
         <header className="bc-stage-header">
           <div>
-            <div className="bc-stage-title">✨ 10 秒免费领养你的专属 AI 助理</div>
+            <div className="bc-stage-title">
+              <Sparkles size={17} aria-hidden="true" /> 创建你的 AI 助手
+            </div>
             <div className="bc-stage-subtitle">
-              点一张生活场景卡、填 3 句大白话即可上岗接待初筛，无需懂任何技术参数
+              选好场景后填入名称、要问的问题和婉拒条件。
             </div>
           </div>
         </header>
@@ -425,9 +430,8 @@ export function DirectoryStage({
             {/* 6 Visual Everyday Scenario Template Cards */}
             {templates.length > 0 ? (
               <div>
-                <div style={{ fontSize: "13px", fontWeight: 700, marginBottom: 8, color: "var(--text-secondary)" }}>
-                  第一步：选一个最贴近你需求的场景（点一下自动帮你填好示例规则）
-                </div>
+                <h2 className="bc-directory-heading">选择助手的工作场景</h2>
+                <p className="bc-directory-hint">选择后会自动填入示例规则，你可以在下方修改。</p>
                 <div className="bc-template-grid">
                   {templates.map((tpl) => {
                     const isSelected = selectedTemplateId === tpl.template_id;
@@ -436,16 +440,12 @@ export function DirectoryStage({
                         key={tpl.template_id}
                         type="button"
                         className={`bc-template-card ${isSelected ? "selected" : ""}`}
+                        aria-pressed={isSelected}
                         data-testid={`bot-template-card-${tpl.template_id}`}
                         onClick={() => applyTemplateCard(tpl)}
                       >
                         <div className="bc-template-card-top">
-                          <span
-                            className="bc-template-emoji"
-                            style={{
-                              background: `hsla(${String(tpl.avatar_hue)}, 78%, 52%, 0.18)`,
-                            }}
-                          >
+                          <span className="bc-template-emoji" aria-hidden="true">
                             {tpl.avatar_emoji}
                           </span>
                           <span className="bc-template-title">
@@ -470,8 +470,8 @@ export function DirectoryStage({
                   size={56}
                   kind="bot"
                 />
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-secondary)", marginBottom: 6 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="bc-field-label">
                     挑个顺眼的头像和颜色
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
@@ -480,29 +480,19 @@ export function DirectoryStage({
                         key={em}
                         type="button"
                         className={`bc-tag-chip ${botEmoji === em ? "active" : ""}`}
+                        aria-pressed={botEmoji === em}
                         onClick={() => setBotEmoji(em)}
                       >
                         {em}
                       </button>
                     ))}
                   </div>
-                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <div className="bc-directory-hues">
                     {BOT_HUES.map((h) => (
                       <button
                         key={h}
                         type="button"
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: "50%",
-                          border: "1px solid var(--border-subtle)",
-                          outline:
-                            botHue === h
-                              ? "2px solid var(--text-primary)"
-                              : "none",
-                          outlineOffset: 2,
-                          background: `hsl(${String(h)}, 72%, 52%)`,
-                        }}
+                        style={{ backgroundColor: `hsl(${String(h)}, 72%, 52%)` }}
                         onClick={() => setBotHue(h)}
                         aria-label={`hue-${String(h)}`}
                         aria-pressed={botHue === h}
@@ -581,9 +571,9 @@ export function DirectoryStage({
 
               {/* Collapsed Developer Advanced Settings */}
               <details className="bc-dev-advanced-details">
-                <summary>⚙️ 开发者高级参数（普通用户无需展开，默认自动选最优引擎）</summary>
+                <summary>开发者高级参数（默认自动选择引擎）</summary>
                 <div className="bc-dev-advanced-body">
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <div className="bc-provider-config-grid">
                     <div>
                       <label className="bc-field-label">专属账号标识 @用户名（留空自动生成）</label>
                       <input
@@ -654,7 +644,7 @@ export function DirectoryStage({
                   </div>
 
                   {botEngine === "local_oar" ? (
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                    <div className="bc-provider-config-grid">
                       <div>
                         <label className="bc-field-label">本机 OAR 运行时</label>
                         <select
@@ -706,7 +696,7 @@ export function DirectoryStage({
                   ) : null}
 
                   {botEngine === "cloud_api" ? (
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                    <div className="bc-provider-config-grid">
                       <div>
                         <label className="bc-field-label">云端模型提供商</label>
                         <select
@@ -760,7 +750,7 @@ export function DirectoryStage({
                   onClick={() => void submitBot()}
                 >
                   <Sparkles size={16} />
-                  <span>{creatingBot ? "领养启用中..." : "✨ 10秒免费领养启用"}</span>
+                  <span>{creatingBot ? "领养启用中..." : "10秒免费领养启用"}</span>
                 </button>
               </div>
             </div>
@@ -775,10 +765,12 @@ export function DirectoryStage({
     const runtimes = aiProviders?.local_oar_runtimes ?? [];
 
     return (
-      <main className="bc-stage">
+      <main className="bc-stage bc-directory-stage">
         <header className="bc-stage-header">
           <div>
-            <div className="bc-stage-title">🔑 模型密钥与本机 Runner 引擎中心</div>
+            <div className="bc-stage-title">
+              <KeyRound size={17} aria-hidden="true" /> 模型密钥与本机 Runner 引擎中心
+            </div>
             <div className="bc-stage-subtitle">
               API Key 落库安全脱敏回显（sk-••••xxxx），随时启用本地 CLI 与云端双通道
             </div>
@@ -791,7 +783,8 @@ export function DirectoryStage({
                 data-testid="open-setup-wizard-from-settings-btn"
                 onClick={onOpenSetupWizard}
               >
-                <span>🧭 确定性接入检查向导</span>
+                <Compass size={16} aria-hidden="true" />
+                <span>确定性接入检查向导</span>
               </button>
             ) : null}
             <button
@@ -874,6 +867,8 @@ export function DirectoryStage({
                           key={rt.connector_id}
                           style={{
                             display: "flex",
+                            flexWrap: "wrap",
+                            gap: 8,
                             alignItems: "center",
                             justifyContent: "space-between",
                             padding: "10px 12px",
@@ -921,10 +916,7 @@ export function DirectoryStage({
                 <div style={{ fontWeight: 700, fontSize: "14.5px" }}>
                   新增自定义 OpenAI / Anthropic 兼容接口
                 </div>
-                <div
-                  className="bc-provider-config-grid"
-                  style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}
-                >
+                <div className="bc-provider-config-grid">
                   <input
                     type="text"
                     className="bc-field-input"
@@ -943,10 +935,7 @@ export function DirectoryStage({
                     <option value="anthropic_messages">Anthropic Messages 协议</option>
                   </select>
                 </div>
-                <div
-                  className="bc-provider-config-grid"
-                  style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}
-                >
+                <div className="bc-provider-config-grid">
                   <input
                     type="text"
                     className="bc-field-input"
@@ -1152,10 +1141,7 @@ export function DirectoryStage({
                   </div>
                 </div>
 
-                <div
-                  className="bc-provider-config-grid"
-                  style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginBottom: 8 }}
-                >
+                <div className="bc-provider-config-grid" style={{ marginBottom: 8 }}>
                   <input
                     type="text"
                     className="bc-field-input"
@@ -1342,11 +1328,15 @@ export function DirectoryStage({
   });
 
   return (
-    <main className="bc-stage">
+    <main className="bc-stage bc-directory-stage">
       <header className="bc-stage-header bc-directory-header">
         <div style={{ flex: "1 1 180px", minWidth: 0 }}>
           <div className="bc-stage-title">
-            {tab === "bots" ? "🤖 助理广场" : "👥 真实伙伴"}
+            {tab === "bots" ? (
+              <><Bot size={17} aria-hidden="true" /> 助理广场</>
+            ) : (
+              <><UsersRound size={17} aria-hidden="true" /> 真实伙伴</>
+            )}
           </div>
           <div className="bc-stage-subtitle">
             {tab === "bots"
@@ -1354,15 +1344,12 @@ export function DirectoryStage({
               : "发现身边的真实好手艺与合作伙伴，点击主页可找 TA 的助理先聊聊"}
           </div>
         </div>
-        <div
-          className="bc-search-box bc-directory-search-box"
-          style={{ minWidth: 150, flex: "1 1 160px", maxWidth: 260 }}
-        >
-          <Search size={14} color="var(--text-muted)" />
+        <div className="bc-search-box bc-directory-search-box">
+          <Search size={17} aria-hidden="true" />
           <input
             type="text"
             data-testid="directory-search-input"
-            style={{ minWidth: 0, width: "100%" }}
+            aria-label="搜索昵称、账号或专长"
             placeholder="搜索昵称、@handle 或专长..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -1373,17 +1360,7 @@ export function DirectoryStage({
 
       <div className="bc-stage-scroll">
         {filtered.length === 0 ? (
-          <div
-            className="bc-card"
-            data-testid="directory-empty-state"
-            style={{
-              textAlign: "center",
-              color: "var(--text-muted)",
-              padding: 36,
-              maxWidth: 520,
-              margin: "24px auto",
-            }}
-          >
+          <div className="bc-directory-empty" data-testid="directory-empty-state">
             {q
               ? "未找到匹配的成员或助理，换个关键词试试。"
               : tab === "bots"
@@ -1461,13 +1438,12 @@ export function DirectoryStage({
                 粉丝 {String(item.followers_count)} · 关注 {String(item.following_count)} · 动态 {String(item.posts_count)}
               </div>
 
-              <div style={{ display: "flex", gap: 8 }}>
+              <div className="bc-directory-actions">
                 {me && item.actor.handle !== me.handle ? (
                   <>
                     <button
                       type="button"
                       className="bc-btn sm primary"
-                      style={{ flex: 1 }}
                       onClick={() => onStartDirectChat(item.actor.handle)}
                     >
                       <MessageCircle size={14} />

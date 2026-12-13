@@ -706,6 +706,7 @@ export function ContextSidebar({
             <input
               type="text"
               data-testid="global-search-input"
+              aria-label="搜索会话、文档或联系人"
               placeholder="搜索会话、文档或联系人..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -728,6 +729,7 @@ export function ContextSidebar({
             type="button"
             className="bc-circle-btn"
             data-testid="new-thread-menu-btn"
+            aria-expanded={newMenuOpen}
             title="连接助手 / 发起私聊 / 新建协作群"
             onClick={() => setNewMenuOpen((prev) => !prev)}
           >
@@ -1374,8 +1376,8 @@ export function ContextSidebar({
     return (
       <section className="bc-sidebar" aria-label="找人与领养助理导航">
         <div className="bc-sidebar-top">
-          <div style={{ fontSize: "16px", fontWeight: 800, display: "flex", alignItems: "center", gap: 8 }}>
-            <Sparkles size={19} color="var(--accent-bot)" />
+          <div className="bc-sidebar-heading">
+            <Sparkles size={17} strokeWidth={1.8} />
             <span>找人 &amp; 领养助理</span>
           </div>
         </div>
@@ -1454,8 +1456,8 @@ export function ContextSidebar({
   return (
     <section className="bc-sidebar" aria-label="对接中心列表">
       <div className="bc-sidebar-top" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-        <div style={{ fontSize: "16px", fontWeight: 800, display: "flex", alignItems: "center", gap: 8 }}>
-          <Users size={17} strokeWidth={1.75} color="var(--text-secondary)" />
+        <div className="bc-sidebar-heading">
+          <Users size={17} strokeWidth={1.8} />
           <span>对接中心</span>
         </div>
         {onSelectWorkspaceSubTab ? (

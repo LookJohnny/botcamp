@@ -1,0 +1,112 @@
+/* The opportunity home sets the palette for the shell, dialogs and standalone pages.
+   Night is also the fallback while the saved appearance is being read. */
+:root, [data-theme="night"], [data-theme="dark"] {
+  color-scheme: dark;
+  --ui-canvas: #0e1621;
+  --ui-surface: #17212b;
+  --ui-light: #1e2c3a;
+  --ui-ink: #eef4fa;
+  --ui-muted: #b0c2d4;
+  --ui-accent: #8de0b5;
+  --ui-primary: #116044;
+  --ui-primary-hover: #0e4934;
+  --ui-wash: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-surface));
+  --ui-line: #384551;
+  --ui-focus: #f2b573;
+  --ui-backdrop: #030e18a8;
+  --ui-dialog-shadow: 0 18px 64px #0006;
+  --ui-shadow: 0 3px 6px #0001;
+  --bg-rail: #0b121a;
+  --bg-sidebar: #131c26;
+  --text-muted: #9db0c1;
+  --accent-sky: #7dd3fc;
+  --accent-bot: #c4b5fd;
+  --accent-green: #34d399;
+  --accent-amber: #fbbf24;
+  --accent-rose: #fda4af;
+  --shadow-popover: 0 16px 44px #0006;
+  --shadow-bubble: 0 1px 2px #0003;
+  --code-bg: #0a1017;
+  --diff-add-fg: #6ee7b7;
+  --diff-del-fg: #fda4af;
+}
+
+[data-theme="daylight"], [data-theme="light"] {
+  color-scheme: light;
+  --ui-canvas: #fbfaf7;
+  --ui-surface: #fff;
+  --ui-light: #f6f7f3;
+  --ui-ink: #1c2c25;
+  --ui-muted: #55655e;
+  --ui-accent: #185c43;
+  --ui-primary: #175940;
+  --ui-primary-hover: #0e4934;
+  --ui-wash: #eaf4eb;
+  --ui-line: #dbe2db;
+  --ui-focus: #ae6626;
+  --ui-backdrop: #1027206b;
+  --ui-dialog-shadow: 0 18px 64px #10251f28;
+  --ui-shadow: 0 3px 6px #23363004;
+  --bg-rail: var(--ui-light);
+  --bg-sidebar: var(--ui-surface);
+  --text-muted: #61716a;
+  --accent-sky: #0369a1;
+  --accent-bot: #6d28d9;
+  --accent-green: #047857;
+  --accent-amber: #a14c09;
+  --accent-rose: #be123c;
+  --shadow-popover: 0 12px 32px #10251f14, 0 2px 6px #10251f0a;
+  --shadow-bubble: none;
+  --code-bg: var(--ui-light);
+  --diff-add-fg: #047857;
+  --diff-del-fg: #be123c;
+}
+
+:root, [data-theme] {
+  --ui-radius: 16px;
+  --ui-control-radius: 9px;
+  --ui-control-height: 36px;
+  --ui-hero-bg: linear-gradient(141deg, var(--ui-wash), var(--ui-surface) 59%);
+  --ui-hero-line: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-line));
+  --ui-hover-line: color-mix(in srgb, var(--ui-accent) 46%, var(--ui-line));
+  --ui-toolbar-bg: color-mix(in srgb, var(--ui-surface) 70%, transparent);
+  --ui-page-width: 938px;
+  --ui-page-padding: clamp(22px, 4cqi, 42px) clamp(16px, 4cqi, 34px) 95px;
+  --ui-toolbar-padding: 12px clamp(14px, 3cqi, 38px);
+  --ui-page-title-size: clamp(23px, 3.3cqi, 30px);
+  --ui-card-padding: clamp(16px, 3cqi, 26px);
+  --ui-font-body: 15px;
+  --ui-font-control: 14px;
+  --ui-font-note: 13px;
+
+  /* Shared names used by the editor, navigation, inspector and embedded views. */
+  --bg-stage: var(--ui-canvas);
+  --bg-surface: var(--ui-surface);
+  --bg-elevated: var(--ui-light);
+  --bg-input: var(--ui-surface);
+  --bg-hover: color-mix(in srgb, var(--ui-accent) 6%, transparent);
+  --bg-active: var(--ui-wash);
+  --bg-bubble-me: var(--ui-wash);
+  --bg-bubble-other: var(--ui-surface);
+  --bubble-me-fg: var(--ui-ink);
+  --bubble-other-border: var(--ui-line);
+  --text-primary: var(--ui-ink);
+  --text-secondary: var(--ui-muted);
+  --border-strong: var(--ui-line);
+  --border-subtle: color-mix(in srgb, var(--ui-line) 75%, transparent);
+  --accent-blue: var(--ui-accent);
+  --bc-ink: var(--ui-primary);
+  --bc-ink-hover: var(--ui-primary-hover);
+  --bc-ink-fg: white;
+  --rail-fg: var(--ui-muted);
+  --rail-fg-hover: var(--ui-accent);
+  --rail-hover-bg: var(--bg-hover);
+  --rail-active-bg: var(--ui-wash);
+  --rail-active-fg: var(--ui-accent);
+  --rail-border: var(--ui-line);
+  --rail-pill-bg: var(--ui-light);
+  --chat-pattern: none;
+  --chat-pattern-size: auto;
+  --diff-add-bg: rgba(16, 185, 129, 0.12);
+  --diff-del-bg: rgba(244, 63, 94, 0.1);
+}

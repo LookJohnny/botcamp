@@ -1069,7 +1069,7 @@ export function App() {
     if (metaThemeColor) {
       metaThemeColor.setAttribute(
         "content",
-        theme === "night" ? "#121215" : "#FAF9F6",
+        getComputedStyle(document.documentElement).getPropertyValue("--ui-canvas").trim(),
       );
     }
   }, [theme]);
@@ -1165,6 +1165,12 @@ export function App() {
     }
 
     if (!wasMobileChatOverlay && isMobileChatOverlay && !isDrawerOpen) {
+      // Entering a chat directly from another tab bypasses the mobile thread list.
+      // Both the header arrow and system Back should still return to that list.
+      const base = extractBotCampHistoryEntry(window.history?.state);
+      if (base?.section !== "im" || base.mobileImView !== "threads" || base.overlay !== "none") {
+        writeHistoryEntry("replace", "none", { section, mobileImView: "threads", drawer });
+      }
       writeHistoryEntry("push", "mobile-chat", {
         section,
         mobileImView,
@@ -7323,6 +7329,7 @@ export function App() {
 
       {/* v1.6 True 3-Step First-Time Interactive Onboarding */}
       <FirstRunOnboardingModal
+        covered={cliMemoryModalOpen || setupWizardOpen}
         open={
           !isUnauthenticated &&
           (manualFirstRunOpen ||

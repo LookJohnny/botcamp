@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   type CollabExecutionMode,
   type LocalRuntimeInspection,
@@ -185,6 +185,7 @@ const DEFAULT_COMMERCIAL_FIRST_TASK_PROMPT =
 
 export interface FirstRunOnboardingModalProps {
   readonly open: boolean;
+  readonly covered?: boolean;
   readonly initialStep?: FirstRunStep;
   readonly hasShowcase?: boolean;
   readonly runnerOnline: boolean;
@@ -234,104 +235,38 @@ function WelcomePreviewCard({
     }[] = [
       {
         icon: ShieldCheck,
-        title: "01 免登录门神接洽 (/?intake=)",
-        caption: "对外展示服务包与响应承诺，自动核清客户预算、交期与决策人，过滤无效打扰",
+        title: "01 收集需求",
+        caption: "通过链接向客户了解预算、交期和由谁拍板。",
       },
       {
         icon: Scale,
-        title: "02 规则编译报价单 (同步 MEMORY.md)",
-        caption: "按你的付款比例、交付周数与不含项红线生成精确分期表，右侧纸面可划词微调",
+        title: "02 审阅报价",
+        caption: "核对每期应付的金额，选中文字就能提出修改意见。",
       },
       {
         icon: FileCheck2,
-        title: "03 防篡改客户签批 (/?accept=)",
-        caption: "绑定版本与正文 SHA-256 指纹，外部客户零注册在线签署确认或提修改意见",
+        title: "03 确认版本",
+        caption: "发送签批链接，让客户确认这一版，或留下修改意见。",
       },
     ];
     return (
-      <div
-        className="bc-welcome-preview-card"
-        data-preview-step="1"
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-          padding: 18,
-          borderRadius: 14,
-          background: "var(--bg-surface)",
-          border: "1px solid var(--border-subtle)",
-        }}
-      >
-        <div
-          className="bc-welcome-preview-eyebrow"
-          style={{
-            fontSize: "11px",
-            fontWeight: 600,
-            color: "var(--text-muted)",
-            letterSpacing: "0.04em",
-          }}
-        >
-          商业接洽与锁单闭环
+      <div className="bc-welcome-preview-card" data-preview-step="1">
+        <div className="bc-welcome-preview-eyebrow">
+          从询价到签收
         </div>
-        <ol
-          className="bc-welcome-flow"
-          style={{
-            listStyle: "none",
-            margin: 0,
-            padding: 0,
-            display: "flex",
-            flexDirection: "column",
-            gap: 12,
-          }}
-        >
+        <ol className="bc-welcome-flow">
           {nodes.map((node) => {
             const Icon = node.icon;
             return (
-              <li
-                key={node.title}
-                className="bc-welcome-flow-node"
-                style={{
-                  display: "flex",
-                  alignItems: "flex-start",
-                  gap: 10,
-                  padding: "10px 11px",
-                  borderRadius: 10,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <span
-                  className="bc-welcome-flow-icon"
-                  aria-hidden="true"
-                  style={{
-                    width: 28,
-                    height: 28,
-                    borderRadius: 7,
-                    background: "var(--bg-surface)",
-                    border: "1px solid var(--border-subtle)",
-                    color: "var(--text-secondary)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
-                >
+              <li key={node.title} className="bc-welcome-flow-node">
+                <span className="bc-welcome-flow-icon" aria-hidden="true">
                   <Icon size={15} strokeWidth={1.75} />
                 </span>
-                <span
-                  className="bc-welcome-flow-text"
-                  style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}
-                >
-                  <span
-                    className="bc-welcome-flow-title"
-                    style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-primary)" }}
-                  >
+                <span className="bc-welcome-flow-text">
+                  <span className="bc-welcome-flow-title">
                     {node.title}
                   </span>
-                  <span
-                    className="bc-welcome-flow-caption"
-                    style={{ fontSize: "11.5px", color: "var(--text-muted)" }}
-                  >
+                  <span className="bc-welcome-flow-caption">
                     {node.caption}
                   </span>
                 </span>
@@ -597,6 +532,7 @@ function WelcomePreviewCard({
 
 export function FirstRunOnboardingModal({
   open,
+  covered = false,
   initialStep = 1,
   hasShowcase = true,
   runnerOnline,
@@ -611,6 +547,7 @@ export function FirstRunOnboardingModal({
   onOpenIntakeSetup,
   onOpenInquiryTriage,
 }: FirstRunOnboardingModalProps) {
+  const returnFocus = useRef<HTMLButtonElement | null>(null);
   const [step, setStep] = useState<FirstRunStep>(initialStep);
   const [starterIndex, setStarterIndex] = useState<number | null>(null);
   const [taskText, setTaskText] = useState<string>(
@@ -640,13 +577,19 @@ export function FirstRunOnboardingModal({
   }, [open, initialStep]);
 
   useEffect(() => {
-    if (!open) return;
+    // Keep the current step and scroll position while the notebook or setup is on top.
+    if (!open || covered) return;
+    returnFocus.current?.focus();
+    returnFocus.current = null;
     const onKey = (ev: KeyboardEvent): void => {
-      if (ev.key === "Escape") onSkip();
+      if (ev.key === "Escape" && !ev.defaultPrevented) {
+        ev.preventDefault();
+        onSkip();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onSkip]);
+  }, [open, covered, onSkip]);
 
   if (!open) return null;
 
@@ -664,6 +607,11 @@ export function FirstRunOnboardingModal({
     setSelectedSampleAttachments(starter.sampleAttachments);
   };
 
+  const openPanel = (button: HTMLButtonElement, show: () => void): void => {
+    returnFocus.current = button;
+    show();
+  };
+
   const handleSubmit = async (): Promise<void> => {
     if (!task.body || submitting) return;
     setSubmitting(true);
@@ -677,6 +625,7 @@ export function FirstRunOnboardingModal({
   return (
     <div
       className="bc-modal-backdrop bc-first-run-backdrop"
+      hidden={covered}
       role="dialog"
       aria-modal="true"
       aria-label="BotCamp 首次使用引导"
@@ -718,10 +667,10 @@ export function FirstRunOnboardingModal({
             {step === 1 ? (
               <section className="bc-first-run-body">
                 <h2 className="bc-first-run-title">
-                  30 秒激活 AI 商务接洽、规则编译报价与客户签批工作台
+                  想让助手帮你做什么？
                 </h2>
                 <p className="bc-first-run-subtitle">
-                  一条免登录门神链接（/?intake=）先核清客户预算与交付周期 → 按「我的小本本」商业红线确定性编译报价单 → 生成防篡改签批链接（/?accept=）锁定合同范围与版本。
+                  可以先用示例资料试一试，也可以从一条客户询盘开始。
                 </p>
 
                 <div
@@ -734,16 +683,13 @@ export function FirstRunOnboardingModal({
                     </span>
                     <div className="bc-first-run-assistant-main">
                       <div className="bc-first-run-assistant-name">
-                        确定性报价方案编译器 &amp; 双栏纸面工作台
+                        起草和修改报价单
                       </div>
                       <div className="bc-first-run-assistant-desc">
-                        按首付分期比例、交付周期与不含项红线自动生成里程碑报价表，右侧纸面支持划词逐句修订
+                        按「我的小本本」里的付款比例、交期和服务范围生成报价。
                       </div>
                     </div>
-                    <span
-                      className="bc-first-run-status-pill ready"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                    >
+                    <span className="bc-first-run-status-pill ready">
                       <span className="bc-status-dot ready" aria-hidden="true" />
                       <span>免安装就绪</span>
                     </span>
@@ -755,16 +701,13 @@ export function FirstRunOnboardingModal({
                     </span>
                     <div className="bc-first-run-assistant-main">
                       <div className="bc-first-run-assistant-name">
-                        免登录 AI 商务门神 (/?intake=) &amp; SHA-256 客户签批台账 (/?accept=)
+                        收集询盘与客户反馈
                       </div>
                       <div className="bc-first-run-assistant-desc">
-                        外部微信与邮件客户零注册在线咨询并签署锁定方案版本；商业红线同步沉淀至「我的小本本」
+                        客户通过链接提交需求、确认方案或提出修改意见，无需注册。
                       </div>
                     </div>
-                    <span
-                      className="bc-first-run-status-pill ready"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                    >
+                    <span className="bc-first-run-status-pill ready">
                       <span className="bc-status-dot ready" aria-hidden="true" />
                       <span>开箱即用</span>
                     </span>
@@ -779,7 +722,7 @@ export function FirstRunOnboardingModal({
                     </span>
                     <div className="bc-first-run-assistant-main">
                       <div className="bc-first-run-assistant-name">
-                        连接自有模型密钥或电脑常驻助手（可选）
+                        连接自己的助手（可选）
                       </div>
                       <div className="bc-first-run-assistant-desc">
                         {readyLocalCount > 0
@@ -796,7 +739,7 @@ export function FirstRunOnboardingModal({
                             ? `已检测到本机已安装 ${needsLoginLocalItems
                                 .map((item) => item.displayName)
                                 .join("、")}（完成终端登录后即可调用）`
-                            : "支持自动识别 Claude Code、Codex、Antigravity、Gemini、Cursor、OpenCode、Qwen、Kimi 等 18 款主流 CLI"}
+                            : "可以用自己的模型密钥，或连接 Codex、Claude Code 等本机工具。"}
                       </div>
                     </div>
                     {readyLocalCount > 0 ? (
@@ -807,7 +750,7 @@ export function FirstRunOnboardingModal({
                             type="button"
                             className="bc-btn sm ghost"
                             data-testid="first-run-open-cli-memory-btn"
-                            onClick={onOpenCliMemoryHub}
+                            onClick={(ev) => openPanel(ev.currentTarget, onOpenCliMemoryHub)}
                           >
                             <BrainCircuit size={13} strokeWidth={1.75} />
                             <span>
@@ -823,7 +766,7 @@ export function FirstRunOnboardingModal({
                           type="button"
                           className="bc-btn sm ghost"
                           data-testid="first-run-open-setup-btn"
-                          onClick={onOpenSetupWizard}
+                          onClick={(ev) => openPanel(ev.currentTarget, onOpenSetupWizard)}
                         >
                           查看全部
                         </button>
@@ -833,7 +776,7 @@ export function FirstRunOnboardingModal({
                         type="button"
                         className="bc-btn sm"
                         data-testid="first-run-open-setup-btn"
-                        onClick={onOpenSetupWizard}
+                        onClick={(ev) => openPanel(ev.currentTarget, onOpenSetupWizard)}
                       >
                         按需连接
                       </button>
@@ -873,32 +816,32 @@ export function FirstRunOnboardingModal({
                     data-testid="first-run-commercial-quick-actions"
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(220px, 100%), 1fr))",
                       gap: 8,
                     }}
                   >
                     {onOpenIntakeSetup ? (
                       <button
                         type="button"
-                        className="bc-btn primary bc-wedge-btn-primary"
+                        className="bc-btn primary"
                         data-testid="first-run-open-intake-setup-btn"
                         style={{ justifyContent: "center" }}
                         onClick={onOpenIntakeSetup}
                       >
                         <Link2 size={14} strokeWidth={1.85} aria-hidden="true" />
-                        <span>🔗 配置免登录 AI 门神外链</span>
+                        <span>设置客户咨询链接</span>
                       </button>
                     ) : null}
                     {onOpenInquiryTriage ? (
                       <button
                         type="button"
-                        className="bc-btn bc-wedge-btn-secondary"
+                        className="bc-btn"
                         data-testid="first-run-open-inquiry-triage-btn"
                         style={{ justifyContent: "center" }}
                         onClick={onOpenInquiryTriage}
                       >
                         <ClipboardPaste size={14} strokeWidth={1.85} aria-hidden="true" />
-                        <span>📋 粘贴首条客户询盘秒核</span>
+                        <span>粘贴客户询盘</span>
                       </button>
                     ) : null}
                   </div>

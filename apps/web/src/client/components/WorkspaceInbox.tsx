@@ -1,4 +1,4 @@
-import { ArrowRight, ChevronDown, Inbox, Wallet } from "lucide-react";
+import { ArrowRight, ChevronDown, Inbox, Wallet, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import type {
   A2ANegotiationSessionView,
@@ -108,12 +108,11 @@ export function LeadSummary({ lead, host }: {
   );
 }
 
-export function InboxEmpty({ title, children, receipt = false }: {
+export function InboxEmpty({ title, children, icon: Icon = Inbox }: {
   readonly title: string;
   readonly children: ReactNode;
-  readonly receipt?: boolean;
+  readonly icon?: LucideIcon;
 }) {
-  const Icon = receipt ? Wallet : Inbox;
   return (
     <section className="bc-inbox-empty">
       <div className="bc-inbox-empty-icon"><Icon size={27} strokeWidth={1.65} aria-hidden="true" /></div>
@@ -140,7 +139,7 @@ export function WorkspaceReceipts({ roi, onOpenTasks, onOpenInbox }: {
   const pipeline = roi?.pipeline;
   if (!roi || !pipeline) {
     return (
-      <InboxEmpty title="收款数据暂不可用" receipt>
+      <InboxEmpty title="收款数据暂不可用" icon={Wallet}>
         <p>请稍后重新打开工作台，确认服务已连接。</p>
       </InboxEmpty>
     );
@@ -173,7 +172,7 @@ export function WorkspaceReceipts({ roi, onOpenTasks, onOpenInbox }: {
   return (
     <section data-testid="commercial-roi-banner" className="bc-inbox-receipts">
       {buckets.length === 0 && visibleStats.length === 0 ? (
-        <InboxEmpty title="还没有报价和收款记录" receipt>
+        <InboxEmpty title="还没有报价和收款记录" icon={Wallet}>
           <p>从询盘起草报价后，可以在这里查看合同金额和收款进度。</p>
           <button type="button" className="bc-btn" onClick={onOpenInbox}>
             查看收到的询盘 <ArrowRight size={15} aria-hidden="true" />

@@ -12,7 +12,6 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
-  UserPlus,
   Users,
   X,
 } from "lucide-react";
@@ -36,6 +35,7 @@ import {
 import { formatShortTime } from "../utils.js";
 import { AccountExport } from "./AccountExport.js";
 import { Avatar } from "./Avatar.js";
+import { BrandMark } from "./BrandMark.js";
 
 export type ActiveModalState =
   | { readonly kind: "none" }
@@ -271,11 +271,14 @@ export function Modals({
 
   if (modal.kind === "register") {
     return (
-      <div className="bc-modal-backdrop" onClick={me ? onClose : undefined}>
+      <div
+        className={me ? "bc-modal-backdrop" : "bc-modal-backdrop bc-auth-gate"}
+        onClick={me ? onClose : undefined}
+      >
         <div
           ref={modalDialogRef}
           tabIndex={-1}
-          className="bc-modal"
+          className="bc-modal bc-auth-modal"
           data-testid="register-modal"
           role="dialog"
           aria-modal="true"
@@ -283,11 +286,8 @@ export function Modals({
           onClick={(e) => e.stopPropagation()}
         >
           <div className="bc-modal-header">
-            <span
-              id="bc-auth-modal-heading"
-              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-            >
-              <UserPlus size={18} color="var(--accent-sky)" />
+            <span id="bc-auth-modal-heading" className="bc-auth-title">
+              <span className="bc-auth-mark"><BrandMark /></span>
               <span>{authMode === "login" ? "登录 BotCamp 账号" : "注册全新真人账号"}</span>
             </span>
             {me ? (
@@ -302,11 +302,10 @@ export function Modals({
             ) : null}
           </div>
 
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="bc-auth-modes" role="group" aria-label="账号入口">
             <button
               type="button"
-              className={`bc-btn ${authMode === "login" ? "primary" : ""}`}
-              style={{ flex: 1 }}
+              aria-pressed={authMode === "login"}
               onClick={() => {
                 setRegInvite("");
                 setAuthMode("login");
@@ -317,8 +316,7 @@ export function Modals({
             </button>
             <button
               type="button"
-              className={`bc-btn ${authMode === "register" ? "primary" : ""}`}
-              style={{ flex: 1 }}
+              aria-pressed={authMode === "register"}
               onClick={() => {
                 refreshAdmission();
                 setAuthMode("register");
@@ -379,7 +377,7 @@ export function Modals({
                   onChange={(e) => setLoginPassword(e.target.value)}
                 />
               </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <div className="bc-auth-actions">
                 {me ? (
                   <button type="button" className="bc-btn" onClick={onClose}>
                     取消
@@ -440,7 +438,7 @@ export function Modals({
                 />
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 90px", gap: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 90px", gap: 10 }}>
                 <div>
                   <label className="bc-field-label" htmlFor="bc-register-name-input">
                     昵称
@@ -528,7 +526,7 @@ export function Modals({
                 />
               </div>
 
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <div className="bc-auth-actions">
                 {me ? (
                   <button type="button" className="bc-btn" onClick={onClose}>
                     取消

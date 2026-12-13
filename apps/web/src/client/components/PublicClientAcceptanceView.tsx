@@ -45,6 +45,7 @@ import type {
   PublicClientAcceptanceLandingView,
 } from "../types.js";
 import { avatarGradient, formatShortTime } from "../utils.js";
+import { BrandMark } from "./BrandMark.js";
 import { MarkdownBody } from "./MarkdownBody.js";
 
 export interface PublicClientAcceptanceViewProps {
@@ -1644,8 +1645,10 @@ export function PublicClientAcceptanceView({
         {/* Standalone Top Utility Bar */}
         <header className="bc-public-intake-topbar bc-no-print">
           <div className="bc-public-intake-brand-chip">
-            <span className="bc-public-intake-brand-mark">BC</span>
-            <span>BotCamp · 客户专属合作空间（选配签批 · 里程碑验收 · 托管移交）</span>
+            <span className="bc-public-intake-brand-mark" aria-hidden="true">
+              <BrandMark />
+            </span>
+            <span>BotCamp · 客户合作空间</span>
           </div>
 
           <div className="bc-wedge-actions-row">
@@ -1658,7 +1661,7 @@ export function PublicClientAcceptanceView({
                 title="调用浏览器打印或另存为 PDF 供企业内部流转审批"
               >
                 <Printer size={14} />
-                <span>🖨️ 打印 / 导出 PDF 供内部审批</span>
+                <span>打印 / 导出 PDF 供内部审批</span>
               </button>
             ) : null}
 
@@ -1697,17 +1700,17 @@ export function PublicClientAcceptanceView({
             aria-busy="true"
             aria-live="polite"
           >
-            <div style={{ fontSize: 13.5, color: "var(--cw-text-secondary)" }}>
+            <div className="bc-wedge-subhead">
               正在校验合作空间版本指纹并加载方案条款与履约轨道…
             </div>
           </section>
         ) : loadError || !landing ? (
           <section className="bc-public-accept-header-card" role="alert">
-            <div className="bc-wedge-headline" style={{ fontSize: 18 }}>
+            <h1 className="bc-public-accept-title">
               {loadError?.status === 410
                 ? "该合作空间链接已停用或已重新签发"
                 : "暂时无法打开该客户合作空间"}
-            </div>
+            </h1>
             <p className="bc-wedge-subhead">
               {loadError?.message ||
                 "请联系交付主理人获取最新的免登录客户合作空间链接。"}
@@ -1968,7 +1971,7 @@ export function PublicClientAcceptanceView({
                         ? "✓ 已复制完整 64 位 SHA-256 指纹"
                         : copyFailedTarget === "sha"
                           ? "复制受限，请展开右侧查看完整指纹"
-                          : `🔒 SHA-256: ${landing.current_content_sha256.slice(0, 12)}…`}
+                          : `SHA-256: ${landing.current_content_sha256.slice(0, 12)}…`}
                     </span>
                   </button>
 
@@ -1976,7 +1979,6 @@ export function PublicClientAcceptanceView({
                     type="button"
                     className="bc-wedge-btn-ghost bc-no-print"
                     aria-expanded={shaExpanded}
-                    style={{ padding: "4px 8px", fontSize: 11.5 }}
                     onClick={() => setShaExpanded((prev) => !prev)}
                   >
                     <span>{shaExpanded ? "收起校验详情" : "展开校验详情"}</span>
@@ -2491,8 +2493,8 @@ export function PublicClientAcceptanceView({
                         : copyFailedTarget === "content"
                           ? "复制受限，请点下载留档"
                           : landing.artifacts.length > 1
-                            ? "📋 复制当前文件正文"
-                            : "📋 复制方案正文"}
+                            ? "复制当前文件正文"
+                            : "复制方案正文"}
                     </span>
                   </button>
 
@@ -2503,7 +2505,7 @@ export function PublicClientAcceptanceView({
                     onClick={handleDownloadMarkdown}
                   >
                     <Download size={13} />
-                    <span>⬇️ 下载完整方案 Markdown 留档</span>
+                    <span>下载完整方案 Markdown 留档</span>
                   </button>
                 </div>
               </div>
@@ -2715,7 +2717,7 @@ export function PublicClientAcceptanceView({
                             ? "已复制正式签批回执凭证"
                             : copyFailedTarget === "receipt"
                               ? "复制受限，请手动选中上方回执保存"
-                              : "📋 复制正式签批回执凭证"}
+                              : "复制正式签批回执凭证"}
                         </span>
                       </button>
 
@@ -3977,7 +3979,6 @@ export function PublicClientAcceptanceView({
                     disabled={
                       submitting || staleRefreshBlocked || isLockedByConflictAck
                     }
-                    style={{ padding: "10px 18px", fontSize: 13.5 }}
                     onClick={() => void handleSubmitDecision()}
                   >
                     <span>

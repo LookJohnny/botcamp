@@ -4,29 +4,9 @@
 :root,
 [data-theme="night"],
 [data-theme="dark"] {
-  --cw-bg-page: #0b1118;
-  --cw-bg-page-accent:
-    radial-gradient(circle at 14% 12%, rgba(16, 185, 129, 0.08) 0%, transparent 40%),
-    radial-gradient(circle at 86% 18%, rgba(59, 130, 246, 0.09) 0%, transparent 44%);
-  --cw-surface: #131c26;
-  --cw-surface-elevated: #192431;
-  --cw-surface-muted: #0f1720;
-  --cw-surface-input: #101923;
-  --cw-border-subtle: rgba(226, 232, 240, 0.09);
-  --cw-border-strong: rgba(226, 232, 240, 0.17);
   --cw-border-control: #7c8ea6;
   --cw-border-selected-accept: #34d399;
   --cw-border-selected-revision: #fbbf24;
-  --cw-border-focus: #60a5fa;
-  --cw-text-primary: #f1f5f9;
-  --cw-text-secondary: #cbd5e1;
-  --cw-text-muted: #94a3b8;
-  --cw-primary-bg: #f8fafc;
-  --cw-primary-bg-hover: #ffffff;
-  --cw-primary-fg: #0f172a;
-  --cw-accent-emerald-fg: #6ee7b7;
-  --cw-accent-emerald-bg: rgba(16, 185, 129, 0.14);
-  --cw-accent-emerald-border: rgba(16, 185, 129, 0.36);
   --cw-accent-blue-fg: #93c5fd;
   --cw-accent-blue-bg: rgba(59, 130, 246, 0.15);
   --cw-accent-blue-border: rgba(59, 130, 246, 0.36);
@@ -39,39 +19,13 @@
   --cw-accent-rose-fg: #fda4af;
   --cw-accent-rose-bg: rgba(244, 63, 94, 0.15);
   --cw-accent-rose-border: rgba(244, 63, 94, 0.38);
-  --cw-shadow-card: 0 12px 32px rgba(2, 6, 14, 0.42), 0 1px 2px rgba(2, 6, 14, 0.3);
-  --cw-shadow-modal: 0 28px 72px rgba(2, 6, 14, 0.68);
-  --cw-guest-bubble-bg: #1d3557;
-  --cw-guest-bubble-fg: #f8fafc;
-  --cw-host-bubble-bg: #172331;
-  --cw-host-bubble-border: rgba(226, 232, 240, 0.11);
 }
 
 [data-theme="daylight"],
 [data-theme="light"] {
-  --cw-bg-page: #f7f6f2;
-  --cw-bg-page-accent:
-    radial-gradient(circle at 14% 10%, rgba(4, 120, 87, 0.055) 0%, transparent 42%),
-    radial-gradient(circle at 86% 14%, rgba(37, 99, 235, 0.05) 0%, transparent 44%);
-  --cw-surface: #ffffff;
-  --cw-surface-elevated: #faf9f6;
-  --cw-surface-muted: #f3f2ed;
-  --cw-surface-input: #ffffff;
-  --cw-border-subtle: rgba(24, 24, 27, 0.085);
-  --cw-border-strong: rgba(24, 24, 27, 0.16);
   --cw-border-control: #6e6e77;
   --cw-border-selected-accept: #047857;
   --cw-border-selected-revision: #b45309;
-  --cw-border-focus: #2563eb;
-  --cw-text-primary: #18181b;
-  --cw-text-secondary: #3f3f46;
-  --cw-text-muted: #65656f;
-  --cw-primary-bg: #18181b;
-  --cw-primary-bg-hover: #27272a;
-  --cw-primary-fg: #ffffff;
-  --cw-accent-emerald-fg: #065f46;
-  --cw-accent-emerald-bg: #ecfdf5;
-  --cw-accent-emerald-border: #a7f3d0;
   --cw-accent-blue-fg: #1e40af;
   --cw-accent-blue-bg: #eff6ff;
   --cw-accent-blue-border: #bfdbfe;
@@ -84,12 +38,33 @@
   --cw-accent-rose-fg: #9f1239;
   --cw-accent-rose-bg: #fff1f2;
   --cw-accent-rose-border: #fecdd3;
-  --cw-shadow-card: 0 8px 24px rgba(24, 24, 27, 0.055), 0 1px 3px rgba(24, 24, 27, 0.04);
-  --cw-shadow-modal: 0 24px 64px rgba(24, 24, 27, 0.18), 0 4px 14px rgba(24, 24, 27, 0.06);
-  --cw-guest-bubble-bg: #18181b;
-  --cw-guest-bubble-fg: #ffffff;
-  --cw-host-bubble-bg: #ffffff;
-  --cw-host-bubble-border: rgba(24, 24, 27, 0.11);
+}
+
+:root, [data-theme] {
+  --cw-bg-page: var(--ui-canvas);
+  --cw-bg-page-accent: none;
+  --cw-surface: var(--ui-surface);
+  --cw-surface-elevated: var(--ui-light);
+  --cw-surface-muted: var(--ui-light);
+  --cw-surface-input: var(--ui-surface);
+  --cw-border-subtle: var(--border-subtle);
+  --cw-border-strong: var(--ui-line);
+  --cw-border-focus: var(--ui-focus);
+  --cw-text-primary: var(--ui-ink);
+  --cw-text-secondary: var(--ui-muted);
+  --cw-text-muted: var(--text-muted);
+  --cw-primary-bg: var(--ui-primary);
+  --cw-primary-bg-hover: var(--ui-primary-hover);
+  --cw-primary-fg: white;
+  --cw-shadow-card: var(--ui-shadow);
+  --cw-shadow-modal: var(--ui-dialog-shadow);
+  --cw-guest-bubble-bg: var(--ui-primary);
+  --cw-guest-bubble-fg: white;
+  --cw-host-bubble-bg: var(--ui-surface);
+  --cw-host-bubble-border: var(--ui-line);
+  --cw-accent-emerald-fg: var(--ui-accent);
+  --cw-accent-emerald-bg: var(--ui-wash);
+  --cw-accent-emerald-border: var(--ui-hero-line);
 }
 
 /* ─── 1. Command Deck Hero & Shared Wedge Typography ─────────────────────── */
@@ -313,13 +288,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 7px;
+  min-height: var(--ui-control-height);
   max-width: 100%;
-  padding: 8px 13px;
-  border-radius: 10px;
-  font-size: 12.5px;
-  font-weight: 650;
-  line-height: 1.3;
+  padding: 7px 13px;
+  border-radius: var(--ui-control-radius);
+  font-size: var(--ui-font-control);
+  font-weight: 550;
+  line-height: 1.5;
   text-align: center;
   cursor: pointer;
   transition:
@@ -345,14 +321,14 @@
 }
 
 .bc-wedge-btn-secondary {
-  background: var(--cw-surface-elevated);
+  background: var(--cw-surface);
   color: var(--cw-text-primary);
   border: 1px solid var(--cw-border-strong);
 }
 
 .bc-wedge-btn-secondary:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--cw-text-muted);
+  background: var(--ui-light);
+  border-color: var(--ui-hover-line);
 }
 
 .bc-wedge-btn-ghost {
@@ -370,7 +346,7 @@
 .bc-wedge-btn-primary:focus-visible,
 .bc-wedge-btn-secondary:focus-visible,
 .bc-wedge-btn-ghost:focus-visible {
-  outline: 2px solid var(--cw-border-focus);
+  outline: 3px solid var(--cw-border-focus);
   outline-offset: 2px;
 }
 
@@ -579,11 +555,9 @@
 
 .bc-wedge-settings-group-title {
   padding: 3px 10px 4px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--text-muted);
+  font-size: var(--ui-font-note);
+  font-weight: 600;
+  color: var(--ui-muted);
   user-select: none;
 }
 
@@ -1070,7 +1044,7 @@
 }
 
 .bc-public-intake-contact-tab:focus-within {
-  outline: 2px solid var(--cw-border-focus);
+  outline: 3px solid var(--cw-border-focus);
   outline-offset: 1px;
 }
 
@@ -1586,7 +1560,7 @@
 }
 
 .bc-public-accept-sha-btn:focus-visible {
-  outline: 2px solid var(--cw-border-focus);
+  outline: 3px solid var(--cw-border-focus);
   outline-offset: 2px;
 }
 
@@ -1703,7 +1677,7 @@
 }
 
 .bc-public-accept-paper-body:focus-visible {
-  outline: 2px solid var(--cw-border-focus);
+  outline: 3px solid var(--cw-border-focus);
   outline-offset: -2px;
 }
 
@@ -1739,7 +1713,7 @@
 }
 
 .bc-public-accept-mode-option:focus-within {
-  outline: 2px solid var(--cw-border-focus);
+  outline: 3px solid var(--cw-border-focus);
   outline-offset: 2px;
 }
 
@@ -2150,7 +2124,7 @@
 }
 
 .bc-public-intake-service-card:focus-visible {
-  outline: 2px solid var(--cw-border-focus);
+  outline: 3px solid var(--cw-border-focus);
   outline-offset: 2px;
 }
 
@@ -2698,7 +2672,7 @@
 }
 
 .bc-deal-tier-card:focus-within {
-  outline: 2px solid var(--cw-border-focus);
+  outline: 3px solid var(--cw-border-focus);
   outline-offset: 2px;
 }
 

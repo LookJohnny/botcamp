@@ -13,6 +13,7 @@ import {
   Copy,
   FileCode2,
   FileText,
+  Folder,
   Handshake,
   Link2,
   Lock,
@@ -2065,7 +2066,7 @@ export function WorkspaceStage({
   return (
     <main className="bc-stage bc-workspace-stage">
       <header className="bc-stage-header bc-workspace-header">
-        <h1>工作台</h1>
+        <h1 className="bc-sr-only">工作台</h1>
         <div className="bc-workspace-header-actions" role="group" aria-label="工作台视图">
           <button
             type="button"
@@ -2074,7 +2075,7 @@ export function WorkspaceStage({
             aria-pressed={subTab === "screening"}
             onClick={() => onSelectSubTab?.("screening")}
           >
-            对接中心
+            <MessageCircle size={17} aria-hidden="true" /> 对接中心
             {subTab !== "screening" && followupCount + assistantPending > 0 ? (
               <span className="bc-inbox-count">{followupCount + assistantPending}</span>
             ) : null}
@@ -2086,14 +2087,14 @@ export function WorkspaceStage({
             aria-pressed={subTab === "dev_tasks"}
             onClick={() => onSelectSubTab?.("dev_tasks")}
           >
-            任务成果
-            {tasks.length > 0 ? <span>{tasks.length}</span> : null}
+            <FileText size={17} aria-hidden="true" /> 任务成果
+            {tasks.length > 0 ? <span className="bc-inbox-count">{tasks.length}</span> : null}
           </button>
         </div>
         {onOpenSchedulesManager ? (
           <button
             type="button"
-            className="bc-btn sm ghost"
+            className="bc-btn"
             data-testid="workspace-schedules-manager-btn"
             onClick={onOpenSchedulesManager}
           >
@@ -3224,7 +3225,7 @@ export function WorkspaceStage({
                                         });
                                       }}
                                     >
-                                      📋 复制微信征询同意话术
+                                      <Copy size={14} aria-hidden="true" /> 复制微信征询同意话术
                                     </button>
                                   </div>
                                   <div
@@ -3714,7 +3715,7 @@ export function WorkspaceStage({
                                       });
                                     }}
                                   >
-                                    📋 复制征询同意话术
+                                    <Copy size={14} aria-hidden="true" /> 复制征询同意话术
                                   </button>
                                 </div>
                                 <div
@@ -4045,6 +4046,7 @@ export function WorkspaceStage({
               <button
                 type="button"
                 className="bc-inbox-attention"
+                data-pending={pendingHumanProposalsCount > 0}
                 onClick={() => {
                   switchInbox("assistants");
                   setAssistantView("proposals");
@@ -4059,9 +4061,9 @@ export function WorkspaceStage({
               </button>
               {onOpenCollaboration && <CollaborationLinks key={me?.actor_id} onOpen={onOpenCollaboration} results />}
               {tasks.length === 0 ? (
-                <div className="bc-card" style={{ textAlign: "center", color: "var(--text-muted)", padding: 40 }}>
-                  还没有个人任务成果。可以在消息里给助手分配任务。
-                </div>
+                <InboxEmpty title="还没有个人任务成果" icon={FileText}>
+                  <p>可以在消息里给助手分配任务。</p>
+                </InboxEmpty>
               ) : (
                 tasks.map((task) => {
               const isSelected = selected?.task_id === task.task_id;
@@ -4085,13 +4087,11 @@ export function WorkspaceStage({
               return (
                 <div
                   key={task.task_id}
-                  className="bc-card"
-                  style={{
-                    borderColor: isSelected ? "var(--accent-blue)" : undefined,
-                  }}
+                  className="bc-card bc-result-card"
+                  data-selected={isSelected}
                 >
-                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, marginBottom: 10 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <div className="bc-result-header">
+                    <div className="bc-result-title">
                       <Avatar
                         hue={task.assigned_bot.avatar_hue}
                         emoji={task.assigned_bot.avatar_emoji}
@@ -4102,12 +4102,10 @@ export function WorkspaceStage({
                       />
                       <div style={{ minWidth: 0 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span style={{ fontWeight: 700, fontSize: "15px" }}>
-                            {task.title}
-                          </span>
+                          <h2>{task.title}</h2>
                           <span className="bc-version-pill">v{String(task.revision)}</span>
                         </div>
-                        <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                        <div className="bc-result-meta">
                           由 {task.requested_by.display_name} 委派给 @{task.assigned_bot.handle}
                           {task.permission_profile === "managed_workspace"
                             ? " · 受控隔离副本"
@@ -4118,7 +4116,7 @@ export function WorkspaceStage({
                       </div>
                     </div>
 
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    <div className="bc-result-badges">
                       {applyMeta ? (
                         <span className={`bc-apply-badge ${applyMeta.tone}`}>
                           {applyMeta.label}
@@ -4135,9 +4133,7 @@ export function WorkspaceStage({
                     </div>
                   </div>
 
-                  <div style={{ fontSize: "13.5px", color: "var(--text-secondary)", marginBottom: 10 }}>
-                    {stripMarkdownPreview(task.summary || task.goal)}
-                  </div>
+                  <p>{stripMarkdownPreview(task.summary || task.goal)}</p>
 
                   {task.source_project_dir ? (
                     <div
@@ -4151,7 +4147,7 @@ export function WorkspaceStage({
                       }}
                       title={task.source_project_dir}
                     >
-                      📁 绑定目录：{task.source_project_dir}
+                      <Folder size={14} aria-hidden="true" /> 绑定目录：{task.source_project_dir}
                     </div>
                   ) : null}
 
@@ -4172,7 +4168,7 @@ export function WorkspaceStage({
                             className="bc-btn sm"
                             onClick={() => onInspectTask(task.task_id, art.filename)}
                           >
-                            <Code2 size={13} color="var(--accent-sky)" />
+                            <Code2 size={15} />
                             {kindSym ? (
                               <span
                                 style={{
@@ -4351,7 +4347,7 @@ export function WorkspaceStage({
                         data-testid="promote-task-to-bot-btn"
                         onClick={() => onOpenPromoteTaskModal(task)}
                       >
-                        <BookmarkPlus size={14} color="var(--accent-sky)" />
+                        <BookmarkPlus size={15} />
                         <span>以后交给它</span>
                       </button>
                     ) : null}
@@ -4364,7 +4360,7 @@ export function WorkspaceStage({
                         data-testid="schedule-from-task-btn"
                         onClick={() => onOpenScheduleFromTaskModal(task)}
                       >
-                        <Clock size={14} color="var(--accent-amber)" />
+                        <Clock size={15} />
                         <span>设为定时任务</span>
                       </button>
                     ) : null}
@@ -4397,7 +4393,7 @@ export function WorkspaceStage({
 
                     {task.published_post_id ? (
                       <span style={{ fontSize: "12px", color: "var(--accent-green)", alignSelf: "center" }}>
-                        ✅ 已发布到动态广场
+                        <CheckCircle2 size={14} aria-hidden="true" /> 已发布到动态广场
                       </span>
                     ) : null}
                   </div>

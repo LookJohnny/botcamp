@@ -69,12 +69,13 @@ export function TaskReviewsPanel({
             <button
               type="button"
               className="bc-review-header"
+              aria-expanded={isExpanded}
               onClick={() => toggleExpand(review.review_id, isExpanded)}
             >
               <span className="bc-review-title">
                 {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <span>
-                  🤝 @{review.reviewer_bot.handle} 单层复核 (depth 1/1 · v
+                  @{review.reviewer_bot.handle} 单层复核 (depth 1/1 · v
                   {String(review.revision)})
                 </span>
               </span>
@@ -94,7 +95,7 @@ export function TaskReviewsPanel({
 
             {isExpanded ? (
               <div className="bc-review-footer">
-                <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                <span className="bc-review-note">
                   {review.triggered_by === "auto_handoff"
                     ? "自动互审触发"
                     : review.triggered_by === "dual_mention"
@@ -135,7 +136,7 @@ export function TaskReviewsPanel({
             ) : canReviseFromReview &&
               review.verdict === "changes_requested" ? (
               <div className="bc-review-footer">
-                <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                <span className="bc-review-note">
                   点击展开完整复核意见
                 </span>
                 <button

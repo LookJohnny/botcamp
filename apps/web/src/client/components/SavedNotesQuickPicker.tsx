@@ -33,7 +33,7 @@ export function SavedNotesQuickPicker({
   onInsertNote,
   onOpenSavedMessages,
   buttonClassName = "bc-btn sm ghost",
-  label = "📚 引用我的收藏",
+  label = "引用我的收藏",
   testIdPrefix = "composer",
 }: SavedNotesQuickPickerProps) {
   const [open, setOpen] = useState(false);
@@ -83,11 +83,7 @@ export function SavedNotesQuickPicker({
   }, [open]);
 
   return (
-    <div
-      ref={wrapRef}
-      className="bc-saved-picker-wrap"
-      style={{ position: "relative", display: "inline-flex" }}
-    >
+    <div ref={wrapRef} className="bc-saved-picker-wrap">
       <button
         type="button"
         className={`${buttonClassName} bc-saved-picker-btn ${open ? "active" : ""}`}
@@ -96,6 +92,7 @@ export function SavedNotesQuickPicker({
         title="从「我的收藏」一键插入常用项目介绍、合作门槛或备忘资料"
         onClick={() => setOpen((prev) => !prev)}
       >
+        <Bookmark size={15} strokeWidth={1.8} aria-hidden="true" />
         <span>{label}</span>
         {usableNotes.length > 0 ? (
           <span className="bc-saved-picker-count">{String(usableNotes.length)}</span>
