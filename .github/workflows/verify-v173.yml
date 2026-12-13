@@ -1,0 +1,101 @@
+name: V55 isolated platform verification
+on:
+  push:
+    branches: [codex/v173-platform-qa]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Prepare disposable WSL filesystem with published archives
+        run: |
+          set -euo pipefail
+          mkdir -p out/v55-pilot dist fs-build
+          base=https://github.com/LookJohnny/botcamp/releases/download
+          for v in 1.7.0 1.7.3; do
+            d=dist
+            if [[ "$v" == 1.7.0 ]]; then d=out/v55-pilot; fi
+            for f in "BotCamp-$v-portable.tar.gz" SHA256SUMS.txt; do
+              curl --retry 3 --proto '=https' -fsSL "$base/v$v/$f" -o "$d/$f"
+            done
+          done
+          curl --retry 3 --proto '=https' -fsSL "$base/v1.7.3/install-cloud-or-cli.sh" -o dist/install-cloud-or-cli.sh
+          sha256sum -c <<'DIGESTS'
+          a77dc404913c15f06abdcf3b9cf928552019ea3b4cdd72d4aa1e03d21c6bf950  out/v55-pilot/BotCamp-1.7.0-portable.tar.gz
+          555ba4ffe1f2e26919538adf7f2183e54096d4ec3d8d40c28d93cc489c68a4a9  dist/BotCamp-1.7.3-portable.tar.gz
+          cd072239fa6e49710c3e36213ace28c0aaa358014f4cdce8a3141fd1cfc6505f  dist/install-cloud-or-cli.sh
+          DIGESTS
+          cp "$(command -v node)" fs-build/node
+          docker build -t wsl-base -f - fs-build <<'IMAGE'
+          FROM debian:bookworm-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 libstdc++6 diffutils procps && useradd -m tester
+          COPY node /usr/local/bin/node
+          RUN node -v && mkdir /opt/qa
+          IMAGE
+          id=$(docker create wsl-base)
+          tar -cf - out/v55-pilot dist README.md README.zh-CN.md deploy scripts docs/qa/platform | docker cp - "$id:/opt/qa/"
+          docker export "$id" -o wsl.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wsl-input
+          path: wsl.tar
+          retention-days: 1
+          compression-level: 1
+  windows:
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wsl-input
+      - name: Install, upgrade and recover under Windows Subsystem for Linux
+        shell: pwsh
+        run: |
+          wsl.exe --version
+          wsl.exe --import BCv55 "$env:RUNNER_TEMP\BCv55" "$pwd\wsl.tar" --version 2
+          $distro = 'BCv55'
+          if ($LASTEXITCODE -ne 0) {
+            wsl.exe --import BCv55v1 "$env:RUNNER_TEMP\BCv55v1" "$pwd\wsl.tar" --version 1
+            if ($LASTEXITCODE -ne 0) { throw 'WSL import failed' }
+            $distro = 'BCv55v1'
+          }
+          wsl.exe --list --verbose
+          wsl.exe -d $distro -u tester --cd /opt/qa -- bash -ec 'uname -a; id; node -v; python3 docs/qa/platform/upgrade.py dist --fresh; python3 docs/qa/platform/upgrade.py dist'
+          if ($LASTEXITCODE -ne 0) { throw 'Upgrade verification failed' }
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install both public DMGs and exercise native relaunch
+        run: |
+          set -euo pipefail
+          for v in 1.7.0 1.7.3; do
+            f=BotCamp-$v-macos-arm64.dmg
+            curl -fsSL --retry 3 --proto '=https' "https://github.com/LookJohnny/botcamp/releases/download/v$v/$f" -o "$f"
+          done
+          shasum -a 256 -c <<'DIGESTS'
+          ec6c45ef62d1d0b88c645bfe9ea03f74d825c17731bd2acc1fa1b3a196c23039  BotCamp-1.7.0-macos-arm64.dmg
+          8555db12cb375157ce4aa45fce71a3faa76ae0fd29405c2b8a220700d8217f36  BotCamp-1.7.3-macos-arm64.dmg
+          DIGESTS
+          python3 docs/qa/platform/native.py
+  private:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Exercise private Docker network, volume, backup and restore
+        run: bash docs/qa/platform/private.sh
