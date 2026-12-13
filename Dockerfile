@@ -61,9 +61,13 @@ COPY --from=builder /app/apps/runner/package.json ./apps/runner/package.json
 COPY --from=builder /app/apps/runner/dist ./apps/runner/dist
 COPY --from=builder /app/apps/runner/node_modules ./apps/runner/node_modules
 
-RUN mkdir -p /app/.botcamp-data && chown -R node:node /app/.botcamp-data
+# A checkout with 0700 directories and 0600 manifests must also run as node.
+# Make the bundled application readable before creating the writable data directory.
+RUN chmod -R a+rX /app/apps /app/services /app/packages /app/package.json /app/pnpm-workspace.yaml && \
+    mkdir -p /app/.botcamp-data && chown -R node:node /app/.botcamp-data
 
 USER node
+RUN node services/api/dist/cli.js --help >/dev/null && node services/worker/dist/cli.js --help >/dev/null
 
 EXPOSE 4020
 

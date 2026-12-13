@@ -219,7 +219,9 @@ start_site() {
 for region in cn us; do
   site "$region"
   docker compose -f deploy/docker-compose.region.yml config --quiet
-  BOTCAMP_IMAGE=botcamp-regions:ci BOTCAMP_CADDY_IMAGE=caddy:2-alpine \
+  # Documentation-only address for the AWS overlay syntax check. The local
+  # pair below uses an internal network and never connects to this address.
+  BOTCAMP_PEER_IPV4=192.0.2.1 BOTCAMP_IMAGE=botcamp-regions:ci BOTCAMP_CADDY_IMAGE=caddy:2-alpine \
     docker compose -f deploy/docker-compose.region.yml -f deploy/aws/compose.yml config --quiet
   stack config --quiet
   start_site "$region"
