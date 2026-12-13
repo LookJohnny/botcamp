@@ -1,0 +1,130 @@
+{
+  "version": "1.8.0-preview.2",
+  "date": "2026-12-13",
+  "timezone": "UTC",
+  "local_evidence_id": "1.8.0-preview.2@bb062bb8579be70f0c1031e811a56dd6e49c217b+linux-sha256:89fb61c78c22423b6da75ebc01f8256d91421dd11844f8995f93e007ee4e1b9f",
+  "source": "bb062bb8579be70f0c1031e811a56dd6e49c217b",
+  "branch": "work",
+  "remote_baseline": "05082d8f01d50e7f9c3482b0146f2babd3420d8d",
+  "tree": "b3ca845d7256541d7612b7590e3bd21383552027",
+  "git_archive_sha256": "5959417a6a5d64383ac0b62d949b2736e2ea1e9b05e64ac43678387223fe854e",
+  "clean_at_build": true,
+  "remote_tag_created": false,
+  "release_approved": false,
+  "published": false,
+  "final_manifest_sha256": null,
+  "check_status": "BLOCKED",
+  "blockers": [
+    "专用 agy 与首发环境",
+    "双站配置及目标设备验收",
+    "签名、公证与正式清单"
+  ],
+  "development_evidence": [
+    "../H00/baseline.md",
+    "../H01/release-policy.md",
+    "model-cases.md",
+    "sales.md",
+    "../H03/access.md",
+    "../H04/supplement.md",
+    "../H05/harness.md",
+    "../H06/approvals.md",
+    "relay.md",
+    "../H10/monitor.md",
+    "../H11/supplement.md"
+  ],
+  "tools": {
+    "host": "Debian 13.7 linux/amd64",
+    "cpus": 4,
+    "memory_GiB": 32,
+    "node": "24.22.3",
+    "pnpm": "10.34.9",
+    "postgres": "17.12",
+    "terraform": "1.12.2",
+    "aws_provider": "6.75.0",
+    "docker": "29.9.2",
+    "compose": "v2.40.3",
+    "caddy": "2.11.9",
+    "chromium": "156.0.8078.79"
+  },
+  "input_sha256": {
+    "pnpm-lock.yaml": "4cbc880e9b143b7ba7caa53bfe2fa0697fb4c94b4e52612f5de5e99bdb35bc38",
+    "third-party/dependency-manifest.json": "046cd08bb8e9b4ade2de8bee25d9a34e21d1dca5e9bbaf73521519641378e530",
+    "deploy/aws/cn.tfvars.json.example": "dea91176bacdd0b60dbc502687d9b0d937e473f1e9c4910e6ecdff162ef1f7ac",
+    "deploy/aws/us.tfvars.json.example": "44e6f00d0f6b8a2aa5f8140ff1f40563b534861b94c504f7b632eb6310f3add0"
+  },
+  "live_config_sha256": {
+    "cn": null,
+    "us": null
+  },
+  "docker": {
+    "archive": "out/release.LEFALHsl/release.tar",
+    "archive_sha256": "94c8c5a11dbaf8071135bc7c317387cf4e401b1f707b2ab10d3e0e011df56794",
+    "bytes": 693739520,
+    "packaged_id": "sha256:4c8cde1ab6a7e20a6c3c8856e9a03bde7bc9a3415515e6d31980de5689160ffa",
+    "caddy_id": "sha256:5813f7eb9b94fac4970f9f576695fe1ed1d53d41586fd3eaa350caf7c4627d9c",
+    "tracked_files": 13,
+    "platform": "linux/amd64",
+    "base": "node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4",
+    "caddy": "caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+    "compose_sha256": "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372",
+    "ci_id": "sha256:149e389e270e8d403d079812e78906a8cd32ad4dc0ae5612a39362cad45b6380"
+  },
+  "linux_diagnostic": {
+    "directory": "out/qa/v56-followup.ZMjaLb88/r3/portable",
+    "archive": "BotCamp-1.8.0-preview.2-portable.tar.gz",
+    "bytes": 46682099,
+    "archive_sha256": "15e51ee64235bff6130b8fe72bdddd7fc7fbbc663482f90c35de9d1f02464e57",
+    "installer_sha256": "2ac212eb19c99e5da9d5309ebf906f5c4fba1c8394d278c6f755fdd5c5adf2a0",
+    "manifest_sha256": "89fb61c78c22423b6da75ebc01f8256d91421dd11844f8995f93e007ee4e1b9f",
+    "final": false
+  },
+  "local_checks": {
+    "vitest": {
+      "files": 109,
+      "passed": 822,
+      "failed": 0,
+      "skipped_macos": 3
+    },
+    "pair_ingress": 3,
+    "postgres_live_subset": 5,
+    "pg17_import_tests": 3,
+    "terraform_mock": {
+      "validation_stack": 8,
+      "managed": 6
+    },
+    "harness": 14,
+    "monitor": 6,
+    "paired_restore": 1,
+    "load_fixtures": 4,
+    "local_drafts": 30,
+    "local_single_agent": 5,
+    "packaged_pair": {
+      "protocol": 2,
+      "cn_to_us": 3,
+      "us_to_cn": 3,
+      "pg17_tables": {
+        "cn": 11,
+        "us": 11
+      },
+      "probe_ms": {
+        "cn": 65,
+        "us": 35
+      }
+    },
+    "ci_pair": {
+      "protocol": 2,
+      "cn_to_us": 3,
+      "us_to_cn": 3,
+      "pg17_tables": {
+        "cn": 11,
+        "us": 11
+      },
+      "probe_ms": {
+        "cn": 34,
+        "us": 76
+      }
+    }
+  },
+  "notes": "verification.md",
+  "gate": "readiness-report.md"
+}

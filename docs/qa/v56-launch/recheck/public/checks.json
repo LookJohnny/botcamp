@@ -1,0 +1,190 @@
+{
+  "schema": 1,
+  "candidate": "1.8.0-preview.2@bb062bb8579be70f0c1031e811a56dd6e49c217b+linux-sha256:89fb61c78c22423b6da75ebc01f8256d91421dd11844f8995f93e007ee4e1b9f",
+  "stage": "public",
+  "targets": [
+    "cloud",
+    "macos",
+    "portable",
+    "private",
+    "web"
+  ],
+  "checks": {
+    "candidate": {
+      "status": "BLOCKED",
+      "note": "本地候选可追踪。缺签名、公证后最终清单。",
+      "evidence": {
+        "review": "../candidate.json，源码、部署归档与便携包校验值已固定"
+      }
+    },
+    "ci": {
+      "status": "BLOCKED",
+      "note": "本地完整检查通过。还需 macOS 条件测试和获准的 agy 实际任务。",
+      "evidence": {
+        "ci": "../verification.md，工程检查、PG17 与 Linux 工具回归"
+      }
+    },
+    "changes": {
+      "status": "PASS",
+      "note": "本次代码影响范围和历史错配已按本机支持路径复测。",
+      "evidence": {
+        "review": "../cases.md，R1–R5 的初次失败和复验",
+        "isolated": "../model-cases.md，30 稿核对。sales.md，同名附件、改数、换序、修订 5 次均正确"
+      }
+    },
+    "config": {
+      "status": "BLOCKED",
+      "note": "未提供两站真实配置、账号、数据与发布审批。",
+      "evidence": {
+        "review": "../cases.md，G4 仅本地测试与提交获准",
+        "target": ""
+      }
+    },
+    "entry": {
+      "status": "PASS",
+      "note": "本人、受托和第三方边界符合授权，拒绝无新增任务。",
+      "evidence": {
+        "headless": "../cases.md，G5 HTTP、CLI、MCP 授权、撤权及代批拒绝"
+      }
+    },
+    "recovery": {
+      "status": "PASS",
+      "note": "隔离恢复后能读写，受限站点的恢复目标另列。",
+      "evidence": {
+        "restore": "../verification.md，O1 成对恢复、附件、两条升级链及隔离副本复查"
+      }
+    },
+    "operations": {
+      "status": "BLOCKED",
+      "note": "需两站恢复窗口、接收人确认告警与恢复通知。",
+      "evidence": {
+        "review": "../verification.md，O2 监控 6/6，未知积压不再误记正常",
+        "target": ""
+      }
+    },
+    "cloud": {
+      "status": "BLOCKED",
+      "note": "缺获准的宁夏和弗吉尼亚环境及真实配置，见 cases.md G4。",
+      "evidence": {
+        "target": ""
+      }
+    },
+    "macos": {
+      "status": "BLOCKED",
+      "note": "缺 Apple 身份、真实公证、装订及干净 Mac 下载重开。",
+      "evidence": {
+        "artifact": "",
+        "device": ""
+      }
+    },
+    "portable": {
+      "status": "BLOCKED",
+      "note": "Linux 诊断包通过，仍缺三平台同批最终原包实测。见 verification.md。",
+      "evidence": {
+        "artifact": ""
+      }
+    },
+    "private": {
+      "status": "PASS",
+      "note": "本次诊断包内网部署和隔离恢复通过。若换包须重验。",
+      "evidence": {
+        "target": "../verification.md，D1 五次重建，原卷 2 条和恢复卷 3 条，附件相同"
+      }
+    },
+    "web": {
+      "status": "BLOCKED",
+      "note": "缺目标域名、移动主屏和真实网络切换。",
+      "evidence": {
+        "browser": "../cases.md，J1–J3 本地 Chromium 下载、断网和 PWA 重载"
+      }
+    },
+    "experience": {
+      "status": "BLOCKED",
+      "note": "需目标硬件上的软键盘、系统输入法、WebKit 与读屏。",
+      "evidence": {
+        "ui": "../cases.md，J3 原生 200% 缩放、焦点、窄屏与组合输入"
+      }
+    },
+    "usability": {
+      "status": "BLOCKED",
+      "note": "无获准真人参与，无独立首次尝试。",
+      "evidence": {
+        "participant": ""
+      }
+    },
+    "messaging": {
+      "status": "PASS",
+      "note": "重发不重复、停机恢复有序、历史可查。",
+      "evidence": {
+        "isolated": "../cases.md，F1 双站有序消息与同编号重试"
+      }
+    },
+    "discovery": {
+      "status": "PASS",
+      "note": "公开卡片、检索和撤权符合预期。",
+      "evidence": {
+        "isolated": "../cases.md，F2 化名、否定表达及归档状态"
+      }
+    },
+    "collaboration": {
+      "status": "BLOCKED",
+      "note": "真实本机模型两端已测，缺两台独立设备和目标站同版确认。",
+      "evidence": {
+        "headless": "../cases.md，G5 单方授权无任务，过期哈希拒绝",
+        "isolated": "../cases.md，J1–J2 旧结果 403，双方下载一致",
+        "two_devices": "",
+        "live_model": "../model-cases.md，双 Runner 共 30 份预览，0 共享、0 签收"
+      }
+    },
+    "agent": {
+      "status": "BLOCKED",
+      "note": "本地 Qwen 两条路径实测。专用 agy 和承诺首发的其他连接器尚无真实回执。",
+      "evidence": {
+        "isolated": "../cases.md，R4、R5 旧稿隔离与修订优先级",
+        "live_model": "../sales.md，5/5 具名交付。model-cases.md，30/30 保留角色和条件"
+      }
+    },
+    "memory": {
+      "status": "PASS",
+      "note": "切换身份、恢复回执和外部备注迁移正确。",
+      "evidence": {
+        "isolated": "../cases.md，F5 按账号隔离，升级后其他人读备注返回 403"
+      }
+    },
+    "sync": {
+      "status": "PASS",
+      "note": "删除未复活，重放不重记。",
+      "evidence": {
+        "isolated": "../cases.md，F6 双 HTTP、同时间戳分页及撤权"
+      }
+    },
+    "commerce": {
+      "status": "PASS",
+      "note": "预算、工期、修订版本断言通过。",
+      "evidence": {
+        "isolated": "../cases.md，F7 重交清除旧验收，旧版确认返回冲突"
+      }
+    },
+    "billing": {
+      "status": "PASS",
+      "note": "只验证沙盒，未启用真实收款。",
+      "evidence": {
+        "sandbox": "../cases.md，F8 重放、额度、退款和失败释放"
+      }
+    },
+    "scale": {
+      "status": "BLOCKED",
+      "note": "受限站点两档稳态测量、锁等待和 CPU 额度仍缺。",
+      "evidence": {
+        "measured": "../operations.md，本机混合负载、停站与排空，详见分站分母",
+        "target": ""
+      }
+    }
+  },
+  "findings": [
+    {
+      "priority": "P2",
+      "summary": "L1 共享主机负载尾延迟波动，尚无目标站容量结论。见 ../operations.md。"
+    }
+  ]
+}

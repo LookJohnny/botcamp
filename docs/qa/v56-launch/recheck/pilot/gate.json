@@ -1,0 +1,28 @@
+{
+  "decision": "NOT READY",
+  "candidate": "1.8.0-preview.2@bb062bb8579be70f0c1031e811a56dd6e49c217b+linux-sha256:89fb61c78c22423b6da75ebc01f8256d91421dd11844f8995f93e007ee4e1b9f",
+  "stage": "pilot",
+  "targets": [
+    "cloud",
+    "macos",
+    "portable",
+    "private",
+    "web"
+  ],
+  "blockers": [
+    "candidate BLOCKED",
+    "ci BLOCKED",
+    "config BLOCKED",
+    "operations BLOCKED",
+    "cloud BLOCKED",
+    "macos BLOCKED",
+    "portable BLOCKED",
+    "web BLOCKED",
+    "experience BLOCKED",
+    "collaboration BLOCKED",
+    "agent BLOCKED",
+    "scale BLOCKED"
+  ],
+  "excluded": [],
+  "open_findings": 1
+}

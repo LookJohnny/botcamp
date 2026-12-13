@@ -1,0 +1,20 @@
+--- a/docs/qa/v56-load.mjs
++++ b/docs/qa/v56-load.mjs
+@@ -220,7 +220,16 @@
+         w.clientMaxMs = Math.max(w.clientMaxMs,elapsed);
+       }
+       return true;
+-    } catch {
++    } catch (error) {
++      // Record bounded transport and HTTP categories only, never response bodies.
++      const code = error instanceof assert.AssertionError && Number.isInteger(error.actual) &&
++        error.actual >= 100 && error.actual <= 599 ? 'HTTP_'+error.actual
++        : error?.message === 'HTTPS timeout' ? 'TIMEOUT'
++        : ['ECONNRESET','EPIPE','ECONNREFUSED','ETIMEDOUT'].includes(error?.code)
++          ? error.code : error instanceof SyntaxError ? 'INVALID_JSON' : 'OTHER';
++      const key = kind+'_'+code;
++      const counts = s.stats.errorTypes ??= {};
++      counts[key] = (counts[key] ?? 0)+1;
+       s.stats.errors++;
+       errors++;
+       return false;
