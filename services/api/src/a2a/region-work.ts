@@ -64,15 +64,25 @@ function field(value: unknown, max = 256): string {
 
 export function regionDraftPrompt(goal: string, isHost: boolean): string {
   const role = isHost ? "发起方" : "受邀方";
+  // A focus hint is safe only for two complete, explicitly assigned sentences.
+  // Keep the original goal intact, including any shared or ambiguous wording.
+  const parts = goal.trim().split(/[。！？；\n]+/u).map(text => text.trim()).filter(Boolean);
+  const assigned = parts.map(text => /^(发起方|受邀方)(?:只写|写(?!作)|[：:])\s*(.+)$/u.exec(text));
+  const focus = assigned.length === 2 && assigned.every(match =>
+    match && !/发起方|受邀方/u.test(match[2] ?? "")
+  ) && assigned[0]?.[1] !== assigned[1]?.[1]
+    ? assigned.find(match => match?.[1] === role)?.[2]
+    : undefined;
   return [
-    `你是${role}。请严格按照共同目标中给${role}的分工写作，只交付这一部分的正文。`,
+    `你是${role}。只交付共同目标中${role}负责的部分，不写另一方的部分。不要按句子先后猜角色。`,
     "只使用提供的目标，不使用工具、文件、私有上下文或外部服务。不代人授权或验收。",
-    "先按分工找出本方的每个动作，逐项保留原文中的主体、动作、数字、单位和限定条件。",
-    "时间、地点、方式和数量须与原动作写在一起。不得把限定条件移到其他动作或主体，也不要将其扩展到整段。",
-    "未定的事项保持未定，未约定的内容省略。不得自行指定责任人、增加流程、承诺、建议或风险提示。",
+    "目标中已写明的规则、步骤和数据，请忠实摘录。只去掉分工指令，保留小标题和完整原句，可调整标点与换行。不要扩写、重复或推导新规则。",
+    "逐项保留原文中的主体、动作、数字、单位和限定条件，包括总量与各分项。不得把限定条件移到其他动作或主体。",
+    "未定的事项保持未定，未约定的事项省略。不得自行指定责任人、增加流程、承诺或解释。",
+    "仅在目标要求你创作新内容时，才在本方分工内起草。仅输出纯文本正文。",
     JSON.stringify({ 目标: goal }),
-    "提交前对照目标逐项核对，确保没有遗漏、错配或补充事实。",
-    `仅输出${role}负责的纯文本正文，不复述任务或分工，不加前言、解释或附注。`,
+    ...(focus ? [JSON.stringify({ 本方分工原文: focus })] : []),
+    `请直接给出${role}的正文，已列明的内容照录原词，不加任何其他文字。`,
   ].join("\n");
 }
 

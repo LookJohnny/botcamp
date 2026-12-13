@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalBotJobWorker } from "../apps/runner/src/bot-job-worker.js";
 import goals from "../docs/qa/v56-model-goals.json" with { type: "json" };
-import { RegionWork } from "../services/api/src/a2a/region-work.js";
+import { RegionWork, regionDraftPrompt } from "../services/api/src/a2a/region-work.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 
 const projectId = "project-a";
@@ -142,13 +142,45 @@ describe("Regional co-delivery using isolated member stores", () => {
     }
   });
 
-  it("Q1-A leaves the reconstructed misattribution private for owner rejection, without rewriting or retry", async () => {
-    const { a, b, grantBoth } = setup(reconstructedGoal);
+  it("emphasizes only an unambiguous assignment, preserving the entire original goal", () => {
+    const goal = "受邀方只写开场白，时长未定。发起方写嘉宾介绍。";
+    expect(regionDraftPrompt(goal, true)).toContain(JSON.stringify({ 本方分工原文: "嘉宾介绍" }));
+    expect(regionDraftPrompt(goal, false)).toContain(JSON.stringify({ 本方分工原文: "开场白，时长未定" }));
+    for (const other of [
+      goal + "双方不超过一百字。", "发起方写正文。发起方写序言。",
+      "发起方写正文，受邀方写序言。受邀方写结尾。", "一起创作。",
+    ]) {
+      const prompt = regionDraftPrompt(other, false);
+      expect(prompt).toContain(JSON.stringify({ 目标: other }));
+      expect(prompt).not.toContain("本方分工原文");
+    }
+  });
+
+  it("keeps supplied rules distinct from an open request for original content", () => {
+    const goal = "受邀方只写出借规则，限借2册，归还期限未定。发起方创作一则书展邀请。";
+    const { a, b, grantBoth } = setup(goal);
     grantBoth();
-    const incorrect = "报名登记，限20人。每人交1件作品，现场完成验收。";
+    for (const [owner, role] of [[a, "发起方"], [b, "受邀方"]] as const) {
+      const prompt = owner.claim()?.prompt;
+      expect(prompt).toContain(JSON.stringify({ 目标: goal }));
+      expect(prompt).toContain("忠实摘录");
+      expect(prompt).toContain("不要扩写、重复或推导新规则");
+      expect(prompt).toContain("在本方分工内起草");
+      expect(prompt).toContain(`给出${role}的正文`);
+      expect(prompt).not.toMatch(/现场登记|验收地点|签到|20人/);
+    }
+  });
+
+  it.each([
+    ["Q1-A", reconstructedGoal, "报名登记，限20人。每人交1件作品，现场完成验收。"],
+    ["Q1-A extra procedure", reconstructedGoal, "现场登记，核实报名人员身份及作品数量。"],
+    ["Q1-C2 missing unresolved condition", goals["Q1-C2"], "现场登记。"],
+  ])("%s leaves an incorrect draft private for owner rejection, without rewriting or retry", async (_id, goal, incorrect) => {
+    const { a, b, grantBoth } = setup(goal);
+    grantBoth();
     await b.run(incorrect);
     expect(b.view()).toMatchObject({
-      goal: reconstructedGoal, phase: "preview", draft: { text: incorrect }, myShared: false, myApproved: false,
+      goal, phase: "preview", draft: { text: incorrect }, myShared: false, myApproved: false,
     });
     expect(b.events).toEqual([]);
     expect(b.claim()).toBeNull();
