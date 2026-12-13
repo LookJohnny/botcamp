@@ -249,6 +249,55 @@ describe("V55 two-party collaboration through the gateway", () => {
     expect(project?.messages.some(m => m.from === "system" && m.text.includes("省略中段"))).toBe(true);
   });
 
+  it.each(["plan","draftA","draftB","merge","review","none"])("applies an explicit per-step cap to %s without truncating text",async oversize=>{
+    const {a,b,invite,tick}=setup();
+    const projectId=await invite();
+    await b.request({kind:"accept",projectId});
+    await a.request({kind:"message",projectId,text:"@青禾 @海星 请写活动手册。分工、草稿、合并、复核每步不超过180字。"});
+    for (const user of [a,b]) await user.request({kind:"grant",projectId,round:1,...user.selection});
+    const exact="🪴".repeat(180);
+    const submit=async (who:typeof a,step:string)=>{
+      const prompt=await who.execute(exact+(step===oversize?"字":""));
+      expect(prompt).toContain("本步最多 180 字");
+      expect(prompt).not.toMatch(/限 (800|3000|5000|1000) 字/);
+    };
+    await submit(a,"plan");
+    tick();
+    if(oversize!=="plan"){
+      await submit(a,"draftA");
+      await submit(b,"draftB");
+      tick();
+      if(!oversize.startsWith("draft")){
+        await submit(a,"merge");
+        tick();
+        if(oversize!=="merge"){
+          await submit(b,"review");
+          tick();
+        }
+      }
+    }
+    const project=(await b.request()).projects[0];
+    if(oversize==="none"){
+      expect(project?.phase).toBe("review");
+      expect(project?.artifact?.text).toBe(exact);
+    }else{
+      expect(project?.phase).toBe("stopped");
+      expect(project?.messages.at(-1)?.text).toContain("180 字");
+      expect(project?.artifact).toBeNull();
+      expect(await a.claim()).toBeNull();
+      expect(await b.claim()).toBeNull();
+    }
+  });
+
+  it.each(["不要求每步不超过180字。","请解释“每步不超过180字”。","每步不超过180字。改为每步不超过300字。","请写指南，其中每步不超过180字。"])("keeps quoted or ambiguous limits as context %s",async text=>{
+    const {a,b,invite}=setup();
+    const projectId=await invite();
+    await b.request({kind:"accept",projectId});
+    await a.request({kind:"message",projectId,text:"@青禾 @海星 写简章。"+text});
+    for (const user of [a,b]) await user.request({kind:"grant",projectId,round:1,...user.selection});
+    expect((await a.claim())?.prompt).toContain("限 800 字");
+  });
+
   it("rejects an oversized plan before scheduling either draft", async () => {
     const {a,b,room,tick} = setup();
     const projectId = await room();

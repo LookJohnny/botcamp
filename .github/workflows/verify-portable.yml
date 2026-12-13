@@ -34,7 +34,8 @@ jobs:
           done
           cmp install-cloud-or-cli.sh "$GITHUB_WORKSPACE/scripts/install-cloud-or-cli.sh"
           awk -v name="$archive" '$2 == name || $2 == "install-cloud-or-cli.sh"' SHA256SUMS.txt | sha256sum -c -
-          tar -xzf "$archive"
+          # Reproduce a restrictive Linux extraction before the Docker build.
+          (umask 077; tar -xzf "$archive")
           cmp install-cloud-or-cli.sh "${archive%.tar.gz}/scripts/install-cloud-or-cli.sh"
       - name: Install and reinstall from the tarball in a fresh home
         run: |

@@ -18,7 +18,7 @@ import {
   Sun,
   UserPlus,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   ActorView,
   LocalRuntimeInspection,
@@ -110,17 +110,22 @@ export function GlobalRail({
 }: GlobalRailProps) {
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const settingsTrigger = useRef<HTMLButtonElement>(null);
+  const accountTrigger = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!settingsMenuOpen && !accountMenuOpen) return;
     const onKeyDown = (ev: KeyboardEvent): void => {
-      if (ev.key === "Escape") {
-        setSettingsMenuOpen(false);
-        setAccountMenuOpen(false);
-      }
+      if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
+      // Consume Escape before App's window listener dismisses the drawer behind us.
+      ev.preventDefault();
+      setSettingsMenuOpen(false);
+      setAccountMenuOpen(false);
+      const trigger = settingsMenuOpen ? settingsTrigger : accountTrigger;
+      trigger.current?.focus({ preventScroll: true });
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [settingsMenuOpen, accountMenuOpen]);
   const matchingBadgeCount = matchedScreeningCount + pendingDecisionCount;
 
@@ -254,6 +259,7 @@ export function GlobalRail({
             settingsMenuOpen || section === "directory" ? "active" : ""
           }`}
           data-testid="rail-settings-btn"
+          ref={settingsTrigger}
           aria-label="设置"
           aria-expanded={settingsMenuOpen}
           onClick={() => {
@@ -284,6 +290,8 @@ export function GlobalRail({
             type="button"
             className="bc-account-btn"
             data-testid="account-switcher-btn"
+            ref={accountTrigger}
+            aria-expanded={accountMenuOpen}
             aria-label={`当前账号 ${me.display_name}`}
             onClick={() => {
               setSettingsMenuOpen(false);

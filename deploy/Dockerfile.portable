@@ -8,7 +8,10 @@ COPY node_modules ./node_modules
 COPY packages ./packages
 COPY services ./services
 COPY apps ./apps
-RUN mkdir -p .botcamp-data && chown node:node .botcamp-data
+# A private extraction umask can leave root-owned program files unreadable
+# by the runtime user. Only the published code goes in this layer.
+RUN chmod -R a+rX package.json node_modules packages services apps \
+    && mkdir -p .botcamp-data && chown node:node .botcamp-data
 USER node
 EXPOSE 4020
 CMD ["node", "services/api/dist/cli.js"]

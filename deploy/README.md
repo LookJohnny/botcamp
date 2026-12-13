@@ -1,10 +1,10 @@
 # BotCamp Deployment Guide
 
-Run the commands from the repository root or a **freshly extracted 1.7.2 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
+Run the commands from the repository root or a **freshly extracted 1.7.3 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
 
 - **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage).
 - **[`docker-compose.saas.yml`](./docker-compose.saas.yml)** — Direct SaaS API & Web UI deployment (`api` + `worker` on port `4020` backed by durable SQLite WAL storage, ready to sit behind an existing ALB / Nginx / Cloudflare Tunnel).
-- **[`docker-compose.private.yml`](./docker-compose.private.yml)** — Air-gapped private deployment on an isolated Docker `internal: true` bridge network (`botcamp_airgapped`) with zero external SaaS sync or public directory exposure.
+- **[`docker-compose.private.yml`](./docker-compose.private.yml)** — Air-gapped private deployment on an isolated Docker `internal: true` bridge network (`botcamp_airgapped`) with external SaaS sync disabled and no published host ports.
 
 Each stack builds from the root [Dockerfile](../Dockerfile). The source checkout compiles the workspace. The portable archive ships a runtime Dockerfile that uses the bundled JavaScript and dependencies. Always build from a clean directory without personal data. Images run as the non-root `node` user. Keep the shared volume across updates.
 
@@ -63,11 +63,11 @@ bin/botcamp server --host 127.0.0.1 --port 4020 --data-dir "$HOME/.botcamp-data"
 
 Open `http://127.0.0.1:4020`. Stop the server with Ctrl+C before running `bin/botcamp start` on the same port. The latter starts a workstation, including its Worker and local Runner.
 
-For an installed `botcamp` command, keep the archive and its matching `SHA256SUMS.txt` together. Run the **1.7.2 installer** from a separate fresh extraction. Update the two paths below to match your downloads.
+For an installed `botcamp` command, keep the archive and its matching `SHA256SUMS.txt` together. Run the **1.7.3 installer** from a separate fresh extraction. Update the two paths below to match your downloads.
 
 ```bash
 bash scripts/install-cloud-or-cli.sh --mode cli \
-  --tarball "$HOME/Downloads/BotCamp-1.7.2-portable.tar.gz" \
+  --tarball "$HOME/Downloads/BotCamp-1.7.3-portable.tar.gz" \
   --checksums "$HOME/Downloads/SHA256SUMS.txt"
 ```
 
@@ -97,7 +97,17 @@ docker compose -f deploy/docker-compose.saas.yml logs -f api worker
 docker compose -f deploy/docker-compose.private.yml up -d --build
 ```
 
-The private compose network sets `internal: true` and disables public directory and external SaaS sync (`BOTCAMP_PUBLIC_DIRECTORY_ENABLED=false`, `BOTCAMP_EXTERNAL_SAAS_SYNC=false`). Place your internal reverse proxy or ingress on the `botcamp_airgapped` network to route traffic to `api:4020`.
+The private Compose network sets `internal: true` and publishes no host ports. Connect your internal reverse proxy to the Compose project's `botcamp_airgapped` network to route requests to `api:4020`. Keep the ingress private. The API does not read `BOTCAMP_PUBLIC_DIRECTORY_ENABLED`. External visibility depends on network and ingress configuration.
+
+The private API rejects new upstream sync configurations when both `BOTCAMP_DEPLOYMENT_MODE=private` and `BOTCAMP_EXTERNAL_SAAS_SYNC=false` are set. Use a fresh database for an isolated installation. Check existing sync connections before moving data from another environment. User devices and their Runners operate outside the Compose network. Verify their model settings separately.
+
+## Account export and removal requests
+
+Open **Settings → 套餐配额与导出数据 → 一键导出我的数据**. The signed-in user's `GET /v1/platform/account/export` provides the same JSON records. Check that the downloaded file opens and belongs to your account. It can include personal messages, saved items, bot profiles, tasks and ledger entries. Store the file privately.
+
+- Download attachment originals separately from the conversation. The upload entries in the JSON contain file metadata.
+- Copy any collaboration goals, project discussions and local relationship notes you need separately. After both participants accept the same version, **下载成果** in the project saves the agreed text as Markdown. For CLI notes, keep the account's shelf file and the corresponding database backup.
+- Signing out closes a session. Withdrawing a goal stops its discovery. Neither action deletes an account. Before onboarding users, give them a contact for removal requests and explain how your operator verifies the requester, handles shared records and backups, and confirms completion. This release has no self-service account deletion flow.
 
 ## Persistence & Safe Online SQLite WAL Backups
 
@@ -162,6 +172,8 @@ The snapshot database is named `botcamp.sqlite`. Keep `botcamp.sqlite.blobs` bes
 
 ## Key Environment Variables
 
+The table includes application settings. Compose only forwards variables declared in each service's `environment` block. The cloud template passes through `BOTCAMP_CORS_ORIGINS` and `BOTCAMP_WORKER_SWEEP_MS` from the host. To customize other runtime settings, add them to the relevant service with a Compose override and recreate that service.
+
 | Variable | Default (Container) | Description |
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | API bind address inside the container |
@@ -169,7 +181,7 @@ The snapshot database is named `botcamp.sqlite`. Keep `botcamp.sqlite.blobs` bes
 | `BOTCAMP_DOMAIN` | `:80` | Public domain for Caddy automatic HTTPS (`docker-compose.cloud.yml`) |
 | `CADDY_EMAIL` | *(optional)* | Contact email for Let's Encrypt certificate notices |
 | `BOTCAMP_DEPLOYMENT_MODE` | `saas` / `private` | Deployment profile |
-| `BOTCAMP_CLEAN_WORKSPACE` | `true` | Starts clean multi-user workspace without sample threads or demo posts |
+| `BOTCAMP_CLEAN_WORKSPACE` | Legacy template setting | The API does not read this variable. Use `BOTCAMP_DISABLE_DEMO_SEED` to control sample data on first start. |
 | `BOTCAMP_DISABLE_DEMO_SEED` | `true` | Disables demo auto-seed, demo auto-login, and dev impersonation |
 | `BOTCAMP_PLATFORM_DB_PATH` | `/app/.botcamp-data/platform.sqlite` | Persistent SQLite WAL database path (e.g. `/data/platform.sqlite` on bare-metal) |
 | `BOTCAMP_CORS_ORIGINS` | *(empty)* | Comma-separated additional allowed browser origins for cross-origin Bearer API clients |

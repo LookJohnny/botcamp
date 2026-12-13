@@ -2,7 +2,6 @@ import {
   Check,
   Cpu,
   Database,
-  Download,
   FolderGit2,
   Forward,
   KeyRound,
@@ -22,7 +21,6 @@ import { platformApi } from "../api.js";
 import { attachModalFocusTrap } from "../ux-state.js";
 import {
   resolveOarRuntimeCatalogEntry,
-  type AccountExportBundle,
   type ActorView,
   type BillingEntitlementsResponse,
   type ConnectorCapabilitiesMatrixResponse,
@@ -35,6 +33,7 @@ import {
   type ThreadSummary,
 } from "../types.js";
 import { formatShortTime } from "../utils.js";
+import { AccountExport } from "./AccountExport.js";
 import { Avatar } from "./Avatar.js";
 
 export type ActiveModalState =
@@ -168,9 +167,6 @@ export function Modals({
     useState<BillingEntitlementsResponse | null>(null);
   const [capabilitiesData, setCapabilitiesData] =
     useState<ConnectorCapabilitiesMatrixResponse | null>(null);
-  const [exportingData, setExportingData] = useState(false);
-  const [lastExportSummary, setLastExportSummary] = useState<string | null>(null);
-
   // Account security (change password / logout devices) modal state
   const [secCurrentPassword, setSecCurrentPassword] = useState("");
   const [secNewPassword, setSecNewPassword] = useState("");
@@ -1453,37 +1449,6 @@ export function Modals({
 
   // BC04 / BC10 Governance, Capabilities Matrix & Always-Allowed Account Data Export Modal
   if (modal.kind === "governance_export") {
-    const handleExportAccountJson = async (): Promise<void> => {
-      if (exportingData) return;
-      setExportingData(true);
-      setGovError(null);
-      try {
-        const bundle: AccountExportBundle =
-          await platformApi.exportAccountData();
-        const filename = `botcamp-account-export-${bundle.actor.handle}.json`;
-        try {
-          const blob = new Blob([JSON.stringify(bundle, null, 2)], {
-            type: "application/json;charset=utf-8",
-          });
-          const url = URL.createObjectURL(blob);
-          const anchor = document.createElement("a");
-          anchor.href = url;
-          anchor.download = filename;
-          anchor.click();
-          URL.revokeObjectURL(url);
-        } catch {
-          // Non-DOM or restricted download environment: still surface summary
-        }
-        setLastExportSummary(
-          `已导出 ${filename}：${String(bundle.messages.length)} 条消息 · ${String(bundle.bookmarks.length)} 条收藏 · ${String(bundle.bots.length)} 个助理 · ${String(bundle.workspace_tasks.length)} 个任务 · ${String(bundle.ledger_tasks.length)} 条账本记录（配额耗尽/降级时亦永不锁定）`,
-        );
-      } catch (err: unknown) {
-        setGovError(err instanceof Error ? err.message : "导出账户数据失败");
-      } finally {
-        setExportingData(false);
-      }
-    };
-
     const planEntries = entitlementsData
       ? Object.values(entitlementsData.catalog.plans)
       : [];
@@ -1714,61 +1679,7 @@ export function Modals({
             )}
           </div>
 
-          {/* 3. Always-Allowed 1-Click Account JSON Data Export */}
-          <div
-            style={{
-              padding: "10px 12px",
-              borderRadius: 10,
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border-subtle)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                flexWrap: "wrap",
-              }}
-            >
-              <div>
-                <div style={{ fontSize: "13px", fontWeight: 700 }}>
-                  一键导出我的完整账户数据（JSON）
-                </div>
-                <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                  包含我的会话消息、收藏、自建助理、任务与账本记录（不含密码哈希或 API 密钥）
-                </div>
-              </div>
-              <button
-                type="button"
-                className="bc-btn sm primary"
-                data-testid="export-account-data-btn"
-                disabled={exportingData}
-                onClick={() => void handleExportAccountJson()}
-              >
-                <Download size={14} />
-                <span>
-                  {exportingData ? "正在导出..." : "一键导出我的数据"}
-                </span>
-              </button>
-            </div>
-            {lastExportSummary ? (
-              <div
-                data-testid="export-account-data-summary"
-                style={{
-                  fontSize: "12px",
-                  color: "var(--accent-emerald, #10b981)",
-                  lineHeight: 1.45,
-                }}
-              >
-                ✅ {lastExportSummary}
-              </div>
-            ) : null}
-          </div>
+          {me && <AccountExport key={me.actor_id} actorId={me.actor_id} />}
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="bc-btn sm primary" onClick={onClose}>

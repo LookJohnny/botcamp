@@ -2,7 +2,7 @@
 
 产品与工程设计稿 · 2026-12-12 · 基于 [V54 交接手册](./AGENT-HANDOFF-ARCHITECTURE-V54.md) · [打开离线交互原型](./demo/v55-collaboration.html)
 
-[查看 1.7.2 内测指南、已实现功能与验证范围](./V55-IMPLEMENTATION.md)
+[查看 1.7.3 内测指南、已实现功能与验证范围](./V55-IMPLEMENTATION.md)
 
 > BotCamp 要帮用户发现自己没想到的合作方式，让双方的 Agent 在授权范围内一起把事情做完，再让值得延续的关系在合适的时机回来。
 >

@@ -4,11 +4,15 @@
 
 在 BotCamp，你可以让自己的助手先接待来找你的人，在合作机会首页发现互补的搭档，或者把双方各自的助手拉进私密项目群，在授权范围内分工起草、合并复核同一份成果。你随时可以接手对话、核对双方贡献，决定确认哪一版交付。
 
-[下载 macOS 预览版](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.2) · [V55 双账号体验指南](./docs/V55-IMPLEMENTATION.md) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
+[下载 macOS 预览版](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) · [V55 双账号体验指南](./docs/V55-IMPLEMENTATION.md) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
 
-## 1.7.2 升级提示
+## 1.7.3 升级提示
 
-**使用 1.7.0 或 1.7.1 便携版 CLI 的用户，升级前请备份。** 停止运行中的服务，保留旧安装目录的实际内容、数据库、附件和本机备注，再用 [1.7.2 安装器](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/install-cloud-or-cli.sh) 升级。若数据库在安装目录内、备注在目录外，新安装器会记录经核对的数据库迁移。请用原账号和原安装入口验证备注后再清理旧副本。已删除的文件或此前已丢失的路径关联无法自动恢复。[完整备份和恢复指南](./deploy/README.md) · [下载校验值](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/SHA256SUMS.txt)
+导出账户记录后，请核对 JSON 文件能否打开。附件原件、合作项目和本机关系备注需要[另行保存](./deploy/README.md#account-export-and-removal-requests)。本版会提示发起下载时的错误。用 Esc 关闭设置或账号菜单会回到原按钮。便携包解压权限较严格时，Docker 构建也会为容器内运行用户保留读取程序的权限。
+
+**使用 1.7.0 或 1.7.1 便携版 CLI 的用户，升级前请备份。** 停止运行中的服务，保留旧安装目录的实际内容、数据库、附件和本机备注，再用 [1.7.3 安装器](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/install-cloud-or-cli.sh) 升级。若数据库在安装目录内、备注在目录外，新安装器会记录经核对的数据库迁移。请用原账号和原安装入口验证备注后再清理旧副本。已删除的文件或此前已丢失的路径关联无法自动恢复。[完整备份和恢复指南](./deploy/README.md) · [下载校验值](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
+
+共同提案的末尾可以单独写一句「每步不超过180字。」任何一步超限时，本轮停止并提示重新提案。[查看字数规则](./docs/V55-IMPLEMENTATION.md#需要限制每步的字数时)
 
 这一版改善了中文预算识别，能区分「5万5千元」、首付款和注册用户数。窄屏下可移除长文件名的附件，网络中断后会提示重试。内置助手可以合计整张简单整数销量表，或按单一时间要求修改面试邀请。需要筛选门店、先改数据再计算或同时改动多个字段时，请先整理输入或连接合适的模型。
 
@@ -40,7 +44,7 @@ Mac 预览版要求 Apple Silicon 和 macOS 13.5 或更高版本，应用采用�
 
 假如项目介绍里已经写了「6 家付费客户，今年有 4 家合同到期，3 家续约」，助手就可以接着问：「最大客户贡献了多少收入？」投资人看到摘要、匹配理由和原对话，决定是否约见。双方第一次见面，就可以直接谈：「那家没续约的客户为什么离开？」
 
-## 从发现合作机会到双 Agent 共同交付（v1.7.2）
+## 从发现合作机会到双 Agent 共同交付（v1.7.3）
 
 打开软件默认进入「广场 → 合作机会」，直接回答「今天可以一起做什么？」（空库绝不虚构假伙伴）：
 
@@ -61,9 +65,9 @@ BotCamp 来自**努斯科技（Nous）**。我们的愿景是让 AI 更安全。
 
 ## 试试 BotCamp
 
-**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/BotCamp-1.7.2-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.2)
+**在 Apple Silicon Mac 上**，下载 [BotCamp.dmg](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg)，打开后将应用拖入「应用程序」。安装包已包含运行环境。[发行说明与校验文件](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3)
 
-**跨平台服务、共同交付与云端同步。** 部署共享服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携服务端与 Runner 包](https://github.com/LookJohnny/botcamp/releases/download/v1.7.2/BotCamp-1.7.2-portable.tar.gz)）后，支持多账号合作机会发现、双设备独立 Runner 共同交付，以及在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果。
+**跨平台服务、共同交付与云端同步。** 部署共享服务（`deploy/docker-compose.cloud.yml` 或[跨平台便携服务端与 Runner 包](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz)）后，支持多账号合作机会发现、双设备独立 Runner 共同交付，以及在 macOS 桌面端（`⌘⇧K` 或「设置 → 云端同步与服务器」）、Web 浏览器与移动端 PWA 之间双向同步收藏、自定义助手、圈子与任务成果。
 
 第一次打开，可以跳过设置，先逛广场、发消息、收藏一条内容。想看助手怎样交稿，就从首次引导打开示例成果，试着选中一句话，写下你想怎么改。
 
