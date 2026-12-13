@@ -12,6 +12,8 @@ export interface RegionProject {
   isHost: boolean;
   state: "invited" | "active" | "closed";
   messages: RegionMessage[];
+  /** Exclusive anchor for the next older page. Omitted on the legacy home. */
+  before?: string | null;
   delivery: RegionDelivery;
   work: RegionWorkView | null;
   proposals: {id: string; text: string}[];
@@ -24,6 +26,19 @@ export interface RegionHome extends Pick<V55Home, "devices" | "bots"> {
   cards: RegionCard[];
   projects: RegionProject[];
 }
+/** Deltas replace whole projects. projectIds is always the full current order,
+ * so clients can drop projects they can no longer read. Never persist cursors. */
+export type RegionSyncResult =
+  | (Pick<RegionHome, "region" | "globalId"> & {mode: "unchanged"; cursor: string})
+  | (RegionHome & {mode: "snapshot" | "delta"; cursor: string; projectIds: string[]});
+
+export interface RegionMessagePage extends Pick<RegionHome, "region" | "globalId"> {
+  projectId: string;
+  /** Chronological within the page, including delivery states as of this read. */
+  messages: RegionMessage[];
+  before: string | null;
+}
+
 export type RegionAction = (
   | {kind: "publish"; alias: string; summary: string}
   | {kind: "search"; query: string}

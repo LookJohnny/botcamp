@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { RegionHome, RegionCode } from "../packages/contracts/src/region.js";
 import { LocalReverseMcpBridge } from "../apps/runner/src/a2a-mcp-bridge.js";
 import { runCollabCli } from "../services/api/src/cli.js";
@@ -12,10 +12,11 @@ import { BotCampApiGateway } from "../services/api/src/index.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
-async function pair() {
+async function pair(concurrency: number) {
   const dir = mkdtempSync(join(tmpdir(), "bc-regions-"));
   cleanups.push(() => rmSync(dir, {recursive:true, force:true}));
   const secret = randomBytes(32).toString("hex");
@@ -35,7 +36,7 @@ async function pair() {
     const platformDbPath = join(dir,region + ".sqlite");
     function start(peerUrl: string) {
       gateway?.close();
-      gateway = new BotCampApiGateway({regionConfig:{region,peerUrl,secret}, platformDbPath,
+      gateway = new BotCampApiGateway({regionConfig:{region,peerUrl,secret,concurrency}, platformDbPath,
         autoSeedPlatform:false, allowDevImpersonation:false, cleanWorkspaceBootstrap:true});
       handler = gateway.createNodeHttpServer();
     }
@@ -86,8 +87,8 @@ async function pair() {
   return {cn,us};
 }
 
-async function project() {
-  const {cn,us} = await pair();
+async function project(concurrency: number) {
+  const {cn,us} = await pair(concurrency);
   const a = await cn.person();
   const b = await us.person();
   await b.home("publish",{alias:"Alpine",summary:"Design",consentTo:"cn"});
@@ -104,8 +105,8 @@ async function project() {
   return {cn,us,a,b,projectId};
 }
 
-it("fixes the home site, returns only published card fields and rejects a stale invitation",async()=>{
-  const {cn,us} = await pair();
+it.each([1,4])("fixes the home site, returns only published card fields and rejects a stale invitation (concurrency %i)",async concurrency=>{
+  const {cn,us} = await pair(concurrency);
   expect(await (await cn.request("/v1/regions/info")).json()).toEqual({region:"cn"});
   expect((await cn.signup("us")).status).toBe(409);
   const a = await cn.person();
@@ -133,8 +134,10 @@ it("fixes the home site, returns only published card fields and rejects a stale 
   expect((await a.home()).globalId).toBe(a.globalId);
 });
 
-it("replays a disk queue after restart, deduplicates at both ends and fences late writes after close",async()=>{
-  const {cn,us,a,b,projectId} = await project();
+it.each([1,4])("replays a disk queue after restart, deduplicates at both ends and fences late writes after close (concurrency %i)",async concurrency=>{
+  const metricsToken = randomBytes(16).toString("hex");
+  vi.stubEnv("BOTCAMP_METRICS_TOKEN", metricsToken);
+  const {cn,us,a,b,projectId} = await project(concurrency);
   const msg = {projectId,text:"界".repeat(4000),requestId:"same",consentTo:"us"};
   const outsider = await cn.person("outside");
   expect(await outsider.cli("message",msg)).toMatchObject({ok:false,error:{http_status:403}});
@@ -145,6 +148,14 @@ it("replays a disk queue after restart, deduplicates at both ends and fences lat
   await cn.flush();
   expect((await a.home()).projects[0]?.messages[0]?.status).toBe("pending");
   expect((await b.home()).projects[0]?.messages).toHaveLength(0);
+  expect((await cn.request("/metrics",a.token)).status).toBe(401);
+  const metrics = await (await cn.request("/metrics",metricsToken)).text();
+  expect(metrics).toMatch(/^botcamp_region_pending 1$/m);
+  expect(metrics).toMatch(/^botcamp_region_oldest_pending_seconds \d+(?:\.\d+)?$/m);
+  expect(metrics).toMatch(/^botcamp_region_max_attempts [1-9]\d*$/m);
+  for (const value of [a.globalId,b.globalId,projectId,msg.text,metricsToken]) {
+    expect(metrics).not.toContain(value);
+  }
   expect(await a.cli("message",{...msg,text:"changed"})).toMatchObject({ok:false,error:{http_status:409}});
   cn.start(us.url);
   us.disconnect(false);
@@ -157,6 +168,10 @@ it("replays a disk queue after restart, deduplicates at both ends and fences lat
   if (!peer) throw Error("Missing project");
   expect(peer.messages).toHaveLength(1);
   expect(peer.messages[0]).toMatchObject({from:"peer",text:msg.text});
+  const cleared = await (await cn.request("/metrics",metricsToken)).text();
+  expect(cleared).toMatch(/^botcamp_region_pending 0$/m);
+  expect(cleared).toMatch(/^botcamp_region_max_attempts 0$/m);
+  expect(cleared).toMatch(/^botcamp_region_oldest_pending_seconds 0$/m);
   us.disconnect(true);
   await a.home("message",{...msg,text:"late",requestId:"late"});
   await b.home("close",{projectId});
@@ -168,8 +183,8 @@ it("replays a disk queue after restart, deduplicates at both ends and fences lat
   expect(await a.cli("message",{...msg,requestId:"again"})).toMatchObject({ok:false,error:{http_status:403}});
 },15000);
 
-it("restricts MCP to delegated status, preapproved search and local suggestions through logout",async()=>{
-  const {cn,a,b,projectId} = await project();
+it.each([1,4])("restricts MCP to delegated status, preapproved search and local suggestions through logout (concurrency %i)",async concurrency=>{
+  const {cn,a,b,projectId} = await project(concurrency);
   const projectIds = [projectId];
   const bridge = new LocalReverseMcpBridge({apiUrl:cn.url,collaboration:{
     sessionToken:a.token,projectIds:[],regional:{projectIds,allowSuggest:true,search:{query:"alpine",consentTo:"us"}},
@@ -205,3 +220,68 @@ it("restricts MCP to delegated status, preapproved search and local suggestions 
   expect(await a.cli()).toMatchObject({ok:false,error:{http_status:401}});
   expect((await a.http()).status).toBe(401);
 });
+
+it("uses actor-bound sync and history across HTTP and CLI, with owner-only consent and receipt updates", async () => {
+  const {cn,us,a,b,projectId} = await project(4);
+  const outsider = await cn.person("other_owner");
+  await a.home("invite",{peerId:b.globalId,title:"second",requestId:"second",consentTo:"us"});
+  await cn.flush();
+  const path = "/v1/platform/region/sync";
+  const history = "/v1/platform/region/messages?projectId=" + encodeURIComponent(projectId);
+  const get = async (cursor = "", action?: object) => {
+    const response = await cn.request(path + (cursor ? "?cursor=" + cursor : ""), a.token, action);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    return await response.json() as RegionHome & {cursor:string;mode:string;projectIds:string[]};
+  };
+  const snapshot = await get();
+  expect(snapshot.mode).toBe("snapshot");
+  expect(snapshot.projects).toHaveLength(2);
+  expect(snapshot.cursor).toMatch(/^[a-f0-9]{64}$/);
+  expect(await a.cli("sync")).toEqual({ok:true,data:snapshot});
+  const unchanged = {mode:"unchanged",region:"cn",globalId:a.globalId,cursor:snapshot.cursor};
+  expect(await get(snapshot.cursor)).toEqual(unchanged);
+  expect(await a.cli("sync",{cursor:snapshot.cursor})).toEqual({ok:true,data:unchanged});
+  expect(await outsider.cli("sync",{cursor:snapshot.cursor})).toMatchObject({
+    ok:true,data:{mode:"snapshot",globalId:outsider.globalId,projectIds:[],projects:[]},
+  });
+  const msg = {kind:"message",projectId,text:"owner message",requestId:"m"};
+  expect((await cn.request(path,a.token,msg)).status).toBe(403);
+  expect((await cn.request(path,outsider.token,{...msg,consentTo:"us"})).status).toBe(403);
+  expect((await cn.request(path+"?cursor=bad",a.token,{...msg,consentTo:"us"})).status).toBe(400);
+  expect(await get(snapshot.cursor)).toEqual(unchanged);
+  const sent = await get(snapshot.cursor,{...msg,consentTo:"us"});
+  expect(sent.mode).toBe("delta");
+  expect(sent.projectIds).toHaveLength(2);
+  expect(sent.projects).toMatchObject([{id:projectId,messages:[{text:msg.text,status:"pending"}],before:null}]);
+  await cn.flush();
+  const ack = await get(sent.cursor);
+  expect(ack.projects).toMatchObject([{id:projectId,messages:[{text:msg.text,status:"delivered"}]}]);
+  const page = await (await cn.request(history,a.token)).json();
+  expect(page).toEqual({region:"cn",globalId:a.globalId,projectId,messages:ack.projects[0]?.messages,before:null});
+  expect(await a.cli("messages",{projectId,limit:1})).toEqual({ok:true,data:page});
+  expect((await cn.request(history,outsider.token)).status).toBe(403);
+  expect(await outsider.cli("messages",{projectId})).toMatchObject({ok:false,error:{http_status:403}});
+  for (const param of ["limit=0","limit=101","limit=1.5","before=unknown"]) {
+    expect((await cn.request(history+"&"+param,a.token)).status).toBe(400);
+  }
+  const suggested = await get(ack.cursor,{kind:"suggest",projectId,text:"private"});
+  expect(suggested.projects).toMatchObject([{id:projectId,proposals:[{text:"private"}]}]);
+  const proposalId = suggested.projects[0]?.proposals[0]?.id;
+  const dismissed = await get(suggested.cursor,{kind:"dismiss",projectId,proposalId});
+  expect(dismissed.projects).toMatchObject([{id:projectId,proposals:[]}]);
+  const card = await get(dismissed.cursor,{kind:"publish",consentTo:"us",alias:"Example",summary:""});
+  expect(card).toMatchObject({mode:"delta",projects:[],profile:{alias:"Example"}});
+  expect(await get(card.cursor,{kind:"search",query:"alpine",consentTo:"us"}))
+    .toMatchObject({mode:"delta",projects:[],cards:[{alias:"Alpine"}]});
+  cn.start(us.url);
+  const reset = await get(card.cursor);
+  expect(reset.mode).toBe("snapshot");
+  expect(reset.projects).toHaveLength(2);
+  expect(reset.cards).toEqual([]);
+  cn.revoke(a.token);
+  expect((await cn.request(path+"?cursor="+reset.cursor,a.token)).status).toBe(401);
+  expect((await cn.request(history,a.token)).status).toBe(401);
+  expect(await a.cli("sync",{cursor:reset.cursor})).toMatchObject({ok:false,error:{http_status:401}});
+  expect(await a.cli("messages",{projectId})).toMatchObject({ok:false,error:{http_status:401}});
+},15000);

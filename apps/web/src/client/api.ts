@@ -1,4 +1,4 @@
-import type { RegionAction, RegionHome, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
+import type { RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
   A2AAgentCard,
   A2ACallerChargeAuthView,
@@ -399,6 +399,16 @@ export const regionApi = {
   },
   act(action: RegionAction): Promise<RegionHome> {
     return apiRequest("/v1/platform/region", { method: "POST", body: action });
+  },
+  sync(cursor?: string, action?: RegionAction): Promise<RegionSyncResult> {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    return apiRequest(`/v1/platform/region/sync${query}`, action ? { method: "POST", body: action } : undefined);
+  },
+  messages(projectId: string, before?: string, limit?: number): Promise<RegionMessagePage> {
+    const query = new URLSearchParams({projectId});
+    if (before) query.set("before", before);
+    if (limit !== undefined) query.set("limit", String(limit));
+    return apiRequest(`/v1/platform/region/messages?${query}`);
   },
 };
 

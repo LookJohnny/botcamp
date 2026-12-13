@@ -209,6 +209,10 @@ describe("regional configuration", () => {
     writeFileSync(path, cn.secret + "\n", { mode: 0o600 });
     const env = { BOTCAMP_REGION: "cn", BOTCAMP_RELAY_SECRET_FILE: path, BOTCAMP_PEER_URL: cn.peerUrl };
     expect(relayConfigFromEnv(env)).toEqual(cn);
+    expect(relayConfigFromEnv({ ...env, BOTCAMP_RELAY_CONCURRENCY: "4" })).toEqual({ ...cn, concurrency: 4 });
+    for (const value of ["", "-1", "0", "2.5", "17", "four"]) {
+      expect(() => relayConfigFromEnv({ ...env, BOTCAMP_RELAY_CONCURRENCY: value })).toThrow(/CONCURRENCY/);
+    }
     const db = open();
     for (const peerUrl of ["http://other.invalid", "https://us.invalid/route", "https://us.invalid/?a=1", ""]) {
       expect(() => assertRegionLock(db, { ...cn, peerUrl })).toThrow();

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RegionAction, RegionCode, RegionHome } from "@botcamp/contracts";
 import { ApiHttpError, getStoredApiBaseUrl, getStoredSessionToken, regionApi } from "../api.js";
+import { readRegionFeed, regionPollDelay, RegionSessionChanged, watchRegionChanges, type RegionFeed } from "./region-sync.js";
 
 export const regionLabel = { cn: "中国大陆", us: "美国" } as const;
 
@@ -51,10 +52,6 @@ export function rememberAttempt(action: RegionAction, attempts: Map<string, stri
   else attempts.set(key, requestId);
 }
 
-function changedSession() {
-  return new Error("账号或归属区已变化，请重新进入跨区协作。");
-}
-
 /** A background read may never overwrite a newer command or switch its recipient. */
 export function useRegionHome(region: RegionCode, active: boolean, refresh: number) {
   const [home, setHome] = useState<RegionHome | null>(null);
@@ -67,22 +64,21 @@ export function useRegionHome(region: RegionCode, active: boolean, refresh: numb
     const server = getStoredApiBaseUrl();
     return () => token === getStoredSessionToken() && server === getStoredApiBaseUrl();
   });
-  const owner = useRef("");
-  const accept = useCallback((data: RegionHome) => {
-    if (!session() || data.region !== region || !data.globalId ||
-      (owner.current && owner.current !== data.globalId)) {
-      setHome(null);
-      setWarning(changedSession().message);
-      throw changedSession();
-    }
-    owner.current = data.globalId;
-    setHome(data);
+  const feed = useRef<RegionFeed | undefined>(undefined);
+  const reschedule = useRef<(() => void) | undefined>(undefined);
+  const accept = useCallback((data: RegionFeed) => {
+    const home = data.home.cards.length ? {...data.home, cards: []} : data.home;
+    feed.current = {...data, home};
+    setHome(home);
     setWarning("");
-  }, [region, session]);
+  }, []);
   const revoke = useCallback((error: unknown) => {
-    if (!session() || (error instanceof ApiHttpError && error.status === 401)) {
+    if (!session() || error instanceof RegionSessionChanged ||
+        (error instanceof ApiHttpError && (error.status === 401 || error.status === 403))) {
+      ++sequence.current;
+      feed.current = undefined;
       setHome(null);
-      setWarning("当前登录已失效，请重新登录。");
+      setWarning(error instanceof Error && session() ? error.message : "当前登录已失效，请重新登录。");
       return true;
     }
     return false;
@@ -91,53 +87,107 @@ export function useRegionHome(region: RegionCode, active: boolean, refresh: numb
   useEffect(() => {
     if (!active) return;
     let loading = false;
+    let disposed = false;
+    let pending = false;
+    let idle = 0;
+    let timer: number | undefined;
+    const schedule = (failed = false) => {
+      window.clearTimeout(timer);
+      if (!disposed && !document.hidden) {
+        const urgent = pending && !loading && !sending.current;
+        timer = window.setTimeout(read, urgent ? 0 : regionPollDelay(idle, failed ? undefined : feed.current?.home));
+      }
+    };
     const read = async () => {
-      if (sending.current || loading || document.hidden) return;
+      if (disposed || loading || document.hidden) return;
+      if (sending.current) return schedule();
+      pending = false;
       const seq = ++sequence.current;
       loading = true;
+      let failed = false;
       try {
-        if (!session()) throw changedSession();
-        const data = await regionApi.home();
-        if (sequence.current === seq) accept(data);
+        const next = await readRegionFeed(region, session, feed.current);
+        if (sequence.current === seq) {
+          idle = next.home === feed.current?.home || next.cursor === null ? idle + 1 : 0;
+          accept(next);
+        }
       } catch (error) {
-        if (sequence.current === seq && !revoke(error)) {
-          if (error instanceof ApiHttpError && error.status === 403) setHome(null);
-          setWarning(error instanceof Error ? error.message : "无法读取跨区项目。");
+        if (sequence.current === seq) {
+          failed = true;
+          idle++;
+          if (!revoke(error)) setWarning(error instanceof Error ? error.message : "无法读取跨区项目。");
         }
       } finally {
         loading = false;
+        schedule(failed);
       }
     };
-    void read();
-    const timer = window.setInterval(read, 4000);
-    window.addEventListener("online", read);
-    window.addEventListener("focus", read);
-    document.addEventListener("visibilitychange", read);
+    const wake = () => {
+      idle = 0;
+      window.clearTimeout(timer);
+      // Coalesce notifications received while a request is in flight into
+      // one follow-up GET, including notifications during an owner command.
+      if (loading || sending.current) {
+        pending = true;
+        return;
+      }
+      void read();
+    };
+    reschedule.current = () => {
+      idle = 0;
+      schedule();
+    };
+    const stopWatching = watchRegionChanges(wake);
+    wake();
+    window.addEventListener("online", wake);
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", wake);
     return () => {
       ++sequence.current;
-      window.clearInterval(timer);
-      window.removeEventListener("online", read);
-      window.removeEventListener("focus", read);
-      document.removeEventListener("visibilitychange", read);
+      disposed = true;
+      stopWatching();
+      reschedule.current = undefined;
+      window.clearTimeout(timer);
+      window.removeEventListener("online", wake);
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", wake);
     };
-  }, [active, refresh, accept, revoke, session]);
+  }, [active, refresh, region, accept, revoke, session]);
 
   const submit = async (action: RegionAction) => {
-    if (sending.current || !active || !home) return;
+    const previous = feed.current;
+    if (sending.current || !active || !previous || previous.home !== home) return;
     sending.current = true;
     ++sequence.current;
     setBusy(true);
     try {
-      if (!session()) throw changedSession();
-      const data = await regionApi.act(action);
-      accept(data);
-      return data;
+      const next = await readRegionFeed(region, session, previous, action);
+      if (feed.current !== previous) return;
+      accept(next);
+      return next.home;
     } catch (error) {
       if (!revoke(error)) throw error;
     } finally {
       sending.current = false;
       setBusy(false);
+      reschedule.current?.();
     }
   };
-  return { home, warning, busy, submit };
+  const loadHistory = async (projectId: string, before: string) => {
+    try {
+      if (!active || !session() || !home || !feed.current?.home.projects.some(p => p.id === projectId)) {
+        throw new RegionSessionChanged();
+      }
+      const page = await regionApi.messages(projectId, before);
+      if (!session() || page.region !== region || page.globalId !== home.globalId ||
+          page.projectId !== projectId || feed.current?.home.globalId !== home.globalId) {
+        throw new RegionSessionChanged();
+      }
+      return page;
+    } catch (error) {
+      revoke(error);
+      throw error;
+    }
+  };
+  return { home: session() ? home : null, warning, busy, submit, loadHistory };
 }

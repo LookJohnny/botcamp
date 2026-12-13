@@ -36,3 +36,14 @@ tmp/
 
 # Local runtime persistent SQLite data
 .botcamp-data/
+
+# Local infrastructure state, deployment inputs and releases
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfvars.json
+*.tfplan
+*.tfbackend
+deploy/aws/*.tar*
+deploy/aws/*.env
+deploy/aws/__pycache__/

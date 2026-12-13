@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   API_ERROR_CODES, BotCampApiError,
-  type RegionCard, type RegionCode, type RegionHome, type RegionProject,
+  type RegionCard, type RegionCode, type RegionHome, type RegionMessagePage, type RegionProject, type RegionSyncResult,
 } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
 import { RegionRelay, type RelayConfig } from "./region-relay.js";
+import { RegionRevisions } from "./region-sync.js";
 import { RegionWork, type WorkContext } from "./region-work.js";
 
 type Input = Record<string, unknown>;
@@ -46,10 +47,13 @@ export class RegionService {
   private readonly store: PlatformStore;
   private readonly db: DatabaseSync;
   private readonly work: RegionWork;
+  private readonly revisions: RegionRevisions;
   private timer?: ReturnType<typeof setInterval>;
-  constructor(store: PlatformStore, config: RelayConfig) {
+  private readonly notifyOwner: ((actorId: string) => void) | undefined;
+  constructor(store: PlatformStore, config: RelayConfig, notifyOwner?: (actorId: string) => void) {
     if (store.deploymentMode !== "saas") throw new Error("Regional exchange is disabled in private mode.");
     this.store = store;
+    this.notifyOwner = notifyOwner;
     this.db = store.getDatabaseHandle();
     this.relay = new RegionRelay(this.db, config, body => this.receive(body));
     this.db.exec(`
@@ -92,6 +96,7 @@ export class RegionService {
       if (event.kind === "stop") this.cancelOutstanding(id, Number(event.round));
       this.send(room, "work", {event});
     });
+    this.revisions = new RegionRevisions(this.db);
   }
 
   start() {
@@ -111,7 +116,9 @@ export class RegionService {
   }
 
   async pump() {
+    if (this.store.isBackupInProgress()) return;
     this.store.runAtomicTransaction(() => this.work.tick());
+    if (this.notifyOwner) this.revisions.notifyOwners(this.notifyOwner);
     await this.relay.flush();
   }
 
@@ -122,6 +129,7 @@ export class RegionService {
   identity(actor: string) {
     const existing = this.db.prepare("SELECT gid FROM region_accounts WHERE actor=?").get(actor);
     if (!existing) {
+      if (this.store.isBackupInProgress()) conflict();
       this.db.prepare(`INSERT OR IGNORE INTO region_accounts(actor,gid)
         SELECT actor_id,? FROM platform_actors WHERE actor_id=? AND kind='human'`)
         .run(this.relay.region + ":" + randomUUID(), actor);
@@ -290,7 +298,7 @@ export class RegionService {
     } else invalid();
   }
 
-  async request(owner: string, input?: unknown): Promise<RegionHome> {
+  private async dispatch(owner: string, input?: unknown): Promise<RegionCard[]> {
     let cards: RegionCard[] = [];
     if (input !== undefined) {
       if (!object(input)) invalid();
@@ -306,30 +314,79 @@ export class RegionService {
         });
       }
     }
-    return this.store.runAtomicTransaction(() => {
-      const {globalId} = this.identity(owner);
-      const row = this.db.prepare("SELECT alias,summary FROM region_accounts WHERE actor=?").get(owner);
-      const rooms = this.db.prepare("SELECT * FROM region_projects WHERE owner=? ORDER BY updated DESC,id").all(owner);
-      return {
-        globalId, region:this.relay.region, peerRegion:this.relay.peer, cards,
-        profile: row?.alias ? {globalId,alias:String(row.alias),summary:String(row.summary)} : null,
-        devices:this.store.v55Execution.listDevices(owner), bots:this.store.v55Execution.listBots(owner),
-        projects:rooms.map(r => this.view(r as unknown as Room)),
-      };
-    });
+    return cards;
   }
 
-  private view(r: Room): RegionProject {
-    const work = r.state === "closed" ? null : this.work.view(context(r));
-    const messages = this.db.prepare(`SELECT * FROM region_messages WHERE project=?
-      ORDER BY sent DESC,rowid DESC LIMIT 200`).all(r.id).reverse();
+  private metadata(owner: string) {
+    const row = this.db.prepare("SELECT gid,alias,summary FROM region_accounts WHERE actor=?").get(owner);
+    if (!row) deny();
+    const globalId = String(row.gid);
+    return {
+      globalId, region:this.relay.region, peerRegion:this.relay.peer,
+      profile: row.alias ? {globalId,alias:String(row.alias),summary:String(row.summary)} : null,
+      devices:this.store.v55Execution.listDevices(owner), bots:this.store.v55Execution.listBots(owner),
+    };
+  }
+
+  async request(owner: string, input?: unknown): Promise<RegionHome> {
+    const cards = await this.dispatch(owner, input);
+    const home = () => {
+      this.identity(owner);
+      const rooms = this.db.prepare("SELECT * FROM region_projects WHERE owner=? ORDER BY updated DESC,id").all(owner);
+      return {
+        ...this.metadata(owner), cards,
+        projects:rooms.map(r => this.view(r as unknown as Room)),
+      };
+    };
+    // Legacy reads ordinarily advance work. In backup mode they only render
+    // committed state and must not acquire a BEGIN IMMEDIATE writer lock.
+    return this.store.isBackupInProgress() ? home() : this.store.runAtomicTransaction(home);
+  }
+
+  async sync(owner: string, cursor?: string, input?: unknown): Promise<RegionSyncResult> {
+    if (cursor !== undefined && !/^[a-f0-9]{64}$/.test(cursor)) invalid();
+    const cards = input === undefined ? undefined : await this.dispatch(owner, input);
+    return this.revisions.read(owner, this.metadata(owner), cursor, cards, id => this.view(this.room(id), true));
+  }
+
+  messages(owner: string, projectId: string, before?: string, limit = 50): RegionMessagePage {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) invalid();
+    const room = this.room(projectId);
+    const account = this.db.prepare("SELECT gid FROM region_accounts WHERE actor=?").get(owner);
+    if (room.owner !== owner || room.local !== account?.gid) deny();
+    return {region:this.relay.region, globalId:room.local, projectId:room.id, ...this.page(room.id, limit, before)};
+  }
+
+  private page(id: string, limit: number, before?: string): Pick<RegionMessagePage, "messages" | "before"> {
+    const anchor = before === undefined ? null : this.db.prepare(
+      "SELECT sent,rowid AS position FROM region_messages WHERE project=? AND id=?",
+    ).get(id,field(before,64));
+    if (before !== undefined && !anchor) invalid();
+    // Timestamps can tie. Use the existing local order, and expose only the
+    // oldest visible message ID so an anchor cannot be moved across projects.
+    const rows = this.db.prepare(`SELECT m.id,m.outbound,m.body,m.sent,o.state
+      FROM region_messages m LEFT JOIN region_outbox o ON o.id=m.outbound
+      WHERE m.project=? ${anchor ? "AND (m.sent,m.rowid)<(?,?)" : ""}
+      ORDER BY m.sent DESC,m.rowid DESC LIMIT ?`)
+      .all(id,...(anchor ? [String(anchor.sent),Number(anchor.position)] : []),limit+1);
+    const more = rows.length > limit;
+    if (more) rows.pop();
+    return {
+      before: more ? String(rows.at(-1)?.id) : null,
+      messages:rows.reverse().map(m => ({
+        id:String(m.id),from:m.outbound ? "me" : "peer",text:String(m.body),at:String(m.sent),
+        status:!m.outbound || m.state === "delivered" ? "delivered" : m.state === "pending" ? "pending" : "rejected",
+      })),
+    };
+  }
+
+  private view(r: Room, incremental = false): RegionProject {
+    const work = r.state === "closed" ? null : this.work.view(context(r), !incremental && !this.store.isBackupInProgress());
+    const {messages, before} = this.page(r.id, incremental ? 50 : 200);
     return {
       id:r.id, title:r.title, isHost:!!r.host, peerId:r.peer, state:r.state, work,
       delivery:r.last_event ? this.relay.status(r.last_event) : "delivered",
-      messages:messages.map(m => ({
-        id:String(m.id),from:m.outbound ? "me" : "peer",text:String(m.body),at:String(m.sent),
-        status:m.outbound ? this.relay.status(String(m.outbound)) : "delivered",
-      })),
+      messages, ...(incremental ? {before} : {}),
       proposals:this.db.prepare("SELECT id,body FROM region_suggestions WHERE project=? ORDER BY rowid").all(r.id)
         .map(s => ({id:String(s.id),text:String(s.body)})),
     };

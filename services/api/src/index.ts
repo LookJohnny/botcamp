@@ -2046,7 +2046,15 @@ export class BotCampApiGateway {
         },
       });
     if (options?.platformStore) assertRegionLock(this.platformStore.getDatabaseHandle(), regionConfig);
-    this.regions = regionConfig ? new RegionService(this.platformStore, regionConfig) : undefined;
+    this.regions = regionConfig
+      ? new RegionService(this.platformStore, regionConfig, (actorId) => {
+          this.platformEvents.publish({
+            type: "region.updated",
+            targetActorIds: [actorId],
+            payload: {},
+          });
+        })
+      : undefined;
     this.platformEvents.configureAccessChecks({
       isBlockedBetween: (actorA, actorB) =>
         this.platformStore.isBlockedEitherDirection(actorA, actorB),
@@ -3277,6 +3285,21 @@ export class BotCampApiGateway {
     lines.push(
       `botcamp_sse_dropped_slow_total ${String(this.platformEvents.getDroppedSlowCount())}`,
     );
+
+    if (this.regions) {
+      const { pending, oldestAgeMs, maxAttempts } = this.regions.relay.backlog();
+      // Aggregate only. Never expose peer, project, identity or message contents.
+      lines.push(
+        "# TYPE botcamp_region_pending gauge",
+        `botcamp_region_pending ${pending}`,
+        "# TYPE botcamp_region_max_attempts gauge",
+        `botcamp_region_max_attempts ${maxAttempts}`,
+      );
+      if (oldestAgeMs !== null) {
+        lines.push("# TYPE botcamp_region_oldest_pending_seconds gauge",
+          `botcamp_region_oldest_pending_seconds ${oldestAgeMs / 1000}`);
+      }
+    }
 
     let dbBytes = 0;
     let walBytes = 0;
@@ -4600,6 +4623,21 @@ export class BotCampApiGateway {
             // Isolate A2A DAG offline wakeup from Runner heartbeat response
           }
         }
+        // Reuse the owner-scoped event snapshot. Only hint for this device, and
+        // never expose job details or mint a grant before an authenticated claim.
+        const activeJobs = isDevBootstrapDevice
+          ? Object.freeze([])
+          : this.platformStore.listActiveRunnerBotJobs(ownerKey);
+        const jobAvailable = !effectivePaused &&
+          claims.allowed_control_ops.includes("claim_dispatch_envelope") &&
+          activeJobs.some((job) =>
+            job.status === "queued" &&
+            (job.target_device_id == null || job.target_device_id === claims.device_id) &&
+            (job.job_kind !== "v55_text" || (
+              payload["v55_text_only"] === true && ownerKey === claims.owner_principal_id &&
+              job.target_device_id === claims.device_id
+            )),
+          );
         this.platformEvents.publish({
           type: "runner.status.updated",
           actorHandle: null,
@@ -4613,9 +4651,7 @@ export class BotCampApiGateway {
             active_workspace_roots: isDevBootstrapDevice
               ? Object.freeze([])
               : activeWorkspaceRoots,
-            active_jobs: isDevBootstrapDevice
-              ? Object.freeze([])
-              : this.platformStore.listActiveRunnerBotJobs(ownerKey),
+            active_jobs: activeJobs,
             runtime_inspections: runtimeInspections,
             last_heartbeat_at: nowIso,
           }),
@@ -4628,6 +4664,7 @@ export class BotCampApiGateway {
             device_id: claims.device_id,
             server_time: nowIso,
             paused: effectivePaused,
+            job_available: jobAvailable,
             renewed_job_leases: renewedLeaseCount,
             control_directives: controlDirectives,
             stop_requested_job_ids: this.platformStore.listStopRequestedJobIds(
@@ -4782,19 +4819,13 @@ export class BotCampApiGateway {
             }),
           };
         }
-        const expiredBeforeClaim = this.platformStore.sweepExpiredRunnerJobLeases();
-        if (expiredBeforeClaim.length > 0) {
-          this.publishReconciledRunnerJobs(
-            expiredBeforeClaim,
-            "verification_required",
-          );
-        }
         const claimed = this.platformStore.claimNextRunnerBotJob(
           claims.device_id,
           claims.owner_principal_id,
           isClaimBootstrapDevice,
           !!req.body && typeof req.body === "object" &&
             (req.body as Record<string, unknown>)["v55_text_only"] === true,
+          (expired) => this.publishReconciledRunnerJobs(expired, "verification_required"),
         );
         if (claimed.job?.job_kind === "memory_pulse") {
           try {

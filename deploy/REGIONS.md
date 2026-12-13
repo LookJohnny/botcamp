@@ -2,6 +2,8 @@
 
 This is an opt-in pilot for one CN host and one US host. Each runs its own SaaS gateway, worker and Caddy instance. Use one writer per region. The standalone templates leave exchange disabled. Private deployments and upstream cloud synchronization are incompatible with regional exchange.
 
+On AWS, follow the [regional implementation plan](aws/README.md) for the restricted ingress, encrypted host mounts, offline release and backup configuration. The commands below use the standalone regional Compose file.
+
 ## Before enabling access
 
 1. Provision a separate host, encrypted Docker storage, backup destination and log retention policy **in each region**. Include host logs, snapshots, temporary files and monitoring in the location review. Disable cross-region replication and external log shipping. Keep the source tree free of real data and operational keys.
@@ -17,6 +19,7 @@ In a clean checkout or extracted portable archive, set the following on each hos
 | `BOTCAMP_REGION` | `cn` | `us` |
 | `BOTCAMP_DOMAIN` | `cn.example.com` | `us.example.com` |
 | `BOTCAMP_PEER_URL` | `https://us.example.com` | `https://cn.example.com` |
+| `BOTCAMP_RELAY_CONCURRENCY` | `1` by default | `1` by default |
 | `BOTCAMP_RELAY_SECRET_FILE` | `/etc/botcamp/pair.key` | `/etc/botcamp/pair.key` |
 | `BOTCAMP_REGION_BACKUP_ROOT` | `/srv/backup/botcamp` | `/srv/backup/botcamp` |
 | `CADDY_EMAIL` | `cn-ops@example.com` | `us-ops@example.com` |
@@ -34,6 +37,15 @@ curl -fsS "https://$BOTCAMP_DOMAIN/v1/regions/info"
 
 Check that the last result gives the intended home region. The first regional startup binds the SQLite database to the local region and the peer origin. Later startups refuse missing regional configuration or a different region or origin. A region label cannot verify physical location. Retain independent evidence of the host, volume and backup locations.
 
+## Parallel delivery and upgrades
+
+The default value 1 retains v1 and a single queue per direction. For a **new pair**, use 4 on both sides for v2. Values 2 through 16 cap concurrent requests per sender. Events for the same project stay ordered in each direction. Independent projects can complete out of sequence. Events without a project share one queue. Search remains synchronous. The CLI holds a sibling SQLite lock (`.region-writer`) while serving a regional file database. A second gateway on the same lock exits. Never delete that file or run an independent clone against the live peer.
+
+1. For an existing pair, deploy the new binaries with concurrency 1 first. Stop accepting user and Runner writes at both sites. Keep the exchange route open until both queues have zero rows with `done=0`, including cancelled events. Quiesce any scheduled work as well.
+2. Back up both sites and run [offline receipt reconciliation](aws/backup.md) before the cutover. Keep the two verified backups and summaries. Stop both API writers and isolate each site from the other.
+3. Start both with concurrency 4. Check identity and make a fresh pair of offline checkpoints. Verify them against the original summaries while writes are still paused. Reconnect for a synthetic two-way test before admitting users.
+4. A v2 database retains its original sequences and a versioned peer binding. Older binaries and concurrency 1 refuse this binding. Mixed versions reject each other's signed frames. Do not change the lock manually. If a downgrade is necessary, stop both sites, reconcile any intervening writes and restore the matching **pre-upgrade pair** in isolation. Never discard acknowledged writes to force a downgrade.
+
 ## Confirm the user experience
 
 - Register one synthetic user on each home gateway. Verify that the identifiers begin with the correct `cn:` or `us:` prefix. Log in through the original home site on every device. Keep the two hosts addressable separately.
@@ -45,7 +57,7 @@ Check that the last result gives the intended home region. The first regional st
 
 The local volume `botcamp-<region>-platform` holds `platform.sqlite` and its sibling `platform.sqlite.blobs/`. The transport keeps ordered pending events and deduplication receipts in SQLite. It clears a queued payload once delivery or rejection is confirmed. The relay emits no request or response bodies. Docker's local log driver rotates each service's logs. Restrict access to logs and avoid logging headers, message bodies or transfer payloads at the proxy.
 
-To check a backlog, run this read-only query in the same shell. Investigate rising pending counts, certificate failures, time skew over two minutes, key mismatches and unavailable peers. The first unconfirmed event blocks later events in that direction. Do not skip or renumber events.
+To check a backlog, run this read-only query in the same shell. Investigate rising pending counts, certificate failures, time skew over two minutes, key mismatches and unavailable peers. The first unconfirmed event blocks its queue. With v2, compare all receipts including the project ordering key. A maximum sequence alone cannot detect gaps. Do not skip or renumber events.
 
 ```bash
 "${stack[@]}" exec -T api node -e '

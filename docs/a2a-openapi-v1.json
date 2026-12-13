@@ -380,6 +380,58 @@
           "deliveredAt": { "type": ["string", "null"], "format": "date-time" }
         }
       },
+      "RegionMessage": {
+        "type": "object",
+        "required": ["id", "from", "text", "at", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "from": { "enum": ["me", "peer"] },
+          "text": { "type": "string" },
+          "at": { "type": "string", "format": "date-time" },
+          "status": { "enum": ["pending", "delivered", "rejected"] }
+        }
+      },
+      "RegionMessagePage": {
+        "type": "object",
+        "description": "Messages in chronological order. Pass before as the next exclusive anchor in this project. Null ends the history.",
+        "required": ["region", "globalId", "projectId", "messages", "before"],
+        "properties": {
+          "region": { "enum": ["cn", "us"] },
+          "globalId": { "type": "string" },
+          "projectId": { "type": "string" },
+          "messages": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/RegionMessage" } },
+          "before": { "type": ["string", "null"] }
+        }
+      },
+      "RegionCursor": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+      "RegionSyncResult": {
+        "type": "object",
+        "required": ["mode", "cursor", "region", "globalId"],
+        "properties": {
+          "cursor": { "$ref": "#/components/schemas/RegionCursor" },
+          "region": { "enum": ["cn", "us"] },
+          "globalId": { "type": "string" }
+        },
+        "oneOf": [
+          { "properties": { "mode": { "const": "unchanged" } }, "maxProperties": 4 },
+          {
+            "description": "Replace all projects on snapshot. On delta replace returned projects, then retain and order by projectIds. Keep the cursor only with this account's current view.",
+            "allOf": [{ "$ref": "#/components/schemas/RegionHome" }],
+            "required": ["projectIds"],
+            "properties": {
+              "mode": { "enum": ["snapshot", "delta"] },
+              "projectIds": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+              "projects": { "type": "array", "items": {
+                "type": "object", "required": ["before"],
+                "properties": {
+                  "messages": { "type": "array", "maxItems": 50, "items": { "$ref": "#/components/schemas/RegionMessage" } },
+                  "before": { "type": ["string", "null"] }
+                }
+              } }
+            }
+          }
+        ]
+      },
       "RegionHome": {
         "type": "object",
         "required": ["globalId", "region", "peerRegion", "profile", "cards", "projects", "devices", "bots"],
@@ -2188,6 +2240,61 @@
           "409": { "description": "Stale version, state or reused request ID with different parameters" },
           "429": { "description": "Review outstanding local suggestions first" },
           "503": { "description": "Peer unavailable for search" }
+        }
+      }
+    },
+    "/v1/platform/region/sync": {
+      "parameters": [
+        { "name": "cursor", "in": "query", "schema": { "$ref": "#/components/schemas/RegionCursor" } }
+      ],
+      "get": {
+        "tags": ["Collaboration"],
+        "operationId": "getRegionSync",
+        "summary": "Read the signed-in human owner's snapshot or changed projects. A region.updated event is a hint to read again.",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Private regional update", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegionSyncResult" } } } },
+          "400": { "$ref": "#/components/responses/CollaborationInvalid" },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" },
+          "404": { "description": "Regional exchange disabled" }
+        }
+      },
+      "post": {
+        "tags": ["Collaboration"],
+        "operationId": "actAndSyncRegion",
+        "summary": "Apply one human owner's RegionAction with the same consent and request ID rules as actOnRegion.",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegionAction" } } } },
+        "responses": {
+          "200": { "description": "Regional update. Only search populates cards.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegionSyncResult" } } } },
+          "400": { "$ref": "#/components/responses/CollaborationInvalid" },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" },
+          "404": { "description": "Regional exchange disabled" },
+          "409": { "description": "State or request ID conflict" },
+          "429": { "description": "Review outstanding suggestions first" },
+          "503": { "description": "Peer unavailable for search" }
+        }
+      }
+    },
+    "/v1/platform/region/messages": {
+      "get": {
+        "tags": ["Collaboration"],
+        "operationId": "getRegionMessages",
+        "summary": "Read one page of the signed-in human owner's project messages.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "projectId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "before", "in": "query", "description": "Exclusive message ID from this project.", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } }
+        ],
+        "responses": {
+          "200": { "description": "Private page", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegionMessagePage" } } } },
+          "400": { "$ref": "#/components/responses/CollaborationInvalid" },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" },
+          "404": { "description": "Regional exchange disabled" }
         }
       }
     },

@@ -14,6 +14,7 @@ export type PlatformEventType =
   | "social.comment.created"
   | "workspace.task.updated"
   | "runner.status.updated"
+  | "region.updated"
   | "profile.updated"
   | "screening.session.updated"
   | "onboarding.updated"

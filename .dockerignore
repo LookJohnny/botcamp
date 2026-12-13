@@ -1,0 +1,15 @@
+# Keep local infrastructure inputs, state, release bundles and live data out of the Docker context.
+.git
+**/.terraform
+**/*.tfstate*
+**/*.tfplan
+**/*.tfvars
+**/*.tfvars.json
+**/*.tfbackend
+**/.env
+**/.env.*
+**/.botcamp-data
+**/node_modules
+**/dist
+out
+deploy/aws

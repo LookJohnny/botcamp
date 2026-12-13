@@ -48,6 +48,7 @@ export function OpportunityHome(props: OpportunityHomeProps) {
 function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, joinedCircles = [], onNotifyToast, initialProjectId }:
   OpportunityHomeProps & { scope: string; name: string }) {
   const [view, setView] = useState<View>(initialProjectId ? "work" : "home");
+  const regionActive = view === "region";
   const { region } = useRegionInfo(true);
   const [regionRefresh, setRegionRefresh] = useState(0);
   const [popup, setPopup] = useState<Popup | null>(null);
@@ -128,6 +129,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     }
   }, [cursor]);
   useEffect(() => {
+    if (regionActive) return;
     void refresh();
     const poll = () => { if (!document.hidden) void refresh(); };
     const timer = window.setInterval(poll, room ? 3500 : 15000);
@@ -139,7 +141,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
       window.removeEventListener("focus", poll);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [refresh, room]);
+  }, [refresh, room, regionActive]);
   const act = async (action: V55Action) => {
     if (pending.current) return null;
     pending.current = true;
@@ -204,7 +206,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     <div className="v55-scroll" ref={scroller}>
       <div className="v55-content">
         {view !== "region" && errorText && <p className="v55-alert" role="alert">{errorText}</p>}
-        {region && <RegionWorkspace key={region} region={region} active={view === "region"}
+        {region && <RegionWorkspace key={region} region={region} active={regionActive}
           refresh={regionRefresh} setup={onOpenSetup} top={top} />}
         {view === "region" && !region && <p className="v55-empty">当前服务器未启用跨区协作。</p>}
         {view === "people" && <People shelf={shelf} write={loadPrivate} error={diskError}

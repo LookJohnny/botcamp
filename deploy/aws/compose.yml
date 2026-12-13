@@ -1,0 +1,37 @@
+# Combine with deploy/docker-compose.region.yml. No builds or pulls on hosts.
+services:
+  api:
+    image: ${BOTCAMP_IMAGE:?Load the reviewed release first}
+    build: !reset null
+    pull_policy: never
+    environment:
+      BOTCAMP_PAIRED_CHECKPOINTS: ${BOTCAMP_PAIRED_CHECKPOINTS:-0}
+      BOTCAMP_REGION_CHECKPOINT_FILE: /run/botcamp-proofs/latest.json
+    volumes: !override
+      - type: bind
+        source: /srv/botcamp/data
+        target: /app/.botcamp-data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/botcamp/checkpoints/exchange
+        target: /run/botcamp-proofs
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    image: ${BOTCAMP_IMAGE:?Load the reviewed release first}
+    build: !reset null
+    pull_policy: never
+    volumes: !override
+      - type: bind
+        source: /srv/botcamp/data
+        target: /app/.botcamp-data
+        bind:
+          create_host_path: false
+  caddy:
+    image: ${BOTCAMP_CADDY_IMAGE:?Load the reviewed Caddy image first}
+    pull_policy: never
+    ports: !override
+      - "80:80"
+      - "443:443"

@@ -19,16 +19,17 @@ interface RegionWorkspaceProps {
 
 export function RegionWorkspace(props: RegionWorkspaceProps) {
   const { region, refresh, active } = props;
-  const { home, warning, busy, submit } = useRegionHome(region, active, refresh);
+  const { home, warning, busy, submit, loadHistory } = useRegionHome(region, active, refresh);
   return <div hidden={!active}>
     {warning && <p className="v55-alert" role="alert">{warning} 正在尝试重新同步。</p>}
-    {home ? <Workspace key={home.globalId} {...props} home={home} busy={busy} submit={submit} /> :
+    {home ? <Workspace key={home.globalId} {...props} home={home} busy={busy} submit={submit} loadHistory={loadHistory} /> :
       !warning && <p role="status">正在读取{regionLabel[region]}的项目…</p>}
   </div>;
 }
 
-function Workspace({ home, active, busy, submit, top, setup }: RegionWorkspaceProps & {
+function Workspace({ home, active, busy, submit, loadHistory, top, setup }: RegionWorkspaceProps & {
   home: RegionHome; busy: boolean; submit: (action: RegionAction) => Promise<RegionHome | undefined>;
+  loadHistory: ReturnType<typeof useRegionHome>["loadHistory"];
 }) {
   const [room, setRoom] = useState("");
   const [cards, setCards] = useState<RegionCard[] | null>(null);
@@ -83,7 +84,7 @@ function Workspace({ home, active, busy, submit, top, setup }: RegionWorkspacePr
   };
 
   return <>
-    {project ? <RegionRoom key={room} home={home} project={project} busy={busy} setup={setup}
+    {project ? <RegionRoom key={room} home={home} project={project} busy={busy} setup={setup} loadHistory={loadHistory}
       back={() => viewProject("")} review={review}
       message={messages[room] ?? ""} setMessage={value => setMessages(drafts => ({ ...drafts, [room]: value }))}
       goal={goals[room] ?? ""} setGoal={value => setGoals(drafts => ({ ...drafts, [room]: value }))} /> : <>

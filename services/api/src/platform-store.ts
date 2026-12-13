@@ -8930,6 +8930,8 @@ export class PlatformStore {
       CREATE INDEX IF NOT EXISTS idx_runner_jobs_task_status ON runner_bot_jobs(task_id, status);
       CREATE INDEX IF NOT EXISTS idx_runner_jobs_owner_status ON runner_bot_jobs(owner_actor_id, status);
       CREATE INDEX IF NOT EXISTS idx_runner_jobs_msg_status ON runner_bot_jobs(bot_message_id, status);
+      CREATE INDEX IF NOT EXISTS idx_runner_jobs_due ON runner_bot_jobs(status, lease_expires_at)
+        WHERE status IN ('claimed', 'running', 'stop_requested') AND lease_expires_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_platform_uploads_sha256 ON platform_uploads(sha256);
       CREATE INDEX IF NOT EXISTS idx_bot_schedules_due ON platform_bot_schedules(status, next_run_at);
 
@@ -10179,6 +10181,9 @@ export class PlatformStore {
   }
 
   private maybeTouchSessionLastSeen(token: string, nowMs: number): void {
+    // Keep authenticated reads available during a snapshot. Expiry and
+    // revocation checks still run. Defer only this optional activity write.
+    if (this.isBackupInProgress()) return;
     const lastTouch = this.sessionLastTouchMs.get(token);
     if (lastTouch !== undefined && nowMs - lastTouch < SESSION_LAST_SEEN_THROTTLE_MS) {
       // Promote entry in LRU map without writing to SQLite
@@ -27292,13 +27297,16 @@ export class PlatformStore {
     ownerPrincipalId?: string,
     allowBotOwnerMatchForDevBootstrap = false,
     supportsV55Text = false,
+    onExpired?: (jobs: ReturnType<PlatformStore["sweepExpiredRunnerJobLeases"]>) => void,
   ): {
     readonly job: RunnerBotJobView | null;
     readonly task: WorkspaceTaskView | null;
     readonly memberActorIds: readonly string[] | null;
   } {
-    // Reconcile any expired Runner leases before claiming new work (`r07_a` #1)
-    this.sweepExpiredRunnerJobLeases();
+    // Sweep once for both direct and HTTP callers. Notify after reconciliation
+    // commits, even if the following claim is empty or fails validation.
+    const expired = this.sweepExpiredRunnerJobLeases();
+    if (expired.length) onExpired?.(expired);
     const resolvedOwnerActorId = ownerPrincipalId
       ? this.resolveRunnerOwnerActorId(ownerPrincipalId)
       : null;
@@ -28232,14 +28240,16 @@ export class PlatformStore {
     if (this.closed) {
       return Object.freeze([]);
     }
+    // All lease timestamps are written via toISOString(). Restrict the indexed
+    // range here, rather than materializing every live lease on each idle claim.
     const candidates = this.db
       .prepare(
         `SELECT job_id, status, lease_epoch, lease_expires_at
          FROM runner_bot_jobs
          WHERE status IN ('claimed', 'running', 'stop_requested')
-           AND lease_expires_at IS NOT NULL`,
+           AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
       )
-      .all() as {
+      .all(new Date(nowMs).toISOString()) as {
       readonly job_id: string;
       readonly status: RunnerBotJobStatus;
       readonly lease_epoch: number;

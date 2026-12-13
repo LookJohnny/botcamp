@@ -139,7 +139,7 @@ export class RegionWork {
     if (notify) this.emit(ctx, closed, { kind: "stop" });
   }
 
-  private reconcile(ctx: WorkContext, r: Round): Round {
+  private reconcile(ctx: WorkContext, r: Round, advance = true): Round {
     if (r.stopped || bothShared(r)) return r;
     let reason: string | undefined;
     if (until(r) <= Date.now()) {
@@ -151,6 +151,7 @@ export class RegionWork {
       const execution = this.store.v55Execution;
       try {
         execution.assertTarget(target);
+        if (!advance) return r;
         if (r.peerUntil && !r.job) {
           const role = ctx.isHost ? "发起方" : "受邀方";
           r.job = execution.enqueue({
@@ -179,7 +180,7 @@ export class RegionWork {
       }
     }
     if (reason) {
-      this.stop(ctx, r, reason, true);
+      if (advance) this.stop(ctx, r, reason, true);
       return { goal: r.goal, round: r.round, stopped: reason };
     }
     return r;
@@ -274,12 +275,14 @@ export class RegionWork {
     if (r) this.stop(ctx, r, "项目已撤权。", false);
   }
 
-  view(ctx: WorkContext): RegionWorkView | null {
+  // Sync still checks expiry and revocation, but cannot start a job, save its
+  // output or enqueue a stop. The scheduler and explicit actions advance work.
+  view(ctx: WorkContext, advance = true): RegionWorkView | null {
     const current = this.latest(ctx);
     if (!current) return null;
-    const before = JSON.stringify(current);
-    const r = this.reconcile(ctx, current);
-    if (!r.stopped && before !== JSON.stringify(r)) this.save(ctx, r);
+    const before = advance ? JSON.stringify(current) : undefined;
+    const r = this.reconcile(ctx, current, advance);
+    if (advance && !r.stopped && before !== JSON.stringify(r)) this.save(ctx, r);
     return {
       round: r.round, goal: r.goal, phase: phase(r),
       myGranted: !!r.grant, peerGranted: !!r.peerUntil,

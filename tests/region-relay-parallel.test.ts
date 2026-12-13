@@ -1,0 +1,212 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, expect, it, vi } from "vitest";
+import { RegionRelay, assertRegionLock, type RelayConfig } from "../services/api/src/a2a/region-relay.js";
+
+const databases: DatabaseSync[] = [];
+const secret = randomBytes(32).toString("hex");
+const cn: RelayConfig = { region: "cn", peerUrl: "https://us.invalid", secret, concurrency: 4 };
+const us: RelayConfig = { region: "us", peerUrl: "https://cn.invalid", secret, concurrency: 2 };
+
+function db() {
+  const result = new DatabaseSync(":memory:");
+  databases.push(result);
+  return result;
+}
+
+function transport(exchange: (packet: unknown) => unknown) {
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) =>
+    Response.json(await exchange(JSON.parse(String(init.body)))));
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  for (const store of databases.splice(0)) if (store.isOpen) store.close();
+});
+
+it("drains a pre-upgrade queue in v1, rejects mixed versions and preserves the original cutover", async () => {
+  const source = db(), destination = db();
+  const oldCn = { ...cn, concurrency: 1 };
+  const oldUs = { ...us, concurrency: 1 };
+  assertRegionLock(source, oldCn);
+  source.exec(`CREATE TABLE region_outbox(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, payload TEXT,
+      state TEXT DEFAULT 'pending', done INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0,
+      retry_after INTEGER DEFAULT 0);`);
+  source.prepare("INSERT INTO region_outbox(id,payload) VALUES (?,?)").run(randomUUID(), '"legacy"');
+  expect(() => new RegionRelay(source, cn, vi.fn())).toThrow(/Drain/);
+  const original = new RegionRelay(source, oldCn, vi.fn());
+  const received = vi.fn();
+  let peer = new RegionRelay(destination, oldUs, received);
+  transport(packet => peer.handle(packet));
+  expect(original.backlog()).toEqual({ pending: 1, oldestAgeMs: null, maxAttempts: 0 });
+  await original.flush();
+  expect(received).toHaveBeenCalledWith("legacy");
+  original.close();
+
+  const sender = new RegionRelay(source, cn, vi.fn());
+  expect(() => assertRegionLock(source, oldCn)).toThrow(/mismatch/);
+  expect(() => assertRegionLock(source, { ...cn, peerUrl: "https://another.invalid" })).toThrow(/mismatch/);
+  const id = sender.enqueue({ projectId: "A" });
+  await sender.flush();
+  expect(sender.status(id)).toBe("pending");
+  await expect(sender.query({ type: "search", query: "" })).rejects.toMatchObject({ httpStatus: 503 });
+  expect(received).toHaveBeenCalledTimes(1);
+  const wrongHistory = new RegionRelay(db(), us, vi.fn());
+  transport(packet => wrongHistory.handle(packet));
+  await sender.flush();
+  expect(sender.status(id)).toBe("pending");
+  peer.close();
+  peer = new RegionRelay(destination, us, received);
+  transport(packet => peer.handle(packet));
+  vi.useFakeTimers();
+  vi.advanceTimersByTime(1_001);
+  await sender.flush();
+  expect(sender.status(id)).toBe("delivered");
+  expect(received).toHaveBeenCalledTimes(2);
+  expect(sender.backlog()).toEqual({ pending: 0, oldestAgeMs: 0, maxAttempts: 0 });
+});
+
+it("keeps receipts across restart and preserves order through cancellations, rejection and a lost ACK", async () => {
+  const source = db(), destination = db();
+  const received: unknown[] = [];
+  const apply = (value: unknown) => {
+    if ((value as { n: number }).n === 3) receiver.handle(null); // terminal policy refusal
+    received.push(value);
+  };
+  let receiver = new RegionRelay(destination, us, apply);
+  let sender = new RegionRelay(source, cn, vi.fn());
+  let lose = true;
+  transport(packet => {
+    const receipt = receiver.handle(packet);
+    if (lose) {
+      lose = false;
+      throw new Error("simulated lost response");
+    }
+    return receipt;
+  });
+  const one = sender.enqueue({ projectId: "A", n: 1 });
+  const two = sender.enqueue({ projectId: "A", n: 2 });
+  const three = sender.enqueue({ projectId: "A", n: 3 });
+  const four = sender.enqueue({ projectId: "A", n: 4 });
+  const other = sender.enqueue({ projectId: "B", n: 1 });
+  await Promise.all([sender.flush(), sender.flush()]);
+  expect(sender.status(other)).toBe("delivered");
+  expect(sender.backlog()).toMatchObject({ pending: 4, maxAttempts: 1 });
+  sender.cancel(one); // The peer's committed receipt wins.
+  sender.cancel(two);
+  expect(sender.backlog().pending).toBe(4);
+  sender.close();
+  receiver.close();
+  sender = new RegionRelay(source, { ...cn, concurrency: 2 }, vi.fn());
+  receiver = new RegionRelay(destination, us, apply);
+  await sender.flush();
+  expect([one, two, three, four].map(id => sender.status(id)))
+    .toEqual(["delivered", "rejected", "rejected", "delivered"]);
+  expect(received).toEqual([{ projectId: "A", n: 1 }, { projectId: "B", n: 1 }, { projectId: "A", n: 4 }]);
+  expect(source.prepare("SELECT COUNT(*) AS n FROM region_outbox WHERE payload IS NOT NULL").get()?.n).toBe(0);
+  expect(destination.prepare("SELECT COUNT(*) AS n FROM region_inbox").get()?.n).toBe(5);
+});
+
+it("binds ordering to the signed predecessor for each project and rejects out-of-order delivery", async () => {
+  const sender = new RegionRelay(db(), cn, vi.fn());
+  const peer = new RegionRelay(db(), us, () => ({}));
+  const packets: unknown[] = [];
+  transport(packet => {
+    packets.push(packet);
+    return peer.handle(packet);
+  });
+  sender.enqueue({ projectId: "A", n: 1 });
+  sender.enqueue({ projectId: "A", n: 2 });
+  sender.enqueue({ projectId: "B", n: 1 });
+  await sender.flush();
+  expect(packets).toHaveLength(3);
+  const apply = vi.fn();
+  const recovering = new RegionRelay(db(), us, apply);
+  const [first, independent, second] = packets;
+  expect(() => recovering.handle(second)).toThrow(/could not be confirmed/);
+  expect(apply).not.toHaveBeenCalled();
+  recovering.handle(independent);
+  recovering.handle(first);
+  recovering.handle(second);
+  recovering.handle(first);
+  expect(apply.mock.calls.map(([value]) => value)).toEqual([
+    { projectId: "B", n: 1 }, { projectId: "A", n: 1 }, { projectId: "A", n: 2 },
+  ]);
+  const packet = first as { message: string; mac: string };
+  const modified = { ...JSON.parse(Buffer.from(packet.message, "base64").toString()), previous: 10 };
+  expect(() => recovering.handle({ ...packet, message: Buffer.from(JSON.stringify(modified)).toString("base64") }))
+    .toThrow(/refused/);
+});
+
+it("lets other projects arrive during a stalled request and keeps later messages behind a retry", async () => {
+  vi.useFakeTimers();
+  const blocked = Promise.withResolvers<boolean>();
+  const sender = new RegionRelay(db(), cn, vi.fn());
+  const apply = vi.fn();
+  const peer = new RegionRelay(db(), us, apply);
+  let attempt = 0;
+  transport(async packet => {
+    attempt++;
+    if (attempt === 1) {
+      await blocked.promise;
+      throw new Error("retry");
+    }
+    if (attempt === 3) throw new Error("retry");
+    return peer.handle(packet);
+  });
+  const first = sender.enqueue({ projectId: "A", n: 1 });
+  const later = sender.enqueue({ projectId: "A", n: 2 });
+  const stuck = sender.flush();
+  await vi.advanceTimersByTimeAsync(1_000);
+  const independent = sender.enqueue({ projectId: "B", n: 1 });
+  const next = sender.flush();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(sender.status(independent)).toBe("delivered");
+  expect(sender.status(later)).toBe("pending");
+  blocked.resolve(true);
+  await Promise.all([stuck, next]);
+  await sender.flush();
+  expect(sender.backlog()).toEqual({ pending: 2, oldestAgeMs: 1_001, maxAttempts: 2 });
+  await sender.flush();
+  expect(attempt).toBe(3);
+  expect(sender.status(first)).toBe("pending");
+  vi.advanceTimersByTime(1_000);
+  await sender.flush();
+  expect(sender.backlog().pending).toBe(0);
+  expect(apply.mock.calls.map(([value]) => value)).toEqual([
+    { projectId: "B", n: 1 }, { projectId: "A", n: 1 }, { projectId: "A", n: 2 },
+  ]);
+});
+
+it("models 200 ms round trips across eight projects with bounded concurrency and per-project FIFO", async () => {
+  vi.useFakeTimers();
+  async function simulate(concurrency: number) {
+    const sender = new RegionRelay(db(), { ...cn, concurrency }, vi.fn());
+    const apply = vi.fn();
+    const peer = new RegionRelay(db(), { ...us, concurrency }, apply);
+    let active = 0, peak = 0;
+    transport(async packet => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      active--;
+      return peer.handle(packet);
+    });
+    for (let n = 0; n < 4; n++) {
+      for (let i = 0; i < 8; i++) sender.enqueue({ projectId: String(i), n });
+    }
+    const start = Date.now();
+    const drain = Promise.all([sender.flush(), sender.flush()]);
+    await vi.runAllTimersAsync();
+    await drain;
+    expect(sender.backlog().pending).toBe(0);
+    for (let i = 0; i < 8; i++) {
+      const messages = apply.mock.calls.map(([value]) => value).filter(value => value.projectId === String(i));
+      expect(messages.map(value => value.n)).toEqual([0, 1, 2, 3]);
+    }
+    return { ms: Date.now() - start, peak };
+  }
+  expect(await simulate(1)).toEqual({ ms: 6_400, peak: 1 });
+  expect(await simulate(4)).toEqual({ ms: 1_600, peak: 4 });
+});

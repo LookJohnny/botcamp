@@ -23,6 +23,7 @@ import {
   type RunnerControlDirective,
 } from "./index.js";
 import { DEFAULT_V55_TEXT_TIMEOUT_MS } from "./v55-text.js";
+import { DEFAULT_MAX_POLL_INTERVAL_MS, DEFAULT_POLL_INTERVAL_MS } from "./bot-job-worker.js";
 
 const DEFAULT_RUNNER_PORT = 4318;
 const DEFAULT_API_URL = "http://127.0.0.1:4020";
@@ -31,7 +32,6 @@ const DEFAULT_DEV_DEVICE_CREDENTIAL = "bcc_dev_local_runner_v07";
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000;
 const DEFAULT_PAIR_TIMEOUT_MS = 15_000;
-const DEFAULT_JOB_POLL_INTERVAL_MS = 800;
 
 function parsePositiveInt(rawValue: string | undefined, fallback: number): number {
   if (!rawValue) {
@@ -126,7 +126,8 @@ export function formatRunnerCliUsage(): string {
     "  BOTCAMP_OAR_ORIENT_DEPTH            'account' (default) or 'local'",
     `  BOTCAMP_V55_TEXT_TIMEOUT_MS         Text inference timeout in ms (default: ${String(DEFAULT_V55_TEXT_TIMEOUT_MS)}, capped by grant expiry)`,
     `  BOTCAMP_RUNNER_HEARTBEAT_MS         Heartbeat interval in ms (default: ${String(DEFAULT_HEARTBEAT_INTERVAL_MS)})`,
-    `  BOTCAMP_RUNNER_JOB_POLL_MS          Job claim poll interval in ms (default: ${String(DEFAULT_JOB_POLL_INTERVAL_MS)})`,
+    `  BOTCAMP_RUNNER_JOB_POLL_MS          Initial idle claim interval in ms (default: ${String(DEFAULT_POLL_INTERVAL_MS)})`,
+    `  BOTCAMP_RUNNER_JOB_POLL_MAX_MS      Idle backoff cap in ms (default: ${String(DEFAULT_MAX_POLL_INTERVAL_MS)}, at least the initial interval)`,
   ].join("\n");
 }
 
@@ -737,10 +738,6 @@ async function main(): Promise<void> {
     process.env["BOTCAMP_RUNNER_HEARTBEAT_MS"],
     DEFAULT_HEARTBEAT_INTERVAL_MS,
   );
-  const jobPollIntervalMs = parsePositiveInt(
-    process.env["BOTCAMP_RUNNER_JOB_POLL_MS"],
-    DEFAULT_JOB_POLL_INTERVAL_MS,
-  );
   const workspacesBaseDir =
     (process.env["BOTCAMP_RUNNER_WORKSPACES_DIR"] ?? "").trim() ||
     path.join(os.tmpdir(), "botcamp-runner-workspaces");
@@ -795,6 +792,7 @@ async function main(): Promise<void> {
     }
     if (directive === "resume") {
       controlPlane.resumeAcceptingDispatches();
+      botJobWorkerRef?.wakeForQueuedJob();
       await sendHeartbeatOnce(false, false);
       return;
     }
@@ -884,6 +882,7 @@ async function main(): Promise<void> {
         },
         body: JSON.stringify({
           paused_locally: status.paused_locally,
+          v55_text_only: true,
           active_workspace_roots: activeWorkspaceRoots,
           runtime_inspections: latestInspections,
           ...(activeJobs !== undefined ? { active_jobs: activeJobs } : {}),
@@ -896,11 +895,16 @@ async function main(): Promise<void> {
           try {
             const data = (await response.json()) as {
               readonly control_directives?: readonly RunnerControlDirective[];
+              readonly job_available?: boolean;
+              readonly paused?: boolean;
             };
             if (Array.isArray(data.control_directives)) {
               for (const directive of data.control_directives) {
                 await handleControlDirective(directive);
               }
+            }
+            if (data.job_available === true && data.paused !== true) {
+              botJobWorkerRef?.wakeForQueuedJob();
             }
           } catch {
             // Ignore non-JSON heartbeat body
@@ -929,7 +933,8 @@ async function main(): Promise<void> {
       anthropicKey: process.env["BOTCAMP_V55_ANTHROPIC_API_KEY"] ?? "",
     },
     workspacesBaseDir,
-    pollIntervalMs: jobPollIntervalMs,
+    pollIntervalMs: Number(process.env["BOTCAMP_RUNNER_JOB_POLL_MS"]),
+    maxPollIntervalMs: Number(process.env["BOTCAMP_RUNNER_JOB_POLL_MAX_MS"]),
     defaultSourceProjectDir,
     ...(allowedSourceRoots.length > 0 ? { allowedSourceRoots } : {}),
     env: latestProbeEnv,
@@ -1045,7 +1050,8 @@ async function main(): Promise<void> {
       orient_depth: orientDepth,
       initial_heartbeat_ok: initialHeartbeatOk,
       heartbeat_interval_ms: heartbeatIntervalMs,
-      job_poll_interval_ms: jobPollIntervalMs,
+      job_poll_interval_ms: botJobWorker.pollIntervalMs,
+      job_poll_max_interval_ms: botJobWorker.maxPollIntervalMs,
       runtime_summary: latestInspections.map((item) => ({
         connector_id: item.connector_id,
         state: item.state,

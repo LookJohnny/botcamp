@@ -1,0 +1,15 @@
+{
+  "site": "us",
+  "account_id": "222222222222",
+  "domains": {
+    "cn": "cn.example.invalid",
+    "us": "us.example.invalid"
+  },
+  "operator_email": "ops@example.invalid",
+  "az": "us-east-1a",
+  "ami_id": "ami-00000000000000000",
+  "monthly_limit": 55,
+  "https_sources": [],
+  "paired_checkpoints": false,
+  "relay_concurrency": 4
+}

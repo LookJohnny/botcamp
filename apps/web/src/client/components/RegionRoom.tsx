@@ -1,6 +1,6 @@
 import { ArrowLeft, Send } from "lucide-react";
-import { useEffect, useRef } from "react";
-import type { RegionHome, RegionMessage, RegionProject } from "@botcamp/contracts";
+import { useEffect, useRef, useState } from "react";
+import type { RegionHome, RegionMessage, RegionMessagePage, RegionProject } from "@botcamp/contracts";
 import { when } from "./OpportunityKit.js";
 import { RegionWork, workStatus } from "./RegionWork.js";
 import { regionLabel, type RegionReview } from "./region-connection.js";
@@ -39,14 +39,31 @@ function Messages({ messages }: { messages: RegionMessage[] }) {
   </div>;
 }
 
-export function RegionRoom({ home, project, review, busy, back, message, setMessage, goal, setGoal, setup }: {
+export function RegionRoom({ home, project, review, busy, back, message, setMessage, goal, setGoal, setup, loadHistory }: {
   home: RegionHome; project: RegionProject; review: RegionReview; busy: boolean; back: () => void;
   message: string; setMessage: (value: string) => void; goal: string; setGoal: (value: string) => void;
   setup: (() => void) | undefined;
+  loadHistory?: (projectId: string, before: string) => Promise<RegionMessagePage>;
 }) {
   const { state, title, peerId, delivery, isHost, id: projectId } = project;
   const consentTo = home.peerRegion;
   const close = () => review({ kind: "close", projectId });
+  const [page, setPage] = useState<RegionMessagePage | null>(null);
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState("");
+  const before = page ? page.before : project.before;
+  const older = async () => {
+    if (!before || !loadHistory || reading) return;
+    setReading(true);
+    setError("");
+    try {
+      setPage(await loadHistory(projectId, before));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "历史消息读取失败，请重试。");
+    } finally {
+      setReading(false);
+    }
+  };
   return <>
     <button className="v55-link" onClick={back}><ArrowLeft /> 跨区项目</button>
     <header className="v55-heading">
@@ -69,9 +86,15 @@ export function RegionRoom({ home, project, review, busy, back, message, setMess
     {state === "closed" && <p className="v55-soft">项目已关闭，无法继续发送消息或授权。</p>}
     {(state === "active" || project.messages.length > 0) && <section className="v55-panel">
       <h2>双人群聊</h2>
-      {project.messages.length >= 200 && <small>仅显示最近 200 条消息。</small>}
-      <Messages messages={project.messages} />
-      {state === "active" && <div className="v55-composer">
+      {project.before === undefined && project.messages.length >= 200 && <small>仅显示最近 200 条消息。</small>}
+      {page && <small>历史消息 · 投递状态以本次读取为准</small>}
+      {(page || (before && loadHistory)) && <div className="v55-row v55-actions">
+        {before && <button disabled={reading} onClick={older}>{reading ? "正在读取…" : "查看更早消息"}</button>}
+        {page && <button disabled={reading} onClick={() => { setPage(null); setError(""); }}>返回最新消息</button>}
+      </div>}
+      {error && <p className="v55-alert" role="alert">{error}</p>}
+      <Messages key={page?.messages[0]?.id ?? "latest"} messages={page?.messages ?? project.messages} />
+      {state === "active" && !page && <div className="v55-composer">
         <label>发给{regionLabel[consentTo]}伙伴
           <textarea rows={2} maxLength={4000} value={message} onChange={e => setMessage(e.target.value)}
             disabled={busy} placeholder="发送前会显示完整内容供你确认" /></label>

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import {
   API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope,
@@ -10,6 +11,7 @@ import {
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
 import { collaborationFor } from "./a2a/v55-projects.js";
+import { RegionRelay, relayConfigFromEnv } from "./a2a/region-relay.js";
 import { recoverDesktopMemoryPulse } from "./desktop-memory-recovery.js";
 import { BotCampApiGateway, PlatformStore, type PublicActorView } from "./index.js";
 
@@ -259,13 +261,16 @@ const regionActions = [
   "publish","unpublish","search","invite","join","close","message","propose","grant",
   "share","approve","stop","suggest","dismiss",
 ] satisfies RegionAction["kind"][];
+const regionalReads = ["home", "sync", "messages"];
 
 async function collabCommand(args: readonly string[]) {
   const regional = args[0] === "region";
   if (regional) args = args.slice(1);
   if (regional && (!args.length || args[0] === "--help" || args[0] === "-h")) return {
     usage: "collab region <action> --api-url URL [--json JSON] (BOTCAMP_SESSION_TOKEN)",
-    actions: ["home", ...regionActions],
+    actions: [...regionalReads, ...regionActions],
+    sync: "Read changes with optional cursor from the preceding sync. Reset on account or site change.",
+    messages: "Read a project page with projectId, optional before, and optional limit (1-100).",
     input: "Use RegionAction fields. Confirm the actual peer region with consentTo for disclosure. For invite/message reuse requestId only for the same content.",
     decisions: "Only a human can authorize a transfer, grant a Runner or accept a revision. suggest stays local.",
   };
@@ -290,7 +295,7 @@ async function collabCommand(args: readonly string[]) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? ["home",...regionActions] : ["home","shelf",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if (!!apiUrl === !!dbPath) invalidCli("Choose exactly one of --api-url and --db-path.");
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
@@ -334,6 +339,18 @@ async function collabCommand(args: readonly string[]) {
   }
 
   if (regional) {
+    if (action === "sync" || action === "messages") {
+      const fields = action === "sync" ? ["cursor"] : ["projectId", "before", "limit"];
+      if (action === "messages" && !input.projectId) invalidCli("Specify projectId.");
+      const params = new URLSearchParams();
+      for (const [key,value] of Object.entries(input)) {
+        if (!fields.includes(key) || (key === "limit"
+          ? typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 100
+          : typeof value !== "string" || !value.trim())) invalidCli("Invalid regional read options.");
+        params.set(key, String(value));
+      }
+      return request("/v1/platform/region/" + action + (params.size ? "?" + params.toString() : ""));
+    }
     const result = await request("/v1/platform/region", body) as RegionHome;
     if (action === "home" && input.projectId !== undefined) {
       const project = result.projects.find(p => p.id === input.projectId);
@@ -397,12 +414,65 @@ const isMain = import.meta.main ?? (
   process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename
 );
 if (isMain) {
-  if (process.argv[2] === "collab") {
+  if (process.argv[2] === "region-probe") {
+    await runRegionalProbe(process.argv.slice(3));
+  } else if (process.argv[2] === "collab") {
     const result = await runCollabCli(process.argv.slice(3));
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;
   } else {
     runServerCli();
+  }
+}
+
+// A host-only operation. Sign an empty probe using the configured peer and
+// key file. Never read the live database, publish a card or use a session.
+async function runRegionalProbe(args: readonly string[]) {
+  const db = new DatabaseSync(":memory:");
+  const started = performance.now();
+  try {
+    const config = relayConfigFromEnv();
+    if (!config || args.length > 1 || (args.length && args[0] !== "--checkpoint")) {
+      throw new Error("Invalid probe configuration");
+    }
+    const relay = new RegionRelay(db, config, () => { throw new Error("No application traffic"); });
+    const checkpoint = await relay.probe(args[0] === "--checkpoint");
+    console.log(JSON.stringify({ ok: true, event: "botcamp_peer_verified", region: config.region,
+      peer: relay.peer, elapsed_ms: Math.ceil(performance.now() - started), checkpoint }));
+  } catch {
+    console.error(JSON.stringify({ ok: false, event: "botcamp_peer_unconfirmed" }));
+    process.exitCode = 1;
+  } finally {
+    db.close();
+  }
+}
+
+// A gateway owns one relay writer for the entire lifetime of the process.
+// Lock a sibling database, never the live WAL. Leave the file in place so all
+// contenders lock the same inode, even after a crash or an immediate restart.
+function holdRegionalWriter(dbPath: string): void {
+  let sidecar: DatabaseSync | undefined;
+  try {
+    const file = path.resolve(dbPath);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+    const canonical = existing ? fs.realpathSync(file) : file;
+    if (existing && fs.statSync(canonical).nlink !== 1) throw new Error("Ambiguous database path");
+    const lockPath = canonical + ".region-writer";
+    const lock = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (lock && (!lock.isFile() || lock.nlink !== 1)) throw new Error("Invalid lock path");
+    sidecar = new DatabaseSync(lockPath);
+    sidecar.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE;");
+    process.once("exit", () => sidecar?.close());
+  } catch (error) {
+    sidecar?.close();
+    const busy = (error as { errcode?: number }).errcode === 5;
+    console.error(JSON.stringify({
+      ok: false,
+      event: busy ? "botcamp_region_writer_busy" : "botcamp_region_writer_error",
+      error: busy ? "Another regional gateway owns this database." : "Cannot acquire the regional writer lock.",
+    }));
+    process.exit(1);
   }
 }
 
@@ -428,6 +498,7 @@ function runServerCli() {
         "",
         "Usage: node services/api/dist/cli.js [options]",
         "       node services/api/dist/cli.js collab --help",
+        "       node services/api/dist/cli.js region-probe [--checkpoint]  (regional operator)",
         "",
         "Options:",
         "  --help, -h                         Show this help text and exit",
@@ -439,6 +510,10 @@ function runServerCli() {
         `  PORT / BOTCAMP_API_PORT            HTTP port (default: ${String(DEFAULT_PORT)})`,
         "  BOTCAMP_DEPLOYMENT_MODE            saas | private (default: saas)",
         "  BOTCAMP_PLATFORM_DB_PATH           SQLite path (default: .botcamp-data/platform.sqlite)",
+        "  BOTCAMP_REGION                     Regional SaaS gateway (cn or us, off by default)",
+        "  BOTCAMP_PEER_URL                   Paired gateway HTTPS origin",
+        "  BOTCAMP_RELAY_SECRET_FILE          File with the shared 64-hex-character key",
+        "  BOTCAMP_RELAY_CONCURRENCY          1 for v1 or 2-16 for paired v2, after coordinated cutover",
         "  BOTCAMP_BACKUP_DIR                 Optional root directory for POST /v1/platform/admin/backup",
         "  BOTCAMP_BACKUP_COOLDOWN_MS         Optional cooldown ms for POST /v1/platform/admin/backup (default: 5000)",
         "  BOTCAMP_METRICS_TOKEN              Optional Bearer token gating GET /metrics",
@@ -560,7 +635,11 @@ function runServerCli() {
   const shareBootstrapDeviceOnLocalWorkstation =
     isLocalLoopback && (isExplicitLocalWorkstation || bootstrapToken.length >= 12);
 
+  const regionConfig = relayConfigFromEnv();
+  if (regionConfig && platformDbPath !== ":memory:") holdRegionalWriter(platformDbPath);
+
   const gateway = new BotCampApiGateway({
+    ...(regionConfig ? { regionConfig } : {}),
     deploymentMode,
     platformDbPath,
     autoSeedPlatform: !disableDemoSeed,

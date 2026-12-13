@@ -2,6 +2,10 @@
 
 For a paired CN and US installation, follow the [regional deployment and recovery guide](./REGIONS.md). The three standalone stacks below leave regional exchange off.
 
+For AWS, see the [two-site implementation plan and Terraform setup](./aws/README.md). The current stack uses one API writer per site. The managed stack is reserved for a future PostgreSQL runtime.
+
+On each Runner, `BOTCAMP_RUNNER_JOB_POLL_MS` starts at 800 ms and `BOTCAMP_RUNNER_JOB_POLL_MAX_MS` defaults to 10,000 ms. Idle and failed claims back off with jitter. Set both values equal for fixed polling. A device-scoped hint on the existing heartbeat can wake an idle Runner early. Claim authorization is still required. With these defaults an idle Runner may wait up to 10 seconds between retries, plus network and server time.
+
 Run the commands from the repository root or a **freshly extracted 1.7.3 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
 
 - **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage).

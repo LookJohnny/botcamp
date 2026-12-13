@@ -2835,13 +2835,22 @@ export async function handlePlatformRoute(
     method,
   });
 
-  if (pathname === "/v1/platform/region" && (method === "GET" || method === "POST")) {
+  if (((pathname === "/v1/platform/region" || pathname === "/v1/platform/region/sync")
+      && (method === "GET" || method === "POST")) ||
+      (pathname === "/v1/platform/region/messages" && method === "GET")) {
     if (!ctx.regions) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND,404,"未启用跨区协作。");
     if (me.kind !== "human" || searchParams.has("token")) {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录的客户端。");
     }
     if (method === "POST") assertJsonContentTypeForAuth(headers,req.rawBody);
-    const result = await ctx.regions.request(me.actor_id, method === "GET" ? undefined : asObject(req.body));
+    const input = method === "GET" ? undefined : asObject(req.body);
+    const limit = searchParams.get("limit");
+    const result = pathname === "/v1/platform/region/messages"
+      ? ctx.regions.messages(me.actor_id, searchParams.get("projectId") ?? "", searchParams.get("before") ?? undefined,
+        limit === null ? undefined : /^\d{1,3}$/.test(limit) ? Number(limit) : NaN)
+      : pathname === "/v1/platform/region/sync"
+        ? await ctx.regions.sync(me.actor_id, searchParams.get("cursor") ?? undefined, input)
+        : await ctx.regions.request(me.actor_id, input);
     // A search may have awaited the other region while this session was revoked.
     const current = resolvePlatformActor({ctx, headers, bearerToken, searchParams, method});
     if (current.actor_id !== me.actor_id) {

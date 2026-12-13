@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
 
 export interface RelayConfig {
@@ -8,17 +8,31 @@ export interface RelayConfig {
   readonly peerUrl: string;
   /** A single randomly generated 256-bit key for this pair, in hex. Never persisted. */
   readonly secret: string;
+  /** 1 keeps the original wire format. Both peers must opt into project FIFO (2–16). */
+  readonly concurrency?: number;
+  /** Optional, read-only projection maintained by the local backup operator. */
+  readonly checkpointFile?: string;
 }
 
 type Region = RelayConfig["region"];
 type Status = "pending" | "delivered" | "rejected";
-type Operation = "deliver" | "cancel" | "query" | "ack";
+type QueueRow = Record<string, SQLOutputValue>;
+type Operation = "deliver" | "cancel" | "query" | "probe" | "ack";
 interface Frame {
   readonly op: Operation;
   readonly id: string;
   readonly seq: number;
   readonly nonce: string;
   readonly body: unknown;
+  readonly lane?: string;
+  readonly previous?: number;
+}
+
+// Keep the ordering key after discarding the payload, including for cancellations.
+// Unscoped events share a fallback lane. No project identifier enters the receipt.
+function projectLane(body: unknown): string {
+  const project = isRecord(body) && typeof body.projectId === "string" ? body.projectId : null;
+  return createHash("sha256").update(JSON.stringify(project)).digest("hex");
 }
 
 const route = "/v1/regions/exchange";
@@ -28,11 +42,26 @@ const hex = /^[a-f0-9]{64}$/i;
 const isRecord = (data: unknown): data is Record<string, unknown> =>
   typeof data === "object" && data !== null && !Array.isArray(data);
 
+// Neither application records nor S3 metadata belongs in a heartbeat. Enforce
+// this projection on both sides even if the operator points at the wrong file.
+function checkpointProof(value: unknown) {
+  if (!isRecord(value) || Object.keys(value).length !== 4 ||
+      !(value.matched === null || (typeof value.matched === "string" && hex.test(value.matched))) ||
+      typeof value.id !== "string" || !hex.test(value.id) ||
+      typeof value.proof !== "string" || !hex.test(value.proof) ||
+      typeof value.at !== "number" || !Number.isSafeInteger(value.at) || value.at <= 0) return null;
+  return { id: value.id, proof: value.proof, at: value.at, matched: value.matched };
+}
+
 function badConfig(): never {
   throw new Error("Incomplete or invalid BotCamp region configuration. Check the region, peer origin and key file.");
 }
 
 function validate(config: RelayConfig): string {
+  if (config.concurrency !== undefined &&
+      (!Number.isInteger(config.concurrency) || config.concurrency < 1 || config.concurrency > 16)) {
+    throw new Error("BOTCAMP_RELAY_CONCURRENCY must be an integer from 1 to 16.");
+  }
   if ((config.region !== "cn" && config.region !== "us") ||
       !hex.test(config.secret) || typeof config.peerUrl !== "string" ||
       !URL.canParse(config.peerUrl)) badConfig();
@@ -45,8 +74,11 @@ function validate(config: RelayConfig): string {
 }
 
 export function relayConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig | undefined {
-  const { BOTCAMP_REGION: region, BOTCAMP_PEER_URL: peerUrl, BOTCAMP_RELAY_SECRET_FILE: file } = env;
-  if (region === undefined && peerUrl === undefined && file === undefined) return;
+  const {
+    BOTCAMP_REGION: region, BOTCAMP_PEER_URL: peerUrl,
+    BOTCAMP_RELAY_SECRET_FILE: file, BOTCAMP_RELAY_CONCURRENCY: concurrency,
+  } = env;
+  if (region === undefined && peerUrl === undefined && file === undefined && concurrency === undefined) return;
   if ((region !== "cn" && region !== "us") || !peerUrl || !file) badConfig();
   let secret: string;
   try {
@@ -54,7 +86,11 @@ export function relayConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayC
   } catch {
     badConfig();
   }
-  const config: RelayConfig = { region, peerUrl, secret };
+  const config: RelayConfig = { region, peerUrl, secret,
+    ...(env.BOTCAMP_PAIRED_CHECKPOINTS === "1" && env.BOTCAMP_REGION_CHECKPOINT_FILE
+      ? { checkpointFile: env.BOTCAMP_REGION_CHECKPOINT_FILE } : {}),
+    ...(concurrency === undefined ? {} : { concurrency: /^\d+$/.test(concurrency) ? Number(concurrency) : NaN }),
+  };
   validate(config);
   return config;
 }
@@ -80,8 +116,19 @@ export function assertRegionLock(db: DatabaseSync, config?: RelayConfig): void {
     });
   }
   const lock = db.prepare("SELECT region, peer_origin FROM region_home WHERE singleton=1").get();
-  if (!config || !lock || lock.region !== config.region || lock.peer_origin !== peer) {
+  const parallel = (config?.concurrency ?? 1) > 1;
+  // Prefixing the existing binding also makes old binaries refuse an upgraded DB.
+  if (!parallel && lock?.peer_origin === "v2:" + peer) {
+    throw new Error("BotCamp region mismatch. This v2 database requires BOTCAMP_RELAY_CONCURRENCY from 2 to 16.");
+  }
+  if (!config || !lock || lock.region !== config.region ||
+      (lock.peer_origin !== peer && !(parallel && lock.peer_origin === "v2:" + peer))) {
     throw new Error("BotCamp region mismatch. Check the local database, region and peer origin before starting.");
+  }
+  if (parallel && lock.peer_origin === peer &&
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='region_outbox'").get() &&
+      db.prepare("SELECT 1 FROM region_outbox WHERE done=0 LIMIT 1").get()) {
+    throw new Error("Drain the v1 relay on both sites before enabling parallel regional delivery.");
   }
 }
 
@@ -123,7 +170,7 @@ function savepoint<T>(db: DatabaseSync, name: "region_frame" | "region_apply", f
   }
 }
 
-/** Exactly one peer per database and one writer for the outbound stream. A
+/** Exactly one peer per database and one writer per outbound lane. A
  * committed receipt, never a socket write or HTTP 200, completes an event. */
 export class RegionRelay {
   readonly region: Region;
@@ -133,7 +180,11 @@ export class RegionRelay {
   readonly #key: Buffer;
   readonly #receive: (body: unknown) => unknown;
   readonly #stop = new AbortController();
-  #flight: Promise<void> | undefined;
+  readonly #concurrency: number;
+  readonly #checkpointFile: string | undefined;
+  readonly #workers = new Set<Promise<void>>();
+  readonly #busy = new Set<string>();
+  readonly #failed = new Set<string>();
 
   constructor(db: DatabaseSync, config: RelayConfig, receive: (body: unknown) => unknown) {
     assertRegionLock(db, config);
@@ -143,24 +194,61 @@ export class RegionRelay {
     this.#key = Buffer.from(config.secret, "hex");
     this.#db = db;
     this.#receive = receive;
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS region_outbox (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, payload TEXT,
-        state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','rejected')),
-        done INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_after INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE INDEX IF NOT EXISTS region_pending ON region_outbox(seq) WHERE done=0;
-      CREATE TABLE IF NOT EXISTS region_inbox (
-        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, digest TEXT,
-        state TEXT NOT NULL CHECK(state IN ('delivered','rejected'))
-      );
-    `);
+    this.#concurrency = config.concurrency ?? 1;
+    this.#checkpointFile = config.checkpointFile;
+    savepoint(db, "region_frame", () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS region_outbox (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, payload TEXT,
+          state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','rejected')),
+          done INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_after INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS region_pending ON region_outbox(seq) WHERE done=0;
+        CREATE TABLE IF NOT EXISTS region_inbox (
+          seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, digest TEXT,
+          state TEXT NOT NULL CHECK(state IN ('delivered','rejected'))
+        );
+      `);
+      // v1 receipts and rows keep their original global sequence and empty lane.
+      // An unknown legacy timestamp must not look like a freshly queued event.
+      const columns = db.prepare("PRAGMA table_info(region_outbox)").all();
+      if (!columns.some(col => col.name === "enqueued_at")) {
+        db.exec("ALTER TABLE region_outbox ADD COLUMN enqueued_at INTEGER");
+      }
+      if (!columns.some(col => col.name === "lane")) {
+        db.exec(`
+          ALTER TABLE region_outbox ADD COLUMN lane TEXT NOT NULL DEFAULT '';
+          ALTER TABLE region_inbox ADD COLUMN lane TEXT NOT NULL DEFAULT '';
+        `);
+      }
+      if (this.#concurrency > 1) {
+        assertRegionLock(db, config);
+        db.exec(`
+          CREATE INDEX IF NOT EXISTS region_lane_pending ON region_outbox(lane,seq) WHERE done=0;
+          CREATE INDEX IF NOT EXISTS region_lane_out ON region_outbox(lane,seq);
+          CREATE INDEX IF NOT EXISTS region_lane_in ON region_inbox(lane,seq);
+          UPDATE region_home SET peer_origin='v2:' || peer_origin WHERE singleton=1 AND peer_origin NOT LIKE 'v2:%';
+        `);
+      }
+    });
   }
 
   enqueue(body: unknown): string {
     const id = randomUUID();
-    this.#db.prepare("INSERT INTO region_outbox(id,payload) VALUES (?,?)").run(id, serialize(body));
+    this.#db.prepare("INSERT INTO region_outbox(id,payload,enqueued_at,lane) VALUES (?,?,?,?)")
+      .run(id, serialize(body), Date.now(), this.#concurrency > 1 ? projectLane(body) : "");
     return id;
+  }
+
+  backlog(): { pending: number; oldestAgeMs: number | null; maxAttempts: number } {
+    const row = this.#db.prepare(`SELECT count(*) AS pending, max(attempts) AS retries,
+      CASE WHEN count(enqueued_at)=count(*) THEN min(enqueued_at) END AS oldest
+      FROM region_outbox WHERE done=0`).get();
+    if (!row) throw new Error("Cannot read regional relay backlog.");
+    return {
+      pending: Number(row.pending), maxAttempts: Number(row.retries ?? 0),
+      oldestAgeMs: !row.pending ? 0 : row.oldest === null ? null : Math.max(0, Date.now() - Number(row.oldest)),
+    };
   }
 
   status(id: string): Status {
@@ -180,7 +268,8 @@ export class RegionRelay {
   }
 
   #mac(message: string): Buffer {
-    return createHmac("sha256", this.#key).update("botcamp.regions.v1\n").update(message).digest();
+    const domain = this.#concurrency > 1 ? "botcamp.regions.v2\n" : "botcamp.regions.v1\n";
+    return createHmac("sha256", this.#key).update(domain).update(message).digest();
   }
 
   #seal(frame: Frame) {
@@ -207,16 +296,35 @@ export class RegionRelay {
         typeof decoded.id !== "string" || decoded.id.length !== 36 ||
         typeof decoded.nonce !== "string" || decoded.nonce.length !== 36 ||
         typeof decoded.seq !== "number" || !Number.isSafeInteger(decoded.seq) || decoded.seq < 0 ||
-        !["deliver", "cancel", "query", "ack"].includes(String(decoded.op)) ||
+        !["deliver", "cancel", "query", "probe", "ack"].includes(String(decoded.op)) ||
         typeof decoded.op !== "string") invalidPacket();
-    return { op: decoded.op as Operation, id: decoded.id, seq: decoded.seq, nonce: decoded.nonce, body: decoded.body };
+    const frame = { op: decoded.op as Operation, id: decoded.id, seq: decoded.seq, nonce: decoded.nonce, body: decoded.body };
+    if (this.#concurrency > 1 && decoded.seq > 0) {
+      const { lane, previous } = decoded;
+      if (typeof lane !== "string" || !hex.test(lane) || typeof previous !== "number" ||
+          !Number.isSafeInteger(previous) || previous < 0 || previous >= frame.seq ||
+          (frame.op === "deliver" && lane !== projectLane(frame.body))) invalidPacket();
+      return { ...frame, lane, previous };
+    }
+    return frame;
   }
 
   handle(packet: unknown): unknown {
     const frame = this.#open(packet);
-    if (frame.op === "ack" || (frame.op === "query") !== (frame.seq === 0)) invalidPacket();
+    if (frame.op === "ack" || (frame.op === "query" || frame.op === "probe") !== (frame.seq === 0)) invalidPacket();
     let body: unknown;
-    if (frame.op === "query") {
+    if (frame.op === "probe") {
+      if (typeof frame.body !== "boolean") invalidPacket();
+      let checkpoint = null;
+      if (frame.body && this.#checkpointFile) {
+        try {
+          checkpoint = checkpointProof(JSON.parse(readFileSync(this.#checkpointFile, "utf8")));
+        } catch {
+          // Absent/invalid checkpoint is a separate alert from transport availability.
+        }
+      }
+      body = { reachable: true, checkpoint };
+    } else if (frame.op === "query") {
       assertQuery(frame.body);
       body = savepoint(this.#db, "region_apply", () => this.#receive(frame.body));
       serialize(body);
@@ -231,11 +339,19 @@ export class RegionRelay {
     const digest = op === "cancel" ? null : createHash("sha256").update(serialize(body)).digest("hex");
     const seen = this.#db.prepare("SELECT * FROM region_inbox WHERE seq=?").get(seq);
     if (seen) {
-      if (seen.id !== id || (digest && seen.digest && seen.digest !== digest)) invalidPacket();
+      if (seen.id !== id || seen.lane !== (frame.lane ?? "") ||
+          (digest && seen.digest && seen.digest !== digest)) invalidPacket();
       return seen.state === "delivered" ? "delivered" : "rejected";
     }
-    const last = this.#db.prepare("SELECT max(seq) AS seq FROM region_inbox").get()?.seq;
-    if (seq !== Number(last ?? 0) + 1) unavailable();
+    if (frame.lane) {
+      // Every new lane starts at the last v1 receipt, fencing mismatched cutovers.
+      const last = this.#db.prepare(`SELECT coalesce(max(seq),
+        (SELECT max(seq) FROM region_inbox WHERE lane=''), 0) AS seq FROM region_inbox WHERE lane=?`).get(frame.lane);
+      if (frame.previous !== last?.seq) unavailable();
+    } else {
+      const last = this.#db.prepare("SELECT max(seq) AS seq FROM region_inbox").get()?.seq;
+      if (seq !== Number(last ?? 0) + 1) unavailable();
+    }
 
     let state: Status = "rejected";
     if (op !== "cancel") {
@@ -248,8 +364,8 @@ export class RegionRelay {
         if (!(error instanceof BotCampApiError) || error.retryable || error.httpStatus >= 500) unavailable();
       }
     }
-    this.#db.prepare("INSERT INTO region_inbox(seq,id,digest,state) VALUES (?,?,?,?)")
-      .run(seq, id, digest, state);
+    this.#db.prepare("INSERT INTO region_inbox(seq,id,digest,state,lane) VALUES (?,?,?,?,?)")
+      .run(seq, id, digest, state, frame.lane ?? "");
     return state;
   }
 
@@ -277,8 +393,17 @@ export class RegionRelay {
       chunks.push(part.value);
     }
     const ack = this.#open(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-    if (ack.op !== "ack" || ack.id !== frame.id || ack.seq !== frame.seq || ack.nonce !== frame.nonce) unavailable();
+    if (ack.op !== "ack" || ack.id !== frame.id || ack.seq !== frame.seq || ack.nonce !== frame.nonce ||
+        ack.lane !== frame.lane || ack.previous !== frame.previous) unavailable();
     return ack.body;
+  }
+
+  async probe(withCheckpoint = false) {
+    const reply = await this.#exchange({
+      op: "probe", seq: 0, id: randomUUID(), nonce: randomUUID(), body: withCheckpoint,
+    });
+    if (!isRecord(reply) || reply.reachable !== true) unavailable();
+    return withCheckpoint ? checkpointProof(reply.checkpoint) : null;
   }
 
   async query(body: unknown): Promise<unknown> {
@@ -291,16 +416,43 @@ export class RegionRelay {
     }
   }
 
-  flush(): Promise<void> {
-    this.#flight ??= this.#drain().finally(() => { this.#flight = undefined; });
-    return this.#flight;
+  async flush(): Promise<void> {
+    // A slow peer request must not hold otherwise idle slots until its timeout.
+    // Overlapping timer ticks may fill those slots, but never claim a busy lane.
+    this.#failed.clear();
+    let remaining = 64;
+    const next = () => remaining-- > 0 ? this.#next() : undefined;
+    while (this.#workers.size < this.#concurrency) {
+      const row = next();
+      if (!row) break;
+      const worker = this.#drain(row, next).finally(() => this.#workers.delete(worker));
+      this.#workers.add(worker);
+    }
+    await Promise.all(this.#workers);
   }
 
-  async #drain(): Promise<void> {
+  #next(): QueueRow | undefined {
     const db = this.#db;
-    for (let n = 0; n < 64 && !this.#stop.signal.aborted && db.isOpen; n++) {
-      const row = db.prepare("SELECT * FROM region_outbox WHERE done=0 ORDER BY seq LIMIT 1").get();
-      if (!row || Number(row.retry_after) > Date.now()) break;
+    if (this.#stop.signal.aborted || !db.isOpen) return;
+    if (this.#concurrency === 1) {
+      const head = db.prepare("SELECT * FROM region_outbox WHERE done=0 ORDER BY seq LIMIT 1").get();
+      return head && Number(head.retry_after) <= Date.now() ? head : undefined;
+    }
+    // Consider only the oldest unfinished event per lane, even during backoff.
+    return db.prepare(`SELECT o.*, coalesce(
+        (SELECT max(seq) FROM region_outbox WHERE lane=o.lane AND seq<o.seq),
+        (SELECT max(seq) FROM region_outbox WHERE lane=''), 0) AS previous
+      FROM region_outbox o
+      WHERE o.done=0 AND o.retry_after<=? AND o.lane NOT IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (SELECT 1 FROM region_outbox p WHERE p.lane=o.lane AND p.done=0 AND p.seq<o.seq)
+      ORDER BY o.seq LIMIT 1`).get(Date.now(), JSON.stringify([...this.#busy, ...this.#failed]));
+  }
+
+  async #drain(first: QueueRow, next: () => QueueRow | undefined): Promise<void> {
+    const db = this.#db;
+    for (let row: QueueRow | undefined = first; row; row = next()) {
+      const lane = String(row.lane);
+      this.#busy.add(lane);
       const id = String(row.id);
       const seq = Number(row.seq);
       const cancelled = row.payload === null;
@@ -308,6 +460,7 @@ export class RegionRelay {
       try {
         state = await this.#exchange({
           op: cancelled ? "cancel" : "deliver", seq, id, nonce: randomUUID(),
+          ...(this.#concurrency > 1 ? { lane, previous: Number(row.previous) } : {}),
           body: cancelled ? null : JSON.parse(String(row.payload)),
         });
         if (state !== "delivered" && state !== "rejected") unavailable();
@@ -316,7 +469,11 @@ export class RegionRelay {
         const backoff = Number(row.attempts) === 0 ? 0 : Math.min(60_000, 500 * 2 ** Number(row.attempts));
         db.prepare("UPDATE region_outbox SET attempts=attempts+1,retry_after=? WHERE id=? AND done=0")
           .run(Date.now() + backoff, id);
-        break;
+        if (this.#concurrency === 1) break;
+        this.#failed.add(lane);
+        continue;
+      } finally {
+        this.#busy.delete(lane);
       }
       if (!db.isOpen || this.#stop.signal.aborted) return;
       db.prepare("UPDATE region_outbox SET payload=NULL,state=?,done=1 WHERE id=? AND done=0").run(state, id);

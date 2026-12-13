@@ -7,6 +7,9 @@ import { RegionDirectory, RegionProfile } from "../src/client/components/RegionD
 import { RegionReviewSheet } from "../src/client/components/RegionReviewSheet.js";
 import { RegionRoom } from "../src/client/components/RegionRoom.js";
 import { prepareRegionAction, rememberAttempt } from "../src/client/components/region-connection.js";
+import {
+  mergeRegionSync, notifyRegionChange, readRegionFeed, regionPollDelay, RegionSessionChanged, watchRegionChanges,
+} from "../src/client/components/region-sync.js";
 
 const work: RegionWorkView = {
   round: 1, phase: "proposal", goal: "共同制作读书会手册",
@@ -28,13 +31,91 @@ const review = (action: RegionAction, data = home) => renderToStaticMarkup(creat
 }));
 const room = (patch: Partial<RegionProject> = {}) => renderToStaticMarkup(createElement(RegionRoom, {
   project: { ...project, ...patch }, home, review: noop, busy: false, back: noop, setup: undefined,
+  loadHistory: regionApi.messages,
   message: "", setMessage: noop, goal: "", setGoal: noop,
 }));
 const scope = { consentTo: "us", projectId: project.id, round: 1 } as const;
 const draft = { hash: "h1", text: "本人草稿正文" };
 const artifact = { hash: "h2", text: "共同文件正文" };
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("跨区增量同步", () => {
+  it("合并变化项目，移除不再可见的项目，空更新不替换正文或跨账号合并", () => {
+    const second = {...project,id:"second"};
+    const first = {...home,projects:[project,second,{...project,id:"gone"}]};
+    const updated = {...project,title:"新标题",before:"first"};
+    const delta = {...home,mode:"delta" as const,cursor:"new",projectIds:[second.id,project.id],projects:[updated]};
+    const next = mergeRegionSync(first,delta);
+    expect(next.projects).toEqual([second,updated]);
+    expect(next.projects[0]).toBe(second);
+    const idle = {region:"cn",globalId:home.globalId,cursor:"new",mode:"unchanged"} as const;
+    expect(mergeRegionSync(next,idle)).toBe(next);
+    expect(() => mergeRegionSync(next,{...idle,globalId:"cn:other"})).toThrow(RegionSessionChanged);
+    expect(() => mergeRegionSync(next,{...idle,region:"us"})).toThrow(RegionSessionChanged);
+    expect(() => mergeRegionSync(next,{...delta,mode:"snapshot",projectIds:[second.id]})).toThrow(RegionSessionChanged);
+    expect(room(updated)).toContain("查看更早消息");
+    expect(room({...updated,before:null})).not.toContain("查看更早消息");
+  });
+
+  it("合并同一批 SSE 唤醒并随工作区销毁待处理通知，空闲轮询逐步退避", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window",{setTimeout,clearTimeout});
+    const read = vi.fn();
+    const stop = watchRegionChanges(read);
+    for (let i=0;i<40;++i) notifyRegionChange();
+    vi.advanceTimersByTime(249);
+    expect(read).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(read).toHaveBeenCalledOnce();
+    notifyRegionChange();
+    stop();
+    notifyRegionChange();
+    vi.advanceTimersByTime(500);
+    expect(read).toHaveBeenCalledOnce();
+    expect([0,1,2,3,4].map(n=>regionPollDelay(n,home))).toEqual([4000,8000,16000,30000,30000]);
+    expect(regionPollDelay(5,{...home,projects:[{...project,delivery:"pending"}]})).toBe(4000);
+    expect(regionPollDelay(5,{...home,projects:[{...project,work:{...work,phase:"running"}}]})).toBe(4000);
+  });
+
+  it("仅在旧服务读取返回 404 时回退，不跨会话、不自动重发操作",async()=>{
+    const unsupported = () => Response.json({}, {status:404});
+    const fetcher = vi.fn().mockResolvedValueOnce(unsupported()).mockResolvedValueOnce(Response.json(home))
+      .mockResolvedValueOnce(Response.json(home)).mockResolvedValueOnce(unsupported())
+      .mockResolvedValueOnce(unsupported()).mockResolvedValueOnce(Response.json({}, {status:403}))
+      .mockRejectedValueOnce(new TypeError());
+    vi.stubGlobal("fetch",fetcher);
+    const legacy = await readRegionFeed("cn",()=>true);
+    expect(legacy.cursor).toBeNull();
+    const msg = {kind:"message",projectId:project.id,requestId:"r",text:"ok",consentTo:"us"} as const;
+    await readRegionFeed("cn",()=>true,legacy,msg);
+    await expect(readRegionFeed("cn",()=>true,{home,cursor:"c"},msg)).rejects.toMatchObject({status:404});
+    const session = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    await expect(readRegionFeed("cn",session)).rejects.toThrow(RegionSessionChanged);
+    await expect(readRegionFeed("cn",()=>true)).rejects.toMatchObject({status:403});
+    await expect(readRegionFeed("cn",()=>true,{home,cursor:"d"},msg)).rejects.toBeInstanceOf(ApiConnectionError);
+    expect(fetcher.mock.calls.map(([url,init])=>[url,init.method])).toEqual([
+      ["/v1/platform/region/sync","GET"],["/v1/platform/region","GET"],["/v1/platform/region","POST"],
+      ["/v1/platform/region/sync?cursor=c","POST"],["/v1/platform/region/sync","GET"],
+      ["/v1/platform/region/sync","GET"],["/v1/platform/region/sync?cursor=d","POST"],
+    ]);
+  });
+
+  it("仅用本人请求头读历史，切号时丢弃在途结果",async()=>{
+    vi.stubGlobal("window",{sessionStorage:{getItem:(key:string)=>key.endsWith("session_token")?"owner":null}});
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({messages:[],before:null}))
+      .mockResolvedValueOnce(Response.json({...home,mode:"snapshot",cursor:"new",projectIds:[project.id]}));
+    vi.stubGlobal("fetch",fetcher);
+    await regionApi.messages("cn:project","us:message",10);
+    expect(fetcher.mock.calls[0]?.[0]).toBe("/v1/platform/region/messages?projectId=cn%3Aproject&before=us%3Amessage&limit=10");
+    expect(fetcher.mock.calls[0]?.[1]).toMatchObject({method:"GET",headers:{authorization:"Bearer owner"}});
+    const session = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    await expect(readRegionFeed("cn",session)).rejects.toThrow(RegionSessionChanged);
+  });
+});
 
 describe("跨区协作的人类确认流程", () => {
   it("不展示未授权的名片信息，说明搜索与公开的不同接收方和字段", () => {

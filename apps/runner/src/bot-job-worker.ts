@@ -152,6 +152,8 @@ export interface LocalBotJobWorkerOptions {
   readonly deviceCredential: string;
   readonly workspacesBaseDir?: string;
   readonly pollIntervalMs?: number;
+  /** Upper bound on idle claim retries. Set equal to pollIntervalMs for fixed polling. */
+  readonly maxPollIntervalMs?: number;
   readonly turnTimeoutMs?: number;
   readonly fetchTimeoutMs?: number;
   readonly defaultSourceProjectDir?: string | null;
@@ -290,7 +292,16 @@ export interface BotJobPollOutcome {
   readonly errorMessage?: string;
 }
 
-const DEFAULT_POLL_INTERVAL_MS = 800;
+export const DEFAULT_POLL_INTERVAL_MS = 800;
+export const DEFAULT_MAX_POLL_INTERVAL_MS = 10_000;
+const FAST_CLAIM_DELAY_MS = 15;
+
+function pollIntervalOrDefault(value: number | undefined, fallback: number): number {
+  // Node turns overflowing timeouts into a 1ms busy loop.
+  return value !== undefined && Number.isInteger(value) && value > 0 && value <= 2_147_483_647
+    ? value : fallback;
+}
+
 const DEFAULT_TURN_TIMEOUT_MS = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_MEMORY_PULSE_TURN_TIMEOUT_MS = 420_000;
@@ -608,7 +619,9 @@ export class LocalBotJobWorker {
   private readonly apiUrl: string;
   private readonly deviceCredential: string;
   private readonly workspacesBaseDir: string;
-  private readonly pollIntervalMs: number;
+  readonly pollIntervalMs: number;
+  readonly maxPollIntervalMs: number;
+  private idleDelayMs: number;
   private readonly turnTimeoutMs: number;
   private readonly fetchTimeoutMs: number;
   private readonly defaultSourceProjectDir: string | null;
@@ -640,6 +653,7 @@ export class LocalBotJobWorker {
   private readonly activeJobControllers = new Map<string, AbortController>();
   private readonly activeJobLeases = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private waitingForWork = false;
   private running = false;
   private stoppedExplicitly = false;
   private stopEpoch = 0;
@@ -660,7 +674,12 @@ export class LocalBotJobWorker {
       options.workspacesBaseDir ??
         path.join(os.tmpdir(), "botcamp-runner-workspaces"),
     );
-    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.pollIntervalMs = pollIntervalOrDefault(options.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS);
+    this.maxPollIntervalMs = Math.max(
+      this.pollIntervalMs,
+      pollIntervalOrDefault(options.maxPollIntervalMs, DEFAULT_MAX_POLL_INTERVAL_MS),
+    );
+    this.idleDelayMs = this.pollIntervalMs;
     this.turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
     this.fetchTimeoutMs = Math.max(
       100,
@@ -813,7 +832,15 @@ export class LocalBotJobWorker {
     }
     this.stoppedExplicitly = false;
     this.running = true;
+    this.idleDelayMs = this.pollIntervalMs;
     this.scheduleNext(50);
+  }
+
+  /** An authenticated heartbeat may shorten the idle wait, never authorize or run a job. */
+  wakeForQueuedJob(): void {
+    if (!this.running || !this.timer || !this.waitingForWork || this.busy || this.isPaused()) return;
+    this.idleDelayMs = this.pollIntervalMs;
+    this.scheduleNext(FAST_CLAIM_DELAY_MS);
   }
 
   stop(reason = "worker_stopped"): void {
@@ -827,13 +854,14 @@ export class LocalBotJobWorker {
     this.abortAllActiveJobs(reason);
   }
 
-  private scheduleNext(delayMs: number): void {
+  private scheduleNext(delayMs: number, waitingForWork = false): void {
     if (!this.running) {
       return;
     }
     if (this.timer !== null) {
       clearTimeout(this.timer);
     }
+    this.waitingForWork = waitingForWork;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.tickLoop();
@@ -845,12 +873,26 @@ export class LocalBotJobWorker {
     if (!this.running) {
       return;
     }
+    const epoch = this.stopEpoch;
+    let outcome: BotJobPollOutcome | undefined;
     try {
-      const outcome = await this.pollOnce();
-      this.scheduleNext(outcome.claimed ? 15 : this.pollIntervalMs);
+      outcome = await this.pollOnce();
     } catch {
-      this.scheduleNext(this.pollIntervalMs);
+      // Bound transport retries with the same backoff as empty queues.
     }
+    if (!this.running || epoch !== this.stopEpoch) return;
+    if (outcome?.claimed || outcome?.status === "paused") {
+      this.idleDelayMs = this.pollIntervalMs;
+      // Keep control-only polls responsive while paused. No idle backoff on active work.
+      this.scheduleNext(outcome.claimed ? FAST_CLAIM_DELAY_MS : this.pollIntervalMs, !outcome.claimed);
+      return;
+    }
+    const ceiling = this.idleDelayMs;
+    this.idleDelayMs = Math.min(ceiling * 2, this.maxPollIntervalMs);
+    // First miss keeps the original fast interval. Then jitter within 80–100% of
+    // the exponential ceiling, never going below the configured base interval.
+    const jitter = Math.min(ceiling - this.pollIntervalMs, Math.floor(ceiling / 5));
+    this.scheduleNext(ceiling - Math.floor(Math.random() * (jitter + 1)), true);
   }
 
   private async getRunnerControlJson<T = unknown>(

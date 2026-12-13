@@ -44,6 +44,7 @@ import {
 } from "./components/NewTaskHomeStage.js";
 import { CreateCircleModal, PlazaStage, type PlazaComposerDraft } from "./components/PlazaStage.js";
 import { OpportunityHome } from "./components/OpportunityHome.js";
+import { notifyRegionChange } from "./components/region-sync.js";
 import { WorkspaceStage } from "./components/WorkspaceStage.js";
 import { needsFollowup } from "./components/WorkspaceInbox.js";
 import type {
@@ -2492,6 +2493,10 @@ export function App() {
       };
 
       const applyBusinessEvent = (): void => {
+        if (evt.type === "region.updated" || rawEvt.type === "region.updated") {
+          notifyRegionChange();
+          return;
+        }
         if (evt.type === "sync.applied" || rawEvt.type === "sync.applied") {
           void refreshThreads(streamGen);
           void refreshFeed(undefined, undefined, undefined, {
@@ -3074,6 +3079,7 @@ export function App() {
       const evt = normalizeRealtimeEventObject(parsedJson);
       const payload = extractRealtimePayloadRecord(evt.payload);
       if (evt.type === "connected" || rawEvt.type === "connected") {
+        notifyRegionChange();
         const rawTop = evt as unknown as Record<string, unknown>;
         const incomingEpoch =
           typeof payload["server_epoch"] === "string"
@@ -3142,6 +3148,7 @@ export function App() {
     const eventNames = [
       "message",
       "connected",
+      "region.updated",
       "sync.applied",
       "im.message.created",
       "im.message.updated",
