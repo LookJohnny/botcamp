@@ -17,6 +17,7 @@ In a clean checkout or extracted portable archive, set the following on each hos
 | Variable | CN host | US host |
 | --- | --- | --- |
 | `BOTCAMP_REGION` | `cn` | `us` |
+| `BOTCAMP_REGION_ADMISSION` | `closed` by default | `closed` by default |
 | `BOTCAMP_DOMAIN` | `cn.example.com` | `us.example.com` |
 | `BOTCAMP_PEER_URL` | `https://us.example.com` | `https://cn.example.com` |
 | `BOTCAMP_RELAY_CONCURRENCY` | `1` by default | `1` by default |
@@ -36,6 +37,27 @@ curl -fsS "https://$BOTCAMP_DOMAIN/v1/regions/info"
 ```
 
 Check that the last result gives the intended home region. The first regional startup binds the SQLite database to the local region and the peer origin. Later startups refuse missing regional configuration or a different region or origin. A region label cannot verify physical location. Retain independent evidence of the host, volume and backup locations.
+
+## Regional account registration
+
+The regional gateway rejects signups when the registration cap is missing or invalid. For an approved restricted pilot set `BOTCAMP_REGION_ADMISSION=invite` on both sites before creating the API containers. Reserve `open` for approved public access. A new policy starts at its configured cap. Restarting preserves a stricter saved policy. Lowering the cap clamps the saved setting. Raising the cap on existing storage requires an explicit operator command to resume. Changing the cap requires recreating only the API container. Always verify both `region` and `admission` in `GET /v1/regions/info` afterwards.
+
+The following commands require access to the local API container, its database and the relay key. Never pass the operator flag to an ordinary service or Runner. Use the same `stack` variable as above. Keep issue output private. Never send it to a log or include it in support evidence.
+
+```bash
+operator=("${stack[@]}" exec -T -e BOTCAMP_ADMISSION_OPERATOR=1 api node services/api/dist/cli.js admission)
+"${operator[@]}" status
+"${operator[@]}" set closed
+# Resume only within the approved scope.
+"${operator[@]}" set invite
+umask 077
+invitation_file=$(mktemp)
+"${operator[@]}" issue 3600 1 > "$invitation_file"
+# To revoke later, supply only the non-secret id from the protected file.
+# "${operator[@]}" revoke INVITATION_ID
+```
+
+The example issues a one-hour, one-use code. The JSON contains `id`, `invitation_code`, `expires_at` and `uses`. Use an approved private channel for delivery and remove the temporary copy afterwards. The TTL range is 1–2592000 seconds and the use limit is 1–100. The database stores a digest. Never put the code into a URL. Regional signups must send the intended `home_region` and, in invite mode, the site's `invitation_code` in the JSON body of `POST /v1/platform/auth/register`. Registration, the regional identity, session and code consumption commit together. Pausing leaves existing sign-in, sync and export available. After a restore, keep registration closed until invitation use, revocations and expiry have been reconciled.
 
 ## Parallel delivery and upgrades
 

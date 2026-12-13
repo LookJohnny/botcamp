@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalBotJobWorker } from "../apps/runner/src/bot-job-worker.js";
+import goals from "../docs/qa/v56-model-goals.json" with { type: "json" };
 import { RegionWork } from "../services/api/src/a2a/region-work.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 
@@ -75,6 +76,7 @@ function side(isHost: boolean) {
     });
     expect((await worker.pollOnce()).status).toBe("completed");
     expect(prompts).toHaveLength(1);
+    if (!prompts[0]) throw new Error("Missing device-local model request");
     expect(prompts[0]).not.toContain("PRIVATE");
     return prompts[0];
   }
@@ -117,18 +119,73 @@ function setup(goal = "制作活动手册") {
   return { a, b, proposal, grantBoth, review };
 }
 
+// Reconstructed from the V56 acceptance report. Neither the original prompts
+// nor the exact model outputs were archived.
+const reconstructedGoal = goals["Q1-A"];
+const agenda = "流程共90分钟。签到10分钟，制作60分钟，展示20分钟。";
+const rules = "报名请现场登记，限20人。验收要求为每人交1件作品。";
+
 describe("Regional co-delivery using isolated member stores", () => {
   it("preserves the agreed scope without assigning extra responsibilities to either writer", () => {
-    const goal = "发起方只写流程。受邀方只写报名和验收，限20人，每人交1件作品。";
-    const { a, b, grantBoth } = setup(goal);
+    const { a, b, grantBoth } = setup(reconstructedGoal);
     grantBoth();
     for (const [owner, role] of [[a, "发起方"], [b, "受邀方"]] as const) {
       const prompt = owner.claim()?.prompt;
       expect(prompt).toContain("你是" + role);
-      expect(prompt).toContain(goal);
+      expect(prompt).toContain(reconstructedGoal);
+      expect(prompt).toContain("现场登记，限20人，每人交1件作品");
+      expect(prompt).toContain("主体、动作、数字、单位和限定条件");
+      expect(prompt).toContain("不得把限定条件移到其他动作或主体");
+      expect(prompt).toContain("未定的事项保持未定");
       expect(prompt).not.toMatch(/负责方案与具体实施|负责配套细节、验证方法与风险/);
       expect(prompt).toContain("不得自行指定责任人");
     }
+  });
+
+  it("Q1-A leaves the reconstructed misattribution private for owner rejection, without rewriting or retry", async () => {
+    const { a, b, grantBoth } = setup(reconstructedGoal);
+    grantBoth();
+    const incorrect = "报名登记，限20人。每人交1件作品，现场完成验收。";
+    await b.run(incorrect);
+    expect(b.view()).toMatchObject({
+      goal: reconstructedGoal, phase: "preview", draft: { text: incorrect }, myShared: false, myApproved: false,
+    });
+    expect(b.events).toEqual([]);
+    expect(b.claim()).toBeNull();
+    expect(JSON.stringify(a.view())).not.toContain(incorrect);
+    b.act("stop", 1);
+    a.receive(b.take());
+    expect(a.view()).toMatchObject({ phase: "stopped", peerShared: false, artifact: null });
+    expect(b.view()?.draft).toBeNull();
+  });
+
+  it.each([
+    ["Q1-A", reconstructedGoal, agenda, rules],
+    ["Q1-B", goals["Q1-B"], rules, agenda],
+    ["Q1-C1", goals["Q1-C1"], agenda, "线上报名。验收在现场进行。"],
+    ["Q1-C2", goals["Q1-C2"], agenda, "请现场登记。验收地点未定。"],
+    ["Q1-C3", goals["Q1-C3"], "到场后登记。验收地点待定。", agenda],
+  ])("%s keeps each owner's complete fixture contribution bound to its role", async (_id, goal, hostText, peerText) => {
+    const { a, b, grantBoth } = setup(goal);
+    grantBoth();
+    for (const [owner, role, text] of [[a, "发起方", hostText], [b, "受邀方", peerText]] as const) {
+      const body = JSON.parse(await owner.run(text)) as { messages: { role: string; content: string }[] };
+      const prompt = body.messages.find(m => m.role === "user")?.content;
+      expect(prompt).toContain("你是" + role);
+      expect(prompt).toContain(JSON.stringify({ 目标: goal }));
+      expect(owner.view()).toMatchObject({ goal, phase: "preview", draft: { text } });
+      expect(owner.events).toEqual([]);
+    }
+    for (const [owner, peer] of [[a, b], [b, a]] as const) {
+      owner.act("share", 1, { hash: owner.view()?.draft?.hash });
+      peer.receive(owner.take());
+    }
+    // The goal also contains the keywords. Check the exact contribution bodies
+    // separately so a lost or transposed qualifier cannot hide behind the goal.
+    const artifact = a.view()?.artifact;
+    expect(artifact?.text.split(/\n\n## [^\n]+\n\n/).slice(1)).toEqual([goal, hostText, peerText]);
+    expect(b.view()?.artifact).toEqual(artifact);
+    expect(b.view()).toMatchObject({ phase: "review", myApproved: false, peerApproved: false });
   });
 
   it.each([0, 1, 2, 3])("queues work only for both grants (mask %i)", (mask) => {
@@ -241,13 +298,19 @@ describe("Regional co-delivery using isolated member stores", () => {
     expect(b.claim()).toBeNull();
   });
 
-  it("cancels claimed and offline work, fences late receipts, and never runs a second time", () => {
+  it("Q1-D fences offline work and late receipts through revision and both new signatures", async () => {
     const { a, b, grantBoth } = setup();
     grantBoth();
     const job = a.claim();
     if (!job) throw new Error("Missing claim");
+    await b.run("未共享旧稿");
+    const oldDraft = b.view()?.draft;
     b.act("stop", 1);
-    a.receive(b.take());
+    const delayedStop = b.take();
+    expect(b.events).toEqual([]);
+    expect(() => b.act("share", 1, { hash: oldDraft?.hash })).toThrow();
+    a.restart();
+    a.receive(delayedStop);
     expect(a.store.listStopRequestedJobIds(a.selection.deviceId)).toContain(job.job_id);
     expect(() => a.store.completeRunnerJob({
       jobId: job.job_id, leaseEpoch: job.lease_epoch, assistantText: "late",
@@ -255,6 +318,37 @@ describe("Regional co-delivery using isolated member stores", () => {
     expect(a.view()).toMatchObject({ phase: "stopped", draft: null, artifact: null });
     expect(b.claim()).toBeNull();
     expect(a.claim()).toBeNull();
+    a.act("propose", 1, { goal: "改为线上报名，现场验收。" });
+    b.receive(a.take());
+    a.grant(2);
+    b.receive(a.take());
+    expect(a.claim()).toBeNull();
+    expect(b.claim()).toBeNull();
+    b.grant(2);
+    a.receive(b.take());
+    await a.run("线上报名。");
+    await b.run("现场验收。");
+    a.receive(delayedStop);
+    expect(() => a.store.completeRunnerJob({
+      jobId: job.job_id, leaseEpoch: job.lease_epoch, assistantText: "late",
+    })).toThrow();
+    expect(a.view()?.draft?.text).toBe("线上报名。");
+    expect(() => b.act("share", 2, { hash: oldDraft?.hash })).toThrow();
+    for (const [owner, peer] of [[a, b], [b, a]] as const) {
+      owner.act("share", 2, { hash: owner.view()?.draft?.hash });
+      peer.receive(owner.take());
+    }
+    const hash = a.view()?.artifact?.hash;
+    expect(hash).toHaveLength(64);
+    for (const [owner, peer] of [[a, b], [b, a]] as const) {
+      owner.act("approve", 2, { hash });
+      peer.receive(owner.take());
+    }
+    for (const owner of [a, b]) {
+      expect(owner.view()).toMatchObject({ round: 2, phase: "delivered", artifact: { hash } });
+      expect(owner.view()?.artifact?.text).not.toMatch(/未共享旧稿|late/);
+      expect(owner.claim()).toBeNull();
+    }
   });
 
   it("expires both nodes at the shorter local deadline, including a delayed offline grant", () => {

@@ -1,6 +1,7 @@
 import type { RegionWorkAction, RegionWorkView } from "./region-work.js";
 import type { V55Home } from "./v55.js";
 
+export type RegistrationMode = "closed" | "invite" | "open";
 export type RegionCode = "cn" | "us";
 export type RegionDelivery = "pending" | "delivered" | "rejected";
 export interface RegionCard { globalId: string; alias: string; summary: string }

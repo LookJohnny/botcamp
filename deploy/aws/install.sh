@@ -7,6 +7,15 @@ umask 077
   exit 2
 }
 source /etc/botcamp/region.env
+# Validate the reviewed access file before touching disks or the running site.
+[[ -f /etc/botcamp/ingress.env ]] || { echo 'Install the reviewed ingress_bootstrap first.' >&2; exit 2; }
+python3 -I - <<'PYTHON'
+import ipaddress, pathlib, re
+text = pathlib.Path('/etc/botcamp/ingress.env').read_text()
+cfg = re.fullmatch(r'BOTCAMP_PEER_IPV4=([0-9.]+)\nBOTCAMP_REGION_ADMISSION=(closed|invite|open)\n?', text)
+if not cfg or str(ipaddress.IPv4Address(cfg.group(1))) != cfg.group(1):
+    raise SystemExit('Invalid ingress.env')
+PYTHON
 [[ "$BOTCAMP_REGION:$AWS_REGION" == cn:cn-northwest-1 || "$BOTCAMP_REGION:$AWS_REGION" == us:us-east-1 ]]
 [[ "$BOTCAMP_VOLUME_ID" =~ ^vol-[0-9a-f]+$ ]]
 disk=$(lsblk -dnpo NAME,SERIAL | awk -v serial="${BOTCAMP_VOLUME_ID/-/}" '$2==serial {print $1}')
@@ -88,6 +97,7 @@ Requires=docker.service srv-botcamp.mount
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/botcamp/region.env
+EnvironmentFile=/etc/botcamp/ingress.env
 EnvironmentFile=/etc/botcamp/images.env
 WorkingDirectory=/opt/botcamp
 ExecStart=/bin/bash deploy/aws/operate.sh $op

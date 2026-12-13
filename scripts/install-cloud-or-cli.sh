@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.3}"
+# A build environment must never change the public download channel.
+# Install a candidate explicitly with --version, --tarball and --checksums.
+VERSION="1.7.3"
 MODE="cli"
 TARBALL_PATH=""
 CHECKSUM_FILE=""
@@ -36,9 +38,9 @@ Modes:
   --mode cloud    Configure 1-command Docker Compose Public Cloud Server (Caddy HTTPS + SQLite WAL)
 
 CLI Mode Options:
-  --version <ver>       Release version (default: ${VERSION})
+  --version <ver>       Release version (public default: ${VERSION})
   --tarball <path>      Install from a local BotCamp-<ver>-portable.tar.gz archive
-  --checksums <path>    Optional SHA256SUMS.txt file for archive integrity verification
+  --checksums <path>    Trusted SHA256SUMS.txt (required for preview/rc builds)
   --install-dir <dir>   Target runtime directory (default: ${INSTALL_DIR})
   --bin-dir <dir>       Target bin symlink directory (default: ${BIN_DIR})
 
@@ -308,6 +310,14 @@ NODE_SHELVES
 
 install_cli() {
   assert_no_crlf "VERSION" "$VERSION"
+  if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(preview|rc)\.[1-9][0-9]*)?$ ]]; then
+    echo "Error: Invalid release version." >&2
+    exit 1
+  fi
+  if [[ "$VERSION" == *-* && ( -z "$TARBALL_PATH" || -z "$CHECKSUM_FILE" ) ]]; then
+    echo "Error: An internal candidate needs --tarball and --checksums from the approved build." >&2
+    exit 1
+  fi
   assert_no_crlf "INSTALL_DIR" "$INSTALL_DIR"
   assert_no_crlf "BIN_DIR" "$BIN_DIR"
 
@@ -356,9 +366,9 @@ install_cli() {
     fi
     local basename_file expected actual
     basename_file="$(basename "$archive_file")"
-    expected="$(awk -v f="$basename_file" '$2 == f {print $1}' "$CHECKSUM_FILE" | head -n 1)"
-    if [[ -z "$expected" ]]; then
-      echo "Error: No checksum entry found for '$basename_file' in '$CHECKSUM_FILE'." >&2
+    expected="$(awk -v f="$basename_file" '$2 == f {n++; if (NF==2) hash=$1} END {if (n==1) print hash}' "$CHECKSUM_FILE")"
+    if [[ ! "$expected" =~ ^[a-f0-9]{64}$ ]]; then
+      echo "Error: Expected one SHA-256 entry for '$basename_file' in '$CHECKSUM_FILE'." >&2
       exit 1
     fi
     actual="$(compute_sha256_hex "$archive_file")"
@@ -401,6 +411,12 @@ install_cli() {
   if [[ ! -f "$TMP_STAGING_DIR/bin/botcamp" ]]; then
     echo "Error: Archive does not contain required executable 'bin/botcamp'." >&2
     exit 1
+  fi
+  if [[ "$VERSION" == *-* || -e "$TMP_STAGING_DIR/VERSION" ]]; then
+    if [[ ! -f "$TMP_STAGING_DIR/VERSION" || "$(cat "$TMP_STAGING_DIR/VERSION")" != "$VERSION" ]]; then
+      echo "Error: Archive VERSION does not match --version. Existing installation unchanged." >&2
+      exit 1
+    fi
   fi
   chmod 755 "$TMP_STAGING_DIR/bin/botcamp"
   if ! "$TMP_STAGING_DIR/bin/botcamp" --version >/dev/null 2>&1; then

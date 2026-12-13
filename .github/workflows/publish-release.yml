@@ -1,0 +1,54 @@
+name: Publish an approved final draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Final X.Y.Z version without v"
+        required: true
+        type: string
+      commit:
+        description: "Full SHA of the reviewed, tagged source"
+        required: true
+        type: string
+      manifest_sha256:
+        description: "Approved SHA-256 of the final SHA256SUMS.txt"
+        required: true
+        type: string
+      authorize:
+        description: "Type PUBLISH after public acceptance and owner sign-off"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: botcamp-production-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'LookJohnny/botcamp' && github.ref == 'refs/heads/main' && inputs.authorize == 'PUBLISH'
+    environment: production-release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-policy.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify approval, final tag, draft and all asset digests before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_RELEASE: ${{ secrets.APPROVED_RELEASE }}
+          AUTHORIZE: ${{ inputs.authorize }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: node scripts/release-policy.ts publish

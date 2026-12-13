@@ -1,3 +1,4 @@
+import { RegionalAdmission, type RegistrationProof } from "./registration-admission.js";
 import { assertRegionLock, type RelayConfig } from "./a2a/region-relay.js";
 import {
   createHash,
@@ -5389,6 +5390,7 @@ try {
  * - Workspace tasks & artifacts (approval, acceptance, 1-click publish to social feed)
  */
 export class PlatformStore {
+  readonly admission?: RegionalAdmission;
   readonly dbPath: string;
   readonly blobStoreDir: string | null;
   readonly deploymentMode: "saas" | "private";
@@ -5483,6 +5485,7 @@ export class PlatformStore {
       PRAGMA temp_store = MEMORY;
     `);
     this.initSchema();
+    if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
     this.ledger = new BcTaskLedger({
       db: this.db,
@@ -10423,7 +10426,7 @@ export class PlatformStore {
     return this.mapActorRow(this.requireActorRowById(actorId));
   }
 
-  private commitRegisteredHumanAccount(params: {
+  private commitRegisteredHumanAccount(params: RegistrationProof & {
     readonly handle: string;
     readonly displayName: string;
     readonly passwordHash: string | null;
@@ -10432,6 +10435,10 @@ export class PlatformStore {
     readonly avatar_hue?: number;
     readonly avatar_emoji?: string;
   }): AuthSessionResult {
+    if (this.admission && this.isBackupInProgress()) {
+      throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 503,
+        "本站正在备份，暂时无法注册，请稍后重试。", true);
+    }
     const existing = this.getActorRowByHandle(params.handle);
     if (existing) {
       throw new BotCampApiError(
@@ -10485,6 +10492,8 @@ export class PlatformStore {
         bio,
       });
 
+      this.admission?.bind(actorId, params);
+
       // Only auto-subscribe newly registered users to explicitly configured starter system channels
       // (never to arbitrary user-created public channels).
       if (!this.cleanWorkspaceBootstrap) {
@@ -10518,7 +10527,7 @@ export class PlatformStore {
     });
   }
 
-  registerHumanAccount(params: {
+  registerHumanAccount(params: RegistrationProof & {
     readonly handle: string;
     readonly display_name: string;
     readonly password?: string;
@@ -10529,6 +10538,7 @@ export class PlatformStore {
   }): AuthSessionResult {
     const handle = normalizeHandle(params.handle);
     assertHandleNotReserved(handle);
+    this.admission?.preflight(handle, params);
     const displayName = params.display_name.trim();
     if (displayName.length === 0 || displayName.length > 64) {
       throw new BotCampApiError(
@@ -10553,6 +10563,8 @@ export class PlatformStore {
       handle,
       displayName,
       passwordHash,
+      ...(params.home_region !== undefined ? { home_region: params.home_region } : {}),
+      ...(params.invitation_code !== undefined ? { invitation_code: params.invitation_code } : {}),
       ...(params.bio !== undefined ? { bio: params.bio } : {}),
       ...(params.role_title !== undefined
         ? { role_title: params.role_title }
@@ -10566,7 +10578,7 @@ export class PlatformStore {
     });
   }
 
-  async registerHumanAccountAsync(params: {
+  async registerHumanAccountAsync(params: RegistrationProof & {
     readonly handle: string;
     readonly display_name: string;
     readonly password?: string;
@@ -10577,6 +10589,7 @@ export class PlatformStore {
   }): Promise<AuthSessionResult> {
     const handle = normalizeHandle(params.handle);
     assertHandleNotReserved(handle);
+    this.admission?.preflight(handle, params);
     const displayName = params.display_name.trim();
     if (displayName.length === 0 || displayName.length > 64) {
       throw new BotCampApiError(
@@ -10601,6 +10614,8 @@ export class PlatformStore {
       handle,
       displayName,
       passwordHash,
+      ...(params.home_region !== undefined ? { home_region: params.home_region } : {}),
+      ...(params.invitation_code !== undefined ? { invitation_code: params.invitation_code } : {}),
       ...(params.bio !== undefined ? { bio: params.bio } : {}),
       ...(params.role_title !== undefined
         ? { role_title: params.role_title }

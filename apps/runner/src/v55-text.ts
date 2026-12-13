@@ -18,6 +18,13 @@ export interface V55TextSettings {
 
 const instructions = "只根据本次项目快照完成任务，输出可供双方审阅的纯文本。不要执行命令、读写文件、调用工具或代表用户对外承诺。";
 
+export function localTextRequest(model: string, prompt: string) {
+  return {
+    model, stream: false, tools: [], tool_choice: "none", max_tokens: 8192,
+    messages: [{ role: "system", content: instructions }, { role: "user", content: prompt }],
+  };
+}
+
 /** Only device settings can select the loopback model and port. Never forward Runner or provider headers. */
 async function runLocalModel(
   prompt: string, settings: V55TextSettings, signal: AbortSignal, request: typeof fetch,
@@ -30,10 +37,7 @@ async function runLocalModel(
   const response = await request(`http://127.0.0.1:${port}/v1/chat/completions`, {
     method: "POST", redirect: "error", credentials: "omit", signal,
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      model, stream: false, tools: [], tool_choice: "none", max_tokens: 8192,
-      messages: [{ role: "system", content: instructions }, { role: "user", content: prompt }],
-    }),
+    body: JSON.stringify(localTextRequest(model, prompt)),
   });
   if (!response.ok) throw new Error("Local text request failed");
   const result = await response.json() as {

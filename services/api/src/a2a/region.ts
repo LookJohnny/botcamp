@@ -55,14 +55,8 @@ export class RegionService {
     this.store = store;
     this.notifyOwner = notifyOwner;
     this.db = store.getDatabaseHandle();
-    this.relay = new RegionRelay(this.db, config, body => this.receive(body));
+    this.relay = new RegionRelay(this.db, config, body => this.receive(body), () => store.isBackupInProgress());
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS region_accounts(
-        actor TEXT PRIMARY KEY REFERENCES platform_actors(actor_id),
-        gid TEXT NOT NULL UNIQUE, alias TEXT, summary TEXT
-      );
-      CREATE TRIGGER IF NOT EXISTS region_fixed_identity BEFORE UPDATE OF actor, gid ON region_accounts
-        BEGIN SELECT RAISE(ABORT, 'Immutable regional identity'); END;
       CREATE TABLE IF NOT EXISTS region_projects(
         id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES region_accounts(actor),
         local TEXT NOT NULL, peer TEXT NOT NULL, title TEXT NOT NULL,
@@ -123,6 +117,8 @@ export class RegionService {
   }
 
   exchange(packet: unknown) {
+    // During backup the relay only serves signed probes and directory reads.
+    if (this.store.isBackupInProgress()) return this.relay.handle(packet);
     return this.store.runAtomicTransaction(() => this.relay.handle(packet));
   }
 
@@ -244,10 +240,13 @@ export class RegionService {
     if (!["unpublish","close","stop","suggest","dismiss"].includes(kind) && consentTo !== this.relay.peer) {
       throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 403, "请本人核对跨区内容及接收地区后确认。");
     }
-    if (kind !== "suggest" && kind !== "dismiss") {
+    const recordDecision = () => {
       this.db.prepare("INSERT INTO region_decisions VALUES (?,?,?,?,?,?)")
         .run(owner,this.relay.peer,kind,typeof fields.projectId === "string" ? fields.projectId : null,digest(fields),Date.now());
-    }
+    };
+    // A retry with the original request ID replays an existing decision. Only
+    // record consent once, after validating both the key and its content.
+    if (!["suggest","dismiss","invite","message"].includes(kind)) recordDecision();
     if (kind === "search") return;
     if (kind === "publish" || kind === "unpublish") {
       this.db.prepare("UPDATE region_accounts SET alias=?,summary=? WHERE actor=?")
@@ -259,6 +258,7 @@ export class RegionService {
       const peer = globalRef(fields.peerId, this.relay.peer);
       const title = field(fields.title,120);
       if (this.duplicate(owner,fields.requestId,[kind,peer,title])) return;
+      recordDecision();
       const room = this.create({id:this.relay.region+":"+randomUUID(),owner,local:globalId,peer,title,host:1});
       this.send(room,"invite",{title});
       return;
@@ -281,6 +281,7 @@ export class RegionService {
     if (kind === "message") {
       const text = field(fields.text,4000);
       if (this.duplicate(owner,fields.requestId,[kind,room.id,text])) return;
+      recordDecision();
       const id = this.relay.region+":"+randomUUID();
       const at = new Date().toISOString();
       const event = this.send(room,"message",{id,at,text});
@@ -302,6 +303,10 @@ export class RegionService {
     let cards: RegionCard[] = [];
     if (input !== undefined) {
       if (!object(input)) invalid();
+      if (this.store.isBackupInProgress()) {
+        throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 503,
+          "本站正在备份，跨区操作暂时只读。请在备份结束后重试。", true);
+      }
       this.store.runAtomicTransaction(() => this.act(owner,input));
       if (input.kind === "search") {
         const query = field(input.query,80,true);

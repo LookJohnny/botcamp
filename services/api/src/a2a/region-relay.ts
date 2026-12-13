@@ -6,6 +6,8 @@ import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
 export interface RelayConfig {
   readonly region: "cn" | "us";
   readonly peerUrl: string;
+  /** Maximum local registration policy. Missing and unknown values fail closed. */
+  readonly admission?: string;
   /** A single randomly generated 256-bit key for this pair, in hex. Never persisted. */
   readonly secret: string;
   /** 1 keeps the original wire format. Both peers must opt into project FIFO (2–16). */
@@ -87,6 +89,7 @@ export function relayConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayC
     badConfig();
   }
   const config: RelayConfig = { region, peerUrl, secret,
+    ...(env.BOTCAMP_REGION_ADMISSION === undefined ? {} : {admission: env.BOTCAMP_REGION_ADMISSION}),
     ...(env.BOTCAMP_PAIRED_CHECKPOINTS === "1" && env.BOTCAMP_REGION_CHECKPOINT_FILE
       ? { checkpointFile: env.BOTCAMP_REGION_CHECKPOINT_FILE } : {}),
     ...(concurrency === undefined ? {} : { concurrency: /^\d+$/.test(concurrency) ? Number(concurrency) : NaN }),
@@ -182,11 +185,14 @@ export class RegionRelay {
   readonly #stop = new AbortController();
   readonly #concurrency: number;
   readonly #checkpointFile: string | undefined;
+  readonly #paused: () => boolean;
   readonly #workers = new Set<Promise<void>>();
   readonly #busy = new Set<string>();
   readonly #failed = new Set<string>();
 
-  constructor(db: DatabaseSync, config: RelayConfig, receive: (body: unknown) => unknown) {
+  constructor(db: DatabaseSync, config: RelayConfig, receive: (body: unknown) => unknown,
+    paused: () => boolean = () => false) {
+    this.#paused = paused;
     assertRegionLock(db, config);
     this.region = config.region;
     this.peer = this.region === "cn" ? "us" : "cn";
@@ -329,6 +335,7 @@ export class RegionRelay {
       body = savepoint(this.#db, "region_apply", () => this.#receive(frame.body));
       serialize(body);
     } else {
+      if (this.#paused()) unavailable();
       body = savepoint(this.#db, "region_frame", () => this.#apply(frame));
     }
     return this.#seal({ ...frame, op: "ack", body });
@@ -433,7 +440,7 @@ export class RegionRelay {
 
   #next(): QueueRow | undefined {
     const db = this.#db;
-    if (this.#stop.signal.aborted || !db.isOpen) return;
+    if (this.#stop.signal.aborted || !db.isOpen || this.#paused()) return;
     if (this.#concurrency === 1) {
       const head = db.prepare("SELECT * FROM region_outbox WHERE done=0 ORDER BY seq LIMIT 1").get();
       return head && Number(head.retry_after) <= Date.now() ? head : undefined;
@@ -465,7 +472,7 @@ export class RegionRelay {
         });
         if (state !== "delivered" && state !== "rejected") unavailable();
       } catch {
-        if (!db.isOpen || this.#stop.signal.aborted) return;
+        if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
         const backoff = Number(row.attempts) === 0 ? 0 : Math.min(60_000, 500 * 2 ** Number(row.attempts));
         db.prepare("UPDATE region_outbox SET attempts=attempts+1,retry_after=? WHERE id=? AND done=0")
           .run(Date.now() + backoff, id);
@@ -475,7 +482,9 @@ export class RegionRelay {
       } finally {
         this.#busy.delete(lane);
       }
-      if (!db.isOpen || this.#stop.signal.aborted) return;
+      // A backup may have started while awaiting the peer. Replaying the same
+      // envelope after it finishes retrieves the committed peer receipt.
+      if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
       db.prepare("UPDATE region_outbox SET payload=NULL,state=?,done=1 WHERE id=? AND done=0").run(state, id);
     }
   }

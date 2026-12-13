@@ -14,11 +14,11 @@ async function fixture() {
   vi.useFakeTimers();
   gateway = new BotCampApiGateway({
     platformDbPath: ":memory:", cleanWorkspaceBootstrap: true, autoSeedPlatform: false,
-    regionConfig: {region:"cn",peerUrl:"https://us.invalid",secret:randomBytes(32).toString("hex")},
+    regionConfig: {region:"cn",admission:"open",peerUrl:"https://us.invalid",secret:randomBytes(32).toString("hex")},
   });
   const store = gateway.platformStore;
   const account = store.registerHumanAccount({
-    handle:"sync_reader",display_name:"Reader",password:"fixture-2026-Sync!",
+    handle:"sync_reader",home_region:"cn",display_name:"Reader",password:"fixture-2026-Sync!",
   });
   const owner = account.actor.actor_id;
   const db = store.getDatabaseHandle();
@@ -155,4 +155,25 @@ it("rechecks the human session after a remote query and does not release cards a
   });
   expect(result.status).toBe(401);
   expect(JSON.stringify(result.body)).not.toContain("private-card");
+});
+
+it("rejects regional writes during a backup before recording an owner decision, then accepts the original request once",async()=>{
+  const {store,db,token,send,projectId} = await fixture();
+  const pause = vi.spyOn(store,"isBackupInProgress").mockReturnValue(true);
+  const message = {kind:"message",projectId,consentTo:"us",text:"body-1",requestId:"m-1"};
+  if (!gateway) throw Error("Missing gateway");
+  for (const path of ["/v1/platform/region","/v1/platform/region/sync"]) {
+    const result = await gateway.dispatch({
+      path,method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+      body:message,
+    });
+    expect(result.status).toBe(503);
+    expect(result.body).toMatchObject({error:{retryable:true}});
+  }
+  for (const table of ["region_outbox","region_requests","region_messages","region_decisions"]) {
+    expect(db.prepare("SELECT count(*) AS n FROM "+table).get()?.n).toBe(0);
+  }
+  pause.mockReturnValue(false);
+  await send(1);
+  expect(db.prepare("SELECT count(*) AS n FROM region_messages").get()?.n).toBe(1);
 });

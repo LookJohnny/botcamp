@@ -4,13 +4,20 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      manifest_sha256:
+        description: Approved SHA-256 of the corresponding H08 manifest
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
   portable:
-    if: startsWith(github.ref, 'refs/tags/v')
+    env:
+      BOTCAMP_MANIFEST_SHA256: ${{ inputs.manifest_sha256 || vars.BOTCAMP_PUBLISHED_MANIFEST_SHA256 }}
+      BOTCAMP_QA_PLATFORM: linux
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -24,7 +31,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]]
+          [[ "$GITHUB_REF" == refs/tags/v* && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(preview|rc)\.[0-9]+)?$ ]]
+          [[ "$BOTCAMP_MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]] || { echo 'Missing approved release manifest digest'; exit 1; }
           mkdir "$RUNNER_TEMP/portable"
           cd "$RUNNER_TEMP/portable"
           archive="BotCamp-$version-portable.tar.gz"
@@ -33,7 +41,7 @@ jobs:
               "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$file" -o "$file"
           done
           cmp install-cloud-or-cli.sh "$GITHUB_WORKSPACE/scripts/install-cloud-or-cli.sh"
-          awk -v name="$archive" '$2 == name || $2 == "install-cloud-or-cli.sh"' SHA256SUMS.txt | sha256sum -c -
+          BOTCAMP_RELEASE_VERSION="$version" python3 -B "$GITHUB_WORKSPACE/docs/qa/platform/payload.py" "$PWD"
           # Reproduce a restrictive Linux extraction before the Docker build.
           (umask 077; tar -xzf "$archive")
           cmp install-cloud-or-cli.sh "${archive%.tar.gz}/scripts/install-cloud-or-cli.sh"

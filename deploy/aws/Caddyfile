@@ -1,0 +1,51 @@
+{
+	email "{$CADDY_EMAIL}"
+	# Do not persist query strings, headers or request bodies on upstream errors.
+	log default {
+		exclude http.log.access http.log.error
+	}
+}
+
+(clients) {
+	@client {
+		path / /index.html /assets/* /manifest.webmanifest /sw.js /v1/regions/info
+		path /v1/platform/auth/* /v1/platform/events /v1/platform/account/export
+		path /v1/platform/region /v1/platform/region/* /v1/platform/collaboration
+		path /v1/platform/profiles /v1/platform/profiles/* /v1/platform/onboarding/*
+		path /v1/platform/runner/* /v1/runner/* /v1/platform/workspace/*
+		path /v1/platform/im/* /v1/platform/social/* /v1/platform/search /v1/platform/uploads /v1/platform/uploads/*
+		path /v1/platform/circles /v1/platform/circles/* /v1/platform/blocks /v1/platform/moderation/block* /v1/platform/moderation/report
+		path /v1/platform/bots /v1/platform/bots/* /v1/platform/camp/* /v1/platform/ai/* /v1/platform/connectors/capabilities
+		path /v1/platform/sync/* /v1/platform/cli-memory/* /v1/platform/schedules /v1/platform/schedules/*
+		path /v1/platform/shares /v1/platform/shares/* /v1/platform/templates/* /v1/platform/handoffs
+		path /v1/platform/billing/entitlements /v1/platform/billing/contribution-preview /v1/platform/ledger/*
+		path /v1/platform/commercial/* /v1/platform/screening/* /v1/platform/intake-links /v1/platform/intake-links/*
+		path /v1/platform/intake-sessions/* /v1/platform/public-intake/* /v1/platform/public-acceptance/*
+		path /v1/platform/a2a/* /v1/a2a/* /a2a /.well-known/* /v1/mcp/reverse /v1/mcp/reverse/tools
+	}
+	handle @client {
+		reverse_proxy api:4020 {
+			# Caddy passes the original Host (including port) for same-origin checks.
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+https://{$BOTCAMP_DOMAIN} {
+	@exchange {
+		method POST
+		path /v1/regions/exchange
+		remote_ip {$BOTCAMP_PEER_IPV4}/32
+	}
+	handle @exchange {
+		# The gateway still verifies signed envelopes and the regional binding.
+		reverse_proxy api:4020
+	}
+	handle /readyz {
+		reverse_proxy api:4020
+	}
+	import clients
+}

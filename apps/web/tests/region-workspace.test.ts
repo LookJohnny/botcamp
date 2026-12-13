@@ -194,7 +194,13 @@ describe("跨区协作的人类确认流程", () => {
     expect(review(share, local)).toContain(draft.text);
     expect(review({ ...share, round: 0 }, local)).not.toContain("同意共享全文");
     expect(review({ ...share, hash: "other" }, local)).not.toContain(draft.text);
-    expect(room({ work: preview })).not.toContain("验收这一版");
+    const pending = room({ work: preview });
+    expect(pending).toContain(work.goal);
+    expect(pending).toContain(draft.text);
+    expect(pending).toContain("待本人核对");
+    expect(pending).toContain("限定条件");
+    expect(pending).toContain("停止本轮");
+    expect(pending).not.toContain("验收这一版");
     const both = { ...home, projects: [{ ...project, work: shared }] };
     expect(review(approval, both)).toContain("签收不可撤回");
     expect(review(approval, both)).toContain(artifact.text);

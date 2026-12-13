@@ -25,4 +25,12 @@ jobs:
 
       - name: Exercise HTTPS delivery, outage recovery and matched offline backups
         timeout-minutes: 8
-        run: bash deploy/verify-regions.sh
+        id: drill
+        run: |
+          set -euo pipefail
+          bash deploy/verify-regions.sh 2>&1 | tee "$RUNNER_TEMP/botcamp-regions.log"
+      - name: Verify both receipt sets and summarize coverage
+        if: always()
+        env:
+          QA_REGIONS: ${{ steps.drill.outcome }}
+        run: python3 -B docs/qa/platform/summary.py regions "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"

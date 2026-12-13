@@ -49,7 +49,9 @@ bin/botcamp collab region search --api-url "$HOME_API" --json '{"query":"陶杯"
 | stop | projectId、round |
 | suggest / dismiss | projectId、text / projectId、proposalId |
 
-每条新邀请或消息使用新的随机 requestId。同一操作重试复用原编号和原内容。CLI 返回 ok 与 data 或结构化 error。401 需重新登录，403 核对成员身份、授权和目的区，409 需重新读取状态与本轮版本，503 表示对端暂不可用。遇到超时，先用 home 核对记录。
+每条新邀请或消息使用新的随机 requestId。同一操作重试复用原编号和原内容。CLI 返回 ok 与 data 或结构化 error。401 需重新登录，403 核对成员身份、授权和目的区，409 需重新读取状态与本轮版本，503 表示对端暂不可用或本站正在备份。遇到超时，先用 home 核对记录。
+
+本站网关执行在线备份期间，区域主页、增量读取和历史消息仍可查询。提交操作（包括需记录本人同意的搜索）会返回可重试的 503。已在途的回执延后处理，恢复后用原事件编号核对。邀请或消息需要重试时，保持 requestId 和内容不变。两站一致恢复仍须依照[备份手册](../deploy/aws/backup.md)分别停写、排空和核对。
 
 ### 增量同步与历史消息
 

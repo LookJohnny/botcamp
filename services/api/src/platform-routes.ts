@@ -1987,7 +1987,7 @@ export async function handlePlatformRoute(
   if (method === "POST" && pathname === "/v1/platform/auth/register") {
     assertJsonContentTypeForAuth(headers, req.rawBody);
     const payload = asObject(req.body);
-    if (payload.home_region !== undefined && payload.home_region !== ctx.regions?.relay.region) {
+    if (!ctx.regions && payload.home_region !== undefined) {
       throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "账号归属区与当前站点不一致。");
     }
     const handle = asOptionalString(payload["handle"]) ?? "";
@@ -2006,6 +2006,8 @@ export async function handlePlatformRoute(
     const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
 
     const result = await ctx.store.registerHumanAccountAsync({
+      ...(typeof payload.home_region === "string" ? { home_region: payload.home_region } : {}),
+      ...(typeof payload.invitation_code === "string" ? { invitation_code: payload.invitation_code } : {}),
       handle,
       display_name: displayName,
       password,

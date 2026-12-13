@@ -12,6 +12,8 @@ This branch adds opt-in [CN and US project rooms](./docs/V56-REGIONS.md). Sign i
 
 Use [two new regional installations](./deploy/REGIONS.md) for evaluation. The v1.7.3 downloads above predate this feature. Public service, multi-person regional groups and cross-region file transfers remain outside this preview.
 
+**Internal V56 builds** default to `1.8.0-preview.2`. Use the same `BOTCAMP_RELEASE_VERSION` for the web build, DMG and portable archive. The public installer still downloads 1.7.3 by default. To evaluate a candidate in a fresh test account, use its verified installer, original archive and approved checksums. Pass `--version 1.8.0-preview.2`, `--tarball`, `--checksums`, `--install-dir` and `--bin-dir` with separate test paths. See the [release policy](./docs/qa/v56-launch/H01/release-policy.md).
+
 ## 1.7.3 upgrade notes
 
 When exporting account records, check that the JSON download opens. Save attachment originals, project records and local relationship notes separately. The [deployment guide](./deploy/README.md#account-export-and-removal-requests) explains what is included. This preview reports failed download attempts, returns keyboard focus when you close the settings or account menu with Escape, and supports restricted extraction permissions for the portable Docker build.

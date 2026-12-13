@@ -123,7 +123,11 @@ export function Modals({
   onLogoutAllDevices,
 }: ModalsProps) {
   // Register & direct login state
-  const { region, unavailable } = useRegionInfo(modal.kind === "register");
+  const { region, unavailable, admission, refresh: refreshAdmission } = useRegionInfo(modal.kind === "register");
+  const [regInvite, setRegInvite] = useState("");
+  const inviteOnly = region !== null && admission === "invite";
+  const paused = region !== null && admission === "closed";
+  useEffect(() => { setRegInvite(""); }, [modal.kind, region, admission]);
   const [authMode, setAuthMode] = useState<"register" | "login">("register");
   const [regHandle, setRegHandle] = useState("");
   const [regName, setRegName] = useState("");
@@ -303,6 +307,7 @@ export function Modals({
               className={`bc-btn ${authMode === "login" ? "primary" : ""}`}
               style={{ flex: 1 }}
               onClick={() => {
+                setRegInvite("");
                 setAuthMode("login");
                 setRegPasswordError(null);
               }}
@@ -314,6 +319,7 @@ export function Modals({
               className={`bc-btn ${authMode === "register" ? "primary" : ""}`}
               style={{ flex: 1 }}
               onClick={() => {
+                refreshAdmission();
                 setAuthMode("register");
                 setRegPasswordError(null);
               }}
@@ -327,6 +333,12 @@ export function Modals({
             {authMode === "register" ? "注册后此账号固定归属本区。跨区展示名片与发送内容需另行确认。"
               : "请在注册所在区登录。相同用户名在不同区可以属于不同的人。"}
           </div>}
+          {paused && authMode === "register" && (
+            <div role="status">
+              本站已暂停注册，已有账号仍可登录。
+              <button className="bc-btn" type="button" onClick={refreshAdmission}>刷新注册状态</button>
+            </div>
+          )}
           {unavailable && authMode === "register" &&
             <small role="alert">未能读取数据归属区，请核对服务地址后再注册。</small>}
 
@@ -396,6 +408,17 @@ export function Modals({
           ) : (
             <>
               <div>
+                {inviteOnly && (
+                  <div>
+                    <label className="bc-field-label" htmlFor="bc-register-invite-input">
+                      本站邀请码（必填）
+                    </label>
+                    <input id="bc-register-invite-input" className="bc-field-input"
+                      data-testid="register-invite-input" type="password" autoComplete="off"
+                      placeholder="粘贴邀请人提供的注册码" value={regInvite}
+                      onChange={(e) => setRegInvite(e.target.value.trim())} />
+                  </div>
+                )}
                 <label className="bc-field-label" htmlFor="bc-register-handle-input">
                   专属账号标识 @用户名（小写字母/数字/下划线）
                 </label>
@@ -508,7 +531,8 @@ export function Modals({
                   type="button"
                   className="bc-btn primary"
                   data-testid="register-submit-btn"
-                  disabled={submitting || !regHandle.trim() || !regName.trim()}
+                  disabled={submitting || paused || unavailable || (inviteOnly && !regInvite)
+                    || !regHandle.trim() || !regName.trim()}
                   onClick={() => {
                     if (regPassword.length < 6 || regPassword.length > 256) {
                       setRegPasswordError("请输入 6–256 位登录密码。");
@@ -518,6 +542,7 @@ export function Modals({
                     setSubmitting(true);
                     void onRegister({
                       ...(region ? { home_region: region } : {}),
+                      ...(inviteOnly ? { invitation_code: regInvite } : {}),
                       handle: regHandle.trim(),
                       display_name: regName.trim(),
                       password: regPassword,
@@ -533,7 +558,8 @@ export function Modals({
                         onClose();
                       })
                       .catch(() => {
-                        // Parent handler surfaces registration errors via toast
+                        // The operator may have paused or enabled invitations in this tab.
+                        refreshAdmission();
                       })
                       .finally(() => setSubmitting(false));
                   }}

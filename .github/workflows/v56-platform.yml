@@ -1,16 +1,36 @@
-name: Verify V56 portable candidate on Linux and WSL2
+name: Verify original V56 portable on Linux, private Docker and WSL2
+
 on:
-  push:
-    branches: [codex/regions-v56]
-    paths: ['.github/workflows/v56-platform.yml', 'docs/qa/platform/**']
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Approved original BotCamp-release-bundles run for the selected commit
+        type: string
+        required: true
+      version:
+        description: Exact candidate version without the v prefix
+        type: string
+        required: true
+      manifest_sha256:
+        description: Independently reviewed H07/H08 SHA256SUMS.txt digest
+        type: string
+        required: true
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  BOTCAMP_SOURCE_COMMIT: ${{ github.sha }}
+  BOTCAMP_RELEASE_VERSION: ${{ inputs.version }}
+  BOTCAMP_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
 
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      BOTCAMP_QA_PLATFORM: linux
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,34 +38,34 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
-      - name: Package the candidate source and compare its contents with the Mac build
-        env:
-          BOTCAMP_RELEASE_VERSION: 1.8.0-preview.1
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: BotCamp-release-bundles
+          path: dist
+      - name: Verify original portable and installer before staging test inputs
         run: |
           set -euo pipefail
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
-          export BOTCAMP_PORTABLE_OUT_DIR="$GITHUB_WORKSPACE/dist"
-          bash scripts/build-portable-release.sh
-          cp scripts/install-cloud-or-cli.sh dist/
-          python3 docs/qa/platform/payload.py dist/BotCamp-1.8.0-preview.1-portable.tar.gz
-          (cd dist && sha256sum install-cloud-or-cli.sh >> SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
-      - name: Check installation, upgrade, new writes and recovery
-        run: |
-          set -euo pipefail
+          python3 -B docs/qa/platform/payload.py dist
+          cmp scripts/install-cloud-or-cli.sh dist/install-cloud-or-cli.sh
           mkdir -p out/v55-pilot
-          (
-            cd out/v55-pilot
-            file=BotCamp-1.7.0-portable.tar.gz
-            curl --retry 3 --proto '=https' -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v1.7.0/$file" -o "$file"
-            echo "a77dc404913c15f06abdcf3b9cf928552019ea3b4cdd72d4aa1e03d21c6bf950  $file" > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          )
-          python3 docs/qa/platform/upgrade.py dist --fresh
-          python3 docs/qa/platform/upgrade.py dist
+          PYTHONPATH=docs/qa/platform python3 -B - <<'PY' > out/v55-pilot/SHA256SUMS.txt
+          from payload import LEGACY
+          for old, digest in LEGACY.items():
+              print(f"{digest}  BotCamp-{old}-portable.tar.gz")
+          PY
+          cd out/v55-pilot
+          for old in 1.7.0 1.7.3; do
+            file="BotCamp-$old-portable.tar.gz"
+            curl --retry 3 --proto '=https' -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v$old/$file" -o "$file"
+          done
+          sha256sum -c SHA256SUMS.txt
+      - name: Check installation, both upgrades, new writes and recovery
+        run: bash docs/qa/platform/check-install.sh dist
       - name: Exercise the private Docker stack and restore to a sibling database
-        run: bash docs/qa/platform/private.sh
-      - name: Prepare a disposable WSL filesystem with the tested Linux build
+        run: bash docs/qa/platform/private.sh dist
+      - name: Prepare a disposable WSL filesystem with the same original portable bytes
         run: |
           set -euo pipefail
           mkdir fs-build
@@ -57,7 +77,8 @@ jobs:
           RUN node -v && mkdir /opt/qa
           IMAGE
           id=$(docker create wsl-base)
-          tar -cf - out/v55-pilot dist README.md README.zh-CN.md deploy scripts docs/qa/platform | docker cp - "$id:/opt/qa/"
+          tar -cf - out/v55-pilot "dist/BotCamp-$BOTCAMP_RELEASE_VERSION-portable.tar.gz" \
+            dist/SHA256SUMS.txt dist/install-cloud-or-cli.sh README.md README.zh-CN.md deploy scripts docs/qa/platform | docker cp - "$id:/opt/qa/"
           docker export "$id" -o wsl.tar
       - uses: actions/upload-artifact@v4
         with:
@@ -69,7 +90,7 @@ jobs:
   windows:
     needs: linux
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -80,5 +101,8 @@ jobs:
           wsl.exe --import BCv56 "$env:RUNNER_TEMP\BCv56" "$pwd\wsl.tar" --version 2
           if ($LASTEXITCODE -ne 0) { throw 'WSL2 import failed' }
           wsl.exe --list --verbose
-          wsl.exe -d BCv56 -u tester --cd /opt/qa -- bash -ec 'uname -a; id; node -v; (cd dist && sha256sum -c SHA256SUMS.txt); python3 docs/qa/platform/upgrade.py dist --fresh; python3 docs/qa/platform/upgrade.py dist'
+          wsl.exe -d BCv56 -u tester --cd /opt/qa -- env BOTCAMP_QA_PLATFORM=wsl2 `
+            "BOTCAMP_RELEASE_VERSION=$env:BOTCAMP_RELEASE_VERSION" "BOTCAMP_MANIFEST_SHA256=$env:BOTCAMP_MANIFEST_SHA256" `
+            "BOTCAMP_SOURCE_COMMIT=$env:BOTCAMP_SOURCE_COMMIT" `
+            bash docs/qa/platform/check-install.sh dist
           if ($LASTEXITCODE -ne 0) { throw 'Upgrade verification failed' }

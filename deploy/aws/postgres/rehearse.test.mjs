@@ -14,11 +14,11 @@ async function fixture(t, concurrency = 4) {
   const root = mkdtempSync(join(tmpdir(), "regional-drill-"));
   const secret = randomBytes(32).toString("hex");
   function site(region, peer) {
-    const config = { region, peerUrl: "https://" + peer + ".invalid", secret, concurrency };
+    const config = { region, admission: "open", peerUrl: "https://" + peer + ".invalid", secret, concurrency };
     const store = new PlatformStore({ dbPath: join(root, region + ".sqlite"), regionConfig: config, autoSeed: false });
     const service = new RegionService(store, config);
     const person = handle => store.registerHumanAccount({
-      handle, display_name: handle, password: "synthetic!2026",
+      handle, home_region: region, display_name: handle, password: "synthetic!2026",
     }).actor.actor_id;
     const actor = person("pilot");
     const request = (kind, fields = {}) => service.request(actor, { kind, consentTo: peer, ...fields });

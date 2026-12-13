@@ -11,6 +11,7 @@ import {
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
 import { collaborationFor } from "./a2a/v55-projects.js";
+import { runAdmissionCli } from "./registration-admission.js";
 import { RegionRelay, relayConfigFromEnv } from "./a2a/region-relay.js";
 import { recoverDesktopMemoryPulse } from "./desktop-memory-recovery.js";
 import { BotCampApiGateway, PlatformStore, type PublicActorView } from "./index.js";
@@ -414,7 +415,15 @@ const isMain = import.meta.main ?? (
   process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename
 );
 if (isMain) {
-  if (process.argv[2] === "region-probe") {
+  if (process.argv[2] === "admission") {
+    try {
+      process.stdout.write(JSON.stringify(runAdmissionCli(process.argv.slice(3))) + "\n");
+    } catch {
+      console.error(JSON.stringify({ok:false, event:"botcamp_admission_failed",
+        error:"Check local operator permission, regional storage, admission cap and arguments."}));
+      process.exitCode = 1;
+    }
+  } else if (process.argv[2] === "region-probe") {
     await runRegionalProbe(process.argv.slice(3));
   } else if (process.argv[2] === "collab") {
     const result = await runCollabCli(process.argv.slice(3));
@@ -498,6 +507,7 @@ function runServerCli() {
         "",
         "Usage: node services/api/dist/cli.js [options]",
         "       node services/api/dist/cli.js collab --help",
+        "       node services/api/dist/cli.js admission status | set closed|invite|open | issue TTL_SECONDS USES | revoke ID",
         "       node services/api/dist/cli.js region-probe [--checkpoint]  (regional operator)",
         "",
         "Options:",
@@ -510,6 +520,8 @@ function runServerCli() {
         `  PORT / BOTCAMP_API_PORT            HTTP port (default: ${String(DEFAULT_PORT)})`,
         "  BOTCAMP_DEPLOYMENT_MODE            saas | private (default: saas)",
         "  BOTCAMP_PLATFORM_DB_PATH           SQLite path (default: .botcamp-data/platform.sqlite)",
+        "  BOTCAMP_REGION_ADMISSION           Regional registration cap closed (default) | invite | open",
+        "  BOTCAMP_ADMISSION_OPERATOR         Set to 1 for an authorized host-only admission command",
         "  BOTCAMP_REGION                     Regional SaaS gateway (cn or us, off by default)",
         "  BOTCAMP_PEER_URL                   Paired gateway HTTPS origin",
         "  BOTCAMP_RELAY_SECRET_FILE          File with the shared 64-hex-character key",

@@ -5,12 +5,14 @@ umask 077
 : "${RUNNER_TEMP:?Run on an isolated GitHub-hosted runner}"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 stage="$(mktemp -d "$RUNNER_TEMP/botcamp-private.XXXXXXXXXX")"
+: "${BOTCAMP_RELEASE_VERSION:?Expected original archive version}"
+[[ ${BOTCAMP_QA_PLATFORM:-} == linux ]]
+current="$(cd "${1:?Supply the original release directory}" && pwd)"
+python3 -B "$script_dir/payload.py" "$current"
+archive="BotCamp-$BOTCAMP_RELEASE_VERSION-portable.tar.gz"
+cp "$current/$archive" "$stage/$archive"
+cmp "$current/$archive" "$stage/$archive"
 cd "$stage"
-archive=BotCamp-1.8.0-preview.1-portable.tar.gz
-sha="$(awk -v f="$archive" '$2 == f {print $1}' "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt")"
-[[ "$sha" =~ ^[a-f0-9]{64}$ ]]
-cp "$GITHUB_WORKSPACE/dist/$archive" "$archive"
-printf '%s  %s\n' "$sha" "$archive" | sha256sum --check -
 # Verify the fix with restrictive unpack permissions.
 (umask 077; tar -xzf "$archive")
 cd "${archive%.tar.gz}"
@@ -22,7 +24,7 @@ services:
   api:
     environment:
       BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/${QA_DATABASE:?missing QA_DATABASE}
-      BOTCAMP_VERIFY_PRIVATE_ARCHIVE: "1.8.0-preview.1"
+      BOTCAMP_VERIFY_PRIVATE_ARCHIVE: "${BOTCAMP_RELEASE_VERSION:?missing version}"
   worker:
     environment:
       BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/${QA_DATABASE:?missing QA_DATABASE}
@@ -54,7 +56,7 @@ recreate() {
   echo 'API and worker recreated on a single internal Docker network'
 }
 probe() {
-  "${stack[@]}" exec -T api node --input-type=module - "$1" < "$script_dir/container.mjs"
+  "${stack[@]}" exec -T api node --input-type=module - "$1" "$BOTCAMP_RELEASE_VERSION" < "$script_dir/container.mjs"
 }
 
 recreate --build

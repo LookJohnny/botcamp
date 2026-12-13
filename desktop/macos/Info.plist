@@ -21,7 +21,9 @@
   <key>CFBundleShortVersionString</key>
   <string>__BOTCAMP_VERSION__</string>
   <key>CFBundleVersion</key>
-  <string>__BOTCAMP_VERSION__</string>
+  <string>__BOTCAMP_BUILD__</string>
+  <key>BotCampReleaseVersion</key>
+  <string>__BOTCAMP_RELEASE__</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key>

@@ -5,7 +5,7 @@ import { requestMarkdownDownload, when } from "./OpportunityKit.js";
 import { regionLabel, type RegionReview } from "./region-connection.js";
 
 const progress: Record<RegionWorkView["phase"], string> = {
-  proposal: "等待双方授权", running: "等待本机助手", preview: "待你预览",
+  proposal: "等待双方授权", running: "等待本机助手", preview: "待本人核对",
   waiting: "等待伙伴共享", review: "双方验收", delivered: "已交付", stopped: "已停止",
 };
 
@@ -105,6 +105,7 @@ export function RegionWork({ project, home, busy, review, goal, setGoal, setup }
         {work.phase === "running" && <p>请让本人设备保持在线，收到本地结果后将自动显示。</p>}
         {work.phase === "preview" && work.draft && <div className="v55-section">
           <h3><Eye /> 本人草稿 · 尚未共享</h3>
+          <p>请对照上方目标，逐项核对谁做什么、数字和限定条件是否对应。如有偏差，请停止本轮，由发起方重新提案。</p>
           <div className="v55-report">{work.draft.text}</div>
           <button className="v55-primary" disabled={busy || !work.draft.text.trim()}
             onClick={() => work.draft && review({ ...scope, kind: "share", hash: work.draft.hash })}>

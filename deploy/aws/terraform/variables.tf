@@ -35,7 +35,7 @@ variable "monthly_limit" {
   }
 }
 variable "https_sources" {
-  description = "IPv4 CIDRs for the other site's EIP and approved testers. No public signup."
+  description = "IPv4 CIDRs for approved pilot clients. The peer EIP is configured separately."
   type        = set(string)
   default     = []
   validation {
@@ -69,5 +69,33 @@ variable "relay_concurrency" {
   validation {
     condition     = floor(var.relay_concurrency) == var.relay_concurrency && var.relay_concurrency >= 1 && var.relay_concurrency <= 16
     error_message = "Use 1 for v1 or 2..16 for coordinated v2."
+  }
+}
+
+variable "peer_ipv4" {
+  description = "Other site's verified EIP. Leave null only during initial provisioning."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.peer_ipv4 == null || try(cidrnetmask("${var.peer_ipv4}/32") == "255.255.255.255" && cidrhost("${var.peer_ipv4}/32", 0) == var.peer_ipv4, false)
+    error_message = "The exchange peer must be a single canonical IPv4 address, without a CIDR suffix."
+  }
+}
+
+variable "public_https" {
+  description = "Separate TCP 8443 entry. Set only with a reviewed release decision. Null disables it."
+  type = object({
+    approval_ref = string
+    sources      = set(string)
+  })
+  default = null
+  validation {
+    condition = var.public_https == null || try(
+      var.peer_ipv4 != null && length(trimspace(var.public_https.approval_ref)) > 0 &&
+      length(var.public_https.sources) > 0 && alltrue([for cidr in var.public_https.sources :
+        can(cidrnetmask(cidr)) && cidrhost(cidr, 0) == split("/", cidr)[0]
+      ]), false
+    )
+    error_message = "Require a configured peer, approval reference and explicit canonical IPv4 sources for public HTTPS."
   }
 }

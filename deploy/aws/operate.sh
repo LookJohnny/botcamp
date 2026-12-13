@@ -1,14 +1,46 @@
 #!/usr/bin/env bash
-# Called by systemd with the region and image EnvironmentFiles.
+# systemd supplies EnvironmentFiles. For manual operations, read the same root-only files.
 set -euo pipefail
 umask 077
 cd /opt/botcamp
+if [[ "${1:-}" == admission || "${1:-}" == ingress ]]; then
+  [[ "$EUID" == 0 ]] || exit 1
+  set -a
+  source /etc/botcamp/region.env
+  source /etc/botcamp/ingress.env
+  source /etc/botcamp/images.env
+  set +a
+fi
+export COMPOSE_DISABLE_ENV_FILE=1
 [[ "$BOTCAMP_REGION:$AWS_REGION" == cn:cn-northwest-1 || "$BOTCAMP_REGION:$AWS_REGION" == us:us-east-1 ]]
 mountpoint -q /srv/botcamp
 disk=$(findmnt -no SOURCE /srv/botcamp)
 [[ -b "$disk" && "$(lsblk -dn -o SERIAL "$disk" | xargs)" == "${BOTCAMP_VOLUME_ID/-/}" ]]
 stack=(docker compose -p "botcamp-$BOTCAMP_REGION" -f deploy/docker-compose.region.yml -f deploy/aws/compose.yml)
 case "${1:-}" in
+  admission)
+    shift
+    [[ "${1:-}" != issue || ! -t 1 ]] || { echo 'Redirect invitation to a protected file.' >&2; exit 2; }
+    exec "${stack[@]}" exec -T -e BOTCAMP_ADMISSION_OPERATOR=1 api node services/api/dist/cli.js admission "$@"
+    ;;
+  ingress)
+    # Service restarts always resume in pilot mode. Bind each public switch to
+    # the exact site and release, independently of the security group change.
+    case "${2:-}" in
+      public)
+        [[ "$#" == 4 && "$3" == "$BOTCAMP_DOMAIN" && "$4" == "$BOTCAMP_IMAGE" ]] ||
+          { echo 'Confirm the approved site and image tag.' >&2; exit 2; }
+        stack+=(-f deploy/aws/public.yml)
+        ;;
+      pilot)
+        [[ "$#" == 2 ]] || exit 2
+        "${stack[@]}" stop -t 10 caddy
+        ;;
+      *) echo 'Usage: operate.sh ingress pilot | ingress public DOMAIN IMAGE' >&2; exit 2 ;;
+    esac
+    "${stack[@]}" config --quiet
+    "${stack[@]}" up --no-build --pull never --no-deps --force-recreate -d --wait --wait-timeout 60 caddy
+    ;;
   start)
     install -d -m 0700 /run/botcamp
     tmp=$(mktemp /run/botcamp/pair.XXXXXXXX)
@@ -86,5 +118,5 @@ case "${1:-}" in
       --metric-data "MetricName=Ready,Value=$ready" "MetricName=DiskUsedPercent,Value=$used" \
         "MetricName=BackupAgeHours,Value=$hours" "MetricName=PendingSeconds,Value=$pending" "${extra[@]}"
     ;;
-  *) echo 'Usage: operate.sh start|stop|backup|metrics' >&2; exit 2 ;;
+  *) echo 'Usage: operate.sh start|stop|backup|metrics|admission|ingress' >&2; exit 2 ;;
 esac

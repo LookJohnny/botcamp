@@ -2206,8 +2206,36 @@
         "security": [],
         "responses": {
           "200": { "description": "Local site", "content": { "application/json": { "schema": {
-            "type": "object", "required": ["region"], "properties": { "region": { "enum": ["cn", "us", null] } }
+            "type": "object", "required": ["region"], "properties": {
+              "region": { "enum": ["cn", "us", null] },
+              "admission": { "enum": ["closed", "invite", "open"], "description": "Current registration policy for regional sites." }
+            }
           } } } }
+        }
+      }
+    },
+    "/v1/platform/auth/register": {
+      "post": {
+        "operationId": "registerHumanAccount",
+        "summary": "Create a human account. Regional deployments require an explicit home_region and may require a local invitation.",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "required": ["handle", "display_name", "password"],
+          "properties": {
+            "handle": { "type": "string" },
+            "display_name": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "password": { "type": "string", "writeOnly": true, "minLength": 6, "maxLength": 256 },
+            "home_region": { "enum": ["cn", "us"] },
+            "invitation_code": { "type": "string", "writeOnly": true, "description": "Required for invite mode, issued by the selected site." }
+          }
+        } } } },
+        "responses": {
+          "201": { "description": "Account, session_token and regional identity (homeRegion, globalId) when enabled." },
+          "400": { "description": "Invalid account details." },
+          "403": { "description": "REGISTRATION_CLOSED or INVITATION_INVALID." },
+          "409": { "description": "REGION_MISMATCH or a duplicate handle." },
+          "429": { "description": "RATE_LIMITED. Wait ten seconds before retrying." },
+          "503": { "description": "Retry after the regional gateway finishes its backup." }
         }
       }
     },
@@ -2239,7 +2267,7 @@
           "404": { "description": "Regional exchange disabled" },
           "409": { "description": "Stale version, state or reused request ID with different parameters" },
           "429": { "description": "Review outstanding local suggestions first" },
-          "503": { "description": "Peer unavailable for search" }
+          "503": { "description": "Read-only backup in progress or peer unavailable for search. Retry after recovery." }
         }
       }
     },
@@ -2274,7 +2302,7 @@
           "404": { "description": "Regional exchange disabled" },
           "409": { "description": "State or request ID conflict" },
           "429": { "description": "Review outstanding suggestions first" },
-          "503": { "description": "Peer unavailable for search" }
+          "503": { "description": "Read-only backup in progress or peer unavailable for search. Retry after recovery." }
         }
       }
     },

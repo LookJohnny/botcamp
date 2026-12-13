@@ -1955,6 +1955,10 @@ export class BotCampApiGateway {
   constructor(options?: BotCampApiGatewayOptions) {
     this.deploymentMode = options?.deploymentMode ?? "saas";
     const regionConfig = options?.regionConfig ?? relayConfigFromEnv();
+    if (regionConfig && options?.platformStore &&
+        (!options.platformStore.admission || options.platformStore.admission.cap !== (regionConfig.admission ?? "closed"))) {
+      throw new Error("Injected regional storage must have the same admission policy as the gateway.");
+    }
     if (regionConfig && (this.deploymentMode !== "saas" || options?.platformStore?.deploymentMode === "private" ||
         options?.allowDevImpersonation || options?.autoSeedPlatform || options?.devBootstrapDeviceCredential)) {
       throw new Error("Regional exchange requires isolated SaaS storage without demo identities or shared devices.");
@@ -4226,7 +4230,10 @@ export class BotCampApiGateway {
 
     try {
       if (req.method === "GET" && pathname === "/v1/regions/info") {
-        return {status:200,headers:{"cache-control":"no-store"},body:{region:this.regions?.relay.region ?? null}};
+        return {status:200,headers:{"cache-control":"no-store"},body:{
+          region:this.regions?.relay.region ?? null,
+          ...(this.regions ? {admission: this.platformStore.admission?.current() ?? "closed"} : {}),
+        }};
       }
       if (req.method === "POST" && pathname === "/v1/regions/exchange") {
         if (!this.regions) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "Regional exchange disabled.");

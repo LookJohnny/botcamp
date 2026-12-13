@@ -26,7 +26,10 @@ COPY packages-optional/characters/package.json ./packages-optional/characters/pa
 COPY packages-optional/presentation/package.json ./packages-optional/presentation/package.json
 COPY packages-optional/rewards/package.json ./packages-optional/rewards/package.json
 
-RUN pnpm install --frozen-lockfile
+# A managed build proxy may supply an extra CA via a temporary BuildKit mount.
+RUN --mount=type=secret,id=proxy_ca \
+    if [ -s /run/secrets/proxy_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; fi && \
+    NODE_USE_ENV_PROXY=1 pnpm install --frozen-lockfile
 
 COPY apps ./apps
 COPY services ./services
@@ -34,7 +37,9 @@ COPY packages ./packages
 COPY packages-optional ./packages-optional
 COPY docs/a2a-openapi-v1.json ./docs/
 
-RUN pnpm build
+COPY scripts/release-policy.ts ./scripts/
+ARG BOTCAMP_RELEASE_VERSION
+RUN version="$(node scripts/release-policy.ts build-version)" && BOTCAMP_RELEASE_VERSION="$version" pnpm build
 
 FROM node:24-alpine AS runtime
 WORKDIR /app

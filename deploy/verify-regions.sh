@@ -63,6 +63,7 @@ services:
   api:
     image: botcamp-regions:ci
     environment:
+      BOTCAMP_REGION_ADMISSION: open
       NODE_EXTRA_CA_CERTS: /etc/peer.pem
     volumes:
       - ${FIXTURES}/site.pem:/etc/peer.pem:ro

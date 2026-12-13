@@ -12,6 +12,8 @@
 
 请用[两套全新的区域服务](./deploy/REGIONS.md)验证。在 AWS 上部署可参考[中美双站实施方案、配置与回退步骤](./deploy/aws/README.md)。上方 1.7.3 下载包尚无跨区功能。本预览暂未开放公网服务、三人及以上跨区群或附件跨境传输。
 
+**V56 内部构建**默认使用 `1.8.0-preview.2`。Web、DMG 和便携包共用 `BOTCAMP_RELEASE_VERSION`。安装器仍默认下载公开版 1.7.3。验收候选时请使用独立测试账号和目录，核实同批安装器、原包和获准校验清单，显式传入 `--version 1.8.0-preview.2`、`--tarball`、`--checksums`、`--install-dir` 和 `--bin-dir`。详见[发布规则](./docs/qa/v56-launch/H01/release-policy.md)。
+
 ## 1.7.3 升级提示
 
 导出账户记录后，请核对 JSON 文件能否打开。附件原件、合作项目和本机关系备注需要[另行保存](./deploy/README.md#account-export-and-removal-requests)。本版会提示发起下载时的错误。用 Esc 关闭设置或账号菜单会回到原按钮。便携包解压权限较严格时，Docker 构建也会为容器内运行用户保留读取程序的权限。

@@ -61,7 +61,7 @@ aws sts get-caller-identity --profile botcamp-us --region us-east-1
 
 ## 3. 两次独立生成计划
 
-分别复制 [cn 示例](cn.tfvars.json.example)、[us 示例](us.tfvars.json.example) 为同目录 `cn.tfvars.json`、`us.tfvars.json`，不要覆盖已有配置。实际账号、域名、收件地址、AZ、AMI 和预算全部逐项核实。两份域名表必须相同，指向不同主机。先保留 `https_sources=[]`，新站并发均设为 4。如已批准两站互传备份摘要，可在首次计划前同时将 `paired_checkpoints` 设为 `true`，具体见[成对恢复点](backup.md#成对恢复点)。修改启动配置可能触发主机替换。已有 v1 库必须先用 1，按[成对升级步骤](../REGIONS.md#parallel-delivery-and-upgrades)切换。
+分别复制 [cn 示例](cn.tfvars.json.example)、[us 示例](us.tfvars.json.example) 为同目录 `cn.tfvars.json`、`us.tfvars.json`，不要覆盖已有配置。实际账号、域名、收件地址、AZ、AMI 和预算全部逐项核实。两份域名表必须相同，指向不同主机。先保留 `https_sources=[]`、`peer_ipv4=null` 和 `public_https=null`，新站并发均设为 4。如已批准两站互传备份摘要，可在首次计划前同时将 `paired_checkpoints` 设为 `true`，具体见[成对恢复点](backup.md#成对恢复点)。修改启动配置可能触发主机替换。已有 v1 库必须先用 1，按[成对升级步骤](../REGIONS.md#parallel-delivery-and-upgrades)切换。
 
 每个站点在**独立终端**运行。示例使用中区。美国站替换为 `site=us`、`region=us-east-1` 及对应的状态桶。按 [SSM 公共参数](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/finding-an-ami-parameter-store.html)查找本区 Amazon Linux 2023 标准 x86_64 镜像，将核实的 ID 固定在输入文件中。确认所选可用区支持 t3.medium 且有 EIP 配额。
 
@@ -89,7 +89,7 @@ terraform -chdir="$tfroot" apply "$plan"
 terraform -chdir="$tfroot" output
 ```
 
-- 核对两站输出的 `account_id`、`region`、`host_ip`、`instance_id`、`data_volume_id`、`bucket`、`secret_id`。DNS A 记录各指向本区 EIP。第二次分别将对端 EIP 的 `/32` 和获准测试来源加入 `https_sources`，重新生成和审核计划后应用。443 限定 /24 或更小范围，80 对外仅供 Caddy 验证及重定向。禁止开放 4020、SSH 或直接暴露指标。
+- 核对两站输出的 `account_id`、`region`、`host_ip`、`instance_id`、`data_volume_id`、`bucket`、`secret_id`。DNS A 记录各指向本区 EIP。第二次将对端 EIP 填入本站 `peer_ipv4`（不加掩码），获准测试来源填入 `https_sources`，重新生成和审核计划后应用。443 限定 /24 或更小范围，80 对外仅供 Caddy 验证及重定向。禁止开放 4020、SSH 或直接暴露指标。
 - 确认 SSM 会话可用。AMI、域名、邮箱、协议并发等启动数据的变更可能触发实例替换。数据卷有销毁保护，根盘和容器不保留。替换前必须停写并做成对备份，已有卷重新安装用 `existing`。S3 与密钥容器也保留销毁保护。回退应用时禁止直接销毁整栈。
 - 通过获准的密钥管理流程生成一次 32 字节随机数，以 **64 个十六进制字符，无换行、无 JSON 包装** 写入两站输出的密钥 ARN。Terraform 只创建容器。不得向屏幕、命令历史、日志或 tfvars 写入明文。轮换需同时暂停、更新并重启两站 API，核对旧队列后再放行。
 
@@ -136,6 +136,8 @@ aws s3api get-object --region "$AWS_REGION" --bucket "$BOTCAMP_BACKUP_BUCKET" \
 printf '%s  release.tar\n' "$sha" | sha256sum -c -
 tar -xf release.tar
 ```
+
+**安装前配置受限入口。** 按[注册和入口手册](ingress.md)核对本站 Terraform 输出 `ingress_bootstrap` 并在主机上准备 `/etc/botcamp/ingress.env`。初始关闭新注册。升级也要核对该文件。
 
 **首次安装会格式化明确指定的空数据盘。** 将下方占位符替换成从 Terraform 输出核实过的本站新卷 ID，仅对确认无分区、签名、挂载和业务数据的独立新卷执行。已有区域库升级、重建或回退时只用第二条命令。两条只选其一。脚本核对账号、区域、设备序列号和挂载，已初始化盘使用对应的 XFS 标签。若磁盘不匹配、卷已占用或已有库缺失，先隔离调查。
 

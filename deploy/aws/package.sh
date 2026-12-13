@@ -15,13 +15,17 @@ mkdir -p out
 work=$(mktemp -d "$PWD/out/release.XXXXXXXX")
 mkdir "$work/site"
 git archive "$revision" deploy/Caddyfile deploy/docker-compose.region.yml deploy/backup-region.sh \
-  deploy/aws/{compose.yml,install.sh,operate.sh,backup.sh,backup.py,reconcile.py,checkpoint.py} | tar -xf - -C "$work/site"
+  deploy/aws/{compose.yml,public.yml,Caddyfile,Caddyfile.public,install.sh,operate.sh,backup.sh,backup.py,reconcile.py,checkpoint.py} | tar -xf - -C "$work/site"
 cp "$COMPOSE_LINUX_AMD64" "$work/site/docker-compose"
 image="botcamp:$revision"
 proxy="botcamp-caddy:$revision"
-git archive "$revision" Dockerfile package.json pnpm-workspace.yaml pnpm-lock.yaml \
+build_options=()
+if [[ -n "${BOTCAMP_BUILD_CA_FILE:-}" ]]; then
+  build_options+=(--secret "id=proxy_ca,src=$BOTCAMP_BUILD_CA_FILE")
+fi
+git archive "$revision" Dockerfile scripts/release-policy.ts package.json pnpm-workspace.yaml pnpm-lock.yaml \
   tsconfig.base.json tsconfig.json apps packages packages-optional services docs/a2a-openapi-v1.json |
-  docker build --platform linux/amd64 --tag "$image" -
+  docker build "${build_options[@]}" --platform linux/amd64 --build-arg BOTCAMP_RELEASE_VERSION --tag "$image" -
 docker pull --platform linux/amd64 "$CADDY_IMAGE"
 docker tag "$CADDY_IMAGE" "$proxy"
 for tag in "$image" "$proxy"; do

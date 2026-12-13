@@ -1,4 +1,4 @@
-import type { RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
+import type { RegistrationMode, RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
   A2AAgentCard,
   A2ACallerChargeAuthView,
@@ -391,7 +391,7 @@ async function apiRequest<T>(
 }
 
 export const regionApi = {
-  info(): Promise<{ region: RegionHome["region"] | null }> {
+  info(): Promise<{ region: RegionHome["region"] | null; admission?: RegistrationMode }> {
     return apiRequest("/v1/regions/info", { skipAuth: true });
   },
   home(): Promise<RegionHome> {
@@ -448,6 +448,7 @@ export const platformApi = {
 
   register(params: {
     readonly home_region?: RegionHome["region"];
+    readonly invitation_code?: string;
     readonly handle: string;
     readonly display_name: string;
     readonly password: string;

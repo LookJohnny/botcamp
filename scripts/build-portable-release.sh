@@ -4,11 +4,8 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.3}"
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-  echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
-  exit 1
-fi
+VERSION="$(node scripts/release-policy.ts build-version)"
+export BOTCAMP_RELEASE_VERSION="$VERSION"
 
 OUT_DIR="${BOTCAMP_PORTABLE_OUT_DIR:-$REPO_ROOT/out/release}"
 if [[ "$OUT_DIR" != /* || "$OUT_DIR" == "/" ]]; then
@@ -35,17 +32,23 @@ else
   echo "==> [1/4] Reusing existing workspace build outputs..."
 fi
 
+if ! grep -Fq "\"botcamp-app-shell-v$VERSION\"" apps/web/dist/client/sw.js; then
+  echo "Rebuild the web client with BOTCAMP_RELEASE_VERSION=$VERSION before packaging." >&2
+  exit 1
+fi
+
 echo "==> [2/4] Staging cross-platform portable bundle ($BUNDLE_BASENAME)..."
 rm -rf "$STAGE_ROOT"
 mkdir -p "$BUNDLE_DIR/bin" "$OUT_DIR"
 
+export BOTCAMP_SOURCE_COMMIT="${BOTCAMP_SOURCE_COMMIT:-$(git rev-parse HEAD)}"
 REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" node --input-type=module - <<'NODE_STAGE'
 import fs from "node:fs";
 import path from "node:path";
 
 const repoRoot = fs.realpathSync(path.resolve(process.env.REPO_ROOT_ENV));
 const bundleDir = fs.realpathSync(path.resolve(process.env.BUNDLE_DIR_ENV));
-const version = process.env.VERSION_ENV || "1.0.0";
+const version = process.env.VERSION_ENV;
 
 const WORKSPACE_PACKAGES = [
   "agent-adapter",
@@ -127,11 +130,12 @@ for (const relFile of [
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(path.join(repoRoot, relFile), dest);
 }
-// Point to the corresponding source tag for documentation outside the bundle.
-for (const name of ["README.md", "README.zh-CN.md"]) {
+// Internal builds need immutable documentation URLs even before any tag exists.
+import { portableDocumentation } from "./scripts/release-policy.ts";
+for (const name of ["README.md", "README.zh-CN.md", "deploy/README.md", "deploy/REGIONS.md"]) {
   const readme = path.join(bundleDir, name);
   const source = fs.readFileSync(readme, "utf8");
-  fs.writeFileSync(readme, source.replaceAll("](./docs/", `](https://github.com/LookJohnny/botcamp/blob/v${version}/docs/`));
+  fs.writeFileSync(readme, portableDocumentation(source, process.env.BOTCAMP_SOURCE_COMMIT));
 }
 // The source Dockerfile requires the entire workspace. Portable images use
 // the same compiled packages and dependency closure as bin/botcamp.

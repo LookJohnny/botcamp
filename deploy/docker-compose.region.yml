@@ -21,6 +21,7 @@ services:
       BOTCAMP_DISABLE_DEMO_SEED: "true"
       BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
       BOTCAMP_REGION: ${BOTCAMP_REGION:?Choose cn or us}
+      BOTCAMP_REGION_ADMISSION: ${BOTCAMP_REGION_ADMISSION:-closed}
       BOTCAMP_RELAY_CONCURRENCY: ${BOTCAMP_RELAY_CONCURRENCY:-1}
       BOTCAMP_PEER_URL: ${BOTCAMP_PEER_URL:?Set the other site's HTTPS origin}
       BOTCAMP_RELAY_SECRET_FILE: /run/secrets/region_key

@@ -5,6 +5,8 @@ services:
     build: !reset null
     pull_policy: never
     environment:
+      BOTCAMP_REGION_ADMISSION: ${BOTCAMP_REGION_ADMISSION:-closed}
+      BOTCAMP_COOKIE_SECURE: "true"
       BOTCAMP_PAIRED_CHECKPOINTS: ${BOTCAMP_PAIRED_CHECKPOINTS:-0}
       BOTCAMP_REGION_CHECKPOINT_FILE: /run/botcamp-proofs/latest.json
     volumes: !override
@@ -32,6 +34,10 @@ services:
   caddy:
     image: ${BOTCAMP_CADDY_IMAGE:?Load the reviewed Caddy image first}
     pull_policy: never
+    environment:
+      BOTCAMP_PEER_IPV4: ${BOTCAMP_PEER_IPV4:?Set the peer EIP from the reviewed Terraform output}
+    volumes:
+      - ./aws/Caddyfile:/etc/caddy/Caddyfile:ro
     ports: !override
       - "80:80"
       - "443:443"

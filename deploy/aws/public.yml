@@ -1,0 +1,10 @@
+# Apply only after explicit approval for this release and an independent SG review.
+services:
+  caddy:
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.public", "--adapter", "caddyfile"]
+    volumes:
+      - ./aws/Caddyfile.public:/etc/caddy/Caddyfile.public:ro
+    ports: !override
+      - "80:80"
+      - "443:443"
+      - "8443:8443"

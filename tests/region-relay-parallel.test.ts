@@ -210,3 +210,36 @@ it("models 200 ms round trips across eight projects with bounded concurrency and
   expect(await simulate(1)).toEqual({ ms: 6_400, peak: 1 });
   expect(await simulate(4)).toEqual({ ms: 1_600, peak: 4 });
 });
+
+it("defers deliveries and in-flight acknowledgements during backup and resumes without duplicate effects", async () => {
+  const source = db(), destination = db();
+  let sourcePaused = false, peerPaused = true;
+  const sender = new RegionRelay(source, cn, vi.fn(), () => sourcePaused);
+  const apply = vi.fn();
+  const receiver = new RegionRelay(destination, us, apply, () => peerPaused);
+  let pauseOnAck = false;
+  transport(packet => {
+    const reply = receiver.handle(packet);
+    if (pauseOnAck) sourcePaused = true;
+    return reply;
+  });
+  const id = sender.enqueue({projectId:"A", kind:"one"});
+  destination.exec("PRAGMA query_only=ON");
+  await sender.probe();
+  await sender.flush();
+  expect(apply).not.toHaveBeenCalled();
+  expect(sender.status(id)).toBe("pending");
+  expect(destination.prepare("SELECT count(*) AS n FROM region_inbox").get()?.n).toBe(0);
+  destination.exec("PRAGMA query_only=OFF");
+  peerPaused = false;
+  pauseOnAck = true;
+  await sender.flush();
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(sender.status(id)).toBe("pending");
+  expect(sender.backlog()).toMatchObject({pending:1,maxAttempts:1});
+  pauseOnAck = sourcePaused = false;
+  await sender.flush();
+  expect(sender.status(id)).toBe("delivered");
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(destination.prepare("SELECT count(*) AS n FROM region_inbox").get()?.n).toBe(1);
+});

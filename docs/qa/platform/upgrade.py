@@ -1,15 +1,33 @@
 """Local-only prelaunch: Linux bash, stock archives, synthetic fixture, no Runner."""
-import os,shutil,subprocess,tempfile,json,time,hashlib,uuid,base64,http.client,re,select,sys
+import argparse
+import os,shutil,subprocess,tempfile,json,time,hashlib,uuid,base64,http.client,re,select
 from pathlib import Path
 from datetime import datetime,timezone
 from contextlib import contextmanager
+from payload import candidate, checked_file, require, verify, LEGACY
+
+require(__debug__, "Python assertions are required for this exercise")
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('directory',type=Path)
+source=parser.add_mutually_exclusive_group()
+source.add_argument('--fresh',action='store_true')
+source.add_argument('--from-version',choices=LEGACY,default='1.7.0')
+parser.add_argument('--legacy-dir',type=Path,default=Path('out/v55-pilot'))
+args=parser.parse_args()
 repo=Path.cwd()
 node=Path(shutil.which('node')).resolve()
-installer=Path(sys.argv[1]).resolve()/'install-cloud-or-cli.sh'
-legacy=repo/'out/v55-pilot'
-current=Path(sys.argv[1]).resolve()
+version=candidate()
+legacy=args.legacy_dir.resolve()
+old=args.from_version
+current=args.directory.resolve()
+installer=current/'install-cloud-or-cli.sh'
+portable=verify(current,version)
+commit=os.environ.get('BOTCAMP_SOURCE_COMMIT') or subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+require(re.fullmatch('[a-f0-9]{40}',commit), 'Expected full BOTCAMP_SOURCE_COMMIT')
+if not args.fresh:
+    checked_file(legacy,'BotCamp-'+old+'-portable.tar.gz',LEGACY[old])
 start=time.time()
-def log(*args):print('t+%.2fs'%(time.time()-start),*args,flush=True)
+def log(*args):print('DIAGNOSTIC' if os.environ.get('BOTCAMP_QA_DIAGNOSTIC')=='1' else 'CHECK','t+%.2fs'%(time.time()-start),*args,flush=True)
 def command(args,code=0,extra=None):
     out=subprocess.run(list(map(str,args)),stdout=subprocess.PIPE,stderr=subprocess.PIPE,env={**env,**(extra or {})},timeout=100,cwd=home)
     if out.returncode!=code:
@@ -21,7 +39,7 @@ def install(version,src,fail=False):
     archive=src/('BotCamp-'+version+'-portable.tar.gz')
     expected=(src/'SHA256SUMS.txt').read_text()
     digest=hashlib.sha256(archive.read_bytes()).hexdigest()
-    assert digest+'  '+archive.name in expected
+    assert [line for line in expected.splitlines() if line.split()[-1:] == [archive.name]] == [digest+'  '+archive.name]
     log('SHA256',archive.name,digest)
     sums=src/'SHA256SUMS.txt'
     if fail:
@@ -102,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='botcamp-upgrade-',dir=None) as root:
     env={'PATH':str(node.parent)+':/usr/bin:/bin:/usr/sbin:/sbin','HOME':str(home),'CFFIXED_USER_HOME':str(home),'TMPDIR':str(home),'LANG':'C.UTF-8'}
     log('UTC',datetime.now(timezone.utc).isoformat(),'synthetic local account, no shared profiles')
     creds={'handle':'pilot_release_test','password':uuid.uuid4().hex}
-    blob=('模拟数据 V55 1.7.0\n'*32).encode();digest=hashlib.sha256(blob).hexdigest()
+    blob=(f'模拟数据 V55 {old}\n'*32).encode();digest=hashlib.sha256(blob).hexdigest()
 
     def offline_account(db):
         c=command([node,'--input-type=module','-e','''
@@ -126,36 +144,41 @@ console.log(JSON.stringify([human.session_token,peer.session_token]));
         shelf(db,user,file,{'kind':'note','peerKey':'synthetic-peer','alias':'伙伴','reason':reason})
         assert shelf(db,user,file)['notes'][0]['reason']==reason
     def check_external():
-        assert shelf(db,user,oldname)['notes'][0]['reason']=='1.7.0 relative'
-        assert shelf(db,user,absolute)['notes'][0]['reason']=='1.7.0 absolute'
+        assert shelf(db,user,oldname)['notes'][0]['reason']==f'{old} relative'
+        assert shelf(db,user,absolute)['notes'][0]['reason']==f'{old} absolute'
         assert shelf(db,other,oldname,code=1)['http_status']==403
-        assert (app/oldname).read_bytes()==old_bytes
+        assert relative_note.read_bytes()==old_bytes
         assert absolute.read_bytes()==absolute_bytes
-        assert ((app/oldname).stat().st_mode&0o777)==0o600
-        log('PASS legacy 1.7.0 relative returned 1 note, absolute 1, original bytes retained and unrelated account rejected 403')
+        assert (relative_note.stat().st_mode&0o777)==0o600
+        log(f'PASS legacy {old} relative returned 1 note, absolute 1, original bytes retained and unrelated account rejected 403')
     def verify_archive():
         import tarfile
-        with tarfile.open(current/'BotCamp-1.8.0-preview.1-portable.tar.gz','r:gz') as tar:
+        with tarfile.open(portable,'r:gz') as tar:
             members=tar.getmembers()
             assert all(not Path(m.name).name.startswith('._') for m in members)
-            base='BotCamp-1.8.0-preview.1-portable/'
+            base=f'BotCamp-{version}-portable/'
             lookup={m.name[len(base):]:m for m in members if m.isfile() and m.name.startswith(base)}
             for f in ['README.md','README.zh-CN.md','deploy/README.md','scripts/install-cloud-or-cli.sh','deploy/docker-compose.saas.yml','deploy/docker-compose.private.yml','deploy/docker-compose.cloud.yml','deploy/Caddyfile','deploy/docker-compose.region.yml','deploy/REGIONS.md','deploy/backup-region.sh','Dockerfile','.dockerignore','VERSION','bin/botcamp']:
                 assert lookup[f].size>0
                 path=repo/(f if f!='Dockerfile' else 'deploy/Dockerfile.portable')
+                if f in ['VERSION','bin/botcamp','.dockerignore']:
+                    continue
+                expected=path.read_bytes()
+                base_url=f'](https://github.com/LookJohnny/botcamp/blob/{commit}/'.encode()
                 if f in ['README.md','README.zh-CN.md']:
-                    raw=tar.extractfile(lookup[f]).read()
-                    assert b'](./docs/' not in raw
-                    assert b'](https://github.com/LookJohnny/botcamp/blob/v1.8.0-preview.1/docs/' in raw
-                    assert raw==path.read_bytes().replace(b'](./docs/',b'](https://github.com/LookJohnny/botcamp/blob/v1.8.0-preview.1/docs/'),f
-                elif f not in ['VERSION','bin/botcamp','.dockerignore']:assert path.read_bytes()==tar.extractfile(lookup[f]).read(),f
-            assert tar.extractfile(lookup['VERSION']).read().strip()==b'1.8.0-preview.1'
+                    expected=expected.replace(b'](./docs/',base_url+b'docs/')
+                    expected=expected.replace(b'](./deploy/aws/',base_url+b'deploy/aws/')
+                elif f in ['deploy/README.md','deploy/REGIONS.md']:
+                    for start in [b'](./aws/', b'](aws/']:
+                        expected=expected.replace(start,base_url+b'deploy/aws/')
+                assert expected==tar.extractfile(lookup[f]).read(),f
+            assert tar.extractfile(lookup['VERSION']).read().strip()==version.encode()
             assert tar.extractfile(lookup['deploy/README.md']).read().find(b'--verify-backup-dir')>0
-            log('PASS metadata and version, AppleDouble 0, 4 Compose stacks, Dockerfile for precompiled bundle, installer and deployment docs match source, both READMEs use v1.8.0-preview.1 documentation URLs',len(members),'members')
+            log('PASS metadata and version, AppleDouble 0, 4 Compose stacks, Dockerfile for precompiled bundle, installer and deployment docs match source, documentation URLs pinned to source',len(members),'members')
     assert installer.read_bytes()==(repo/'scripts/install-cloud-or-cli.sh').read_bytes()
     verify_archive()
-    if '--fresh' in sys.argv:
-        install('1.8.0-preview.1',current)
+    if args.fresh:
+        install(version,current)
         with server('fresh'):
             assert req('/v1/platform/collaboration',code=401)['error']['http_status']==401
             info=json.loads(command([cli,'collab','--help']).stdout)['data']
@@ -168,17 +191,20 @@ console.log(JSON.stringify([human.session_token,peer.session_token]));
         assert (app/'Dockerfile').exists() and (cloud/'Caddyfile').exists()
         log('PASS dry-run from packaged installer points Docker build at bundled Dockerfile, did not launch Docker')
     else:
-        install('1.7.0',legacy)
+        install(old,legacy)
         oldname='notes.json'
+        # 1.7.3 moved relative notes to the caller's directory.
+        relative_note=(app if old=='1.7.0' else home)/oldname
+        unused_note=(home if old=='1.7.0' else app)/oldname
         absolute=home/'outside per account.json'
         db=home/'external.sqlite'
         user,other=offline_account(db)
-        saved(db,user,oldname,'1.7.0 relative')
-        saved(db,user,absolute,'1.7.0 absolute')
-        assert (app/oldname).is_file() and not (home/oldname).exists()
-        old_bytes=(app/oldname).read_bytes()
+        saved(db,user,oldname,f'{old} relative')
+        saved(db,user,absolute,f'{old} absolute')
+        assert relative_note.is_file() and not unused_note.exists()
+        old_bytes=relative_note.read_bytes()
         absolute_bytes=absolute.read_bytes()
-        log('PASS 1.7.0 precondition, relative path points inside runtime, control outside')
+        log(f'PASS {old} precondition, relative and absolute notes in expected locations')
         with server('old'):
             reg=req('/v1/platform/auth/register',body={**creds,'display_name':'升级测试'},code=201)
             token=reg['session_token']
@@ -193,27 +219,27 @@ console.log(JSON.stringify([human.session_token,peer.session_token]));
         inside=app/'.botcamp-data'/'platform.sqlite'
         saved(inside,token,'internal.json','inside database')
         before=app.resolve()
-        install('1.8.0-preview.1',current,True)
-        assert app.resolve()==before and b'1.7.0' in command([cli,'version']).stdout
+        install(version,current,True)
+        assert app.resolve()==before and old.encode() in command([cli,'version']).stdout
         database_hash=hashlib.sha256(inside.read_bytes()).hexdigest()
-        install('1.8.0-preview.1',current)
+        install(version,current)
         assert inside.exists() and app.resolve()!=before and hashlib.sha256(inside.read_bytes()).hexdigest()==database_hash
         log('PASS pre-migration database bytes unchanged')
         check_external()
         assert shelf(inside,token,'internal.json')['notes'][0]['reason']=='inside database'
         log('PASS relocated SQLite shelf preserves actor binding')
         new='新相对 备注.json'
-        saved(db,user,new,'1.8.0-preview.1 relative')
+        saved(db,user,new,f'{version} relative')
         assert (home/new).is_file() and not (app/new).exists() and ((home/new).stat().st_mode&0o777)==0o600
         fresh_bytes=(home/new).read_bytes()
-        log('PASS 1.8.0-preview.1 relative note stored in caller directory with mode 0600')
+        log(f'PASS {version} relative note stored in caller directory with mode 0600')
         with server('upgrade'):
             token=req('/v1/platform/auth/login',body=creds)['session_token']
             assert req('/v1/platform/im/saved',token)['thread']['thread_id']==saved_id
             assert req(raw,token,raw=True)==blob
             assert '升级前的中文收藏' in json.dumps(req(messages,token),ensure_ascii=False)
             req(messages,token,{'body':'升级后的中文收藏'},201)
-            log('PASS 1.8.0-preview.1 sign-in, saved message and attachment match 1.7.0, new write accepted')
+            log(f'PASS {version} sign-in, saved message and attachment match {old}, new write accepted')
             path='/v1/platform/collaboration'
             auth=['--api-url',base]
             assert collab([],None,1)['http_status']==400
@@ -232,20 +258,20 @@ console.log(JSON.stringify([human.session_token,peer.session_token]));
             assert json.loads(command([cli,'server','--verify-backup-dir','完整 备份']).stdout)['ok']
             log('PASS guide --backup-dir and --verify-backup-dir exported 1 blob and SQLite, relative paths in caller directory')
         before=app.resolve()
-        install('1.8.0-preview.1',current)
+        install(version,current)
         assert app.resolve()!=before
         check_external()
-        assert shelf(db,user,new)['notes'][0]['reason']=='1.8.0-preview.1 relative'
+        assert shelf(db,user,new)['notes'][0]['reason']==f'{version} relative'
         assert (home/new).read_bytes()==fresh_bytes
         assert shelf(db,other,new,code=1)['http_status']==403
-        log('PASS 1.8.0-preview.1 reinstall retained all 3 original note sets, caller and absolute files unchanged, unrelated user denied')
+        log(f'PASS {version} reinstall retained all 3 original note sets, caller and absolute files unchanged, unrelated user denied')
         with server('restart'):
             token=req('/v1/platform/auth/login',body=creds)['session_token']
             notes=json.dumps(req(messages,token),ensure_ascii=False)
             assert '升级后的中文收藏' in notes and '升级前的中文收藏' in notes
             assert req(raw,token,raw=True)==blob
             assert shelf(inside,token,'internal.json')['notes'][0]['reason']=='inside database'
-            log('PASS 1.8.0-preview.1 reinstall old and new saved messages, attachment and internal DB note')
+            log(f'PASS {version} reinstall old and new saved messages, attachment and internal DB note')
         restored=home/'restore'
         shutil.copytree(home/'完整 备份',restored)
         assert json.loads(command([cli,'server','--verify-backup-dir',restored]).stdout)['ok']

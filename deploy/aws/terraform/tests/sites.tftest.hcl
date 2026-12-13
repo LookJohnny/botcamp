@@ -68,3 +68,62 @@ run "invalid" {
   }
   expect_failures = [var.az, var.https_sources, var.relay_concurrency, var.domains]
 }
+run "separate_public" {
+  command = plan
+  variables {
+    peer_ipv4     = "192.0.2.1"
+    https_sources = ["198.51.100.0/28"]
+    public_https  = { approval_ref = "MOCK-ONLY", sources = ["0.0.0.0/0"] }
+  }
+  assert {
+    condition = length(aws_security_group.host.ingress) == 4 && alltrue([
+      for r in aws_security_group.host.ingress : r.from_port == 80 ||
+      (r.from_port == 443 && !contains(r.cidr_blocks, "0.0.0.0/0")) ||
+      (r.from_port == 8443 && r.to_port == 8443 && contains(r.cidr_blocks, "0.0.0.0/0"))
+    ])
+    error_message = "The public listener must leave pilot and exchange HTTPS restricted."
+  }
+  assert {
+    condition     = output.ingress_bootstrap == "BOTCAMP_PEER_IPV4=192.0.2.1\nBOTCAMP_REGION_ADMISSION=closed\n"
+    error_message = "Public routing must never grant signup."
+  }
+}
+run "unapproved_public" {
+  command = plan
+  variables {
+    peer_ipv4    = "192.0.2.1"
+    public_https = { approval_ref = " ", sources = ["0.0.0.0/0"] }
+  }
+  expect_failures = [var.public_https]
+}
+run "invalid_peer" {
+  command = plan
+  variables {
+    peer_ipv4 = "192.0.2.0/24"
+  }
+  expect_failures = [var.peer_ipv4]
+}
+
+run "cn_paired" {
+  command = plan
+  variables {
+    paired_checkpoints = true
+  }
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.site["PairedAgeHours"].treat_missing_data == "breaching" && output.region == "cn-northwest-1"
+    error_message = "An opted-in China site must monitor and exchange checkpoint proofs."
+  }
+}
+
+run "us_independent" {
+  command = plan
+  variables {
+    site          = "us"
+    az            = "us-east-1b"
+    monthly_limit = 55
+  }
+  assert {
+    condition     = !contains(keys(aws_cloudwatch_metric_alarm.site), "PairedAgeHours") && output.region == "us-east-1"
+    error_message = "US proof exchange must be off by default."
+  }
+}

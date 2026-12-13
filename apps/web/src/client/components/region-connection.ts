@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { RegionAction, RegionCode, RegionHome } from "@botcamp/contracts";
+import type { RegistrationMode, RegionAction, RegionCode, RegionHome } from "@botcamp/contracts";
 import { ApiHttpError, getStoredApiBaseUrl, getStoredSessionToken, regionApi } from "../api.js";
 import { readRegionFeed, regionPollDelay, RegionSessionChanged, watchRegionChanges, type RegionFeed } from "./region-sync.js";
 
@@ -8,8 +8,12 @@ export const regionLabel = { cn: "中国大陆", us: "美国" } as const;
 export function useRegionInfo(enabled: boolean) {
   const [region, setRegion] = useState<RegionHome["region"] | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const [admission, setAdmission] = useState<RegistrationMode | null>(null);
+  const [revision, setRevision] = useState(0);
+  const refresh = () => setRevision(r => r + 1);
   useEffect(() => {
     setRegion(null);
+    setAdmission(null);
     setUnavailable(false);
     if (!enabled) return;
     let current = true;
@@ -17,6 +21,7 @@ export function useRegionInfo(enabled: boolean) {
       try {
         const info = await regionApi.info();
         if (!current) return;
+        setAdmission(info.admission ?? null);
         setRegion(info.region === "cn" || info.region === "us" ? info.region : null);
         setUnavailable(false);
       } catch (error) {
@@ -29,8 +34,8 @@ export function useRegionInfo(enabled: boolean) {
       current = false;
       window.removeEventListener("online", read);
     };
-  }, [enabled]);
-  return { region, unavailable };
+  }, [enabled, revision]);
+  return { region, unavailable, admission, refresh };
 }
 
 type Preview<T> = T extends { requestId: string } ? Omit<T, "requestId"> : T;

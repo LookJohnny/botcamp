@@ -4,14 +4,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${BOTCAMP_RELEASE_VERSION:-1.7.3}"
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-  echo "Invalid BOTCAMP_RELEASE_VERSION: '$VERSION'" >&2
-  exit 1
-fi
+VERSION="$(node scripts/release-policy.ts build-version)"
+export BOTCAMP_RELEASE_VERSION="$VERSION"
 
 ARCH="$(uname -m)"
-MIN_MACOS="$(plutil -extract LSMinimumSystemVersion raw desktop/macos/Info.plist)"
 PREVIEW="${BOTCAMP_MACOS_PREVIEW:-0}"
 OUT_DIR="${BOTCAMP_MACOS_OUT_DIR:-$REPO_ROOT/out/release}"
 DMG_SUFFIX=""
@@ -23,6 +19,11 @@ if [[ "$OUT_DIR" != /* || "$OUT_DIR" == "/" ]]; then
   echo "BOTCAMP_MACOS_OUT_DIR must be an absolute build directory." >&2
   exit 1
 fi
+source scripts/macos-signing.sh
+configure_macos_signing
+MIN_MACOS="$(plutil -extract LSMinimumSystemVersion raw desktop/macos/Info.plist)"
+SHORT_VERSION="${VERSION%%-*}"
+BUILD_NUMBER="$(node scripts/release-policy.ts mac-build-number)"
 APP_NAME="BotCamp.app"
 APP_BUNDLE="$OUT_DIR/$APP_NAME"
 DMG_ASSETS_DIR="$OUT_DIR/.dmg-assets"
@@ -89,6 +90,11 @@ if [[ "${BOTCAMP_FINALIZE_ONLY:-0}" != "1" ]]; then
     echo "==> [1/7] Reusing existing workspace build outputs..."
   fi
 
+  if ! grep -Fq "\"botcamp-app-shell-v$VERSION\"" apps/web/dist/client/sw.js; then
+    echo "Rebuild the web client with BOTCAMP_RELEASE_VERSION=$VERSION before packaging." >&2
+    exit 1
+  fi
+
   echo "==> [2/7] Preparing clean $APP_NAME bundle structure..."
   rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_RW_PATH"
   mkdir -p \
@@ -96,7 +102,7 @@ if [[ "${BOTCAMP_FINALIZE_ONLY:-0}" != "1" ]]; then
     "$APP_BUNDLE/Contents/Resources" \
     "$SWIFT_MODULE_CACHE"
 
-  sed "s|__BOTCAMP_VERSION__|${VERSION}|g" \
+  sed "s|__BOTCAMP_VERSION__|$SHORT_VERSION|g; s|__BOTCAMP_BUILD__|$BUILD_NUMBER|g; s|__BOTCAMP_RELEASE__|$VERSION|g" \
     "$REPO_ROOT/desktop/macos/Info.plist" \
     > "$APP_BUNDLE/Contents/Info.plist"
 
@@ -131,13 +137,20 @@ if [[ "${BOTCAMP_FINALIZE_ONLY:-0}" != "1" ]]; then
   NODE_BIN_PATH="$(command -v node)"
   node "$REPO_ROOT/scripts/stage-desktop-runtime.ts" "$APP_BUNDLE/Contents/Resources" "$NODE_BIN_PATH"
 
-  echo "==> Inside-out ad-hoc code signing $APP_NAME for Apple Silicon execution..."
+  echo "==> Inside-out $SIGNING_MODE code signing $APP_NAME for Apple Silicon execution..."
   while IFS= read -r -d '' nested_macho; do
-    codesign --force --sign - "$nested_macho"
+    sign_macos_code "$nested_macho"
   done < <(find "$APP_BUNDLE/Contents/Resources/app" -type f \( -name "*.node" -o -name "*.dylib" \) -print0)
-  codesign --force --sign - "$APP_BUNDLE/Contents/Resources/runtime/bin/node"
-  codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/BotCamp"
-  codesign --force --sign - "$APP_BUNDLE"
+  sign_macos_code "$APP_BUNDLE/Contents/Resources/runtime/bin/node"
+  sign_macos_code "$APP_BUNDLE/Contents/MacOS/BotCamp"
+  sign_macos_code "$APP_BUNDLE"
+fi
+plist="$APP_BUNDLE/Contents/Info.plist"
+if [[ "$(plutil -extract BotCampReleaseVersion raw "$plist")" != "$VERSION" ||
+      "$(plutil -extract CFBundleShortVersionString raw "$plist")" != "$SHORT_VERSION" ||
+      "$(plutil -extract CFBundleVersion raw "$plist")" != "$BUILD_NUMBER" ]]; then
+  echo "The staged macOS bundle does not match version $VERSION." >&2
+  exit 1
 fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 
@@ -176,6 +189,9 @@ else
   fi
 fi
 cleanup_self_test
+if [[ "$SIGNING_MODE" == developer-id ]]; then
+  notarize_and_staple "$APP_BUNDLE" app
+fi
 
 echo "==> [7/7] Packaging Grok-style Drag-to-Applications Disk Image ($DMG_FILENAME)..."
 rm -rf "$DMG_STAGING" "$DMG_RW_PATH"
@@ -316,6 +332,11 @@ until hdiutil convert \
   sleep 2
 done
 
+if [[ "$SIGNING_MODE" == developer-id ]]; then
+  codesign --force --timestamp --sign "$BOTCAMP_DEVELOPER_ID_APPLICATION" "$DMG_CANDIDATE"
+  codesign --verify --strict "$DMG_CANDIDATE"
+  notarize_and_staple "$DMG_CANDIDATE" dmg
+fi
 hdiutil verify "$DMG_CANDIDATE"
 if [[ "$PREVIEW" != "1" ]]; then
   echo "==> Checking the final read-only installer and signed application..."
@@ -328,6 +349,10 @@ if [[ "$PREVIEW" != "1" ]]; then
   cmp "$VERIFY_MOUNT/.background/background.tiff" "$DMG_BG_TIFF"
   python3 -B "$REPO_ROOT/desktop/macos/write_dmg_dsstore.py" --verify "$VERIFY_MOUNT/.DS_Store" --app-name "$APP_NAME"
   codesign --verify --deep --strict "$VERIFY_MOUNT/$APP_NAME"
+  if [[ "$SIGNING_MODE" == developer-id ]]; then
+    xcrun stapler validate "$VERIFY_MOUNT/$APP_NAME"
+    spctl --assess --type execute "$VERIFY_MOUNT/$APP_NAME"
+  fi
   hdiutil detach "$MOUNT_DEV" -quiet
   MOUNT_DEV=""
 fi

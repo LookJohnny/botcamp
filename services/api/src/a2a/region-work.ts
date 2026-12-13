@@ -62,6 +62,20 @@ function field(value: unknown, max = 256): string {
   return value.trim();
 }
 
+export function regionDraftPrompt(goal: string, isHost: boolean): string {
+  const role = isHost ? "发起方" : "受邀方";
+  return [
+    `你是${role}。请严格按照共同目标中给${role}的分工写作，只交付这一部分的正文。`,
+    "只使用提供的目标，不使用工具、文件、私有上下文或外部服务。不代人授权或验收。",
+    "先按分工找出本方的每个动作，逐项保留原文中的主体、动作、数字、单位和限定条件。",
+    "时间、地点、方式和数量须与原动作写在一起。不得把限定条件移到其他动作或主体，也不要将其扩展到整段。",
+    "未定的事项保持未定，未约定的内容省略。不得自行指定责任人、增加流程、承诺、建议或风险提示。",
+    JSON.stringify({ 目标: goal }),
+    "提交前对照目标逐项核对，确保没有遗漏、错配或补充事实。",
+    `仅输出${role}负责的纯文本正文，不复述任务或分工，不加前言、解释或附注。`,
+  ].join("\n");
+}
+
 function artifact(ctx: WorkContext, r: Round) {
   if (!r.shared || !r.draft || !r.peerDraft) return null;
   // No clock, local handle, job reference or mutable profile enters the joint revision.
@@ -153,17 +167,10 @@ export class RegionWork {
         execution.assertTarget(target);
         if (!advance) return r;
         if (r.peerUntil && !r.job) {
-          const role = ctx.isHost ? "发起方" : "受邀方";
           r.job = execution.enqueue({
             ...target, provider: "local", executionKey: "region:" + binding(ctx, r),
             expiresAt: new Date(until(r)).toISOString(),
-            prompt: [
-              `你是${role}。请严格按照共同目标中给${role}的分工写作，只交付这一部分的正文。`,
-              "只使用提供的目标，不使用工具、文件、私有上下文或外部服务。不代人授权或验收。",
-              "仅保留本方任务明确要求的事实和数字。不得自行指定责任人、增加流程、承诺、建议或风险提示。未约定的内容省略。",
-              JSON.stringify({ 目标: r.goal }),
-              `仅输出${role}负责的纯文本正文，不复述任务或分工，不加前言、解释或附注。`,
-            ].join("\n"),
+            prompt: regionDraftPrompt(r.goal, ctx.isHost),
           });
         }
         if (r.job && !r.draft) {

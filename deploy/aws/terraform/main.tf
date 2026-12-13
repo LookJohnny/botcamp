@@ -54,11 +54,20 @@ resource "aws_security_group" "host" {
     cidr_blocks = ["0.0.0.0/0"]
   }
   dynamic "ingress" {
-    for_each = var.https_sources
+    for_each = setunion(var.https_sources, var.peer_ipv4 == null ? [] : ["${var.peer_ipv4}/32"])
     content {
       protocol    = "tcp"
       from_port   = 443
       to_port     = 443
+      cidr_blocks = [ingress.value]
+    }
+  }
+  dynamic "ingress" {
+    for_each = var.public_https == null ? [] : var.public_https.sources
+    content {
+      protocol    = "tcp"
+      from_port   = 8443
+      to_port     = 8443
       cidr_blocks = [ingress.value]
     }
   }
@@ -143,3 +152,13 @@ output "secret_id" { value = aws_secretsmanager_secret.pair.arn }
 output "site" { value = var.site }
 output "account_id" { value = var.account_id }
 output "region" { value = local.region }
+
+# Keep changeable access settings outside user_data. Modifying user_data
+# replaces the instance, including when the peer only just acquired its EIP.
+output "ingress_bootstrap" {
+  description = "Initial /etc/botcamp/ingress.env for this host. Review before installation."
+  value       = var.peer_ipv4 == null ? null : <<-ENV
+    BOTCAMP_PEER_IPV4=${var.peer_ipv4}
+    BOTCAMP_REGION_ADMISSION=closed
+  ENV
+}

@@ -5,11 +5,16 @@ on:
     branches: [main, codex/regions-v56]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -27,13 +32,29 @@ jobs:
       - name: Verify dependency manifest synchronization
         run: pnpm generate:manifest && git diff --exit-code third-party/dependency-manifest.json
 
+      - name: Test portable checksum and result gates with offline fixtures
+        run: python3 -B docs/qa/platform/test_harness.py
+
       - name: Run full clean-room, typecheck, lint, build, and test gate
-        run: pnpm check
+        id: check
+        run: |
+          set -euo pipefail
+          pnpm check 2>&1 | tee "$RUNNER_TEMP/botcamp-check.log"
 
       - name: Verify two HTTPS gateways, peer outage, paired restore and reverse delivery
-        run: node --test deploy/aws/verify-pair.mjs
+        id: pair
+        run: |
+          set -euo pipefail
+          export CADDY_BIN="$RUNNER_TEMP/caddy"
+          container=$(docker create caddy:2-alpine)
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/usr/bin/caddy" "$CADDY_BIN"
+          "$CADDY_BIN" version
+          node --test --test-reporter=tap deploy/aws/verify-pair.mjs deploy/aws/verify-ingress.mjs \
+            2>&1 | tee "$RUNNER_TEMP/botcamp-pair.log"
 
       - name: Exercise live PostgreSQL 17 and regional import in an isolated container
+        id: pg17
         if: github.event_name == 'push'
         run: |
           set -euo pipefail
@@ -47,14 +68,18 @@ jobs:
                 mkdir check && cd check
                 tar -xf -
                 initdb --version
-                node node_modules/vitest/vitest.mjs run --testTimeout=60000 --reporter=verbose \
+                node node_modules/vitest/vitest.mjs run --testTimeout=60000 --reporter=verbose --silent=false \
                   tests/step7-live-postgres-rls.test.ts tests/v09-step5-scoped-grants-and-dual-storage.test.ts
-                node --test deploy/aws/postgres/rehearse.test.mjs
+                node --test --test-reporter=tap deploy/aws/postgres/rehearse.test.mjs
               ' 2>&1 | tee "$RUNNER_TEMP/botcamp-pg17.log"
-          if grep -Eiq 'skipping live|binaries .*not found|static .*gate passed' "$RUNNER_TEMP/botcamp-pg17.log"; then
-            echo "Live PostgreSQL assertions were skipped."
-            exit 1
-          fi
+
+      - name: Summarize execution and identify skipped integrations
+        if: always()
+        env:
+          QA_CHECK: ${{ steps.check.outcome }}
+          QA_PAIR: ${{ steps.pair.outcome }}
+          QA_PG17: ${{ steps.pg17.outcome }}
+        run: python3 -B docs/qa/platform/summary.py ci "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
 
   aws-config:
     runs-on: ubuntu-latest
