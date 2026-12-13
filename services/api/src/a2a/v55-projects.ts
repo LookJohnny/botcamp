@@ -1,3 +1,4 @@
+import { learning } from "../botrank/store.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -326,6 +327,12 @@ export class V55Collaboration {
         } else invalid("未知项目操作。");
       }
       this.save(r);
+      if(kind==="accept" || (kind==="approve" && r.phase==="delivered")){
+        for(const viewerId of [r.owners.host,r.owners.guest]){
+          learning(this.db).outcome({viewerId,matchId:r.opportunityId,scope:r.circleId?"circle:"+r.circleId:"members",
+            kind:kind==="accept"?"accepted":"delivered",transactionId:r.id,source:"bilateral",evidenceId:r.id+":"+r.version});
+        }
+      }
     });
   }
 

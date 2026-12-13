@@ -1,3 +1,4 @@
+import { commercialEvent } from "../botrank/market-commerce.js";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -1165,6 +1166,7 @@ export class A2ASettlementService {
           verifiedAt,
         );
 
+      commercialEvent(this.db, taskId, status === "settled" ? "paid" : status, receiptId);
       this.host.publishEvent({
         type: "a2a.settlement.webhook_processed",
         actorHandle: null,

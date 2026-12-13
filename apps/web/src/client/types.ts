@@ -5,6 +5,7 @@ import {
   isOarRuntimeFamily,
   parseOarFamilyFromConnectorId,
   resolveOarRuntimeCatalogEntry,
+  type RankReference,
   type OarRuntimeCatalogEntry,
   type OarRuntimeFamily,
   type IndustryTemplateKind,
@@ -386,6 +387,7 @@ export interface SocialPostScreeningView {
 }
 
 export interface ScreeningSessionView {
+  readonly botrank?: RankReference;
   readonly session_id: string;
   readonly source_kind: ScreeningSourceKind;
   readonly source_post_id: string | null;
@@ -778,6 +780,7 @@ export interface SocialCommentView {
 }
 
 export interface SocialPostView {
+  readonly botrank?: RankReference & { readonly reason: string };
   readonly post_id: string;
   readonly post_category?: SocialPostCategory;
   readonly title: string;
@@ -2213,6 +2216,7 @@ export interface PublicIntakeGuestReceiptPollView {
 export type PublicIntakeSourceChannel = "public_link" | "pasted_inquiry";
 
 export interface PublicIntakeOwnerSessionView {
+  readonly botrank?: RankReference;
   readonly intake_session_id: string;
   readonly link_id: string;
   readonly slug: string;

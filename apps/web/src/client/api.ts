@@ -1,4 +1,4 @@
-import { collaborationEndpoint, type CircleHubAction, type CircleHubView } from "@botcamp/contracts";
+import { collaborationEndpoint, type CircleHubAction, type CircleHubView, type RankAction, type RankView } from "@botcamp/contracts";
 import type { RegistrationMode, RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
   A2AAgentCard,
@@ -428,6 +428,14 @@ export const v55Api = {
 };
 
 export const platformApi = {
+  async botrank(action: RankAction): Promise<RankView> {
+    const view = await apiRequest<RankView>("/v1/platform/botrank", { method: "POST", body: action });
+    if (!view || view.circleId !== action.circleId || !Array.isArray(view.cards) || !Array.isArray(view.intents)) {
+      throw new ApiHttpError("当前服务未确认匹配范围，已停止显示结果。", 403);
+    }
+    return view;
+  },
+
   circleHub(action: CircleHubAction): Promise<CircleHubView> {
     return apiRequest("/v1/platform/circle-hub", { method: "POST", body: action });
   },

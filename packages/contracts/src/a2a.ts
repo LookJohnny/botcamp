@@ -93,6 +93,7 @@ export interface A2AOwnerConclusionCardView {
 }
 
 export interface A2ANegotiationSessionView {
+  readonly botrank?: { readonly recommendationId: string; readonly matchId: string };
   readonly schema: "botcamp.a2a_negotiation_session.v1";
   readonly session_id: string;
   readonly trace_id: string;
@@ -341,6 +342,13 @@ export type ReverseMcpToolName =
   | "collaboration.propose"
   | "circle.view"
   | "circle.suggest"
+  | "botrank.list"
+  | "botrank.preview"
+  | "botrank.feedback"
+  | "botrank.ask"
+  | "botrank.negotiate"
+  | "botrank.arrange"
+  | "botrank.allocate"
   | "region.status"
   | "region.suggest"
   | "region.search";
@@ -352,6 +360,14 @@ export interface CollaborationMcpScope {
   /** Explicit, immutable delegation for reading member listings and proposing private drafts.
    * Neither a project grant nor readOpportunities implies access to a circle. */
   readonly circleIds?: readonly string[];
+  /** Independent, immutable BotRank delegation. Never implies the right to confirm a transaction. */
+  readonly botrank?: {
+    readonly members?: boolean;
+    readonly circleIds?: readonly string[];
+    readonly feedback?: boolean;
+    readonly clarify?: boolean;
+    readonly counteroffer?: boolean;
+  };
   readonly allowPropose?: boolean;
   /** Only the trusted host can preselect the literal search and destination. */
   readonly regional?: {

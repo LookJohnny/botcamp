@@ -1,0 +1,82 @@
+import type { BotRankConstraint, BotRankFacts, BotRankIntent, BotRankPreference, BotRankDomain, BotRankRole } from "./botrank-intent.js";
+import type { BotRankAllocation, BotRankComparison, BotRankMarketInput, BotRankNegotiationAction, BotRankNegotiationView, BotRankWeights } from "./botrank-market.js";
+import type { RankFeedback, RankTrace } from "./botrank-learning.js";
+import type { CapabilityProfile } from "./botrank-capability.js";
+
+export interface RankReference { recommendationId: string; matchId: string }
+export interface RankCard extends RankReference {
+  organizationName?: string;
+  alias: string;
+  summary: string;
+  facts: BotRankFacts;
+  capability?: CapabilityProfile;
+  status: "SATISFIED" | "UNKNOWN";
+  satisfied: string[];
+  missing: string[];
+  reasons: string[];
+  next: string;
+  samples: number;
+  score: number;
+  /** Only present if a short-lived signed introduction was imported. */
+  external?: boolean;
+  negotiationId?: string;
+  questions?: string[];
+}
+export interface RankListing {
+  organizationName?: string;
+  intentId: string;
+  summary: string;
+  alias: string;
+  domain: BotRankDomain;
+  role: BotRankRole;
+  expiresAt: number;
+  autonomy: BotRankIntent["autonomy"];
+  disclosed: string[];
+}
+export interface RankView {
+  circleId?: string;
+  intents: RankListing[];
+  cards: RankCard[];
+  learning?: boolean;
+  draft?: BotRankIntent;
+  draftCapability?: CapabilityProfile;
+  draftId?: string;
+  intentId?: string;
+  negotiation?: BotRankNegotiationView;
+  sample?: {sent:boolean;received:boolean;role:"supply"|"demand"};
+  agreements?: { matchId:string; scope:string; state:"confirmed"|"completed"; completedByMe:boolean; at:string; issued?:{skill:string;contribution:CapabilityProfile["contribution"]} }[];
+  credentials?: CapabilityProfile[];
+  comparison?: BotRankComparison;
+  allocation?: BotRankAllocation;
+  trace?: RankTrace;
+  envelope?: string;
+  issuer?: string;
+  notice?: string;
+  localModel?: boolean;
+  cloudModel?: boolean;
+}
+
+export type RankAction = {circleId?:string} & (
+  | {kind:"list";intentId?:string;weights?:BotRankWeights}
+  | {kind:"preview";text:string;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
+      constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
+  | {kind:"publish";draftId:string;summary:string;alias:string;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
+  | {kind:"withdraw";intentId:string;confirmed:true}
+  | {kind:"consent";enabled:boolean;confirmed:true}
+  | {kind:"feedback";recommendationId:string;feedback:RankFeedback}
+  | {kind:"trace";recommendationId:string}
+  | {kind:"negotiate";matchId:string;action:BotRankNegotiationAction;confirmed?:true}
+  | {kind:"ask";matchId:string;confirmed:true}
+  | {kind:"arrange";matchIds:string[];capacity:number}
+  | {kind:"sample";matchId:string;op:"view"|"sent"|"received";confirmed?:true}
+  | {kind:"agreements"}
+  | {kind:"agreement";matchId:string;action:BotRankNegotiationAction;confirmed?:true}
+  | {kind:"attest";matchId:string;skill:string;contribution:CapabilityProfile["contribution"];confirmed:true}
+  | {kind:"revokeAttestation";matchId:string;confirmed:true}
+  | {kind:"credentials"}
+  | {kind:"allocate";input:BotRankMarketInput}
+  | {kind:"identity"}
+  | {kind:"export";intentId:string;audience:string;confirmed:true}
+  | {kind:"revokeExport";intentId:string;audience:string;confirmed:true}
+  | {kind:"import";issuer:string;envelope:string;confirmed:true}
+);

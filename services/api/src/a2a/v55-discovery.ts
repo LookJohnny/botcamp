@@ -1,3 +1,5 @@
+import { scoredLegacy } from "../botrank/bridge.js";
+import { learning } from "../botrank/store.js";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import {
@@ -90,6 +92,7 @@ export class V55Discovery {
 
   constructor(db: DatabaseSync, now: () => number = Date.now) {
     this.db = db;
+    learning(db);
     this.now = now;
     db.exec(`
       CREATE TABLE IF NOT EXISTS v55_discovery_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -666,14 +669,22 @@ export class V55Discovery {
     return { pair, ...entries };
   }
 
+  canRead(owner:string,id:string,circle:string) {
+    const pair=this.sql("SELECT * FROM v55_discovery_pairs WHERE id=? AND circle_id=?").get(id,circle) as unknown as Pair|undefined;
+    return !!pair && !!this.current(owner,pair,this.now());
+  }
+
   /** Internal resolver. Pass the original inviter as owner at every stage. Never serialize its envelope. */
   resolve(ownerId: string, opportunityId: string, stage: Stage = "recommendation"): ResolvedOpportunity {
     const { pair, mine, peer } = this.lookup(ownerId, opportunityId, this.now());
     if (pair.status !== "verified") conflict("请先由双方助手核对合作条件。");
     const receiverStage = stage === "accepted" ? stage : "recommendation";
+    const visible=this.opportunity(pair,mine,peer,stage,receiverStage);
+    const impression=this.sql("SELECT id FROM botrank_recommendations WHERE viewer=? AND match_id=? AND domain='opportunity' AND candidate=? ORDER BY exposed DESC,rowid DESC LIMIT 1")
+      .get(ownerId,pair.id,visible.peerKey);
     return {
       peerOwnerId: peer.owner,
-      opportunity: this.opportunity(pair, mine, peer, stage, receiverStage),
+      opportunity: impression ? {...visible,botrank:{recommendationId:String(impression.id),matchId:pair.id}}:visible,
       peerOpportunity: this.opportunity(pair, peer, mine, receiverStage, stage),
     };
   }
@@ -744,6 +755,7 @@ export class V55Discovery {
           return item;
         });
       const opportunities: V55Opportunity[] = [];
+      const ranked = new Map<string,NonNullable<ReturnType<typeof scoredLegacy>>>();
       const seen = new Set<string>();
       // Keep a different eligible method in the first three results when available.
       const pairs = this.sql(`SELECT * FROM v55_discovery_pairs
@@ -758,11 +770,18 @@ export class V55Discovery {
         const view = this.opportunity(pair, mine, peer, "recommendation", "recommendation");
         const key = view.peerKey + ":" + view.mode;
         if (seen.has(key)) continue;
+        const scorer=scoredLegacy(this.db,{viewerId:ownerId,peerId:peer.owner,scope:pair.circle_id?"circle:"+pair.circle_id:"members",
+          domain:"opportunity",intentId:view.intentId,candidateId:view.peerKey,matchId:pair.id,
+          base:Math.min(1,pair.score/100),reason:view.title});
+        if(!scorer)continue;
+        ranked.set(pair.id,scorer);
         seen.add(key);
         opportunities.push(view);
         uniqueModes.add(view.mode);
         if (opportunities.length > offset + limit && (uniqueModes.size > 1 || opportunities.length >= 100)) break;
       }
+      opportunities.sort((a,b)=>Number(b.status==="verified")-Number(a.status==="verified") ||
+        (ranked.get(b.opportunityId)?.score??0)-(ranked.get(a.opportunityId)?.score??0));
       const different = opportunities.findIndex(view =>
         view.mode !== opportunities[0]?.mode && view.status === "verified",
       );
@@ -792,7 +811,9 @@ export class V55Discovery {
       return {
         ...(circleId ? { circleId } : {}),
         intents,
-        opportunities: opportunities.slice(offset, end),
+        opportunities: opportunities.slice(offset, end).map((v,index)=>({
+          ...v,botrank:(ranked.get(v.opportunityId)??notFound()).reference(offset+index+1),
+        })),
         publicIntents: publicIntents.slice(offset, end),
         nextCursor: opportunities.length > end || publicIntents.length > end ? encode(end) : null,
         checkedAt: opportunities.find(view => view.status !== "unchecked")?.updatedAt ?? null,

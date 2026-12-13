@@ -5,6 +5,7 @@ import { ApiHttpError, v55Api } from "../api.js";
 import type { ActorView, CircleSummaryView } from "../types.js";
 import { ConfirmSheet, Sheet, modes, when } from "./OpportunityKit.js";
 import { audiences, circleAudiences, circleLabel, draftGoal, IntentEditor, publishedGoalId } from "./OpportunityIntent.js";
+import { BotRankWorkspace } from "./BotRankEntry.js";
 import { GoalStarter, InviteEditor, OpportunityFeed } from "./OpportunityFeed.js";
 import { NoteEditor, People } from "./OpportunityPeople.js";
 import { needsMe, ProjectRoom, requestLabel } from "./OpportunityProject.js";
@@ -30,7 +31,7 @@ export interface OpportunityHomeProps {
   initialProjectId?: string | null;
 }
 
-type View = "home" | "work" | "people" | "goals" | "region";
+type View = "rank" | "home" | "work" | "people" | "goals" | "region";
 type Popup =
   | { kind: "edit"; goal: LocalGoal; prior?: V55Intent }
   | { kind: "remove"; id: string }
@@ -79,6 +80,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
   const circle = circleId ? joinedCircles.find(c => c.circle_id === circleId) : undefined;
   const [view, setView] = useState<View>(initialProjectId ? "work" : "home");
   const regionActive = view === "region";
+  const rankActive = view === "rank";
   const { region } = useRegionInfo(true);
   const [regionRefresh, setRegionRefresh] = useState(0);
   const [popup, setPopup] = useState<Popup | null>(null);
@@ -172,7 +174,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     }
   }, [cursor, circleId]);
   useEffect(() => {
-    if (regionActive) return;
+    if (regionActive || rankActive) return;
     void refresh();
     const poll = () => { if (!document.hidden) void refresh(); };
     const timer = window.setInterval(poll, room ? 3500 : 15000);
@@ -184,7 +186,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
       window.removeEventListener("focus", poll);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [refresh, room, regionActive]);
+  }, [refresh, room, regionActive, rankActive]);
   const act = async (action: V55Action) => {
     if (pending.current) return null;
     if (circleId && (!circle || data?.discovery.circleId !== circleId)) {
@@ -236,6 +238,8 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     }
   };
   const errorText = error || connectionError || diskError;
+  if (rankActive) return <BotRankWorkspace circleId={circleId} scopeName={circle?.title} initialText={idea} home={data ?? undefined}
+    onBack={() => navigate("home")} backLabel="合作机会" />;
   return <main className="bc-stage v55-home" data-testid="opportunity-home">
     <header className="v55-toolbar">
       <nav aria-label="合作广场" className={region ? "bc-region-tabs" : undefined}>
@@ -296,7 +300,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
               ? (connectionError ? "未能查找来源机会，请刷新后重试。" : "正在查找来源机会…")
               : "当前页没有这条机会。它可能已失效、不可见或位于其他页。"}</p>}
           {data ? <OpportunityFeed data={data} shelf={shelf} busy={busy || loadedCursor !== cursor} edit={edit}
-            idea={idea} setIdea={setIdea}
+            idea={idea} setIdea={setIdea} {...(!circleId || circle?.managed ? { openRank: () => navigate("rank") } : {})} onRankChange={() => void refresh()}
             selected={selected} select={(id) => { setSelected(id); top(); }} write={loadPrivate}
             openProject={openProject} note={note} invite={(op) => open({ kind: "invite", id: op.opportunityId, peerKey: op.peerKey })}
             feedback={(op, code) => code === "check" ? void feedback(op, code) : open({ kind: "feedback", id: op.opportunityId })}

@@ -1,3 +1,4 @@
+import type { RankReference } from "./botrank.js";
 /** Only explicitly published structured fields belong here. Local source notes stay on device. */
 export type V55Mode = "workshop" | "diagnosis" | "cofound" | "project";
 export type V55Term = "short" | "long" | "either";
@@ -60,6 +61,7 @@ export interface V55DiscoveryParty {
 }
 
 export interface V55Opportunity {
+  readonly botrank?: RankReference;
   readonly circleId?: string;
   readonly opportunityId: string;
   readonly intentId: string;

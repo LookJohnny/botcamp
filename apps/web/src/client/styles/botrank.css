@@ -1,0 +1,41 @@
+/* The existing opportunity layout also owns spacing, type and modal behaviour here. */
+.br-home .br-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.br-home .br-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 10px; }
+.br-home .br-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  border-top: 1px solid var(--ui-line);
+  padding-block: 12px 0;
+}
+.br-home .br-line > div { min-width: 0; }
+.br-home .br-divider { border-top: 1px solid var(--ui-line); padding-top: 18px; }
+.br-home .br-stack > :is(h2, details, p, .v55-quote, .v55-soft) { margin: 0; }
+.br-home .br-stack > .v55-between h2 { margin-top: 0; }
+.br-home .br-stack > details[open] > summary { margin-bottom: 10px; }
+.br-home .v55-form[hidden] { display: none; }
+.br-home .br-draft form { padding-block: 0; }
+.br-home .br-draft textarea { margin-top: 0; }
+.br-home .br-draft details { border-top: 1px solid var(--ui-line); padding-top: 7px; }
+.br-home .br-draft .br-pick { padding: 10px; background: var(--ui-light); border-radius: var(--ui-control-radius); }
+.br-home .br-pick:has(input:checked) { color: var(--ui-accent); background: var(--ui-wash); }
+.br-home .br-facts { display: flex; flex-wrap: wrap; margin: 0; gap: 8px 26px; }
+.br-home .br-facts div { min-width: 0; }
+.br-home .br-facts dt { font-size: var(--ui-font-note); color: var(--ui-muted); }
+.br-home .br-facts dd { margin: 0; font-weight: 600; white-space: pre-wrap; }
+.br-home .br-terms > dl:not(:empty) { margin-top: 8px; }
+.br-home .br-error { position: sticky; top: 5px; z-index: 1; background: var(--ui-surface); border: 1px solid var(--accent-rose); }
+.br-home .br-pass { color: var(--ui-accent); }
+.br-home .br-wait, .br-home .br-wait > svg { color: var(--accent-amber); }
+.br-home :is(button, label, input, select, textarea) { min-width: 0; max-width: 100%; }
+.br-home :is(input, textarea, select) { scroll-margin-block: 100px; }
+@container opportunities (max-width: 480px) {
+  .br-home .br-grid { grid-template-columns: minmax(0, 1fr); }
+  .br-home :is(input:not([type=checkbox]), textarea, select) { font-size: 16px; }
+  .br-home .v55-toolbar > .v55-row { width: auto; gap: 4px; }
+}
+@container opportunities (max-width: 360px) {
+  .br-home .v55-toolbar > .v55-row .v55-link > svg { display: none; }
+}

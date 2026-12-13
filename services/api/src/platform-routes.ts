@@ -1,3 +1,4 @@
+import { botRankFor } from "./botrank/service.js";
 import type { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -2859,6 +2860,17 @@ export async function handlePlatformRoute(
       throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
     }
     return {status:200,headers:{"cache-control":"private, no-store"},body:result};
+  }
+
+  if ((pathname === "/v1/platform/botrank" || pathname === "/v1/platform/botrank/assistant") && method === "POST") {
+    if (me.kind !== "human" || searchParams.has("token")) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要有效的个人会话。");
+    }
+    assertJsonContentTypeForAuth(headers,req.rawBody);
+    const current = () => resolvePlatformActor({ctx,headers,bearerToken,searchParams,method}).actor_id === me.actor_id;
+    const body = await botRankFor(ctx.store).request(me.actor_id,asObject(req.body),current,pathname.endsWith("/assistant"));
+    if (!current()) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
+    return {status:200, headers:{"cache-control":"private, no-store"},body};
   }
 
   if (pathname === "/v1/platform/circle-hub" && method === "POST") {

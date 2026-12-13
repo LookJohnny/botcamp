@@ -1,5 +1,6 @@
 import { API_ERROR_CODES, BotCampApiError, type CircleDraft, type CircleHubView, type CirclePolicy } from "@botcamp/contracts";
 import { computeSemanticEmbedding256, cosineSimilarity256, evaluateStewardAdmissionAndQuality, fastEnrichPost } from "@botcamp/content";
+import { ratingGap } from "./botrank/intent-domains.js";
 import { inferIntent, inferField } from "./circle-intent.js";
 import { matchesRange, validRange } from "./circle-range.js";
 import { activityFromText, normalizeActivity } from "./circle-activities.js";
@@ -213,7 +214,7 @@ export function draftEmbeddings() {
 }
 
 /** Both inputs have already been restricted to active members of the same circle. */
-export function matchDrafts(a: CircleDraft,b: CircleDraft,policy: CirclePolicy,embed=draftEmbeddings()) {
+export function matchDrafts(a: CircleDraft,b: CircleDraft,policy: CirclePolicy,embed=draftEmbeddings(),ratingLimit?:number) {
   if (!policy.autoMatch || !policy.kinds.includes(a.kind) || !policy.kinds.includes(b.kind)) return null;
   const buddy = (a.kind==="buddy" && (b.kind==="buddy" || b.kind==="event")) || (a.kind==="event" && b.kind==="buddy");
   const trade = (a.kind==="supply" && b.kind==="demand") || (a.kind==="demand" && b.kind==="supply");
@@ -267,7 +268,10 @@ export function matchDrafts(a: CircleDraft,b: CircleDraft,policy: CirclePolicy,e
       if (left && right && left.unit===right.unit) {
         const gap=Math.abs(left.value-right.value);
         same=gap===0;
-        near=!same && f.match==="prefer" && gap<=0.5;
+        // A preference defaults to half a level. Both people must explicitly
+        // allow a larger gap. An exact circle rule is never relaxed.
+        const tolerance=left.unit==="rating" ? ratingLimit??Math.min(Number(ratingGap(a.body)??0.5),Number(ratingGap(b.body)??0.5)) : 0;
+        near=!same && f.match==="prefer" && gap<=tolerance;
         if (!same && !near) return null;
       }
     }

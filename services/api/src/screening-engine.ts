@@ -2874,9 +2874,15 @@ export function screenProposedTerms(params: {
     add(currency === "CNY" ? "money_cny" : "money_usd", params.budget.amount_minor / 100);
   }
   if (params.deliveryDays !== null) add("days", params.deliveryDays);
-  const result = evaluateNumericThresholds(thresholds, terms);
+  // Binding A2A quotes need a shared currency. Never use the legacy display
+  // exchange rate to turn an unpriced conversion into an agreed contract.
+  const comparable = thresholds.filter(rule => rule.family === "days" ||
+    (currency === "CNY" && rule.family === "money_cny") ||
+    (currency === "USD" && rule.family === "money_usd"));
+  const result = evaluateNumericThresholds(comparable, terms);
   if (result.violated) return "mismatched";
-  if (result.unverifiedRules.length || result.ambiguous.length) return "needs_detail";
+  if (params.budget && currency !== "CNY" && currency !== "USD") return "needs_detail";
+  if (comparable.length !== thresholds.length || result.unverifiedRules.length || result.ambiguous.length) return "needs_detail";
   return "eligible";
 }
 

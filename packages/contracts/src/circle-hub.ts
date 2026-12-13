@@ -1,7 +1,16 @@
+import type { RankReference } from "./botrank.js";
 /** Managed communities share the circle directory, never the public post feed. */
 export type CircleTemplate = "buddy" | "trade" | "community" | "project";
 export type CircleListingKind = "buddy" | "event" | "supply" | "demand" | "discussion";
 export type CircleField = { name: string; required: boolean; match: "exact" | "prefer" | "display" | "range"; counterpart?: string };
+/** Only applies to new smart matches in this circle. No delegated approval authority. */
+export interface CircleBotRankPolicy {
+  strategy?: "harmonic" | "geometric" | "minimum";
+  allowExchange?: boolean;
+  requireSample?: boolean;
+  /** Supply-side bilateral delivery history gates automatic trial offers only. */
+  requireReceiptHistory?: boolean;
+}
 export interface CirclePolicy {
   template: CircleTemplate;
   region: "any" | "prefer" | "only";
@@ -14,6 +23,7 @@ export interface CirclePolicy {
   /** Content visibility is always bounded by active membership. */
   autoMatch: boolean;
   moderate: boolean;
+  botRank?: CircleBotRankPolicy;
 }
 export interface CircleDirectoryItem {
   id: string;
@@ -78,6 +88,8 @@ export interface CircleListing extends CircleDraft {
   reason?: string;
 }
 export interface CircleRecommendation {
+  status?: "UNKNOWN";
+  botrank?: RankReference;
   mineId: string;
   listingId: string;
   score: number;

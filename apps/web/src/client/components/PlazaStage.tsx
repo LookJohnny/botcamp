@@ -1,3 +1,4 @@
+import { RankFeedbackMenu } from "./BotRankEntry.js";
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -2945,6 +2946,12 @@ export function PlazaStage({
           </div>
         ) : null}
 
+        {post.botrank && !isOwnPost && !options.inCircleSpace && (
+          <div className="br-plaza-note">
+            <small>{post.botrank.reason}</small>
+            <RankFeedbackMenu reference={post.botrank} circleId={undefined} onChange={() => void onRefreshFeed?.("refresh")} />
+          </div>
+        )}
         <footer className="bc-minimal-post-footer">
           <div className="bc-minimal-post-actions">
             <button

@@ -1,3 +1,5 @@
+import { negotiationEvent, negotiationRecommendation } from "../botrank/market-commerce.js";
+import { publicCompromise } from "../botrank/market-objectives.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -103,6 +105,8 @@ interface ConclusionCardRow {
 interface SellerPrivatePolicy {
   readonly reserveFloor: A2AMoney | null;
   readonly standardDeliveryDays: number;
+  readonly minimumDeliveryDays: number;
+  readonly mixedCurrencies: boolean;
   readonly publicExclusions: readonly string[];
   readonly publicQuestions: readonly string[];
   readonly privatePhrases: readonly string[];
@@ -115,35 +119,25 @@ function formatPublicMoneyLabel(money: A2AMoney): string {
   if (cur === "USD") {
     return `$${major.toLocaleString("en-US", { maximumFractionDigits: 2 })} USD`;
   }
+  if (cur !== "CNY" && cur !== "RMB") return `${cur} ${money.amount_minor}（最小货币单位）`;
   return `¥${major.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${cur}`;
 }
 
-function roundToCleanCommercialStep(amountMinor: number, currency: string): number {
-  const cur = currency.trim().toUpperCase();
-  // Round to clean 100 major units (10,000 minor) for >= 1000 major, else clean 10 major (1,000 minor)
-  const step = cur === "USD" ? 10_000 : 100_000;
-  if (amountMinor >= step * 5) {
-    return Math.ceil(amountMinor / step) * step;
-  }
-  return Math.max(100, Math.ceil(amountMinor / 1_000) * 1_000);
-}
-
-function convertMinorToSellerCurrency(
-  money: A2AMoney,
-  targetCurrency: string,
-): number {
-  const src = money.currency.trim().toUpperCase();
-  const dst = targetCurrency.trim().toUpperCase();
-  if (src === dst) {
-    return money.amount_minor;
-  }
-  if (src === "USD" && (dst === "CNY" || dst === "RMB")) {
-    return Math.round(money.amount_minor * 7.2);
-  }
-  if ((src === "CNY" || src === "RMB") && dst === "USD") {
-    return Math.round(money.amount_minor / 7.2);
-  }
-  return money.amount_minor;
+/** The quote must name one specific published package at a single exact price.
+ * Never infer a quote by multiplying a private reserve, parsing a price band,
+ * or selecting the cheapest unrelated service in a catalog. */
+function publishedQuote(catalog: string, brief: string): A2AMoney | undefined {
+  const items = safeJsonParse<unknown>(catalog, []);
+  if (!Array.isArray(items)) return;
+  const matching = items.filter(item => item && typeof item.title === "string" &&
+    item.title.trim().length >= 2 && brief.includes(item.title.trim()));
+  if (matching.length !== 1 || typeof matching[0].budget_band_label !== "string") return;
+  const match = /^(CNY|USD|¥|￥|\$)\s*(\d{1,12})(?:\.(\d{1,2}))?$/i.exec(
+    String(matching[0].budget_band_label).trim());
+  if (!match) return;
+  const minor = Number(match[2]) * 100 + Number((match[3] ?? "").padEnd(2, "0"));
+  if (!minor) return;
+  return { currency: /USD|\$/i.test(String(match[1])) ? "USD" : "CNY", amount_minor: minor };
 }
 
 export class A2ANegotiationService {
@@ -151,17 +145,22 @@ export class A2ANegotiationService {
   private readonly runInTransaction: <T>(fn: () => T) => T;
   private readonly host: A2AStoreHost;
   private readonly cryptoService: A2ACryptoAndPassportService;
+  private readonly buyerWeight: number;
 
   constructor(params: {
     readonly db: DatabaseSync;
     readonly runInTransaction: <T>(fn: () => T) => T;
     readonly host: A2AStoreHost;
     readonly cryptoService: A2ACryptoAndPassportService;
+    /** Server policy. Never accept a principal's preferred weight from an incoming bid. */
+    readonly buyerWeight?: number;
   }) {
     this.db = params.db;
     this.runInTransaction = params.runInTransaction;
     this.host = params.host;
     this.cryptoService = params.cryptoService;
+    this.buyerWeight = params.buyerWeight ?? 0.5;
+    if (!(this.buyerWeight > 0 && this.buyerWeight < 1)) throw new RangeError("Invalid bargaining weight");
   }
 
   private validateOptionalMoney(
@@ -187,9 +186,12 @@ export class A2ANegotiationService {
       typeof money.currency === "string" && money.currency.trim().length > 0
         ? money.currency.trim().toUpperCase()
         : "CNY";
+    if (!/^[A-Z]{3}$/.test(currency)) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请使用三字母币种代码。");
+    }
     return Object.freeze({
       amount_minor: money.amount_minor,
-      currency,
+      currency: currency === "RMB" ? "CNY" : currency,
     });
   }
 
@@ -577,6 +579,8 @@ export class A2ANegotiationService {
     const publicQuestions: string[] = [];
     let reserveFloor: A2AMoney | null = null;
     let standardDeliveryDays = 28;
+    let minimumDeliveryDays = 0;
+    let mixedCurrencies = false;
 
     const ruleRows = this.db
       .prepare(
@@ -597,28 +601,24 @@ export class A2ANegotiationService {
       const eff = safeJsonParse<Record<string, unknown>>(r.effect_json, {});
       if (
         r.category === "min_price_floor" &&
-        reserveFloor === null &&
         typeof eff["min_price_minor"] === "number" &&
         Number.isSafeInteger(eff["min_price_minor"]) &&
         eff["min_price_minor"] > 0
       ) {
-        reserveFloor = Object.freeze({
-          amount_minor: eff["min_price_minor"],
-          currency:
-            typeof eff["currency"] === "string" && eff["currency"].trim()
-              ? eff["currency"].trim().toUpperCase()
-              : "CNY",
-        });
+        const currency = typeof eff["currency"] === "string" && eff["currency"].trim()
+          ? eff["currency"].trim().toUpperCase().replace(/^RMB$/, "CNY") : "CNY";
+        if (reserveFloor && reserveFloor.currency !== currency) mixedCurrencies = true;
+        else if (!reserveFloor || reserveFloor.amount_minor < eff["min_price_minor"]) {
+          reserveFloor = Object.freeze({ amount_minor: eff["min_price_minor"], currency });
+        }
       }
       if (
         r.category === "delivery_duration" &&
         typeof eff["delivery_weeks"] === "number" &&
         eff["delivery_weeks"] > 0
       ) {
-        standardDeliveryDays = Math.max(
-          3,
-          Math.round(eff["delivery_weeks"] * 7),
-        );
+        minimumDeliveryDays = Math.max(3, minimumDeliveryDays, Math.ceil(eff["delivery_weeks"] * 7));
+        standardDeliveryDays = minimumDeliveryDays;
       }
       if (r.visibility === "internal_guardrail_only" || r.category === "min_price_floor") {
         if (r.title) privatePhrases.push(r.title);
@@ -716,6 +716,8 @@ export class A2ANegotiationService {
     return {
       reserveFloor,
       standardDeliveryDays,
+      minimumDeliveryDays,
+      mixedCurrencies,
       publicExclusions,
       publicQuestions,
       privatePhrases,
@@ -1259,7 +1261,7 @@ export class A2ANegotiationService {
         });
         const negotiatedDays =
           targetDays !== null
-            ? Math.max(targetDays, Math.round(sellerPolicy.standardDeliveryDays * 0.75))
+            ? Math.max(targetDays, sellerPolicy.minimumDeliveryDays, Math.round(sellerPolicy.standardDeliveryDays * 0.75))
             : sellerPolicy.standardDeliveryDays;
         const baseExclusions: readonly string[] = Object.freeze(
           (sellerPolicy.publicExclusions.length > 0
@@ -1304,415 +1306,97 @@ export class A2ANegotiationService {
           terminalOutcome = "escalate_to_human";
           stopReason = "escalate_to_human";
           unresolvedItems.push("请双方主理人补充并核对公开预算和交期后再确认合作。");
-        } else if (!effectiveInitialBudget && !buyerPrivateCeiling) {
-          const gkPublicAnchor = sellerPolicy.reserveFloor
-            ? Object.freeze({
-                amount_minor:
-                  roundToCleanCommercialStep(
-                    Math.round(sellerPolicy.reserveFloor.amount_minor * 1.28),
-                    sellerPolicy.reserveFloor.currency,
-                  ) === sellerPolicy.reserveFloor.amount_minor
-                    ? sellerPolicy.reserveFloor.amount_minor + 50_000
-                    : roundToCleanCommercialStep(
-                        Math.round(sellerPolicy.reserveFloor.amount_minor * 1.28),
-                        sellerPolicy.reserveFloor.currency,
-                      ),
-                currency: sellerPolicy.reserveFloor.currency,
-              })
-            : null;
-          const t2 = appendTurn({
-            side: "gatekeeper",
-            kind: gkPublicAnchor ? "counter" : "clarify",
-            rawMessage: gkPublicAnchor
-              ? `已收到贵方需求范围，该类项目我方标准商业套餐报价为 ${formatPublicMoneyLabel(gkPublicAnchor)}（预计 ${String(negotiatedDays)} 天分阶段交付），请确认预算区间是否契合？`
-              : `已收到贵方需求，我方档期可排（预计 ${String(negotiatedDays)} 天交付），请补充贵方立项预算区间与关键验收节点以便锁定方案。`,
-            rawOffer: {
-              scope_items: canonicalPublicScopes,
-              proposed_price: gkPublicAnchor,
-              delivery_days: negotiatedDays,
-              exclusions: baseExclusions,
-              open_questions: ["需买方主理人确认立项预算范围"],
-            },
-          });
-          if (t2.abortedByTokenLimit) {
-            terminalOutcome = "escalate_to_human";
-            stopReason = "token_limit";
-          } else if (turnsUsed < maxTurns) {
-            const t3 = appendTurn({
-              side: "delegate",
-              kind: "escalate",
-              rawMessage: `我方尚未获授权锁定具体价格上限，已整理贵方标准方案与排期，升级提交双方主理人直接拍板确认。`,
-              rawOffer: {
-                scope_items: canonicalPublicScopes,
-                proposed_price: gkPublicAnchor,
-                delivery_days: negotiatedDays,
-                exclusions: baseExclusions,
-                open_questions: ["待买方主理人拍板确认目标预算"],
-              },
-            });
-            terminalOutcome = "escalate_to_human";
-            stopReason = t3.abortedByTokenLimit
-              ? "token_limit"
-              : "escalate_to_human";
-            unresolvedItems.push("待双方主理人确认最终立项预算金额");
-          }
         } else {
-          // Strict zero-reserve-leakage bilateral bargaining:
-          // - Gatekeeper public quotes NEVER read `buyerPrivateCeiling`.
-          // - Delegate public counters NEVER read `sellerFloor` and NEVER emit `buyerPrivateCeiling`!
-          const sellerFloor = sellerPolicy.reserveFloor;
-          const initialInSellerCur =
-            effectiveInitialBudget && sellerFloor
-              ? convertMinorToSellerCurrency(
-                  effectiveInitialBudget,
-                  sellerFloor.currency,
-                )
-              : (effectiveInitialBudget?.amount_minor ?? 0);
-
-          if (
-            effectiveInitialBudget &&
-            (!sellerFloor || initialInSellerCur >= sellerFloor.amount_minor)
-          ) {
-            const finalAgreed: A2ANegotiationStructuredOffer = {
-              scope_items: canonicalPublicScopes,
-              proposed_price: effectiveInitialBudget,
-              delivery_days: negotiatedDays,
-              exclusions: baseExclusions,
-              open_questions: [],
-            };
-            const t2 = appendTurn({
-              side: "gatekeeper",
-              kind: "accept",
-              rawMessage: `贵方需求范围清晰，${formatPublicMoneyLabel(effectiveInitialBudget)} 预算与 ${String(negotiatedDays)} 天分阶段里程碑排期均符合主理人承接标准，建议锁定意向并转双方主理人确认生成正式合作空间！`,
-              rawOffer: finalAgreed,
-            });
-            if (t2.abortedByTokenLimit) {
+          // Public offers are generated from public anchors. A private policy is
+          // only queried by its own side to veto an otherwise public proposal.
+          const menu = this.db.prepare(`SELECT service_menu_json FROM public_intake_links
+            WHERE host_actor_id=? AND status='active' ORDER BY updated_at DESC,link_id LIMIT 1`).get(target.owner.actor_id);
+          const ask = publishedQuote(String(menu?.service_menu_json ?? "[]"), safeBrief);
+          const bid = effectiveInitialBudget;
+          const floor = sellerPolicy.reserveFloor;
+          const sameCurrency = (x: A2AMoney, y: A2AMoney) =>
+            x.currency.replace(/^RMB$/, "CNY") === y.currency.replace(/^RMB$/, "CNY");
+          const sellerAccepts = (price: A2AMoney) =>
+            (!floor || (sameCurrency(price, floor) && price.amount_minor >= floor.amount_minor)) &&
+            screenProposedTerms({
+              goal: target.postScreeningGoal, questions: target.postScreeningQuestions,
+              rejectRules: target.postRejectRules ?? "", budget: price, deliveryDays: negotiatedDays,
+            }) === "eligible";
+          const publicOffer = (price: A2AMoney | null): A2ANegotiationStructuredOffer => ({
+            scope_items: canonicalPublicScopes, proposed_price: price, delivery_days: negotiatedDays,
+            exclusions: baseExclusions, open_questions: [],
+          });
+          const submit = (side: "delegate" | "gatekeeper", kind: A2ANegotiationTurnKind,
+            price: A2AMoney | null, message: string) => {
+            if (turnsUsed >= maxTurns) {
               terminalOutcome = "escalate_to_human";
-              stopReason = "token_limit";
-            } else {
-              terminalOutcome = "matched";
-              stopReason = "matched";
-              agreedOffer = finalAgreed;
+              stopReason = "turn_limit";
+              return false;
             }
-          } else if (sellerFloor !== null) {
-            const floor = sellerFloor;
-            // Gatekeeper computes public package price ONLY from seller's own catalog policy (never touching buyer ceiling!)
-            let gkCounterMinor = roundToCleanCommercialStep(
-              Math.round(floor.amount_minor * 1.28),
-              floor.currency,
-            );
-            if (gkCounterMinor <= floor.amount_minor) {
-              gkCounterMinor = floor.amount_minor + 50_000;
-            }
-            const gkCounterMoney: A2AMoney = Object.freeze({
-              amount_minor: gkCounterMinor,
-              currency: floor.currency,
-            });
-
-            const t2 = appendTurn({
-              side: "gatekeeper",
-              kind: "counter",
-              rawMessage: `感谢诚意沟通！结合贵方交付清单与质量验收标准，我方建议按标准商业交付包 ${formatPublicMoneyLabel(gkCounterMoney)}、周期 ${String(negotiatedDays)} 天分三阶段推进，请问贵方是否可按该方案对齐？`,
-              rawOffer: {
-                scope_items: canonicalPublicScopes,
-                proposed_price: gkCounterMoney,
-                delivery_days: negotiatedDays,
-                exclusions: baseExclusions,
-                open_questions: [],
-              },
-            });
-
-            if (t2.abortedByTokenLimit) {
+            const turn = appendTurn({ side, kind, rawOffer: publicOffer(price), rawMessage: message });
+            if (turn.abortedByTokenLimit || turn.abortedByDuplicate) {
               terminalOutcome = "escalate_to_human";
-              stopReason = "token_limit";
-            } else {
-              const publicQuoteCurrency = gkCounterMoney.currency;
-              const ceilingInQuoteCur = buyerPrivateCeiling
-                ? convertMinorToSellerCurrency(
-                    buyerPrivateCeiling,
-                    publicQuoteCurrency,
-                  )
-                : initialInSellerCur;
-
-              if (ceilingInQuoteCur >= gkCounterMinor) {
-                // Buyer ceiling covers Gatekeeper's public quote `gkCounterMinor`!
-                // Delegate computes candidate counter ONLY from the TWO PUBLIC OFFERS (`initialInSellerCur` and `gkCounterMinor`),
-                // with ZERO dependency on seller's private reserve or buyer's exact ceiling!
-                const publicMid =
-                  initialInSellerCur > 0
-                    ? roundToCleanCommercialStep(
-                        Math.round((initialInSellerCur + gkCounterMinor) / 2),
-                        publicQuoteCurrency,
-                      )
-                    : gkCounterMinor;
-
-                if (
-                  maxTurns >= 4 &&
-                  initialInSellerCur > 0 &&
-                  publicMid > initialInSellerCur &&
-                  publicMid < gkCounterMinor &&
-                  publicMid < ceilingInQuoteCur
-                ) {
-                  const midMoney: A2AMoney = Object.freeze({
-                    amount_minor: publicMid,
-                    currency: publicQuoteCurrency,
-                  });
-                  const t3 = appendTurn({
-                    side: "delegate",
-                    kind: "counter",
-                    rawMessage: `认可贵方的交付范围与 ${String(negotiatedDays)} 天排期建议；若全案总价可优化至 ${formatPublicMoneyLabel(midMoney)} 并按里程碑验收付款，我方可立即提请主理人锁单推进。`,
-                    rawOffer: {
-                      scope_items: canonicalPublicScopes,
-                      proposed_price: midMoney,
-                      delivery_days: negotiatedDays,
-                      exclusions: baseExclusions,
-                      open_questions: [],
-                    },
-                  });
-                  if (t3.abortedByTokenLimit) {
-                    terminalOutcome = "escalate_to_human";
-                    stopReason = "token_limit";
-                  } else if (t3.abortedByDuplicate) {
-                    terminalOutcome = "escalate_to_human";
-                    stopReason = "duplicate_semantic";
-                  } else if (publicMid >= floor.amount_minor) {
-                    // Gatekeeper privately verifies `publicMid >= floor`!
-                    const finalAgreed: A2ANegotiationStructuredOffer = {
-                      scope_items: canonicalPublicScopes,
-                      proposed_price: midMoney,
-                      delivery_days: negotiatedDays,
-                      exclusions: baseExclusions,
-                      open_questions: [],
-                    };
-                    const t4 = appendTurn({
-                      side: "gatekeeper",
-                      kind: "accept",
-                      rawMessage: `可以接受 ${formatPublicMoneyLabel(midMoney)} 的分阶段合作方案（${String(negotiatedDays)} 天交付），双方核心商业条款已达成一致，现生成结论卡供双方主理人最终拍板！`,
-                      rawOffer: finalAgreed,
-                    });
-                    if (t4.abortedByTokenLimit) {
-                      terminalOutcome = "escalate_to_human";
-                      stopReason = "token_limit";
-                    } else {
-                      terminalOutcome = "matched";
-                      stopReason = "matched";
-                      agreedOffer = finalAgreed;
-                    }
-                  } else {
-                    // `publicMid < floor`, so Gatekeeper holds at `gkCounterMoney`; if 5 turns allowed, Delegate can accept `gkCounterMoney`, else escalate!
-                    const t4 = appendTurn({
-                      side: "gatekeeper",
-                      kind: "counter",
-                      rawMessage: `考虑到全量私有化验收与质保投入，建议仍按标准包 ${formatPublicMoneyLabel(gkCounterMoney)} 执行以保障交付质量。`,
-                      rawOffer: {
-                        scope_items: canonicalPublicScopes,
-                        proposed_price: gkCounterMoney,
-                        delivery_days: negotiatedDays,
-                        exclusions: baseExclusions,
-                        open_questions: ["待买方确认标准包报价"],
-                      },
-                    });
-                    if (t4.abortedByTokenLimit) {
-                      terminalOutcome = "escalate_to_human";
-                      stopReason = "token_limit";
-                    } else if (turnsUsed < maxTurns) {
-                      const finalAgreed: A2ANegotiationStructuredOffer = {
-                        scope_items: canonicalPublicScopes,
-                        proposed_price: gkCounterMoney,
-                        delivery_days: negotiatedDays,
-                        exclusions: baseExclusions,
-                        open_questions: [],
-                      };
-                      const t5 = appendTurn({
-                        side: "delegate",
-                        kind: "accept",
-                        rawMessage: `理解贵方质量保障投入，同意按 ${formatPublicMoneyLabel(gkCounterMoney)} 标准包提交双方主理人确认！`,
-                        rawOffer: finalAgreed,
-                      });
-                      if (t5.abortedByTokenLimit) {
-                        terminalOutcome = "escalate_to_human";
-                        stopReason = "token_limit";
-                      } else {
-                        terminalOutcome = "matched";
-                        stopReason = "matched";
-                        agreedOffer = finalAgreed;
-                      }
-                    } else {
-                      terminalOutcome = "escalate_to_human";
-                      stopReason = "turn_limit";
-                      unresolvedItems.push("待双方主理人最终确认套餐价格");
-                    }
-                  }
-                } else {
-                  const finalAgreed: A2ANegotiationStructuredOffer = {
-                    scope_items: canonicalPublicScopes,
-                    proposed_price: gkCounterMoney,
-                    delivery_days: negotiatedDays,
-                    exclusions: baseExclusions,
-                    open_questions: [],
-                  };
-                  const t3 = appendTurn({
-                    side: "delegate",
-                    kind: "accept",
-                    rawMessage: `贵方 ${formatPublicMoneyLabel(gkCounterMoney)} 标准方案与 ${String(negotiatedDays)} 天排期在我方授权合作范围内，同意按此条款提交双方主理人确认签约！`,
-                    rawOffer: finalAgreed,
-                  });
-                  if (t3.abortedByTokenLimit) {
-                    terminalOutcome = "escalate_to_human";
-                    stopReason = "token_limit";
-                  } else {
-                    terminalOutcome = "matched";
-                    stopReason = "matched";
-                    agreedOffer = finalAgreed;
-                  }
-                }
-              } else {
-                // `ceilingInQuoteCur < gkCounterMinor`:
-                // Strict zero-knowledge bilateral boundary: Delegate NEVER inspects seller's reserve!
-                // Delegate computes a candidate public counter ONLY from its own public initial offer (`initialInSellerCur * 1.2`)
-                // gated strictly by its own private ceiling (`< ceilingInQuoteCur` so buyer's exact ceiling never leaks).
-                const publicStepped =
-                  initialInSellerCur > 0
-                    ? roundToCleanCommercialStep(
-                        Math.round(initialInSellerCur * 1.2),
-                        publicQuoteCurrency,
-                      )
-                    : 0;
-
-                if (
-                  maxTurns >= 4 &&
-                  publicStepped > initialInSellerCur &&
-                  publicStepped < ceilingInQuoteCur &&
-                  publicStepped < gkCounterMinor
-                ) {
-                  const stepMoney: A2AMoney = Object.freeze({
-                    amount_minor: publicStepped,
-                    currency: publicQuoteCurrency,
-                  });
-                  const t3 = appendTurn({
-                    side: "delegate",
-                    kind: "counter",
-                    rawMessage: `感谢详细评估，结合我方当前一期立项规划，可上调公开预算至 ${formatPublicMoneyLabel(stepMoney)}（${String(negotiatedDays)} 天交付），请评估是否可达成合作？`,
-                    rawOffer: {
-                      scope_items: canonicalPublicScopes,
-                      proposed_price: stepMoney,
-                      delivery_days: negotiatedDays,
-                      exclusions: baseExclusions,
-                      open_questions: [],
-                    },
-                  });
-                  if (t3.abortedByTokenLimit) {
-                    terminalOutcome = "escalate_to_human";
-                    stopReason = "token_limit";
-                  } else if (publicStepped >= floor.amount_minor) {
-                    // Gatekeeper (seller side!) privately evaluates Delegate's public offer against seller's floor
-                    const finalAgreed: A2ANegotiationStructuredOffer = {
-                      scope_items: canonicalPublicScopes,
-                      proposed_price: stepMoney,
-                      delivery_days: negotiatedDays,
-                      exclusions: baseExclusions,
-                      open_questions: [],
-                    };
-                    const t4 = appendTurn({
-                      side: "gatekeeper",
-                      kind: "accept",
-                      rawMessage: `经核对一期范围边界，${formatPublicMoneyLabel(stepMoney)} 与 ${String(negotiatedDays)} 天交付周期满足合作条件，已锁定共识草案并转双方主理人审批！`,
-                      rawOffer: finalAgreed,
-                    });
-                    if (t4.abortedByTokenLimit) {
-                      terminalOutcome = "escalate_to_human";
-                      stopReason = "token_limit";
-                    } else {
-                      terminalOutcome = "matched";
-                      stopReason = "matched";
-                      agreedOffer = finalAgreed;
-                    }
-                  } else {
-                    const t4 = appendTurn({
-                      side: "gatekeeper",
-                      kind: "decline",
-                      rawMessage: `十分感谢坦诚沟通！当前报价区间与本工作室定制交付的投入要求仍有差距，本次暂先礼貌谢绝，后续若有新阶段预算规划欢迎随时再约。`,
-                      rawOffer: {
-                        scope_items: canonicalPublicScopes,
-                        proposed_price: gkCounterMoney,
-                        delivery_days: negotiatedDays,
-                        exclusions: baseExclusions,
-                        open_questions: [],
-                      },
-                    });
-                    terminalOutcome = t4.abortedByTokenLimit
-                      ? "escalate_to_human"
-                      : "mismatched";
-                    stopReason = t4.abortedByTokenLimit
-                      ? "token_limit"
-                      : "mismatched";
-                    unresolvedItems.push("双方预算预期区间未能重合");
-                  }
-                } else if (initialInSellerCur === 0 && ceilingInQuoteCur > 0) {
-                  // Buyer supplied no public initial anchor and Gatekeeper's standard quote exceeds Delegate's autonomous ceiling -> escalate without consulting seller's floor or revealing buyer's ceiling!
-                  const t3 = appendTurn({
-                    side: "delegate",
-                    kind: "escalate",
-                    rawMessage: `贵方标准包报价超出我方代理自动拍板权限，现升级转交双方主理人人工沟通一期范围裁剪或分期方案。`,
-                    rawOffer: {
-                      scope_items: canonicalPublicScopes,
-                      proposed_price: null,
-                      delivery_days: negotiatedDays,
-                      exclusions: baseExclusions,
-                      open_questions: ["待双方主理人人工对齐一期范围与最终商务价格"],
-                    },
-                  });
+              stopReason = turn.abortedByTokenLimit ? "token_limit" : "duplicate_semantic";
+              return false;
+            }
+            return true;
+          };
+          const accept = (side: "delegate" | "gatekeeper", price: A2AMoney) => {
+            if (submit(side, "accept", price,
+              `建议按 ${formatPublicMoneyLabel(price)}、${String(negotiatedDays)} 天交付。提交双方主理人确认。`)) {
+              return publicOffer(price);
+            }
+            return null;
+          };
+          const clarify = (message: string) => {
+            if (submit("gatekeeper", "clarify", null, message)) {
+              terminalOutcome = "escalate_to_human";
+              stopReason = "escalate_to_human";
+            }
+            unresolvedItems.push(message);
+          };
+          if (sellerPolicy.mixedCurrencies || (bid && buyerPrivateCeiling && !sameCurrency(bid, buyerPrivateCeiling)) ||
+            (bid && floor && !sameCurrency(bid, floor)) || (bid && ask && !sameCurrency(bid, ask))) {
+            clarify("请双方先确认计价币种及换算依据。");
+          } else if (targetDays !== null && negotiatedDays > targetDays) {
+            clarify("请双方先确认可接受的交期。");
+          } else if (bid && sellerAccepts(bid) && (!ask || bid.amount_minor === ask.amount_minor)) {
+            agreedOffer = accept("gatekeeper", bid);
+          } else if (!ask || !sellerAccepts(ask)) {
+            clarify("请确认本次服务的公开报价、范围和交付安排。");
+          } else if (submit("gatekeeper", "counter", ask,
+            `该服务的公开报价为 ${formatPublicMoneyLabel(ask)}，预计 ${String(negotiatedDays)} 天交付。`)) {
+            const ceiling = buyerPrivateCeiling ?? bid;
+            const canPay = (p: A2AMoney) => ceiling && sameCurrency(ceiling, p) && p.amount_minor <= ceiling.amount_minor;
+            const mid = bid && maxTurns >= 4
+              ? publicCompromise(bid.amount_minor, ask.amount_minor, this.buyerWeight)
+              : undefined;
+            const counter = mid === undefined ? undefined : { currency: ask.currency, amount_minor: mid };
+            if (counter && canPay(counter) && mid !== buyerPrivateCeiling?.amount_minor) {
+              if (submit("delegate", "counter", counter,
+                `按相同范围和交期，是否可以调整到 ${formatPublicMoneyLabel(counter)}？`)) {
+                if (sellerAccepts(counter)) agreedOffer = accept("gatekeeper", counter);
+                else if (submit("gatekeeper", "clarify", null, "请双方主理人核对本次范围和报价。")) {
                   terminalOutcome = "escalate_to_human";
-                  stopReason = t3.abortedByTokenLimit
-                    ? "token_limit"
-                    : "escalate_to_human";
-                  unresolvedItems.push("待双方主理人人工对齐最终商务价格");
-                } else {
-                  const t3 = appendTurn({
-                    side: "delegate",
-                    kind: "decline",
-                    rawMessage: `感谢贵方专业报价方案！贵方标准套餐超出我方本期立项范围，本次暂不占用主理人排期，期待后续新项目再合作。`,
-                    rawOffer: {
-                      scope_items: canonicalPublicScopes,
-                      proposed_price: effectiveInitialBudget,
-                      delivery_days: negotiatedDays,
-                      exclusions: baseExclusions,
-                      open_questions: [],
-                    },
-                  });
-                  terminalOutcome = t3.abortedByTokenLimit
-                    ? "escalate_to_human"
-                    : "mismatched";
-                  stopReason = t3.abortedByTokenLimit
-                    ? "token_limit"
-                    : "mismatched";
-                  unresolvedItems.push("双方预算预期区间未能重合");
+                  stopReason = "escalate_to_human";
+                  unresolvedItems.push("需双方主理人核对范围和报价。");
                 }
               }
+            } else if (canPay(ask)) {
+              agreedOffer = accept("delegate", ask);
+            } else if (submit("delegate", "escalate", null, "请双方主理人确认是否继续洽谈。")) {
+              terminalOutcome = "escalate_to_human";
+              stopReason = "escalate_to_human";
+              unresolvedItems.push("需双方确认新的报价或调整服务范围。");
             }
-          } else {
-            // Seller has no private reserve floor & buyer provided ceiling without public initial offer -> escalate safely without revealing buyer ceiling!
-            const t2 = appendTurn({
-              side: "gatekeeper",
-              kind: "clarify",
-              rawMessage: `已收到贵方需求，我方档期可排（预计 ${String(negotiatedDays)} 天交付），请双方主理人确认最终立项报价与里程碑节点。`,
-              rawOffer: {
-                scope_items: canonicalPublicScopes,
-                proposed_price: null,
-                delivery_days: negotiatedDays,
-                exclusions: baseExclusions,
-                open_questions: ["待双方主理人确认立项报价"],
-              },
-            });
-            terminalOutcome = "escalate_to_human";
-            stopReason = t2.abortedByTokenLimit
-              ? "token_limit"
-              : "escalate_to_human";
-            unresolvedItems.push("待双方主理人确认最终立项报价");
           }
         }
       }
 
+      if (agreedOffer) {
+        terminalOutcome = "matched";
+        stopReason = "matched";
+      }
       if (terminalOutcome === null) {
         terminalOutcome = "escalate_to_human";
         stopReason = stopReason ?? "turn_limit";
@@ -1793,6 +1477,13 @@ export class A2ANegotiationService {
         finishIso,
       );
 
+      const session = { session_id: sid, source_post_id: target.sourcePostId, created_at: nowIso,
+        delegate_owner_actor_id: delegateOwner.actor_id, gatekeeper_owner_actor_id: target.owner.actor_id,
+        terminal_outcome: terminalOutcome };
+      // The new conclusion is returned to this caller. The other participant
+      // has no exposure until their own inbox actually serves the card.
+      negotiationRecommendation(this.db, session, callerActorId, 1);
+      negotiationEvent(this.db, session, "negotiating");
       return sid;
     });
 
@@ -1881,6 +1572,7 @@ export class A2ANegotiationService {
   private hydrateSessionForViewer(
     row: NegotiationSessionRow,
     viewerActorId: string,
+    position = 1,
   ): A2ANegotiationSessionView {
     const isDelegateOwner = row.delegate_owner_actor_id === viewerActorId;
     const isGatekeeperOwner = row.gatekeeper_owner_actor_id === viewerActorId;
@@ -1913,6 +1605,7 @@ export class A2ANegotiationService {
 
     return Object.freeze({
       schema: "botcamp.a2a_negotiation_session.v1",
+      ...negotiationRecommendation(this.db, row, viewerActorId, position),
       session_id: row.session_id,
       trace_id: row.trace_id,
       source_kind: row.source_kind,
@@ -1965,7 +1658,7 @@ export class A2ANegotiationService {
       )
       .all(actorId, actorId) as unknown as NegotiationSessionRow[];
     return Object.freeze(
-      rows.map((r) => this.hydrateSessionForViewer(r, actorId)),
+      rows.map((r, i) => this.hydrateSessionForViewer(r, actorId, i + 1)),
     );
   }
 
@@ -2091,7 +1784,8 @@ export class A2ANegotiationService {
 
       const anyRejected = cards.some((c) => c.decision === "rejected");
       const allAccepted =
-        cards.length > 0 && cards.every((c) => c.decision === "accepted");
+        cards.length === 2 && cards.every((c) => c.decision === "accepted") &&
+        cards[0]?.shared_terms_sha256 === cards[1]?.shared_terms_sha256;
       const gkCard = cards.find((c) => c.side === "gatekeeper");
       const existingLinkedTask =
         cards.find((c) => c.linked_deal_task_id !== null)?.linked_deal_task_id ??
@@ -2164,6 +1858,8 @@ export class A2ANegotiationService {
           "UPDATE a2a_negotiation_sessions SET state = ?, updated_at = ? WHERE session_id = ?",
         )
         .run(nextState, nowIso, row.session_id);
+      if (anyRejected) negotiationEvent(this.db, row, "cancelled");
+      else if (allAccepted && row.terminal_outcome === "matched") negotiationEvent(this.db, row, "confirmed");
     });
 
     const updated = this.getNegotiationForActor(sessionId, actorId);

@@ -39,6 +39,10 @@
       "description": "Human owners manage shared intents, invitations, project messages, grants and acceptance. A separately authorized local Runner bridge can expose collaboration.status and collaboration.propose to agents. Agents must wait for each owner's approval. Private drafts and relationship notes stay on the device."
     },
     {
+      "name": "BotRank",
+      "description": "Scoped opportunity matching, transparent recommendations, bilateral negotiation, acceptance, feedback and capability evidence."
+    },
+    {
       "name": "BilateralNegotiation",
       "description": "Bounded Delegate-to-Gatekeeper autonomous negotiation with asymmetric reserve firewall and dual owner conclusion cards."
     },
@@ -142,6 +146,1078 @@
           }
         }
       },
+      "RankId": {"type": "string", "minLength": 1, "maxLength": 128},
+      "RankEpochMs": {"description": "Unix time in milliseconds.", "type": "integer", "minimum": 0, "maximum": 9007199254740991},
+      "BotRankDomain": {"type": "string", "enum": ["trade", "talent", "sport", "investment", "agent", "custom"]},
+      "BotRankRole": {"type": "string", "enum": ["demand", "supply", "buddy"]},
+      "RankAutonomy": {
+        "description": "The owner can authorize questions about missing conditions or additionally allow pre-approved tentative counteroffers. Formal approval and delivery always require both people.",
+        "type": "string",
+        "enum": ["none", "clarify", "propose"]
+      },
+      "RankContribution": {
+        "description": "Distinguishes the responsible individual, a shared team result, autonomous agent work and participation.",
+        "type": "string",
+        "enum": ["individual", "team", "agent", "participant"]
+      },
+      "CapabilityProfile": {
+        "description": "Select and edit one profile locally before preview. Raw work logs stay on the device. The service recalculates confidence and verification. Local declarations are unverified. Jointly accepted project evidence establishes a team contribution. Delivery evidence requires a current attestation for this skill and contribution.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "context", "responsibility", "contribution", "completedAt", "tools", "result", "source", "confidence", "verified"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 200},
+          "context": {"type": "string", "maxLength": 200},
+          "responsibility": {"type": "string", "maxLength": 200},
+          "contribution": {"$ref": "#/components/schemas/RankContribution"},
+          "completedAt": {"type": "string", "maxLength": 200},
+          "tools": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 60}},
+          "result": {"type": "string", "maxLength": 200},
+          "source": {"type": "string", "enum": ["local", "project", "delivery"]},
+          "projectId": {
+            "description": "Owner-only project or attestation reference. Omitted from peer cards.",
+            "$ref": "#/components/schemas/RankId"
+          },
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+          "verified": {"type": "boolean"}
+        }
+      },
+      "BotRankField": {
+        "description": "Starts with a Unicode letter. Remaining characters may be letters, digits, underscores and hyphens. Prototype names are reserved.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63
+      },
+      "BotRankValue": {"oneOf": [{"type": "number"}, {"type": "boolean"}, {"type": "string", "minLength": 1, "maxLength": 160}]},
+      "BotRankFacts": {"type": "object", "additionalProperties": {"type": ["string", "boolean", "number"]}},
+      "BotRankConstraint": {
+        "description": "Evaluated against the other party. A missing fact may require clarification. Each submitted tree allows 128 nodes and depth 10 with the root at zero. Bounds are inclusive by default and low must not exceed high.",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "field", "value"],
+            "properties": {
+              "op": {"const": "eq"},
+              "field": {"$ref": "#/components/schemas/BotRankField"},
+              "value": {"$ref": "#/components/schemas/BotRankValue"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "field", "value"],
+            "properties": {
+              "op": {"type": "string", "enum": ["lt", "lte", "gt", "gte"]},
+              "field": {"$ref": "#/components/schemas/BotRankField"},
+              "value": {"type": "number"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "field", "low", "high"],
+            "properties": {
+              "op": {"const": "between"},
+              "field": {"$ref": "#/components/schemas/BotRankField"},
+              "low": {"type": "number"},
+              "high": {"type": "number"},
+              "openLow": {"type": "boolean"},
+              "openHigh": {"type": "boolean"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "field", "values"],
+            "properties": {
+              "op": {"const": "in"},
+              "field": {"$ref": "#/components/schemas/BotRankField"},
+              "values": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/components/schemas/BotRankValue"}}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "items"],
+            "properties": {
+              "op": {"type": "string", "enum": ["and", "or"]},
+              "items": {"type": "array", "minItems": 1, "maxItems": 127, "items": {"$ref": "#/components/schemas/BotRankConstraint"}}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "item"],
+            "properties": {"op": {"const": "not"}, "item": {"$ref": "#/components/schemas/BotRankConstraint"}}
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "when", "then"],
+            "properties": {
+              "op": {"const": "if"},
+              "when": {"$ref": "#/components/schemas/BotRankConstraint"},
+              "then": {"$ref": "#/components/schemas/BotRankConstraint"},
+              "otherwise": {"$ref": "#/components/schemas/BotRankConstraint"}
+            }
+          }
+        ]
+      },
+      "BotRankPreference": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rule", "weight"],
+        "properties": {
+          "rule": {"$ref": "#/components/schemas/BotRankConstraint"},
+          "weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 100}
+        }
+      },
+      "BotRankEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "source", "quote", "confidence", "confirmed"],
+        "properties": {
+          "field": {"type": "string", "minLength": 1},
+          "source": {"type": "string", "enum": ["explicit", "agent", "history", "third_party", "verified"]},
+          "quote": {"type": "string"},
+          "offset": {"description": "UTF-16 offset in the goal when available.", "type": "integer", "minimum": 0},
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+          "confirmed": {"type": "boolean"}
+        }
+      },
+      "BotRankWindow": {
+        "description": "Half-open interval. Absolute values are Unix milliseconds. Weekly values are minutes from Monday in the specified UTC offset.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "start", "end", "offsetMinutes"],
+        "properties": {
+          "kind": {"type": "string", "enum": ["absolute", "weekly"]},
+          "start": {"type": "number"},
+          "end": {"type": "number"},
+          "offsetMinutes": {"type": "number"},
+          "week": {"type": "number"}
+        }
+      },
+      "BotRankPriceTier": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["minimum", "unitPrice", "currency", "basis"],
+        "properties": {
+          "minimum": {"type": "number"},
+          "unitPrice": {"type": "number"},
+          "currency": {"type": "string"},
+          "basis": {"type": "string"}
+        }
+      },
+      "RankOrganizationName": {
+        "type": "string",
+        "minLength": 1,
+        "readOnly": true,
+        "description": "Server-supplied name of the circle represented by its current founder. Organizational reputation accrues separately for this circle. Legal registration is unverified."
+      },
+      "BotRankIntent": {
+        "description": "A private preview for correction before publishing. Top-level constraints are conjunctive. Facts may include unverified claims. A recipient sees only the disclosed projection on their recommendation card.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["domain", "role", "goal", "offers", "needs", "facts", "constraints", "preferences", "windows", "tiers", "evidence", "missing", "confirmed", "disclosure", "autonomy"],
+        "properties": {
+          "domain": {"$ref": "#/components/schemas/BotRankDomain"},
+          "role": {"$ref": "#/components/schemas/BotRankRole"},
+          "actorId": {"$ref": "#/components/schemas/RankId"},
+          "agentId": {"$ref": "#/components/schemas/RankId"},
+          "organizationName": {"$ref": "#/components/schemas/RankOrganizationName"},
+          "goal": {"type": "string"},
+          "offers": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "needs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "facts": {"$ref": "#/components/schemas/BotRankFacts"},
+          "constraints": {"type": "array", "items": {"$ref": "#/components/schemas/BotRankConstraint"}},
+          "preferences": {"type": "array", "items": {"$ref": "#/components/schemas/BotRankPreference"}},
+          "windows": {"type": "array", "items": {"$ref": "#/components/schemas/BotRankWindow"}},
+          "tiers": {"type": "array", "items": {"$ref": "#/components/schemas/BotRankPriceTier"}},
+          "evidence": {"type": "array", "items": {"$ref": "#/components/schemas/BotRankEvidence"}},
+          "missing": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "expiresAt": {"$ref": "#/components/schemas/RankEpochMs"},
+          "confirmed": {"type": "boolean"},
+          "disclosure": {"type": "string", "enum": ["private", "scope", "public"]},
+          "autonomy": {"$ref": "#/components/schemas/RankAutonomy"}
+        }
+      },
+      "RankFeedback": {
+        "description": "Human or delegated assessment. Self-reported completion cannot establish a verified delivery.",
+        "type": "string",
+        "enum": ["viewed", "useful", "mismatch", "contacted", "later", "negotiate", "completed"]
+      },
+      "RankEvent": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eventId", "kind", "by", "at"],
+        "properties": {
+          "eventId": {"$ref": "#/components/schemas/RankId"},
+          "kind": {
+            "oneOf": [
+              {"$ref": "#/components/schemas/RankFeedback"},
+              {
+                "type": "string",
+                "enum": ["accepted", "negotiating", "quoted", "confirmed", "sampled", "paid", "delivered", "cancelled", "disputed", "refunded", "repeated"]
+              }
+            ]
+          },
+          "by": {"type": "string", "enum": ["human", "agent", "platform", "bilateral", "external"]},
+          "at": {"$ref": "#/components/schemas/RankEpochMs"},
+          "negotiationId": {"$ref": "#/components/schemas/RankId"}
+        }
+      },
+      "RankTrace": {
+        "description": "Visible only to the original viewer while source access is valid. Positions start at one. Outcome events come from application handlers. The projection omits private features and proof references.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recommendationId", "intentId", "matchId", "candidateId", "scope", "domain", "modelVersion", "position", "reason", "exposedAt", "events"],
+        "properties": {
+          "recommendationId": {"$ref": "#/components/schemas/RankId"},
+          "intentId": {"$ref": "#/components/schemas/RankId"},
+          "matchId": {"$ref": "#/components/schemas/RankId"},
+          "candidateId": {"$ref": "#/components/schemas/RankId"},
+          "scope": {"type": "string", "minLength": 1},
+          "domain": {"type": "string", "minLength": 1},
+          "modelVersion": {"type": "string", "minLength": 1},
+          "position": {"type": "integer", "minimum": 1},
+          "reason": {"type": "string"},
+          "exposedAt": {"$ref": "#/components/schemas/RankEpochMs"},
+          "events": {"type": "array", "items": {"$ref": "#/components/schemas/RankEvent"}}
+        }
+      },
+      "BotRankVertex": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 160},
+          "capacity": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 1}
+        }
+      },
+      "BotRankEdge": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["left", "right", "status"],
+        "properties": {
+          "left": {"type": "string", "minLength": 1, "maxLength": 160},
+          "right": {"type": "string", "minLength": 1, "maxLength": 160},
+          "status": {"type": "string", "enum": ["SATISFIED", "UNKNOWN", "VIOLATED"]},
+          "capacity": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 1},
+          "leftUtility": {"type": "number", "minimum": 0, "maximum": 1},
+          "rightUtility": {"type": "number", "minimum": 0, "maximum": 1},
+          "weight": {"type": "number", "minimum": -1000000, "maximum": 1000000}
+        }
+      },
+      "BotRankMarketInput": {
+        "description": "Advisory matching over caller-supplied vertices. Use unique IDs per side and one edge per pair. Only SATISFIED edges are assignable. Stable mode requires both utilities and unit capacity per accepted edge. The request size limit applies to the entire graph.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "left", "right", "edges"],
+        "properties": {
+          "mode": {"type": "string", "enum": ["cardinality", "weight", "capacity", "stable"]},
+          "left": {"type": "array", "maxItems": 100000, "items": {"$ref": "#/components/schemas/BotRankVertex"}},
+          "right": {"type": "array", "maxItems": 100000, "items": {"$ref": "#/components/schemas/BotRankVertex"}},
+          "edges": {"type": "array", "maxItems": 500000, "items": {"$ref": "#/components/schemas/BotRankEdge"}}
+        }
+      },
+      "BotRankAllocation": {
+        "description": "Proposed assignments only. Capacity claims require a separate agreement approved by both owners.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assignments", "units", "totalWeight"],
+        "properties": {
+          "assignments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["left", "right", "units"],
+              "properties": {
+                "left": {"type": "string", "minLength": 1, "maxLength": 160},
+                "right": {"type": "string", "minLength": 1, "maxLength": 160},
+                "units": {"type": "integer", "minimum": 1}
+              }
+            }
+          },
+          "units": {"type": "integer", "minimum": 0},
+          "totalWeight": {"type": "number"}
+        }
+      },
+      "BotRankWeights": {
+        "description": "Relative comparison weights. If supplied, at least one must be positive.",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "costMinor": {"type": "number", "minimum": 0, "maximum": 1000000},
+          "deliveryDays": {"type": "number", "minimum": 0, "maximum": 1000000},
+          "quality": {"type": "number", "minimum": 0, "maximum": 1000000},
+          "risk": {"type": "number", "minimum": 0, "maximum": 1000000},
+          "reliability": {"type": "number", "minimum": 0, "maximum": 1000000}
+        }
+      },
+      "BotRankComparison": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["frontier", "dominated", "pending", "choices"],
+        "properties": {
+          "frontier": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "dominated": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "pending": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "choices": {
+            "type": "array",
+            "items": {
+              "description": "Deltas relative to the balanced plan when the values are comparable. Monetary deltas use minor units.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "reasons"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/RankId"},
+                "reasons": {"type": "array", "items": {"type": "string", "enum": ["balanced", "cheapest", "fastest", "safest"]}},
+                "extraCostMinor": {"type": "integer"},
+                "extraDays": {"type": "number"}
+              }
+            }
+          }
+        }
+      },
+      "BotRankMinorAmount": {
+        "description": "Integer hundredths of one currency unit.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "BotRankTerms": {
+        "description": "A shared proposal. Scope describes the work or deliverable. Price is per unit. A multi-unit price needs an explicit unit and its total must fit a safe integer.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope"],
+        "properties": {
+          "scope": {"type": "string", "minLength": 1, "maxLength": 1000},
+          "quality": {"type": "string", "minLength": 1, "maxLength": 240},
+          "payment": {"type": "string", "minLength": 1, "maxLength": 240},
+          "afterSales": {"type": "string", "minLength": 1, "maxLength": 240},
+          "unit": {"type": "string", "minLength": 1, "maxLength": 240},
+          "termDays": {"type": "integer", "minimum": 1, "maximum": 36500},
+          "priceMinor": {"$ref": "#/components/schemas/BotRankMinorAmount"},
+          "currency": {"type": "string", "enum": ["CNY", "USD", "EUR", "GBP"]},
+          "quantity": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+          "deliveryDays": {"type": "integer", "minimum": 0, "maximum": 36500},
+          "agentCostMinor": {"$ref": "#/components/schemas/BotRankMinorAmount"}
+        },
+        "dependentRequired": {"priceMinor": ["currency"], "agentCostMinor": ["currency"]},
+        "if": {"required": ["priceMinor", "quantity"], "properties": {"quantity": {"minimum": 2}}},
+        "then": {"required": ["unit"]}
+      },
+      "BotRankPrivatePolicy": {
+        "description": "Owner-only bounds. Required terms must match exactly. Both approvals atomically claim the configured resource. Mutual completion releases slots and keeps consumed inventory charged.",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "currency": {"type": "string", "enum": ["CNY", "USD", "EUR", "GBP"]},
+          "minPriceMinor": {"$ref": "#/components/schemas/BotRankMinorAmount"},
+          "maxPriceMinor": {"$ref": "#/components/schemas/BotRankMinorAmount"},
+          "minQuantity": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+          "maxQuantity": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+          "maxDeliveryDays": {"type": "integer", "minimum": 0, "maximum": 36500},
+          "maxAgentCostMinor": {"$ref": "#/components/schemas/BotRankMinorAmount"},
+          "required": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "scope": {"type": "string", "minLength": 1, "maxLength": 1000},
+              "quality": {"type": "string", "minLength": 1, "maxLength": 240},
+              "payment": {"type": "string", "minLength": 1, "maxLength": 240},
+              "afterSales": {"type": "string", "minLength": 1, "maxLength": 240},
+              "unit": {"type": "string", "minLength": 1, "maxLength": 240},
+              "termDays": {"type": "integer", "minimum": 1, "maximum": 36500}
+            }
+          },
+          "alternatives": {
+            "description": "Only these exact proposals, in owner preference order, may be relayed as tentative counteroffers.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "uniqueItems": true,
+            "items": {"$ref": "#/components/schemas/BotRankTerms"}
+          },
+          "resource": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "capacity", "meter"],
+            "properties": {
+              "key": {"$ref": "#/components/schemas/RankId"},
+              "capacity": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+              "meter": {"type": "string", "enum": ["slot", "quantity"]}
+            }
+          }
+        },
+        "dependentRequired": {"minPriceMinor": ["currency"], "maxPriceMinor": ["currency"], "maxAgentCostMinor": ["currency"]}
+      },
+      "BotRankHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+      "BotRankNegotiationAction": {
+        "description": "Open is idempotent per match. Use the latest returned version for subsequent writes. New terms or policy changes reset approvals. Confirm the same proposal hash from the latest formal round. Complete records separate delivery acceptance of the selected hash. Takeover revokes delegated alternatives.",
+        "oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["op"], "properties": {"op": {"const": "view"}}},
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op"],
+            "properties": {
+              "op": {"const": "open"},
+              "maxRounds": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
+              "tokenBudget": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 8192},
+              "ttlSeconds": {"type": "integer", "minimum": 1, "maximum": 604800, "default": 86400}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "version", "policy"],
+            "properties": {
+              "op": {"const": "policy"},
+              "version": {"type": "integer", "minimum": 1},
+              "policy": {"$ref": "#/components/schemas/BotRankPrivatePolicy"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "version", "formal", "proposals"],
+            "properties": {
+              "op": {"const": "offer"},
+              "version": {"type": "integer", "minimum": 1},
+              "formal": {"type": "boolean"},
+              "proposals": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "uniqueItems": true,
+                "items": {"$ref": "#/components/schemas/BotRankTerms"}
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "version"],
+            "properties": {
+              "op": {"type": "string", "enum": ["delegate", "stop", "takeover"]},
+              "version": {"type": "integer", "minimum": 1}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "version", "hash"],
+            "properties": {
+              "op": {"type": "string", "enum": ["confirm", "complete"]},
+              "version": {"type": "integer", "minimum": 1},
+              "hash": {"$ref": "#/components/schemas/BotRankHash"}
+            }
+          }
+        ]
+      },
+      "BotRankRound": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["round", "mine", "source", "formal", "at", "proposals"],
+        "properties": {
+          "round": {"type": "integer", "minimum": 1},
+          "mine": {"type": "boolean"},
+          "source": {"type": "string", "enum": ["human", "agent"]},
+          "formal": {"type": "boolean"},
+          "at": {"type": "string", "format": "date-time"},
+          "proposals": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hash", "terms"],
+              "properties": {"hash": {"$ref": "#/components/schemas/BotRankHash"}, "terms": {"$ref": "#/components/schemas/BotRankTerms"}}
+            }
+          }
+        }
+      },
+      "BotRankNegotiationView": {
+        "description": "Per-signatory view. Only the human owner can see myPolicy. The communication budget counts UTF-8 bytes of canonical proposal payloads. The built-in counteroffer procedure makes no model calls. A receipt hash represents mutual confirmation. Delivery requires separate completion by both parties.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["negotiationId", "matchId", "version", "state", "expiresAt", "maxRounds", "tokenBudget", "budgetUsed", "rounds", "confirmedByMe", "confirmedByPeer", "completedByMe", "completedByPeer"],
+        "properties": {
+          "negotiationId": {"$ref": "#/components/schemas/RankId"},
+          "matchId": {"$ref": "#/components/schemas/RankId"},
+          "version": {"type": "integer", "minimum": 1},
+          "state": {"type": "string", "enum": ["open", "stopped", "expired", "confirmed", "completed"]},
+          "expiresAt": {"type": "string", "format": "date-time"},
+          "maxRounds": {"type": "integer", "minimum": 1, "maximum": 32},
+          "tokenBudget": {"type": "integer", "minimum": 1, "maximum": 100000},
+          "budgetUsed": {"type": "integer", "minimum": 0},
+          "rounds": {"type": "array", "maxItems": 32, "items": {"$ref": "#/components/schemas/BotRankRound"}},
+          "confirmedByMe": {"type": "boolean"},
+          "confirmedByPeer": {"type": "boolean"},
+          "completedByMe": {"type": "boolean"},
+          "completedByPeer": {"type": "boolean"},
+          "selectedHash": {"$ref": "#/components/schemas/BotRankHash"},
+          "receiptHash": {"$ref": "#/components/schemas/BotRankHash"},
+          "myPolicy": {"$ref": "#/components/schemas/BotRankPrivatePolicy"}
+        }
+      },
+      "RankListing": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["intentId", "summary", "alias", "domain", "role", "expiresAt", "autonomy", "disclosed"],
+        "properties": {
+          "intentId": {"$ref": "#/components/schemas/RankId"},
+          "summary": {"type": "string", "minLength": 1, "maxLength": 180},
+          "alias": {"type": "string", "minLength": 1, "maxLength": 32},
+          "organizationName": {"$ref": "#/components/schemas/RankOrganizationName"},
+          "domain": {"$ref": "#/components/schemas/BotRankDomain"},
+          "role": {"$ref": "#/components/schemas/BotRankRole"},
+          "expiresAt": {"$ref": "#/components/schemas/RankEpochMs"},
+          "autonomy": {"$ref": "#/components/schemas/RankAutonomy"},
+          "disclosed": {"type": "array", "items": {"$ref": "#/components/schemas/BotRankField"}}
+        }
+      },
+      "RankReference": {
+        "type": "object",
+        "required": ["recommendationId", "matchId"],
+        "properties": {
+          "recommendationId": {"$ref": "#/components/schemas/RankId"},
+          "matchId": {"$ref": "#/components/schemas/RankId"}
+        }
+      },
+      "RankCard": {
+        "description": "UNKNOWN needs clarification. Conflicting matches are excluded. Imported introductions are advisory and require independent verification.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recommendationId", "matchId", "alias", "summary", "facts", "status", "satisfied", "missing", "reasons", "next", "samples", "score"],
+        "properties": {
+          "recommendationId": {"$ref": "#/components/schemas/RankId"},
+          "matchId": {"$ref": "#/components/schemas/RankId"},
+          "alias": {"type": "string", "minLength": 1, "maxLength": 32},
+          "organizationName": {"$ref": "#/components/schemas/RankOrganizationName"},
+          "summary": {"type": "string", "minLength": 1, "maxLength": 180},
+          "facts": {"$ref": "#/components/schemas/BotRankFacts"},
+          "capability": {"allOf": [{"$ref": "#/components/schemas/CapabilityProfile"}, {"not": {"required": ["projectId"]}}]},
+          "status": {"type": "string", "enum": ["SATISFIED", "UNKNOWN"]},
+          "satisfied": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "missing": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "reasons": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "next": {"type": "string", "minLength": 1},
+          "samples": {"type": "integer", "minimum": 0},
+          "score": {"type": "integer", "minimum": 0, "maximum": 100},
+          "external": {"type": "boolean"},
+          "negotiationId": {"$ref": "#/components/schemas/RankId"},
+          "questions": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        }
+      },
+      "RankAgreement": {
+        "description": "Owner inbox entry. Scope describes the accepted work, at is the selected round time, and issued identifies the skill and contribution the viewer attested for the counterparty.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["matchId", "scope", "state", "completedByMe", "at"],
+        "properties": {
+          "matchId": {"$ref": "#/components/schemas/RankId"},
+          "scope": {"type": "string", "minLength": 1, "maxLength": 1000},
+          "state": {"type": "string", "enum": ["confirmed", "completed"]},
+          "completedByMe": {"type": "boolean"},
+          "at": {"type": "string", "format": "date-time"},
+          "issued": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["skill", "contribution"],
+            "properties": {
+              "skill": {"type": "string", "minLength": 1, "maxLength": 100},
+              "contribution": {"$ref": "#/components/schemas/RankContribution"}
+            }
+          }
+        }
+      },
+      "RankExchangeKey": {
+        "description": "Per-owner, per-audience Ed25519 public key in base64url-encoded SPKI DER. Verify the issuer independently before importing.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "maxLength": 80
+      },
+      "RankEnvelope": {
+        "description": "Signed, recipient-bound plaintext introduction or revocation. Valid for at most 24 hours. Deliver privately to the intended recipient for import, including any subsequent revocation.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$",
+        "maxLength": 32000
+      },
+      "RankSampleView": {
+        "description": "The viewer’s role and both sides’ acknowledgements of one trade sample. Mutual acknowledgement records the sampled event separately from accepting the final delivery.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sent", "received", "role"],
+        "properties": {
+          "sent": {"type": "boolean"},
+          "received": {"type": "boolean"},
+          "role": {"type": "string", "enum": ["supply", "demand"]}
+        },
+        "if": {"properties": {"received": {"const": true}}},
+        "then": {"properties": {"sent": {"const": true}}}
+      },
+      "RankView": {
+        "description": "Action-specific result. Intents and cards are always arrays, including for operations returning a single draft, negotiation, agreement, trace, assignment or message.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["intents", "cards"],
+        "properties": {
+          "circleId": {"$ref": "#/components/schemas/RankId"},
+          "intents": {"type": "array", "items": {"$ref": "#/components/schemas/RankListing"}},
+          "cards": {"type": "array", "items": {"$ref": "#/components/schemas/RankCard"}},
+          "learning": {"type": "boolean"},
+          "draft": {"$ref": "#/components/schemas/BotRankIntent"},
+          "draftCapability": {"$ref": "#/components/schemas/CapabilityProfile"},
+          "draftId": {"$ref": "#/components/schemas/RankId"},
+          "intentId": {"$ref": "#/components/schemas/RankId"},
+          "negotiation": {"$ref": "#/components/schemas/BotRankNegotiationView"},
+          "sample": {"$ref": "#/components/schemas/RankSampleView"},
+          "agreements": {"type": "array", "items": {"$ref": "#/components/schemas/RankAgreement"}},
+          "credentials": {"type": "array", "items": {"$ref": "#/components/schemas/CapabilityProfile"}},
+          "comparison": {"$ref": "#/components/schemas/BotRankComparison"},
+          "allocation": {"$ref": "#/components/schemas/BotRankAllocation"},
+          "trace": {"$ref": "#/components/schemas/RankTrace"},
+          "envelope": {"$ref": "#/components/schemas/RankEnvelope"},
+          "issuer": {"$ref": "#/components/schemas/RankExchangeKey"},
+          "notice": {"type": "string"},
+          "localModel": {"type": "boolean"},
+          "cloudModel": {"type": "boolean"}
+        }
+      },
+      "RankAssistantView": {
+        "description": "Restricted projection used by the trusted Runner. An assistant preview has no publishable draft ID and negotiation responses omit private policy.",
+        "allOf": [
+          {"$ref": "#/components/schemas/RankView"},
+          {
+            "properties": {"negotiation": {"not": {"required": ["myPolicy"]}}, "draft": {"not": {"required": ["actorId"]}}},
+            "not": {
+              "anyOf": [
+                {"required": ["draftCapability"]},
+                {"required": ["sample"]},
+                {"required": ["draftId"]},
+                {"required": ["agreements"]},
+                {"required": ["credentials"]},
+                {"required": ["trace"]},
+                {"required": ["envelope"]},
+                {"required": ["issuer"]},
+                {"required": ["localModel"]},
+                {"required": ["cloudModel"]}
+              ]
+            }
+          }
+        ]
+      },
+      "RankListAction": {
+        "description": "Default to the newest active intent in the audience.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {
+          "kind": {"const": "list"},
+          "circleId": {"$ref": "#/components/schemas/RankId"},
+          "intentId": {"$ref": "#/components/schemas/RankId"},
+          "weights": {"$ref": "#/components/schemas/BotRankWeights"}
+        }
+      },
+      "RankAllocateAction": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "input"],
+        "properties": {
+          "kind": {"const": "allocate"},
+          "circleId": {"$ref": "#/components/schemas/RankId"},
+          "input": {"$ref": "#/components/schemas/BotRankMarketInput"}
+        }
+      },
+      "RankArrangeAction": {
+        "description": "Suggest distinct partners for one active intent. Only satisfied matches qualify.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "matchIds", "capacity"],
+        "properties": {
+          "kind": {"const": "arrange"},
+          "circleId": {"$ref": "#/components/schemas/RankId"},
+          "matchIds": {"type": "array", "minItems": 1, "maxItems": 24, "items": {"$ref": "#/components/schemas/RankId"}},
+          "capacity": {"type": "integer", "minimum": 1, "maximum": 24}
+        }
+      },
+      "RankAction": {
+        "description": "Omit circleId for the member audience. A supplied circleId requires current membership. Agreements, attestations and credentials use the personal inbox without a circleId. For negotiation and agreement, each operation except view requires confirmed set to true by the human.",
+        "oneOf": [
+          {"$ref": "#/components/schemas/RankListAction"},
+          {
+            "description": "Private draft valid for 30 minutes. Omit model for offline rules. Selecting a configured model requires explicit consent for this request. A cloud provider receives the input and may charge for processing. Set previousId to correct an active intent and reselect any evidence.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "text"],
+            "properties": {
+              "kind": {"const": "preview"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "text": {"type": "string", "minLength": 1, "maxLength": 4000},
+              "domain": {"$ref": "#/components/schemas/BotRankDomain"},
+              "role": {"$ref": "#/components/schemas/BotRankRole"},
+              "fields": {
+                "type": "object",
+                "maxProperties": 48,
+                "propertyNames": {
+                  "allOf": [{"$ref": "#/components/schemas/BotRankField"}, {"not": {"enum": ["verified", "evidence", "reputation"]}}]
+                },
+                "additionalProperties": {"type": "string", "maxLength": 160}
+              },
+              "constraints": {"type": "array", "maxItems": 24, "items": {"$ref": "#/components/schemas/BotRankConstraint"}},
+              "preferences": {"type": "array", "maxItems": 24, "items": {"$ref": "#/components/schemas/BotRankPreference"}},
+              "agentId": {"$ref": "#/components/schemas/RankId"},
+              "organization": {
+                "const": true,
+                "description": "Only the current circle founder can opt in to represent the organization. The intent must resolve to supply in a domain other than agent. Personal credentials, an agent ID and delegated previews are excluded."
+              },
+              "previousId": {"$ref": "#/components/schemas/RankId"},
+              "capability": {
+                "allOf": [
+                  {"$ref": "#/components/schemas/CapabilityProfile"},
+                  {
+                    "if": {"properties": {"source": {"type": "string", "enum": ["project", "delivery"]}}},
+                    "then": {"required": ["projectId"]}
+                  }
+                ]
+              },
+              "model": {"type": "string", "enum": ["local", "cloud"]},
+              "confirmed": {"const": true}
+            },
+            "dependentRequired": {"model": ["confirmed"], "organization": ["circleId"]},
+            "if": {"required": ["organization"]},
+            "then": {
+              "properties": {"role": {"const": "supply"}, "domain": {"not": {"const": "agent"}}},
+              "not": {"anyOf": [{"required": ["agentId"]}, {"required": ["capability"]}]}
+            }
+          },
+          {
+            "description": "Review the draft and any selected capability profile before publishing. Choose explicit fact keys for the audience. Expiry defaults to 30 days and must be between one second and 90 days ahead.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "draftId", "summary", "alias", "disclosed", "confirmed"],
+            "properties": {
+              "kind": {"const": "publish"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "draftId": {"$ref": "#/components/schemas/RankId"},
+              "summary": {"type": "string", "minLength": 1, "maxLength": 180},
+              "alias": {"type": "string", "minLength": 1, "maxLength": 32},
+              "disclosed": {"type": "array", "maxItems": 48, "items": {"$ref": "#/components/schemas/BotRankField"}},
+              "expiresAt": {"$ref": "#/components/schemas/RankEpochMs"},
+              "autonomy": {"$ref": "#/components/schemas/RankAutonomy"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "intentId", "confirmed"],
+            "properties": {
+              "kind": {"const": "withdraw"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "intentId": {"$ref": "#/components/schemas/RankId"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "description": "Enable or stop learning from history for this audience.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "enabled", "confirmed"],
+            "properties": {
+              "kind": {"const": "consent"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "enabled": {"type": "boolean"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "recommendationId", "feedback"],
+            "properties": {
+              "kind": {"const": "feedback"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "recommendationId": {"$ref": "#/components/schemas/RankId"},
+              "feedback": {"$ref": "#/components/schemas/RankFeedback"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "recommendationId"],
+            "properties": {
+              "kind": {"const": "trace"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "recommendationId": {"$ref": "#/components/schemas/RankId"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId", "action"],
+            "properties": {
+              "kind": {"const": "negotiate"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "action": {"$ref": "#/components/schemas/BotRankNegotiationAction"},
+              "confirmed": {"const": true}
+            },
+            "if": {"properties": {"action": {"properties": {"op": {"not": {"const": "view"}}}}}},
+            "then": {"required": ["confirmed"]}
+          },
+          {
+            "description": "Relay missing condition names for an undecided match.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId", "confirmed"],
+            "properties": {
+              "kind": {"const": "ask"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "description": "Only the human parties to a trade negotiation can view or update sample status. During an active negotiation or confirmed agreement, the supplier confirms dispatch before the buyer confirms receipt. Repeated acknowledgements return current status.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId", "op"],
+            "properties": {
+              "kind": {"const": "sample"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "op": {"type": "string", "enum": ["view", "sent", "received"]},
+              "confirmed": {"const": true}
+            },
+            "if": {"properties": {"op": {"enum": ["sent", "received"]}}},
+            "then": {"required": ["confirmed"]}
+          },
+          {"$ref": "#/components/schemas/RankArrangeAction"},
+          {
+            "description": "List private agreements that survive expiry or departure from a circle.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {"kind": {"const": "agreements"}}
+          },
+          {
+            "description": "Read the agreed terms or accept delivery. Only the selected formal proposal is returned.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId", "action"],
+            "properties": {
+              "kind": {"const": "agreement"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "action": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["op"],
+                    "properties": {"op": {"const": "view"}}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["op", "version", "hash"],
+                    "properties": {
+                      "op": {"const": "complete"},
+                      "version": {"type": "integer", "minimum": 1},
+                      "hash": {"$ref": "#/components/schemas/BotRankHash"}
+                    }
+                  }
+                ]
+              },
+              "confirmed": {"const": true}
+            },
+            "if": {"properties": {"action": {"properties": {"op": {"not": {"const": "view"}}}}}},
+            "then": {"required": ["confirmed"]}
+          },
+          {
+            "description": "After both signatories accept delivery, attest one recognized skill in the agreement scope and the other party’s actual contribution.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId", "skill", "contribution", "confirmed"],
+            "properties": {
+              "kind": {"const": "attest"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "skill": {"type": "string", "minLength": 1, "maxLength": 100},
+              "contribution": {"$ref": "#/components/schemas/RankContribution"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "description": "Withdraw a previously issued attestation and drafts or active intents that depend on it.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId", "confirmed"],
+            "properties": {
+              "kind": {"const": "revokeAttestation"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "description": "List the owner’s received delivery credentials for selective reuse.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {"kind": {"const": "credentials"}}
+          },
+          {"$ref": "#/components/schemas/RankAllocateAction"},
+          {
+            "description": "Return the public receiving key for this owner and audience.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {"kind": {"const": "identity"}, "circleId": {"$ref": "#/components/schemas/RankId"}}
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "intentId", "audience", "confirmed"],
+            "properties": {
+              "kind": {"const": "export"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "intentId": {"$ref": "#/components/schemas/RankId"},
+              "audience": {"$ref": "#/components/schemas/RankExchangeKey"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "intentId", "audience", "confirmed"],
+            "properties": {
+              "kind": {"const": "revokeExport"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "intentId": {"$ref": "#/components/schemas/RankId"},
+              "audience": {"$ref": "#/components/schemas/RankExchangeKey"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "issuer", "envelope", "confirmed"],
+            "properties": {
+              "kind": {"const": "import"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "issuer": {"$ref": "#/components/schemas/RankExchangeKey"},
+              "envelope": {"$ref": "#/components/schemas/RankEnvelope"},
+              "confirmed": {"const": true}
+            }
+          }
+        ]
+      },
+      "RankAssistantAction": {
+        "description": "The Runner additionally restricts arguments and audiences. Delegated ask requires clarify or propose autonomy on the intent. Delegate requires propose and an unused, explicitly approved alternative. The assistant can only send tentative terms.",
+        "oneOf": [
+          {"$ref": "#/components/schemas/RankListAction"},
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "text"],
+            "properties": {
+              "kind": {"const": "preview"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "text": {"type": "string", "minLength": 1, "maxLength": 4000},
+              "domain": {"$ref": "#/components/schemas/BotRankDomain"},
+              "role": {"$ref": "#/components/schemas/BotRankRole"},
+              "fields": {
+                "type": "object",
+                "maxProperties": 48,
+                "propertyNames": {
+                  "allOf": [{"$ref": "#/components/schemas/BotRankField"}, {"not": {"enum": ["verified", "evidence", "reputation"]}}]
+                },
+                "additionalProperties": {"type": "string", "maxLength": 160}
+              },
+              "constraints": {"type": "array", "maxItems": 24, "items": {"$ref": "#/components/schemas/BotRankConstraint"}},
+              "preferences": {"type": "array", "maxItems": 24, "items": {"$ref": "#/components/schemas/BotRankPreference"}}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "recommendationId", "feedback"],
+            "properties": {
+              "kind": {"const": "feedback"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "recommendationId": {"$ref": "#/components/schemas/RankId"},
+              "feedback": {"type": "string", "enum": ["viewed", "useful", "mismatch"]}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId"],
+            "properties": {
+              "kind": {"const": "ask"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "confirmed": {"const": true}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "matchId", "action"],
+            "properties": {
+              "kind": {"const": "negotiate"},
+              "circleId": {"$ref": "#/components/schemas/RankId"},
+              "matchId": {"$ref": "#/components/schemas/RankId"},
+              "action": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["op"],
+                    "properties": {"op": {"const": "view"}}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["op", "version"],
+                    "properties": {"op": {"const": "delegate"}, "version": {"type": "integer", "minimum": 1}}
+                  }
+                ]
+              }
+            }
+          },
+          {"$ref": "#/components/schemas/RankArrangeAction"},
+          {"$ref": "#/components/schemas/RankAllocateAction"}
+        ]
+      },
+      "CircleBotRankPolicy": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Optional policy for matching and negotiations within this circle. Membership and hard constraints still apply.",
+        "properties": {
+          "strategy": {
+            "type": "string", "enum": ["harmonic", "geometric", "minimum"],
+            "description": "Combine both parties' utilities by harmonic mean, geometric mean or the lower utility."
+          },
+          "allowExchange": {
+            "type": "boolean",
+            "description": "Allow audience-bound signed introductions. Disabling exchange still permits existing revocations."
+          },
+          "requireSample": {
+            "type": "boolean",
+            "description": "Require supplier dispatch and buyer receipt of a sample before confirming a trade agreement."
+          },
+          "requireReceiptHistory": {
+            "type": "boolean",
+            "description": "Require a successful, bilaterally accepted delivery by the supplier in this audience, domain and task type before a delegated tentative counteroffer."
+          }
+        }
+      },
       "CirclePolicy": {
         "type": "object",
         "required": ["template", "region", "city", "tags", "admission", "fields", "rules", "kinds", "autoMatch", "moderate"],
@@ -189,6 +1265,10 @@
           "rules": { "type": "string" },
           "kinds": { "type": "array", "minItems": 1, "items": { "enum": ["buddy", "event", "supply", "demand", "discussion"] } },
           "autoMatch": { "type": "boolean" },
+          "botRank": {
+            "$ref": "#/components/schemas/CircleBotRankPolicy",
+            "description": "On configure, omit this property to preserve current settings. Provide an empty object to restore defaults."
+          },
           "moderate": { "type": "boolean" }
         }
       },
@@ -258,7 +1338,21 @@
           "circles": { "type": "array", "items": { "type": "object" } },
           "circle": { "type": "object" },
           "listings": { "type": "array", "items": { "$ref": "#/components/schemas/CircleDraft" } },
-          "recommendations": { "type": "array", "items": { "type": "object" } },
+          "recommendations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["mineId", "listingId", "score", "reasons"],
+              "properties": {
+                "mineId": { "$ref": "#/components/schemas/RankId" },
+                "listingId": { "$ref": "#/components/schemas/RankId" },
+                "score": { "type": "number" },
+                "reasons": { "type": "array", "items": { "type": "string" } },
+                "status": { "const": "UNKNOWN", "description": "Verify the missing facts before proceeding." },
+                "botrank": { "$ref": "#/components/schemas/RankReference" }
+              }
+            }
+          },
           "notices": { "type": "array", "items": { "type": "object" } },
           "suggestion": {
             "type": "object", "required": ["draft", "method", "missing", "warnings"],
@@ -2459,6 +3553,78 @@
           "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
           "403": { "$ref": "#/components/responses/CollaborationForbidden" },
           "404": { "description": "Regional exchange disabled" }
+        }
+      }
+    },
+    "/v1/platform/botrank": {
+      "post": {
+        "tags": ["BotRank"],
+        "operationId": "botRank",
+        "summary": "Review intent, discover matches, negotiate, accept delivery and attest contributions.",
+        "description": "Use an authenticated human platform session. Inspect preview before publish. Passing a token in the query string is forbidden. The service rechecks session and audience after asynchronous extraction. Only people can confirm the current formal proposal and separately accept delivery. Each person may then attest the other party’s contribution. The serialized action is limited to 256,000 UTF-16 code units.",
+        "security": [{"BearerAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/RankAction"},
+              "example": {
+                "kind": "preview",
+                "domain": "trade",
+                "role": "demand",
+                "text": "采购500个保温杯，必须定制包装，单价20元以内，10天内交货可以接受23元，最晚30天交货。"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Audience-filtered result.",
+            "headers": {"Cache-Control": {"schema": {"const": "private, no-store"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RankView"}}}
+          },
+          "400": {"$ref": "#/components/responses/CollaborationInvalid"},
+          "401": {"$ref": "#/components/responses/CollaborationUnauthenticated"},
+          "403": {"$ref": "#/components/responses/CollaborationForbidden"},
+          "404": {
+            "description": "The requested item is unavailable to this viewer.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiErrorEnvelope"}}}
+          },
+          "409": {
+            "description": "The version, agreement, remaining budget, resource availability or match state changed. Refresh before deciding again.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiErrorEnvelope"}}}
+          }
+        }
+      }
+    },
+    "/v1/platform/botrank/assistant": {
+      "post": {
+        "tags": ["BotRank"],
+        "operationId": "botRankAssistant",
+        "summary": "Run a restricted delegated matching action.",
+        "description": "The trusted Runner forwards a human platform session. Never give this session to the assistant. A task grant cannot authorize these tools. Configure collaboration.botrank.members or an allowlist in collaboration.botrank.circleIds. The Runner exposes botrank.list, botrank.preview, botrank.arrange, botrank.allocate and botrank.negotiate. Preview takes text only in the selected audience. The feedback and clarify grants enable botrank.feedback and botrank.ask respectively. The counteroffer grant permits botrank.negotiate with op delegate and the current version. Otherwise negotiation is read-only. Publication, private policies, formal offers, confirmations, delivery acceptance, attestations, learning consent and exchange remain human-only.",
+        "security": [{"BearerAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RankAssistantAction"}, "example": {"kind": "list"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Audience-filtered result.",
+            "headers": {"Cache-Control": {"schema": {"const": "private, no-store"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RankAssistantView"}}}
+          },
+          "400": {"$ref": "#/components/responses/CollaborationInvalid"},
+          "401": {"$ref": "#/components/responses/CollaborationUnauthenticated"},
+          "403": {"$ref": "#/components/responses/CollaborationForbidden"},
+          "404": {
+            "description": "The requested item is unavailable to this viewer.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiErrorEnvelope"}}}
+          },
+          "409": {
+            "description": "The version, agreement, remaining budget, resource availability or match state changed. Refresh before deciding again.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiErrorEnvelope"}}}
+          }
         }
       }
     },

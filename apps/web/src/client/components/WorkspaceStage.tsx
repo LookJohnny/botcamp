@@ -1,3 +1,4 @@
+import { RankFeedbackMenu } from "./BotRankEntry.js";
 import { CollaborationLinks } from "./CollaborationLinks.js";
 import {
   Archive,
@@ -2513,6 +2514,11 @@ export function WorkspaceStage({
                                     </span>
                                   )}
                                 </div>
+                                {neg.botrank && (
+                                  <div className="br-plaza-note">
+                                    <RankFeedbackMenu reference={neg.botrank} circleId={undefined} />
+                                  </div>
+                                )}
                               </article>
                             );
                           })}
@@ -2877,6 +2883,11 @@ export function WorkspaceStage({
                                 <span className={`bc-scr-status-pill ${ext.status}`}>{ext.status_label_zh}</span>
                               </div>
 
+                              {!ext.is_sample && ext.botrank && (
+                                <div className="br-plaza-note">
+                                  <RankFeedbackMenu reference={ext.botrank} circleId={undefined} />
+                                </div>
+                              )}
                               <div className="bc-screening-card-actions">
                                 {ext.linked_proposal_task_id ? (
                                   <button
@@ -3479,6 +3490,11 @@ export function WorkspaceStage({
                               </div>
                             </div>
 
+                            {isHost && session.botrank && (
+                              <div className="br-plaza-note">
+                                <RankFeedbackMenu reference={session.botrank} circleId={undefined} />
+                              </div>
+                            )}
                             <div className="bc-screening-card-actions">
                               {isHost && session.linked_proposal_task_id ? (
                                 <button

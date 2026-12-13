@@ -4,8 +4,9 @@ import {
   MapPin, MessageCircle, Pin, Plus, RefreshCw, Search, Sparkles, UsersRound,
 } from "lucide-react";
 import { circleMatchPresets, matchesCircleQuery } from "@botcamp/contracts";
-import type { CircleHubAction, CircleHubView, CirclePolicy, CircleField, CircleTemplate, CircleListingKind, CircleDirectoryItem, CircleDraft, CircleListing, CircleProfile, CircleGovernanceView } from "@botcamp/contracts";
+import type { CircleHubAction, CircleHubView, CirclePolicy, CircleBotRankPolicy, CircleField, CircleTemplate, CircleListingKind, CircleDirectoryItem, CircleDraft, CircleListing, CircleProfile, CircleGovernanceView } from "@botcamp/contracts";
 import { ApiHttpError, platformApi } from "../api.js";
+import { BotRankEntry, BotRankWorkspace, RankFeedbackMenu } from "./BotRankEntry.js";
 import { ConfirmSheet, Sheet, when } from "./OpportunityKit.js";
 import "../styles/v55-opportunities.css";
 import "../styles/circle-hub.css";
@@ -89,6 +90,47 @@ function namedFields(fields: FieldEditor[]): CircleField[] {
     if (fields.some(f=>f.counterpart===index)) return {name,match:"display",required:true};
     return {...field,name};
   });
+}
+
+const rankStrategies = {
+  default: "按需求类型选择",
+  harmonic: "优先双方都满意的机会",
+  geometric: "兼顾各自优势与不足",
+  minimum: "优先改善意愿较低的一方",
+};
+
+function RankSettings({ value, save }: { value: CircleBotRankPolicy; save: (next: CircleBotRankPolicy) => void }) {
+  return <details className="v55-soft">
+    <summary>圈内智能匹配设置</summary>
+    <div className="ch-stack">
+      <small>只影响本圈的智能匹配，不改变普通帖子、其他圈子或双方已确认的协议。</small>
+      <label>推荐顺序
+        <select value={value.strategy ?? "default"} onChange={e => {
+          const strategy = e.target.value as keyof typeof rankStrategies;
+          const { strategy: _old, ...checks } = value;
+          save(strategy === "default" ? checks : { ...checks, strategy });
+        }}>
+          {Object.entries(rankStrategies).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+        </select>
+      </label>
+      <label className="v55-check"><input type="checkbox" checked={value.allowExchange ?? true}
+        onChange={e => save({ ...value, allowExchange: e.target.checked })}/>允许成员自行签发或导入外部介绍信</label>
+      <small>关闭后仍可撤销已签发的介绍信。开启不会自动分享资料。</small>
+      <label className="v55-check"><input type="checkbox" checked={value.requireSample ?? false}
+        onChange={e => save({ ...value, requireSample: e.target.checked })}/>贸易合作正式确认前，双方须核对寄样与收样</label>
+      <label className="v55-check"><input type="checkbox" checked={value.requireReceiptHistory ?? false}
+        onChange={e => save({ ...value, requireReceiptHistory: e.target.checked })}/>助手试报前，供方须有本圈同领域、同类任务的双边验收记录</label>
+      <small>没有履约记录时，双方仍可亲自协商。</small>
+    </div>
+  </details>;
+}
+
+function RankSummary({ value }: { value: CircleBotRankPolicy }) {
+  return <p>本圈智能匹配采用“{rankStrategies[value.strategy ?? "default"]}”。
+    {value.allowExchange === false ? "外部介绍信仅可撤销。" : "可自行签发和导入外部介绍信。"}
+    {value.requireSample && "贸易双方正式确认方案前须核对寄样与收样。"}
+    {value.requireReceiptHistory && "助手试报需供方有本圈同领域、同类任务的双边验收记录。新人可亲自协商。"}
+  </p>;
 }
 
 function PolicyEditor({ policy, update }: { policy: PolicyDraft; update: (next: PolicyDraft) => void }) {
@@ -177,6 +219,7 @@ function PolicyEditor({ policy, update }: { policy: PolicyDraft; update: (next: 
       <label className="v55-check"><input type="checkbox" checked={policy.autoMatch} onChange={e=>change({autoMatch:e.target.checked})}/>按圈内规则自动推荐合适的伙伴</label>
       <label className="v55-check"><input type="checkbox" checked={policy.moderate} onChange={e=>change({moderate:e.target.checked})}/>筛查疑似违规内容，交给管理员复核</label>
     </fieldset>
+    <RankSettings value={policy.botRank ?? {}} save={botRank => change({ botRank })}/>
   </>;
 }
 
@@ -499,7 +542,8 @@ function Contacts({ data, circle, confirm }: { data: CircleHubView; circle: Circ
   </section>;
 }
 
-function Listing({ item, data, confirm, report, recommended }: {
+function Listing({ item, data, confirm, report, recommended, refresh }: {
+  refresh: () => void;
   item: CircleListing; data: CircleHubView; confirm: Confirm; report: () => void; recommended: boolean;
 }) {
   const manager = data.circle?.role === "founder" || data.circle?.role === "moderator";
@@ -529,9 +573,13 @@ function Listing({ item, data, confirm, report, recommended }: {
     {item.body && item.body!==item.title && <p className="ch-copy">{item.body}</p>}
     <Facts fields={item.fields}/>
     {rec && <div className="v55-quote">
-      <strong><Sparkles/> {ownTitle ? "与你的「"+ownTitle+"」匹配" : "推荐理由"}</strong>
-      <div>匹配度 {rec.score} 分 · {rec.reasons.join(" · ")}</div>
+      {rec.status === "UNKNOWN" ? <>
+        <span className="v55-pill" data-tone="amber">待确认</span>
+        <p>请先核对缺少的条件，再决定是否联系。</p>
+      </> : <strong><Sparkles/> {ownTitle ? "与你的「"+ownTitle+"」匹配" : "推荐理由"}</strong>}
+      <div>{rec.status !== "UNKNOWN" && "匹配度 " + rec.score + " 分 · "}{rec.reasons.join(" · ")}</div>
     </div>}
+    {rec?.botrank && !archived && <RankFeedbackMenu circleId={item.circleId} reference={rec.botrank} onChange={refresh} />}
     {item.reason && <p>{item.reason}</p>}
     {manager && complaints?.map((r,i)=><p className="v55-quote" key={i}>举报原因 · {r.reason}</p>)}
     {!archived && item.state!=="closed" && <footer className="v55-row">
@@ -660,7 +708,8 @@ type Popup =
   | { kind:"confirm"; action:CircleHubAction; label:string; detail:string };
 type RoomTab = "feed" | "recommend" | "contacts" | "review" | "manage" | "metrics";
 
-function Room({ data, circle, viewerHandle, confirm, open, opportunities }: {
+function Room({ data, circle, viewerHandle, confirm, open, opportunities, openRank, refresh }: {
+  openRank: () => void; refresh: () => void;
   data:CircleHubView; circle: CircleDirectoryItem; viewerHandle:string; confirm:Confirm; open:(p:Popup)=>void;
   opportunities: CircleHubProps["onOpenOpportunities"];
 }) {
@@ -711,6 +760,7 @@ function Room({ data, circle, viewerHandle, confirm, open, opportunities }: {
       <summary>圈规与匹配方式</summary>
       <p className="ch-copy">{policy.rules || "圈主还没有补充圈规。"}</p>
       <p>{policy.autoMatch ? "按本圈的地域和字段规则推荐互补供需或约伴信息。" : "本圈未开启自动推荐。"}</p>
+      {policy.autoMatch && <RankSummary value={policy.botRank ?? {}}/>}
       <MatchGuide fields={policy.fields}/>
       {policy.fields.length>0 && policy.kinds.includes("discussion") && <small>发布交流帖时，以下字段均可选填。</small>}
       {policy.fields.length>0 && <Facts fields={Object.fromEntries(policy.fields.map(f=>[f.name,
@@ -724,6 +774,7 @@ function Room({ data, circle, viewerHandle, confirm, open, opportunities }: {
       </div>}
       <div className="v55-row">
         {data.profile && !archived && <button onClick={()=>open({kind:"profile"})}>圈内资料 · {data.profile.alias}</button>}
+        {data.canPost && policy.autoMatch && <BotRankEntry open={openRank} />}
         {opportunities && !archived && <button onClick={()=>opportunities(circle.id)}>合作机会 <ArrowRight/></button>}
         {role!=="founder" && <button className="v55-link" onClick={()=>confirm({...scope,kind:"leave"},"退出圈子",departureNotice(circle.name))}>退出圈子</button>}
       </div>
@@ -752,7 +803,7 @@ function Room({ data, circle, viewerHandle, confirm, open, opportunities }: {
       </div>}
       {(tab==="feed" || tab==="recommend" || tab==="review") && <>
         {show.map(item=><Listing key={item.id} item={item} data={data} confirm={confirm}
-          recommended={tab==="recommend"} report={()=>open({kind:"report",item})}/>)}
+          refresh={refresh} recommended={tab==="recommend"} report={()=>open({kind:"report",item})}/>)}
         {!show.length && <p className="v55-empty">{tab==="review" ? "没有待复核或被举报的帖子。" :
           tab==="recommend" ? (policy.autoMatch ? "还没有相匹配的帖子。发布一条供需或约伴信息，助手会在本圈内寻找伙伴。" : "本圈未开启自动推荐。") :
           filter!=="all" || query ? "没有符合条件的帖子。" : "本圈还没有动态。"}</p>}
@@ -767,6 +818,7 @@ function permissionKey(circle: CircleDirectoryItem | undefined, canPost?: boolea
 
 export function CircleHub(props: CircleHubProps) {
   const [id,setId] = useState(props.initialCircleId ?? "");
+  const [rankOpen, setRankOpen] = useState(false);
   const [data,setData] = useState<CircleHubView>();
   const [popup,setPopup] = useState<Popup | null>(props.startCreating ? {kind:"create"} : null);
   const [busy,setBusy] = useState(false);
@@ -800,6 +852,7 @@ export function CircleHub(props: CircleHubProps) {
       if (request !== seq.current) return;
       const permission = permissionKey(next.circle,next.canPost);
       if (lastPermission.current && lastPermission.current !== permission) {
+        setRankOpen(false);
         setPopup(null);
         setError("");
         setStatus("圈规或成员权限已有变化，请重新确认后再操作。");
@@ -810,7 +863,7 @@ export function CircleHub(props: CircleHubProps) {
     } catch (err) {
       if (request === seq.current) {
         setConnection(err instanceof Error ? err.message : "读取圈子失败，请重试。");
-        if (err instanceof ApiHttpError && [401,403,404].includes(err.status)) { setData(undefined); setPopup(null); }
+        if (err instanceof ApiHttpError && [401,403,404].includes(err.status)) { setData(undefined); setPopup(null); setRankOpen(false); }
       }
     } finally {
       if (request === seq.current) setLoading(false);
@@ -858,6 +911,10 @@ export function CircleHub(props: CircleHubProps) {
   };
   const sheet = {busy,close,commit,error:error || connection};
   const joined = data?.circles.filter(c=>c.role && c.id!==id) ?? [];
+  if (rankOpen && circle?.role && !circle.archived && data?.canPost && circle.policy.autoMatch) {
+    return <BotRankWorkspace circleId={circle.id} scopeName={circle.name} policy={circle.policy} founder={circle.role==="founder"} backLabel="圈内动态"
+      onBack={() => { setRankOpen(false); void refresh(); }} />;
+  }
   return <main className="bc-stage v55-home ch-hub" data-testid="circle-hub">
     <header className="ch-top v55-between">
       <button className="v55-link" aria-label={id?"返回圈子列表":"返回"} disabled={busy}
@@ -874,7 +931,8 @@ export function CircleHub(props: CircleHubProps) {
         {(error || connection) && !popup && <p role="alert" className="v55-alert">{error || connection}</p>}
         <div role="status" aria-live="polite" className="ch-status">{loading || (!data && !error && !connection) ? "正在读取圈子…" : status}</div>
         {data && (circle ? <Room key={circle.id} circle={circle} data={data} confirm={confirm}
-          viewerHandle={props.viewerHandle} open={open} opportunities={props.onOpenOpportunities}/> :
+          viewerHandle={props.viewerHandle} open={open} opportunities={props.onOpenOpportunities}
+          openRank={() => setRankOpen(true)} refresh={() => void refresh()}/> :
           <Directory circles={data.circles} create={()=>open({kind:"create"})} navigate={navigate}/>)}
       </div>
     </div>

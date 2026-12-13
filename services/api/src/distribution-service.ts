@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { PlazaRanking } from "./botrank/plaza.js";
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import {
   CIRCLE_STEWARD_PRESETS,
@@ -4121,6 +4122,7 @@ export class DistributionService {
   }
 
   rankDiscoveryCandidates(params: {
+    readonly botrank?: PlazaRanking;
     readonly viewerActorId: string;
     readonly candidatePostIds: readonly string[];
     readonly circleId?: string;
@@ -4329,7 +4331,11 @@ export class DistributionService {
         semantic_group_id: groupId,
         content_modality: modality,
         quality_score: enrich?.quality_score ?? 0.55,
-        score: baseScore,
+        score: params.botrank?.score(postId, baseScore, {
+          lexical: ftsScores.get(postId) ?? 0, similarity: semanticCosine ?? 0,
+          joined: Number(isJoinedCircle), geo: geoMatch ?? 0, freshness,
+          quality: enrich?.quality_score ?? 0.55, complement: Number(complementsIntent),
+        }) ?? baseScore,
         is_following_author:
           postMeta.author_actor_id === params.viewerActorId ||
           followingIds.has(postMeta.author_actor_id),

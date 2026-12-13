@@ -7,7 +7,7 @@ import {
   type CircleGovernanceView,
   type CircleHubAction,
   type CircleMemberRole,
-  type CirclePolicy,
+  type CirclePolicy, type CircleBotRankPolicy,
 } from "@botcamp/contracts";
 
 /** A policy row marks a managed circle. Legacy, publicly synced circles have no such row. */
@@ -150,8 +150,11 @@ export class CircleGovernance {
     return id;
   }
 
-  private configure(action: Extract<CircleHubAction, { kind: "configure" }>): void {
+  private configure(action: Extract<CircleHubAction, { kind: "configure" }>, previous: CirclePolicy): void {
     const { name, description, policy } = settings(action);
+    // Older clients do not know these fields. Only an explicit object ({} to
+    // restore defaults) may replace a founder's existing sharing restrictions.
+    if (previous.botRank && policy.botRank === undefined) policy.botRank = previous.botRank;
     const { circleId, version } = action;
     if (!Number.isSafeInteger(version) || version < 1) invalid("请指定当前圈子版本。");
     const changed = this.db.prepare(`UPDATE circle_policies SET policy_json=?, version=version+1
@@ -262,7 +265,7 @@ export class CircleGovernance {
       this.db.prepare("DELETE FROM circle_pending WHERE circle_id=? AND kind='transfer'").run(circleId);
     } else if (action.kind === "configure" || action.kind === "archive") {
       if (!founder) forbidden("仅圈主可以调整设置或归档。");
-      if (action.kind === "configure") this.configure(action);
+      if (action.kind === "configure") this.configure(action, policy);
       else {
         this.db.prepare("UPDATE circle_policies SET archived=1,version=version+1 WHERE circle_id=?").run(circleId);
         this.db.prepare("DELETE FROM circle_pending WHERE circle_id=?").run(circleId);
@@ -405,6 +408,24 @@ const reservedFields = new Set([
   "prototype",
 ]);
 
+function rankSettings(input: CircleBotRankPolicy): CircleBotRankPolicy {
+  const switches = ["allowExchange", "requireSample", "requireReceiptHistory"] as const;
+  const accepted = new Set<string>(["strategy", ...switches]);
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).some(k => !accepted.has(k))) invalid("请检查圈内智能匹配设置。");
+  const out: CircleBotRankPolicy = {};
+  if (input.strategy !== undefined) {
+    out.strategy = choice(input.strategy, ["harmonic", "geometric", "minimum"] as const);
+  }
+  for (const key of switches) {
+    const value = input[key];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") invalid("请检查圈内智能匹配开关。");
+    out[key] = value;
+  }
+  return out;
+}
+
 function settings(action: Extract<CircleHubAction, { policy: CirclePolicy }>) {
   const raw = action.policy;
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.kinds) || !raw.kinds.length || raw.kinds.length > 5 ||
@@ -427,6 +448,7 @@ function settings(action: Extract<CircleHubAction, { policy: CirclePolicy }>) {
     kinds: [...new Set(raw.kinds.map(k => choice(k, ["buddy", "event", "supply", "demand", "discussion"] as const)))],
     autoMatch: raw.autoMatch,
     moderate: raw.moderate,
+    ...(raw.botRank !== undefined ? { botRank: rankSettings(raw.botRank) } : {}),
     fields: raw.fields.map(field => {
       if (!field || typeof field.required !== "boolean") invalid("请检查自定义字段。");
       const name = text(field.name, "字段名", 24);

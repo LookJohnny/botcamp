@@ -1,5 +1,9 @@
+import { circleDecision } from "./botrank/ranking.js";
+import { contactEvent, scoredLegacy } from "./botrank/bridge.js";
+import { learning, leaveRankScope, pairKey } from "./botrank/store.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { CircleRetrieval } from "./botrank/retrieval-circle.js";
 import {
   API_ERROR_CODES, BotCampApiError, matchesCircleQuery, type CircleDirectoryItem, type CircleDraft, type CircleHubAction,
   type CircleHubView, type CircleListing, type CirclePolicy, type CircleProfile, type CircleRecommendation,
@@ -13,7 +17,7 @@ type Card = { id: string; owner: string; draft: string; state: CircleListing["st
 type Candidate = { id:string; owner:string; draft:CircleDraft };
 type Mutation = Extract<CircleHubAction,{confirmed:true;circleId:string}>;
 // Increment when the meaning of a previously stored match changes.
-const matcherVersion = 1;
+const matcherVersion = 2;
 const administrator = (circle: CircleDirectoryItem) => circle.role === "founder" || circle.role === "moderator";
 const week = () => new Date(Date.now() - 7 * 86400000).toISOString();
 function deny(reason = "请先加入圈子。"): never {
@@ -33,9 +37,11 @@ const safeAlias = (circle: string, actor: string) =>
 export class CircleHub {
   private readonly db: DatabaseSync;
   private readonly governance: CircleGovernance;
+  private readonly retrieval: CircleRetrieval;
 
   constructor(db: DatabaseSync) {
     this.db = db;
+    learning(db);
     this.governance = new CircleGovernance(db, (circle,actor) => this.depart(circle,actor));
     db.exec(`
       CREATE TABLE IF NOT EXISTS circle_profiles(
@@ -71,6 +77,7 @@ export class CircleHub {
         name TEXT PRIMARY KEY, version INTEGER NOT NULL
       );
     `);
+    this.retrieval = new CircleRetrieval(db);
     this.refreshDerivedMatches();
   }
 
@@ -87,16 +94,16 @@ export class CircleHub {
         db.exec("DELETE FROM circle_suggestions");
         const cards=db.prepare(`SELECT id,owner,draft FROM circle_cards
           WHERE circle=? AND state='active' ORDER BY created,rowid`);
-        for (const row of db.prepare("SELECT circle_id,policy_json FROM circle_policies WHERE archived=0").all()) {
+        for (const row of db.prepare("SELECT circle_id,policy_json,archived FROM circle_policies").all()) {
+          const id=String(row.circle_id);
+          this.retrieval.clear(id);
+          if (row.archived) continue;
           const policy=JSON.parse(String(row.policy_json)) as CirclePolicy;
           if (!policy.autoMatch) continue;
-          const id=String(row.circle_id);
-          const active:Candidate[]=[];
           const embed=draftEmbeddings();
-          for (const card of cards.all(id)) {
+          for (const card of cards.iterate(id)) {
             const next={id:String(card.id),owner:String(card.owner),draft:JSON.parse(String(card.draft)) as CircleDraft};
-            this.match({id,policy},next,active,embed);
-            active.push(next);
+            this.addToIndex({id,policy},next,embed);
           }
         }
       }
@@ -176,6 +183,7 @@ export class CircleHub {
           case "transfer": case "acceptTransfer": case "cancelTransfer": case "archive": case "configure":
             this.governance.handle(actor,action);
             if (action.kind === "configure") this.rebuild(this.find(actor,id),circle.policy);
+            if (action.kind === "archive") this.retrieval.clear(id);
             break;
           default:
             if (!circle.role || circle.archived) deny();
@@ -233,6 +241,7 @@ export class CircleHub {
   }
 
   private depart(circle:string,actor:string) {
+    leaveRankScope(this.db,circle,actor);
     this.db.prepare("DELETE FROM circle_profiles WHERE circle=? AND actor=?").run(circle,actor);
     this.db.prepare("DELETE FROM circle_contacts WHERE sender=? AND card IN (SELECT id FROM circle_cards WHERE circle=?)").run(actor,circle);
     this.db.prepare("DELETE FROM circle_card_feedback WHERE actor=? AND card IN (SELECT id FROM circle_cards WHERE circle=?)").run(actor,circle);
@@ -244,8 +253,22 @@ export class CircleHub {
     for (const other of candidates) {
       if (card.id===other.id || card.owner===other.owner) continue;
       const pair=matchDrafts(card.draft,other.draft,circle.policy,embed);
-      if (pair) insert.run(circle.id,card.id,other.id,pair.score,JSON.stringify(pair.reasons));
+      if (!pair) continue;
+      const extra=circleDecision(card.draft,other.draft,circle.policy);
+      if (extra?.status==="VIOLATED") continue;
+      if (extra?.status==="UNKNOWN") {
+        pair.score=Math.min(49,pair.score);
+        pair.reasons.push("待确认 · "+extra.missing.join("、"));
+      } else if (extra) {
+        pair.score=Math.round(pair.score*0.8+extra.score*20);
+        pair.reasons.push(...extra.satisfied.filter(k=>k!=="供需角色").map(k=>k+"符合"));
+      }
+      insert.run(circle.id,card.id,other.id,pair.score,JSON.stringify(pair.reasons));
     }
+  }
+
+  private addToIndex(circle:Pick<CircleDirectoryItem,"id"|"policy">, card:Candidate, embed=draftEmbeddings()) {
+    for (const candidates of this.retrieval.append(circle,card)) this.match(circle,card,candidates,embed);
   }
 
   /** Changes that expand the audience need a new author decision, even for previously held posts. */
@@ -255,9 +278,9 @@ export class CircleHub {
     const scopeChanged = previous.template!==policy.template ||
       (previous.admission!=="open" && previous.admission!==policy.admission) ||
       (previous.region==="only" && (policy.region!=="only" || cityKey(previous.city)!==cityKey(policy.city)));
-    const rows=this.db.prepare("SELECT * FROM circle_cards WHERE circle=? AND state IN ('active','held')")
+    const rows=this.db.prepare("SELECT * FROM circle_cards WHERE circle=? AND state IN ('active','held') ORDER BY created,rowid")
       .all(id) as unknown as Card[];
-    const active:Candidate[]=[];
+    this.retrieval.clear(id);
     const embed=draftEmbeddings();
     for (const card of rows) {
       let draft:CircleDraft | undefined;
@@ -279,8 +302,7 @@ export class CircleHub {
         if (paused) this.db.prepare("DELETE FROM circle_card_feedback WHERE card=?").run(card.id);
       } else if (draft && card.state==="active" && policy.autoMatch) {
         const next={id:card.id,owner:card.owner,draft};
-        this.match(circle,next,active,embed);
-        active.push(next);
+        this.addToIndex(circle,next,embed);
       }
     }
   }
@@ -290,11 +312,7 @@ export class CircleHub {
     const card = this.db.prepare("SELECT owner,draft FROM circle_cards WHERE circle=? AND id=? AND state='active'")
       .get(circle.id,id);
     if (!card) return;
-    const candidates=this.db.prepare("SELECT id,owner,draft FROM circle_cards WHERE circle=? AND state='active' AND owner<>?")
-      .all(circle.id,String(card.owner)).map(row=>({
-        id:String(row.id),owner:String(row.owner),draft:JSON.parse(String(row.draft)) as CircleDraft,
-      }));
-    this.match(circle,{id,owner:String(card.owner),draft:JSON.parse(String(card.draft)) as CircleDraft},candidates);
+    this.addToIndex(circle,{id,owner:String(card.owner),draft:JSON.parse(String(card.draft)) as CircleDraft});
   }
 
   private blocked(a:string,b:string) {
@@ -334,10 +352,11 @@ export class CircleHub {
     }
     if (action.kind==="acceptContact" || action.kind==="declineContact") {
       const key=clean(action.contactId,128,"联系方式请求");
-      const contact=this.db.prepare(`SELECT x.sender FROM circle_contacts x JOIN circle_cards c ON c.id=x.card
+      const contact=this.db.prepare(`SELECT x.sender,x.card FROM circle_contacts x JOIN circle_cards c ON c.id=x.card
         WHERE c.circle=? AND c.owner=? AND c.state='active' AND x.id=? AND x.status='pending'`).get(id,actor,key);
       if (!contact || this.blocked(actor,String(contact.sender))) missing();
       if (action.kind==="acceptContact" && (!canPost || !this.governance.canPost(String(contact.sender),id))) deny("联系请求已不可用。");
+      if(action.kind==="acceptContact")contactEvent(this.db,String(contact.sender),String(contact.card),id,key);
       this.db.prepare("UPDATE circle_contacts SET status=? WHERE id=?")
         .run(action.kind==="acceptContact" ? "accepted" : "declined",key);
       return;
@@ -359,6 +378,7 @@ export class CircleHub {
         }
         this.db.prepare("INSERT OR IGNORE INTO circle_contacts(id,card,sender,status) VALUES(?,?,?,'pending')")
           .run(randomUUID(),key,actor);
+        contactEvent(this.db,actor,key,id);
       } else {
         const reason=action.kind==="report" ? clean(action.reason,240,"举报原因") : "";
         this.db.prepare("INSERT OR REPLACE INTO circle_card_feedback(card,actor,kind,reason) VALUES(?,?,?,?)")
@@ -410,6 +430,7 @@ export class CircleHub {
         (b.blocker_actor_id=? AND b.blocked_actor_id=c.owner) OR (b.blocker_actor_id=c.owner AND b.blocked_actor_id=?))
       ORDER BY c.pinned DESC,c.featured DESC,c.created DESC,c.id`).all(id,actor,Number(manager),actor,actor,actor);
     const visible = new Map<string,CircleListing>();
+    const owners = new Map<string,string>();
     for (const r of rows) {
       const listing:CircleListing={
         ...JSON.parse(String(r.draft)) as CircleDraft,id:String(r.id),circleId:id,mine:r.owner===actor,
@@ -418,12 +439,14 @@ export class CircleHub {
         ...(r.reason?{reason:String(r.reason)}:{}),
       };
       visible.set(listing.id,listing);
+      owners.set(listing.id,String(r.owner));
       result.listings.push(listing);
     }
 
     const matches=this.db.prepare(`SELECT * FROM ${this.memberMatches()}
       ORDER BY score DESC,created DESC,mine,peer`).all(id,actor,id,actor);
     const picked=new Set<string>();
+    const ordered:{rec:CircleRecommendation;reference:(position:number)=>NonNullable<CircleRecommendation["botrank"]>}[]=[];
     for(const row of matches) {
       const mineId=String(row.mine);
       const listingId=String(row.peer);
@@ -431,8 +454,21 @@ export class CircleHub {
       if (!other || !visible.has(mineId) || picked.has(listingId)) continue;
       picked.add(listingId);
       const rec:CircleRecommendation={mineId,listingId,score:Number(row.score),reasons:JSON.parse(String(row.reasons)) as string[]};
+      const scope="circle:"+id;
+      const scored=scoredLegacy(this.db,{viewerId:actor,peerId:owners.get(listingId)??missing(),intentId:mineId,candidateId:listingId,
+        matchId:pairKey(scope,mineId,listingId),domain:"circle",scope,base:rec.score/100,reason:rec.reasons.join(" · ")});
+      if(!scored)continue;
+      const unknown=rec.reasons.some(r=>r.startsWith("待确认"));
+      if(unknown)rec.status="UNKNOWN";
+      rec.score=Math.min(unknown?49:99,Math.round(scored.score*100));
+      ordered.push({rec,reference:scored.reference});
+    }
+    ordered.sort((a,b)=>Number(!!a.rec.status)-Number(!!b.rec.status)||b.rec.score-a.rec.score);
+    for(const {rec,reference} of ordered){
+      rec.botrank=reference(result.recommendations.length+1);
       result.recommendations.push(rec);
-      if (result.profile.notifications) result.notices.push({circleId:id,listingId,title:other.title});
+      if(result.profile.notifications && !rec.status)
+        result.notices.push({circleId:id,listingId:rec.listingId,title:(visible.get(rec.listingId)??missing()).title});
     }
 
     result.contacts=[];

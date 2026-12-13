@@ -1,0 +1,332 @@
+import {sampleProgress} from "./sampling.js";
+import {agreementRequest} from "./agreements.js";
+import { canUseCommerceRecommendation } from "./market-commerce.js";
+import { normalizeTradeUnit } from "./intent-trade.js";
+import { collaborationFor } from "../a2a/v55-projects.js";
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { API_ERROR_CODES, BotCampApiError, type BotRankIntent, type BotRankTerms,
+  type RankAction, type RankView, type RankTrace, type RankOutcome } from "@botcamp/contracts";
+import type { PlatformStore } from "../platform-store.js";
+import { clean, invalid } from "../circle-rules.js";
+import { localModelSettings } from "../circle-local-model.js";
+import { validField, evaluatePair } from "./constraints.js";
+import { identity, issue, receive } from "./exchange.js";
+import {rankPair} from "./ranking.js";
+import { solveMarket } from "./market.js";
+import { BotRankNegotiations } from "./negotiation.js";
+import { checkedCapability, draftIntent, optionsFor } from "./preview.js";
+import { active, recommendations, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
+import { BotRankIndex } from "./retrieval.js";
+import { access, atomic, blocked, decode, denied, digest, enforcePolicy, indexDocument, learning,
+  migrate, publicFacts, stale, table, unavailable, withdraw, type Access, type IntentRow } from "./store.js";
+import { canUsePlazaRecommendation } from "./plaza.js";
+
+const day=86_400_000;
+const empty=():RankView=>({cards:[],intents:[]});
+const services=new WeakMap<PlatformStore,BotRankService>();
+export function botRankFor(store:PlatformStore){
+  let service=services.get(store);
+  if(!service){service=new BotRankService(store);services.set(store,service);}
+  return service;
+}
+
+function checkOffer(mine:BotRankIntent,peer:BotRankIntent,t:BotRankTerms) {
+  const [seller,buyer]=structuredClone(mine.role==="supply"?[mine,peer] as const:[peer,mine] as const);
+  if(buyer.domain==="trade"){
+    if(buyer.facts.quantity!==undefined && t.quantity===undefined)return "UNKNOWN";
+    if((buyer.facts.unit_price!==undefined || seller.facts.unit_price!==undefined || seller.tiers.length>0)
+      && (t.priceMinor===undefined || !t.unit || !t.currency))return "UNKNOWN";
+    if((buyer.facts.delivery_days!==undefined || seller.facts.delivery_days!==undefined) && t.deliveryDays===undefined)return "UNKNOWN";
+  }
+  if(buyer.domain==="agent" && (buyer.facts.call_cost!==undefined || seller.facts.call_cost!==undefined) && t.agentCostMinor===undefined)return "UNKNOWN";
+  if(buyer.domain==="agent" && t.agentCostMinor!==undefined){
+    if(seller.facts.currency && seller.facts.currency!==t.currency)return "VIOLATED";
+    if(t.currency)seller.facts.currency=t.currency;
+    if(!t.unit && seller.facts.price_basis && seller.facts.price_basis!=="call")return "UNKNOWN";
+    if(t.priceMinor!==undefined && t.priceMinor!==t.agentCostMinor)return "UNKNOWN";
+  }
+  if(buyer.domain==="trade" && t.currency && seller.facts.currency && t.currency!==seller.facts.currency)return "VIOLATED";
+  if(t.quantity!==undefined){
+    if(buyer.facts.quantity!==undefined && t.quantity!==buyer.facts.quantity)return "VIOLATED";
+    buyer.facts.quantity=t.quantity;
+  }
+  if(t.priceMinor!==undefined){
+    seller.tiers=[];
+    seller.facts.unit_price=t.priceMinor/100;
+    if(t.currency)seller.facts.currency=t.currency;
+  }
+  if(t.agentCostMinor!==undefined)seller.facts.call_cost=t.agentCostMinor/100;
+  if(t.deliveryDays!==undefined)seller.facts.delivery_days=t.deliveryDays;
+  if(t.unit!==undefined){
+    if(seller.facts.price_basis!==undefined && normalizeTradeUnit(t.unit)!==seller.facts.price_basis)return "UNKNOWN";
+    seller.facts.price_basis=normalizeTradeUnit(t.unit);
+  }
+  return evaluatePair(buyer,seller).status;
+}
+
+export class BotRankService {
+  readonly db:DatabaseSync;
+  private readonly store:PlatformStore;
+  private readonly index:BotRankIndex;
+  private readonly talks:BotRankNegotiations;
+  constructor(store:PlatformStore) {
+    this.store=store;
+    this.db=store.getDatabaseHandle();
+    migrate(this.db);
+    learning(this.db);
+    this.index=new BotRankIndex(this.db);
+    this.talks=new BotRankNegotiations(this.db);
+  }
+
+  private agent(owner:string,id:unknown){
+    const key=clean(id,128,"助手");
+    if(!this.db.prepare("SELECT 1 FROM platform_actors WHERE actor_id=? AND owner_actor_id=? AND kind='bot'").get(key,owner))denied();
+    return key;
+  }
+
+  /** sessionCheck must re-resolve the authenticated actor after any asynchronous extraction. */
+  async request(owner:string,input:unknown,sessionCheck:()=>boolean=()=>true,delegated=false):Promise<RankView> {
+    if(!input || typeof input!=="object" || Array.isArray(input) || JSON.stringify(input).length>256_000)invalid("无效的匹配请求。");
+    const a=input as RankAction;
+    const write=!["list","feedback","trace","identity","withdraw","consent","revokeExport","allocate","arrange"].includes(a.kind);
+    if(delegated && !["list","preview","ask","feedback","negotiate","allocate","arrange"].includes(a.kind))denied();
+    if(!sessionCheck())denied();
+    try{
+      if(a.kind==="agreements" || a.kind==="agreement" || a.kind==="attest" || a.kind==="revokeAttestation" || a.kind==="credentials"){
+        if(delegated || a.circleId!==undefined)denied();
+        access(this.db,owner);
+        return atomic(this.db,()=>agreementRequest(this.db,this.talks,this.index,owner,a));
+      }
+      const g=access(this.db,owner,a.circleId,write);
+      let result:RankView;
+      if(a.kind==="preview"){
+        if(delegated && (a.model || a.capability || a.previousId || a.agentId || a.organization))denied();
+        if(a.organization!==undefined && (a.organization!==true || !g.circle || a.capability || a.agentId ||
+          !organizationName(this.db,owner,g.scope)))denied("仅圈主本人可以代表本圈组织提供服务。");
+        const previous=a.previousId?decode(active(this.db,owner,g,clean(a.previousId,128,"原需求"))):undefined;
+        // A correction cannot inherit a private credential without a fresh selection.
+        if(previous && previous.role==="supply" && previous.facts.verified===true){
+          delete previous.facts.verified;
+          previous.evidence=previous.evidence.filter(e=>e.field!=="verified");
+        }
+        const cap=a.capability?checkedCapability(this.db,owner,a.capability):undefined;
+        const options=optionsFor(owner,a,previous,cap);
+        if(a.agentId!==undefined)options.agentId=this.agent(owner,a.agentId);
+        const draft=await draftIntent(this.store,owner,a,options);
+        if(!sessionCheck())denied();
+        if(access(this.db,owner,a.circleId,true).version!==g.version)stale();
+        if(a.organization){
+          const name=organizationName(this.db,owner,g.scope);
+          if(!name || draft.role!=="supply" || draft.domain==="agent")denied("请以本圈组织身份发布供给。");
+          draft.organizationName=name;
+        }
+        if(delegated){
+          delete draft.actorId;
+          result={...empty(),draft,notice:"仅供本人核对，未发布。"};
+        }else{
+          const draftId=randomUUID();
+          const now=Date.now();
+          atomic(this.db,()=>{
+            this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
+            this.db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,capability,previous,form,created)
+              VALUES(?,?,?,?,'draft',?,?,?,?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),
+              cap?JSON.stringify(cap):"",a.previousId??"",JSON.stringify(a.fields??{}),now);
+          });
+          result={...empty(),draftId,draft,...(cap?{draftCapability:cap}:{})};
+          if(a.model&&!draft.evidence.some(e=>e.source==="agent"))result.notice="模型没有补充可核验字段，已保留规则结果。";
+        }
+      }else{
+        result=atomic(this.db,()=>{
+          if(!sessionCheck() || access(this.db,owner,g.circle,write).version!==g.version)denied();
+          return this.execute(owner,g,a,delegated);
+        });
+      }
+      if(g.circle)result.circleId=g.circle;
+      if(!delegated && (a.kind==="list"||a.kind==="publish")){
+        result.localModel=!!localModelSettings();
+        result.cloudModel=!!this.store.getFirstConfiguredCloudProviderForActor(owner)?.api_key;
+      }
+      return result;
+    }catch(error){
+      if(error instanceof TypeError || error instanceof RangeError)invalid("请检查匹配字段、数值和条件。");
+      if(error instanceof Error && /SQLITE_BUSY|database is locked/.test(error.message))
+        throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION,409,"数据已更新，请重试。",true);
+      throw error;
+    }
+  }
+
+  private publish(owner:string,g:Access,a:Extract<RankAction,{kind:"publish"}>) {
+    const db=this.db,now=Date.now();
+    const row=db.prepare("SELECT * FROM br_intents WHERE id=? AND scope=? AND owner=? AND version=?")
+      .get(clean(a.draftId,128,"草稿"),g.scope,owner,g.version) as unknown as IntentRow|undefined;
+    if(!row || row.expires<=now || row.status==="withdrawn")stale();
+    if(row.status==="active")return recommendations(db,this.index,owner,g,row.id);
+    const i=decode(row);
+    if(i.agentId)this.agent(owner,i.agentId);
+    if(i.organizationName && i.organizationName!==organizationName(this.db,owner,g.scope))denied();
+    if(row.capability)checkedCapability(db,owner,JSON.parse(row.capability));
+    if(!Array.isArray(a.disclosed) || a.disclosed.length>48 ||
+      !a.disclosed.every(k=>validField(k)&&Object.hasOwn(i.facts,k)))invalid("只能选择已核实的披露字段。");
+    const expires=a.expiresAt??now+30*day;
+    if(!Number.isSafeInteger(expires) || expires<now+1000 || expires>now+90*day)invalid("有效期必须在未来 90 天以内。");
+    if(a.autonomy!==undefined && !["none","clarify","propose"].includes(a.autonomy))invalid("请核对助手权限。");
+    i.expiresAt=expires;i.autonomy=a.autonomy??"none";i.disclosure="scope";i.confirmed=true;
+    row.alias=clean(a.alias,32,"化名");row.summary=clean(a.summary,180,"公开简介");
+    row.disclosed=JSON.stringify([...new Set(a.disclosed)].sort());
+    row.expires=expires;row.structured=JSON.stringify(i);
+    enforcePolicy(row,g);
+    const fingerprint=digest(g.scope,String(g.version),row.summary,row.alias,row.disclosed,row.capability,
+      JSON.stringify({...i,expiresAt:a.expiresAt}));
+    for(const old of db.prepare("SELECT * FROM br_intents WHERE owner=? AND status='active' AND expires<=?").all(owner,now))
+      withdraw(db,this.index,old as unknown as IntentRow);
+    const duplicate=db.prepare("SELECT id FROM br_intents WHERE status='active' AND owner=? AND scope=? AND fingerprint=?")
+      .get(owner,g.scope,fingerprint);
+    if(duplicate && (!row.previous || row.previous===duplicate.id))return recommendations(db,this.index,owner,g,String(duplicate.id));
+    if(duplicate)stale("已有相同的需求。");
+    if(row.previous)withdraw(db,this.index,active(db,owner,g,row.previous));
+    const updated=db.prepare(`UPDATE br_intents SET status='active',expires=?,structured=?,alias=?,summary=?,disclosed=?,fingerprint=?,created=?
+      WHERE id=? AND status='draft'`).run(expires,row.structured,row.alias,row.summary,row.disclosed,fingerprint,now,row.id);
+    if(updated.changes!==1)stale();
+    this.index.put(indexDocument(row));
+    return recommendations(db,this.index,owner,g,row.id);
+  }
+
+  private authorizeTrace(owner:string,g:Access,trace:RankTrace) {
+    const {scope,domain,candidateId,matchId,intentId}=trace;
+    if(scope!==g.scope)denied();
+    const db=this.db;
+    if(domain==="commerce"){
+      if(scope!=="members"||!canUseCommerceRecommendation(db,owner,candidateId))unavailable();
+    }else if(domain==="plaza"){
+      if(scope!=="members"||!canUsePlazaRecommendation(db,owner,candidateId))unavailable();
+    }else if(domain==="circle"){
+      const card=db.prepare(`SELECT p.owner FROM circle_cards p JOIN circle_cards m ON m.circle=p.circle
+        JOIN circle_suggestions s ON s.circle=p.circle AND ((s.a=p.id AND s.b=m.id) OR (s.b=p.id AND s.a=m.id))
+        JOIN dist_circle_members d ON p.owner=d.actor_id AND d.circle_id=p.circle
+        WHERE m.id=? AND m.owner=? AND p.id=? AND p.circle=? AND p.state='active' AND m.state='active'`)
+        .get(intentId,owner,candidateId,g.circle??"");
+      if(!card||blocked(db,owner,String(card.owner),scope))unavailable();
+    }else if(domain==="opportunity"){
+      if(!table(db,"v55_discovery_pairs"))unavailable();
+      if(!collaborationFor(this.store).discovery.canRead(owner,matchId,g.circle??""))unavailable();
+    }else if(candidateId.startsWith("intro_")){
+      active(db,owner,g,intentId);
+      if(!db.prepare("SELECT issuer,id FROM br_exchange WHERE scope=? AND owner=? AND expires>? AND revoked=0")
+        .all(scope,owner,Date.now()).some(r=>"intro_"+digest(String(r.issuer),String(r.id))===candidateId))unavailable();
+    }else resolveMatch(db,owner,g,matchId);
+  }
+
+  private execute(owner:string,g:Access,a:Exclude<RankAction,{kind:"preview"}>,delegated:boolean):RankView {
+    const db=this.db,scope=g.scope,ledger=learning(db);
+    if(a.kind==="list")return recommendations(db,this.index,owner,g,a.intentId===undefined?undefined:clean(a.intentId,128,"意图"),a.weights);
+    if(a.kind==="sample"){
+      if(delegated || (a.op!=="view" && a.confirmed!==true))denied();
+      return {...empty(),sample:sampleProgress(db,owner,clean(a.matchId,128,"匹配"),a.op,scope)};
+    }
+    if(a.kind==="arrange"){
+      if(!Array.isArray(a.matchIds)||!a.matchIds.length||a.matchIds.length>24||!Number.isSafeInteger(a.capacity)||a.capacity<1||a.capacity>24)
+        invalid("请选择最多 24 人的可用匹配。");
+      const choices=new Map<string,{id:string;score:number}>();
+      let intent="";
+      for(const id of [...new Set(a.matchIds)].sort()){
+        const {mine,peer,decision}=resolveMatch(db,owner,g,clean(id,128,"匹配"));
+        if(decision.status!=="SATISFIED" || (intent && intent!==mine.id))stale("只能预排同一需求下已经满足条件的对象。");
+        intent=mine.id;
+        const score=Math.round(rankPair(decode(mine),decode(peer),g.policy?.botRank?.strategy?{strategy:g.policy.botRank.strategy}:{}).score*100);
+        if(score>(choices.get(peer.owner)?.score??-1))choices.set(peer.owner,{id,score});
+      }
+      const candidates=[...choices.values()];
+      return {...empty(),allocation:solveMarket({mode:"capacity",left:[{id:"slots",capacity:a.capacity}],
+        right:candidates.map(c=>({id:c.id})),edges:candidates.map(c=>({left:"slots",right:c.id,weight:c.score,status:"SATISFIED"}))})};
+    }
+    if(a.kind==="allocate")return {...empty(),allocation:solveMarket(a.input)};
+    if(a.kind==="feedback"||a.kind==="trace"){
+      const trace=ledger.trace(owner,clean(a.recommendationId,128,"推荐"));
+      if(!trace)unavailable();
+      this.authorizeTrace(owner,g,trace);
+      if(a.kind==="feedback"){
+        if(delegated && !["viewed","useful","mismatch"].includes(a.feedback))denied();
+        ledger.recordFeedback(owner,a.recommendationId,a.feedback,delegated?"mcp-assistant":undefined);
+        return {...empty(),notice:"已记录反馈。"};
+      }
+      return {...empty(),trace};
+    }
+    if((a.kind==="export"||a.kind==="identity") && g.policy?.botRank?.allowExchange===false)denied("本圈不开放外部介绍。");
+    if(a.kind==="identity")return {...empty(),issuer:identity(db,owner,scope).issuer};
+    if(!delegated && !(a.kind==="negotiate"&&a.action?.op==="view") && (!("confirmed" in a)||a.confirmed!==true))
+      denied("请先由本人确认。");
+    if(a.kind==="publish")return this.publish(owner,g,a);
+    if(a.kind==="consent"){
+      if(typeof a.enabled!=="boolean")invalid("请核对授权。");
+      ledger.setConsent(owner,scope,a.enabled);
+      return recommendations(db,this.index,owner,g);
+    }
+    if(a.kind==="withdraw"){
+      const row=db.prepare("SELECT * FROM br_intents WHERE id=? AND owner=? AND scope=?").get(clean(a.intentId,128,"意图"),owner,scope);
+      if(!row)unavailable();
+      withdraw(db,this.index,row as unknown as IntentRow);
+      return recommendations(db,this.index,owner,g);
+    }
+    if(a.kind==="export"||a.kind==="revokeExport"){
+      const ident=identity(db,owner,scope);
+      const id=clean(a.intentId,128,"意图");
+      const audience=clean(a.audience,80,"接收码");
+      const prior=db.prepare("SELECT ref FROM br_outbox WHERE intent=? AND audience=?").get(id,audience);
+      if(a.kind==="revokeExport"){
+        if(!prior||!db.prepare("SELECT 1 FROM br_intents WHERE id=? AND owner=? AND scope=?").get(id,owner,scope))unavailable();
+        const revoked=issue(ident,audience,{alias:"撤销",summary:"已撤销",domain:"custom",role:"buddy",facts:{},expiresAt:Date.now()+day},String(prior.ref));
+        return {...empty(),envelope:revoked.envelope,issuer:ident.issuer};
+      }
+      const row=active(db,owner,g,id),i=decode(row);
+      const letter=issue(ident,audience,{alias:row.alias,summary:row.summary,domain:i.domain,role:i.role,facts:publicFacts(row),expiresAt:row.expires});
+      if(prior)stale("已为该接收方签发过介绍信，请先更新意图。");
+      db.prepare("INSERT INTO br_outbox VALUES(?,?,?)").run(id,audience,letter.id);
+      return {...empty(),envelope:letter.envelope,issuer:ident.issuer};
+    }
+    if(a.kind==="import"){
+      const doc=receive(identity(db,owner,scope).issuer,a.issuer,a.envelope);
+      if(!doc.revoked && g.policy?.botRank?.allowExchange===false)denied("本圈不开放外部介绍。");
+      db.prepare(`INSERT INTO br_exchange VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,scope,issuer,id)
+        DO UPDATE SET revoked=1,doc='{}' WHERE excluded.revoked=1`)
+        .run(owner,scope,doc.issuer,doc.id,JSON.stringify(doc),doc.expiresAt,Number(doc.revoked));
+      return {...recommendations(db,this.index,owner,g),notice:doc.revoked?"介绍信已撤销。":"仅本人可见，外部条件尚待确认。"};
+    }
+    if(a.kind==="negotiate"||a.kind==="ask"){
+      const matchId=clean(a.matchId,128,"匹配");
+      const {mine,peer,decision}=resolveMatch(db,owner,g,matchId);
+      const left=decode(mine),right=decode(peer);
+      if(a.kind==="ask"){
+        if(delegated&&left.autonomy==="none")denied();
+        if(decision.status!=="UNKNOWN")stale("没有需要补充的问题。");
+        questions(db,matchId,peer.owner,decision.missing);
+        return {...empty(),notice:"对方会在此匹配下看到待核对事项。"};
+      }
+      if(decision.status!=="SATISFIED")stale("请先核对缺失条件。");
+      if(!a.action || (delegated&&a.action.op!=="view"&&left.autonomy!=="propose"))denied();
+      if(a.action.op==="confirm" && g.policy?.botRank?.requireSample && left.domain==="trade" &&
+         !sampleProgress(db,owner,matchId,"view",scope).received)stale("本圈要求双方核对寄样后再确认方案。");
+      if(a.action.op==="delegate" && g.policy?.botRank?.requireReceiptHistory){
+        const offer=left.role==="supply"?mine:peer;
+        const supplier=decode(offer);
+        const target={scope,...subjectFor(supplier,offer.owner,offer.id,scope),domain:supplier.domain,task:taskFor(supplier)};
+        if(supplier.role!=="supply" || !db.prepare(`SELECT 1 FROM botrank_proofs WHERE scope=? AND subject=? AND peer=? AND domain=? AND task=?
+            AND dimension='reliability' AND source='bilateral' AND success=1 LIMIT 1`).get(
+            scope,target.subjectKind,target.peerId,target.domain,target.task))denied("本圈要求供方有双方验收记录才可由助手试报，请本人协商。");
+      }
+      const n=this.talks.act({actorId:owner,peerId:peer.owner,matchId,human:!delegated,checkTerms:t=>checkOffer(left,right,t)},a.action);
+      if(a.action.op!=="view"){
+        db.prepare("UPDATE br_matches SET negotiation=? WHERE id=?").run(n.negotiationId,matchId);
+        const kind:RankOutcome|undefined=n.state==="completed"?"delivered":n.state==="confirmed"?"confirmed":
+          n.state==="stopped"?"cancelled":a.action.op==="open"?"negotiating":a.action.op==="offer"&&a.action.formal?"quoted":undefined;
+        if(kind)for(const viewerId of [owner,peer.owner]){
+          ledger.outcome({viewerId,scope,matchId,kind,negotiationId:n.negotiationId,transactionId:n.negotiationId,
+            source:kind==="confirmed"||kind==="delivered"?"bilateral":"platform",
+            evidenceId:n.receiptHash??n.negotiationId+":"+n.version});
+        }
+      }
+      return {...empty(),negotiation:n};
+    }
+    invalid("暂不支持该操作。");
+  }
+}

@@ -5,6 +5,7 @@ import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import { collaborationEndpoint, collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction } from "@botcamp/contracts";
 import type {
   A2ADirectorySearchParams,
+  RankAction, RankView, BotRankMarketInput,
   CircleHubAction,
   CircleHubView,
   CollaborationMcpScope,
@@ -174,6 +175,24 @@ const circleTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
       properties: { circleId: { type: "string" }, text: { type: "string", minLength: 1 } } } },
 ]);
 
+const rankTools: readonly ReverseMcpToolDescriptor[] = [
+  {name:"botrank.list",description:"Read shared recommendation cards for a delegated audience.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{circleId:{type:"string"},intentId:{type:"string"}}}},
+  {name:"botrank.preview",description:"Extract an intent locally for review, without publishing.",
+    inputSchema:{type:"object",required:["text"],additionalProperties:false,properties:{circleId:{type:"string"},text:{type:"string",maxLength:4000}}}},
+  {name:"botrank.feedback",description:"Record an assistant assessment separately from human feedback.",
+    inputSchema:{type:"object",required:["feedback","recommendationId"],additionalProperties:false,
+      properties:{circleId:{type:"string"},recommendationId:{type:"string"},feedback:{enum:["useful","viewed","mismatch"]}}}},
+  {name:"botrank.ask",description:"Relay missing condition names only when the owner has authorized clarification.",
+    inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"}}}},
+  {name:"botrank.negotiate",description:"View negotiation or send one pre-approved tentative alternative.",
+    inputSchema:{type:"object",required:["matchId","op"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"},op:{enum:["view","delegate"]},version:{type:"integer"}}}},
+  {name:"botrank.arrange",description:"Propose participants from current matches without reserving resources.",
+    inputSchema:{type:"object",required:["matchIds","capacity"],additionalProperties:false,properties:{circleId:{type:"string"},matchIds:{type:"array",items:{type:"string"}},capacity:{type:"integer"}}}},
+  {name:"botrank.allocate",description:"Calculate a proposed assignment. Does not occupy resources.",
+    inputSchema:{type:"object",required:["input"],additionalProperties:false,properties:{circleId:{type:"string"},input:{type:"object"}}}},
+];
+
 const regionalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   { name: "region.status", description: "Read phase and approval status of a delegated regional project.",
     inputSchema: { type: "object", required: ["projectId"], additionalProperties: false, properties: { projectId: { type: "string" } } } },
@@ -189,6 +208,7 @@ export const BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS_BY_SCOPE = Object.freeze({
   collaboration: collaborationTools,
   regional: regionalTools,
   circle: circleTools,
+  botrank: rankTools,
 });
 // The V54 SDK exports the six task tools. Collaboration requires a separate delegation.
 export const BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS = BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS_BY_SCOPE.task;
@@ -244,12 +264,18 @@ const humanOnly = () => new ReverseMcpError(
 );
 
 function disallowedTool(name: unknown) {
-  if (typeof name === "string" && (name.startsWith("collaboration.") || name.startsWith("region.") || name.startsWith("circle.") ||
+  if (typeof name === "string" && (name.startsWith("botrank.") || name.startsWith("collaboration.") || name.startsWith("region.") || name.startsWith("circle.") ||
       ["grant", "accept", "approve", "sharing"].includes(name))) return humanOnly();
   return new ReverseMcpError("Unknown or disallowed Reverse MCP tool.", 400, "VALIDATION_FAILED");
 }
 
 function checkCollaborationArguments({ tool_name, arguments: args }: ReverseMcpToolCallInput) {
+  const rank = rankTools.find(tool=>tool.name===tool_name);
+  if(rank){
+    const properties=rank.inputSchema.properties as Record<string,unknown>;
+    if(Object.keys(args).some(k=>!Object.hasOwn(properties,k)))throw humanOnly();
+    return;
+  }
   const allowed = tool_name === "region.search" ? [] : tool_name === "region.status" ? ["projectId"]
     : tool_name === "circle.view" ? ["circleId"] : tool_name === "circle.suggest" ? ["circleId", "text"]
     : tool_name === "region.suggest" || tool_name === "collaboration.propose" ? ["projectId", "text"] : ["cursor", "circleId"];
@@ -466,7 +492,7 @@ export class ReverseMcpClient {
     if (!isReverseMcpToolName(input.tool_name)) {
       throw disallowedTool(input.tool_name);
     }
-    if (input.tool_name.startsWith("collaboration.") || input.tool_name.startsWith("region.") || input.tool_name.startsWith("circle.")) {
+    if (input.tool_name.startsWith("botrank.") || input.tool_name.startsWith("collaboration.") || input.tool_name.startsWith("region.") || input.tool_name.startsWith("circle.")) {
       checkCollaborationArguments(input);
       if (!this.#localBridgeSecret || this.#reverseMcpToken) {
         throw new ReverseMcpError("A task grant does not delegate collaboration.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
@@ -749,6 +775,10 @@ class CollaborationTools {
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
     this.#scope = {
       projectIds: [...scope.projectIds],
+      ...(scope.botrank?{botrank:{
+        members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
+        feedback:scope.botrank.feedback===true,clarify:scope.botrank.clarify===true,counteroffer:scope.botrank.counteroffer===true,
+      }}:{}),
       ...(scope.regional ? {regional: {
         projectIds: [...scope.regional.projectIds], allowSuggest: scope.regional.allowSuggest === true,
         ...(scope.regional.search ? {search: {...scope.regional.search}} : {}),
@@ -764,7 +794,7 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: Extract<V55Action, { kind: "message" }> | RegionAction |
+  async #request(path: string, message?: Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
     Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
@@ -794,6 +824,9 @@ class CollaborationTools {
     const tools = collaborationTools.filter(tool =>
       tool.name === "collaboration.status" || this.#scope.allowPropose);
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
+    const rank=this.#scope.botrank;
+    if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
+      t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true));
     const regional = this.#scope.regional;
     if (!regional) return tools;
     await this.#request("/v1/platform/region");
@@ -829,8 +862,43 @@ class CollaborationTools {
       .map(({id, kind, title, body, city, fields, mine, createdAt}) => ({id, kind, title, body, city, fields, mine, createdAt}));
     const ids = new Set(listings.map(item => item.id));
     const recommendations = hub.recommendations.filter(rec => ids.has(rec.mineId) && ids.has(rec.listingId))
-      .map(({mineId,listingId,score,reasons}) => ({mineId,listingId,score,reasons}));
+      .map(({mineId,listingId,score,reasons,status,botrank}) => ({
+        mineId,listingId,score,reasons,...(status?{status}:{}),
+        ...(botrank?{botrank:{matchId:botrank.matchId,recommendationId:botrank.recommendationId}}:{}),
+      }));
     return { ok: true, tool_name, trace_id, data: { circleId, name: hub.circle.name, listings, recommendations } };
+  }
+
+  async #rank(input:ReverseMcpToolCallInput):Promise<ReverseMcpToolCallResult>{
+    checkCollaborationArguments(input);
+    const {tool_name,arguments:args}=input;
+    const scope=this.#scope.botrank;
+    const circle=args.circleId;
+    if(!scope || (circle===undefined ? !scope.members : typeof circle!=="string" || !circle.trim() || !scope.circleIds?.includes(circle)))
+      throw new ReverseMcpError("Audience not delegated.",403,"FORBIDDEN_RESOURCE_DOMAIN");
+    let action:RankAction;
+    if(tool_name==="botrank.list" && (args.intentId===undefined || typeof args.intentId==="string")){
+      action={kind:"list",...(args.intentId?{intentId:args.intentId}:{})};
+    }else if(tool_name==="botrank.preview" && typeof args.text==="string"){
+      action={kind:"preview",text:args.text};
+    }else if(tool_name==="botrank.feedback" && scope.feedback && typeof args.recommendationId==="string" &&
+      (args.feedback==="viewed" || args.feedback==="mismatch" || args.feedback==="useful")){
+      action={kind:"feedback",feedback:args.feedback,recommendationId:args.recommendationId};
+    }else if(tool_name==="botrank.ask" && scope.clarify && typeof args.matchId==="string"){
+      action={kind:"ask",matchId:args.matchId,confirmed:true};
+    }else if(tool_name==="botrank.negotiate" && typeof args.matchId==="string" && args.op==="view"){
+      action={kind:"negotiate",matchId:args.matchId,action:{op:"view"}};
+    }else if(tool_name==="botrank.negotiate" && scope.counteroffer && typeof args.matchId==="string" &&
+      args.op==="delegate" && typeof args.version==="number"){
+      action={kind:"negotiate",matchId:args.matchId,action:{op:"delegate",version:args.version}};
+    }else if(tool_name==="botrank.arrange" && Array.isArray(args.matchIds) && typeof args.capacity==="number"){
+      action={kind:"arrange",matchIds:args.matchIds,capacity:args.capacity};
+    }else if(tool_name==="botrank.allocate" && args.input && typeof args.input==="object"){
+      action={kind:"allocate",input:args.input as BotRankMarketInput};
+    }else throw humanOnly();
+    const result=await this.#request("/v1/platform/botrank/assistant",{...action,...(typeof circle==="string"?{circleId:circle}:{})}) as RankView;
+    if(result.circleId!==circle)throw humanOnly();
+    return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),data:{...result}};
   }
 
   async #regional(input: ReverseMcpToolCallInput): Promise<ReverseMcpToolCallResult> {
@@ -862,6 +930,7 @@ class CollaborationTools {
 
   async callTool(input: ReverseMcpToolCallInput): Promise<ReverseMcpToolCallResult> {
     const { tool_name, arguments: args } = input;
+    if (tool_name.startsWith("botrank.")) return this.#rank(input);
     if (tool_name.startsWith("region.")) return this.#regional(input);
     if (tool_name.startsWith("circle.")) return this.#circle(input);
     if (tool_name !== "collaboration.status" && tool_name !== "collaboration.propose") {

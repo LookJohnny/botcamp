@@ -10,6 +10,7 @@ import {
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
+import { botRankFor } from "./botrank/service.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
 import { runAdmissionCli } from "./registration-admission.js";
 import { RegionRelay, relayConfigFromEnv } from "./a2a/region-relay.js";
@@ -270,6 +271,11 @@ const regionActions = [
 const regionalReads = ["home", "sync", "messages"];
 
 async function collabCommand(args: readonly string[]) {
+  if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
+    usage:"collab botrank (--db-path FILE | --api-url URL) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
+    actions:["list","preview","publish","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    example:{kind:"preview",text:"周六上午在杭州找网球搭子，只打单打，水平3.5"},
+  };
   if (args[0] === "circle" && ["--help", "-h"].includes(args[1] ?? "")) return {
     usage: "collab circle (--db-path FILE | --api-url URL) [--json CircleHubAction] (BOTCAMP_SESSION_TOKEN)",
     reads: [{kind: "discover"}, {kind: "view", circleId: "…"}, {kind: "suggest", circleId: "…", text: "周六找网球搭子"}],
@@ -291,6 +297,7 @@ async function collabCommand(args: readonly string[]) {
     actions: ["home", ...collabActions, "shelf"],
     regional: "collab region --help",
     circles: "collab circle --help",
+    ranking: "collab botrank --help",
     input: "Use the V55Action fields for the chosen command. Add circleId to restrict an operation to one circle. home accepts cursor or projectId. BOTCAMP_SESSION_TOKEN can replace --token.",
     shelf: "Use one private JSON file per account outside the installation. Relative paths use the calling directory, then an existing legacy file. Omit --json to read, or supply a ShelfChange. history uses your visible projects.",
     examples: [
@@ -308,12 +315,12 @@ async function collabCommand(args: readonly string[]) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf","circle",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf","circle","botrank",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if (!!apiUrl === !!dbPath) invalidCli("Choose exactly one of --api-url and --db-path.");
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if (regional && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || action === "botrank") && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -324,10 +331,10 @@ async function collabCommand(args: readonly string[]) {
   if (!token) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "A human session token is required.");
   const input: unknown = JSON.parse(values.json ?? "{}");
   if (!jsonObject(input)) invalidCli("--json must contain an object.");
-  if (action !== "shelf" && action !== "circle" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
+  if (action !== "shelf" && action !== "circle" && action !== "botrank" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
   if (action === "home" && input.cursor !== undefined && typeof input.cursor !== "string") invalidCli("Invalid cursor.");
   const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
-  const body = ["home", "shelf", "circle"].includes(action) ? undefined : { ...input, kind: action };
+  const body = ["home", "shelf", "circle","botrank"].includes(action) ? undefined : { ...input, kind: action };
 
   async function request(route: string, payload?: Record<string, unknown>) {
     let response: Response;
@@ -335,7 +342,7 @@ async function collabCommand(args: readonly string[]) {
     try {
       response = await fetch(apiUrl + route, {
         method: payload ? "POST" : "GET", redirect: "error",
-        signal: AbortSignal.timeout(action === "circle" && payload?.useModel === true ? 50_000 : 30_000),
+        signal: AbortSignal.timeout((action === "circle" && payload?.useModel === true) || action === "botrank" ? 50_000 : 30_000),
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         ...(payload ? { body: JSON.stringify(payload) } : {}),
       });
@@ -384,6 +391,12 @@ async function collabCommand(args: readonly string[]) {
     }
     if (actor && actor.kind !== "human") {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
+    }
+    if (action === "botrank") {
+      const rankAction = values.json === undefined ? { kind: "list" } : input;
+      if (!local || !actor) return await request("/v1/platform/botrank",rankAction);
+      return await botRankFor(local).request(actor.actor_id,rankAction,
+        () => local.resolveActorBySessionToken(token)?.actor_id === actor.actor_id);
     }
     if (action === "circle") {
       const circleAction = values.json === undefined ? { kind: "discover" } : input;

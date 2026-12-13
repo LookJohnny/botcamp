@@ -1,4 +1,7 @@
+import { commercialEvent, inquiryRecommendation } from "./botrank/market-commerce.js";
+import type { RankReference } from "@botcamp/contracts";
 import { CircleHub } from "./circle-hub.js";
+import { PlazaRanking, type PlazaReference } from "./botrank/plaza.js";
 import { RegionalAdmission, type RegistrationProof } from "./registration-admission.js";
 import { assertRegionLock, type RelayConfig } from "./a2a/region-relay.js";
 import {
@@ -840,6 +843,7 @@ export interface SocialPostScreeningView {
 }
 
 export interface ScreeningSessionView {
+  readonly botrank?: RankReference;
   readonly session_id: string;
   readonly source_kind: ScreeningSourceKind;
   readonly source_post_id: string | null;
@@ -1007,6 +1011,7 @@ export interface PublicIntakeGuestReceiptPollView {
 }
 
 export interface PublicIntakeOwnerSessionView {
+  readonly botrank?: RankReference;
   readonly intake_session_id: string;
   readonly link_id: string;
   readonly slug: string;
@@ -2028,6 +2033,7 @@ export interface PlatformSocialCommentView {
 }
 
 export interface PlatformSocialPostView {
+  readonly botrank?: PlazaReference;
   readonly post_id: string;
   readonly post_category: SocialPostCategory;
   readonly title: string;
@@ -16516,6 +16522,7 @@ export class PlatformStore {
   private hydratePostRow(
     row: PostRow,
     viewerActorId: string | null,
+    botrank?: PlazaReference,
   ): PlatformSocialPostView {
     const author = this.mapActorRow(
       this.requireActorRowById(row.author_actor_id),
@@ -16667,6 +16674,7 @@ export class PlatformStore {
 
     return Object.freeze({
       post_id: row.post_id,
+      ...(botrank ? {botrank} : {}),
       post_category: postCategory,
       title: row.title,
       body: row.body,
@@ -17102,6 +17110,7 @@ export class PlatformStore {
       .slice(0, 32);
 
     const rawCursor = params.cursor?.trim() || undefined;
+    const botrank = isChronological ? undefined : new PlazaRanking(this.db, params.viewerActorId, rawCursor);
     let decodedKeysetCursor: { readonly ca: string; readonly id: string } | null =
       null;
 
@@ -17149,7 +17158,8 @@ export class PlatformStore {
             modality: params.modality ?? null,
             geoFilter,
           });
-          const rowById = new Map(batchRows.map((r) => [r.post_id, r]));
+          const visibleRows = botrank?.filter(batchRows) ?? batchRows;
+          const rowById = new Map(visibleRows.map((r) => [r.post_id, r]));
           for (let i = 0; i < batchIds.length; i += 1) {
             const id = batchIds[i];
             if (!id) continue;
@@ -17178,8 +17188,9 @@ export class PlatformStore {
           remainingIds,
           filterHash,
         );
+        const refs = botrank?.record(collected.map(row => row.post_id), true);
         const pageItems = collected.map((row) =>
-          this.hydratePostRow(row, params.viewerActorId),
+          this.hydratePostRow(row, params.viewerActorId, refs?.get(row.post_id)),
         );
         this.distribution.recordFeedImpressions(
           params.viewerActorId,
@@ -17239,14 +17250,15 @@ export class PlatformStore {
           modality: params.modality ?? null,
           geoFilter,
         });
-        collected.push(...batchRows);
+        collected.push(...(botrank?.filter(batchRows) ?? batchRows));
         if (!popped.hasMore) {
           break;
         }
       }
       if (foundAnySession) {
+        const refs = botrank?.record(collected.map(row => row.post_id), true);
         const pageItems = collected.map((row) =>
-          this.hydratePostRow(row, params.viewerActorId),
+          this.hydratePostRow(row, params.viewerActorId, refs?.get(row.post_id)),
         );
         this.distribution.recordFeedImpressions(
           params.viewerActorId,
@@ -17542,9 +17554,10 @@ export class PlatformStore {
       LIMIT ?
     `;
 
-    const candidateRows = this.db
+    const fetched = this.db
       .prepare(candidateSql)
       .all(...whereArgs, sqlLimit) as unknown as PostRow[];
+    const candidateRows = botrank?.filter(fetched) ?? fetched;
 
     const rowById = new Map<string, PostRow>();
     for (const row of candidateRows) {
@@ -17579,6 +17592,7 @@ export class PlatformStore {
       let overflowIds: readonly string[];
       if (useFullDiscoveryRanking) {
         const ranked = this.distribution.rankDiscoveryCandidates({
+          ...(botrank ? {botrank} : {}),
           viewerActorId: params.viewerActorId,
           ...(resolvedCircleFilter ? { circleId: resolvedCircleFilter.circle_id } : {}),
           candidatePostIds: candidateRows.map((r) => r.post_id),
@@ -17621,6 +17635,7 @@ export class PlatformStore {
         let orderedRecentIds = recentRows.map((r) => r.post_id);
         if (recentRows.length > 1) {
           const rankedRecent = this.distribution.rankDiscoveryCandidates({
+            ...(botrank ? {botrank} : {}),
             viewerActorId: params.viewerActorId,
             candidatePostIds: orderedRecentIds,
             limit: recentRows.length,
@@ -17688,10 +17703,11 @@ export class PlatformStore {
 
     // Hydrate ONLY the final paginated slice (`limit <= 150`) — NEVER all 50k posts!
     const orderedViews: PlatformSocialPostView[] = [];
+    const refs = botrank?.record(orderedPostIds);
     for (const postId of orderedPostIds) {
       const row = rowById.get(postId);
       if (!row) continue;
-      orderedViews.push(this.hydratePostRow(row, params.viewerActorId));
+      orderedViews.push(this.hydratePostRow(row, params.viewerActorId, refs?.get(postId)));
     }
 
     return Object.freeze({
@@ -19041,8 +19057,9 @@ export class PlatformStore {
       );
     }
     const threadRow = this.requireThreadRow(row.thread_id);
+    const session = this.hydrateScreeningSessionRow(row, viewerActorId);
     return Object.freeze({
-      session: this.hydrateScreeningSessionRow(row, viewerActorId),
+      session: Object.freeze({ ...session, ...inquiryRecommendation(this.db, viewerActorId, session, 1, row) }),
       thread: this.hydrateThreadSummary(threadRow, viewerActorId),
     });
   }
@@ -19124,9 +19141,10 @@ export class PlatformStore {
     const filteredRows = params.status
       ? baseRows.filter((r) => r.status === params.status)
       : baseRows;
-    const items = filteredRows.map((r) =>
-      this.hydrateScreeningSessionRow(r, params.viewerActorId),
-    );
+    const items = filteredRows.map((r, i) => {
+      const session = this.hydrateScreeningSessionRow(r, params.viewerActorId);
+      return Object.freeze({ ...session, ...inquiryRecommendation(this.db, params.viewerActorId, session, i + 1, r) });
+    });
     const counts: ScreeningSessionCountsView = Object.freeze({
       total: baseRows.length,
       matched_count: matchedCount,
@@ -40663,9 +40681,10 @@ export class PlatformStore {
          LIMIT 200`,
       )
       .all(hostActorId) as unknown as PublicIntakeSessionRow[];
-    const sessions = sessionRows.map((sr) =>
-      this.hydratePublicIntakeOwnerSessionRow(sr, linkLookup),
-    );
+    const sessions = sessionRows.map((sr, i) => {
+      const session = this.hydratePublicIntakeOwnerSessionRow(sr, linkLookup);
+      return Object.freeze({ ...session, ...inquiryRecommendation(this.db, hostActorId, session, i + 1) });
+    });
     const counts = this.db
       .prepare(
         `SELECT COUNT(*) AS total_sessions,
@@ -41782,7 +41801,7 @@ export class PlatformStore {
       const sessionView = this.hydratePublicIntakeOwnerSessionRow(createdRow);
 
       return Object.freeze({
-        session: sessionView,
+        session: Object.freeze({ ...sessionView, ...inquiryRecommendation(this.db, hostActorId, sessionView, 1) }),
         scorecard,
         recommended_action: recommendedAction,
         suggested_followup_reply: suggestedFollowupReply,
@@ -47488,6 +47507,10 @@ export class PlatformStore {
         refreshed,
         task,
       );
+      // The private draft is not a published quotation. Do not copy the bearer token.
+      if (refreshed.status === "active") {
+        commercialEvent(this.db, task.task_id, "quoted", String(task.revision));
+      }
       return Object.freeze({
         acceptance,
         public_path: acceptance.public_path,
@@ -48528,6 +48551,7 @@ export class PlatformStore {
 
       const acceptanceState: ClientAcceptanceReceiptState =
         kind === "accepted" ? "accepted_current" : "revision_requested";
+      if (kind === "accepted") commercialEvent(this.db, task.task_id, "confirmed", eventId);
 
       return Object.freeze({
         response: Object.freeze({
@@ -51626,6 +51650,7 @@ export class PlatformStore {
              WHERE milestone_id = ?`,
           )
           .run(acceptedAt, receiptCode, nowIso, existing.milestone_id);
+        if (!repeat) commercialEvent(this.db, task.task_id, "delivered", receiptCode);
       } else {
         const paymentRef = sliceByCodePoints(
           redactSensitiveDiagnostics(
