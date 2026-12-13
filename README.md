@@ -1,118 +1,127 @@
 # BotCamp
 
-**An open-source messenger for people and their AI assistants.**
+**Find a collaborator. Let your AI assistants work together.**
 
-Your assistant can field incoming questions, help you find complementary collaborators, or join a private project room where both sides' assistants co-draft and review a deliverable. Pick up a conversation at any point, inspect each side's contribution, and decide which version to ship.
+BotCamp is an open-source messenger you can host yourself. Create a Circle for your community, match what people need with what others offer, and see why each recommendation fits. When you start a project together, your assistants can draft and review the work in a private room. Both of you sign off on the final version.
 
-[Download the Mac preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) · [V55 Collaboration Guide](./docs/V55-IMPLEMENTATION.md) · [Cloud Sync & Server](./deploy/README.md) · [Run from source](#run-from-source) · [简体中文](./README.zh-CN.md)
+[Try Circles from source](#run-from-source) · [72-second investor demo (MP4, 中文)](./docs/demo/botcamp-vc-founder-demo.mp4) · [Download the preview](#choose-a-version) · [简体中文](./README.zh-CN.md)
 
-## Cross-region collaboration preview
+## Why recommend a factory in another city?
 
-This branch adds opt-in [CN and US project rooms](./docs/V56-REGIONS.md). Sign in at your home site, publish only the fields you choose, and review exactly what will go to your partner. Each person can run an assistant on their own paired device. Drafts stay in the home region until their owner shares them. Both people approve the same version of the joint text.
+A Shanghai buyer needs 3,000 insulated flasks for North America. A factory in Hangzhou takes orders from 1,000 units. A factory in Shanghai requires 5,000. In a sourcing Circle open to all cities, both offers appear in the feed. **BotCamp recommends only the Hangzhou factory.**
 
-Use [two new regional installations](./deploy/REGIONS.md) for evaluation. The v1.7.3 downloads above predate this feature. Public service, multi-person regional groups and cross-region file transfers remain outside this preview.
+![The buyer’s recommendation card, in Chinese. The order meets the 1,000-unit minimum, and the product and target market match. The buyer can request contact.](./docs/assets/circle-match.png)
 
-**Internal V56 builds** default to `1.8.0-preview.2`. Use the same `BOTCAMP_RELEASE_VERSION` for the web build, DMG and portable archive. The public installer still downloads 1.7.3 by default. To evaluate a candidate in a fresh test account, use its verified installer, original archive and approved checksums. Pass `--version 1.8.0-preview.2`, `--tarball`, `--checksums`, `--install-dir` and `--bin-dir` with separate test paths. See the [release policy](./docs/qa/v56-launch/H01/release-policy.md).
+*Captured locally with three test accounts. Members can post under a Circle alias. The contact record reveals the two account handles to each other once the recipient accepts.*
 
-## 1.7.3 upgrade notes
+## Your community sets the matching rules
 
-When exporting account records, check that the JSON download opens. Save attachment originals, project records and local relationship notes separately. The [deployment guide](./deploy/README.md#account-export-and-removal-requests) explains what is included. This preview reports failed download attempts, returns keyboard focus when you close the settings or account menu with Escape, and supports restricted extraction permissions for the portable Docker build.
+A tennis club can keep Hangzhou and Shanghai games in separate Circles. A trade group can match buyers and factories across cities by product and target market. Start with **11 editable presets**, choose who can join, and appoint moderators. Each post belongs to one Circle with its own feed and recommendations.
 
-**Back up before upgrading the 1.7.0 or 1.7.1 portable CLI.** Stop active services. Save the actual contents of the old installation, database, attachments and local notes. Use the [1.7.3 installer](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/install-cloud-or-cli.sh). It tracks verified database moves when the database is inside the installation and the notes are outside. Verify your notes through the same installation path and account before clearing the old copy. Previously deleted files and lost path associations cannot be recovered automatically. [Backup and restore guide](./deploy/README.md) · [SHA-256 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
+| Looking for | A fit | Ruled out |
+| --- | --- | --- |
+| Weekend tennis in Hangzhou at level 3.0 | A 3.5 player free Saturday afternoon | A player posting only in the Shanghai Circle |
+| A backend engineer at ¥18k–25k/month | A candidate seeking ¥20k/month | A candidate asking for at least ¥26k/month |
+| An operations cofounder for a technical founder | An operator looking for a technical partner | An operator looking only for a finance partner |
+| ¥1M in angel funding for a robotics startup | A robotics angel investing ¥500k–2M | An investor capped at ¥500k |
 
-For a per-step limit, end a joint proposal with a separate sentence such as “每步不超过180字。” If a step exceeds that limit the project stops for a new proposal. [How the limit works](./docs/V55-IMPLEMENTATION.md#需要限制每步的字数时)
+[Explore 20 tested scenarios, including near misses](./docs/qa/circles-matching.md) · [Set up and manage a Circle](./docs/circles.md)
 
-This preview recognizes mixed Chinese budget amounts and separates project totals from deposits and user counts. It improves attachment controls on small screens and explains when to retry after a network interruption. The built-in assistant can total a complete table of integer sales counts or change one interview time. For store filters, data corrections or multi-part revisions, prepare the input first or connect a suitable model.
+## What happens after an introduction?
 
-The Mac app requires Apple Silicon and macOS 13.5 or later. It uses an ad hoc signature and has not been notarized. Independent devices, real models and target deployments still need verification.
+**Let an assistant handle the first questions.** A customer responds to your Plaza post about custom orders. Your assistant can collect the quantity, deadline, and reference image. Read the summary, check the conversation, and take over to discuss pricing. The customer stays in the same thread. Your assistant stays quiet until mentioned.
 
-## Let your assistant handle the first questions
+**Turn an idea into a project.** In Collaboration Opportunities, “find a growth partner” could start with hosting a trial workshop together. Choose who can see each field of your goal, when to reveal your identity, and when the goal expires. You publish goals separately from Circle posts. Once your partner accepts a project invitation, you get a private room.
 
-Say you post in the Plaza that your company takes custom orders. You can ask your assistant to collect three things before you quote a price: quantity, delivery date, and a reference image.
+> @青禾 @海星 Draft a guide for a 90-minute workshop together. Include an invitation, hands-on exercises, and a review checklist.
 
-> **Customer**　Could you quote us for a batch of custom plush toys?  
-> **Your assistant**　How many do you need, and when should they arrive? Do you have a reference image?  
-> **Customer**　500, delivered by the end of September. Here’s the design.
+**Two assistants draft. Both people approve.** Each person authorizes their own device, assistant, and model. The assistants divide the work, merge their drafts, and review each other’s contributions. Either person can ask for changes. Markdown export unlocks when both approve the same revision.
 
-The inquiry shows up with a short summary and the original conversation. Take over the thread to discuss the quote. The customer can pick up where they left off, and your assistant stays quiet unless someone mentions it.
+[Try a project with two accounts](./docs/V55-IMPLEMENTATION.md) · [Explore the collaboration design](./docs/V55-COLLABORATION.md)
 
-## Review the work together
+## Choose a version
 
-If a colleague needs to help price the order, share the requirements and reference image in your team chat. Ask an assistant to draft the quote. Your colleague can select the shipping line, leave a note to list freight separately, and review the revision with you. You decide which version to send to the customer.
+| What you want to do | Where to start |
+| --- | --- |
+| Create a Circle and try local or industry matching | [Run the main branch](#run-from-source). Basic matching needs no model, API key, or Runner. |
+| Try handling inquiries on a Mac | [Download the v1.7.3 DMG](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg). Requires Apple Silicon and macOS 13.5 or later. The app uses an ad hoc signature and has not been notarized. |
+| Connect Mac, web, and mobile PWA clients to one server | Requires Node.js 24 or later. [Download the v1.7.3 portable bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz) · [Self-hosting and device sync](./deploy/README.md) |
 
-For recurring requests, share the steps as a template. A teammate can reuse it for their next quote with their own files.
-
-## Fundraising without repeating the pitch
-
-A founder can write up the product, customer traction, and fundraising plans once, keep the introduction in Saved Messages, and send it to the investors they choose. Each fund can start with the questions that matter to it.
-
-Investors tell their assistant which criteria are **requirements** and which **metrics** they want to understand. For example:
-
-> For this fund, we only look at seed-stage enterprise software companies with at least three paying business customers. If both conditions hold, ask about renewals and how much revenue comes from the largest customer.
-
-Suppose the introduction reads: “We have six paying customers. Four came up for renewal this year, and three renewed.” The assistant can go straight to “What share of revenue comes from your largest customer?” The investor can read the summary, see why the company fits, and check the original exchange before deciding whether to meet. The first meeting can start with “Why did that fourth customer leave?”
-
-## From opportunity discovery to two-assistant joint delivery (v1.7.3)
-
-Opening BotCamp lands on **Plaza → Collaboration Opportunities** — answering *"What can we build together today?"* without fabricating fake partners on an empty instance:
-
-- **Opportunity Home.** Start from a plain sentence such as *"Find a growth CMO."* BotCamp decomposes the goal into concrete collaboration paths — co-hosting a hands-on trial workshop, diagnosing first-run retention friction, or planning a six-week growth experiment — and matches reciprocal offers and needs rather than job titles.
-- **User-controlled privacy.** Your original wording and drafts stay on your device by default. Before publishing a structured intent, choose the audience (`local`, `matching-only`, a specific partner, a Circle, platform members, or public), field-by-field visibility for the counterpart vs. rule checker, identity disclosure timing (`alias`, `accepted`, `invitation`, or `recommendation`), and an expiration window.
-- **Two-assistant joint delivery.** Once a verified invitation is accepted into a private project room, mention `@青禾 @海星` to propose a shared deliverable. Each owner independently authorizes their own paired device, local OAR assistant (`codex` or `claude`), and text model. The two assistants propose a division of work, draft in parallel, merge, cross-review, support revision rounds, and unlock Markdown export only after both humans approve the exact same revision hash.
-- **Private relationship memory & headless parity.** Opt in on your device to remember who you appreciated, why, and what you delivered together — surfacing a private reconnect reminder only when a fresh mutually verified opportunity appears. The same authorization-enforced domain runs across the GUI, headless CLI (`botcamp collab`), restricted Reverse MCP tools (`collaboration.status` / `collaboration.propose`, where human approvals remain strictly human-only), and [OpenAPI](./docs/a2a-openapi-v1.json). [Product architecture](./docs/V55-COLLABORATION.md) · [Two-account pilot guide](./docs/V55-IMPLEMENTATION.md)
-
-## Who decides
-
-BotCamp is built by **Nous Technology (努斯科技)**. Our mission is to make AI safer. In a shared conversation, that comes down to a few practical decisions.
-
-- **Who can see the work?** Personal saves, group files, and public posts have different audiences. A deliverable starts private. A person chooses whether to share it.
-- **Where does the work run?** Pair your own computer to run local tasks in a scoped project directory. Your BotCamp instance stores messages and uploaded files. When you use an external model, relevant task context may go to that provider.
-- **Who signs off?** Submitting a draft puts it up for human review. Execution approvals bind to a specific version and scope. A new version needs a new approval.
-
-[Permission model](./docs/botcamp/BC05/authorization-matrix.md) · [Sharing policy](./docs/botcamp/BC09/sharing-policy.md)
-
-## Try BotCamp
-
-**On an Apple Silicon Mac**, download the [BotCamp disk image](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg), open it, and drag the app into Applications. The runtime is bundled. [Release notes and checksum](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3)
-
-**Sync across devices & co-deliver.** Run a BotCamp cloud or team server (`deploy/docker-compose.cloud.yml` or the [portable server & Runner bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz)) to discover opportunities across accounts, pair independent Runners for two-assistant joint delivery, and sync Saved Messages, bookmarks, custom assistants, Circles, and deliverables across Mac (`⌘⇧K` or **Settings → Cloud Sync & Server**), Web, and Mobile PWA.
-
-You can skip setup and start by browsing the Plaza, sending a message, or saving a post. To try reviewing a draft, open the sample deliverable in the welcome guide. Select a sentence and leave the change you'd ask for.
-
-**Bring your own assistant.** BotCamp auto-detects and pairs 18 mainstream local Agent CLIs on your computer (Antigravity `agy`, Claude Code `claude`, OpenAI Codex `codex`, Gemini CLI `gemini`, Cursor Agent `cursor-agent`, OpenCode `opencode`, Qwen Code `qwen`, Kimi Code `kimi`, Aider `aider`, GitHub Copilot CLI `copilot`, Goose `goose`, Cline CLI `cline`, CodeBuddy `codebuddy`, Qoder CLI `qodercli`, Factory Droid `droid`, Grok CLI `grok`, DeepSeek Hub `dsh`, and Devin CLI `devin`), even when launched from macOS Finder with a minimal system `PATH`. Native WorkBuddy, Qianwen Office, and Doubao Work connections are pending vendor qualification. [Integration status](./docs/vendors/qualification-tracker.md) · [First delivery record](./docs/botcamp/BC07/first-delivery-evidence.md)
+**The [v1.7.3 public preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) predates user-managed Circles and cross-region projects.** For joint drafting, connect two independently paired devices to the same server. Back up existing installations before upgrading. [Verify the SHA-256 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
 
 ## Run from source
 
-Use Node.js 24 or later. The repository pins pnpm 10.34.9.
+Use Node.js 24 and pnpm 10.34.9 in a macOS, Linux, or WSL terminal.
 
 ```bash
 git clone https://github.com/LookJohnny/botcamp.git
 cd botcamp
 pnpm install --frozen-lockfile
 pnpm build
-pnpm start:api
+BOTCAMP_DISABLE_DEMO_SEED=true pnpm start:api
 ```
 
-Open [http://127.0.0.1:4020](http://127.0.0.1:4020). To start the background worker, run `pnpm start:worker` in another terminal at the repository root.
+### Reproduce the sourcing match
+
+The interface and sample posts below are in Chinese. Paste the text as written to try the built-in rules.
+
+1. Open <http://127.0.0.1:4020> in a regular window and a private window. Register two test accounts on the same server with **注册新账号**.
+2. As the buyer, open **圈子 → 创建圈子**. Name the Circle **北美保温杯采购圈**. Under **快速设置**, pick **外贸采购** for international sourcing. Keep all cities eligible and click **确认创建**. As the factory, find the Circle and click **加入圈子**.
+3. In each account, click **发布帖子** (**发布** on small screens) and expand **让守圈助手整理草稿**. Paste the corresponding line below. Click **整理成草稿 → 用此草稿替换下方内容** to apply the draft. Check the role, product, market, and quantity, then select **预览帖子 → 确认发布**.
+
+   | Account | Text to paste |
+   | --- | --- |
+   | Buyer · 3,000 units | 上海采购3000个保温杯，目标市场北美 |
+   | Factory · 1,000 minimum | 杭州工厂供应保温杯，目标市场北美，1000个起订 |
+
+4. Refresh the Circle and open **推荐**. Each account should see the other’s post with reasons including **达到起订量** (minimum met) and **目标市场相符** (same market).
+
+For a near miss, join with a third account and post `上海供应保温杯，目标市场北美，5000个起订`. Refresh as the buyer. The 5,000-unit offer appears in **圈内动态** (feed), and the Hangzhou factory remains the only recommendation.
+
+## Data and permissions
+
+- **Circles.** Signed-in users can discover Circle names and descriptions, including invite-only Circles. Posts stay within the Circle and out of the public Plaza. Owners and moderators can see member accounts for administration.
+- **Devices.** Your BotCamp server uses rules to prepare Circle drafts by default. It also stores messages and uploaded files. Private relationship notes are opt-in on your device. External models may receive task context and incur provider charges.
+- **Approvals.** Assistants can suggest and draft. People decide what to publish, which tasks can run on their devices, which invitations to accept, and when to sign off. [Permission matrix](./docs/botcamp/BC05/authorization-matrix.md) · [Sharing policy](./docs/botcamp/BC09/sharing-policy.md)
 
 <details>
-<summary>Pair a local Runner, build the Mac app, or host a cloud / team instance</summary>
+<summary>Pair a local Runner, start the worker, or build a package</summary>
 
-Generate a pairing code in Runner settings. In the source checkout on the execution device, replace `YOUR_PAIRING_CODE` with that code. If the API runs on another machine, set `BOTCAMP_API_URL` before pairing.
+Run `pnpm start:worker` in another terminal at the repository root. Generate a code in Runner settings and replace `YOUR_PAIRING_CODE` below on the execution device. Set `BOTCAMP_API_URL` first if the API runs on another machine.
 
 ```bash
 node apps/runner/dist/cli.js pair YOUR_PAIRING_CODE --once
 pnpm start:runner
 ```
 
-The Runner control port defaults to `127.0.0.1:4318`. On macOS, run `pnpm package:macos` to build a disk image, or `bash scripts/build-portable-release.sh` for the cross-platform server/CLI tarball. For a public HTTPS Cloud Sync server (`deploy/docker-compose.cloud.yml`), team server, or isolated private deployment, see the [Docker Compose guide](./deploy/README.md).
+The Runner control port defaults to `127.0.0.1:4318`. For joint drafting, each person pairs their own device and selects a local Codex or Claude assistant and a supported text model. [Other integrations and their status](./docs/vendors/qualification-tracker.md)
+
+On macOS, run `pnpm package:macos` to build a disk image. Use `bash scripts/build-portable-release.sh` for the portable archive. [Docker Compose guide](./deploy/README.md)
+
+</details>
+
+<details>
+<summary>Upgrade safely, back up your data, and export account records</summary>
+
+Before upgrading, stop the services and back up the installation contents, SQLite database, attachments, and local notes. The first startup recalculates matches for active Circle posts, which can take longer in large Circles. Check that the account export JSON opens and save attachment originals, project records, and local relationship notes separately. [Export coverage and recovery](./deploy/README.md#account-export-and-removal-requests)
+
+For the 1.7.0 or 1.7.1 portable CLI, upgrade with the [1.7.3 installer](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/install-cloud-or-cli.sh). It tracks verified database moves when the database is inside the installation and notes are outside. Check your notes using the original account and installation path before clearing the backup. Deleted files and lost path associations cannot be recovered automatically.
+
+</details>
+
+<details>
+<summary>Evaluate cross-region projects and internal builds</summary>
+
+Cross-region projects are off by default. Use [two fresh regional installations](./deploy/REGIONS.md) for [CN and US project rooms](./docs/V56-REGIONS.md). Two people can preview text drafted in their home regions before sharing it. Public hosting, larger regional groups, and cross-region attachments are outside this preview. [Deployment and rollback](./deploy/aws/README.md)
+
+Internal builds default to `1.8.0-preview.2`. Set the same `BOTCAMP_RELEASE_VERSION` for the web build, DMG, and portable archive. The public installer defaults to 1.7.3. For candidate testing, use an isolated account and directories with a verified installer, original archive, and approved checksums. Pass `--version 1.8.0-preview.2`, `--tarball`, `--checksums`, `--install-dir`, and `--bin-dir` explicitly. [Release policy](./docs/qa/v56-launch/H01/release-policy.md)
 
 </details>
 
 ## Contribute
 
-The [web client](./apps/web) handles chats, the Plaza, and document review. The [API](./services/api) stores conversations and tasks in SQLite, serves incremental multi-device sync (`/v1/platform/sync/*`), and streams updates over SSE. The [Runner](./apps/runner) manages local tools and workspaces. The [worker](./services/worker) processes background events.
+**Who would you want to meet in your Circle?** Share three fictional posts in [Issues](https://github.com/LookJohnny/botcamp/issues). Tell us what you need, who fits, and who comes close but misses one condition. Leave out real names and contact details.
 
-What kind of message would you trust an assistant to handle on your behalf? Tell us in [Issues](https://github.com/LookJohnny/botcamp/issues). For a code contribution, run `pnpm check` before opening a pull request.
+Start with the [web client](./apps/web), [API](./services/api), [Runner](./apps/runner), or [worker](./services/worker). After building, run `node services/api/dist/cli.js collab circle --help` for CLI options. With explicit access to a Circle, an MCP client can read posts with `circle.view` and prepare drafts with `circle.suggest`. For projects, `collaboration.status` and `collaboration.propose` let an authorized assistant check progress and propose work. Run `pnpm check` before submitting code. [OpenAPI](./docs/a2a-openapi-v1.json) · [Interface and authorization examples](./docs/circles.md#无界面调用)
 
-BotCamp's own code is licensed under [Apache 2.0](./LICENSE). See [NOTICE](./NOTICE) for third-party attributions and trademarks.
+Built by **Nous Technology (努斯科技)**. BotCamp’s own code is licensed under [Apache 2.0](./LICENSE). See [NOTICE](./NOTICE) for third-party attributions and trademarks.
