@@ -3387,13 +3387,7 @@ export function App() {
     }
   };
 
-  const handleRegisterAccount = async (params: {
-    readonly handle: string;
-    readonly display_name: string;
-    readonly password: string;
-    readonly bio?: string;
-    readonly avatar_emoji?: string;
-  }): Promise<void> => {
+  const handleRegisterAccount = async (params: Parameters<typeof platformApi.register>[0]): Promise<void> => {
     const authOpId = ++authTransitionSeqRef.current;
     try {
       const res = await platformApi.register(params);

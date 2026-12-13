@@ -10521,10 +10521,18 @@ export class CloudSyncService {
     }
   }
 
+  private assertRegionalStorage() {
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='region_home'").get()) {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,403,
+        "区域节点不支持把本区账号复制到上游，请使用逐项授权的跨区项目。");
+    }
+  }
+
   async configureUpstream(
     actorId: string,
     input: ConfigureSyncUpstreamRequest,
   ): Promise<SyncStatusView> {
+    this.assertRegionalStorage();
     const localActor = this.requireActorRow(actorId);
 
     if (
@@ -10766,6 +10774,7 @@ export class CloudSyncService {
   }
 
   async replicateWithUpstream(actorId: string): Promise<SyncReplicateResult> {
+    this.assertRegionalStorage();
     this.requireActorRow(actorId);
     const upstream = this.db
       .prepare("SELECT * FROM platform_sync_upstreams WHERE actor_id = ?")

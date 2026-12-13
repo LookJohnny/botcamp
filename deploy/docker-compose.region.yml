@@ -1,0 +1,81 @@
+# One project on EACH region's own host. Never mount a shared cross-region volume.
+name: botcamp-${BOTCAMP_REGION:?Choose cn or us}
+x-logs: &regional-logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["node", "services/api/dist/cli.js"]
+    restart: unless-stopped
+    logging: *regional-logs
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4020"
+      BOTCAMP_DEPLOYMENT_MODE: saas
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
+      BOTCAMP_REGION: ${BOTCAMP_REGION:?Choose cn or us}
+      BOTCAMP_PEER_URL: ${BOTCAMP_PEER_URL:?Set the other site's HTTPS origin}
+      BOTCAMP_RELAY_SECRET_FILE: /run/secrets/region_key
+    secrets: [region_key]
+    volumes:
+      - local_data:/app/.botcamp-data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4020/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["node", "services/worker/dist/cli.js"]
+    restart: unless-stopped
+    logging: *regional-logs
+    environment:
+      NODE_ENV: production
+      BOTCAMP_DEPLOYMENT_MODE: saas
+      BOTCAMP_DISABLE_DEMO_SEED: "true"
+      BOTCAMP_PLATFORM_DB_PATH: /app/.botcamp-data/platform.sqlite
+    volumes:
+      - local_data:/app/.botcamp-data
+    depends_on:
+      api:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *regional-logs
+    ports:
+      - "${BOTCAMP_HTTP_PORT:-80}:80"
+      - "${BOTCAMP_HTTPS_PORT:-443}:443"
+      - "${BOTCAMP_HTTPS_PORT:-443}:443/udp"
+    environment:
+      BOTCAMP_DOMAIN: ${BOTCAMP_DOMAIN:?Set this site's public hostname}
+      CADDY_EMAIL: ${CADDY_EMAIL:?Set a certificate contact address}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  local_data:
+    name: botcamp-${BOTCAMP_REGION:?Choose cn or us}-platform
+  caddy_data:
+  caddy_config:
+
+secrets:
+  region_key:
+    file: ${BOTCAMP_RELAY_SECRET_FILE:?Set an absolute path outside the source tree}

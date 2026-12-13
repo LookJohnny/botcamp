@@ -50,7 +50,12 @@ function botcampPwaShellPlugin(): Plugin {
         encoding: "utf8",
       });
 
+      const release = process.env["BOTCAMP_RELEASE_VERSION"];
+      if (release && !/^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/.test(release)) {
+        throw new Error("Invalid BOTCAMP_RELEASE_VERSION");
+      }
       const injectedSw = swTemplate
+        .replaceAll("botcamp-app-shell-v1.7.3", "botcamp-app-shell-v" + (release || "1.7.3"))
         .replace(
           '/* __BOTCAMP_SW_BUILD_REV__ */ ""',
           JSON.stringify(buildRev),

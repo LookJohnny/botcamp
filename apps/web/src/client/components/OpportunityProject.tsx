@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, AtSign, Check, Download, Heart, LockKeyhole, Send } from "lucide-react";
 import type { V55Action, V55Artifact, V55Home, V55Project, V55Provider } from "@botcamp/contracts";
-import { ConfirmSheet, Sheet, phases, when, type Act } from "./OpportunityKit.js";
+import { ConfirmSheet, Sheet, phases, requestMarkdownDownload, when, type Act } from "./OpportunityKit.js";
 
 const providers: Record<V55Provider, string> = {
   local: "本机纯文本模型（设备需已配置接口）",
@@ -30,22 +30,6 @@ export function requestLabel(p: V55Project) {
   if (p.phase === "proposal") return p.myGrant ? "等对方授权" : "待我授权";
   if (p.phase === "review") return p.artifact?.mineAccepted ? "等对方验收" : "待我验收";
   return phases[p.phase];
-}
-
-function download(item: V55Artifact) {
-  const url = URL.createObjectURL(new Blob([item.text], { type: "text/markdown;charset=utf-8" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "共同成果-v" + String(item.version) + ".md";
-  // The macOS WebView handles exports through a document-level click listener.
-  link.hidden = true;
-  document.body.appendChild(link);
-  try {
-    link.click();
-  } finally {
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
-  }
 }
 
 function hasFullWidthTable(text: string) {
@@ -87,7 +71,7 @@ function Artifact({ item, previous, project, busy, action }: {
     </div>
     {delivered(project) ? <div className="v55-between v55-actions">
       <p>双方已确认同一版本。本轮授权已结束。</p>
-      <button className="v55-primary" onClick={() => download(item)}><Download /> 下载成果</button>
+      <button className="v55-primary" onClick={() => requestMarkdownDownload("共同成果-v" + String(item.version) + ".md", item.text)}><Download /> 下载成果</button>
     </div> : project.phase === "review" && <div className="v55-row v55-actions">
       {!item.mineAccepted && <button className="v55-primary" disabled={busy || !item.text.trim()} onClick={() => action("approve")}>
         <Check /> 我确认这一版</button>}

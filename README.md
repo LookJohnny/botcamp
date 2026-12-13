@@ -6,6 +6,12 @@ Your assistant can field incoming questions, help you find complementary collabo
 
 [Download the Mac preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) · [V55 Collaboration Guide](./docs/V55-IMPLEMENTATION.md) · [Cloud Sync & Server](./deploy/README.md) · [Run from source](#run-from-source) · [简体中文](./README.zh-CN.md)
 
+## Cross-region collaboration preview
+
+This branch adds opt-in [CN and US project rooms](./docs/V56-REGIONS.md). Sign in at your home site, publish only the fields you choose, and review exactly what will go to your partner. Each person can run an assistant on their own paired device. Drafts stay in the home region until their owner shares them. Both people approve the same version of the joint text.
+
+Use [two new regional installations](./deploy/REGIONS.md) for evaluation. The v1.7.3 downloads above predate this feature. Public service, multi-person regional groups and cross-region file transfers remain outside this preview.
+
 ## 1.7.3 upgrade notes
 
 When exporting account records, check that the JSON download opens. Save attachment originals, project records and local relationship notes separately. The [deployment guide](./deploy/README.md#account-export-and-removal-requests) explains what is included. This preview reports failed download attempts, returns keyboard focus when you close the settings or account menu with Escape, and supports restricted extraction permissions for the portable Docker build.

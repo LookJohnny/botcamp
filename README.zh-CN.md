@@ -6,6 +6,12 @@
 
 [下载 macOS 预览版](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) · [V55 双账号体验指南](./docs/V55-IMPLEMENTATION.md) · [云端同步与部署](./deploy/README.md) · [从源码运行](#从源码运行) · [English](./README.md)
 
+## 中美跨区协作预览
+
+本分支支持[跨区双人项目](./docs/V56-REGIONS.md)。在归属站点登录，按需发布别名和简介，确认接收人及发送内容后再邀请和聊天。双方可分别授权自己的设备起草。私稿保留在本区，本人预览后决定是否共享。双方签收同一版本后可下载共同文稿。
+
+请用[两套全新的区域服务](./deploy/REGIONS.md)验证。上方 1.7.3 下载包尚无跨区功能。本预览暂未开放公网服务、三人及以上跨区群或附件跨境传输。
+
 ## 1.7.3 升级提示
 
 导出账户记录后，请核对 JSON 文件能否打开。附件原件、合作项目和本机关系备注需要[另行保存](./deploy/README.md#account-export-and-removal-requests)。本版会提示发起下载时的错误。用 Esc 关闭设置或账号菜单会回到原按钮。便携包解压权限较严格时，Docker 构建也会为容器内运行用户保留读取程序的权限。

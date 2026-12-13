@@ -74,7 +74,7 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release already exists. Keeping the verified assets and checksums unchanged."
-          elif [[ "$TAG" == "v1.7.1" || "$TAG" == "v1.7.2" || "$TAG" == "v1.7.3" ]]; then
+          elif [[ "$TAG" == "v1.7.1" || "$TAG" == "v1.7.2" || "$TAG" == "v1.7.3" || "$TAG" == v*-preview.* ]]; then
             gh release create "$TAG" "${ASSETS[@]}" --verify-tag --prerelease --latest=false --draft \
               --title "BotCamp ${TAG} · Maintenance preview" --generate-notes
           else

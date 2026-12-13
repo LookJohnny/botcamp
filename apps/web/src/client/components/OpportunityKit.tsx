@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useId, useRef, type ReactNode } from "react";
 import type { V55Mode, V55Term, V55Phase, V55Action, V55Home } from "@botcamp/contracts";
 
 export const modes: Record<V55Mode, string> = {
@@ -24,7 +24,8 @@ export function Sheet({ title, children, close, busy, error }: {
 }) {
   const element = useRef<HTMLDialogElement>(null);
   const heading = useId();
-  useEffect(() => {
+  // Close before React removes the dialog so Escape can restore keyboard focus.
+  useLayoutEffect(() => {
     const dialog = element.current;
     dialog?.showModal();
     return () => dialog?.close();
@@ -53,4 +54,20 @@ export function ConfirmSheet({ title, children, label, busy, error, close, confi
       <button type="button" disabled={busy} onClick={close}>取消</button>
     </footer>
   </Sheet>;
+}
+
+export function requestMarkdownDownload(filename: string, text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  // The macOS WebView handles exports through a document-level click listener.
+  link.hidden = true;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
 }

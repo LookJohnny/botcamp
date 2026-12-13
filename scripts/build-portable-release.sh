@@ -119,6 +119,9 @@ for (const relFile of [
   path.join("deploy", "docker-compose.private.yml"),
   path.join("deploy", "Caddyfile"),
   path.join("deploy", "README.md"),
+  path.join("deploy", "docker-compose.region.yml"),
+  path.join("deploy", "REGIONS.md"),
+  path.join("deploy", "backup-region.sh"),
 ]) {
   const dest = path.join(bundleDir, relFile);
   fs.mkdirSync(path.dirname(dest), { recursive: true });

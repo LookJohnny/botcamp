@@ -380,6 +380,60 @@
           "deliveredAt": { "type": ["string", "null"], "format": "date-time" }
         }
       },
+      "RegionHome": {
+        "type": "object",
+        "required": ["globalId", "region", "peerRegion", "profile", "cards", "projects", "devices", "bots"],
+        "properties": {
+          "globalId": { "type": "string" },
+          "region": { "enum": ["cn", "us"] },
+          "peerRegion": { "enum": ["cn", "us"] },
+          "profile": { "type": ["object", "null"] },
+          "cards": { "type": "array", "maxItems": 50, "items": {
+            "type": "object", "required": ["alias", "summary", "globalId"], "additionalProperties": false,
+            "properties": { "alias": {"type":"string"}, "summary": {"type":"string"}, "globalId": {"type":"string"} }
+          } },
+          "projects": { "type": "array", "items": { "type": "object", "required": ["id", "state", "delivery", "messages", "work", "proposals"] } },
+          "devices": { "type": "array" },
+          "bots": { "type": "array" }
+        }
+      },
+      "RegionAction": {
+        "type": "object",
+        "properties": {
+          "alias": {"type": "string"},
+          "botId": {"type": "string"},
+          "consentTo": {"enum": ["cn", "us"]},
+          "deviceId": {"type": "string"},
+          "goal": {"type": "string"},
+          "hash": {"type": "string"},
+          "peerId": {"type": "string"},
+          "projectId": {"type": "string"},
+          "proposalId": {"type": "string"},
+          "query": {"type": "string"},
+          "requestId": {"type": "string"},
+          "round": {"type": "integer", "minimum": 0},
+          "summary": {"type": "string"},
+          "text": {"type": "string"},
+          "title": {"type": "string"},
+          "kind": {"type": "string"}
+        },
+        "oneOf": [
+          {"properties": {"kind": {"const": "publish"}}, "required": ["kind", "alias", "summary", "consentTo"]},
+          {"properties": {"kind": {"const": "unpublish"}}, "required": ["kind"]},
+          {"properties": {"kind": {"const": "search"}}, "required": ["kind", "query", "consentTo"]},
+          {"properties": {"kind": {"const": "invite"}}, "required": ["kind", "peerId", "title", "requestId", "consentTo"]},
+          {"properties": {"kind": {"const": "join"}}, "required": ["kind", "projectId", "consentTo"]},
+          {"properties": {"kind": {"const": "close"}}, "required": ["kind", "projectId"]},
+          {"properties": {"kind": {"const": "message"}}, "required": ["kind", "projectId", "text", "requestId", "consentTo"]},
+          {"properties": {"kind": {"const": "propose"}}, "required": ["kind", "projectId", "round", "goal", "consentTo"]},
+          {"properties": {"kind": {"const": "grant"}}, "required": ["kind", "projectId", "round", "botId", "deviceId", "consentTo"]},
+          {"properties": {"kind": {"const": "share"}}, "required": ["kind", "projectId", "round", "hash", "consentTo"]},
+          {"properties": {"kind": {"const": "approve"}}, "required": ["kind", "projectId", "round", "hash", "consentTo"]},
+          {"properties": {"kind": {"const": "stop"}}, "required": ["kind", "projectId", "round"]},
+          {"properties": {"kind": {"const": "suggest"}}, "required": ["kind", "projectId", "text"]},
+          {"properties": {"kind": {"const": "dismiss"}}, "required": ["kind", "projectId", "proposalId"]}
+        ]
+      },
       "V55Home": {
         "type": "object",
         "required": ["discovery", "projects", "devices", "bots"],
@@ -2089,6 +2143,51 @@
               }
             }
           }
+        }
+      }
+    },
+    "/v1/regions/info": {
+      "get": {
+        "tags": ["Collaboration"],
+        "operationId": "getRegionInfo",
+        "summary": "Check the account home before registration. Null means regional exchange is disabled.",
+        "security": [],
+        "responses": {
+          "200": { "description": "Local site", "content": { "application/json": { "schema": {
+            "type": "object", "required": ["region"], "properties": { "region": { "enum": ["cn", "us", null] } }
+          } } } }
+        }
+      }
+    },
+    "/v1/platform/region": {
+      "get": {
+        "tags": ["Collaboration"],
+        "operationId": "getRegionHome",
+        "summary": "Read the signed-in owner's regional profile and project inbox.",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Regional home", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegionHome" } } } },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" },
+          "404": { "description": "Regional exchange disabled" }
+        }
+      },
+      "post": {
+        "tags": ["Collaboration"],
+        "operationId": "actOnRegion",
+        "summary": "Confirm an owner action or leave a local suggestion.",
+        "description": "Use consentTo for the selected peer region. Bind each decision to the displayed round and share or approve only the reviewed hash. Reuse requestId only with the same message or invitation.",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegionAction" } } } },
+        "responses": {
+          "200": { "description": "Refreshed home. Only search populates cards.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegionHome" } } } },
+          "400": { "$ref": "#/components/responses/CollaborationInvalid" },
+          "401": { "$ref": "#/components/responses/CollaborationUnauthenticated" },
+          "403": { "$ref": "#/components/responses/CollaborationForbidden" },
+          "404": { "description": "Regional exchange disabled" },
+          "409": { "description": "Stale version, state or reused request ID with different parameters" },
+          "429": { "description": "Review outstanding local suggestions first" },
+          "503": { "description": "Peer unavailable for search" }
         }
       }
     },

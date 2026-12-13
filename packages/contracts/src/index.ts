@@ -42,3 +42,6 @@ export const CONTRACTS_PACKAGE = definePackageBoundary({
 export * from "./v55-discovery.js";
 export * from "./v55.js";
 export * from "./v55-shelf.js";
+
+export * from "./region-work.js";
+export * from "./region.js";

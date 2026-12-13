@@ -1,3 +1,5 @@
+import { assertRegionLock, relayConfigFromEnv, type RelayConfig } from "./a2a/region-relay.js";
+import { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
@@ -1080,6 +1082,7 @@ export interface ApiGatewayRequest {
 }
 
 export interface BotCampApiGatewayOptions {
+  readonly regionConfig?: RelayConfig;
   readonly deploymentMode?: "saas" | "private";
   readonly policy?: PolicyEngine;
   readonly searchEngine?: TwoStageSearchEngine;
@@ -1876,6 +1879,7 @@ export class BotCampApiGateway {
   readonly agentProfiles: AgentProfileRegistry;
   readonly idempotency: IdempotencyCoordinator;
   readonly platformStore: PlatformStore;
+  readonly regions: RegionService | undefined;
   readonly platformEvents: PlatformEventHub;
   readonly campActivityTracker: CampActivityTracker;
   readonly cloudLlmDriver: CloudLlmDriver;
@@ -1950,7 +1954,12 @@ export class BotCampApiGateway {
 
   constructor(options?: BotCampApiGatewayOptions) {
     this.deploymentMode = options?.deploymentMode ?? "saas";
-    this.allowDevImpersonation = options?.allowDevImpersonation ?? true;
+    const regionConfig = options?.regionConfig ?? relayConfigFromEnv();
+    if (regionConfig && (this.deploymentMode !== "saas" || options?.platformStore?.deploymentMode === "private" ||
+        options?.allowDevImpersonation || options?.autoSeedPlatform || options?.devBootstrapDeviceCredential)) {
+      throw new Error("Regional exchange requires isolated SaaS storage without demo identities or shared devices.");
+    }
+    this.allowDevImpersonation = regionConfig ? false : options?.allowDevImpersonation ?? true;
     this.billingWebhookSecret = options?.billingWebhookSecret?.trim() || null;
     this.stagingArtifactTtlMs = Math.max(
       1_000,
@@ -2004,6 +2013,7 @@ export class BotCampApiGateway {
     this.platformStore =
       options?.platformStore ??
       new PlatformStore({
+        ...(regionConfig ? {regionConfig, autoSeed:false} : {}),
         deploymentMode: this.deploymentMode,
         ...(options?.platformDbPath !== undefined
           ? { dbPath: options.platformDbPath }
@@ -2035,6 +2045,8 @@ export class BotCampApiGateway {
           });
         },
       });
+    if (options?.platformStore) assertRegionLock(this.platformStore.getDatabaseHandle(), regionConfig);
+    this.regions = regionConfig ? new RegionService(this.platformStore, regionConfig) : undefined;
     this.platformEvents.configureAccessChecks({
       isBlockedBetween: (actorA, actorB) =>
         this.platformStore.isBlockedEitherDirection(actorA, actorB),
@@ -2193,6 +2205,7 @@ export class BotCampApiGateway {
       // Isolate startup maintenance errors
     }
 
+    this.regions?.start();
     this.scheduleRunnerTimer = setInterval(() => {
       if (this.scheduleTickInFlight) {
         return;
@@ -2603,6 +2616,7 @@ export class BotCampApiGateway {
       }
       this.eventLoopHistogram = null;
     }
+    this.regions?.close();
     this.campActivityTracker.close();
     this.platformEvents.close();
     try {
@@ -3116,6 +3130,7 @@ export class BotCampApiGateway {
         : null;
     return {
       store: this.platformStore,
+      ...(this.regions ? {regions:this.regions} : {}),
       events: this.platformEvents,
       campActivityTracker: this.campActivityTracker,
       orchestrator: this.botOrchestrator,
@@ -4187,6 +4202,13 @@ export class BotCampApiGateway {
     const pathname = parsedUrl.pathname;
 
     try {
+      if (req.method === "GET" && pathname === "/v1/regions/info") {
+        return {status:200,headers:{"cache-control":"no-store"},body:{region:this.regions?.relay.region ?? null}};
+      }
+      if (req.method === "POST" && pathname === "/v1/regions/exchange") {
+        if (!this.regions) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "Regional exchange disabled.");
+        return {status:200,headers:{"cache-control":"no-store"},body:this.regions.exchange(req.body)};
+      }
       if (req.method === "GET" && pathname === "/metrics") {
         const configuredMetricsToken = (
           process.env["BOTCAMP_METRICS_TOKEN"] ?? ""

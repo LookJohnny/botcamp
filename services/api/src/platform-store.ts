@@ -1,3 +1,4 @@
+import { assertRegionLock, type RelayConfig } from "./a2a/region-relay.js";
 import {
   createHash,
   randomBytes,
@@ -2207,6 +2208,7 @@ interface PlatformTaskScopedGrantRow {
 }
 
 export interface PlatformStoreOptions {
+  readonly regionConfig?: RelayConfig;
   readonly dbPath?: string;
   readonly autoSeed?: boolean;
   readonly cleanWorkspaceBootstrap?: boolean;
@@ -5458,6 +5460,12 @@ export class PlatformStore {
     }
 
     this.db = new DatabaseSync(this.dbPath);
+    try {
+      assertRegionLock(this.db, options?.regionConfig);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
     this.db.function(
       "unicode_lower",
       { deterministic: true },

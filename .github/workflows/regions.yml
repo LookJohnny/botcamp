@@ -1,0 +1,189 @@
+name: Verify paired regional gateways on Linux
+
+on:
+  push:
+    branches: [codex/regions-v56]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  regions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build one clean source image for both regions
+        run: |
+          set -euo pipefail
+          docker compose version
+          docker build -t botcamp-regions:ci .
+          docker pull caddy:2-alpine
+
+      - name: Verify both directions over isolated HTTPS before and after restarting
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export FIXTURES="$(mktemp -d "$RUNNER_TEMP/regions.XXXXXXXX")"
+          export BOTCAMP_RELAY_SECRET_FILE="$FIXTURES/pair.key"
+          export BOTCAMP_REGION_BACKUP_ROOT="$FIXTURES/backups"
+          export CADDY_EMAIL=qa@example.invalid
+          export TEST_PASSWORD="$(openssl rand -hex 24)"
+          openssl rand -hex 32 > "$BOTCAMP_RELAY_SECRET_FILE"
+          # Only the container's node user needs to read the synthetic pair key.
+          sudo chown 1000:1000 "$BOTCAMP_RELAY_SECRET_FILE"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=cn.test' \
+            -addext 'subjectAltName=DNS:cn.test,DNS:us.test' \
+            -keyout "$FIXTURES/site.key" -out "$FIXTURES/site.pem" 2>/dev/null
+          chmod 644 "$FIXTURES/site.pem"
+
+          # Keep the real route rules. Use an ephemeral local certificate and
+          # unique upstream aliases so Docker DNS cannot mix the two APIs.
+          awk '
+            /email "/ { print "  auto_https off"; next }
+            /^\{\$BOTCAMP_DOMAIN/ {
+              print "https://{$BOTCAMP_DOMAIN} {"
+              print "  tls /etc/caddy/site.pem /etc/caddy/site.key"
+              next
+            }
+            { gsub(/api:4020/, "{$ORIGIN}:4020"); print }
+          ' deploy/Caddyfile > "$FIXTURES/Caddyfile"
+
+          cat > "$FIXTURES/ci.yml" <<'COMPOSE'
+          services:
+            api:
+              image: botcamp-regions:ci
+              environment:
+                NODE_EXTRA_CA_CERTS: /etc/peer.pem
+              volumes:
+                - ${FIXTURES}/site.pem:/etc/peer.pem:ro
+              networks:
+                default:
+                  aliases: ["origin-${BOTCAMP_REGION}"]
+                pair: {}
+            worker:
+              image: botcamp-regions:ci
+            caddy:
+              ports: !reset []
+              environment:
+                ORIGIN: origin-${BOTCAMP_REGION}
+              volumes:
+                - ${FIXTURES}/Caddyfile:/etc/caddy/Caddyfile:ro
+                - ${FIXTURES}/site.pem:/etc/caddy/site.pem:ro
+                - ${FIXTURES}/site.key:/etc/caddy/site.key:ro
+              networks:
+                default: {}
+                pair:
+                  aliases: ["${BOTCAMP_DOMAIN}"]
+          networks:
+            default:
+              internal: true
+            pair:
+              external: true
+              name: botcamp-ci-pair
+          COMPOSE
+
+          site() {
+            export BOTCAMP_REGION="$1"
+            export BOTCAMP_DOMAIN="$1.test"
+            if [[ "$1" == cn ]]; then
+              export BOTCAMP_PEER_URL=https://us.test
+            else
+              export BOTCAMP_PEER_URL=https://cn.test
+            fi
+          }
+          stack() {
+            docker compose -p "botcamp-$BOTCAMP_REGION" -f deploy/docker-compose.region.yml -f "$FIXTURES/ci.yml" "$@"
+          }
+          cleanup() {
+            for region in cn us; do
+              site "$region"
+              stack down --volumes --timeout 5 || true
+            done
+            docker network rm botcamp-ci-pair || true
+          }
+          docker network create --internal botcamp-ci-pair
+          trap cleanup EXIT
+
+          # Every call authenticates at the user's home. Only the two published
+          # test cards are visible. Never print session or response contents.
+          probe() {
+            stack exec -T -e TEST_PASSWORD api node --input-type=module - "$1" <<'JS'
+          import assert from 'node:assert/strict';
+          const mode = process.argv[2];
+          const region = process.env.BOTCAMP_REGION;
+          const peer = region === 'cn' ? 'us' : 'cn';
+          const handle = 'tester' + region;
+          const origin = 'https://' + region + '.test';
+          let session;
+          async function request(path, body) {
+            const headers = { 'content-type': 'application/json' };
+            if (session) headers.authorization = 'Bearer ' + session;
+            const res = await fetch(origin + path, {
+              method: body ? 'POST' : 'GET', headers, redirect: 'error',
+              body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+            });
+            assert.ok(res.ok, path + ' HTTP ' + res.status);
+            return res.json();
+          }
+          for (let i = 0; ; i++) {
+            try { await request('/readyz'); break; }
+            catch (error) {
+              if (i >= 15) throw error;
+              await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+          }
+          assert.equal((await request('/v1/regions/info')).region, region);
+          const auth = mode === 'publish' ? 'register' : 'login';
+          const user = await request('/v1/platform/auth/' + auth, {
+            handle, display_name: handle, password: process.env.TEST_PASSWORD, home_region: region,
+          });
+          assert.equal(user.homeRegion, region);
+          assert.ok(user.globalId.startsWith(region + ':'));
+          assert.ok(user.session_token);
+          session = user.session_token;
+          const result = await request('/v1/platform/region', mode === 'publish'
+            ? { kind: 'publish', consentTo: peer, alias: handle, summary: 'synthetic' }
+            : { kind: 'search', consentTo: peer, query: 'tester' + peer });
+          assert.equal(result.globalId, user.globalId);
+          assert.equal(result.region, region);
+          assert.equal(result.peerRegion, peer);
+          assert.equal(result.profile.alias, handle);
+          if (mode === 'search') {
+            assert.equal(result.cards.length, 1);
+            const [card] = result.cards;
+            assert.ok(card.globalId.startsWith(peer + ':'));
+            assert.deepEqual(Object.keys(card).sort(), ['alias', 'globalId', 'summary']);
+            assert.equal(card.alias, 'tester' + peer);
+            assert.equal(card.summary, 'synthetic');
+          }
+          console.log(region, mode, 'passed');
+          JS
+          }
+
+          for pass in 1 2; do
+            for region in cn us; do
+              site "$region"
+              docker compose -f deploy/docker-compose.region.yml config --quiet
+              stack config --quiet
+              if [[ "$pass" == 2 ]]; then
+                stack stop --timeout 10
+              fi
+              stack up --no-build --pull never --detach --wait --wait-timeout 90
+              stack ps --status running --services | grep -x worker
+              if [[ "$pass" == 1 ]]; then probe publish; fi
+            done
+            for region in cn us; do
+              site "$region"
+              probe search
+              if [[ "$pass" == 2 ]]; then
+                bash deploy/backup-region.sh
+                test -s "$BOTCAMP_REGION_BACKUP_ROOT/$region/"*/botcamp.sqlite
+              fi
+            done
+          done

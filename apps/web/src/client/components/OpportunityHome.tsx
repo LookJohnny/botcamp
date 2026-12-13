@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronRight, Compass, LockKeyhole, MessagesSquare, Plus, RefreshCw, Users } from "lucide-react";
+import { ArrowRight, ChevronRight, Compass, Globe2, LockKeyhole, MessagesSquare, Plus, RefreshCw, Users } from "lucide-react";
 import type { V55Action, V55Home, V55Intent, V55Opportunity } from "@botcamp/contracts";
 import { v55Api } from "../api.js";
 import type { ActorView, CircleSummaryView } from "../types.js";
@@ -8,6 +8,8 @@ import { audiences, draftGoal, IntentEditor, publishedGoalId } from "./Opportuni
 import { GoalStarter, InviteEditor, OpportunityFeed } from "./OpportunityFeed.js";
 import { NoteEditor, People } from "./OpportunityPeople.js";
 import { needsMe, ProjectRoom, requestLabel } from "./OpportunityProject.js";
+import { useRegionInfo } from "./region-connection.js";
+import { RegionWorkspace } from "./RegionWorkspace.js";
 import { accessShelf, emptyShelf, findReminder, shelfScope, type LocalGoal, type ShelfChange } from "./opportunity-memory.js";
 import "../styles/v55-opportunities.css";
 
@@ -22,7 +24,7 @@ export interface OpportunityHomeProps {
   initialProjectId?: string | null;
 }
 
-type View = "home" | "work" | "people" | "goals";
+type View = "home" | "work" | "people" | "goals" | "region";
 type Popup =
   | { kind: "edit"; goal: LocalGoal; prior?: V55Intent }
   | { kind: "remove"; id: string }
@@ -46,6 +48,8 @@ export function OpportunityHome(props: OpportunityHomeProps) {
 function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, joinedCircles = [], onNotifyToast, initialProjectId }:
   OpportunityHomeProps & { scope: string; name: string }) {
   const [view, setView] = useState<View>(initialProjectId ? "work" : "home");
+  const { region } = useRegionInfo(true);
+  const [regionRefresh, setRegionRefresh] = useState(0);
   const [popup, setPopup] = useState<Popup | null>(null);
   const [idea, setIdea] = useState("");
   const [selected, setSelected] = useState("");
@@ -179,22 +183,30 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
   const errorText = error || connectionError || diskError;
   return <main className="bc-stage v55-home" data-testid="opportunity-home">
     <header className="v55-toolbar">
-      <nav aria-label="合作广场">
+      <nav aria-label="合作广场" className={region ? "bc-region-tabs" : undefined}>
         {tabs.map(({ id, label, icon: Icon }) => <button key={id}
           aria-current={view === id || (view === "goals" && id === "home") ? "page" : undefined}
           onClick={() => navigate(id)}><Icon /> {label}{id === "work" && pendingProjects.length > 0 &&
             <span className="v55-count">{pendingProjects.length}</span>}</button>)}
+        {region && <button aria-current={view === "region" ? "page" : undefined}
+          onClick={() => navigate("region")}><Globe2 /> 跨区协作</button>}
       </nav>
       <div className="v55-row">
         {onOpenAccountSwitch && <button onClick={onOpenAccountSwitch}>登录其他账号</button>}
-        <button aria-label="刷新合作机会" title="刷新" className="v55-icon" disabled={loading || busy}
-          onClick={() => void refresh(true)}><RefreshCw /></button>
+        <button aria-label={view === "region" ? "刷新跨区协作" : "刷新合作机会"} title="刷新" className="v55-icon"
+          disabled={view !== "region" && (loading || busy)} onClick={() => {
+            if (view === "region") setRegionRefresh(n => n + 1);
+            else void refresh(true);
+          }}><RefreshCw /></button>
         <button onClick={onOpenPlaza}>广场动态 <ArrowRight /></button>
       </div>
     </header>
     <div className="v55-scroll" ref={scroller}>
       <div className="v55-content">
-        {errorText && <p className="v55-alert" role="alert">{errorText}</p>}
+        {view !== "region" && errorText && <p className="v55-alert" role="alert">{errorText}</p>}
+        {region && <RegionWorkspace key={region} region={region} active={view === "region"}
+          refresh={regionRefresh} setup={onOpenSetup} top={top} />}
+        {view === "region" && !region && <p className="v55-empty">当前服务器未启用跨区协作。</p>}
         {view === "people" && <People shelf={shelf} write={loadPrivate} error={diskError}
           edit={(person) => note(person.alias, person.peerKey)} openProject={openProject} />}
         {view === "home" && <>

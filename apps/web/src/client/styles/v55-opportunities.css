@@ -181,3 +181,15 @@
   .v55-steps { gap: 3px; }
   .v55-pending span { display: none; }
 }
+.bc-region-directory { align-items: start; margin-top: 18px; }
+.bc-region-directory .v55-panel { margin: 0; }
+@container opportunities (max-width: 670px) {
+  .v55-toolbar nav.bc-region-tabs { grid-template-columns: 1fr 1.25fr 1fr 1fr; }
+  .v55-toolbar nav.bc-region-tabs button { padding-inline: 2px; }
+}
+@container opportunities (max-width: 500px) {
+  .v55-toolbar nav.bc-region-tabs svg { display: none; }
+}
+@container opportunities (max-width: 342px) {
+  .v55-toolbar nav.bc-region-tabs { grid-template-columns: 1fr 1fr; }
+}

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { platformApi } from "../api.js";
+import { regionLabel, useRegionInfo } from "./region-connection.js";
 import { attachModalFocusTrap } from "../ux-state.js";
 import {
   resolveOarRuntimeCatalogEntry,
@@ -56,13 +57,7 @@ export interface ModalsProps {
   readonly profiles: readonly ProfileListItem[];
   readonly threads: readonly ThreadSummary[];
   readonly onClose: () => void;
-  readonly onRegister: (params: {
-    readonly handle: string;
-    readonly display_name: string;
-    readonly password: string;
-    readonly bio?: string;
-    readonly avatar_emoji?: string;
-  }) => Promise<void>;
+  readonly onRegister: (params: Parameters<typeof platformApi.register>[0]) => Promise<void>;
   readonly onPasswordLogin: (handle: string, password: string) => Promise<void>;
   readonly onStartDirectChat: (handle: string) => Promise<void>;
   readonly onCreateGroup: (params: {
@@ -128,6 +123,7 @@ export function Modals({
   onLogoutAllDevices,
 }: ModalsProps) {
   // Register & direct login state
+  const { region, unavailable } = useRegionInfo(modal.kind === "register");
   const [authMode, setAuthMode] = useState<"register" | "login">("register");
   const [regHandle, setRegHandle] = useState("");
   const [regName, setRegName] = useState("");
@@ -326,6 +322,14 @@ export function Modals({
             </button>
           </div>
 
+          {region && <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }} data-testid="region-notice">
+            <strong>{regionLabel[region]} · </strong>
+            {authMode === "register" ? "注册后此账号固定归属本区。跨区展示名片与发送内容需另行确认。"
+              : "请在注册所在区登录。相同用户名在不同区可以属于不同的人。"}
+          </div>}
+          {unavailable && authMode === "register" &&
+            <small role="alert">未能读取数据归属区，请核对服务地址后再注册。</small>}
+
           {authMode === "login" ? (
             <>
               <div>
@@ -513,6 +517,7 @@ export function Modals({
                     setRegPasswordError(null);
                     setSubmitting(true);
                     void onRegister({
+                      ...(region ? { home_region: region } : {}),
                       handle: regHandle.trim(),
                       display_name: regName.trim(),
                       password: regPassword,

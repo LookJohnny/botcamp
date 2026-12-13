@@ -1,4 +1,4 @@
-import type { V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
+import type { RegionAction, RegionHome, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
   A2AAgentCard,
   A2ACallerChargeAuthView,
@@ -390,6 +390,18 @@ async function apiRequest<T>(
   return parsed as T;
 }
 
+export const regionApi = {
+  info(): Promise<{ region: RegionHome["region"] | null }> {
+    return apiRequest("/v1/regions/info", { skipAuth: true });
+  },
+  home(): Promise<RegionHome> {
+    return apiRequest("/v1/platform/region");
+  },
+  act(action: RegionAction): Promise<RegionHome> {
+    return apiRequest("/v1/platform/region", { method: "POST", body: action });
+  },
+};
+
 export const v55Api = {
   links(): Promise<V55RoomLink[]> {
     return apiRequest("/v1/platform/collaboration?view=links");
@@ -425,6 +437,7 @@ export const platformApi = {
   },
 
   register(params: {
+    readonly home_region?: RegionHome["region"];
     readonly handle: string;
     readonly display_name: string;
     readonly password: string;

@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]]
           mkdir "$RUNNER_TEMP/portable"
           cd "$RUNNER_TEMP/portable"
           archive="BotCamp-$version-portable.tar.gz"

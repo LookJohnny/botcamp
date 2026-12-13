@@ -1,3 +1,4 @@
+import type { RegionCode } from "./region.js";
 /**
  * Frozen V54 A2A (Agent-to-Agent) Five-Pillar Contracts:
  * 1. Bilateral Delegate-to-Gatekeeper Autonomous Negotiation & Asymmetric Reserve Firewall
@@ -337,13 +338,22 @@ export type ReverseMcpToolName =
   | "task.escalate"
   | "artifact.submit_version"
   | "collaboration.status"
-  | "collaboration.propose";
+  | "collaboration.propose"
+  | "region.status"
+  | "region.suggest"
+  | "region.search";
 
 /** Explicit local delegation. A V54 task grant never implies access to a project. */
 export interface CollaborationMcpScope {
   readonly projectIds: readonly string[];
   readonly readOpportunities?: boolean;
   readonly allowPropose?: boolean;
+  /** Only the trusted host can preselect the literal search and destination. */
+  readonly regional?: {
+    readonly projectIds: readonly string[];
+    readonly allowSuggest?: boolean;
+    readonly search?: {readonly query: string; readonly consentTo: RegionCode};
+  };
 }
 
 /** An allow-list projection keeps messages, drafts, contact details and device grants private. */

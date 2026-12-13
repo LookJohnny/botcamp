@@ -1,5 +1,7 @@
 # BotCamp Deployment Guide
 
+For a paired CN and US installation, follow the [regional deployment and recovery guide](./REGIONS.md). The three standalone stacks below leave regional exchange off.
+
 Run the commands from the repository root or a **freshly extracted 1.7.3 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
 
 - **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage).

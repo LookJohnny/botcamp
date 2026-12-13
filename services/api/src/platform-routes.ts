@@ -1,3 +1,4 @@
+import type { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -207,6 +208,7 @@ export interface BotSelfTestResult {
 }
 
 export interface PlatformRouteContext {
+  readonly regions?: RegionService;
   readonly store: PlatformStore;
   readonly events: PlatformEventHub;
   readonly campActivityTracker?: CampActivityTracker;
@@ -1985,6 +1987,9 @@ export async function handlePlatformRoute(
   if (method === "POST" && pathname === "/v1/platform/auth/register") {
     assertJsonContentTypeForAuth(headers, req.rawBody);
     const payload = asObject(req.body);
+    if (payload.home_region !== undefined && payload.home_region !== ctx.regions?.relay.region) {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "账号归属区与当前站点不一致。");
+    }
     const handle = asOptionalString(payload["handle"]) ?? "";
     const displayName = asOptionalString(payload["display_name"]) ?? "";
     const password = parseOptionalPasswordStrict(payload);
@@ -2033,7 +2038,7 @@ export async function handlePlatformRoute(
             }),
           }
         : {}),
-      body: result,
+      body: ctx.regions ? {...result, ...ctx.regions.identity(result.actor.actor_id)} : result,
     };
   }
 
@@ -2067,7 +2072,7 @@ export async function handlePlatformRoute(
               }),
             }
           : {}),
-        body: result,
+        body: ctx.regions ? {...result, ...ctx.regions.identity(result.actor.actor_id)} : result,
       };
     } catch (err) {
       if (err instanceof BotCampApiError && err.httpStatus === 401) {
@@ -2830,6 +2835,21 @@ export async function handlePlatformRoute(
     method,
   });
 
+  if (pathname === "/v1/platform/region" && (method === "GET" || method === "POST")) {
+    if (!ctx.regions) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND,404,"未启用跨区协作。");
+    if (me.kind !== "human" || searchParams.has("token")) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录的客户端。");
+    }
+    if (method === "POST") assertJsonContentTypeForAuth(headers,req.rawBody);
+    const result = await ctx.regions.request(me.actor_id, method === "GET" ? undefined : asObject(req.body));
+    // A search may have awaited the other region while this session was revoked.
+    const current = resolvePlatformActor({ctx, headers, bearerToken, searchParams, method});
+    if (current.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
+    }
+    return {status:200,headers:{"cache-control":"private, no-store"},body:result};
+  }
+
   if (pathname === "/v1/platform/collaboration" && (method === "GET" || method === "POST")) {
     if (me.kind !== "human") {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
@@ -2945,7 +2965,7 @@ export async function handlePlatformRoute(
   if (method === "GET" && pathname === "/v1/platform/auth/me") {
     return {
       status: 200,
-      body: Object.freeze({ actor: ctx.store.getMe(me.actor_id) }),
+      body: Object.freeze({ actor: ctx.store.getMe(me.actor_id), ...(ctx.regions ? ctx.regions.identity(me.actor_id) : {}) }),
     };
   }
 

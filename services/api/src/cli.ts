@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import {
   API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope,
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
-  type V55Action, type V55Home,
+  type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
 import { collaborationFor } from "./a2a/v55-projects.js";
 import { recoverDesktopMemoryPulse } from "./desktop-memory-recovery.js";
@@ -255,10 +255,24 @@ function localShelf(file: string, server: string, actorId: string, change?: Shel
   return next;
 }
 
+const regionActions = [
+  "publish","unpublish","search","invite","join","close","message","propose","grant",
+  "share","approve","stop","suggest","dismiss",
+] satisfies RegionAction["kind"][];
+
 async function collabCommand(args: readonly string[]) {
+  const regional = args[0] === "region";
+  if (regional) args = args.slice(1);
+  if (regional && (!args.length || args[0] === "--help" || args[0] === "-h")) return {
+    usage: "collab region <action> --api-url URL [--json JSON] (BOTCAMP_SESSION_TOKEN)",
+    actions: ["home", ...regionActions],
+    input: "Use RegionAction fields. Confirm the actual peer region with consentTo for disclosure. For invite/message reuse requestId only for the same content.",
+    decisions: "Only a human can authorize a transfer, grant a Runner or accept a revision. suggest stays local.",
+  };
   if (args[0] === "--help" || args[0] === "-h") return {
     usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL>) --token <human session> [--json <object>]",
     actions: ["home", ...collabActions, "shelf"],
+    regional: "collab region --help",
     input: "Use the V55Action fields for the chosen command. home accepts cursor or projectId. BOTCAMP_SESSION_TOKEN can replace --token.",
     shelf: "Use one private JSON file per account outside the installation. Relative paths use the calling directory, then an existing legacy file. Omit --json to read, or supply a ShelfChange. history uses your visible projects.",
     examples: [
@@ -276,10 +290,14 @@ async function collabCommand(args: readonly string[]) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !["home", "shelf", ...collabActions].includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? ["home",...regionActions] : ["home","shelf",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if (!!apiUrl === !!dbPath) invalidCli("Choose exactly one of --api-url and --db-path.");
+  if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
+    if (regional && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+      invalidCli("Regional commands require HTTPS outside loopback.");
+    }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
       invalidCli("Expected an HTTP(S) API base URL without credentials, query or fragment.");
     }
@@ -305,12 +323,22 @@ async function collabCommand(args: readonly string[]) {
       result = await response.json();
     } catch {
       throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
-        payload ? "Check collab home before repeating this action." : "Unable to read the collaboration API.", !payload);
+        payload ? (regional ? "Check collab region home before retrying." : "Check collab home before repeating this action.") : "Unable to read the collaboration API.", !payload);
     }
     if (!response.ok) {
       const error = (result as Partial<ApiErrorEnvelope>)?.error;
       throw new BotCampApiError(error?.code ?? API_ERROR_CODES.VALIDATION_FAILED, response.status,
         error?.message ?? "Collaboration request failed.", error?.retryable);
+    }
+    return result;
+  }
+
+  if (regional) {
+    const result = await request("/v1/platform/region", body) as RegionHome;
+    if (action === "home" && input.projectId !== undefined) {
+      const project = result.projects.find(p => p.id === input.projectId);
+      if (!project) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "Project unavailable.");
+      return project;
     }
     return result;
   }
