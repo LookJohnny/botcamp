@@ -410,10 +410,12 @@ describe("V55 — mounted client state", () => {
     await act(async () => root.render(element));
     return container;
   }
-  async function openApp(offline = false, regionAvailable = true) {
+  async function openApp(offline = false, regionAvailable: boolean | (() => Promise<Response>) = true) {
     vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
       // The non-regional gateway resolves admission separately from workspace reads.
-      if (path === "/v1/regions/info" && regionAvailable) return Response.json({ region: null });
+      if (path === "/v1/regions/info" && regionAvailable) {
+        return typeof regionAvailable === "function" ? regionAvailable() : Response.json({ region: null });
+      }
       if (offline && path === "/v1/platform/ai/providers") return Response.json({ items: [] });
       if (path === "/v1/platform/im/threads" && init?.method === "POST") {
         return Response.json({ thread: { thread_id: "new-task" } });
@@ -455,6 +457,62 @@ describe("V55 — mounted client state", () => {
     await fill("password", "test-pass");
     await view.click(mode + "-submit-btn");
   }
+  it("waits for admission during refresh and discards a late reply after reconnect", async () => {
+    const late = Promise.withResolvers<Response>();
+    let loads = 0;
+    const view = await openApp(false, async () => {
+      if (++loads === 2) return late.promise;
+      return Response.json({ region: "cn", admission: loads === 1 ? "open" : "closed" });
+    });
+    await authenticate(view, "register");
+    expect(view.find("button", "register-submit-btn").attributes).toHaveProperty("disabled");
+    expect(platformApi.register).not.toHaveBeenCalled();
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(view.find("button", "刷新注册状态")).toBeDefined();
+    await act(async () => late.resolve(Response.json({region: "cn", admission: "open"})));
+    expect(view.find("button", "register-submit-btn").attributes).toHaveProperty("disabled");
+    expect(view.find("button", "刷新注册状态")).toBeDefined();
+  });
+  it.each([{}, {region: "cn"}, {region: "us", admission: "unknown"}, {region:"other", admission:"open"}])(
+    "blocks incomplete site information and permits an explicit retry for %j", async payload => {
+      let info: object = payload;
+      const view = await openApp(false, async () => Response.json(info));
+      await authenticate(view, "register");
+      expect(platformApi.register).not.toHaveBeenCalled();
+      expect(view.find("button", "register-submit-btn").attributes).toHaveProperty("disabled");
+      info = {region: "cn", admission: "invite"};
+      await view.click("重新核对");
+      expect(view.find("input", "register-invite-input")).toBeDefined();
+      expect(view.find("button", "register-submit-btn").attributes).toHaveProperty("disabled");
+      info = {region: "cn", admission: "open"};
+      await view.click("注册新账号");
+      expect(view.find("button", "register-submit-btn").attributes).not.toHaveProperty("disabled");
+    },
+  );
+  it.each(["login","register"] as const)("clears unfinished %s fields when the active actor changes", async draft => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    await view.click("登录其他账号");
+    await view.click(draft === "login" ? "已有账号登录" : "注册新账号");
+    const fields = draft === "register" ? ["handle","name","password"] : ["handle","password"];
+    for (const field of fields) {
+      const input = view.find("input", draft + "-" + field + "-input");
+      input.value = "previous-draft";
+      await view.emit("input", input);
+    }
+    const actor = { ...me, actor_id: "user-b", handle: "other_user" };
+    const next = draft === "login" ? "register" : "login";
+    vi.mocked(platformApi[next]).mockResolvedValue({ session_token: "other", actor });
+    vi.mocked(platformApi.getMe).mockResolvedValue({ actor });
+    if (next === "login") await view.click("已有账号登录");
+    await authenticate(view, next, actor.handle);
+    expect(platformApi[next]).toHaveBeenCalledWith(expect.objectContaining({handle: actor.handle}));
+    await view.click("登录其他账号");
+    await view.click(draft === "login" ? "已有账号登录" : "注册新账号");
+    for (const field of fields) {
+      expect(view.find("input", draft + "-" + field + "-input").value).toBe("");
+    }
+  });
   it("blocks registration on a failed region lookup but still allows existing users to sign in", async () => {
     const view = await openApp(false, false);
     await authenticate(view, "register");

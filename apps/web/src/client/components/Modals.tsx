@@ -123,10 +123,11 @@ export function Modals({
   onLogoutAllDevices,
 }: ModalsProps) {
   // Register & direct login state
-  const { region, unavailable, admission, refresh: refreshAdmission } = useRegionInfo(modal.kind === "register");
+  const { region, status: admissionStatus, admission, refresh: refreshAdmission } = useRegionInfo(modal.kind === "register");
   const [regInvite, setRegInvite] = useState("");
-  const inviteOnly = region !== null && admission === "invite";
+  const inviteOnly = admissionStatus === "ready" && region !== null && admission === "invite";
   const paused = region !== null && admission === "closed";
+  const registrationBlocked = admissionStatus !== "ready" || paused || (inviteOnly && !regInvite);
   useEffect(() => { setRegInvite(""); }, [modal.kind, region, admission]);
   const [authMode, setAuthMode] = useState<"register" | "login">("register");
   const [regHandle, setRegHandle] = useState("");
@@ -328,19 +329,25 @@ export function Modals({
             </button>
           </div>
 
-          {region && <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }} data-testid="region-notice">
+          {admissionStatus === "ready" && region && <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }} data-testid="region-notice">
             <strong>{regionLabel[region]} · </strong>
             {authMode === "register" ? "注册后此账号固定归属本区。跨区展示名片与发送内容需另行确认。"
               : "请在注册所在区登录。相同用户名在不同区可以属于不同的人。"}
           </div>}
-          {paused && authMode === "register" && (
+          {admissionStatus === "loading" && authMode === "register" &&
+            <small role="status">正在核对站点和注册方式…</small>}
+          {admissionStatus === "ready" && paused && authMode === "register" && (
             <div role="status">
               本站已暂停注册，已有账号仍可登录。
               <button className="bc-btn" type="button" onClick={refreshAdmission}>刷新注册状态</button>
             </div>
           )}
-          {unavailable && authMode === "register" &&
-            <small role="alert">未能读取数据归属区，请核对服务地址后再注册。</small>}
+          {admissionStatus === "unavailable" && authMode === "register" && (
+            <div role="alert">
+              暂时无法确认账号归属区或注册方式，请核对服务地址后重试。已有账号仍可登录。
+              <button className="bc-btn" type="button" onClick={refreshAdmission}>重新核对</button>
+            </div>
+          )}
 
           {authMode === "login" ? (
             <>
@@ -531,8 +538,7 @@ export function Modals({
                   type="button"
                   className="bc-btn primary"
                   data-testid="register-submit-btn"
-                  disabled={submitting || paused || unavailable || (inviteOnly && !regInvite)
-                    || !regHandle.trim() || !regName.trim()}
+                  disabled={submitting || registrationBlocked || !regHandle.trim() || !regName.trim()}
                   onClick={() => {
                     if (regPassword.length < 6 || regPassword.length > 256) {
                       setRegPasswordError("请输入 6–256 位登录密码。");

@@ -59,6 +59,22 @@ def smoke(root):
             page.get_by_test_id("register-password-input").fill(password)
             expect(invite).to_be_visible()
             expect(submit).to_be_disabled()
+            # Deliver an incomplete response after a deliberate pause. Do not
+            # let a transient absence of policy masquerade as a free signup.
+            invite.fill("synthetic")
+            expect(submit).to_be_enabled()
+            pending = []
+            page.route("**/v1/regions/info", lambda route: pending.append(route), times=1)
+            with page.expect_request("**/v1/regions/info"):
+                page.get_by_role("button", name="注册新账号").click()
+            expect(page.get_by_text("正在核对站点和注册方式…")).to_be_visible()
+            expect(submit).to_be_disabled()
+            pending[0].fulfill(json={"region": "cn"})
+            retry = page.get_by_role("button", name="重新核对")
+            expect(retry).to_be_visible()
+            expect(submit).to_be_disabled()
+            retry.click()
+            expect(invite).to_be_visible()
             invite.fill("invalid")
             with page.expect_response("**/auth/register") as denied:
                 submit.click()
@@ -77,6 +93,10 @@ def smoke(root):
             page = fresh()
             expect(page.get_by_text("本站已暂停注册", exact=False)).to_be_visible()
             expect(page.get_by_test_id("register-submit-btn")).to_be_disabled()
+            page.get_by_test_id("register-handle-input").fill("unused_draft")
+            page.get_by_test_id("register-name-input").fill("未提交")
+            page.get_by_test_id("register-password-input").fill(secrets.token_hex(12))
+            page.locator("#bc-register-bio-input").fill("旧草稿")
             page.get_by_role("button", name="已有账号登录").click()
             page.get_by_test_id("login-handle-input").fill("join_test")
             page.get_by_test_id("login-password-input").fill(password)
@@ -85,8 +105,16 @@ def smoke(root):
             if login.value.status != 200:
                 raise AssertionError("Existing user was unable to log in")
             expect(page.get_by_test_id("register-modal")).not_to_be_visible()
+            page.set_viewport_size({"width": 1320, "height": 900})
+            if page.get_by_test_id("first-run-onboarding-modal").is_visible():
+                page.get_by_role("button", name="跳过", exact=True).click()
+            page.get_by_test_id("account-switcher-btn").click()
+            page.get_by_test_id("open-register-modal").click()
+            for field in ("handle", "name", "password", "bio"):
+                if page.locator(f"#bc-register-{field}-input").evaluate("el => el.value.length > 0"):
+                    raise AssertionError("A previous actor's draft survived login")
             browser.close()
-            print("PASS Chromium 390x790: missing, invalid and valid invitation, pause, existing login")
+            print("PASS Chromium 390x790 + 1320x900: policy retry, invitations, pause, login, draft reset")
     finally:
         proc.terminate()
         try:

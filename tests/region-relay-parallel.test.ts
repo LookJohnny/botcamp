@@ -243,3 +243,32 @@ it("defers deliveries and in-flight acknowledgements during backup and resumes w
   expect(apply).toHaveBeenCalledTimes(1);
   expect(destination.prepare("SELECT count(*) AS n FROM region_inbox").get()?.n).toBe(1);
 });
+
+it("gives parallel relays a bounded batch per configured slot without breaking a hot project's order", async () => {
+  // Four slots share work across lanes. A single 64-event budget cannot keep
+  // up with a 200-client two-region workload even at zero network latency.
+  const sender = new RegionRelay(db(), cn, vi.fn());
+  const received: number[] = [];
+  const peer = new RegionRelay(db(), us, value => {
+    received.push((value as {index:number}).index);
+  });
+  transport(packet => peer.handle(packet));
+  const expected = Array.from({length:300}, (_, index) => index);
+  for (const index of expected) sender.enqueue({projectId:"hot",index});
+  await sender.flush();
+  expect(received).toEqual(expected.slice(0,256));
+  expect(sender.backlog().pending).toBe(44);
+  await sender.flush();
+  expect(received).toEqual(expected);
+  expect(sender.backlog().pending).toBe(0);
+});
+
+it("does not multiply per-tick failed requests during an outage", async () => {
+  const sender = new RegionRelay(db(), cn, vi.fn());
+  const failed = vi.fn(() => { throw Error("offline"); });
+  transport(failed);
+  for (let i=0; i<300; i++) sender.enqueue({projectId:"project-"+i});
+  await sender.flush();
+  expect(sender.backlog()).toMatchObject({pending:300,maxAttempts:1});
+  expect(failed.mock.calls.length).toBeLessThanOrEqual(64);
+});

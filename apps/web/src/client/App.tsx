@@ -7153,6 +7153,7 @@ export function App() {
 
       {/* Modals */}
       <Modals
+        key={`modals:${apiBaseUrl}:${me?.actor_id ?? me?.handle ?? "anon"}`}
         modal={modal}
         me={me}
         profiles={profiles}

@@ -78,7 +78,6 @@ case "${1:-}" in
   metrics)
     # Only export aggregates. A missing metric is a failed check, never a healthy sample.
     ready=0
-    pending=0
     if sample=$("${stack[@]}" exec -T api node -e '
       const read = async path => {
         const r = await fetch("http://127.0.0.1:4020/"+path, {signal:AbortSignal.timeout(5000)});
@@ -93,12 +92,14 @@ case "${1:-}" in
         console.log(value[1]);
       })()' 2>/dev/null) && [[ "$sample" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
       ready=1
-      pending=$sample
     fi
     used=$(df -P /srv/botcamp / | awk 'NR>1 {gsub(/%/,"",$5); if ($5+0>n) n=$5+0} END {print n+0}')
     hours=999
     if [[ -f /srv/botcamp/last-upload ]]; then
-      hours=$(( ( $(date +%s) - $(stat -c %Y /srv/botcamp/last-upload) ) / 3600 ))
+      uploaded=$(stat -c %Y /srv/botcamp/last-upload)
+      now=$(date +%s)
+      # Clock rollback cannot establish a successful recent upload.
+      if (( uploaded <= now )); then hours=$(( (now - uploaded) / 3600 )); fi
     fi
     fits=0
     if fit=$(bash deploy/aws/backup.sh capacity | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["capacity_ok"])') && [[ "$fit" == 1 ]]; then
@@ -112,11 +113,13 @@ case "${1:-}" in
       if [[ "${BOTCAMP_PAIRED_CHECKPOINTS:-0}" == 1 ]]; then printf '%s\n' "$observation"; fi
     fi
     extra=("MetricName=PeerReachable,Value=$peer" "MetricName=BackupFits,Value=$fits")
+    # Missing data is breaching. Only a measured zero can indicate a drained queue.
+    if [[ "$ready" == 1 ]]; then extra+=("MetricName=PendingSeconds,Value=$sample"); fi
     if [[ "$peer" == 1 ]]; then extra+=("MetricName=PeerLatencyMs,Value=$latency"); fi
     if [[ "${BOTCAMP_PAIRED_CHECKPOINTS:-0}" == 1 ]]; then extra+=("MetricName=PairedAgeHours,Value=$age"); fi
     aws cloudwatch put-metric-data --region "$AWS_REGION" --namespace "BotCamp/$BOTCAMP_REGION" \
       --metric-data "MetricName=Ready,Value=$ready" "MetricName=DiskUsedPercent,Value=$used" \
-        "MetricName=BackupAgeHours,Value=$hours" "MetricName=PendingSeconds,Value=$pending" "${extra[@]}"
+        "MetricName=BackupAgeHours,Value=$hours" "${extra[@]}"
     ;;
   *) echo 'Usage: operate.sh start|stop|backup|metrics|admission|ingress' >&2; exit 2 ;;
 esac

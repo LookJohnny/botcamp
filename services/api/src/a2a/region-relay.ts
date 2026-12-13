@@ -427,8 +427,17 @@ export class RegionRelay {
     // A slow peer request must not hold otherwise idle slots until its timeout.
     // Overlapping timer ticks may fill those slots, but never claim a busy lane.
     this.#failed.clear();
-    let remaining = 64;
-    const next = () => remaining-- > 0 ? this.#next() : undefined;
+    // A shared 64-event cap starves even fast peers above 64 events per
+    // second. Pool one batch per slot, still serializing each lane. During
+    // an outage keep the previous bound on distinct failed lanes per tick.
+    const batch = 64;
+    let remaining = batch * this.#concurrency;
+    const next = () => {
+      if (!remaining || this.#failed.size + this.#busy.size >= batch) return;
+      const row = this.#next();
+      if (row) remaining--;
+      return row;
+    };
     while (this.#workers.size < this.#concurrency) {
       const row = next();
       if (!row) break;

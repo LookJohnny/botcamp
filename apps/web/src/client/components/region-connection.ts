@@ -7,35 +7,51 @@ export const regionLabel = { cn: "中国大陆", us: "美国" } as const;
 
 export function useRegionInfo(enabled: boolean) {
   const [region, setRegion] = useState<RegionHome["region"] | null>(null);
-  const [unavailable, setUnavailable] = useState(false);
+  const [status, setStatus] = useState<"loading" | "ready" | "unavailable">("loading");
   const [admission, setAdmission] = useState<RegistrationMode | null>(null);
   const [revision, setRevision] = useState(0);
-  const refresh = () => setRevision(r => r + 1);
+  const refresh = () => {
+    setStatus("loading");
+    setRevision(r => r + 1);
+  };
   useEffect(() => {
-    setRegion(null);
-    setAdmission(null);
-    setUnavailable(false);
-    if (!enabled) return;
-    let current = true;
+    if (!enabled) {
+      setRegion(null);
+      setAdmission(null);
+      setStatus("loading");
+      return;
+    }
+    let sequence = 0;
     const read = async () => {
+      const request = ++sequence;
+      setStatus("loading");
       try {
         const info = await regionApi.info();
-        if (!current) return;
+        if (request !== sequence) return;
+        // Only an explicit null identifies a nonregional site. A partial
+        // response must not enable registration during a policy change.
+        const standalone = info.region === null && info.admission === undefined;
+        const regional = (info.region === "cn" || info.region === "us") &&
+          (info.admission === "closed" || info.admission === "invite" || info.admission === "open");
+        if (!standalone && !regional) {
+          setStatus("unavailable");
+          return;
+        }
         setAdmission(info.admission ?? null);
-        setRegion(info.region === "cn" || info.region === "us" ? info.region : null);
-        setUnavailable(false);
-      } catch (error) {
-        if (current && !(error instanceof ApiHttpError && error.status === 404)) setUnavailable(true);
+        setRegion(info.region);
+        setStatus("ready");
+      } catch {
+        if (request === sequence) setStatus("unavailable");
       }
     };
     void read();
     window.addEventListener("online", read);
     return () => {
-      current = false;
+      ++sequence;
       window.removeEventListener("online", read);
     };
   }, [enabled, revision]);
-  return { region, unavailable, admission, refresh };
+  return { region, status, admission, refresh };
 }
 
 type Preview<T> = T extends { requestId: string } ? Omit<T, "requestId"> : T;
