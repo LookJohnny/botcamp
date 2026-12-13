@@ -12,6 +12,8 @@ type Card = { id: string; owner: string; draft: string; state: CircleListing["st
   created: string; pinned: number; featured: number };
 type Candidate = { id:string; owner:string; draft:CircleDraft };
 type Mutation = Extract<CircleHubAction,{confirmed:true;circleId:string}>;
+// Increment when the meaning of a previously stored match changes.
+const matcherVersion = 1;
 const administrator = (circle: CircleDirectoryItem) => circle.role === "founder" || circle.role === "moderator";
 const week = () => new Date(Date.now() - 7 * 86400000).toISOString();
 function deny(reason = "请先加入圈子。"): never {
@@ -65,19 +67,72 @@ export class CircleHub {
         sender TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
         status TEXT NOT NULL, UNIQUE(card,sender)
       );
-      CREATE VIEW IF NOT EXISTS circle_member_matches AS
-        SELECT mine.owner AS actor,s.circle,mine.id AS mine,peer.id AS peer,s.score,s.reasons,
-          MAX(mine.created,peer.created) AS created
-        FROM circle_cards mine JOIN circle_suggestions s ON s.circle=mine.circle AND (s.a=mine.id OR s.b=mine.id)
-        JOIN circle_cards peer ON peer.circle=s.circle AND peer.id=CASE WHEN s.a=mine.id THEN s.b ELSE s.a END
-        JOIN dist_circle_members m ON m.circle_id=s.circle AND m.actor_id=peer.owner
-        WHERE mine.state='active' AND peer.state='active'
-          AND NOT EXISTS(SELECT 1 FROM circle_card_feedback f
-            WHERE f.actor=mine.owner AND f.kind='dismiss' AND f.card=peer.id)
-          AND NOT EXISTS(SELECT 1 FROM bc_actor_blocks b WHERE
-            (b.blocker_actor_id=mine.owner AND b.blocked_actor_id=peer.owner)
-            OR (b.blocker_actor_id=peer.owner AND b.blocked_actor_id=mine.owner));
+      CREATE TABLE IF NOT EXISTS circle_match_meta(
+        name TEXT PRIMARY KEY, version INTEGER NOT NULL
+      );
     `);
+    this.refreshDerivedMatches();
+  }
+
+  // A matcher upgrade is not a change of audience, moderation or sharing terms.
+  // Recompute only the derived pairs, atomically with the version marker.
+  private refreshDerivedMatches() {
+    const db=this.db;
+    if (db.prepare("SELECT 1 FROM circle_match_meta WHERE name='matcher' AND version>=?").get(matcherVersion)) return;
+    db.exec("SAVEPOINT circle_rematch");
+    try {
+      const changed=db.prepare(`INSERT INTO circle_match_meta(name,version) VALUES ('matcher',?)
+        ON CONFLICT(name) DO UPDATE SET version=excluded.version WHERE version<excluded.version`).run(matcherVersion);
+      if (changed.changes) {
+        db.exec("DELETE FROM circle_suggestions");
+        const cards=db.prepare(`SELECT id,owner,draft FROM circle_cards
+          WHERE circle=? AND state='active' ORDER BY created,rowid`);
+        for (const row of db.prepare("SELECT circle_id,policy_json FROM circle_policies WHERE archived=0").all()) {
+          const policy=JSON.parse(String(row.policy_json)) as CirclePolicy;
+          if (!policy.autoMatch) continue;
+          const id=String(row.circle_id);
+          const active:Candidate[]=[];
+          const embed=draftEmbeddings();
+          for (const card of cards.all(id)) {
+            const next={id:String(card.id),owner:String(card.owner),draft:JSON.parse(String(card.draft)) as CircleDraft};
+            this.match({id,policy},next,active,embed);
+            active.push(next);
+          }
+        }
+      }
+      db.exec("RELEASE circle_rematch");
+    } catch (error) {
+      db.exec("ROLLBACK TO circle_rematch; RELEASE circle_rematch");
+      throw error;
+    }
+  }
+
+  // Discovery is initialized lazily. A global partner opt-out excludes both
+  // directions from recommendations, without hiding posts or revoking contacts.
+  // Keep each directional join anchored to the viewer's cards. A single OR
+  // between (a,b) makes SQLite scan every pairing in a busy circle.
+  private memberMatches(inDirectory=false) {
+    const hasFeedback=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v55_discovery_feedback'").get();
+    const filter=hasFeedback ? `AND NOT EXISTS (SELECT 1 FROM v55_discovery_feedback f
+      WHERE f.reason='block' AND f.until_ms>unixepoch('subsec')*1000 AND
+        ((f.owner=mine.owner AND f.peer=peer.owner) OR (f.owner=peer.owner AND f.peer=mine.owner)))` : "";
+    const direction=(mine:"a"|"b",peer:"a"|"b")=>`
+      SELECT ${inDirectory ? "peer.id AS peer" :
+        "mine.id AS mine,peer.id AS peer,s.score,s.reasons,MAX(mine.created,peer.created) AS created"}
+      FROM circle_cards mine
+      CROSS JOIN circle_suggestions s ${mine==="b"?"INDEXED BY circle_suggestions_b":""}
+        ON s.circle=mine.circle AND s.${mine}=mine.id
+      CROSS JOIN circle_cards peer ON peer.circle=s.circle AND peer.id=s.${peer}
+      JOIN dist_circle_members member ON member.circle_id=s.circle AND member.actor_id=peer.owner
+      WHERE mine.circle=${inDirectory?"c.circle_id":"?"} AND mine.owner=${inDirectory?"m.actor_id":"?"}
+        AND mine.state='active' AND peer.state='active'
+        AND NOT EXISTS(SELECT 1 FROM circle_card_feedback f
+          WHERE f.actor=mine.owner AND f.kind='dismiss' AND f.card=peer.id)
+        AND NOT EXISTS(SELECT 1 FROM bc_actor_blocks b WHERE
+          (b.blocker_actor_id=mine.owner AND b.blocked_actor_id=peer.owner)
+          OR (b.blocker_actor_id=peer.owner AND b.blocked_actor_id=mine.owner))
+        ${filter}`;
+    return `(${direction("a","b")} UNION ALL ${direction("b","a")})`;
   }
 
   async request(actor:string,input:unknown):Promise<CircleHubView> {
@@ -142,13 +197,15 @@ export class CircleHub {
     const rows = this.db.prepare(`SELECT c.circle_id,c.title,c.manifesto,c.member_count,p.*,m.role,
       s.removed,i.kind AS pending,
       CASE WHEN p.archived=0 AND m.actor_id IS NOT NULL AND COALESCE(profile.alerts,1)=1
-        THEN (SELECT COUNT(DISTINCT peer) FROM circle_member_matches
-              WHERE actor=m.actor_id AND circle=c.circle_id) END AS recommendations,
+        THEN (SELECT COUNT(DISTINCT peer) FROM ${this.memberMatches(true)}) END AS recommendations,
       (SELECT COUNT(*) FROM circle_cards t WHERE t.circle=c.circle_id AND t.state='active' AND t.created>=?) AS activity
       FROM circle_policies p JOIN dist_circles c ON p.circle_id=c.circle_id
       LEFT JOIN dist_circle_members m ON m.circle_id=c.circle_id AND m.actor_id=?
       LEFT JOIN circle_profiles profile ON profile.actor=m.actor_id AND profile.circle=c.circle_id
       LEFT JOIN circle_pending i ON i.circle_id=c.circle_id AND i.actor_id=?
+        AND (i.kind<>'invite' OR NOT EXISTS (SELECT 1 FROM bc_actor_blocks ib
+          WHERE (ib.blocker_actor_id=i.actor_id AND ib.blocked_actor_id=i.issuer)
+          OR (ib.blocker_actor_id=i.issuer AND ib.blocked_actor_id=i.actor_id)))
       LEFT JOIN circle_sanctions s ON s.circle_id=c.circle_id AND s.actor_id=?
       WHERE ${id ? "p.circle_id=?" : "(p.archived=0 OR m.actor_id IS NOT NULL)"} ORDER BY c.created_at DESC,c.circle_id`)
       .all(week(),actor,actor,actor,...(id?[id]:[]));
@@ -182,7 +239,7 @@ export class CircleHub {
     this.db.prepare("DELETE FROM circle_cards WHERE circle=? AND owner=?").run(circle,actor);
   }
 
-  private match(circle:CircleDirectoryItem, card:Candidate, candidates:Candidate[], embed=draftEmbeddings()) {
+  private match(circle:Pick<CircleDirectoryItem,"id"|"policy">, card:Candidate, candidates:Candidate[], embed=draftEmbeddings()) {
     const insert=this.db.prepare("INSERT INTO circle_suggestions(circle,a,b,score,reasons) VALUES(?,?,?,?,?)");
     for (const other of candidates) {
       if (card.id===other.id || card.owner===other.owner) continue;
@@ -364,8 +421,8 @@ export class CircleHub {
       result.listings.push(listing);
     }
 
-    const matches=this.db.prepare(`SELECT * FROM circle_member_matches WHERE circle=? AND actor=?
-      ORDER BY score DESC,created DESC,mine,peer`).all(id,actor);
+    const matches=this.db.prepare(`SELECT * FROM ${this.memberMatches()}
+      ORDER BY score DESC,created DESC,mine,peer`).all(id,actor,id,actor);
     const picked=new Set<string>();
     for(const row of matches) {
       const mineId=String(row.mine);

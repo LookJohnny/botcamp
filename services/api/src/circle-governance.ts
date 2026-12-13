@@ -213,6 +213,15 @@ export class CircleGovernance {
     if (action.kind === "join") {
       if (role) return circleId;
       if (this.sanction(circleId, actorId).removed) forbidden("被移除后需管理员允许才能重新加入。");
+      // An old invitation must not be usable while its issuer and recipient have blocked contact.
+      // Public membership does not rely on an invitation.
+      if (pending === "invite" && policy.admission !== "open" && this.db.prepare(`SELECT 1
+          FROM circle_pending i JOIN bc_actor_blocks b ON
+            (b.blocker_actor_id=i.actor_id AND b.blocked_actor_id=i.issuer)
+            OR (b.blocker_actor_id=i.issuer AND b.blocked_actor_id=i.actor_id)
+          WHERE i.circle_id=? AND i.actor_id=? AND i.kind='invite'`).get(circleId,actorId)) {
+        forbidden("当前无法接受这份邀请。");
+      }
       if (pending === "invite" || policy.admission === "open") {
         this.admit(circleId, actorId);
       } else if (policy.admission === "review") {

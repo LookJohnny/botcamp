@@ -1,3 +1,5 @@
+import { CircleHub } from "../services/api/src/circle-hub.js";
+import { V55Discovery } from "../services/api/src/a2a/v55-discovery.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PlatformStore } from "../services/api/src/platform-store.js";
 import type { CircleDraft, CirclePolicy } from "../packages/contracts/src/index.js";
@@ -187,5 +189,117 @@ it("deduplicates directory alerts and applies account blocks to both members in 
       expect(view.listings.every(card=>card.mine)).toBe(true);
       expect(view).toMatchObject({notices:[],recommendations:[],contacts:[]});
     }
+  }
+});
+
+it("refreshes only derived pairs on a matcher upgrade and never repeats a completed migration",()=>{
+  const game=setup("台球约伴",tennis);
+  const order=setup("供需对接",trade);
+  game.publish(a,{...play("杭州","3.0"),fields:{活动:"台球",时间:"周六下午"}});
+  game.publish(b,{...play("杭州","3.0"),fields:{活动:"桌球",时间:"周六下午"}});
+  order.publish(a,{...purchase,fields:{品类:"保温杯",数量:"200个"}});
+  order.publish(b,{...supply,fields:{品类:"保温杯",起订量:"100箱"}});
+  game.act(a,"contact",{listingId:game.view(a).recommendations[0]?.listingId});
+  game.act(b,"acceptContact",{contactId:game.view(b).contacts?.[0]?.id});
+  game.act(b,"dismiss",{listingId:game.view(b).recommendations[0]?.listingId});
+  const db=store.getDatabaseHandle();
+  // Old version missed synonyms, and matched conflicting units.
+  db.exec(`DROP TABLE circle_match_meta;
+    DELETE FROM circle_suggestions;
+    INSERT INTO circle_suggestions SELECT l.circle,l.id,r.id,70,'[]' FROM circle_cards l
+      JOIN circle_cards r ON l.circle=r.circle
+      WHERE json_extract(l.draft,'$.kind')='demand' AND json_extract(r.draft,'$.kind')='supply';`);
+  expect(game.view(a).recommendations).toHaveLength(0);
+  expect(order.view(a).recommendations).toHaveLength(1);
+  const snapshot=()=>["circle_cards","circle_contacts","circle_card_feedback","circle_policies"]
+    .map(table=>db.prepare("SELECT * FROM "+table+" ORDER BY rowid").all());
+  const before=snapshot();
+  new CircleHub(db);
+  expect(snapshot()).toEqual(before);
+  expect(game.view(a).recommendations).toHaveLength(1);
+  expect(game.view(a).notices).toHaveLength(1);
+  expect(game.view(a).contacts?.[0]?.handle).toBe("brian");
+  expect(game.view(b)).toMatchObject({recommendations:[],notices:[]});
+  expect(order.view(a)).toMatchObject({recommendations:[],notices:[],stats:{matches:0}});
+  db.exec(`CREATE TEMP TRIGGER guard_rematch BEFORE DELETE ON circle_suggestions
+    BEGIN SELECT RAISE(ABORT,'repeated migration'); END;`);
+  expect(()=>new CircleHub(db)).not.toThrow();
+});
+
+it("rolls back both pair deletion and version marker if refreshing pairs fails",()=>{
+  const game=setup("球友",tennis);
+  game.publish(a,play("杭州","3.0"));
+  game.publish(b,play("杭州","3.5"));
+  const db=store.getDatabaseHandle();
+  db.exec(`DROP TABLE circle_match_meta;
+    CREATE TEMP TRIGGER fail_rematch BEFORE INSERT ON circle_suggestions
+    BEGIN SELECT RAISE(ABORT,'interrupted'); END;`);
+  expect(()=>new CircleHub(db)).toThrow("interrupted");
+  expect(game.view(a).recommendations).toHaveLength(1);
+  expect(db.prepare("SELECT * FROM circle_match_meta").all()).toEqual([]);
+  db.exec("DROP TRIGGER fail_rematch");
+  new CircleHub(db);
+  expect(db.prepare("SELECT * FROM circle_match_meta").all()).toHaveLength(1);
+});
+
+it("applies global V55 recommendation opt-outs across circles without changing contact consent",()=>{
+  const hubs=[setup("同城球友",tennis),setup("同城周末",tennis)];
+  for (const hub of hubs) {
+    hub.publish(a,play("杭州","3.0"));
+    hub.publish(b,play("杭州","3.5"));
+    expect(hub.view(a).notices).toHaveLength(1);
+    hub.act(a,"contact",{listingId:hub.view(a).recommendations[0]?.listingId});
+    hub.act(b,"acceptContact",{contactId:hub.view(b).contacts?.[0]?.id});
+  }
+  const discovery=new V55Discovery(store.getDatabaseHandle());
+  for (const hub of hubs) {
+    const circleId=hub.circleId;
+    for (const actor of [a,b]) discovery.save(actor,{
+      circleId,alias:actor===a?"主持":"伙伴",goal:"共同办活动",
+      offers:[actor===a?"活动场地":"活动组织"],needs:[actor===a?"活动组织":"活动场地"],
+      term:"short",modes:["project"],availability:"本周六",confirmed:true,
+      sharing:{audience:"members",relay:["offers","needs","availability"],prechat:true,identity:"alias",
+        expiresAt:new Date(Date.now()+86400000).toISOString()},
+    });
+    const opportunity=discovery.list(a,{circleId}).opportunities[0];
+    if (!opportunity) throw Error("expected scoped opportunity");
+    discovery.feedback(a,opportunity.opportunityId,hub===hubs[0]?"busy":"block",circleId);
+    if (hub===hubs[0]) expect(hub.view(a).recommendations).toHaveLength(1);
+  }
+  for (const actor of [a,b]) {
+    expect(store.circleHub(actor,{kind:"discover"}).circles.map(i=>i.recommendationCount)).toEqual([0,0]);
+    for (const hub of hubs) {
+      expect(hub.view(actor)).toMatchObject({recommendations:[],notices:[],contacts:[{status:"accepted"}]});
+      expect(hub.view(actor).listings).toHaveLength(2);
+    }
+  }
+  expect(store.isBlockedEitherDirection(a,b)).toBe(false);
+  for (const hub of hubs) {
+    hub.act(c,"join");
+    hub.publish(c,play("杭州","3.5"));
+    expect(hub.view(c).recommendations).toHaveLength(2);
+    expect(hub.view(a).recommendations).toHaveLength(1);
+  }
+});
+
+it("suspends a pending invitation during an account block without admitting the recipient",()=>{
+  for (const [blocker,blocked] of [[a,b],[b,a]] as const) {
+    const circle=store.circleHub(a,{kind:"create",confirmed:true,name:"邀请圈",description:"",
+      policy:{...tennis,admission:"invite"}}).circle;
+    if (!circle) throw Error("Missing circle");
+    const act=(actor:string,kind:string,params:object={})=>store.circleHub(actor,{kind,circleId:circle.id,confirmed:true,...params});
+    for (const handle of ["zack","brian"]) act(a,"invite",{handle});
+    act(c,"join");act(c,"publish",{draft:play("杭州","3.0")});
+    expect(act(b,"view").circle?.status).toBe("invited");
+    const block={blocker_actor_id:blocker,blocked_actor_id:blocked};
+    store.governance.blockActor(block);
+    expect(act(b,"view")).toMatchObject({circle:{status:"outside"},listings:[]});
+    expect(()=>act(b,"join")).toThrow("当前无法接受这份邀请");
+    expect(act(b,"view").listings).toEqual([]);
+    act(a,"revokeInvite",{handle:"brian"});
+    store.governance.unblockActor(block);
+    expect(()=>act(b,"join")).toThrow();
+    act(a,"invite",{handle:"brian"});
+    expect(act(b,"join").listings).toHaveLength(1);
   }
 });
