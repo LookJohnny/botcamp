@@ -12,7 +12,10 @@ import {
 } from "@botcamp/contracts";
 import {postgresFromEnv} from "./storage/postgres.js";
 import {redisBusFromEnv} from "./storage/redis-bus.js";
-import { personalPrompt, parsePersonalSummary } from "@botcamp/contracts";
+import {
+  exportMemory, importMemory, memoryImportMaxBytes, personalPrompt, parsePersonalSummary, reviewMemory,
+  type PersonalAction, type PersonalRef, type PersonalView,
+} from "@botcamp/contracts";
 import { mobileNotifyFor } from "./mobile-notify.js";
 import { botRankFor } from "./botrank/service.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
@@ -274,16 +277,96 @@ const regionActions = [
 ] satisfies RegionAction["kind"][];
 const regionalReads = ["home", "sync", "messages"];
 
-async function collabCommand(args: readonly string[]) {
+// Do not load an arbitrarily large chat archive before applying the parser's limit.
+function readMemoryInput(fd: number, limit: number) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  let text = "", bytes = 0;
+  for (;;) {
+    const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+    if (!n) return text + decoder.decode();
+    bytes += n;
+    if (bytes > limit) invalidCli("Input too large. Split it into smaller excerpts.");
+    text += decoder.decode(chunk.subarray(0, n), { stream: true });
+  }
+}
+
+function memorySelection(input: Record<string, unknown>) {
+  const { refs, circleId } = input;
+  const ref = (v: unknown): v is PersonalRef => jsonObject(v) &&
+    Object.keys(v).every(k => k === "id" || k === "version") &&
+    typeof v.id === "string" && !!v.id.trim() && v.id.length <= 80 &&
+    typeof v.version === "number" && Number.isSafeInteger(v.version) && v.version > 0;
+  if (Object.keys(input).some(k => k !== "circleId" && k !== "refs") ||
+      (circleId !== undefined && (typeof circleId !== "string" || !circleId.trim())) ||
+      !Array.isArray(refs) || !refs.length || refs.length > 300 || !refs.every(ref) ||
+      new Set(refs.map(r => r.id)).size !== refs.length) {
+    invalidCli("Choose distinct id/version pairs in refs, optionally scoped to one circleId.");
+  }
+  return { refs, circleId };
+}
+
+// A chat file or a full preview piped to the wrong command must never be
+// forwarded to the gateway. The service still checks all values and grants.
+const personalFields: Record<PersonalAction["kind"], string[]> = {
+  list: [], suggestions: [], adopt: ["suggestionId", "confirmed"], save: ["items", "confirmed"],
+  replace: ["id", "version", "item", "confirmed"], delete: ["id", "version", "confirmed"],
+  clear: ["revision", "confirmed"],
+};
+function checkPersonalPayload(action: Record<string, unknown>) {
+  const flat = (value: unknown, fields: string[]) => jsonObject(value) &&
+    Object.entries(value).every(([k, v]) => fields.includes(k) && typeof v !== "object");
+  const entry = (value: unknown) => {
+    if (!jsonObject(value)) return false;
+    const { capture, ...rest } = value;
+    return flat(rest, ["kind", "text", "source", "basis", "scope", "days"]) &&
+      (capture === undefined || flat(capture, ["origin", "locator", "observedAt", "redactions", "reviewed", "comparison"]));
+  };
+  const { kind, items, item, ...rest } = action;
+  const fields = typeof kind === "string" && Object.hasOwn(personalFields, kind)
+    ? personalFields[kind as PersonalAction["kind"]] : undefined;
+  if (!fields || !flat(rest, ["circleId", ...fields]) ||
+      (kind === "save" ? !Array.isArray(items) || !items.every(entry) : items !== undefined) ||
+      (kind === "replace" ? !entry(item) : item !== undefined)) {
+    invalidCli("Provide a PersonalAction with only selected fields. Use personal import or review for raw text.");
+  }
+  if (kind !== "list" && kind !== "suggestions" && action.confirmed !== true) {
+    throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "Review and confirm this action first.");
+  }
+}
+
+async function collabCommand(args: readonly string[], stdinFd: number) {
   if (args[0] === "personal" && ["--help","-h"].includes(args[1]??"")) return {
     usage: "collab personal (--db-path FILE | --api-url URL | --postgres) [--json PersonalAction] (BOTCAMP_SESSION_TOKEN)",
-    actions:["list","save","replace","delete","clear"],
+    actions:Object.keys(personalFields),
+    scope:"Supply circleId on each operation to use the owner's separate archive in that circle.",
     privacy:"Use --json - to read a human-confirmed action from standard input. Matching requires separate permission and publication.",
-    offline:"collab personal prompt [source] | collab personal parse [source] (read summary from stdin)"
+    offline:"collab personal prompt [source] | parse [source] | import [source] | review. Supply the summary, original text or review JSON on stdin.",
+    review:{draft:"summary to check",original:"optional source excerpt"},
+    export:"collab personal export (--db-path FILE | --api-url URL | --postgres) --json -",
+    selection:{refs:[{id:"selected memory ID",version:1}]},
   };
+  if (args[0] === "personal" && args[1] === "import") {
+    if (args.length > 3 || args[2]?.startsWith("-")) invalidCli("Use collab personal import [source] < file.");
+    const text = readMemoryInput(stdinFd, memoryImportMaxBytes);
+    try {
+      return { ...importMemory(text, args[2] ?? "AI"), status: "pending_owner_review" };
+    } catch {
+      invalidCli("Check the source and the supplied UTF-8 chat or memory export.");
+    }
+  }
+  if (args[0] === "personal" && args[1] === "review") {
+    if (args.length !== 2) invalidCli("Use collab personal review < file.");
+    const input: unknown = JSON.parse(readMemoryInput(stdinFd, 64 * 1024));
+    if (!jsonObject(input) || Object.keys(input).some(k => k !== "draft" && k !== "original") ||
+        typeof input.draft !== "string" || (input.original !== undefined && typeof input.original !== "string")) {
+      invalidCli("Supply a draft string and optional original string on stdin.");
+    }
+    return { review: reviewMemory(input.original, input.draft), status: "pending_owner_review" };
+  }
   if (args[0] === "personal" && (args[1]==="prompt"||args[1]==="parse")) {
     const source=args[2]??"AI";
-    return args[1]==="prompt"?{prompt:personalPrompt(source)}:{items:parsePersonalSummary(fs.readFileSync(0,"utf8"),source)};
+    return args[1]==="prompt"?{prompt:personalPrompt(source)}:{items:parsePersonalSummary(fs.readFileSync(stdinFd,"utf8"),source)};
   }
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
@@ -321,6 +404,8 @@ async function collabCommand(args: readonly string[]) {
     ],
   };
   const [action, ...flags] = args;
+  const exporting = !regional && action === "personal" && flags[0] === "export";
+  if (exporting) flags.shift();
   const { values } = parseArgs({ args: flags, options: {
     "api-url": { type: "string" }, "db-path": { type: "string" }, postgres: {type:"boolean"}, token: { type: "string" },
     json: { type: "string" }, "shelf-file": { type: "string" },
@@ -346,8 +431,12 @@ async function collabCommand(args: readonly string[]) {
   }
   if ((action === "shelf") !== !!file) invalidCli("Specify --shelf-file only for the shelf command.");
   if (!token) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "A human session token is required.");
-  const input: unknown = JSON.parse(values.json==="-"?fs.readFileSync(0,"utf8"):values.json ?? "{}");
+  const raw = values.json !== "-" ? values.json ?? "{}" :
+    action === "personal" ? readMemoryInput(stdinFd, 384 * 1024) : fs.readFileSync(stdinFd,"utf8");
+  const input: unknown = JSON.parse(raw);
   if (!jsonObject(input)) invalidCli("--json must contain an object.");
+  const selection = exporting ? memorySelection(input) : undefined;
+  if (action === "personal" && !selection && values.json !== undefined) checkPersonalPayload(input);
   if (action !== "shelf" && action !== "circle" && action !== "botrank" && action!=="personal" && action!=="mobile-notify" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
   if (action === "home" && input.cursor !== undefined && typeof input.cursor !== "string") invalidCli("Invalid cursor.");
   const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
@@ -411,9 +500,19 @@ async function collabCommand(args: readonly string[]) {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
     }
     if (action === "personal") {
-      const data=values.json===undefined?{kind:"list"}:input;
-      if (!local || !actor) return await request("/v1/platform/personal-agent",data);
-      return botRankFor(local).personal(actor.actor_id,data);
+      const data = selection ? {kind:"list", circleId:selection.circleId} : values.json===undefined?{kind:"list"}:input;
+      const view = local && actor ? botRankFor(local).personal(actor.actor_id, data)
+        : await request("/v1/platform/personal-agent", data) as PersonalView;
+      if (!selection) return view;
+      if (view.circleId !== selection.circleId || view.items.some(item => item.circleId !== selection.circleId)) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "Unexpected archive scope.");
+      }
+      try {
+        return exportMemory(view.items, selection.refs);
+      } catch {
+        throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 409,
+          "Selected memories unavailable or changed. Refresh this archive and reselect.");
+      }
     }
     if (action === "mobile-notify") {
       const data=values.json===undefined?{kind:"status"}:input;
@@ -468,9 +567,9 @@ async function collabCommand(args: readonly string[]) {
   }
 }
 
-export async function runCollabCli(args: readonly string[]) {
+export async function runCollabCli(args: readonly string[], stdinFd = 0) {
   try {
-    return { ok: true as const, data: await collabCommand(args) };
+    return { ok: true as const, data: await collabCommand(args, stdinFd) };
   } catch (error) {
     const failure = error instanceof BotCampApiError ? error :
       new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400,
@@ -497,7 +596,9 @@ if (isMain) {
     await runRegionalProbe(process.argv.slice(3));
   } else if (process.argv[2] === "collab") {
     const result = await runCollabCli(process.argv.slice(3));
-    console.log(JSON.stringify(result));
+    // The exported file must also open in the browser importer without CLI-specific unwrapping.
+    const portable = result.ok && process.argv[3] === "personal" && process.argv[4] === "export";
+    console.log(JSON.stringify(portable ? result.data : result));
     if (!result.ok) process.exitCode = 1;
   } else {
     runServerCli();

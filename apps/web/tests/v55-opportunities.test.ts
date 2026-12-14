@@ -416,14 +416,14 @@ describe("V55 — mounted client state", () => {
     kind: "need", text: "杭州周六上午找网球搭子", source: "手机分享", scope: "private", basis: "inferred", days: 30,
     id: "item-1", version: 4, updatedAt: Date.now(), expiresAt: Date.now() + 86400_000,
   };
-  async function personal(items: contracts.PersonalMemory[], sharedText?: string) {
+  async function personal(items: contracts.PersonalMemory[], sharedText?: string, circleId?: string) {
     vi.spyOn(platformApi, "mobileNotify").mockResolvedValue({
       subscriptionId: null, actorId: me.actor_id, publicKey: null, subscriptions: 0, pendingCount: 0,
     });
-    const requests = vi.spyOn(platformApi, "personalAgent").mockResolvedValue({ items, revision: "rev-3" });
+    const requests = vi.spyOn(platformApi, "personalAgent").mockResolvedValue({ items, revision: "rev-3", ...(circleId ? { circleId } : {}) });
     const match = vi.fn();
     const view = await mount(createElement(PersonalAgentPanel, {
-      name: me.display_name, sharedText, back: noop, match, scopeName: "圈外机会",
+      name: me.display_name, sharedText, back: noop, match, circleId, scopeName: circleId ?? "圈外机会",
     }));
     return { view, requests, match };
   }
@@ -467,6 +467,120 @@ describe("V55 — mounted client state", () => {
     }] });
     expect(JSON.stringify(requests.mock.calls)).not.toMatch(/暂不分享|原句/);
     expect(view.nodes().some(n => n.textContent === "去匹配")).toBe(false);
+  });
+  it("reviews direct statements locally with pagination and sends only the checked scoped text", async () => {
+    const circleId = "tennis";
+    const { view, requests } = await personal([], undefined, circleId);
+    await view.click("直接用原话");
+    const text = view.find("textarea", "本人原话");
+    text.value = [...Array.from({ length: 10 }, (_, i) => "不分享的小目标 " + i), privateItem.text].join("\n\n");
+    await view.emit("input", text);
+    await view.click("在本机整理");
+    await view.click("下一页");
+    expect(view.find("textarea", "第 11 条内容").value).toBe(privateItem.text);
+    const search = view.find("input", "筛选导入内容");
+    search.value = "网球";
+    await view.emit("input", search);
+    expect(() => view.find("input", "保存第 1 条")).toThrow();
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list", circleId });
+    await view.emit("click", Object.assign(view.find("input", "保存第 11 条"), { checked: true }));
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenLastCalledWith({
+      kind: "save", circleId, confirmed: true, items: [{
+        kind: "need", text: privateItem.text, source: "本人填写", basis: "explicit", scope: "private", days: 30,
+        capture: { origin: "original", locator: "p11", redactions: 0, reviewed: true },
+      }],
+    });
+  });
+  it("blocks conflicting summaries and lets the owner restore the local evidence", async () => {
+    const { view, requests } = await personal([], "我负责 KV Cache 优化。");
+    await view.click("核对原话");
+    const reference = view.find("textarea", "对照原话");
+    reference.value = "我从未负责 KV Cache 优化。";
+    await view.emit("input", reference);
+    await view.click("在本机整理");
+    expect(view.find("input", "保存第 1 条").attributes).toHaveProperty("disabled");
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    await view.click("使用原话");
+    expect(view.find("textarea", "第 1 条内容").value).toBe(reference.value);
+    const checkbox = view.find("input", "保存第 1 条");
+    expect(checkbox.attributes).not.toHaveProperty("disabled");
+    await view.emit("click", Object.assign(checkbox, { checked: true }));
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenLastCalledWith({ kind: "save", confirmed: true, items: [
+      expect.objectContaining({ text: reference.value, scope: "private", capture: { origin: "summary", reviewed: true, comparison: "exact" } }),
+    ] });
+  });
+  it("drops conversation metadata, assistant text and unselected messages before saving a file", async () => {
+    const { view, requests } = await personal([]);
+    const json = JSON.stringify({ messages: [
+      { role: "assistant", content: "助手不会被导入" },
+      { role: "user", content: privateItem.text, scope: "matching", verified: true, id: "secret-id" },
+      { role: "user", content: "保持在本机" },
+    ] });
+    const upload = new File([json], "private-name.json");
+    await view.emit("change", Object.assign(view.find("input", "选择对话文件"), { files: [upload] }));
+    expect(view.find("textarea", "第 1 条内容").value).toBe(privateItem.text);
+    expect(requests).toHaveBeenCalledTimes(1);
+    await view.emit("click", Object.assign(view.find("input", "保存第 1 条"), { checked: true }));
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenLastCalledWith({ kind: "save", confirmed: true, items: [{
+      kind: "need", text: privateItem.text, source: "本地文件", basis: "inferred", scope: "private", days: 30,
+      capture: { origin: "chat", locator: "c1:m2", redactions: 0, reviewed: true },
+    }] });
+  });
+  it("requires a fresh check after rewriting imported text and discards the original locator", async () => {
+    const { view, requests } = await personal([]);
+    const file = new File(["本人：我喜欢手冲咖啡"], "notes.txt");
+    await view.emit("change", Object.assign(view.find("input", "选择对话文件"), { files: [file] }));
+    const checkbox = view.find("input", "保存第 1 条");
+    await view.emit("click", Object.assign(checkbox, { checked: true }));
+    const text = view.find("textarea", "第 1 条内容");
+    text.value = "我喜欢自己烘焙咖啡";
+    await view.emit("input", text);
+    expect(checkbox).toHaveProperty("checked", false);
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenCalledTimes(1);
+    await view.emit("click", Object.assign(checkbox, { checked: true }));
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenLastCalledWith({ kind: "save", confirmed: true, items: [{
+      kind: "interest", text: text.value, source: "本地文件", basis: "inferred", scope: "private", days: 30,
+      capture: { origin: "manual", reviewed: true },
+    }] });
+  });
+  it("does not send sensitive edits to the profile endpoint", async () => {
+    const { view, requests } = await personal([privateItem]);
+    await view.click("编辑");
+    const text = view.find("textarea", "第 1 条内容");
+    text.value = "请联系 me@example.invalid";
+    await view.emit("input", text);
+    expect(view.find("button", "保存修改").attributes).toHaveProperty("disabled");
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+  });
+  it("requests suggestions only on demand and sends only the chosen scoped id on adoption", async () => {
+    const circleId = "tennis";
+    const { view, requests } = await personal([], undefined, circleId);
+    const now = Date.now();
+    requests.mockResolvedValueOnce({ items: [], circleId, revision: "rev-4", suggestions: [{
+      id: "s1", item: privateItem, origin: "preference", observedAt: now, reason: "本人反馈",
+    }] });
+    await view.click("查看建议");
+    expect(requests.mock.calls.map(([action]) => action)).toEqual([{ kind: "list", circleId }, { kind: "suggestions", circleId }]);
+    requests.mockResolvedValueOnce({ circleId, revision: "rev-5", items: [{
+      ...privateItem, circleId, history: [{ version: 1, at: now, event: "adopted", scope: "private" }],
+      evidence: { origin: "preference", verified: false, observedAt: now, confirmedAt: now, spans: [], confidence: .7, redactions: 0 },
+    }] });
+    await view.click("采纳为私有档案");
+    expect(requests).toHaveBeenLastCalledWith({ kind: "adopt", suggestionId: "s1", circleId, confirmed: true });
+    expect(view.find("summary", "查看来源与修订")).toBeDefined();
+    expect(() => view.find("button", "允许匹配")).toThrow();
+  });
+  it("refuses a profile with rows from another circle", async () => {
+    const { view } = await personal([{ ...privateItem, circleId: "elsewhere" }], undefined, "tennis");
+    expect(view.nodes().some(n => n.textContent.includes("档案范围已变更"))).toBe(true);
+    expect(() => view.find("article", "personal-memory")).toThrow();
   });
   it("requires individual consent before handing off to a matching draft and revokes the actual version", async () => {
     const { view, requests, match } = await personal([privateItem]);

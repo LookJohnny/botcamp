@@ -1,5 +1,5 @@
 import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
-import {matchingSource, personalRequest, sourceFor} from "./personal.js";
+import {forgetLearnedPreferences, matchingSource, personalRequest, sourceFor} from "./personal.js";
 import {sampleProgress} from "./sampling.js";
 import {agreementRequest} from "./agreements.js";
 import { canUseCommerceRecommendation } from "./market-commerce.js";
@@ -119,7 +119,7 @@ export class BotRankService {
         const source=a.personalRef===undefined ? inherited : a.personalRef;
         if(source!==undefined){
           if(a.organization || a.agentId)denied("个人资料仅用于本人的需求。");
-          matchingSource(this.db,owner,source);
+          matchingSource(this.db,owner,source,g.circle);
         }
         // A correction cannot inherit a private credential without a fresh selection.
         if(previous && previous.role==="supply" && previous.facts.verified===true){
@@ -144,7 +144,7 @@ export class BotRankService {
           const draftId=randomUUID();
           const now=Date.now();
           atomic(this.db,()=>rankContext(this.db,owner,g.scope,()=>{
-            if(source!==undefined)matchingSource(this.db,owner,source,true);
+            if(source!==undefined)matchingSource(this.db,owner,source,g.circle,true);
             if(a.previousId)active(this.db,owner,g,a.previousId);
             this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
             this.db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,capability,previous,form,created)
@@ -186,6 +186,8 @@ export class BotRankService {
     const row=db.prepare("SELECT * FROM br_intents WHERE id=? AND scope=? AND owner=? AND version=?")
       .get(clean(a.draftId,128,"草稿"),g.scope,owner,g.version) as unknown as IntentRow|undefined;
     if(!row || row.expires<=now || row.status==="withdrawn")stale();
+    const source=sourceFor(db,owner,row.id);
+    const sourceExpiry=source?matchingSource(db,owner,source,g.circle,true).expiresAt:undefined;
     if(row.status==="active")return recommendations(db,this.index,owner,g,row.id);
     const i=decode(row);
     if(i.agentId)this.agent(owner,i.agentId);
@@ -193,8 +195,6 @@ export class BotRankService {
     if(row.capability)checkedCapability(db,owner,JSON.parse(row.capability));
     if(!Array.isArray(a.disclosed) || a.disclosed.length>48 ||
       !a.disclosed.every(k=>validField(k)&&Object.hasOwn(i.facts,k)))invalid("只能选择已核实的披露字段。");
-    const source=sourceFor(db,owner,row.id);
-    const sourceExpiry=source?matchingSource(db,owner,source,true).expiresAt:undefined;
     let expires=a.expiresAt??now+30*day;
     if(!Number.isSafeInteger(expires) || expires<now+1000 || expires>now+90*day)invalid("有效期必须在未来 90 天以内。");
     if(sourceExpiry!==undefined){
@@ -295,6 +295,7 @@ export class BotRankService {
     if(a.kind==="publish")return this.publish(owner,g,a);
     if(a.kind==="consent"){
       if(typeof a.enabled!=="boolean")invalid("请核对授权。");
+      if(!a.enabled)forgetLearnedPreferences(db,owner,g.circle);
       ledger.setConsent(owner,scope,a.enabled);
       return recommendations(db,this.index,owner,g);
     }

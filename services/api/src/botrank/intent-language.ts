@@ -1,3 +1,4 @@
+import { cancelledItinerary } from "@botcamp/contracts";
 import type {
   BotRankCapability, BotRankConstraint, BotRankDomain, BotRankEvidence, BotRankIntent,
   BotRankPreference, BotRankRole, BotRankValue, BotRankWindow,
@@ -289,11 +290,13 @@ export class IntentReader {
   }
   place(match:boolean) {
     const explicit=this.options.city || this.field("city","城市","地点");
-    const found=cities.filter(([,re])=>re.test(this.text));
+    const cancelled=cancelledItinerary(this.text);
+    const location=cancelled && cities.some(([city])=>city===cancelled.subject) ? cancelled.rest : this.text;
+    const found=cities.filter(([,re])=>re.test(location));
     if(explicit) this.put("city",normalizeCity(explicit),explicit,true);
     else if(found.length===1 && found[0]) this.put("city",found[0][0],this.text.match(found[0][1])?.[0] ?? found[0][0]);
     if(/不限地区|不[限分]城市|异地也可|全球不限|anywhere|remote only|不限地域/i.test(this.text)) return;
-    if(!match && !/仅限|只限|必须在|限(?:杭州|上海|北京|深圳|广州|成都|义乌)|only in/i.test(this.text)) return;
+    if(!match && !/仅限|只限|只在|仅在|必须在|限(?:杭州|上海|北京|深圳|广州|成都|义乌)|only in/i.test(this.text)) return;
     if(found.length>1 && !explicit){
       if(/或|或者|均可|\bor\b/i.test(this.text)) this.add({op:"in",field:"city",values:found.map(([s])=>s)});
       else this.missing("city");

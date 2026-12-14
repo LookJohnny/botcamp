@@ -162,6 +162,9 @@ export function leaveRankScope(db:DatabaseSync,circle:string,owner:string){
     }
     db.prepare("DELETE FROM br_intents WHERE owner=? AND scope=?").run(owner,scope);
     db.prepare("DELETE FROM br_identity WHERE owner=? AND scope=?").run(owner,scope);
+    if(table(db,"br_personal")) db.prepare(
+      "DELETE FROM br_personal WHERE owner=? AND json_extract(entry_json,'$.circleId')=?"
+    ).run(owner,circle);
   }
   learning(db).revoke(owner,scope);
 }

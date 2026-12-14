@@ -344,6 +344,8 @@ export type ReverseMcpToolName =
   | "circle.suggest"
   | "personal.prompt"
   | "personal.parse"
+  | "personal.import"
+  | "personal.review"
   | "personal.pending"
   | "botrank.list"
   | "botrank.preview"

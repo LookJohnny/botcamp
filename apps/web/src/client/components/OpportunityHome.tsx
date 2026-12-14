@@ -258,7 +258,7 @@ function Home({ scope, name, incomingShare, onShareConsumed, onOpenPlaza, onOpen
   };
   const errorText = error || connectionError || diskError;
   if (profileActive) return <Suspense fallback={<main className="bc-stage v55-home"><p className="v55-empty">正在打开档案…</p></main>}>
-    <PersonalAgentPanel key={received?.id ?? "profile"} name={name} sharedText={received?.text}
+    <PersonalAgentPanel key={received?.id ?? "profile"} name={name} circleId={circleId} sharedText={received?.text}
       loadedShare={() => setReceived(latest => latest && latest.id === received?.id ? { ...latest, text: "" } : latest)}
       scopeName={circleId ? circle?.managed ? circle.title : null : "圈外机会"}
       back={() => { setReceived(undefined); navigate("home"); }}

@@ -9,26 +9,111 @@ export interface PersonalEntry {
   source: string;
   scope: "private" | "matching";
   days: number;
+  capture?: MemoryCapture;
 }
 export interface PersonalMemory extends PersonalEntry {
   id: string;
   version: number;
   updatedAt: number;
   expiresAt: number;
+  circleId?: string;
+  evidence?: MemoryEvidence;
+  history?: MemoryRevision[];
+}
+export type MemoryOrigin = "original" | "chat" | "summary" | "manual" | "transfer";
+export interface MemoryCapture {
+  origin: MemoryOrigin;
+  comparison?: "exact" | "edited";
+  observedAt?: number;
+  locator?: string;
+  redactions?: number;
+  reviewed: true;
+}
+export interface MemoryCandidate {
+  item: PersonalEntry;
+  origin: "original" | "chat" | "transfer";
+  locator: string;
+  observedAt?: number;
+  redactions: number;
+}
+export interface MemoryIssue {
+  code: string;
+  message: string;
+  question: string;
+  blocking: boolean;
+}
+export interface MemorySpan { field: string; quote: string; start: number; end: number }
+export interface MemoryReview {
+  status: "ready" | "check" | "blocked";
+  confidence: number;
+  issues: MemoryIssue[];
+  evidence: MemorySpan[];
+}
+export interface MemorySuggestion {
+  id: string;
+  origin: "outcome" | "preference";
+  item: PersonalEntry;
+  observedAt: number;
+  reason: string;
+}
+export interface MemoryEvidence {
+  origin: MemoryOrigin | MemorySuggestion["origin"] | "legacy" | "edit";
+  comparison?: "exact" | "edited";
+  observedAt: number;
+  confirmedAt: number;
+  redactions: number;
+  locator?: string;
+  confidence: number;
+  verified: boolean;
+  // Offsets refer only to the selected text. Unselected chat messages stay on the device.
+  spans: MemorySpan[];
+}
+export interface MemoryRevision {
+  version: number;
+  at: number;
+  event: "created" | "edited" | "granted" | "revoked" | "adopted" | "legacy";
+  scope: PersonalEntry["scope"];
+}
+export interface MemoryTransfer {
+  format: "botcamp.memory";
+  version: 1;
+  exportedAt: number;
+  items: { kind: PersonalKind; text: string; days: number; expiresAt: number }[];
 }
 export interface PersonalView {
   items: PersonalMemory[];
   revision: string;
   remoteEnabled?: boolean;
   notice?: string;
+  suggestions?: MemorySuggestion[];
+  circleId?: string;
 }
 export type PersonalRef = Pick<PersonalMemory, "id" | "version">;
-export type PersonalAction =
+export type PersonalAction = {circleId?: string} & (
   | {kind:"list"}
+  | {kind:"suggestions"}
+  | {kind:"adopt"; suggestionId:string; confirmed:true}
   | {kind:"save"; items:PersonalEntry[]; confirmed:true}
   | ({kind:"replace"; item:PersonalEntry; confirmed:true} & PersonalRef)
   | ({kind:"delete"; confirmed:true} & PersonalRef)
-  | {kind:"clear"; revision:string; confirmed:true};
+  | {kind:"clear"; revision:string; confirmed:true}
+);
+
+/** A portable copy has no session, provenance authority, proof, ranking permissions or source IDs. */
+export function exportMemory(items:PersonalMemory[], refs:PersonalRef[], now = Date.now()):MemoryTransfer {
+  if (!Array.isArray(refs) || !refs.length || refs.length > 300 || new Set(refs.map(r=>r.id)).size !== refs.length)
+    throw new Error("请逐条选择要导出的资料。");
+  const available = new Map(items.map(item=>[item.id,item]));
+  const selected = refs.map(({id,version})=>{
+    const row=available.get(id);
+    if(!row || row.version!==version || row.expiresAt<=now) throw new Error("所选资料已改变或过期，请刷新后重选。");
+    return row;
+  });
+  if (selected.some(row=>row.circleId!==selected[0]?.circleId)) throw new Error("请分开导出不同范围的资料。");
+  return {format:"botcamp.memory",version:1,exportedAt:now,items:selected.map(row=>({
+    kind:row.kind,text:row.text,days:row.days,expiresAt:row.expiresAt,
+  }))};
+}
 
 export function personalPrompt(source:string):string {
   const label = source.replace(/[^\p{L}\p{N} ._-]/gu,"").trim().slice(0,40) || "AI";

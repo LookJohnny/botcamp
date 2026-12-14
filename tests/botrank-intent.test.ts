@@ -268,3 +268,19 @@ describe("Less typical quantities, spellings and boundaries",()=>{
     });
   });
 });
+
+it("keeps the new destination with its literal offset after a cancelled plan",()=>{
+  for (const [text,city] of [
+    ["计划改了，取消上海。这次只在杭州找周末网球搭子，只打单打。","杭州"],
+    ["取消南京的计划。我现在只在苏州，周四晚7点到9点打单打，水平4.0。","苏州"],
+    ["取消北京的行程，改去深圳打网球，周六上午。","深圳"],
+  ] as const) {
+    const intent=parseIntent(text);
+    expect(intent.facts.city).toBe(city);
+    expect(intent.constraints).toContainEqual({op:"eq",field:"city",value:city});
+    expect(intent.evidence).toContainEqual(expect.objectContaining({field:"city",quote:city,offset:text.indexOf(city)}));
+  }
+  expect(parseIntent("周六上海或杭州打网球").constraints).toContainEqual(
+    {field:"city",op:"in",values:expect.arrayContaining(["杭州","上海"])});
+  expect(parseIntent("取消南京的行程？周六苏州网球").missing).toContain("city");
+});

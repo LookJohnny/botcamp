@@ -2,7 +2,10 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
-import { personalPrompt, parsePersonalSummary, collaborationEndpoint, collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction } from "@botcamp/contracts";
+import {
+  importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint,
+  collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
+} from "@botcamp/contracts";
 import type {
   A2ADirectorySearchParams,
   RankAction, RankView, BotRankMarketInput,
@@ -167,12 +170,19 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
     }),
   ]);
 
+const MAX_BRIDGE_BODY_BYTES = 512 * 1024;
 const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.prompt",description:"Get a profile summary template. Does not read the owner's archive.",
     inputSchema:{type:"object",additionalProperties:false,properties:{source:{type:"string",maxLength:40}}}},
   {name:"personal.parse",description:"Locally preview assistant-supplied text for human review. Cannot save, share or publish.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
       properties:{text:{type:"string",maxLength:40000},source:{type:"string",maxLength:40}}}},
+  {name:"personal.import",description:"Preview only the supplied chat excerpt locally. Supply UTF-8 text, never a file path. Does not read, save or disclose profile records.",
+    inputSchema:{type:"object",additionalProperties:false,required:["text"],
+      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40}}}},
+  {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
+    inputSchema:{type:"object",additionalProperties:false,required:["draft"],
+      properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
 ]);
@@ -232,7 +242,6 @@ export function isReverseMcpToolName(value: unknown): value is ReverseMcpToolNam
 }
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 15_000;
-const MAX_BRIDGE_BODY_BYTES = 512 * 1024;
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 function safeConstantTimeMatch(expected: string, candidate: string): boolean {
@@ -951,7 +960,26 @@ class CollaborationTools {
         return done({pendingCount:result.pendingCount});
       }
       if(!this.#scope.personal?.drafts)throw humanOnly();
+      // Check that the delegation is still active without sending the supplied text to the API.
       await this.#request(collaborationEndpoint({links:true}));
+      if (tool_name === "personal.import") {
+        const source = args.source === undefined ? "AI" : args.source;
+        if (typeof args.text !== "string" || Buffer.byteLength(args.text) > MAX_BRIDGE_BODY_BYTES ||
+            typeof source !== "string" || source.length > 40) {
+          throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
+        }
+        try {
+          return done({ ...importMemory(args.text, source), status: "pending_owner_review" });
+        } catch {
+          throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
+        }
+      }
+      if (tool_name === "personal.review") {
+        if (typeof args.draft !== "string" || (args.original !== undefined && typeof args.original !== "string")) {
+          throw new ReverseMcpError("Supply a draft and optional original.", 400, "VALIDATION_FAILED");
+        }
+        return done({ review: reviewMemory(args.original, args.draft), status: "pending_owner_review" });
+      }
       const source=args.source??"AI";
       if(typeof source!=="string"||source.length>40)throw humanOnly();
       if(tool_name==="personal.prompt")return done({prompt:personalPrompt(source)});
