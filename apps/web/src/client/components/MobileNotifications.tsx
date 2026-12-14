@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell } from "lucide-react";
 import type { MobileNotifyView } from "@botcamp/contracts";
-import { platformApi } from "../api.js";
+import { getStoredSessionToken, platformApi } from "../api.js";
+import { waitForPush } from "../mobile-notify-browser.js";
 
 function available() {
   return typeof window !== "undefined" && window.isSecureContext && "serviceWorker" in navigator &&
@@ -28,6 +29,8 @@ export function MobileNotifications() {
   const [confirmAll, setConfirmAll] = useState(false);
   const generation = useRef(0);
   const supported = available();
+  const operation = useRef<AbortController | null>(null);
+  useEffect(() => () => operation.current?.abort(), []);
 
   const refresh = useCallback(async () => {
     if (document.hidden || busy) return;
@@ -35,8 +38,8 @@ export function MobileNotifications() {
     try {
       const result = await platformApi.mobileNotify({kind:"status"});
       const current = supported && result.subscriptionId
-        ? await navigator.serviceWorker.getRegistration("/")?.then(reg => reg?.pushManager.getSubscription())
-          .catch(() => null) : null;
+        ? await waitForPush(navigator.serviceWorker.getRegistration("/").then(reg => reg?.pushManager.getSubscription()),
+          new AbortController().signal).catch(() => null) : null;
       const enabled = await sameSubscription(result, current);
       if (ticket !== generation.current) return;
       setActive(enabled);
@@ -58,7 +61,16 @@ export function MobileNotifications() {
   }, [refresh]);
 
   async function toggle(mode: "subscribe" | "unsubscribe" | "unsubscribe-all") {
-    if (!view || busy) return;
+    if (!view || busy || operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
+    const session = getStoredSessionToken();
+    const current = () => !controller.signal.aborted && session === getStoredSessionToken();
+    const wait = async <T,>(promise: Promise<T>, timeout?: number) => {
+      const value = await waitForPush(promise, controller.signal, timeout);
+      if (!current()) throw new DOMException("Session changed", "AbortError");
+      return value;
+    };
     setBusy(true);
     showError("");
     setConfirmAll(false);
@@ -67,47 +79,55 @@ export function MobileNotifications() {
       if (mode === "subscribe") {
         if (!view.publicKey || !supported) return;
         // iOS requires the permission request inside a user gesture.
-        if (await Notification.requestPermission() !== "granted") {
+        if (await wait(Notification.requestPermission(), 60_000) !== "granted") {
           showError("通知权限未开启。可在系统设置中允许本站通知。");
           return;
         }
-        const reg = await navigator.serviceWorker.getRegistration("/");
+        const reg = await wait(navigator.serviceWorker.getRegistration("/"));
         if (!reg?.active) {
           showError("通知服务尚未就绪，请稍后刷新重试。");
           return;
         }
-        const existing = await reg.pushManager.getSubscription();
-        if (existing && !await sameSubscription(view, existing)) {
+        const existing = await wait(reg.pushManager.getSubscription());
+        if (existing && !await wait(sameSubscription(view, existing))) {
           // A shared device must never re-bind another account's endpoint.
-          await existing.unsubscribe();
+          await wait(existing.unsubscribe());
         }
-        const sub = await reg.pushManager.subscribe({
+        const sub = await wait(reg.pushManager.subscribe({
           userVisibleOnly: true, applicationServerKey: decode(view.publicKey),
+        }));
+        const result = await platformApi.mobileNotify({
+          kind: "subscribe", actorId, endpoint: sub.endpoint, applicationKey: view.publicKey, confirmed: true,
         });
-        try {
-          const result = await platformApi.mobileNotify({
-            kind: "subscribe", actorId, endpoint: sub.endpoint, applicationKey: view.publicKey, confirmed: true,
-          });
-          setView(result);
-          setActive(await sameSubscription(result, sub));
-        } catch (err) {
-          await sub.unsubscribe().catch(() => false);
-          throw err;
-        }
+        // A delayed response may belong to a previous session. Do not tear down
+        // a potentially shared native handle on error or retry the server write.
+        if (!current()) return;
+        setView(result);
+        setActive(await wait(sameSubscription(result, sub)));
       } else {
         const result = await platformApi.mobileNotify({kind:mode, actorId, confirmed:true});
+        if (!current()) return;
         setView(result);
         setActive(false);
         if (supported) {
-          const sub = await (await navigator.serviceWorker.getRegistration("/"))?.pushManager.getSubscription();
-          if (sub && await sameSubscription(view, sub)) await sub.unsubscribe();
+          const reg = await wait(navigator.serviceWorker.getRegistration("/"));
+          const sub = reg && await wait(reg.pushManager.getSubscription());
+          if (sub && await wait(sameSubscription(view, sub))) await wait(sub.unsubscribe());
         }
       }
-    } catch {
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof DOMException && err.name === "TimeoutError") {
+        showError(mode === "subscribe"
+          ? "浏览器推送服务响应超时，未开启新订阅。可以稍后重试，站内待办仍可查看。"
+          : "浏览器关闭通知超时。请刷新核对订阅状态。");
+        return;
+      }
       showError(mode === "subscribe"
         ? "未能开启。请检查登录账号、通知权限及浏览器推送服务。"
         : "请刷新核对订阅状态，也可以在浏览器设置关闭本站通知。");
     } finally {
+      operation.current = null;
       setBusy(false);
     }
   }
@@ -129,7 +149,7 @@ export function MobileNotifications() {
       <div className="v55-row">
         {supported && view.publicKey && !active &&
           <button type="button" className="v55-primary" disabled={busy}
-            onClick={() => void toggle("subscribe")}>开启本机通知</button>}
+            onClick={() => void toggle("subscribe")}>{busy ? "正在连接…" : "开启本机通知"}</button>}
         {view.subscriptionId &&
           <button type="button" disabled={busy}
             onClick={() => void toggle("unsubscribe")}>关闭本次登录的通知</button>}
