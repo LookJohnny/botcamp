@@ -1,0 +1,6 @@
+.gradle/
+local.properties
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+.native-test-*/

@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">BotCamp</string>
+    <color name="canvas">#fbfaf7</color>
+    <color name="surface">#ffffff</color>
+    <color name="ink">#1c2c25</color>
+    <color name="muted">#55655e</color>
+    <color name="accent">#185c43</color>
+    <color name="primary">#175940</color>
+    <color name="line">#dbe2db</color>
+    <color name="warning">#ae6626</color>
+    <style name="Theme.BotCamp" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/canvas</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:statusBarColor">@color/canvas</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@color/canvas</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

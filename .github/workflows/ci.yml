@@ -29,6 +29,9 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
+      - name: Verify Android text sharing, iOS declarations and web handoff
+        run: python3 -B apps/mobile/tests/check.py
+
       - name: Verify dependency manifest synchronization
         run: pnpm generate:manifest && git diff --exit-code third-party/dependency-manifest.json
 

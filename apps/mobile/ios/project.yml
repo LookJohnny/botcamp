@@ -1,0 +1,52 @@
+name: BotCampShare
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.1.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    BOTCAMP_BUNDLE: org.botcamp.share
+    BOTCAMP_GROUP: group.$(BOTCAMP_BUNDLE)
+    CODE_SIGN_ENTITLEMENTS: Shared/Share.entitlements
+    GENERATE_INFOPLIST_FILE: NO
+targets:
+  BotCamp:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes: [Info.plist]
+      - path: Shared
+        excludes: [Share.entitlements]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BOTCAMP_BUNDLE)
+        INFOPLIST_FILE: App/Info.plist
+    dependencies:
+      - target: BotCampCapture
+        embed: true
+  BotCampCapture:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Share
+        excludes: [Info.plist]
+      - path: Shared
+        excludes: [Share.entitlements]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BOTCAMP_BUNDLE).capture
+        INFOPLIST_FILE: Share/Info.plist
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+schemes:
+  BotCamp:
+    build:
+      targets:
+        BotCamp: all
+    run:
+      config: Debug
