@@ -9,6 +9,8 @@
 (clients) {
 	@client {
 		path /v1/platform/botrank /v1/platform/botrank/assistant /v1/platform/circle-hub
+		path /v1/platform/personal-agent /v1/platform/mobile-notify
+		path /v1/mcp/mobile /v1/mcp/mobile/authorize /v1/mcp/mobile/token /v1/mcp/mobile/revoke /v1/mcp/mobile/grants
 		path / /index.html /assets/* /manifest.webmanifest /sw.js /v1/regions/info
 		path /v1/platform/auth/* /v1/platform/events /v1/platform/account/export
 		path /v1/platform/region /v1/platform/region/* /v1/platform/collaboration

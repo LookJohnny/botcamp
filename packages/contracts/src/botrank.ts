@@ -1,6 +1,7 @@
 import type { BotRankConstraint, BotRankFacts, BotRankIntent, BotRankPreference, BotRankDomain, BotRankRole } from "./botrank-intent.js";
 import type { BotRankAllocation, BotRankComparison, BotRankMarketInput, BotRankNegotiationAction, BotRankNegotiationView, BotRankWeights } from "./botrank-market.js";
 import type { RankFeedback, RankTrace } from "./botrank-learning.js";
+import type { PersonalRef } from "./personal-agent.js";
 import type { CapabilityProfile } from "./botrank-capability.js";
 
 export interface RankReference { recommendationId: string; matchId: string }
@@ -23,6 +24,7 @@ export interface RankCard extends RankReference {
   questions?: string[];
 }
 export interface RankListing {
+  personalBound?: true;
   organizationName?: string;
   intentId: string;
   summary: string;
@@ -58,7 +60,7 @@ export interface RankView {
 
 export type RankAction = {circleId?:string} & (
   | {kind:"list";intentId?:string;weights?:BotRankWeights}
-  | {kind:"preview";text:string;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
+  | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
   | {kind:"publish";draftId:string;summary:string;alias:string;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
   | {kind:"withdraw";intentId:string;confirmed:true}

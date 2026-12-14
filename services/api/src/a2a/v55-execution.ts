@@ -19,6 +19,8 @@ interface ProjectBot {
 
 interface Execution extends Target {
   readonly peer?: Target;
+  /** A mobile peer has a project grant but no Runner identity. Bind the owner for block checks. */
+  readonly mobilePeerOwnerId?: string;
   readonly provider?: V55Provider;
   readonly executionKey: string;
   readonly prompt: string;
@@ -51,7 +53,7 @@ function fingerprint(input: Execution, family: string) {
     .update(JSON.stringify([
       input.executionKey, input.ownerActorId, input.botActorId, input.deviceId,
       family, input.provider ?? family, input.expiresAt, input.prompt,
-      input.peer?.ownerActorId, input.peer?.botActorId, input.peer?.deviceId,
+      input.peer?.ownerActorId ?? input.mobilePeerOwnerId, input.peer?.botActorId, input.peer?.deviceId,
     ]))
     .digest("hex");
 }
@@ -154,7 +156,9 @@ export class V55Execution {
       const bot = this.assertTarget(input);
       const provider = input.provider ?? bot.oar_runtime_family;
       if ((provider !== "local" && provider !== bot.oar_runtime_family) ||
-          (input.peer && !this.validPeer(input.ownerActorId, input.peer))) {
+          (input.peer && !this.validPeer(input.ownerActorId, input.peer)) ||
+          (input.mobilePeerOwnerId && (input.peer || input.ownerActorId === input.mobilePeerOwnerId ||
+            this.store.isBlockedEitherDirection(input.ownerActorId, input.mobilePeerOwnerId)))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403,
           "本次模型或对方的执行授权无效。");
       }
@@ -183,7 +187,7 @@ export class V55Execution {
         (job_id, execution_key, fingerprint, expires_at, provider, peer_owner_id, peer_bot_id, peer_device_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
         job.job_id, input.executionKey, digest, input.expiresAt, provider,
-        input.peer?.ownerActorId ?? null, input.peer?.botActorId ?? null, input.peer?.deviceId ?? null,
+        input.peer?.ownerActorId ?? input.mobilePeerOwnerId ?? null, input.peer?.botActorId ?? null, input.peer?.deviceId ?? null,
       );
       return job.job_id;
     });
@@ -210,9 +214,12 @@ export class V55Execution {
       ? { ownerActorId: bound.peer_owner_id, botActorId: bound.peer_bot_id, deviceId: bound.peer_device_id }
       : null;
     if (peer && !this.validPeer(target.ownerActorId, peer)) return null;
+    const mobilePeerOwnerId = !peer && bound.peer_owner_id;
+    if (mobilePeerOwnerId && (bound.peer_bot_id || bound.peer_device_id ||
+        this.store.isBlockedEitherDirection(target.ownerActorId, mobilePeerOwnerId))) return null;
     const digest = fingerprint({
       ...target, executionKey: bound.execution_key, prompt: job.prompt, expiresAt: bound.expires_at,
-      provider: bound.provider, ...(peer ? { peer } : {}),
+      provider: bound.provider, ...(peer ? { peer } : {}), ...(mobilePeerOwnerId ? { mobilePeerOwnerId } : {}),
     }, job.oar_runtime_family);
     return digest === bound.fingerprint ? { expiresAt: bound.expires_at, provider: bound.provider } : null;
   }

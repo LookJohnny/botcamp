@@ -1,4 +1,5 @@
 import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
+import {matchingSource, personalRequest, sourceFor} from "./personal.js";
 import {sampleProgress} from "./sampling.js";
 import {agreementRequest} from "./agreements.js";
 import { canUseCommerceRecommendation } from "./market-commerce.js";
@@ -82,6 +83,10 @@ export class BotRankService {
     this.talks=new BotRankNegotiations(this.db);
   }
 
+  personal(owner:string,input:unknown){
+    return personalRequest(this.db,this.index,owner,input);
+  }
+
   private agent(owner:string,id:unknown){
     const key=clean(id,128,"助手");
     if(!this.db.prepare("SELECT 1 FROM platform_actors WHERE actor_id=? AND owner_actor_id=? AND kind='bot'").get(key,owner))denied();
@@ -104,10 +109,18 @@ export class BotRankService {
       const g=access(this.db,owner,a.circleId,write);
       let result:RankView;
       if(a.kind==="preview"){
-        if(delegated && (a.model || a.capability || a.previousId || a.agentId || a.organization))denied();
+        if(delegated && (a.personalRef!==undefined || a.model || a.capability || a.previousId || a.agentId || a.organization))denied();
         if(a.organization!==undefined && (a.organization!==true || !g.circle || a.capability || a.agentId ||
           !organizationName(this.db,owner,g.scope)))denied("仅圈主本人可以代表本圈组织提供服务。");
         const previous=a.previousId?decode(active(this.db,owner,g,clean(a.previousId,128,"原需求"))):undefined;
+        const inherited=a.previousId ? sourceFor(this.db,owner,a.previousId) : undefined;
+        if(inherited && a.personalRef!==undefined &&
+          (a.personalRef?.id!==inherited.id || a.personalRef?.version!==inherited.version))stale("请单独创建新需求。");
+        const source=a.personalRef===undefined ? inherited : a.personalRef;
+        if(source!==undefined){
+          if(a.organization || a.agentId)denied("个人资料仅用于本人的需求。");
+          matchingSource(this.db,owner,source);
+        }
         // A correction cannot inherit a private credential without a fresh selection.
         if(previous && previous.role==="supply" && previous.facts.verified===true){
           delete previous.facts.verified;
@@ -131,10 +144,14 @@ export class BotRankService {
           const draftId=randomUUID();
           const now=Date.now();
           atomic(this.db,()=>rankContext(this.db,owner,g.scope,()=>{
+            if(source!==undefined)matchingSource(this.db,owner,source,true);
+            if(a.previousId)active(this.db,owner,g,a.previousId);
             this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
             this.db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,capability,previous,form,created)
               VALUES(?,?,?,?,'draft',?,?,?,?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),
               cap?JSON.stringify(cap):"",a.previousId??"",JSON.stringify(a.fields??{}),now);
+            if(source!==undefined)this.db.prepare("INSERT INTO br_personal_links(intent,owner,memory,version) VALUES(?,?,?,?)")
+              .run(draftId,owner,source.id,source.version);
           }));
           result={...empty(),draftId,draft,...(cap?{draftCapability:cap}:{})};
           if(a.model&&!draft.evidence.some(e=>e.source==="agent"))result.notice="模型没有补充可核验字段，已保留规则结果。";
@@ -146,7 +163,12 @@ export class BotRankService {
         });
       }
       if(g.circle)result.circleId=g.circle;
-      if(!delegated && (a.kind==="list"||a.kind==="publish")){
+      if(!delegated && (result.intents.length || a.kind==="list"||a.kind==="publish")){
+        if(result.intents.length){
+          const bound=new Set(this.db.prepare(`SELECT p.intent FROM br_personal_links p JOIN br_intents i ON i.id=p.intent
+            WHERE p.owner=? AND i.scope=? AND i.status='active'`).all(owner,g.scope).map(r=>r.intent));
+          for(const item of result.intents)if(bound.has(item.intentId))item.personalBound=true;
+        }
         result.localModel=!!localModelSettings();
         result.cloudModel=!!this.store.getFirstConfiguredCloudProviderForActor(owner)?.api_key;
       }
@@ -171,8 +193,14 @@ export class BotRankService {
     if(row.capability)checkedCapability(db,owner,JSON.parse(row.capability));
     if(!Array.isArray(a.disclosed) || a.disclosed.length>48 ||
       !a.disclosed.every(k=>validField(k)&&Object.hasOwn(i.facts,k)))invalid("只能选择已核实的披露字段。");
-    const expires=a.expiresAt??now+30*day;
+    const source=sourceFor(db,owner,row.id);
+    const sourceExpiry=source?matchingSource(db,owner,source,true).expiresAt:undefined;
+    let expires=a.expiresAt??now+30*day;
     if(!Number.isSafeInteger(expires) || expires<now+1000 || expires>now+90*day)invalid("有效期必须在未来 90 天以内。");
+    if(sourceExpiry!==undefined){
+      expires=Math.min(expires,sourceExpiry);
+      if(expires<now+1000)stale("资料临近到期，请重新核对。");
+    }
     if(a.autonomy!==undefined && !["none","clarify","propose"].includes(a.autonomy))invalid("请核对助手权限。");
     i.expiresAt=expires;i.autonomy=a.autonomy??"none";i.disclosure="scope";i.confirmed=true;
     row.alias=clean(a.alias,32,"化名");row.summary=clean(a.summary,180,"公开简介");
@@ -185,6 +213,11 @@ export class BotRankService {
       withdraw(db,this.index,old as unknown as IntentRow);
     const duplicate=db.prepare("SELECT id FROM br_intents WHERE status='active' AND owner=? AND scope=? AND fingerprint=?")
       .get(owner,g.scope,fingerprint);
+    if(duplicate && source) {
+      const existing=sourceFor(db,owner,String(duplicate.id));
+      if(existing?.id!==source.id || existing.version!==source.version)
+        stale("已有来自其他资料的相同需求，请先核对原需求。");
+    }
     if(duplicate && (!row.previous || row.previous===duplicate.id))return recommendations(db,this.index,owner,g,String(duplicate.id));
     if(duplicate)stale("已有相同的需求。");
     if(row.previous)withdraw(db,this.index,active(db,owner,g,row.previous));

@@ -138,6 +138,7 @@ test("HTTPS pilot → public → pilot retains sessions, signed regional identit
   // Use the same account at the gateway and both AWS entry points. A working
   // home page can otherwise hide a missing client route in the proxy.
   const routes = [
+    ["/v1/platform/personal-agent", {kind:"list"}, "items"],
     ["/v1/platform/botrank", {kind:"list"}, "cards"],
     ["/v1/platform/botrank/assistant", {kind:"list"}, "cards"],
     ["/v1/platform/circle-hub", {kind:"discover"}, "circles"],

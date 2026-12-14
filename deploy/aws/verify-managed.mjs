@@ -143,7 +143,7 @@ test("managed " + mode + " database, TLS and actual gateway cold restart", {time
       const result = move("import");
       sql("REVOKE CREATE ON DATABASE botcamp FROM botcamp_app;", "botcamp");
       assert.equal(result.dataSha256,move("verify").dataSha256);
-      assert.equal(result.protectedTables,14);
+      assert.equal(result.protectedTables,16);
     }
     const flags = sql("SELECT rolsuper, rolbypassrls, rolcreaterole, has_database_privilege(rolname, 'botcamp','CREATE') FROM pg_roles WHERE rolname='botcamp_app';");
     assert.equal(flags,"f|f|f|f");

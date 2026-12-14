@@ -101,6 +101,17 @@ export function migrate(db:DatabaseSync) {
       expires INTEGER NOT NULL,structured TEXT NOT NULL,alias TEXT NOT NULL DEFAULT '',summary TEXT NOT NULL DEFAULT '',
       disclosed TEXT NOT NULL DEFAULT '[]',capability TEXT NOT NULL DEFAULT '',previous TEXT NOT NULL DEFAULT '',
       form TEXT NOT NULL DEFAULT '{}',fingerprint TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS br_personal(
+      id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      version INTEGER NOT NULL,updated INTEGER NOT NULL,expires INTEGER NOT NULL,
+      entry_json TEXT NOT NULL, fingerprint TEXT NOT NULL,UNIQUE(owner,fingerprint));
+    CREATE INDEX IF NOT EXISTS br_personal_owner ON br_personal(owner,expires);
+    CREATE TABLE IF NOT EXISTS br_personal_links(
+      intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
+      owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      memory TEXT NOT NULL REFERENCES br_personal(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS br_personal_source ON br_personal_links(owner,memory);
     CREATE INDEX IF NOT EXISTS br_owner ON br_intents(owner,scope,status,created DESC);
     CREATE INDEX IF NOT EXISTS br_expiry ON br_intents(expires);
     CREATE INDEX IF NOT EXISTS br_draft_expiry ON br_intents(expires) WHERE status='draft';

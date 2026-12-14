@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { it, expect } from "vitest";
 import type { Node } from "typescript";
 import { BotCampApiGateway } from "../services/api/src/index.js";
+import { mobileNotifyFor } from "../services/api/src/mobile-notify.js";
 import { botRankFor } from "../services/api/src/botrank/service.js";
 import { pgNative } from "../services/api/src/storage/postgres.js";
 import { translateQuery } from "../services/api/src/storage/pg-query.js";
@@ -57,6 +58,9 @@ it.runIf(url)("prepares the API's static queries on a new PostgreSQL schema",asy
   const db=gateway.platformStore.getDatabaseHandle();
   try{
     botRankFor(gateway.platformStore);
+    // Initialize the optional subscription store via the same constructor as
+    // the status route. No push provider, subscription or network is needed.
+    mobileNotifyFor(gateway.platformStore);
     if(!sampleSchema)throw new Error("Missing the lazy sampling schema");
     db.exec(sampleSchema);
     const failures:string[]=[];

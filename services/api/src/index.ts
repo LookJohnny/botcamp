@@ -1,6 +1,8 @@
 import { assertRegionLock, relayConfigFromEnv, type RelayConfig } from "./a2a/region-relay.js";
 import { RegionService } from "./a2a/region.js";
-import { collaborationFor } from "./a2a/v55-projects.js";
+import { collaborationFor, closeCollaboration } from "./a2a/v55-projects.js";
+import { handleMobileRemote, isMobileRemoteForm } from "./mobile-remote.js";
+import { tickMobileNotifications, stopMobileNotifications } from "./mobile-notify.js";
 import {PostgresTasks} from "./storage/pg-async.js";
 import {botRankFor} from "./botrank/service.js";
 import {isPostgres} from "./storage/postgres.js";
@@ -2612,6 +2614,7 @@ export class BotCampApiGateway {
     const prunedHeartbeats = this.pruneExpiredRunnerHeartbeats(nowMs);
     const prunedStaticAssets = this.pruneInvalidStaticAssets();
     collaborationFor(this.platformStore).advanceDue();
+    tickMobileNotifications(this.platformStore);
 
     return Object.freeze({
       expired_runner_jobs: expiredJobs.length,
@@ -2650,6 +2653,8 @@ export class BotCampApiGateway {
       }
       this.eventLoopHistogram = null;
     }
+    stopMobileNotifications(this.platformStore);
+    closeCollaboration(this.platformStore);
     this.regions?.close();
     this.campActivityTracker.close();
     this.platformEvents.close();
@@ -4260,6 +4265,8 @@ export class BotCampApiGateway {
     const pathname = parsedUrl.pathname;
 
     try {
+      const mobileRemote = await handleMobileRemote(this.platformStore,req,parsedUrl,headers);
+      if (mobileRemote) return mobileRemote;
       if (req.method === "GET" && pathname === "/v1/regions/info") {
         return {status:200,headers:{"cache-control":"no-store"},body:{
           region:this.regions?.relay.region ?? null,
@@ -6887,7 +6894,7 @@ export class BotCampApiGateway {
     }
 
     let parsedBody: unknown = undefined;
-    if (rawBody.trim().length > 0) {
+    if (rawBody.trim().length > 0 && !isMobileRemoteForm(params.url)) {
       try {
         parsedBody = JSON.parse(rawBody) as unknown;
       } catch {

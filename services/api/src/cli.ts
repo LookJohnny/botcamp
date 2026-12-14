@@ -12,6 +12,8 @@ import {
 } from "@botcamp/contracts";
 import {postgresFromEnv} from "./storage/postgres.js";
 import {redisBusFromEnv} from "./storage/redis-bus.js";
+import { personalPrompt, parsePersonalSummary } from "@botcamp/contracts";
+import { mobileNotifyFor } from "./mobile-notify.js";
 import { botRankFor } from "./botrank/service.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
 import { runAdmissionCli } from "./registration-admission.js";
@@ -145,7 +147,7 @@ function parseStrictPort(
 
 const collabActions = [
   "save", "remove", "feedback", "invite", "accept", "decline", "withdraw",
-  "message", "grant", "stop", "approve", "revise",
+  "message", "grant", "submit-step", "stop", "approve", "revise",
 ] satisfies V55Action["kind"][];
 
 function invalidCli(message: string): never {
@@ -273,6 +275,16 @@ const regionActions = [
 const regionalReads = ["home", "sync", "messages"];
 
 async function collabCommand(args: readonly string[]) {
+  if (args[0] === "personal" && ["--help","-h"].includes(args[1]??"")) return {
+    usage: "collab personal (--db-path FILE | --api-url URL | --postgres) [--json PersonalAction] (BOTCAMP_SESSION_TOKEN)",
+    actions:["list","save","replace","delete","clear"],
+    privacy:"Use --json - to read a human-confirmed action from standard input. Matching requires separate permission and publication.",
+    offline:"collab personal prompt [source] | collab personal parse [source] (read summary from stdin)"
+  };
+  if (args[0] === "personal" && (args[1]==="prompt"||args[1]==="parse")) {
+    const source=args[2]??"AI";
+    return args[1]==="prompt"?{prompt:personalPrompt(source)}:{items:parsePersonalSummary(fs.readFileSync(0,"utf8"),source)};
+  }
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
     actions:["list","preview","publish","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
@@ -296,7 +308,7 @@ async function collabCommand(args: readonly string[]) {
   };
   if (args[0] === "--help" || args[0] === "-h") return {
     usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL> | --postgres) --token <human session> [--json <object>]",
-    actions: ["home", ...collabActions, "shelf"],
+    actions: ["home", ...collabActions, "shelf","personal","mobile-notify"],
     regional: "collab region --help",
     circles: "collab circle --help",
     ranking: "collab botrank --help",
@@ -317,7 +329,7 @@ async function collabCommand(args: readonly string[]) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf","circle","botrank",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -325,7 +337,7 @@ async function collabCommand(args: readonly string[]) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || action === "botrank") && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -334,12 +346,12 @@ async function collabCommand(args: readonly string[]) {
   }
   if ((action === "shelf") !== !!file) invalidCli("Specify --shelf-file only for the shelf command.");
   if (!token) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "A human session token is required.");
-  const input: unknown = JSON.parse(values.json ?? "{}");
+  const input: unknown = JSON.parse(values.json==="-"?fs.readFileSync(0,"utf8"):values.json ?? "{}");
   if (!jsonObject(input)) invalidCli("--json must contain an object.");
-  if (action !== "shelf" && action !== "circle" && action !== "botrank" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
+  if (action !== "shelf" && action !== "circle" && action !== "botrank" && action!=="personal" && action!=="mobile-notify" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
   if (action === "home" && input.cursor !== undefined && typeof input.cursor !== "string") invalidCli("Invalid cursor.");
   const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
-  const body = ["home", "shelf", "circle","botrank"].includes(action) ? undefined : { ...input, kind: action };
+  const body = ["home", "shelf", "circle","botrank","personal","mobile-notify"].includes(action) ? undefined : { ...input, kind: action };
 
   async function request(route: string, payload?: Record<string, unknown>) {
     let response: Response;
@@ -397,6 +409,16 @@ async function collabCommand(args: readonly string[]) {
     }
     if (actor && actor.kind !== "human") {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
+    }
+    if (action === "personal") {
+      const data=values.json===undefined?{kind:"list"}:input;
+      if (!local || !actor) return await request("/v1/platform/personal-agent",data);
+      return botRankFor(local).personal(actor.actor_id,data);
+    }
+    if (action === "mobile-notify") {
+      const data=values.json===undefined?{kind:"status"}:input;
+      if (!local || !actor) return await request("/v1/platform/mobile-notify",data);
+      return mobileNotifyFor(local).request(actor.actor_id,data,token);
     }
     if (action === "botrank") {
       const rankAction = values.json === undefined ? { kind: "list" } : input;

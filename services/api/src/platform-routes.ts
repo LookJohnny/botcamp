@@ -1,3 +1,5 @@
+import { mobileRemoteEnabled } from "./mobile-remote.js";
+import { mobileNotifyFor } from "./mobile-notify.js";
 import { botRankFor } from "./botrank/service.js";
 import type { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
@@ -2860,6 +2862,18 @@ export async function handlePlatformRoute(
       throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
     }
     return {status:200,headers:{"cache-control":"private, no-store"},body:result};
+  }
+
+  if ((pathname === "/v1/platform/personal-agent" || pathname === "/v1/platform/mobile-notify") && method === "POST") {
+    const token = resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (me.kind !== "human" || searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
+    assertJsonContentTypeForAuth(headers,req.rawBody);
+    const input = asObject(req.body);
+    const body = pathname === "/v1/platform/personal-agent"
+      ? {...botRankFor(ctx.store).personal(me.actor_id,input),remoteEnabled:mobileRemoteEnabled(ctx.store)}
+      : mobileNotifyFor(ctx.store).request(me.actor_id,input,token);
+    return {status:200,headers:{"cache-control":"private, no-store"},body};
   }
 
   if ((pathname === "/v1/platform/botrank" || pathname === "/v1/platform/botrank/assistant") && method === "POST") {

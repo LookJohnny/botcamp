@@ -49,8 +49,11 @@ async function seed(store) {
   db.prepare(`INSERT INTO task_commercial_compilations(task_id,host_actor_id,delivery_weeks,created_at,updated_at)
     VALUES (?,?,?,?,?)`).run(taskId, a, 30 / 7, now, now);
   const service = botRankFor(store);
+  const [personal]=service.personal(b,{kind:"save",confirmed:true,items:[{kind:"need",source:"AI",
+    text:"保温杯采购偏好",days:4,basis:"explicit",scope:"matching"}]}).items;
   const publish = async (id, role, text) => {
-    const { draftId } = await service.request(id, { kind: "preview", domain: "trade", role, text });
+    const { draftId } = await service.request(id, { kind: "preview", domain: "trade", role, text,
+      ...(id===b?{personalRef:{id:personal.id,version:personal.version}}:{}) });
     return service.request(id, { kind: "publish", draftId, confirmed: true, summary: "保温杯",
       alias: role === "supply" ? "工厂" : "买家", disclosed: ["product"] });
   };
@@ -88,6 +91,10 @@ async function verifyUser(store, fixture) {
   assert.deepEqual(store.getUploadRawForActor(upload, a).data, content);
   assert.throws(() => store.getUploadRawForActor(upload, c), { httpStatus: 403 });
   const service = botRankFor(store);
+  assert.equal(service.personal(a,{kind:"list"}).items.length,0);
+  const [source]=service.personal(b,{kind:"list"}).items;
+  assert.equal(source.text,"保温杯采购偏好");
+  assert.equal(store.getDatabaseHandle().prepare("SELECT memory FROM br_personal_links WHERE intent=? AND owner=?").get(intentId,b).memory,source.id);
   const talk = owner => service.request(owner, { kind: "negotiate", matchId, action: { op: "view" } });
   assert.equal((await talk(b)).negotiation.myPolicy.maxPriceMinor, 2377);
   assert.ok(!JSON.stringify((await talk(a)).negotiation).includes("2377"));
@@ -135,7 +142,7 @@ try {
   assert.ok(imported.tableCount > 100 && imported.sequences > 100);
   assert.ok(imported.tables.some(t => t.name === "br_matches" && t.count === 1));
   assert.equal(imported.inventory.files, 1);
-  assert.equal(imported.protectedTables, 14);
+  assert.equal(imported.protectedTables, 16);
   const verified = JSON.parse(execFileSync(process.execPath, [
     fileURLToPath(new URL("../../scripts/postgres-migrate.mjs", import.meta.url)), "verify", "--offline",
     "--schema", namespace, "--bundle", bundle, "--blobs", blobs, "--trusted", trusted,

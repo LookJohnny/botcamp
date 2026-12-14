@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
-import { collaborationEndpoint, collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction } from "@botcamp/contracts";
+import { personalPrompt, parsePersonalSummary, collaborationEndpoint, collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction } from "@botcamp/contracts";
 import type {
   A2ADirectorySearchParams,
   RankAction, RankView, BotRankMarketInput,
@@ -167,6 +167,16 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
     }),
   ]);
 
+const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
+  {name:"personal.prompt",description:"Get a profile summary template. Does not read the owner's archive.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{source:{type:"string",maxLength:40}}}},
+  {name:"personal.parse",description:"Locally preview assistant-supplied text for human review. Cannot save, share or publish.",
+    inputSchema:{type:"object",additionalProperties:false,required:["text"],
+      properties:{text:{type:"string",maxLength:40000},source:{type:"string",maxLength:40}}}},
+  {name:"personal.pending",description:"Get only the owner's pending project count.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+]);
+
 const circleTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   { name: "circle.view", description: "Read active listings and match reasons in one explicitly delegated circle.",
     inputSchema: { type: "object", required: ["circleId"], additionalProperties: false, properties: { circleId: { type: "string" } } } },
@@ -209,6 +219,7 @@ export const BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS_BY_SCOPE = Object.freeze({
   regional: regionalTools,
   circle: circleTools,
   botrank: rankTools,
+  personal: personalTools,
 });
 // The V54 SDK exports the six task tools. Collaboration requires a separate delegation.
 export const BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS = BUILTIN_REVERSE_MCP_TOOL_DESCRIPTORS_BY_SCOPE.task;
@@ -264,13 +275,13 @@ const humanOnly = () => new ReverseMcpError(
 );
 
 function disallowedTool(name: unknown) {
-  if (typeof name === "string" && (name.startsWith("botrank.") || name.startsWith("collaboration.") || name.startsWith("region.") || name.startsWith("circle.") ||
+  if (typeof name === "string" && (name.startsWith("personal.") || name.startsWith("botrank.") || name.startsWith("collaboration.") || name.startsWith("region.") || name.startsWith("circle.") ||
       ["grant", "accept", "approve", "sharing"].includes(name))) return humanOnly();
   return new ReverseMcpError("Unknown or disallowed Reverse MCP tool.", 400, "VALIDATION_FAILED");
 }
 
 function checkCollaborationArguments({ tool_name, arguments: args }: ReverseMcpToolCallInput) {
-  const rank = rankTools.find(tool=>tool.name===tool_name);
+  const rank = rankTools.find(tool=>tool.name===tool_name) ?? personalTools.find(tool=>tool.name===tool_name);
   if(rank){
     const properties=rank.inputSchema.properties as Record<string,unknown>;
     if(Object.keys(args).some(k=>!Object.hasOwn(properties,k)))throw humanOnly();
@@ -492,7 +503,7 @@ export class ReverseMcpClient {
     if (!isReverseMcpToolName(input.tool_name)) {
       throw disallowedTool(input.tool_name);
     }
-    if (input.tool_name.startsWith("botrank.") || input.tool_name.startsWith("collaboration.") || input.tool_name.startsWith("region.") || input.tool_name.startsWith("circle.")) {
+    if (input.tool_name.startsWith("personal.") || input.tool_name.startsWith("botrank.") || input.tool_name.startsWith("collaboration.") || input.tool_name.startsWith("region.") || input.tool_name.startsWith("circle.")) {
       checkCollaborationArguments(input);
       if (!this.#localBridgeSecret || this.#reverseMcpToken) {
         throw new ReverseMcpError("A task grant does not delegate collaboration.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
@@ -775,6 +786,7 @@ class CollaborationTools {
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
     this.#scope = {
       projectIds: [...scope.projectIds],
+      personal: {drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true},
       ...(scope.botrank?{botrank:{
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
         feedback:scope.botrank.feedback===true,clarify:scope.botrank.clarify===true,counteroffer:scope.botrank.counteroffer===true,
@@ -794,7 +806,7 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+  async #request(path: string, message?: {kind:"status"} | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
     Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
@@ -824,6 +836,7 @@ class CollaborationTools {
     const tools = collaborationTools.filter(tool =>
       tool.name === "collaboration.status" || this.#scope.allowPropose);
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
+    tools.push(...personalTools.filter(t=>t.name==="personal.pending"?this.#scope.personal?.pendingCount:this.#scope.personal?.drafts));
     const rank=this.#scope.botrank;
     if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
       t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true));
@@ -930,6 +943,24 @@ class CollaborationTools {
 
   async callTool(input: ReverseMcpToolCallInput): Promise<ReverseMcpToolCallResult> {
     const { tool_name, arguments: args } = input;
+    if (tool_name.startsWith("personal.")) {
+      checkCollaborationArguments(input);
+      const done=(data:Record<string,unknown>):ReverseMcpToolCallResult=>({ok:true,tool_name,trace_id:"trc_"+randomUUID(),data});
+      if(tool_name==="personal.pending" && this.#scope.personal?.pendingCount){
+        const result=await this.#request("/v1/platform/mobile-notify",{kind:"status"}) as {pendingCount:number};
+        return done({pendingCount:result.pendingCount});
+      }
+      if(!this.#scope.personal?.drafts)throw humanOnly();
+      await this.#request(collaborationEndpoint({links:true}));
+      const source=args.source??"AI";
+      if(typeof source!=="string"||source.length>40)throw humanOnly();
+      if(tool_name==="personal.prompt")return done({prompt:personalPrompt(source)});
+      if(tool_name==="personal.parse" && typeof args.text==="string") {
+        try { return done({items:parsePersonalSummary(args.text,source),status:"pending_owner_review"}); }
+        catch { throw new ReverseMcpError("Check the supplied summary.",400,"VALIDATION_FAILED"); }
+      }
+      throw humanOnly();
+    }
     if (tool_name.startsWith("botrank.")) return this.#rank(input);
     if (tool_name.startsWith("region.")) return this.#regional(input);
     if (tool_name.startsWith("circle.")) return this.#circle(input);

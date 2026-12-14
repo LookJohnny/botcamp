@@ -342,6 +342,9 @@ export type ReverseMcpToolName =
   | "collaboration.propose"
   | "circle.view"
   | "circle.suggest"
+  | "personal.prompt"
+  | "personal.parse"
+  | "personal.pending"
   | "botrank.list"
   | "botrank.preview"
   | "botrank.feedback"
@@ -355,6 +358,8 @@ export type ReverseMcpToolName =
 
 /** Explicit local delegation. A V54 task grant never implies access to a project. */
 export interface CollaborationMcpScope {
+  /** Template and local preview only. No archive read/write or confirmation. */
+  readonly personal?: { readonly drafts?: boolean; readonly pendingCount?: boolean };
   readonly projectIds: readonly string[];
   readonly readOpportunities?: boolean;
   /** Explicit, immutable delegation for reading member listings and proposing private drafts.
@@ -394,12 +399,12 @@ export function collaborationEndpoint(options: {
 /** An allow-list projection keeps messages, drafts, contact details and device grants private. */
 export function collaborationProjectStatus(project: V55Project) {
   const { id, title, phase, round, side, myGrant, peerGranted, artifact, updatedAt } = project;
-  const pending = phase === "proposal" ? "pending_bilateral_grant"
+  const pending = project.manualStep ? "pending_manual_step" : phase === "proposal" ? "pending_bilateral_grant"
     : phase === "review" ? "pending_bilateral_approval"
     : phase === "invited" ? "pending_invitation" : null;
   return {
     id, title, phase, round, updatedAt, pending,
-    needsAction: (phase === "invited" && side === "guest") ||
+    needsAction: !!project.manualStep || (phase === "invited" && side === "guest") ||
       (phase === "proposal" && !myGrant) || (phase === "review" && !artifact?.mineAccepted),
     myGranted: !!myGrant, peerGranted,
     version: artifact?.version ?? project.previous[0]?.version ?? 0,

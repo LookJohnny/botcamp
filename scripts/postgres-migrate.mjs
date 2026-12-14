@@ -193,7 +193,11 @@ function sqliteToPg({ mode, url, namespace, bundle, blobs, trusted }) {
       for (const def of model.rest) pg.exec(def.ddl);
       vectors = rebuildPgVectors(pg);
       initSharedState(pg);
-      if (model.tables.some(t => t.name === "br_intents")) initRankPolicies(pg);
+      // Preserve the exact catalog of pre-mobile bundles until the first gateway start.
+      const personal = model.tables.filter(t => ["br_personal","br_personal_links"].includes(t.name));
+      const hasRank = model.tables.some(t => t.name === "br_intents");
+      assert.ok(!personal.length || (hasRank && personal.length === 2), "Incomplete personal archive");
+      if (hasRank) initRankPolicies(pg,personal.length === 2);
       analyzeRankImport(pg);
     }
     const protectedTables = checkPolicies(run);
