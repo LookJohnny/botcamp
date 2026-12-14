@@ -1,5 +1,5 @@
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
-import { managedBudget, managedReply, managedTimeoutMs, sameBudget } from "./v55-managed.js";
+import { managedBudget, managedConcurrency, managedReply, managedTimeoutMs, sameBudget } from "./v55-managed.js";
 import { learning } from "../botrank/store.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -451,6 +451,7 @@ export class V55Collaboration {
     const text = redactSensitiveDiagnostics(field(input, job.maxChars));
     if (!text.trim() || text.length > job.maxChars) invalid("请检查本步正文和字数上限。");
     job.output = { text, completedAt: now() };
+    delete job.startedAt;
     job.prompt = "";
     this.advance(r);
   }
@@ -599,26 +600,44 @@ export class V55Collaboration {
     return true;
   }
 
+  /** Read durable reservations under the same writer lock as claimManaged, including other gateways. */
+  private managedFull(limit: number) {
+    if (this.running.size >= limit) return true;
+    const busy = new Set(this.running.keys());
+    // Only active rooms can hold slots. Older completed steps may still have startedAt.
+    const rows = this.db.prepare(`SELECT state FROM v55_rooms WHERE due IS NOT NULL
+      AND phase IN ('planning','writing','merging','reviewing') AND instr(state,'"startedAt"') > 0`).all();
+    for (const row of rows) {
+      for (const job of Object.values(raw(row).mobile ?? {})) {
+        if (job.provider === "managed" && !job.output && job.startedAt !== undefined) busy.add(job.id);
+      }
+      if (busy.size >= limit) return true;
+    }
+    return false;
+  }
+
   /** Reserve before I/O. A lost response consumes its slot and cannot trigger an automatic replay. */
-  private claimManaged(r: Room) {
+  private claimManaged(r: Room, full: () => boolean) {
     const waiting = Object.values(r.mobile ?? {}).filter(w => w.provider === "managed" && !w.output);
     if (waiting.some(w => w.startedAt !== undefined && Date.now() >= w.startedAt + managedTimeoutMs)) {
       conflict("站点模型超时或服务已重启。已停止本轮，不会自动重试。");
     }
-    if (this.running.size >= 2) return;
     const job = waiting.find(w => w.startedAt === undefined);
     if (!job) return;
+    if (full()) return "queued";
     const grant = r.grants[job.side];
-    if (grant?.provider !== "managed") denied();
+    const peer = r.grants[opposite(job.side)];
+    if (grant?.provider !== "managed" || !peer) denied();
     job.startedAt = Date.now();
-    return { job, budget: grant.budget };
+    const deadline = Math.min(job.startedAt + managedTimeoutMs, Date.parse(grant.expiresAt), Date.parse(peer.expiresAt));
+    return { job, budget: grant.budget, deadline };
   }
 
-  private async dispatchManaged(roomId: string, job: MobileWork, budget: V55ManagedBudget) {
+  private async dispatchManaged(roomId: string, job: MobileWork, budget: V55ManagedBudget, deadline: number) {
     const controller = new AbortController();
     this.running.set(job.id, controller);
     try {
-      const text = await managedReply(job.prompt, budget, controller.signal).catch(() => null);
+      const text = await managedReply(job.prompt, budget, controller.signal, deadline).catch(() => null);
       if (controller.signal.aborted || !this.db.isOpen) return;
       this.store.runAtomicTransaction(() => {
         // Do not write the pre-request copy back over a withdrawal, a new round, or the peer's work.
@@ -630,9 +649,8 @@ export class V55Collaboration {
             !active.includes(room.phase) || current.startedAt === undefined) return;
         try {
           this.validate(room);
-          if (text === null || Date.now() >= current.startedAt + managedTimeoutMs) {
-            conflict("站点模型未返回有效正文。请检查模型后重新授权。");
-          }
+          if (Date.now() >= deadline) conflict("站点模型超时。已停止本轮，不会自动重试。");
+          if (text === null) conflict("站点模型未返回有效正文。请检查模型后重新授权。");
           this.finishMobile(room, current, text);
         } catch (err) {
           if (!(err instanceof BotCampApiError)) throw err;
@@ -648,7 +666,12 @@ export class V55Collaboration {
   /** Also runs at gateway startup. A project resumes even if nobody has the page open. */
   advanceDue() {
     this.discovery.resumeDue();
-    const due = this.db.prepare("SELECT id FROM v55_rooms WHERE due<=? ORDER BY due LIMIT 100").all(Date.now());
+    const checkAt = Date.now();
+    const limit = managedConcurrency();
+    let full = false;
+    // Cache only exhaustion for this sweep. Every actual reservation rechecks the database.
+    const slotsFull = () => full ||= this.managedFull(limit);
+    const due = this.db.prepare("SELECT id FROM v55_rooms WHERE due<=? ORDER BY due, updated, id LIMIT 100").all(checkAt);
     for (const {id} of due) {
       if (typeof id !== "string") continue;
       const claim = this.store.runAtomicTransaction(() => {
@@ -661,7 +684,12 @@ export class V55Collaboration {
         }
         try {
           if (!this.advance(room)) {
-            const work = this.claimManaged(room);
+            const work = this.claimManaged(room, slotsFull);
+            if (work === "queued") {
+              // Let waiting rooms go before a just-served room's next step on the next sweep.
+              this.db.prepare("UPDATE v55_rooms SET due=? WHERE id=?").run(checkAt+1000,id);
+              return;
+            }
             if (work) this.save(room);
             this.db.prepare("UPDATE v55_rooms SET due=? WHERE id=?").run(Date.now()+2000,id);
             return work;
@@ -674,7 +702,7 @@ export class V55Collaboration {
       });
       if (claim) {
         // Keep outbound model work out of the synchronous DB transaction and the maintenance timer.
-        void this.dispatchManaged(id, claim.job, claim.budget).catch(() => {
+        void this.dispatchManaged(id, claim.job, claim.budget, claim.deadline).catch(() => {
           // Preserve the durable claim for timeout recovery. Never log model content or retry.
           console.error("Project model receipt unavailable, waiting for claim timeout.");
         });

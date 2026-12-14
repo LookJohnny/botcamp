@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { V55Home, V55Project } from "../packages/contracts/src/index.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { runCollabCli } from "../services/api/src/cli.js";
-import { collaborationFor, closeCollaboration } from "../services/api/src/a2a/v55-projects.js";
+import { collaborationFor, closeCollaboration, V55Collaboration } from "../services/api/src/a2a/v55-projects.js";
 import { LocalReverseMcpBridge } from "../apps/runner/src/a2a-mcp-bridge.js";
 
 const cleanup: (() => Promise<void> | void)[] = [];
@@ -42,6 +42,7 @@ async function setup() {
   vi.useFakeTimers({toFake:["Date"]});
   vi.stubEnv("BOTCAMP_PROJECT_LOCAL_MODEL", undefined);
   vi.stubEnv("BOTCAMP_PROJECT_LOCAL_PORT", undefined);
+  vi.stubEnv("BOTCAMP_PROJECT_LOCAL_CONCURRENCY", undefined);
   const gw = new BotCampApiGateway({deploymentMode:"saas", cleanWorkspaceBootstrap:true, autoSeedPlatform:false,
     maintenanceIntervalMs:600_000, allowDevImpersonation:false});
   cleanup.push(() => gw.close());
@@ -87,7 +88,7 @@ async function setup() {
     vi.setSystemTime(Date.now()+5000);
     service.advanceDue();
   };
-  return {a,b,gw,store,service,grant,round,propose,tick,url,person};
+  return {a,b,gw,store,service,grant,round,propose,tick,url,person,save};
 }
 
 /** Real localhost transport, synthetic model. No user data, external service or account model. */
@@ -248,6 +249,155 @@ describe("No-device collaboration", () => {
     const p = await a.view();
     expect(p.phase).toBe("stopped");
     expect(JSON.stringify(p)).not.toContain("迟到的分工");
+  });
+
+  it("queues the second draft until a slot is free, keeping both original 90 second limits", async () => {
+    const {a,b,grant,store,tick} = await setup();
+    const draftA = Promise.withResolvers<string>();
+    const draftB = Promise.withResolvers<string>();
+    const calls = await model(async i => ["分工",draftA.promise,draftB.promise,"成稿","复核"][i]);
+    const budgets = (await a.request()).managedBudget;
+    if (!budgets) throw Error("No managed budget");
+    await a.request({...grant,provider:"managed",budget:budgets.host});
+    await b.request({...grant,provider:"managed",budget:budgets.guest});
+    const state = () => {
+      const row = store.getDatabaseHandle().prepare("SELECT state FROM v55_rooms WHERE id=?").get(grant.projectId);
+      return JSON.parse(String(row?.["state"]));
+    };
+    tick();
+    await vi.waitFor(() => expect(state().phase).toBe("writing"));
+    tick();
+    const started = Date.now();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    tick();
+    expect(state().mobile.draftB.startedAt).toBeUndefined();
+    vi.setSystemTime(started+46_000);
+    draftA.resolve("甲稿");
+    await vi.waitFor(() => expect(state().mobile.draftA.output?.text).toBe("甲稿"));
+    tick();
+    const next = Date.now();
+    expect(state().mobile.draftB.startedAt).toBe(next);
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    vi.setSystemTime(next+54_000);
+    draftB.resolve("乙稿");
+    await vi.waitFor(() => expect(state().phase).toBe("merging"));
+    tick();
+    await vi.waitFor(() => expect(state().phase).toBe("reviewing"));
+    tick();
+    await vi.waitFor(() => expect(state().phase).toBe("review"));
+    expect(calls).toHaveLength(5);
+    expect((await a.view()).artifact?.text).toBe("成稿");
+  });
+
+  it("allows two concurrent drafts only on an explicitly configured two-slot model and cancels both", async () => {
+    const {a,b,grant,tick,round} = await setup();
+    vi.stubEnv("BOTCAMP_PROJECT_LOCAL_CONCURRENCY","2");
+    const drafts = Promise.withResolvers<string>();
+    const calls = await model(async i => i===0 ? "分工" : drafts.promise);
+    const budgets = (await a.request()).managedBudget;
+    if (!budgets) throw Error("No managed budget");
+    await a.request({...grant,provider:"managed",budget:budgets.host});
+    await b.request({...grant,provider:"managed",budget:budgets.guest});
+    tick();
+    await vi.waitFor(async () => expect((await a.view()).phase).toBe("writing"));
+    tick();
+    tick();
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    await b.request({kind:"stop",...round});
+    drafts.resolve("已撤权的输出");
+    tick();
+    const p = await a.view();
+    expect(p).toMatchObject({phase:"stopped",myGrant:null,artifact:null});
+    expect(JSON.stringify(p)).not.toContain("已撤权的输出");
+    expect(calls).toHaveLength(3);
+  });
+
+  it("falls back to one slot on invalid configuration and never extends the first grant while queued", async () => {
+    const {a,b,grant,tick} = await setup();
+    vi.stubEnv("BOTCAMP_PROJECT_LOCAL_CONCURRENCY","3");
+    const draft = Promise.withResolvers<string>();
+    const calls = await model(async i => i===0 ? "分工" : draft.promise);
+    const budgets = (await a.request()).managedBudget;
+    if (!budgets) throw Error("No managed budget");
+    const expiry = Date.now()+86_400_000;
+    await a.request({...grant,provider:"managed",budget:budgets.host});
+    vi.setSystemTime(expiry-30_000);
+    await b.request({...grant,provider:"managed",budget:budgets.guest});
+    tick();
+    await vi.waitFor(async () => expect((await a.view()).phase).toBe("writing"));
+    tick();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    tick();
+    vi.setSystemTime(expiry);
+    draft.resolve("过期后的正文");
+    await vi.waitFor(async () => expect((await b.view()).phase).toBe("stopped"));
+    tick();
+    const p = await b.view();
+    expect(p.messages.at(-1)?.text).toContain("授权过期");
+    expect(p).toMatchObject({myGrant:null,artifact:null});
+    expect(calls).toHaveLength(2);
+  });
+
+  it("serves another waiting room before the next draft and rechecks revocation while queued", async () => {
+    const {a,b,person,grant,save,store,tick,round} = await setup();
+    const c = person("third_owner");
+    const listing = await c.request(save(false));
+    const opportunityId = listing.discovery.opportunities[0]?.opportunityId;
+    const invitation = await a.request({kind:"invite",opportunityId,text:"第二场"});
+    const projectId = invitation.projects.find(p=>p.opportunityId===opportunityId)?.id;
+    if (!projectId) throw Error("No second project");
+    await c.request({kind:"accept",projectId});
+    await a.request({kind:"message",projectId,text:"@青禾 @海星 请写第二场的通知"});
+    const firstPlan = Promise.withResolvers<string>();
+    const secondPlan = Promise.withResolvers<string>();
+    const calls = await model(async i => i===0 ? firstPlan.promise : secondPlan.promise);
+    const budgets = (await a.request()).managedBudget;
+    if (!budgets) throw Error("No managed budget");
+    const hostGrant = {...grant,provider:"managed",budget:budgets.host};
+    const peerGrant = {...grant,provider:"managed",budget:budgets.guest};
+    await a.request(hostGrant);
+    await b.request(peerGrant);
+    vi.setSystemTime(Date.now()+100);
+    await a.request({...hostGrant,projectId});
+    await c.request({...peerGrant,projectId});
+    tick();
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(JSON.stringify(calls[0])).toContain("请写活动手册");
+    const other = new V55Collaboration(store);
+    cleanup.push(() => other.close());
+    vi.setSystemTime(Date.now()+5000);
+    other.advanceDue();
+    firstPlan.resolve("第一场分工");
+    await vi.waitFor(async () => expect((await b.view()).phase).toBe("writing"));
+    expect(calls).toHaveLength(1);
+    tick();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(JSON.stringify(calls[1])).toContain("请写第二场的通知");
+    await b.request({kind:"stop",...round});
+    await c.request({kind:"stop",projectId,round:1});
+    secondPlan.resolve("迟到的第二场分工");
+    tick();
+    expect((await a.request()).projects.map(p=>p.phase)).toEqual(["stopped","stopped"]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("discards a result exactly at the request deadline, independently of maintenance", async () => {
+    const {a,b,grant,tick} = await setup();
+    const late = Promise.withResolvers<string>();
+    const calls = await model(() => late.promise);
+    await a.request({...grant,provider:"managed",budget:(await a.request()).managedBudget?.host});
+    await b.request(grant);
+    tick();
+    const deadline = Date.now()+90_000;
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    vi.setSystemTime(deadline);
+    late.resolve("超时输出不可用");
+    await vi.waitFor(async () => expect((await a.view()).phase).toBe("stopped"));
+    const p = await b.view();
+    expect(p.messages.at(-1)?.text).toContain("超时");
+    expect(p).toMatchObject({plan:"",myGrant:null,artifact:null});
+    tick();
+    expect(calls).toHaveLength(1);
   });
 
   it("rejects a changed model before dispatch and stops rather than sending to it", async () => {

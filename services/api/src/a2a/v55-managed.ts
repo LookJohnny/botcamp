@@ -4,6 +4,11 @@ import type { V55ManagedBudget, V55Side } from "@botcamp/contracts";
 const maxBytes = 256 * 1024;
 export const managedTimeoutMs = 90_000;
 
+/** A single inference slot is common on local hosts. Parallelism needs explicit opt-in. */
+export function managedConcurrency() {
+  return process.env["BOTCAMP_PROJECT_LOCAL_CONCURRENCY"]?.trim() === "2" ? 2 : 1;
+}
+
 /** Opt-in for a site operator's local, no-auth, no-billing model only.
  * Never infer permission to use cloud or Runner credentials from a project grant. */
 function endpoint() {
@@ -31,14 +36,16 @@ export function sameBudget(value: unknown, limit: V55ManagedBudget) {
     Object.entries(limit).every(([key, item]) => fields[key] === item);
 }
 
-export async function managedReply(prompt: string, budget: V55ManagedBudget, abort: AbortSignal) {
+export async function managedReply(prompt: string, budget: V55ManagedBudget, abort: AbortSignal, deadline: number) {
   const config = endpoint();
   if (!config || config.configId !== budget.configId || prompt.length > budget.maxInputChars) {
     throw new Error("Model configuration changed");
   }
+  const remaining = Math.min(managedTimeoutMs, deadline - Date.now());
+  if (!(remaining > 0)) throw new DOMException("Deadline elapsed", "TimeoutError");
   const res = await fetch(config.url, {
     method: "POST", redirect: "error", credentials: "omit",
-    signal: AbortSignal.any([abort, AbortSignal.timeout(managedTimeoutMs)]),
+    signal: AbortSignal.any([abort, AbortSignal.timeout(remaining)]),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       model: config.model, stream: false, cache_prompt: false, temperature: 0,
