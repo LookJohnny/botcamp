@@ -11,22 +11,37 @@ SQLite 和 PostgreSQL 均可选配。默认值 `BOTCAMP_OBJECT_STORE=local`，�
 * 模型键为 `<prefix>/models/<sha256>.json`。这里支持 BotRank 的结构化排序模型，最大 64 KiB。大语言模型权重和推理服务保留原接入方式。不会从对象服务读取可执行程序。
 * 对象模式使用持久的写穿缓存，部署时仍须规划本机磁盘。在线下载、缓存和管理命令仅处理附件及上述模型。单独的设备同步或数据库导入可能只带来本地文件，需先补齐这些对象再给其他实例读。部署间复制同一数据库后，若将各自独立运行，必须换独立的对象前缀。
 
-## 自托管服务配置
+## 对象服务配置
 
-使用私有且已创建的 bucket 和专用服务身份。多个 API 副本应指向同一数据库和同一 bucket、prefix，缓存目录允许彼此独立。将存储凭证注入后端运行环境，勿写入源码、前端或日志。客户端不会读取 AWS 默认凭证、元数据服务或命令行配置。
+使用私有且已创建的 bucket 和专用服务身份。多个 API 副本应指向同一数据库和同一 bucket、prefix，缓存目录允许彼此独立。将存储凭证注入后端运行环境，勿写入源码、前端或日志。客户端不会读取 AWS 默认凭证链、EC2 实例身份或命令行配置。只有显式选择 ECS 模式时才读取任务身份。
 
 | 变量 | 约定 |
 | --- | --- |
 | `BOTCAMP_OBJECT_STORE` | `s3` 开启，`local` 或不设置保持本地 |
-| `BOTCAMP_S3_ENDPOINT` | 自托管 HTTPS 服务根地址，证书有效，支持 path-style 和 SigV4。仅本机测试允许 `http://127.0.0.1:端口` 或 `http://[::1]:端口`。不跟随重定向 |
+| `BOTCAMP_S3_ENDPOINT` | HTTPS 服务根地址，证书有效，支持 path-style 和 SigV4。仅本机测试允许 `http://127.0.0.1:端口` 或 `http://[::1]:端口`。不跟随重定向 |
 | `BOTCAMP_S3_BUCKET` | 3 到 63 位小写 ASCII 字母、数字、点和短横线 |
-| `BOTCAMP_S3_PREFIX` | 单级目录名，1 到 128 个英文字母、数字、下划线或短横线。默认 `botcamp` |
+| `BOTCAMP_S3_PREFIX` | 一级或两级目录名，每级由 1 到 128 个英文字母、数字、下划线或短横线组成。只用一个 `/` 分隔两级，不加首尾斜杠。默认 `botcamp` |
 | `BOTCAMP_S3_REGION` | 与服务签名区域一致，默认 `us-east-1` |
-| `BOTCAMP_S3_ACCESS_KEY_ID`、`BOTCAMP_S3_SECRET_ACCESS_KEY` | 仅用显式配置的一对密钥，当前不接受临时会话令牌 |
+| `BOTCAMP_S3_CREDENTIALS` | 默认 `static`，自托管服务沿用原配置。AWS 托管任务选 `ecs` |
+| `BOTCAMP_S3_ACCESS_KEY_ID`、`BOTCAMP_S3_SECRET_ACCESS_KEY` | `static` 下必须显式提供一对密钥 |
+| `BOTCAMP_S3_SESSION_TOKEN` | `static` 下可随密钥一并提供临时令牌，变更或到期前需自行更新并重启 |
 | `BOTCAMP_S3_TIMEOUT_MS` | 每个请求 100 至 30000 毫秒，默认 4000。一次写入另有一次读取校验 |
 | `BOTCAMP_PG_BLOB_DIR` | PostgreSQL 的附件缓存目录。默认 `.botcamp-data/pg-<schema>.blobs`。SQLite 固定为数据库路径追加 `.blobs` |
 
 服务身份仅需在指定 `uploads/` 路径上 GetObject、PutObject、DeleteObject，在 `models/` 上 GetObject。模型发布者另需在模型路径上 PutObject。无需开放公有读写。迁移源缺失对象应返回 404，若某服务对缺失对象统一返回 403，迁移会停止，应由运维为迁移身份设置该前缀下判断存在性所需的权限。建议启用存储端加密。服务目录及其上级目录必须由受信的管理员控制。
+
+## ECS 任务身份
+
+托管应用使用 `BOTCAMP_OBJECT_STORE=s3` 和 `BOTCAMP_S3_CREDENTIALS=ecs`。设置本区私有桶，精确选择区域、端点和前缀。运行任务角色负责访问对象，启动执行角色另行管理。启用版本控制时，撤回后的删除会产生删除标记，旧版本按保留约定另行清理。
+
+| 站点 | `BOTCAMP_S3_REGION` | `BOTCAMP_S3_ENDPOINT` | `BOTCAMP_S3_PREFIX` |
+| --- | --- | --- | --- |
+| 中国 | `cn-northwest-1` | `https://s3.cn-northwest-1.amazonaws.com.cn` | `attachments/cn` |
+| 美国 | `us-east-1` | `https://s3.us-east-1.amazonaws.com` | `attachments/us` |
+
+任务需关联 ECS 任务角色，由 ECS 注入 `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`。不要手工配置该路径、静态密钥、会话令牌或 `AWS_CONTAINER_CREDENTIALS_FULL_URI`。进程只向固定 ECS 任务身份服务请求该相对路径，且只将临时令牌随 SigV4 签名发往配置区域的 AWS S3 HTTPS 端点。任务身份请求上限为 2 秒或更短的对象请求超时，响应上限为 32 KiB。
+
+异步存储客户端在内存中缓存任务身份。剩余有效期不足 5 分钟时，下一次请求触发刷新，并发请求共享一次刷新。同步读取模型及运行器缓存缺失时，独立工作线程在操作内获取身份。身份缺失、过期、格式错误或刷新失败时停止本次远端操作，后续请求可重试。只读缓存命中仍可用。不要在日志中输出临时身份或凭据路径。
 
 ## 迁入、校验和回退
 
@@ -67,7 +82,9 @@ node services/api/dist/storage/object-admin.js pull-model "$BOTRANK_MODEL_SHA256
 
 ```sh
 BOTCAMP_TEST_S3RVER=/tmp/botcamp-s3-test/node_modules/s3rver \
-  pnpm exec vitest run tests/postgres-objects.test.ts
+  pnpm exec vitest run tests/postgres-objects.test.ts tests/postgres-ecs-objects.test.ts
 ```
+
+ECS 专项将两种传输都接到本机回环服务，使用合成令牌核对两区路径、签名、身份轮换、到期、异常和拒绝错误配置。该项没有访问真实 ECS 身份服务或 AWS 账号。
 
 设置 `BOTCAMP_TEST_POSTGRES_URL` 为隔离的本机测试集群时，还会在随机新建的独占 schema 上验证两个网关跨缓存读取及迁移，结束后清理该 schema。该测试不使用真实客户数据。接口行为和兼容服务的本机运行结果，无法替代特定线上厂商、证书、复制延迟、成本及容量的验证。
