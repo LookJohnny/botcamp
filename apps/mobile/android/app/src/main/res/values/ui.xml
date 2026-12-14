@@ -8,13 +8,16 @@
     <color name="primary">#175940</color>
     <color name="line">#dbe2db</color>
     <color name="warning">#ae6626</color>
-    <style name="Theme.BotCamp" parent="android:style/Theme.Material.Light.NoActionBar">
+    <bool name="light_bars">true</bool>
+    <style name="Theme.BotCamp.Base" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowBackground">@color/canvas</item>
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:statusBarColor">@color/canvas</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:navigationBarColor">@color/canvas</item>
-        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
+    </style>
+    <!-- Android 8.0 has no windowLightNavigationBar attribute. Keep its icons visible. -->
+    <style name="Theme.BotCamp" parent="Theme.BotCamp.Base">
+        <item name="android:navigationBarColor">@android:color/black</item>
     </style>
 </resources>

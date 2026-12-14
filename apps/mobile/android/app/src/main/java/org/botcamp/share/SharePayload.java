@@ -27,11 +27,12 @@ final class SharePayload {
     }
 
     static boolean valid(String text) {
-        if (text == null || text.length() > LIMIT || text.indexOf(0) >= 0) return false;
+        if (text == null || text.length() > LIMIT) return false;
         boolean content = false;
         for (int i = 0; i < text.length();) {
             int cp = text.codePointAt(i);
             if (cp >= 0xd800 && cp <= 0xdfff) return false;
+            if (Character.isISOControl(cp) && cp != '\t' && cp != '\r' && cp != '\n') return false;
             if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp) && cp != 0xfeff) content = true;
             i += Character.charCount(cp);
         }

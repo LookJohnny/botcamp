@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.BotCamp" parent="Theme.BotCamp.Base">
+        <item name="android:navigationBarColor">@color/canvas</item>
+        <item name="android:windowLightNavigationBar">@bool/light_bars</item>
+    </style>
+</resources>

@@ -93,6 +93,11 @@ cases.extend([
 ])
 for value in ("", " ", "\ufeff\t\n", "x\x00y", "a" * 4001, "🎾" * 2000 + "!"):
     cases.append((target, value, None))
+# Character.isWhitespace, Unicode White_Space and ECMAScript trim disagree on some C0/C1 codes.
+# Reject controls before transferring the text, preserving CR, LF and TAB within real content.
+for cp in [*range(32), *range(127, 160)]:
+    cases.append((target, chr(cp), None))
+    cases.append((target, "A" + chr(cp) + "B", target if cp in (9, 10, 13) else None))
 for site in ["", "http://camp.example.org", "camp.example.org", "https://localhost", "https://127.0.0.1",
              "https://camp.123", "https://camp..org", "https://xn--example.com", "https://测试.中国",
              "https://-camp.org", "https://camp-.org", "https://camp_fake.org", "https://camp.org.",
@@ -119,7 +124,15 @@ if not args.native_only:
                 throw Error("Share fragment did not round-trip");
         }
     """, stdin=json.dumps([(url, case[1]) for case, url in zip(cases, expected) if url != "INVALID"]))
-    print("PASS  PWA parser round trips all valid native fragments")
+    run("node", "--input-type=module", "-e", """
+        import {parseMobileEntry} from "../web/src/client/mobile-entry.ts";
+        for (let cp=0; cp<=159; cp++) {
+            if ((cp>=32 && cp<127) || [9,10,13].includes(cp)) continue;
+            if (parseMobileEntry("#bc-share=A"+encodeURIComponent(String.fromCodePoint(cp))+"B")?.kind !== "invalid")
+                throw Error("Unexpected control character accepted");
+        }
+    """)
+    print("PASS  PWA parser round trips valid fragments and rejects invalid control characters")
 
 
 def encode(s):

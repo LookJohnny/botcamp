@@ -32,8 +32,16 @@ enum SharePayload {
     }
 
     static func valid(_ text: String) -> Bool {
-        text.utf16.count <= limit && !text.utf8.contains(0) &&
-            text.unicodeScalars.contains { !$0.properties.isWhitespace && $0.value != 0xfeff }
+        guard text.utf16.count <= limit else { return false }
+        var hasContent = false
+        for scalar in text.unicodeScalars {
+            if scalar.properties.generalCategory == .control {
+                guard scalar == "\t" || scalar == "\r" || scalar == "\n" else { return false }
+            } else if !scalar.properties.isWhitespace && scalar.value != 0xfeff {
+                hasContent = true
+            }
+        }
+        return hasContent
     }
 
     static func link(site: String, text: String) -> URL? {

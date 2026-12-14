@@ -8,7 +8,7 @@ export function parseMobileEntry(hash:string):MobileEntry|null {
   if(hash.length>48_010)return {kind:"invalid"};
   try {
     const text=decodeURIComponent(hash.slice("#bc-share=".length));
-    if(!text.trim() || text.length>4000 || text.includes("\0") ||
+    if(!text.trim() || text.length>4000 || /\p{Cc}/u.test(text.replace(/[\n\r\t]/gu, "")) ||
       /[\ud800-\udfff]/u.test(text))return {kind:"invalid"};
     return {kind:"share",text};
   } catch {return {kind:"invalid"};}

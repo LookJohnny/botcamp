@@ -7,13 +7,12 @@
     <color name="primary">#116044</color>
     <color name="line">#384551</color>
     <color name="warning">#f2b573</color>
-    <style name="Theme.BotCamp" parent="android:style/Theme.Material.NoActionBar">
+    <bool name="light_bars">false</bool>
+    <style name="Theme.BotCamp.Base" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowBackground">@color/canvas</item>
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:statusBarColor">@color/canvas</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:navigationBarColor">@color/canvas</item>
-        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
     </style>
 </resources>
