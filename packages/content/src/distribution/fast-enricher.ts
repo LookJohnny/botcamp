@@ -515,6 +515,7 @@ function buildSummary(title: string, body: string): string {
 
 function computeCircleAffinities(
   normalizedText: string,
+  textTokens: ReadonlyMap<string, number>,
   keywords: readonly string[],
   geoCity: string | null,
   explicitCircleId: string | null | undefined,
@@ -532,7 +533,6 @@ function computeCircleAffinities(
 
   const lowerText = normalizedText.toLowerCase();
   const keywordSet = new Set(keywords.map((k) => k.toLowerCase()));
-  const textTokens = new Set(extractFts5Tokens(normalizedText));
   const matches: CircleAffinityMatch[] = [];
 
   for (const circle of knownCircles) {
@@ -1080,34 +1080,49 @@ function fnv1a64(input: string): bigint {
   return hash;
 }
 
-/**
- * Deterministic 64-bit SimHash encoded as 16-char lowercase hex.
- */
-function computeSimhash64(title: string, body: string): string {
-  const weights = new Int32Array(64);
-  const titleTokens = extractFts5Tokens(title);
-  const bodyTokens = extractFts5Tokens(body);
-
-  const accumulate = (tokens: readonly string[], weight: number): void => {
-    for (const token of tokens) {
-      const h = fnv1a64(token);
-      for (let bit = 0; bit < 64; bit += 1) {
-        const bitSet = ((h >> BigInt(bit)) & 1n) === 1n;
-        weights[bit] = (weights[bit] ?? 0) + (bitSet ? weight : -weight);
-      }
+// Newlines in normalizedCombined separate fields, so each can be tokenized once.
+// Tags participate in circle overlap but have zero weight in the stored SimHash.
+function postTokenWeights(
+  title: string,
+  body: string,
+  tags: readonly string[],
+): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  const add = (text: string, weight: number): void => {
+    for (const token of extractFts5Tokens(text)) {
+      counts.set(token, (counts.get(token) ?? 0) + weight);
     }
   };
+  add(title, 2);
+  add(body, 1);
+  for (const tag of tags) add(tag, 0);
+  return counts;
+}
 
-  accumulate(titleTokens, 2);
-  accumulate(bodyTokens, 1);
-
-  let fingerprint = 0n;
-  for (let bit = 0; bit < 64; bit += 1) {
-    if ((weights[bit] ?? 0) >= 0) {
-      fingerprint |= 1n << BigInt(bit);
+/** Preserve the on-disk 64-bit fingerprint, including its set-on-tie rule. */
+function computeSimhash64(tokens: ReadonlyMap<string, number>): string {
+  const weights = new Int32Array(64);
+  for (const [token, weight] of tokens) {
+    if (weight === 0) continue;
+    const h = fnv1a64(token);
+    // Both halves are exact JS integers. Avoid a BigInt shift for every bit.
+    const low = Number(h & 0xffffffffn);
+    const high = Number(h >> 32n);
+    for (let bit = 0; bit < 32; bit += 1) {
+      const mask = 1 << bit;
+      weights[bit] = (weights[bit] ?? 0) + ((low & mask) ? weight : -weight);
+      weights[bit + 32] = (weights[bit + 32] ?? 0) + ((high & mask) ? weight : -weight);
     }
   }
-  return fingerprint.toString(16).padStart(16, "0");
+
+  const hexHalf = (offset: number): string => {
+    let bits = 0;
+    for (let bit = 0; bit < 32; bit += 1) {
+      if ((weights[offset + bit] ?? 0) >= 0) bits |= 1 << bit;
+    }
+    return (bits >>> 0).toString(16).padStart(8, "0");
+  };
+  return hexHalf(32) + hexHalf(0);
 }
 
 /**
@@ -1127,9 +1142,11 @@ export function fastEnrichPost(input: FastEnrichInput): FastEnrichResult {
   const { geo_city, geo_district } = detectGeo(normalizedCombined);
   const keywords = extractKeywords(normalizedCombined, tags, geo_city, geo_district);
   const summary = buildSummary(title, body);
+  const tokens = postTokenWeights(title, body, input.known_circles?.length ? tags : []);
 
   const { affinities, primary_circle_id } = computeCircleAffinities(
     normalizedCombined,
+    tokens,
     keywords,
     geo_city,
     input.explicit_circle_id,
@@ -1156,7 +1173,7 @@ export function fastEnrichPost(input: FastEnrichInput): FastEnrichResult {
   const contentSha256 = createHash("sha256")
     .update(canonicalHashInput, "utf8")
     .digest("hex");
-  const simhash64 = computeSimhash64(title, body);
+  const simhash64 = computeSimhash64(tokens);
 
   return Object.freeze({
     content_modality: contentModality,

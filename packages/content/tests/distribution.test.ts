@@ -294,6 +294,61 @@ describe("@botcamp/content distribution — monogram & fast-enricher", () => {
     const avgMs = (performance.now() - t0) / 100;
     expect(avgMs).toBeLessThan(2);
   });
+
+  it("preserves stored SimHash vectors across ties, repeated terms and both 32-bit sign bits", () => {
+    // Fingerprints produced by the original per-occurrence BigInt implementation.
+    const vectors = [
+      ["a B!", "😃", "ffffffffffffffff"],
+      ["杭州", "上海 上海", "7d35f9089f7df5fe"],
+      ["杭州", "上海 上海 上海", "043551088b5d71de"],
+      ["杭州 杭州", "上海 上海 上海", "7924a808152984b2"],
+      ["先导项目", "先导项目 先导项目 先导项目 上海", "0d4ecc08ad108da6"],
+      [" ＡＩ ５Ｇ ", "杭州\nAI\t南京 📌", "09bc3b07b525891f"],
+      ["Bigram 100", "abc", "e52ca3180815136f"],
+      ["benchmark", "test", "efdd0889e5e0732c"],
+    ] as const;
+    for (const [title, body, expected] of vectors) {
+      const input = {
+        post_id: "fingerprint",
+        author_actor_id: "author",
+        title,
+        body,
+        now_ms: FIXED_NOW_MS,
+      };
+      expect(fastEnrichPost(input).simhash64).toBe(expected);
+      expect(fastEnrichPost({
+        ...input,
+        known_circles: SAMPLE_CIRCLES,
+        tags: [body, title, "never part of the fingerprint"],
+      }).simhash64).toBe(expected);
+    }
+  });
+
+  it("includes tag tokens in affinity without carrying bigrams across field boundaries", () => {
+    const input = {
+      post_id: "p_coffee",
+      author_actor_id: "author",
+      title: "手冲",
+      body: "咖啡",
+      now_ms: FIXED_NOW_MS,
+      known_circles: [{
+        circle_id: "coffee",
+        slug: "coffee",
+        title: "手冲咖啡",
+        geo_city: null,
+        domain_tags: [],
+        steward_rules_zh: "",
+        steward_blacklist: [],
+      }],
+    };
+    const original = fastEnrichPost(input);
+    expect(original.circle_affinities).toEqual([]);
+    const tagged = fastEnrichPost({ ...input, tags: ["冲咖", "冲咖"] });
+    expect(tagged.circle_affinities).toEqual([
+      { circle_id: "coffee", slug: "coffee", title: "手冲咖啡", score: 0.32 },
+    ]);
+    expect(tagged.simhash64).toBe(original.simhash64);
+  });
 });
 
 describe("@botcamp/content distribution — Circle Steward gate & 256d semantic embeddings", () => {
