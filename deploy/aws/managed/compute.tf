@@ -17,21 +17,24 @@ resource "aws_lb" "site" {
   }
 }
 resource "aws_lb_target_group" "api" {
+  # Short draining is only safe after the operator has quiesced both sites.
+  # This changes ALB timing alone. The single-writer deployment stays stop-first.
   name                 = "${local.name}-api"
   vpc_id               = var.vpc_id
   target_type          = "ip"
   port                 = 4020
   protocol             = "HTTP"
   protocol_version     = "HTTP1"
-  deregistration_delay = 90
+  deregistration_delay = var.quiesced_replacement ? 5 : 90
   health_check {
+    # Keep a comparable failure horizon despite more frequent readiness checks.
     path                = "/readyz"
     protocol            = "HTTP"
     matcher             = "200"
-    interval            = 15
+    interval            = var.quiesced_replacement ? 6 : 15
     timeout             = 5
     healthy_threshold   = 2
-    unhealthy_threshold = 3
+    unhealthy_threshold = var.quiesced_replacement ? 8 : 3
   }
 }
 resource "aws_lb_listener" "https" {

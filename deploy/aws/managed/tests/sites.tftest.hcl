@@ -83,6 +83,14 @@ run "us_standby" {
     error_message = "US standby or partition and attachment scope changed."
   }
 }
+run "reject_quiesced_foundation" {
+  command = plan
+  variables {
+    quiesced_replacement = true
+  }
+  expect_failures = [var.quiesced_replacement]
+}
+
 run "cn_single_az" {
   command = plan
   assert {

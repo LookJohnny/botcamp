@@ -57,6 +57,17 @@ variable "multi_az" {
   default     = false
 }
 
+variable "quiesced_replacement" {
+  description = "Temporarily shorten ALB drain and probe intervals during an approved replacement. The operator must first pause traffic and verify all requests, streams and queues have drained."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.quiesced_replacement || var.application != null
+    error_message = "The shorter maintenance timers require an application. Restore normal timers before disabling the gateway."
+  }
+}
+
 variable "application" {
   description = "Optional single-writer pilot service. Leave null to provision just the regional foundation. Supply references only, never secret values."
   type = object({

@@ -99,6 +99,17 @@ run "cn_gateway" {
   command = plan
   assert {
     condition = (
+      !var.quiesced_replacement &&
+      tonumber(aws_lb_target_group.api.deregistration_delay) == 90 &&
+      aws_lb_target_group.api.health_check[0].interval == 15 &&
+      aws_lb_target_group.api.health_check[0].timeout == 5 &&
+      aws_lb_target_group.api.health_check[0].healthy_threshold == 2 &&
+      aws_lb_target_group.api.health_check[0].unhealthy_threshold == 3
+    )
+    error_message = "Keep the normal drain window and readiness settings when maintenance is not requested."
+  }
+  assert {
+    condition = (
       output.gateway.outbound_ipv4 == toset(["198.51.100.17"]) &&
       aws_ecs_service.service["api"].desired_count == 1 &&
       aws_ecs_service.service["api"].deployment_maximum_percent == 100 &&
@@ -171,11 +182,46 @@ run "cn_gateway" {
   }
 }
 
+run "cn_quiesced_replacement" {
+  command = plan
+  variables {
+    quiesced_replacement = true
+  }
+  assert {
+    condition = (
+      tonumber(aws_lb_target_group.api.deregistration_delay) == 5 &&
+      aws_lb_target_group.api.health_check[0].path == "/readyz" &&
+      aws_lb_target_group.api.health_check[0].matcher == "200" &&
+      aws_lb_target_group.api.health_check[0].interval == 6 &&
+      aws_lb_target_group.api.health_check[0].timeout == 5 &&
+      aws_lb_target_group.api.health_check[0].healthy_threshold == 2 &&
+      aws_lb_target_group.api.health_check[0].unhealthy_threshold == 8 &&
+      aws_lb.site.idle_timeout == 60
+    )
+    error_message = "Only the ALB drain delay and probe cadence with its failure threshold should change."
+  }
+  assert {
+    condition = (
+      length(aws_ecs_service.service) == 1 &&
+      aws_ecs_service.service["api"].desired_count == 1 &&
+      aws_ecs_service.service["api"].deployment_maximum_percent == 100 &&
+      aws_ecs_service.service["api"].deployment_minimum_healthy_percent == 0 &&
+      aws_ecs_service.service["api"].deployment_circuit_breaker[0].enable &&
+      aws_ecs_service.service["api"].deployment_circuit_breaker[0].rollback &&
+      aws_ecs_service.service["api"].wait_for_steady_state &&
+      aws_ecs_service.service["api"].health_check_grace_period_seconds == 120 &&
+      one(jsondecode(aws_ecs_task_definition.service["api"].container_definitions)).stopTimeout == 60
+    )
+    error_message = "Maintenance must preserve one stop-first writer, shutdown time, startup grace and rollback."
+  }
+}
+
 run "us_gateway" {
   command = plan
   variables {
-    site            = "us"
-    certificate_arn = "arn:aws:acm:us-east-1:111111111111:certificate/12345678-1234-1234-1234-1234567890ab"
+    quiesced_replacement = true
+    site                 = "us"
+    certificate_arn      = "arn:aws:acm:us-east-1:111111111111:certificate/12345678-1234-1234-1234-1234567890ab"
     application = merge(var.application, {
       domain                 = "us.botcamp.example"
       peer_domain            = "cn.botcamp.example"
@@ -218,6 +264,17 @@ run "us_gateway" {
   override_data {
     target = data.aws_subnet.site["subnet-44444444444444444"]
     values = { owner_id = "111111111111", availability_zone = "us-east-1b", cidr_block = "10.10.4.0/24", map_public_ip_on_launch = false }
+  }
+  assert {
+    condition = (
+      tonumber(aws_lb_target_group.api.deregistration_delay) == 5 &&
+      aws_lb_target_group.api.health_check[0].interval == 6 &&
+      aws_lb_target_group.api.health_check[0].unhealthy_threshold == 8 &&
+      aws_ecs_service.service["api"].desired_count == 1 &&
+      aws_ecs_service.service["api"].deployment_maximum_percent == 100 &&
+      aws_ecs_service.service["api"].deployment_minimum_healthy_percent == 0
+    )
+    error_message = "The US gateway must also keep the stop-first policy during maintenance."
   }
   assert {
     condition = alltrue([for name, value in {
