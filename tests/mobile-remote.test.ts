@@ -108,7 +108,7 @@ async function setup(){
       body:JSON.stringify({jsonrpc:"2.0",...(!method.startsWith("notifications/")?{id:1}:{}),method,params})});
   const tool=async(auth:string,name:string,args:unknown={})=>
     (await rpc(auth,"tools/call",{name,arguments:args})).json() as Promise<unknown>;
-  return {store,a,b,origin,form,open,consent,approve,issue,rpc,tool,get};
+  return {store,a,b,origin,form,open,consent,approve,issue,rpc,tool,get,verifier};
 }
 
 it("is opt-in and advertises a single origin with RFC 9728 discovery, S256 and a pre-registered public client",async()=>{
@@ -340,4 +340,38 @@ it("pins only the selected merged project revision, hides private notes and reje
   expect(await tool(token,scope)).toMatchObject({result:{structuredContent:{needsReview:false,mineAccepted:true}}});
   service.act(b.id,{kind:"revise",projectId,hash,round:1});
   expect(await tool(token,scope)).toMatchObject({result:{isError:true}});
+});
+
+it("narrows SEP-835 SDK discovery scopes to the client registration and the owner's actual selection",async()=>{
+  const {a,get,open,consent,form,tool,verifier}=await setup();
+  const narrow={...client,scopes:["personal.prompt","botrank.preview"]};
+  const other={...client,clientId:"another",scopes:["project.review","botrank.delegate"]};
+  vi.stubEnv("BOTCAMP_REMOTE_MCP_CLIENTS",JSON.stringify([narrow,other]));
+  const metadata=await (await get(meta)).json() as {scopes_supported:string[]; resource:string};
+  const scope=metadata.scopes_supported.join(" ");
+  expect(scope).toBe("personal.prompt botrank.preview project.review botrank.delegate");
+  expect((await open({scope:"botrank.delegate"})).status).toBe(400);
+  expect((await open({scope:scope+" botrank.publish"})).status).toBe(400);
+  expect((await open({scope:scope+" personal.prompt"})).status).toBe(400);
+  const html=await (await open({scope})).text();
+  expect(html).toContain('value="personal.prompt"');
+  expect(html).toContain('value="botrank.preview"');
+  expect(html).not.toMatch(/project\.review|botrank\.delegate/);
+  const request=await consent(scope);
+  const decision={request,decision:"allow",scope:"personal.prompt"};
+  const changed=new URLSearchParams(decision);
+  changed.append("scope","botrank.delegate");
+  expect((await form("/authorize",changed,a.cookie)).status).toBe(400);
+  const allowed=await form("/authorize",decision,a.cookie);
+  expect(allowed.status).toBe(303);
+  const code=new URL(allowed.headers.get("location")??"").searchParams.get("code");
+  if (!code) throw Error("No authorization");
+  const response=await form("/token",{grant_type:"authorization_code",code,client_id:client.clientId,
+    redirect_uri:client.redirectUri,resource:metadata.resource,code_verifier:verifier});
+  const auth=await response.json() as {access_token:string;scope:string};
+  expect(auth.scope).toBe("personal.prompt");
+  expect(await tool(auth.access_token,"personal.prompt")).toHaveProperty("result");
+  for(const unavailable of ["botrank.preview","project.review","botrank.delegate"]){
+    expect(await tool(auth.access_token,unavailable)).toMatchObject({error:{code:-32602}});
+  }
 });

@@ -23,7 +23,11 @@ BOOT = """
 import {BotCampApiGateway} from './services/api/dist/index.js';
 const api = new BotCampApiGateway({
   deploymentMode:'saas', allowDevImpersonation:false, autoSeedPlatform:false,
-  cleanWorkspaceBootstrap:true, platformDbPath:process.env.HOME+'/qa.db'
+  cleanWorkspaceBootstrap:true,
+  ...(process.env.BOTCAMP_STORAGE_DRIVER==='postgres'
+    ? {postgres:{url:process.env.BOTCAMP_POSTGRES_URL,schema:process.env.BOTCAMP_POSTGRES_SCHEMA,
+       createSchema:false,blobDirectory:process.env.BOTCAMP_PG_BLOB_DIR}}
+    : {platformDbPath:process.env.HOME+'/qa.db'})
 });
 const server=api.createNodeHttpServer();
 server.listen(0, '127.0.0.1', () => {
@@ -110,24 +114,25 @@ def check(browser, server, origin, client, width):
     context.close()
 
 
-with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Callback) as callback:
-    Thread(target=callback.serve_forever, daemon=True).start()
-    client = {"clientId": "mobile_qa", "name": "测试助手", "scopes": ["botrank.preview", "botrank.list", "project.review", "botrank.delegate", "circle.suggest"],
-              "redirectUri": f"http://localhost:{callback.server_port}/callback"}
-    env = {"PATH": os.environ["PATH"], "HOME": tmp, "BOTCAMP_REMOTE_MCP_CLIENTS": json.dumps([client])}
-    gateway = subprocess.Popen(["node", "--input-type=module", "-e", BOOT], cwd=ROOT, env=env,
-                               stdout=subprocess.PIPE, text=True)
-    try:
-        base = gateway.stdout.readline().strip()
-        assert base.startswith("http://127.0.0.1:")
-        with sync_playwright() as p:
-            chrome = p.chromium.launch(executable_path=shutil.which("chromium"), args=["--disable-background-networking"])
-            try:
-                for size in (375, 1280):
-                    check(chrome, callback, base, client, size)
-            finally:
-                chrome.close()
-    finally:
-        gateway.terminate()
-        gateway.wait(timeout=10)
-        callback.shutdown()
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Callback) as callback:
+        Thread(target=callback.serve_forever, daemon=True).start()
+        client = {"clientId": "mobile_qa", "name": "测试助手", "scopes": ["botrank.preview", "botrank.list", "project.review", "botrank.delegate", "circle.suggest"],
+                  "redirectUri": f"http://localhost:{callback.server_port}/callback"}
+        env = {"PATH": os.environ["PATH"], "HOME": tmp, "BOTCAMP_REMOTE_MCP_CLIENTS": json.dumps([client])}
+        gateway = subprocess.Popen(["node", "--input-type=module", "-e", BOOT], cwd=ROOT, env=env,
+                                   stdout=subprocess.PIPE, text=True)
+        try:
+            base = gateway.stdout.readline().strip()
+            assert base.startswith("http://127.0.0.1:")
+            with sync_playwright() as p:
+                chrome = p.chromium.launch(executable_path=shutil.which("chromium"), args=["--disable-background-networking"])
+                try:
+                    for size in (375, 1280):
+                        check(chrome, callback, base, client, size)
+                finally:
+                    chrome.close()
+        finally:
+            gateway.terminate()
+            gateway.wait(timeout=10)
+            callback.shutdown()

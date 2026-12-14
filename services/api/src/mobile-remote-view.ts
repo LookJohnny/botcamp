@@ -61,6 +61,7 @@ export function approvalPage(input: {
     ${input.notice ? `<p role="alert">${escape(input.notice)}</p>` : ""}
     <form method="post" action="/v1/mcp/mobile/authorize">
       <input type="hidden" name="request" value="${nonce}">
+      <p>仅显示该助手已登记且本次申请的工具。没有勾选的操作不会授权。</p>
       <fieldset><legend>本次允许的操作</legend>${checkbox}</fieldset>
       ${audience ? `<section>匹配与拟稿的范围
         <select aria-label="选择授权范围" name="audience">

@@ -181,9 +181,14 @@ function browser(
       p.get("response_type") !== "code" || p.get("resource") !== site.origin + base ||
       !/^[!-~]{1,1024}$/.test(state) || p.get("code_challenge_method") !== "S256" ||
       !/^[\w-]{43}$/.test(challenge)) return error(400);
-    const scopes = (p.get("scope") ?? client.scopes[0] ?? "").split(" ");
-    if (!scopes.every(isScope) || !scopes.every(s => client.scopes.includes(s)) ||
-      new Set(scopes).size !== scopes.length) return error(400, "invalid_scope");
+    // SEP-835 clients may request the entire discovery scope set, which
+    // covers *all* registrations. Offer only this client's intersection.
+    // The separate consent POST must still be a subset of this exact set.
+    const requested = (p.get("scope") ?? client.scopes[0] ?? "").split(" ");
+    if (!requested.every(isScope) || new Set(requested).size !== requested.length)
+      return error(400, "invalid_scope");
+    const scopes = requested.filter(scope => client.scopes.includes(scope));
+    if (!scopes.length) return error(400, "invalid_scope");
     if (site.entries.size >= 4096 || all.length >= 32) return error(429,"temporarily_unavailable");
     const nonce = issue(site,"req_",{
       pins:{}, phase:"pending", id:secret(), owner, session, client, scopes, circle:null, audience:"",

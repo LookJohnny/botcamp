@@ -38,7 +38,7 @@ export BOTCAMP_REMOTE_MCP_CLIENTS='[{"clientId":"my-assistant","name":"我的助
 
 ## 工具与最小披露
 
-作用域与工具名相同。未指定 scope 时只申请该客户端配置的第一项。客户端须读取令牌响应中的实际授权范围。授权范围由用户选择，调用参数不能扩大权限，传入多余字段将被拒绝。
+作用域与工具名相同。未指定 scope 时只申请该客户端配置的第一项。依照 SEP-835，官方 SDK 可能默认请求站点元数据列出的所有工具。授权页只提供本站识别并且当前客户端已登记的交集，默认全部不勾选。未知名称、重复名称、无交集，以及在提交同意时添加页外权限都会被拒绝。客户端须读取令牌响应中的实际授权范围。授权范围由用户选择，调用参数不能扩大权限，传入多余字段将被拒绝。
 
 | 工具 | 参数 | 结果 |
 | --- | --- | --- |
@@ -61,6 +61,19 @@ pnpm build
 pnpm exec vitest run tests/mobile-remote.test.ts
 python3 docs/qa/mobile-remote.py
 ```
+
+### 运行官方 SDK 互操作检查
+
+以下两次检查使用真实 SDK 完成元数据发现、PKCE、授权码兑换、会话初始化、列出工具、调用工具和撤权后拒绝访问。脚本启动本机测试客户端、浏览器、临时数据库与回调服务，创建两种不同权限的注册项。每次均断言五项候选权限中，当前客户端最多可申请三项，用户实际允许两项。需要 Python 的 mcp 与 Playwright，以及锁文件已包含的 Node SDK。已测试 Python mcp 1.29.0 和 @modelcontextprotocol/sdk 1.32.2。
+
+```sh
+python3 docs/qa/mobile-sdk.py
+python3 docs/qa/mobile-sdk.py --node
+```
+
+默认使用临时 SQLite。已准备独立回环 PostgreSQL 测试库时，可将 `BOTCAMP_PG_APP_URL` 指向测试角色，分别追加 `--postgres`。脚本为每次运行创建独立模式并核验数据库内实际有账号写入。Node SDK 会探测可选的服务端 SSE，JSON 响应模式下该 GET 应返回 405，随后 SDK 可继续通过 POST 使用工具。这里的两个回调客户端都使用本机浏览器配对，不能推断特定厂商客户端或真机可用性。
+
+### 其他预注册客户端
 
 使用自己的客户端时，从服务发现开始。以事先登记的客户端标识、redirect_uri、response_type=code、随机 state、以空格分隔的 scope、code_challenge_method=S256、code_challenge 和 resource 发起浏览器授权。code_challenge 是高熵 code_verifier 的 SHA-256 摘要，经 Base64URL 无填充编码得到。收到回调先校验 state 和 iss，再向令牌端点提交表单。表单包含 grant_type=authorization_code、code、client_id、redirect_uri、code_verifier 和与授权请求完全相同的 resource。resource 必须是完整的 MCP 端点 URL。
 
