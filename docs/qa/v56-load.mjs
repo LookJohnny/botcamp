@@ -152,10 +152,24 @@ try {
   }
   await prepare(pair);
   if (values.postgres) for (const s of sites) s.verifyStorage();
+  // Recovery diagnostics contain counts and timings only. No envelope, user
+  // or project IDs are collected. Keep steady-state polling unchanged.
+  let outageStart, nextSampleAt = 0;
   function sample(s) {
     const row = s.pending.get();
     s.stats.peakQueue = Math.max(s.stats.peakQueue,row.n);
     s.stats.oldestMs = Math.max(s.stats.oldestMs,row.n ? Date.now()-row.oldest : 0);
+    if (outageStart !== undefined && s===targets[0] &&
+        (performance.now()>=nextSampleAt || s.stats.oldestMs>maxAge || !row.n)) {
+      const head = s.db.prepare("SELECT attempts,retry_after FROM region_outbox WHERE done=0 ORDER BY seq LIMIT 1").get();
+      const peerRows = s.peer.db.prepare("SELECT count(*) n FROM region_messages").get().n;
+      report.recovery.samples.push({
+        elapsedMs:rounded(performance.now()-outageStart), pending:row.n, peerRows,
+        ageMs:row.n ? Date.now()-row.oldest : 0, headRetries:head?.attempts ?? 0,
+        headDelayMs:head?.retry_after ? head.retry_after-Date.now() : 0,
+      });
+      nextSampleAt=performance.now()+1000;
+    }
     if (s.stats.oldestMs > maxAge) throw Error("backlog age exceeded");
     return row.n;
   }
@@ -254,7 +268,16 @@ try {
         w.clientMaxMs = Math.max(w.clientMaxMs,elapsed);
       }
       return true;
-    } catch {
+    } catch (error) {
+      // Record bounded transport and HTTP categories only, never response bodies.
+      const code = error instanceof assert.AssertionError && Number.isInteger(error.actual) &&
+        error.actual >= 100 && error.actual <= 599 ? 'HTTP_'+error.actual
+        : error?.message === 'HTTPS timeout' ? 'TIMEOUT'
+        : ['ECONNRESET','EPIPE','ECONNREFUSED','ETIMEDOUT'].includes(error?.code)
+          ? error.code : error instanceof SyntaxError ? 'INVALID_JSON' : 'OTHER';
+      const key = kind+'_'+code;
+      const counts = s.stats.errorTypes ??= {};
+      counts[key] = (counts[key] ?? 0)+1;
       s.stats.errors++;
       errors++;
       return false;
@@ -316,6 +339,7 @@ try {
   const failed = clients.find(c=>c.status==="rejected");
   if (failed) throw failed.reason;
   assert.ok(errors<maxErrors,"request error limit exceeded");
+  assert.equal(report.diagnostics.startedOperations,report.diagnostics.plannedOperations,"incomplete workload");
   assert.ok(targets.every(s=>s.stats.submitted>0),"empty target");
   report.steadyDrainMs = await drain();
   report.deliverySampleMs = 50;
@@ -333,6 +357,20 @@ try {
     const recovery = report.recovery = {sender:s.region,restarted:s.peer.region};
     if (sse) (await s.peer.subscribe(remote.token)).close();
     await s.peer.stop();
+    outageStart=performance.now();
+    recovery.samples=[];
+    recovery.exchange={};
+    const record = (req,res)=>{
+      if (req.url!=="/v1/regions/exchange") return;
+      res.once("close",()=>{
+        const kind = res.writableFinished ? String(res.statusCode) : "aborted";
+        const count = recovery.exchange[kind] ??= {responses:0};
+        count.responses++;
+        count.lastMs = rounded(performance.now()-outageStart);
+      });
+    };
+    s.peer.server.prependListener("request",record);
+    cleanup.unshift(()=>s.peer.server.off("request",record));
     let latest;
     for (let i=0;i<outageMessages;i++) {
       const sender = s.clients[i%slots];
@@ -349,6 +387,7 @@ try {
     recovery.gatewayStartMs = rounded(performance.now()-restart);
     recovery.drainMs = await drain();
     report.recoveryMs = rounded(performance.now()-restart);
+    outageStart=undefined;
     recovery.pendingAfterDrain = sample(s);
     recovery.retries = retries(s)-s.steadyRetries;
     recovery.deliveryToPeer = latency(s.delivery);

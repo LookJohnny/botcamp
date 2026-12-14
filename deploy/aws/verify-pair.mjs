@@ -55,7 +55,11 @@ test("two HTTPS gateways, signed outage/recovery, cursor authorization and paire
   await assert.rejects(get("messages",{projectId},outsider),error=>JSON.parse(error.stdout).error.http_status===403);
 
   await us.stop();
+  assert.equal(us.origin(),undefined,"Shutdown output must not restore the previous gateway origin");
+  let offlineStatus;
+  us.server.once("request",(_req,res)=>res.once("finish",()=>{offlineStatus=res.statusCode;}));
   await assert.rejects(probe(cn),error=>error.stderr.includes("botcamp_peer_unconfirmed"));
+  assert.equal(offlineStatus,503,"The HTTPS proxy must explicitly signal an unavailable gateway");
   const send=(node,token,text)=>node.api(path,token,{kind:"message",consentTo:node===cn?"us":"cn",
     projectId,text,requestId:text});
   for (const text of ["once","twice","twice"]) await send(cn,a,text);

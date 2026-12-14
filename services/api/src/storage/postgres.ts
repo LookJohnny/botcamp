@@ -83,9 +83,16 @@ class PostgresStore {
     void this.worker.terminate();
   }
   private receive(timeout=120000):Result{
-    if(Atomics.wait(this.signal,0,0,timeout)==="timed-out"){
-      this.dispose();
-      throw new Error("PostgreSQL worker timed out. Verify transaction status before retrying.");
+    // A reply may be consumed between the worker's store(1) and notify().
+    // That late notify can wake the next query before its result is queued.
+    // Only the flag indicates readiness. Never extend the original deadline.
+    const deadline=performance.now()+timeout;
+    while(Atomics.load(this.signal,0)===0){
+      const remaining=deadline-performance.now();
+      if(remaining<=0 || Atomics.wait(this.signal,0,0,remaining)==="timed-out"){
+        this.dispose();
+        throw new Error("PostgreSQL worker timed out. Verify transaction status before retrying.");
+      }
     }
     const response=receiveMessageOnPort(this.channel.port1)?.message as Reply|undefined;
     if(!response){this.dispose();throw new Error("PostgreSQL transport unavailable");}

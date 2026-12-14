@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { translateQuery } from "../services/api/src/storage/pg-query.js";
 import { openPostgres, pgNative } from "../services/api/src/storage/postgres.js";
 
@@ -54,6 +54,21 @@ describe.runIf(url)("PostgreSQL compatibility with native SQLite reference",()=>
       try{pgNative(pg,'DROP SCHEMA "'+schema+'" CASCADE');}
       finally{pg.close();}
     }
+  });
+
+  it("keeps the PostgreSQL session and reply order across a delayed notification for the preceding query",()=>{
+    const session=openPostgres({url:String(url),schema,createSchema:false,bootstrap:false});
+    try {
+      const pid=pgNative(session,"SELECT pg_backend_pid() AS id").rows[0]?.id;
+      // The preceding worker reply can be consumed after its atomic store
+      // but before notify(). Reproduce just that wakeup during real PG I/O.
+      const wake=vi.spyOn(Atomics,"wait").mockReturnValueOnce("ok");
+      try {
+        expect(pgNative(session,"SELECT 1 AS value FROM pg_sleep(0.05)").rows).toEqual([{value:1}]);
+        expect(wake).toHaveBeenCalled();
+      } finally {wake.mockRestore();}
+      expect(pgNative(session,"SELECT pg_backend_pid() AS id, 2 AS value").rows).toEqual([{id:pid,value:2}]);
+    } finally {session.close();}
   });
 
   it("replaces using the composite primary key, resets defaults and advances rowid",()=>{

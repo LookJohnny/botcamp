@@ -53,7 +53,10 @@ export async function isolatedPair(t) {
   async function site(region) {
     let origin, child;
     const server = createServer({cert:ca, key:readFileSync(key)}, (incoming,res) => {
-      if (!origin) return res.writeHead(503).end();
+      if (!origin) {
+        incoming.resume();
+        return res.writeHead(503).end();
+      }
       const upstream = forward(origin + incoming.url, {method:incoming.method,headers:incoming.headers}, response => {
         res.writeHead(response.statusCode, response.headers);
         response.pipe(res);
@@ -71,21 +74,32 @@ export async function isolatedPair(t) {
       BOTCAMP_PAIRED_CHECKPOINTS:"1", BOTCAMP_REGION_CHECKPOINT_FILE:join(root,region+".proof")};
     async function start(peer) {
       env.BOTCAMP_PEER_URL = peer.url;
-      child = spawn(process.execPath,[cli],{cwd:root,env,stdio:["ignore","pipe","ignore"]});
+      const gateway = spawn(process.execPath,[cli],{cwd:root,env,stdio:["ignore","pipe","ignore"]});
+      child = gateway;
       await new Promise((ready,fail) => {
         const timer = globalThis.setTimeout(() => fail(Error("Gateway startup timeout")),12000);
-        child.once("exit",()=>{globalThis.clearTimeout(timer);fail(Error("Gateway stopped"));});
-        child.once("error",fail);
+        gateway.once("exit",()=>{
+          if (child === gateway) origin=undefined;
+          globalThis.clearTimeout(timer);
+          fail(Error("Gateway stopped"));
+        });
+        gateway.once("error",fail);
         let data = "";
-        child.stdout.on("data",chunk=>{
+        function startup(chunk) {
+          if (child !== gateway || gateway.killed || gateway.exitCode !== null) return;
           data += chunk;
           const line = data.split("\n").slice(0,-1).find(line=>line.includes('"botcamp_api_started"'));
           if (line) {
+            // Do not replay an earlier startup line on each later log chunk.
+            // In particular SIGTERM prints a shutdown event after stop() has
+            // already marked the HTTPS proxy unavailable.
+            gateway.stdout.off("data",startup);
             globalThis.clearTimeout(timer);
             origin=JSON.parse(line).url;
             ready();
           }
-        });
+        }
+        gateway.stdout.on("data",startup);
       });
     }
     async function stop() {
