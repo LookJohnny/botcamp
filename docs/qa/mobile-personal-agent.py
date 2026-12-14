@@ -463,11 +463,11 @@ def login_handoff(page, origin, password):
     print("PASS pre-login handoff, account switch, discard and invalid fragment rejection")
 
 
-def run(root, storage):
+def run(root, storage, *, journey=None):
     env = dict(HOME=str(root), PATH=os.environ["PATH"], NODE_ENV="production",
                HOST="127.0.0.1", PORT="0", BOTCAMP_DISABLE_DEMO_SEED="true")
     env.update(storage or {"BOTCAMP_PLATFORM_DB_PATH": str(root / "test.sqlite")})
-    managed = bool(os.getenv("MOBILE_QA_LOCAL_MODEL") or os.getenv("MOBILE_QA_LOCAL_PORT"))
+    managed = journey is None and bool(os.getenv("MOBILE_QA_LOCAL_MODEL") or os.getenv("MOBILE_QA_LOCAL_PORT"))
     if managed:
         env["BOTCAMP_PROJECT_LOCAL_MODEL"] = os.environ["MOBILE_QA_LOCAL_MODEL"]
         env["BOTCAMP_PROJECT_LOCAL_PORT"] = os.environ["MOBILE_QA_LOCAL_PORT"]
@@ -484,13 +484,15 @@ def run(root, storage):
                 guest_password = secrets.token_hex(16)
                 host = enroll(browser, origin, "phone_creator", 390, errors, secrets.token_hex(16))
                 guest = enroll(browser, origin, "phone_partner", 360, errors, guest_password)
-                if managed:
+                if journey is not None:
+                    journey(origin, host, guest)
+                elif managed:
                     managed_project(host, guest)
                 else:
                     memories(origin, host, guest)
                     projects(host, guest)
                 logout(host)
-                if not managed:
+                if journey is None and not managed:
                     login_handoff(host, origin, guest_password)
                 assert not errors, errors
                 print("PASS zero page errors, no external requests or raw notes detected")

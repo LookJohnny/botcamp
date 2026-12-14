@@ -4,10 +4,9 @@
 
 ## 先试一次网球匹配
 
-1. 打开「合作机会 → AI 档案」，选择常用助手并复制提示词。进入希望使用的那段对话，主动把提示词交给你的 AI。它能看到哪些记录取决于该产品的设置。若不希望转发对话，可直接输入自己的话。
-2. 只把愿意使用的摘要贴回「AI 摘要」。例如「杭州周六上午找网球搭子，3.5 级，只打单打，水平差 0.5 以内」。点击「在本机整理」，检查每一条的原意、依据、类型和有效期。勾选后保存。未选条目留在当前页面，刷新或离开后会丢失。
-   如果助手返回空列表或丢失条件，可以把选中的原话与提示词放进同一条消息。也可以选择「本人填写」，在摘要框里只写愿意提供的信息。有条件例外时请对照原话检查每个价格、时间和数量。页面会在本机提示常见联系方式和保密字样，无法识别全部敏感内容，请自行删除不愿上传的部分。
-3. 保存的档案仅本人可查看。打开对应条目，确认允许匹配，再点「去匹配」。检查地点、时间、水平、活动方式和公开范围。可以选择在杭州网球圈内重新打开档案，使用同一条资料起草。只有确认发布后，这条需求才进入所选范围。
+1. 打开「合作机会 → AI 档案」。想只在杭州网球圈发布时先进入该圈。点「直接用原话」，写下「杭州周六上午找网球搭子，3.5 级，只打单打，水平差 0.5 以内」。也可以点「选择对话文件」，在本机筛选 TXT 或 JSON 中你自己的陈述。
+2. 点「在本机整理」。检查类型、原意、依据、敏感信息和有效期，勾选后保存。未勾选内容留在当前页面，刷新或离开后会丢失。若你已有助手生成的摘要，点「核对原话」逐段对照。关键条件冲突时修改或选择「使用原话」。助手返回空列表时可以直接粘贴本人原话。参阅[档案如何确认和失效](personal-memory.md)。
+3. 保存的档案仅本人可查看。打开对应条目，确认允许匹配，再点「去匹配」。检查地点、时间、水平、活动方式和公开范围。只在确认发布后进入匹配。圈外、各圈内的档案互相隔离，转移资料需在新范围内重新核对和授权。
 4. 双打、不同城市等明确冲突会被排除，缺少必要条件的对象等待核实。需要停止时在「AI 档案」撤回授权。系统撤下关联需求与草稿，结束未签的协商。已签协议及已验收成果继续有效。主动发送给别人的副本无法远程收回。
 5. 想和对方一起写一份球局安排，可以从合作目标与邀请进入私密项目。每个人在各自的授权页选择手动回传、站点本地模型或自己的已配对设备。两人可以选择不同的方式。先审阅提示词，再决定是否请其他 AI 帮忙。验收前核实金额、时间、联系方式与承诺。见[双人项目说明](mobile-projects.md)。
 
@@ -36,7 +35,7 @@
 | 能力证明 | 外部 AI 的判断没有平台认证。工作经历可在智能匹配中另行核对。可验证的证据来自既有双方验收和可撤回的项目证明。 |
 | 反馈 | 沿用 BotRank 现有推荐追踪和反馈。助手评估与人的反馈分开，公开资料与同意个性化学习分别处理。导入档案不启用学习。详见[反馈规则](botrank/learning.md)。 |
 
-新版本重新计算资料期限。过期后不能再发布或匹配，下次访问个人档案时清理过期记录。站点数据库、日志留存策略及备份由站点管理员管理。这里的私有是应用访问权限，未提供端到端加密。浏览器端原始工作记录与已确认保存在服务器的条目请区别对待。
+修改资料会重算有效期，单纯授权和撤权保持原到期时间。过期后不能再发布或匹配，下次访问个人档案时清理过期记录。站点数据库、日志留存策略及备份由站点管理员管理。这里的私有是应用访问权限，未提供端到端加密。浏览器端原始工作记录与已确认保存在服务器的条目请区别对待。
 
 ## 可选的手机能力
 
@@ -72,9 +71,9 @@ node services/api/dist/cli.js collab personal --api-url "$BOTCAMP_URL" --json - 
 node services/api/dist/cli.js collab mobile-notify --api-url "$BOTCAMP_URL"
 ```
 
-- [PersonalAction](../packages/contracts/src/personal-agent.ts) 对应 POST `/v1/platform/personal-agent`。支持 list、save、replace、delete 和 clear。写入需要本人确认。403 表示当前会话不具备权限，409 需要重新读取，禁止自动用新版本覆盖。CLI 也支持现有的 --db-path 或 --postgres。
+- [PersonalAction](../packages/contracts/src/personal-agent.ts) 对应 POST `/v1/platform/personal-agent`。支持 list、save、replace、delete、clear、suggestions 和 adopt。参阅[命令行示例](memory-cli.md)。写入需要本人确认。403 表示当前会话不具备权限，409 需要重新读取，禁止自动用新版本覆盖。CLI 也支持现有的 --db-path 或 --postgres。
 - [RankAction](../packages/contracts/src/botrank.ts) 的 preview 使用 `personalRef: {id,version}` 绑定当前来源，传入核对后的 text。服务在模型提取前后及发布时复核，拒绝助手代用档案、跨账号或过期来源。重复意图不会转移到另一个来源。本人列表只标识是否绑定，其他人看不到来源编号。
-- [本地 MCP](../apps/runner/src/a2a-mcp-bridge.ts) 的 CollaborationMcpScope.personal.drafts 授权 personal.prompt、personal.parse，pendingCount 单独授权 personal.pending。仅模板、本机预览和待办总数。授权后助手仍不能读取私人档案、替本人授予权限、发布或签收。外部 MCP 权限由远程同意页单独决定。
+- [本地 MCP](../apps/runner/src/a2a-mcp-bridge.ts) 的 CollaborationMcpScope.personal.drafts 授权 personal.prompt、personal.parse、personal.import、personal.review，pendingCount 单独授权 personal.pending。仅模板、本机预览和待办总数。授权后助手仍不能读取私人档案、替本人授予权限、发布或签收。外部 MCP 权限由远程同意页单独决定。
 - Web 与 CLI 调用同一[档案服务](../services/api/src/botrank/personal.ts)。授权撤销在事务内移除匹配索引、清空原意向内容、停止未签协商。跨设备同时修改时使用版本检查，PostgreSQL 对同账号的操作再加事务锁。
 
 ## 更新与恢复
@@ -91,6 +90,8 @@ node services/api/dist/cli.js collab mobile-notify --api-url "$BOTCAMP_URL"
 pnpm check
 python3 apps/mobile/tests/check.py
 python3 docs/qa/mobile-personal-agent.py
+python3 docs/qa/memory-web.py
+node docs/qa/memory-benchmark.mjs
 python3 docs/qa/mobile-remote.py
 python3 docs/qa/mobile-notify.py
 pnpm test:postgres

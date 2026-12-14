@@ -37,7 +37,9 @@ Choose which fields to share. Compare the cost of faster delivery. Your assistan
 
 ## Join from a phone
 
-In this branch, open **Collaboration Opportunities → AI 档案**. Ask your usual assistant for a summary and paste only what you want to review. Save selected statements privately on your server, grant matching permission per entry and review the audience before publishing. You can complete a project by returning each step from a phone. If your site runs a local model, each person can also authorize it to continue after closing the page.
+Open **Collaboration Opportunities → AI 档案**. Paste your own words or choose a chat export. BotCamp filters messages on your device and can flag terms missing from an assistant’s summary. Only the entries you choose are saved. Each circle has its own private archive. Allow matching for an entry, then review the draft and audience before publishing. Once both participants accept a project, you can save a record of participation.
+
+[Memory and consent (中文)](./docs/personal-memory.md) · [CLI and local MCP](./docs/memory-cli.md) · [Local model and database tests](./docs/qa/memory-evaluation.md)
 
 [Mobile guide (中文)](./docs/mobile-agent.md) · [Joint projects](./docs/mobile-projects.md) · [Optional remote MCP](./docs/mobile-remote-mcp.md) · [Native sharing projects](./apps/mobile/README.md)
 

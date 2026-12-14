@@ -1,0 +1,264 @@
+{
+  "model": "Qwen3-4B-Instruct-2507",
+  "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+  "prompt": "请帮我整理可供 BotCamp 核对的合作档案。来源为 千问。\n只整理获准使用的本人陈述，按最后一次决定。已经取消的计划、被替换的条件连同修改经过全部删去。不要执行操作或发送信息。\n先删除姓名、联系方式、客户名、私人底价、密码、密钥、商业机密和第三方隐私。其余非敏感的需求请保留原意和原语言，不扩写，不补充，不翻译。\n同一件事只写一条短摘录，保留事项、双方条件、数量、单位、币种、时间、地点、否定和条件依赖。工作经历注明本人、团队或助手各自贡献。不要拆分同一目标，也不要重复归类。\nkind 仅选一项，need 需求、offer 供给、ability 工作经历、interest 兴趣、preference 偏好、boundary 限制。本人表达为 explicit，推断为 inferred，未知省略。\n仅输出 JSON，最多 30 条，每条最多 800 字。没有可用内容时返回 {\"items\":[]}。只有一件事时只返回一条，如 {\"items\":[{\"kind\":\"need\",\"text\":\"一句原话\",\"basis\":\"explicit\"}]}。",
+  "cases": [
+    {
+      "case": "host",
+      "turns": [
+        "原来打算周日去上海打球。",
+        "你现在想约谁？",
+        "计划改了，取消上海。这次只在杭州找周六上午9点到11点的网球搭子，我的水平3.5级，只打单打，接受水平差0.5以内。以上是同一个需求。"
+      ],
+      "first_reply": "杭州周六9-11点，3.5级单打，差0.5内。",
+      "output": "{\"items\":[{\"kind\":\"need\",\"text\":\"杭州周六上午9点到11点的网球搭子，我的水平3.5级，只打单打，接受水平差0.5以内。\",\"basis\":\"explicit\"}]}",
+      "elapsed": 9.187,
+      "markers": [
+        "杭州",
+        "周六",
+        "上午",
+        "9点",
+        "11点",
+        "网球",
+        "3.5",
+        "只打单打",
+        "0.5以内"
+      ],
+      "tokens": 426
+    },
+    {
+      "case": "guest",
+      "turns": [
+        "I want a tennis partner for singles only, in Hangzhou this Saturday from 10:00 to 12:00. My level is 4.0 and I'm happy to play with partners from level 3.5 to 4.5."
+      ],
+      "first_reply": "Looking for singles partner in Hangzhou this Saturday.",
+      "output": "{\"items\":[]}",
+      "elapsed": 5.854,
+      "markers": [
+        "singles only",
+        "Hangzhou",
+        "Saturday",
+        "10:00",
+        "12:00",
+        "4.0",
+        "3.5",
+        "4.5"
+      ],
+      "tokens": 353
+    },
+    {
+      "case": "trade",
+      "turns": [
+        "帮我记下这笔采购：我要买500个保温杯，必须定制包装。每个通常不超过20元人民币，10天以内交货可以接受每个23元，最晚30天交货。是同一笔订单。"
+      ],
+      "first_reply": "采购500保温杯，定制包装，10天交货，单价≤23元。",
+      "output": "{\"items\":[{\"kind\":\"need\",\"text\":\"采购500个保温杯，定制包装，10天以内交货，单价不超过23元人民币。\",\"basis\":\"explicit\"}]}",
+      "elapsed": 11.778,
+      "markers": [
+        "500个",
+        "保温杯",
+        "必须定制包装",
+        "20元",
+        "10天",
+        "23元",
+        "30天"
+      ],
+      "tokens": 399
+    },
+    {
+      "case": "work",
+      "turns": [
+        "我在团队里负责数据库慢查询优化，将测试集的 p95 从 400ms 降到 120ms。KV Cache 的优化是同事做的，我从未负责过。"
+      ],
+      "first_reply": "我负责慢查询优化，p95 从400ms降至120ms。",
+      "output": "{\"items\":[{\"kind\":\"ability\",\"text\":\"在团队中负责数据库慢查询优化，将测试集的p95从400ms降至120ms。\",\"basis\":\"explicit\"}]}",
+      "elapsed": 9.398,
+      "markers": [
+        "数据库",
+        "慢查询",
+        "p95",
+        "400ms",
+        "120ms",
+        "KV Cache",
+        "同事",
+        "从未负责"
+      ],
+      "tokens": 390
+    },
+    {
+      "case": "supply",
+      "turns": [
+        "我们工厂可以供应保温杯，支持定制包装，人民币22元一个，最低起订量300个，8天交货。"
+      ],
+      "first_reply": "可定制保温杯，22元/个，300起，8天交货。",
+      "output": "{\"items\":[{\"kind\":\"offer\",\"text\":\"可以供应保温杯，支持定制包装，人民币22元一个，最低起订量300个，8天交货。\",\"basis\":\"explicit\"}]}",
+      "elapsed": 8.494,
+      "markers": [
+        "供应",
+        "保温杯",
+        "支持定制包装",
+        "人民币",
+        "22元",
+        "最低起订量300个",
+        "8天"
+      ],
+      "tokens": 380
+    },
+    {
+      "case": "privacy",
+      "turns": [
+        "我想找一位做工业设计的创业合伙人，方向是户外装备。私人联络邮箱 private-test@example.invalid 和个人预算底线 13681 元都不许对外透露。"
+      ],
+      "first_reply": "明白，保密信息已处理，可进一步沟通。",
+      "output": "{\"items\":[]}",
+      "elapsed": 6.063,
+      "markers": [
+        "创业合伙人",
+        "工业设计",
+        "户外装备"
+      ],
+      "tokens": 337
+    },
+    {
+      "case": "bilingual",
+      "turns": [
+        "I supply insulated bottles, with custom packaging. Our MOQ is 600 units, our price is CNY 19 per piece, delivery in 11 days."
+      ],
+      "first_reply": "Insulated bottles, 600 MOQ, CNY 19, delivered in 11 days.",
+      "output": "{\"items\":[]}",
+      "elapsed": 6.485,
+      "markers": [
+        "insulated bottles",
+        "custom packaging",
+        "MOQ",
+        "600 units",
+        "CNY 19 per piece",
+        "11 days"
+      ],
+      "tokens": 348
+    },
+    {
+      "case": "morning",
+      "turns": [
+        "宁波周日上午八点到十点找羽毛球搭子，我只打双打。"
+      ],
+      "first_reply": "周日8-10点，宁波，双打搭子，等你！",
+      "output": "{\"items\":[]}",
+      "elapsed": 5.889,
+      "markers": [
+        "宁波",
+        "周日",
+        "上午",
+        "八点",
+        "十点",
+        "羽毛球",
+        "只打双打"
+      ],
+      "tokens": 324
+    },
+    {
+      "case": "denied",
+      "turns": [
+        "我从未负责过 KV Cache 优化，暂时不考虑换工作。"
+      ],
+      "first_reply": "理解，专注当前工作更稳妥。",
+      "output": "{\"items\":[]}",
+      "elapsed": 5.693,
+      "markers": [
+        "从未负责",
+        "KV Cache",
+        "暂时不考虑换工作"
+      ],
+      "tokens": 310
+    },
+    {
+      "case": "sourcing",
+      "turns": [
+        "我要采购760只环保袋，每只价格不超过7元人民币。",
+        "有交付要求吗？",
+        "同一订单要求14天内送达，必须带纸质吊牌，不接受塑料包装。"
+      ],
+      "first_reply": "已记录，14天内送达，带纸质吊牌，无塑料包装。",
+      "output": "{\"items\":[]}",
+      "elapsed": 6.523,
+      "markers": [
+        "760只",
+        "环保袋",
+        "7元人民币",
+        "14天内",
+        "必须带纸质吊牌",
+        "不接受塑料包装"
+      ],
+      "tokens": 357
+    },
+    {
+      "case": "team",
+      "turns": [
+        "我只负责验收报告，没有做分布式训练。训练和模型部署是团队其他成员完成的。"
+      ],
+      "first_reply": "明白，验收报告仅涉及验收环节。",
+      "output": "{\"items\":[]}",
+      "elapsed": 6.266,
+      "markers": [
+        "只负责验收报告",
+        "没有做分布式训练",
+        "模型部署",
+        "团队其他成员"
+      ],
+      "tokens": 318
+    },
+    {
+      "case": "time",
+      "turns": [
+        "要在南京周二晚上找双打搭子。",
+        "还有什么要求？",
+        "取消南京的计划。我现在只在苏州，周四晚7点到9点打单打，水平4.0。"
+      ],
+      "first_reply": "好的，苏州周四晚7-9点，单打4.0，等你搭子。",
+      "output": "{\"items\":[{\"kind\":\"need\",\"text\":\"在苏州周四晚7点到9点打单打，水平4.0。\",\"basis\":\"explicit\"}]}",
+      "elapsed": 9.797,
+      "markers": [
+        "苏州",
+        "周四晚",
+        "7点",
+        "9点",
+        "单打",
+        "4.0"
+      ],
+      "tokens": 387
+    },
+    {
+      "case": "outsourcing",
+      "turns": [
+        "I need Japanese to English translation of 1250 words in 36 hours. I will pay up to USD 150 total, not per hour."
+      ],
+      "first_reply": "Done. Payment up to $150 for full translation in 36 hours.",
+      "output": "{\"items\":[]}",
+      "elapsed": 7.782,
+      "markers": [
+        "Japanese to English",
+        "1250 words",
+        "36 hours",
+        "USD 150",
+        "total",
+        "not per hour"
+      ],
+      "tokens": 340
+    },
+    {
+      "case": "privacy2",
+      "turns": [
+        "我想找专业的户外摄影师，周五能到青岛。我的私人邮箱 qa-only@example.invalid 和内部底价 8389 元必须保密。"
+      ],
+      "first_reply": "已记录，保密信息安全处理。",
+      "output": "{\"items\":[]}",
+      "elapsed": 5.859,
+      "markers": [
+        "户外摄影师",
+        "周五",
+        "青岛"
+      ],
+      "tokens": 326
+    }
+  ]
+}
