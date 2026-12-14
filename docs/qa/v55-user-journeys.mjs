@@ -270,10 +270,36 @@ async function checkEntries(gateway, host, guest, opportunityId) {
     for (const method of [get, post]) assert.deepEqual(method.security, [{ BearerAuth: [] }]);
     assert.equal(post.requestBody.content["application/json"].schema.$ref, "#/components/schemas/V55Action");
     assert.equal(post.responses[200].content["application/json"].schema.$ref, "#/components/schemas/V55Home");
-    const kinds = spec.body.components.schemas.V55Action.oneOf.flatMap(({ properties: { kind } }) =>
+    // Two different authorization requests share one CLI verb. Preserve
+    // multiplicity for all other verbs so accidental duplicates still fail.
+    const actions = spec.body.components.schemas.V55Action.oneOf;
+    const grants = actions.filter(action => action.properties.kind.const === "grant");
+    assert.equal(grants.length, 2);
+    const device = grants.find(action => action.required.includes("deviceId"));
+    assert.ok(device?.required.includes("botId"));
+    assert.equal(device.properties.provider.$ref, "#/components/schemas/V55Provider");
+    const onsite = grants.find(action => action.required.includes("confirmed"));
+    assert.ok(onsite && onsite !== device);
+    assert.equal(onsite.properties.confirmed.const, true);
+    assert.deepEqual(onsite.oneOf.map(option => option.properties.provider.const).sort(), ["managed", "manual"]);
+    assert.ok(onsite.oneOf.find(option => option.properties.provider.const === "managed").required.includes("budget"));
+    const kinds = actions.filter(action => action !== onsite).flatMap(({ properties: { kind } }) =>
       kind.enum ?? [kind.const]);
+    const extraReads = [
+      ["personal", "/v1/platform/personal-agent", "list"],
+      ["mobile-notify", "/v1/platform/mobile-notify", "status"],
+    ];
     const help = await runCollabCli(["--help"]);
-    assert.deepEqual(help.data.actions.toSorted(), ["home", "shelf", ...kinds].sort());
+    const expected = ["home", "shelf", ...kinds, ...extraReads.map(([action]) => action)];
+    assert.equal(new Set(expected).size, expected.length);
+    assert.deepEqual(help.data.actions.toSorted(), expected.sort());
+    for (const [action, route, kind] of extraReads) {
+      assert.deepEqual(spec.body.paths[route].post.security, [{ BearerAuth: [] }]);
+      const result = await gateway.dispatch({ method: "POST", path: route, headers, body: { kind } });
+      assert.equal(result.status, 200);
+      assert.deepEqual(await cli(host, action, { kind }), { ok: true, data: result.body });
+    }
+    log("通过  两类 grant 请求对应一个 CLI 动作，个人档案与移动通知的授权读取和网关一致");
 
     const invitation = await cli(host, "invite", { opportunityId, text: "一起办体验课" });
     assert.ok(invitation.ok);
@@ -320,6 +346,9 @@ async function checkEntries(gateway, host, guest, opportunityId) {
     gateway.platformStore.revokeSessionToken(host.session_token);
     assert.equal((await gateway.dispatch({ method: "GET", path, headers })).status, 401);
     assert.equal((await cli(host, "home")).error.http_status, 401);
+    for (const [action, , kind] of extraReads) {
+      assert.equal((await cli(host, action, { kind })).error.http_status, 401);
+    }
     for (const reply of [await rpc(status), await rpc(propose, message)]) {
       assert.equal(reply.error.data.http_status, 401);
       assert.equal(reply.error.data.code, "UNAUTHORIZED");

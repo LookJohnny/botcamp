@@ -7,11 +7,49 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from payload import candidate, checked_file, compare, sha, verify, LEGACY
+from payload import candidate, checked_file, check_documentation, compare, sha, source_inputs, verify, LEGACY
 from summary import postgres, regions, summary, tap, vitest
 
 VERSION = "1.8.0-preview.42"
 INSTALLER = "install-cloud-or-cli.sh"
+
+
+class Documentation(unittest.TestCase):
+    prefix = "https://github.com/LookJohnny/botcamp/blob/" + "b" * 40 + "/"
+
+    def test_both_readmes_pin_omitted_files_only_and_preserve_suffixes(self):
+        for name, label in (("README.md", "Mobile"), ("README.zh-CN.md", "移动端")):
+            with self.subTest(name=name):
+                links = " [cloud](./deploy/README.md) [remote](https://example.org) [local](#start)\n"
+                source = f"[{label}](./apps/mobile/README.md?q=1#intro)" + links
+                bundled = f"[{label}]({self.prefix}apps/mobile/README.md?q=1#intro)" + links
+                members = {name, "deploy/README.md"}
+                check_documentation(name, source.encode(), bundled.encode(), members, self.prefix)
+                for changed in (source, bundled.replace(label, "Other"), bundled.replace("b" * 40, "main"),
+                                bundled.replace("#intro", ""), bundled.replace("./deploy", self.prefix + "deploy")):
+                    with self.assertRaisesRegex(ValueError, "differs from source"):
+                        check_documentation(name, source.encode(), changed.encode(), members, self.prefix)
+
+    def test_nested_guides_and_source_only_aliases(self):
+        source = b"[qa](../tests/check.py) [aws](aws/setup.md) [local](./REGIONS.md)"
+        data = f"[qa]({self.prefix}tests/check.py) [aws]({self.prefix}deploy/aws/setup.md) [local](./REGIONS.md)"
+        check_documentation("deploy/README.md", source, data.encode(), {"deploy/REGIONS.md"}, self.prefix)
+        check_documentation("README.md", b"[doc](./docs/info.md)",
+                            f"[doc]({self.prefix}docs/info.md)".encode(), {"docs/info.md"}, self.prefix)
+        with self.assertRaisesRegex(ValueError, "outside source tree"):
+            check_documentation("README.md", b"[bad](../escape.md)", b"", set(), self.prefix)
+
+    def test_wsl_inputs_include_only_needed_tracked_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            for name in ["README.md", "Guide A.md", "untracked.md"]:
+                (repo / name).write_text("fixture")
+            tracked = {"README.md", "Guide A.md", "missing.md", "unrelated.md"}
+            self.assertEqual(source_inputs(repo, {"README.md", "Guide A.md"}, tracked),
+                             b"Guide A.md\0README.md\0")
+            for missing in ("missing.md", "untracked.md"):
+                with self.assertRaisesRegex(ValueError, missing):
+                    source_inputs(repo, {missing}, tracked)
 
 
 class Archives(unittest.TestCase):

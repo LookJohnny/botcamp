@@ -5,7 +5,7 @@ import os,shutil,subprocess,tempfile,json,time,hashlib,uuid,base64,http.client,r
 from pathlib import Path
 from datetime import datetime,timezone
 from contextlib import contextmanager
-from payload import candidate, checked_file, require, verify, LEGACY
+from payload import candidate, checked_file, check_documentation, require, source_inputs, verify, LEGACY
 
 require(__debug__, "Python assertions are required for this exercise")
 parser=argparse.ArgumentParser(description=__doc__)
@@ -159,41 +159,45 @@ console.log(JSON.stringify([human.session_token,peer.session_token]));
             assert all(not Path(m.name).name.startswith('._') for m in members)
             base=f'BotCamp-{version}-portable/'
             lookup={m.name[len(base):]:m for m in members if m.isfile() and m.name.startswith(base)}
+            names={m.name[len(base):] for m in members if m.name.startswith(base)}
+            prefix=f'https://github.com/LookJohnny/botcamp/blob/{commit}/'
+            inputs=set()
             for f in ['README.md','README.zh-CN.md','deploy/README.md','scripts/install-cloud-or-cli.sh','deploy/docker-compose.saas.yml','deploy/docker-compose.private.yml','deploy/docker-compose.cloud.yml','deploy/Caddyfile','deploy/docker-compose.region.yml','deploy/REGIONS.md','deploy/backup-region.sh','Dockerfile','.dockerignore','VERSION','bin/botcamp']:
                 assert lookup[f].size>0
-                path=repo/(f if f!='Dockerfile' else 'deploy/Dockerfile.portable')
-                if f in ['VERSION','bin/botcamp','.dockerignore']:
+                if f.endswith('.md') or f in ['VERSION','bin/botcamp','.dockerignore']:
                     continue
-                expected=path.read_bytes()
-                base_url=f'](https://github.com/LookJohnny/botcamp/blob/{commit}/'.encode()
-                if f in ['README.md','README.zh-CN.md']:
-                    expected=expected.replace(b'](./docs/',base_url+b'docs/')
-                    expected=expected.replace(b'](./deploy/aws/',base_url+b'deploy/aws/')
-                elif f in ['deploy/README.md','deploy/REGIONS.md']:
-                    for start in [b'](./aws/', b'](aws/']:
-                        expected=expected.replace(start,base_url+b'deploy/aws/')
-                assert expected==tar.extractfile(lookup[f]).read(),f
+                source=f if f!='Dockerfile' else 'deploy/Dockerfile.portable'
+                inputs.add(source)
+                assert (repo/source).read_bytes()==tar.extractfile(lookup[f]).read(),f
             assert tar.extractfile(lookup['VERSION']).read().strip()==version.encode()
             assert tar.extractfile(lookup['deploy/README.md']).read().find(b'--verify-backup-dir')>0
-            log('PASS metadata and version, AppleDouble 0, 4 Compose stacks, Dockerfile for precompiled bundle, installer and deployment docs match source, documentation URLs pinned to source',len(members),'members')
             # Check links in the actual archive, where a source checkout can no
             # longer supply missing local targets. Do not fetch external URLs.
-            names={m.name[len(base):] for m in members if m.name.startswith(base)}
             local=pinned=0
-            prefix=f'https://github.com/LookJohnny/botcamp/blob/{commit}/'
             for name,member in lookup.items():
                 if not name.endswith('.md') or not (name.startswith(('docs/', 'deploy/')) or '/' not in name):
                     continue
-                for link in re.findall(r'\]\(([^\s)]+)\)',tar.extractfile(member).read().decode()):
+                data=tar.extractfile(member).read()
+                assert (repo/name).resolve().is_relative_to(repo), name
+                check_documentation(name,(repo/name).read_bytes(),data,names,prefix)
+                inputs.add(name)
+                for link in re.findall(r'\]\(([^\s)]+)\)',data.decode()):
                     target=re.split(r'[?#]',link,1)[0]
                     if target.startswith(prefix):
                         path=target[len(prefix):]
                         assert (repo/path).resolve().is_relative_to(repo) and (repo/path).exists(), (name,link)
+                        inputs.add(path)
                         pinned+=1
                     elif target and not re.match(r'[a-zA-Z][\w+.-]*:',target):
                         assert posixpath.normpath(posixpath.join(posixpath.dirname(name),target)) in names, (name,link)
                         local+=1
+            log('PASS metadata and version, AppleDouble 0, 4 Compose stacks, Dockerfile for precompiled bundle, installer and deployment docs match source, documentation URLs pinned to source',len(members),'members')
             log('PASS archive documentation',local,'local targets and',pinned,'source references verified offline')
+            # WSL has no Git checkout. Stage just the source files needed to
+            # repeat the identical byte and link checks in that filesystem.
+            if args.fresh and (output:=os.environ.get('BOTCAMP_QA_WSL_INPUTS')):
+                tracked=subprocess.check_output(['git','ls-tree','-rz','--full-tree','--name-only',commit])
+                Path(output).write_bytes(source_inputs(repo,inputs,set(tracked.decode().split('\0'))))
     assert installer.read_bytes()==(repo/'scripts/install-cloud-or-cli.sh').read_bytes()
     verify_archive()
     if args.fresh:

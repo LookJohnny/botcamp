@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import platform
+import posixpath
 import re
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,41 @@ LEGACY = {
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def check_documentation(name, source, bundled, members, prefix):
+    """Check every byte against the source, allowing only the portable link policy."""
+    def substitute(match):
+        target, suffix = match.groups()
+        if not target or target.startswith("/") or re.match(r"[a-zA-Z][\w+.-]*:", target):
+            return match[0]
+        # These guides always point to the matching revision, even when
+        # individual files are also included for use by offline tools.
+        aws = re.match(r"^(?:\./)?(?:deploy/)?aws/", target)
+        if aws:
+            path = "deploy/aws/" + target[aws.end():]
+        elif target.startswith("./docs/"):
+            path = target[2:]
+        else:
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+            require(path != ".." and not path.startswith("../"), f"Link outside source tree in {name}")
+            if path in members:
+                return match[0]
+        return "](" + prefix + path + suffix + ")"
+
+    expected = re.sub(r"\]\(([^\s)#?]*)([?#][^\s)]*|)\)", substitute, source.decode())
+    require(expected.encode() == bundled, f"Portable documentation differs from source: {name}")
+
+
+def source_inputs(repo, files, tracked):
+    """Only send regular files checked against the selected commit to WSL."""
+    result = bytearray()
+    for name in sorted(files):
+        path = repo / name
+        require(name in tracked and path.resolve() == path and path.is_file(),
+                f"Missing or untracked source input: {name}")
+        result.extend(name.encode() + b"\0")
+    return result
 
 
 def native_platform():

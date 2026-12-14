@@ -62,6 +62,8 @@ jobs:
           done
           sha256sum -c SHA256SUMS.txt
       - name: Check installation, both upgrades, new writes and recovery
+        env:
+          BOTCAMP_QA_WSL_INPUTS: ${{ runner.temp }}/wsl-source-inputs
         run: bash docs/qa/platform/check-install.sh dist
       - name: Exercise the private Docker stack and restore to a sibling database
         run: bash docs/qa/platform/private.sh dist
@@ -78,7 +80,8 @@ jobs:
           IMAGE
           id=$(docker create wsl-base)
           tar -cf - out/v55-pilot "dist/BotCamp-$BOTCAMP_RELEASE_VERSION-portable.tar.gz" \
-            dist/SHA256SUMS.txt dist/install-cloud-or-cli.sh README.md README.zh-CN.md deploy scripts docs/qa/platform | docker cp - "$id:/opt/qa/"
+            dist/SHA256SUMS.txt dist/install-cloud-or-cli.sh docs/qa/platform \
+            --no-recursion --null -T "$RUNNER_TEMP/wsl-source-inputs" | docker cp - "$id:/opt/qa/"
           docker export "$id" -o wsl.tar
       - uses: actions/upload-artifact@v4
         with:
