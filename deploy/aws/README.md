@@ -29,9 +29,9 @@
 
 验证栈仅两台机器的月计算费约 ¥359，按[宁夏 Linux](https://www.amazonaws.cn/ec2/pricing/ec2-linux-pricing/) ¥0.1917/小时和[美国东部](https://docs.aws.amazon.com/prescriptive-guidance/latest/optimize-costs-microsoft-workloads/right-size-selection.html) US$0.0416/小时估算。每站每天 1 GiB 全量备份，14 天约 14 GiB，另计非当前版本和发布包。
 
-两档公开方案按完成迁移后的目标配置估算。每站使用 PostgreSQL db.t3.medium、40 GiB 存储、一个公网 ALB 和私有子网中的 Linux Fargate 任务。两档每站平均使用 0.2 和 1 LCU，每站分别按 1 和 2 个 NAT 网关、每站每月处理 5 和 50 GB 估计。总额含约 20% 余量用于镜像、S3、日志、监控与传输偏差。跨可用区和大流量按实际复核。托管预备栈还需外部网络和应用服务，单独应用它会产生费用，也无法达到表中目标。
+两档公开方案按完成迁移后的目标配置估算。每站使用 PostgreSQL db.t3.medium、40 GiB 存储、一个公网 ALB 和私有子网中的 Linux Fargate 任务。两档每站平均使用 0.2 和 1 LCU，每站分别按 1 和 2 个 NAT 网关、每站每月处理 5 和 50 GB 估计。总额含约 20% 余量用于镜像、S3、日志、监控与传输偏差。跨可用区和大流量按实际复核。托管栈默认只创建基础设施。可选应用使用单个 Fargate 任务及外部加密 EFS 挂载点。表中估算未单列 EFS、私网出口和备份恢复演练费用，启用前应重新核价。
 
-核价时分别选择两站区域。中国区参考 [RDS](https://www.amazonaws.cn/rds/pricing/)、[Fargate](https://www.amazonaws.cn/fargate/pricing/)、[VPC](https://www.amazonaws.cn/vpc/pricing/) 和 [ALB](https://www.amazonaws.cn/elasticloadbalancing/pricing/)。美国区参考 [RDS](https://aws.amazon.com/rds/postgresql/pricing/)、[Fargate](https://aws.amazon.com/fargate/pricing/)、[VPC](https://aws.amazon.com/vpc/pricing/) 和 [ALB](https://aws.amazon.com/elasticloadbalancing/pricing/)。勿将预备栈与验证栈长期并行。预算告警按整个账号的实际费用超过 80% 和 100% 触发，不会自动停机。扩容前单独调整两站门槛。
+核价时分别选择两站区域。中国区参考 [RDS](https://www.amazonaws.cn/rds/pricing/)、[Fargate](https://www.amazonaws.cn/fargate/pricing/)、[VPC](https://www.amazonaws.cn/vpc/pricing/) 和 [ALB](https://www.amazonaws.cn/elasticloadbalancing/pricing/)。美国区参考 [RDS](https://aws.amazon.com/rds/postgresql/pricing/)、[Fargate](https://aws.amazon.com/fargate/pricing/)、[VPC](https://aws.amazon.com/vpc/pricing/) 和 [ALB](https://aws.amazon.com/elasticloadbalancing/pricing/)。勿将托管栈与验证栈长期并行。预算告警按整个账号的实际费用超过 80% 和 100% 触发，不会自动停机。扩容前单独调整两站门槛。
 
 ## 2. 工具、身份与本地预检
 
@@ -201,4 +201,4 @@ systemctl start botcamp-backup.timer botcamp-metrics.timer
 1. 按[运行时与验收说明](../../docs/postgres/README.md)复核非管理员 PostgreSQL、pgvector、旧同步事务和新异步事务的性能。使用[完整迁移工具](../../docs/postgres/migration.md)演练停写、核对、写入与反向恢复。当前 Terraform 单机部署继续默认 SQLite。
 2. 在目标站点检查[运行时对象存储](../../docs/postgres/objects.md)的私有访问、版本、摘要、授权、撤销、失败重试和本区恢复。当前单机栈的 S3 存放备份和发布包。
 3. 在目标负载均衡和故障场景重跑 SSE 票据、重连补发、调度锁、任务租约、队列及热点项目测试。检查设备心跳和暂存文件对实例亲和性的要求。
-4. [独立托管预备栈](managed/README.md)包含受限 ALB、空 Fargate 集群、RDS PostgreSQL 17 和版本化 S3。需预先准备网络与证书。当前没有 ECS 任务、服务和 DNS 切流。打通私有镜像、固定出口、日志、数据库应用身份和同区时间点恢复后，才接入新版程序。先用隔离副本回放，停写完成最终核对，保留原盘只读。扩至每站双实例前再验证多可用区切换。
+4. [独立托管栈](managed/README.md)默认只建基础设施。显式提供 application 后启用受限 ALB 入口、Fargate 单写服务、独立执行角色、CloudWatch 日志、RDS PostgreSQL 17 和版本化 S3。预先准备证书、网络、EFS、两份独立密钥和固定摘要的镜像。仅对新库由数据库负责人运行[初始化脚本](init-rds.sql)。已有库按[停写迁移流程](../../docs/postgres/migration.md)完成迁移和回退演练。模板不自动切换 DNS。先用隔离副本回放，停写完成最终核对，保留原盘只读。扩至每站双实例前再验证多可用区切换。

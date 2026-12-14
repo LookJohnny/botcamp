@@ -50,7 +50,7 @@ jobs:
           trap 'docker rm "$container"' EXIT
           docker cp "$container:/usr/bin/caddy" "$CADDY_BIN"
           "$CADDY_BIN" version
-          node --test --test-reporter=tap deploy/aws/verify-pair.mjs deploy/aws/verify-ingress.mjs \
+          node --test --test-reporter=tap deploy/aws/verify-pair.mjs deploy/aws/verify-ingress.mjs deploy/aws/verify-managed.mjs \
             2>&1 | tee "$RUNNER_TEMP/botcamp-pair.log"
 
       - name: Exercise live PostgreSQL 17 and regional import in an isolated container
@@ -89,6 +89,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.12.2
@@ -105,3 +108,5 @@ jobs:
             terraform -chdir="$root" validate
             terraform -chdir="$root" test
           done
+          cd deploy/aws/managed
+          terraform test -json -verbose -filter=tests/application.tftest.hcl | node tests/runtime-contract.mjs

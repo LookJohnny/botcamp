@@ -41,8 +41,11 @@ resource "aws_lb_listener" "https" {
   certificate_arn   = var.certificate_arn
   ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
   default_action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.api.arn
+    type = "fixed-response"
+    fixed_response {
+      content_type = "text/plain"
+      status_code  = "404"
+    }
   }
 }
 resource "aws_lb_listener_rule" "private_metrics" {
@@ -60,7 +63,7 @@ resource "aws_lb_listener_rule" "private_metrics" {
   }
 }
 
-# No image, task definition, ECS service or registered targets in this root.
+# The foundation remains idle unless an application is explicitly configured.
 resource "aws_ecs_cluster" "site" {
   name = local.name
 }

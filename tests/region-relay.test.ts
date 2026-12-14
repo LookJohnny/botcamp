@@ -209,6 +209,11 @@ describe("regional configuration", () => {
     writeFileSync(path, cn.secret + "\n", { mode: 0o600 });
     const env = { BOTCAMP_REGION: "cn", BOTCAMP_RELAY_SECRET_FILE: path, BOTCAMP_PEER_URL: cn.peerUrl };
     expect(relayConfigFromEnv(env)).toEqual(cn);
+    const task = { BOTCAMP_REGION: "cn", BOTCAMP_PEER_URL: cn.peerUrl, BOTCAMP_RELAY_SECRET: cn.secret };
+    expect(relayConfigFromEnv(task)).toEqual(cn);
+    expect(() => relayConfigFromEnv({ ...task, BOTCAMP_RELAY_SECRET: "" })).toThrow();
+    expect(() => relayConfigFromEnv({ ...env, ...task })).toThrow();
+    expect(() => relayConfigFromEnv({ BOTCAMP_RELAY_SECRET: cn.secret })).toThrow();
     expect(relayConfigFromEnv({ ...env, BOTCAMP_RELAY_CONCURRENCY: "4" })).toEqual({ ...cn, concurrency: 4 });
     for (const value of ["", "-1", "0", "2.5", "17", "four"]) {
       expect(() => relayConfigFromEnv({ ...env, BOTCAMP_RELAY_CONCURRENCY: value })).toThrow(/CONCURRENCY/);

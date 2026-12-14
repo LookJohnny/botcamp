@@ -577,6 +577,7 @@ function runServerCli() {
         "  BOTCAMP_REGION                     Regional SaaS gateway (cn or us, off by default)",
         "  BOTCAMP_PEER_URL                   Paired gateway HTTPS origin",
         "  BOTCAMP_RELAY_SECRET_FILE          File with the shared 64-hex-character key",
+        "  BOTCAMP_RELAY_SECRET               Injected pair key instead of a key file (ECS)",
         "  BOTCAMP_RELAY_CONCURRENCY          1 for v1 or 2-16 for paired v2, after coordinated cutover",
         "  BOTCAMP_BACKUP_DIR                 Optional root directory for POST /v1/platform/admin/backup",
         "  BOTCAMP_BACKUP_COOLDOWN_MS         Optional cooldown ms for POST /v1/platform/admin/backup (default: 5000)",

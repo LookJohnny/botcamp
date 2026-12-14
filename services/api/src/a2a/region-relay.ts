@@ -81,13 +81,23 @@ export function relayConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayC
     BOTCAMP_REGION: region, BOTCAMP_PEER_URL: peerUrl,
     BOTCAMP_RELAY_SECRET_FILE: file, BOTCAMP_RELAY_CONCURRENCY: concurrency,
   } = env;
-  if (region === undefined && peerUrl === undefined && file === undefined && concurrency === undefined) return;
-  if ((region !== "cn" && region !== "us") || !peerUrl || !file) badConfig();
+  // Fargate can inject the pair key directly, without an EFS copy. Do not
+  // silently prefer either source when a deployment supplies both.
+  const injected = env.BOTCAMP_RELAY_SECRET;
+  if (region === undefined && peerUrl === undefined && file === undefined &&
+      injected === undefined && concurrency === undefined) return;
+  if ((region !== "cn" && region !== "us") || !peerUrl) badConfig();
   let secret: string;
-  try {
-    secret = readFileSync(file, "utf8").trim();
-  } catch {
-    badConfig();
+  if (injected !== undefined) {
+    if (file !== undefined) badConfig();
+    secret = injected;
+  } else {
+    if (!file) badConfig();
+    try {
+      secret = readFileSync(file, "utf8").trim();
+    } catch {
+      badConfig();
+    }
   }
   const config: RelayConfig = { region, peerUrl, secret,
     ...(env.BOTCAMP_REGION_ADMISSION === undefined ? {} : {admission: env.BOTCAMP_REGION_ADMISSION}),

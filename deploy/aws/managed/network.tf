@@ -58,7 +58,7 @@ resource "aws_security_group" "tier" {
   vpc_id      = var.vpc_id
 }
 resource "aws_vpc_security_group_ingress_rule" "https" {
-  for_each          = var.https_sources
+  for_each          = setunion(var.https_sources, local.peer_sources)
   security_group_id = aws_security_group.tier["edge"].id
   ip_protocol       = "tcp"
   from_port         = 443
@@ -93,4 +93,37 @@ resource "aws_vpc_security_group_egress_rule" "files" {
   from_port         = 443
   to_port           = 443
   prefix_list_id    = data.aws_vpc_endpoint.files.prefix_list_id
+}
+
+# Private ENIs never receive a public IP. Reuse an existing public NAT per
+# route table for ECR, Secrets Manager, CloudWatch Logs and the peer's ALB
+# (its addresses rotate). S3 is still scoped to the regional gateway by IAM.
+data "aws_nat_gateway" "site" {
+  for_each = var.application == null ? toset([]) : var.private_subnet_ids
+  id = one([
+    for route in data.aws_route_table.site[each.key].routes :
+    route.nat_gateway_id if route.cidr_block == "0.0.0.0/0"
+  ])
+  vpc_id = var.vpc_id
+  state  = "available"
+  lifecycle {
+    precondition {
+      condition = anytrue([
+        for route in data.aws_route_table.site[each.key].routes : route.cidr_block == "0.0.0.0/0" && try(startswith(route.nat_gateway_id, "nat-"), false)
+      ])
+      error_message = "Each application subnet must already route outbound HTTPS through a public NAT gateway."
+    }
+    postcondition {
+      condition     = self.connectivity_type == "public" && can(cidrnetmask("${self.public_ip}/32")) && length(self.secondary_allocation_ids) == 0
+      error_message = "Each outbound NAT gateway must have one stable public IP for the peer allowlist."
+    }
+  }
+}
+resource "aws_vpc_security_group_egress_rule" "outbound" {
+  for_each          = local.service
+  security_group_id = aws_security_group.tier["api"].id
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
 }

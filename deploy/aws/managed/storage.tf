@@ -26,6 +26,10 @@ resource "aws_s3_bucket_versioning" "files" {
 }
 locals {
   files_arn = "arn:${local.partition}:s3:::${aws_s3_bucket.files.bucket}"
+  files_condition = { StringEquals = {
+    "aws:ResourceAccount" = var.account_id
+    "aws:SourceVpce"      = data.aws_vpc_endpoint.files.id
+  } }
 }
 resource "aws_s3_bucket_policy" "files" {
   bucket     = aws_s3_bucket.files.id
@@ -39,7 +43,7 @@ resource "aws_s3_bucket_policy" "files" {
     }]
   })
 }
-# Future application role only. No execution role, admin secret access or bucket listing.
+# Application identity. No execution privileges, admin secret access or bucket listing.
 resource "aws_iam_role" "files" {
   name = "${local.name}-files"
   assume_role_policy = jsonencode({
@@ -59,14 +63,19 @@ resource "aws_iam_role_policy" "files" {
   role = aws_iam_role.files.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow",
-      Action   = ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"],
-      Resource = "${local.files_arn}/${local.prefix}*",
-      Condition = { StringEquals = {
-        "aws:ResourceAccount" = var.account_id
-        "aws:SourceVpce"      = data.aws_vpc_endpoint.files.id
-      } }
-    }]
+    Statement = [
+      {
+        Effect    = "Allow"
+        Action    = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Resource  = "${local.files_arn}/${local.prefix}uploads/*"
+        Condition = local.files_condition
+      },
+      {
+        Effect    = "Allow"
+        Action    = ["s3:GetObject"]
+        Resource  = "${local.files_arn}/${local.prefix}models/*"
+        Condition = local.files_condition
+      }
+    ]
   })
 }

@@ -78,13 +78,25 @@ run "us_standby" {
       output.region == "us-east-1" &&
       aws_db_instance.site.multi_az &&
       startswith(jsondecode(aws_iam_role_policy.files.policy).Statement[0].Resource, "arn:aws:s3:::") &&
-      endswith(jsondecode(aws_iam_role_policy.files.policy).Statement[0].Resource, "/attachments/us/*")
+      alltrue([for stmt in jsondecode(aws_iam_role_policy.files.policy).Statement : startswith(stmt.Resource, "arn:aws:s3:::botcamp-us-managed-files-111111111111-us-east-1/attachments/us/")])
     )
     error_message = "US standby or partition and attachment scope changed."
   }
 }
 run "cn_single_az" {
   command = plan
+  assert {
+    condition = (
+      output.gateway == null &&
+      length(aws_ecs_service.service) == 0 &&
+      length(aws_ecs_task_definition.service) == 0 &&
+      length(aws_iam_role.execution) == 0 &&
+      length(aws_vpc_security_group_egress_rule.outbound) == 0 &&
+      length(aws_lb_listener_rule.client) == 0 &&
+      length(aws_vpc_security_group_ingress_rule.mount) == 0
+    )
+    error_message = "Foundation-only plans must not create workloads or open application routes."
+  }
   assert {
     condition = (
       output.region == "cn-northwest-1" &&
@@ -137,9 +149,15 @@ run "cn_single_az" {
   }
   assert {
     condition = (
-      jsondecode(aws_iam_role_policy.files.policy).Statement[0].Resource == "arn:aws-cn:s3:::botcamp-cn-managed-files-111111111111-cn-northwest-1/attachments/cn/*" &&
-      toset(jsondecode(aws_iam_role_policy.files.policy).Statement[0].Action) == toset(["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"]) &&
-      jsondecode(aws_iam_role_policy.files.policy).Statement[0].Condition.StringEquals["aws:SourceVpce"] == "vpce-1234567890abcdef0"
+      length(jsondecode(aws_iam_role_policy.files.policy).Statement) == 2 &&
+      alltrue([for stmt in jsondecode(aws_iam_role_policy.files.policy).Statement :
+        stmt.Condition.StringEquals["aws:SourceVpce"] == "vpce-1234567890abcdef0" &&
+        stmt.Condition.StringEquals["aws:ResourceAccount"] == "111111111111" &&
+        (stmt.Resource == "arn:aws-cn:s3:::botcamp-cn-managed-files-111111111111-cn-northwest-1/attachments/cn/uploads/*" ?
+          toset(stmt.Action) == toset(["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]) :
+          stmt.Resource == "arn:aws-cn:s3:::botcamp-cn-managed-files-111111111111-cn-northwest-1/attachments/cn/models/*" &&
+        toset(stmt.Action) == toset(["s3:GetObject"]))
+      ])
     )
     error_message = "Use only the CN attachment prefix and this VPC endpoint."
   }

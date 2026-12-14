@@ -12,4 +12,5 @@
 **/node_modules
 **/dist
 out
-deploy/aws
+deploy/aws/**
+!deploy/aws/start-managed.mjs

@@ -52,6 +52,20 @@ ENV BOTCAMP_PLATFORM_DB_PATH=/app/.botcamp-data/platform.sqlite
 
 COPY --from=builder /app/package.json /app/pnpm-workspace.yaml ./
 COPY --from=builder /app/node_modules ./node_modules
+COPY --chmod=0555 deploy/aws/start-managed.mjs ./deploy/aws/
+# Only the public regional RDS trust bundle belongs in a managed image. Pin
+# its digest as a build input so rotating the secret mount invalidates cache.
+ARG BOTCAMP_MANAGED=0
+ARG RDS_CA_SHA256
+RUN --mount=type=secret,id=rds_ca \
+    if [ "$BOTCAMP_MANAGED" = 1 ]; then \
+      test -s /run/secrets/rds_ca && \
+      test -n "$RDS_CA_SHA256" && \
+      test "$(sha256sum /run/secrets/rds_ca | cut -d' ' -f1)" = "$RDS_CA_SHA256" && \
+      ! grep -q 'PRIVATE KEY' /run/secrets/rds_ca && \
+      node -e "if (!new (require('node:crypto').X509Certificate)(require('node:fs').readFileSync('/run/secrets/rds_ca')).ca) process.exit(1)" && \
+      cp /run/secrets/rds_ca deploy/aws/rds-ca.pem && chmod 0444 deploy/aws/rds-ca.pem; \
+    else test "$BOTCAMP_MANAGED" = 0; fi
 COPY --from=builder /app/packages ./packages
 COPY --from=builder /app/services ./services
 COPY --from=builder /app/apps/web/package.json ./apps/web/package.json
@@ -67,6 +81,9 @@ RUN chmod -R a+rX /app/apps /app/services /app/packages /app/package.json /app/p
     mkdir -p /app/.botcamp-data && chown -R node:node /app/.botcamp-data
 
 USER node
+RUN test -r deploy/aws/start-managed.mjs && \
+    { test "$BOTCAMP_MANAGED" = 0 || test -r deploy/aws/rds-ca.pem; } && \
+    node --check deploy/aws/start-managed.mjs
 RUN node services/api/dist/cli.js --help >/dev/null && node services/worker/dist/cli.js --help >/dev/null
 
 EXPOSE 4020
