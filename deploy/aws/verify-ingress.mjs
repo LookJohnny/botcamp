@@ -135,6 +135,29 @@ test("HTTPS pilot → public → pilot retains sessions, signed regional identit
   const session = cookie.split(";")[0];
   const card = await call(clients,"/v1/platform/region",{kind:"publish",alias:"pilot",summary:"synthetic",consentTo:"us"},session);
   assert.equal(card.status,200);
+  // Use the same account at the gateway and both AWS entry points. A working
+  // home page can otherwise hide a missing client route in the proxy.
+  const routes = [
+    ["/v1/platform/botrank", {kind:"list"}, "cards"],
+    ["/v1/platform/botrank/assistant", {kind:"list"}, "cards"],
+    ["/v1/platform/circle-hub", {kind:"discover"}, "circles"],
+  ];
+  const failures = [];
+  for (const [path, body, key] of routes) {
+    for (const [name, url] of [["direct", cn.url], ["pilot", pilot], ["public", clients]]) {
+      const r = await call(url, path, body, session);
+      if (r.status !== 200) failures.push(name + " " + path + " HTTP " + r.status);
+      else assert.ok(Array.isArray(JSON.parse(r.reply)[key]), name + " " + path);
+    }
+  }
+  assert.deepEqual(failures, []);
+  for (const url of [pilot, clients]) {
+    for (const [path, body] of routes) {
+      assert.equal((await call(url, path, body)).status, 401, path);
+      assert.equal((await call(url, path + "/unknown", body, session)).status, 404, path);
+    }
+    assert.equal((await call(url, "/v1/platform/botrank/assistant", {kind:"publish"}, session)).status, 403);
+  }
   const globalId = JSON.parse(card.reply).globalId;
   assert.match(globalId,/^cn:/);
   cn.env.BOTCAMP_ADMISSION_OPERATOR = "1";
