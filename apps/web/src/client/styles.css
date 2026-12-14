@@ -15908,22 +15908,29 @@ input:is([type="checkbox"], [type="radio"]) {
 
 /* ─── v1.3.0 Round-2 Mobile <640px Ergonomics, Workbench Governance & PWA Offline Banner ─── */
 
+/* Reserve the actual status height even when text wraps or the safe area changes. */
+#root:has(> .bc-offline-banner) {
+  display: flex;
+  flex-direction: column;
+}
+.bc-offline-banner + .bc-shell {
+  flex: 1;
+  min-height: 0;
+}
 .bc-offline-banner {
-  position: fixed;
-  top: calc(env(safe-area-inset-top, 0px) + 8px);
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 140;
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: rgba(24, 24, 27, 0.92);
-  color: #faf9f6;
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  font-size: 12px;
+  flex: none;
+  padding: calc(env(safe-area-inset-top, 0px) + 5px)
+    calc(env(safe-area-inset-right, 0px) + 12px) 5px
+    calc(env(safe-area-inset-left, 0px) + 12px);
+  background: var(--ui-wash);
+  color: var(--ui-ink);
+  border-bottom: 1px solid var(--ui-line);
+  font-size: var(--ui-font-note);
+  text-align: center;
   font-weight: 600;
-  white-space: nowrap;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
   pointer-events: none;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
 }
 
 .bc-toast {

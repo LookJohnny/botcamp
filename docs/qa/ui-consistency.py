@@ -20,6 +20,7 @@ CLI = Path(__file__).resolve().parents[2] / "services/api/dist/cli.js"
 def inspect_view(page, name, width, theme):
     # Nested content, such as a strip of file tabs, may scroll. Primary panes may not.
     panes = page.locator(".bc-shell, .bc-rail, .bc-stage, .bc-stage-scroll, .v55-scroll, "
+                         ".bc-offline-banner, .v55-toolbar, "
                          ".bc-modal, .bc-cli-memory-modal, .bc-cli-memory-body, .bc-rail-settings-popover")
     overflow = panes.evaluate_all("""elements => elements.filter(el =>
         el.clientWidth && el.scrollWidth > el.clientWidth + 1
@@ -82,6 +83,24 @@ def exercise(browser, origin, width, height, theme):
             expect(page.get_by_role("main")).to_have_css("background-color", canvas)
 
         check("home")
+        # A loopback-only host may stay offline even after Playwright clears its
+        # network override. Exercise the browser events without changing API access.
+        badge = by_id("offline-status-badge")
+        toolbar = home.locator(".v55-toolbar")
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+        expect(badge).to_have_count(0)
+        top = toolbar.evaluate("e => e.getBoundingClientRect().top")
+        page.evaluate("window.dispatchEvent(new Event('offline'))")
+        expect(badge).to_be_visible()
+        expect(badge).to_contain_text("网络恢复后自动重连")
+        bottom = badge.evaluate("e => e.getBoundingClientRect().bottom")
+        assert 0 < bottom <= toolbar.evaluate("e => e.getBoundingClientRect().top"), (width, theme)
+        assert page.locator(".bc-rail").evaluate("e => e.getBoundingClientRect().bottom <= innerHeight")
+        check("offline")
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+        expect(badge).to_have_count(0)
+        assert toolbar.evaluate("e => e.getBoundingClientRect().top") == top, (width, theme)
+
         by_id("open-circle-hub").click()
         same_button(by_id("hub-new-circle"))
         expect(button("发现圈子")).to_have_css("background-color", active)

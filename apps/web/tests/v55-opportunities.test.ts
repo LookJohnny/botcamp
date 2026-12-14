@@ -1224,4 +1224,24 @@ describe("V55 — mounted client state", () => {
     expect(platformApi.getMe).toHaveBeenCalledTimes(2);
     expect(view.find("main", "opportunity-home")).toBeDefined();
   });
+
+  it("keeps the offline status above the same workspace across network changes", async () => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    const home = view.find("main", "opportunity-home");
+    const shell = view.children[0]!;
+    expect(shell.attributes.class).toContain("bc-shell");
+    await act(async () => { window.dispatchEvent(new Event("offline")); });
+    const badge = view.find("div", "offline-status-badge");
+    expect(badge.attributes.role).toBe("status");
+    expect(badge.attributes["aria-live"]).toBe("polite");
+    expect(badge.textContent).toContain("网络恢复后自动重连");
+    expect(view.children.indexOf(badge)).toBe(0);
+    expect(view.children.indexOf(shell)).toBe(1);
+    expect(view.find("main", "opportunity-home")).toBe(home);
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(view.nodes().some(node => node.attributes["data-testid"] === "offline-status-badge")).toBe(false);
+    expect(view.children.indexOf(shell)).toBe(0);
+    expect(view.find("main", "opportunity-home")).toBe(home);
+  });
 });

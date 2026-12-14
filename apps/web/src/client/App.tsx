@@ -6089,7 +6089,7 @@ export function App() {
   const sidebarScopeKey = `${apiBaseUrl}::${sessionToken ?? "anon"}::${me?.actor_id ?? "none"}`;
   const renderSessionGen = sessionGenerationRef.current;
 
-  return (
+  const shell = (
     <div
       className={`bc-shell ${mobileShellModeClass} ${minimalistMode ? "bc-minimalist-mode" : ""} ${sidebarCollapsed ? "bc-sidebar-collapsed" : ""} ${isWorkbenchOpen ? "bc-shell-workbench-open" : ""}`}
       data-section={section}
@@ -6099,16 +6099,6 @@ export function App() {
       data-minimalist-mode={minimalistMode ? "true" : "false"}
       data-reduced-motion={reducedMotionHint || minimalistMode ? "true" : "false"}
     >
-      {isOffline ? (
-        <div
-          className="bc-offline-banner"
-          role="status"
-          aria-live="polite"
-          data-testid="offline-status-badge"
-        >
-          离线浏览模式 · 网络恢复后自动重连
-        </div>
-      ) : null}
       {/* Pane 1: Global Navigation Rail (68px desktop / 56px bottom bar <=768px) */}
       <GlobalRail
         section={section}
@@ -7643,5 +7633,21 @@ export function App() {
         </div>
       ) : null}
     </div>
+  );
+
+  return (
+    <>
+      {isOffline ? (
+        <div
+          className="bc-offline-banner"
+          role="status"
+          aria-live="polite"
+          data-testid="offline-status-badge"
+        >
+          离线浏览模式 · 网络恢复后自动重连
+        </div>
+      ) : null}
+      {shell}
+    </>
   );
 }
