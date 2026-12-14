@@ -13,8 +13,8 @@ import {
 import {postgresFromEnv} from "./storage/postgres.js";
 import {redisBusFromEnv} from "./storage/redis-bus.js";
 import {
-  exportMemory, importMemory, memoryImportMaxBytes, personalPrompt, parsePersonalSummary, reviewMemory,
-  type PersonalAction, type PersonalRef, type PersonalView,
+  exportMemory, importMemory, isPersonalSelection, memoryImportMaxBytes, personalPrompt, parsePersonalSummary, reviewMemory,
+  type PersonalAction, type PersonalView,
 } from "@botcamp/contracts";
 import { mobileNotifyFor } from "./mobile-notify.js";
 import { botRankFor } from "./botrank/service.js";
@@ -293,14 +293,9 @@ function readMemoryInput(fd: number, limit: number) {
 
 function memorySelection(input: Record<string, unknown>) {
   const { refs, circleId } = input;
-  const ref = (v: unknown): v is PersonalRef => jsonObject(v) &&
-    Object.keys(v).every(k => k === "id" || k === "version") &&
-    typeof v.id === "string" && !!v.id.trim() && v.id.length <= 80 &&
-    typeof v.version === "number" && Number.isSafeInteger(v.version) && v.version > 0;
   if (Object.keys(input).some(k => k !== "circleId" && k !== "refs") ||
       (circleId !== undefined && (typeof circleId !== "string" || !circleId.trim())) ||
-      !Array.isArray(refs) || !refs.length || refs.length > 300 || !refs.every(ref) ||
-      new Set(refs.map(r => r.id)).size !== refs.length) {
+      !isPersonalSelection(refs)) {
     invalidCli("Choose distinct id/version pairs in refs, optionally scoped to one circleId.");
   }
   return { refs, circleId };
@@ -322,10 +317,12 @@ function checkPersonalPayload(action: Record<string, unknown>) {
     return flat(rest, ["kind", "text", "source", "basis", "scope", "days"]) &&
       (capture === undefined || flat(capture, ["origin", "locator", "observedAt", "redactions", "reviewed", "comparison"]));
   };
-  const { kind, items, item, ...rest } = action;
+  const { kind, items, item, known, ...rest } = action;
   const fields = typeof kind === "string" && Object.hasOwn(personalFields, kind)
     ? personalFields[kind as PersonalAction["kind"]] : undefined;
-  if (!fields || !flat(rest, ["circleId", ...fields]) ||
+  if (!fields || !flat(rest, ["circleId", "ifRevision", ...fields]) ||
+      (known !== undefined && (rest.ifRevision === undefined || !isPersonalSelection(known))) ||
+      (rest.ifRevision !== undefined && (typeof rest.ifRevision !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(rest.ifRevision))) ||
       (kind === "save" ? !Array.isArray(items) || !items.every(entry) : items !== undefined) ||
       (kind === "replace" ? !entry(item) : item !== undefined)) {
     invalidCli("Provide a PersonalAction with only selected fields. Use personal import or review for raw text.");
@@ -339,6 +336,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (args[0] === "personal" && ["--help","-h"].includes(args[1]??"")) return {
     usage: "collab personal (--db-path FILE | --api-url URL | --postgres) [--json PersonalAction] (BOTCAMP_SESSION_TOKEN)",
     actions:Object.keys(personalFields),
+    incremental:"Optional ifRevision from the last list. Include known, its ordered id/version pairs, for concurrent edits. A delta contains changed items and, when changed, the complete new id/version order. Otherwise replace the whole list.",
     scope:"Supply circleId on each operation to use the owner's separate archive in that circle.",
     privacy:"Use --json - to read a human-confirmed action from standard input. Matching requires separate permission and publication.",
     offline:"collab personal prompt [source] | parse [source] | import [source] | review. Supply the summary, original text or review JSON on stdin.",

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Download, ExternalLink, Import, LockKeyhole, RefreshCw, Trash2 } from "lucide-react";
-import { exportMemory, personalText, reviewMemory, type PersonalAction, type PersonalMemory, type PersonalRef, type PersonalView } from "@botcamp/contracts";
+import { exportMemory, mergePersonalView, personalText, reviewMemory, type PersonalAction, type PersonalMemory, type PersonalRef, type PersonalView } from "@botcamp/contracts";
 import PersonalMemoryImport, { basis, entry, Fields, kinds, type ImportStage } from "./PersonalMemoryImport.js";
-import { platformApi, resolveApiUrl } from "../api.js";
+import { ApiHttpError, platformApi, resolveApiUrl } from "../api.js";
 import { ConfirmSheet, Sheet } from "./OpportunityKit.js";
 import { MobileNotifications } from "./MobileNotifications.js";
 import "../styles/personal-agent.css";
 
 const withdrawal = "关联需求将停止匹配。已签约的履约记录保留，无法收回他人已保存的副本。";
-const date = (ms: number) => new Date(ms).toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" });
+const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" }).format;
+const pageSize = 20;
 type Dialog = { kind: "clear" | "discard" | "export" | "suggestions" } |
   { kind: "edit" | "grant" | "revoke" | "delete"; memory: PersonalMemory };
 interface Props {
@@ -61,6 +62,7 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
   const [data, setData] = useState<PersonalView>();
   const [importing, setImporting] = useState(!!sharedText);
   const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(pageSize);
   const [stage, setStage] = useState<ImportStage>(sharedText ? "draft" : "empty");
   // Keep only this editable copy once the chunk loads. Closing, clearing or
   // saving the import must not leave a second raw copy in the parent view.
@@ -82,9 +84,9 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
   const reviewing = stage === "review";
   const top = () => scroller.current?.scrollTo({ top: 0 });
   function reset() {
-    setQuery(""); setStage("empty"); setError(""); setNotice(""); setDialog(undefined); setImporting(false); top();
+    setQuery(""); setLimit(pageSize); setStage("empty"); setError(""); setNotice(""); setDialog(undefined); setImporting(false); top();
   }
-  const send = useCallback(async (action: PersonalAction) => {
+  const request = useCallback(async (action: PersonalAction, previous?: PersonalView) => {
     if (sending.current) return;
     const reading = action.kind === "list" || action.kind === "suggestions";
     const seq = ++version.current;
@@ -98,11 +100,22 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
         }
       }
       if (action.kind === "replace") personalText(action.item.text, 800);
-      const next = await platformApi.personalAgent(circleId ? { ...action, circleId } : action);
-      if (next.circleId !== circleId || next.items.some(item => item.circleId !== circleId)) {
-        throw new Error("档案范围已变更，请刷新后再试。");
-      }
+      // For small archives a full write response avoids extra database reads.
+      // Keep the baseline in this component only. Home remounts it on a scope change.
+      const incremental = previous && (action.kind === "list" || previous.items.length > pageSize);
+      const original = circleId ? { ...action, circleId } : action;
+      const wire = incremental ? { ...original, ifRevision: previous.revision,
+        ...(previous.items.length > pageSize ? {
+          known: previous.items.map(({ id, version }) => ({ id, version })),
+        } : {}) } : original;
+      // An escaped 30-entry import can approach the service request limit.
+      // Never let optional projection hints crowd out a valid user selection.
+      const reply = await platformApi.personalAgent(
+        action.kind === "save" && JSON.stringify(wire).length > 60_000 ? original : wire);
       if (seq !== version.current) return;
+      let next: PersonalView;
+      try { next = mergePersonalView(incremental ? previous : undefined, reply, circleId); }
+      catch (error) { setData(undefined); setDialog(undefined); throw error; }
       setData(next); setNow(Date.now());
       if (!reading) {
         reset();
@@ -110,17 +123,20 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
       } else if (action.kind === "list" && !next.items.length) setImporting(true);
     } catch (err) {
       if (seq !== version.current) return;
-      if (action.kind === "list") setData(undefined);
+      if (action.kind === "list" || (err instanceof ApiHttpError && [401, 403, 404].includes(err.status))) {
+        setData(undefined); setDialog(undefined);
+      }
       setError(err instanceof Error ? err.message : "未能读取档案，请刷新后再试。");
       top();
     } finally {
       if (seq === version.current) { sending.current = false; setBusy(false); }
     }
   }, [circleId]);
+  const send = (action: PersonalAction) => request(action, data);
   useEffect(() => {
-    void send({ kind: "list" });
+    void request({ kind: "list" });
     return () => { ++version.current; };
-  }, [send]);
+  }, [request]);
   useEffect(() => {
     if (!data?.items.length) return;
     const tick = () => setNow(Date.now());
@@ -179,9 +195,9 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
         {!importing && data && <>
           <p>你有 {current.length} 条有效资料。允许匹配后可逐条用来起草需求，发布前仍要由你确认。</p>
           {(current.length > 4 || query) && <input type="search" placeholder="搜索内容、来源或类型"
-            aria-label="搜索档案" autoComplete="off" spellCheck={false} value={query} onChange={e => setQuery(e.target.value)} />}
+            aria-label="搜索档案" autoComplete="off" spellCheck={false} value={query} onChange={e => { setQuery(e.target.value); setLimit(pageSize); }} />}
           {!!keyword && !visible.length && <p className="v55-empty">没有找到这条资料。</p>}
-          {visible.map(item => <article className="v55-panel pa-card" key={item.id} data-testid="personal-memory">
+          {visible.slice(0, limit).map(item => <article className="v55-panel pa-card" key={item.id} data-testid="personal-memory">
             <div className="v55-between">
               <h3>{kinds[item.kind]}</h3>
               <span className="v55-pill" data-tone={item.scope === "matching" ? "green" : "muted"}>
@@ -205,6 +221,9 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
               <button className="v55-link" disabled={busy} onClick={() => setDialog({ kind: "delete", memory: item })}>删除</button>
             </div>
           </article>)}
+          {visible.length > limit && <button type="button" className="v55-link" onClick={() => setLimit(limit + pageSize)}>
+            显示更多资料（还有 {visible.length - limit} 条）
+          </button>}
           {!!current.length && !keyword && <button className="v55-link" disabled={busy} onClick={() => setDialog({ kind: "clear" })}>
             <Trash2 /> 清空档案
           </button>}

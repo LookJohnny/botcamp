@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto";
 import type {DatabaseSync} from "node:sqlite";
 import { API_ERROR_CODES, BotCampApiError, type BotRankIntent, type CapabilityProfile, type CirclePolicy } from "@botcamp/contracts";
+import { isPostgres, pgNative } from "../storage/postgres.js";
 import { clean, invalid, parseDraft, reviewDraft } from "../circle-rules.js";
 import { BotRankNegotiations } from "./negotiation.js";
 import { LearningStore } from "./learning.js";
@@ -106,6 +107,11 @@ export function migrate(db:DatabaseSync) {
       version INTEGER NOT NULL,updated INTEGER NOT NULL,expires INTEGER NOT NULL,
       entry_json TEXT NOT NULL, fingerprint TEXT NOT NULL,UNIQUE(owner,fingerprint));
     CREATE INDEX IF NOT EXISTS br_personal_owner ON br_personal(owner,expires);
+    CREATE INDEX IF NOT EXISTS br_personal_scope ON br_personal(
+      owner,(COALESCE(json_extract(entry_json,'$.circleId'),'')),updated DESC,id,version);
+    CREATE INDEX IF NOT EXISTS br_personal_adopted ON br_personal(
+      owner,(COALESCE(json_extract(entry_json,'$.circleId'),'')))
+      WHERE json_extract(entry_json,'$.adoptedId') IS NOT NULL;
     CREATE TABLE IF NOT EXISTS br_personal_links(
       intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
       owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
@@ -152,7 +158,17 @@ export function withdraw(db:DatabaseSync,index:BotRankIndex,row:IntentRow) {
   db.prepare(`UPDATE br_intents SET status='withdrawn', structured='{}',capability='',form='{}',disclosed='[]',
     summary='',alias='',fingerprint='' WHERE id=?`).run(row.id);
 }
+// Acquire before touching the owner's memory, intent or link rows. A single
+// owner per operation avoids any multi-owner ordering requirement. Ordinary
+// membership reads don't lock membership rows held by a concurrent departure.
+export function lockPersonalOwner(db:DatabaseSync,owner:string) {
+  if(isPostgres(db))pgNative(db,"SELECT pg_advisory_xact_lock(hashtextextended($1,83901))",[owner]);
+}
+
 export function leaveRankScope(db:DatabaseSync,circle:string,owner:string){
+  // A pending import may have already checked membership. Serialize cleanup
+  // with its commit, or a late insert would survive a leave and rejoin.
+  lockPersonalOwner(db,owner);
   const scope="circle:"+circle;
   if(table(db,"br_intents")){
     const index=new BotRankIndex(db);

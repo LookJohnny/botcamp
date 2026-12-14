@@ -1,3 +1,5 @@
+import { translateQuery } from "./pg-query.js";
+
 /**
  * DDL adapter for BotCamp's own SQLite migrations. Never accept request text
  * here. Schemas and search_path are chosen by the connection, not by DDL.
@@ -305,7 +307,12 @@ export function translateSchema(sql: string): string {
       ${temp ? "" : capture("table", key, source)}`;
   }
   const index = /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF NOT EXISTS\s+)?"?(\w+)"?\s+ON\s+"?(\w+)"?/i.exec(source);
-  if (index) return source + ";\n" + capture("index", name(String(index[1])), source, name(String(index[2])));
+  if (index) {
+    // Expression indexes must use the same JSON operator and paths as reads.
+    // Capture the SQLite form unchanged so a reverse migration can replay it.
+    const ddl = /\bjson_extract\s*\(/i.test(source) ? translateQuery(source, () => undefined) : source;
+    return ddl + ";\n" + capture("index", name(String(index[1])), source, name(String(index[2])));
+  }
   const view = /^CREATE\s+VIEW\s+(?:IF NOT EXISTS\s+)?"?(\w+)"?\s+AS\s+/i.exec(source);
   if (view) return source.replace(/^CREATE\s+VIEW\s+(?:IF NOT EXISTS\s+)?/i, "CREATE OR REPLACE VIEW ") +
     ";\n" + capture("view", name(String(view[1])), source);

@@ -83,13 +83,16 @@ export interface MemoryTransfer {
 export interface PersonalView {
   items: PersonalMemory[];
   revision: string;
+  /** Only for ifRevision. items contains changed records. If order is
+   * omitted the archive is unchanged, but suggestions may still differ. */
+  delta?: { base: string; order?: PersonalRef[] };
   remoteEnabled?: boolean;
   notice?: string;
   suggestions?: MemorySuggestion[];
   circleId?: string;
 }
 export type PersonalRef = Pick<PersonalMemory, "id" | "version">;
-export type PersonalAction = {circleId?: string} & (
+export type PersonalAction = {circleId?: string; ifRevision?: string; known?: PersonalRef[]} & (
   | {kind:"list"}
   | {kind:"suggestions"}
   | {kind:"adopt"; suggestionId:string; confirmed:true}
@@ -98,6 +101,45 @@ export type PersonalAction = {circleId?: string} & (
   | ({kind:"delete"; confirmed:true} & PersonalRef)
   | {kind:"clear"; revision:string; confirmed:true}
 );
+
+/** The client may supply identifiers and versions, never private content,
+ * alongside a revision to recover small changes made on another device. */
+export function isPersonalSelection(value: unknown): value is PersonalRef[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 300 &&
+    value.every(row => !!row && typeof row === "object" && !Array.isArray(row) &&
+      Object.keys(row).every(key => key === "id" || key === "version") &&
+      typeof row.id === "string" && !!row.id.trim() && row.id.length <= 80 &&
+      Number.isSafeInteger(row.version) && row.version > 0) &&
+    new Set(value.map(row => row.id)).size === value.length;
+}
+
+/** Merge only with the exact in-memory snapshot that requested the delta.
+ * Never carry suggestions, notices or authorization flags between responses. */
+export function mergePersonalView(previous: PersonalView | undefined, response: PersonalView, circleId?: string): PersonalView {
+  const { delta, ...view } = response;
+  const invalid = () => { throw new Error("档案范围或版本已变更，请刷新后再试。"); };
+  if (view.circleId !== circleId || view.items.some(item => item.circleId !== circleId)) return invalid();
+  if (!delta) return view;
+  if (!previous || previous.delta || previous.revision !== delta.base || previous.circleId !== circleId ||
+      previous.items.some(item => item.circleId !== circleId)) return invalid();
+  if (!delta.order) {
+    if (view.revision !== delta.base || view.items.length) return invalid();
+    return { ...view, items: previous.items };
+  }
+  const available = new Map(previous.items.map(row => [row.id, row]));
+  const changed = new Map(view.items.map(row => [row.id, row]));
+  const seen = new Set<string>();
+  if (changed.size !== view.items.length || delta.order.length > 300) return invalid();
+  const items = delta.order.map(({ id, version }) => {
+    const row = changed.get(id) ?? available.get(id);
+    if (!row || row.version !== version || seen.has(id)) return invalid();
+    seen.add(id);
+    changed.delete(id);
+    return row;
+  });
+  if (changed.size) return invalid();
+  return { ...view, items };
+}
 
 /** A portable copy has no session, provenance authority, proof, ranking permissions or source IDs. */
 export function exportMemory(items:PersonalMemory[], refs:PersonalRef[], now = Date.now()):MemoryTransfer {

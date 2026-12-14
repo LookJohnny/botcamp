@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { memorySuggestions, resolveSuggestion } from "./memory-learning.js";
-import { maskMemoryText, reviewMemory, type MemorySuggestion, type MemoryEvidence, type MemoryRevision, type MemoryCapture,
+import { scopedSuggestions } from "./memory-learning.js";
+import { isPersonalSelection, maskMemoryText, reviewMemory, type MemorySuggestion, type MemoryEvidence, type MemoryRevision, type MemoryCapture,
   personalKinds, personalText, type PersonalAction, type PersonalEntry, type PersonalMemory,
   type PersonalRef, type PersonalView } from "@botcamp/contracts";
 import { invalid } from "../circle-rules.js";
-import { isPostgres, pgNative } from "../storage/postgres.js";
 import { rankContext } from "../storage/pg-runtime.js";
 import type { BotRankIndex } from "./retrieval.js";
-import { access, atomic, denied, digest, stale, withdraw, type IntentRow } from "./store.js";
+import { access, atomic, denied, digest, lockPersonalOwner, stale, withdraw, type IntentRow } from "./store.js";
 
 type Row = {id:string; version:number; updated:number; expires:number; entry_json:string};
 type Stored = PersonalEntry & Pick<PersonalMemory,"circleId"|"history"|"evidence"> & {adoptedId?:string};
@@ -67,15 +66,10 @@ function sanitize(item:PersonalEntry,previous?:PersonalMemory):PersonalEntry {
 const fingerprint=(v:PersonalEntry,circle?:string)=>digest(...(circle?["circle",circle]:[]),
   v.kind,v.source.normalize("NFKC").toLowerCase(),v.text.normalize("NFKC").replace(/\s+/gu," ").toLowerCase());
 
-// A new draft, its publication, a correction and withdrawal serialize by owner.
-// No transaction remains open while an optional inference is in flight.
-function lock(db:DatabaseSync,owner:string) {
-  if (isPostgres(db)) pgNative(db,"SELECT pg_advisory_xact_lock(hashtextextended($1,83901))",[owner]);
-}
 // Called in the same transaction as opting out. Suggestions cannot be
 // matched. A separate human edit strips adoptedId and becomes a new statement.
 export function forgetLearnedPreferences(db:DatabaseSync,owner:string,circle?:string) {
-  lock(db,owner);
+  lockPersonalOwner(db,owner);
   db.prepare(`DELETE FROM br_personal WHERE owner=?
     AND COALESCE(json_extract(entry_json,'$.circleId'),'')=?
     AND json_extract(entry_json,'$.adoptedId') IS NOT NULL
@@ -95,81 +89,118 @@ function entryFor(db:DatabaseSync,owner:string,ref:PersonalRef,circle?:string) {
   return result;
 }
 export function matchingSource(db:DatabaseSync,owner:string,ref:PersonalRef,circle:string|undefined,bind=false) {
-  if(bind) lock(db,owner);
+  if(bind) lockPersonalOwner(db,owner);
   const source=entryFor(db,owner,ref,circle);
   if(source.scope!=="matching") denied("请先核对并允许将这条资料用于匹配。");
   return source;
 }
-function revoke(db:DatabaseSync,index:BotRankIndex,owner:string,id:string) {
-  // Use the same withdrawal path as a direct human withdrawal, including
-  // stopping unsigned proposals. A signed agreement has its own retention.
+function revoke(db:DatabaseSync,index:BotRankIndex,owner:string,ids:string[]) {
+  // Keep per-intent withdrawal semantics (including stopping unsigned proposals).
+  // Fetch links once, even when a large import expires together.
+  const keys=JSON.stringify(ids);
   const intents=db.prepare(`SELECT i.* FROM br_personal_links p JOIN br_intents i ON i.id=p.intent
-    WHERE p.memory=? AND p.owner=? AND i.owner=? AND i.status IN ('draft','active')`).all(id,owner,owner);
+    WHERE p.owner=? AND i.owner=? AND p.memory IN (SELECT value FROM json_each(?))
+      AND i.status IN ('draft','active')`).all(owner,owner,keys);
   for(const row of intents) withdraw(db,index,row as unknown as IntentRow);
-  db.prepare("DELETE FROM br_personal_links WHERE memory=? AND owner=?").run(id,owner);
+  db.prepare("DELETE FROM br_personal_links WHERE owner=? AND memory IN (SELECT value FROM json_each(?))").run(owner,keys);
 }
+const withinScope = "WHERE owner=? AND COALESCE(json_extract(entry_json,'$.circleId'),'')=?";
+const scopedRows = "FROM br_personal " + withinScope;
+const orderedRows = scopedRows + " ORDER BY updated DESC,id";
+const columns = "id,version,updated,expires,entry_json";
+
 export function personalRequest(db:DatabaseSync,index:BotRankIndex,owner:string,raw:unknown):PersonalView {
   if (!raw || typeof raw!=="object" || Array.isArray(raw) || JSON.stringify(raw).length>60000)
     invalid("无效的个人档案请求。");
   const a=raw as PersonalAction;
   if (a.kind!=="list" && a.kind!=="suggestions" && a.confirmed!==true) denied("请本人确认本次操作。");
-  const {circleId}=a;
-  const partition=circleId?{circleId}:{};
-  const grant=access(db,owner,circleId);
-  return atomic(db,()=>rankContext(db,owner,grant.scope,()=>{
-    lock(db,owner);
-    access(db,owner,circleId);
+  const {circleId,ifRevision,known}=a;
+  if(known!==undefined && (!ifRevision || !isPersonalSelection(known)))invalid("请重新选择档案版本。");
+  if(ifRevision!==undefined && (typeof ifRevision!=="string" || !/^[A-Za-z0-9_-]{43}$/u.test(ifRevision)))
+    invalid("请检查档案版本。");
+  return atomic(db,()=>{
+    lockPersonalOwner(db,owner);
+    const grant=access(db,owner,circleId);
+    return rankContext(db,owner,grant.scope,()=>run(grant));
+  });
+  function run(grant:ReturnType<typeof access>):PersonalView {
     const now=Date.now();
-    const remove=(id:string)=>{
-      revoke(db,index,owner,id);
-      if(db.prepare("DELETE FROM br_personal WHERE id=? AND owner=?").run(id,owner).changes!==1)stale();
+    const partition=circleId?{circleId}:{};
+    const scope=[owner,circleId??""] as const;
+    const remove=(ids:string[])=>{
+      if(!ids.length)return;
+      revoke(db,index,owner,ids);
+      const result=db.prepare("DELETE FROM br_personal WHERE owner=? AND id IN (SELECT value FROM json_each(?))")
+        .run(owner,JSON.stringify(ids));
+      if(Number(result.changes)!==ids.length)stale();
     };
-    for(const row of db.prepare("SELECT id FROM br_personal WHERE owner=? AND expires<=?").all(owner,now))
-      remove(String(row.id));
+    remove(db.prepare("SELECT id FROM br_personal WHERE owner=? AND expires<=?").all(owner,now).map(row=>String(row.id)));
     const derived=db.prepare(`SELECT id,json_extract(entry_json,'$.adoptedId') AS suggestion
-      FROM br_personal WHERE owner=? AND COALESCE(json_extract(entry_json,'$.circleId'),'')=?
-      AND json_extract(entry_json,'$.adoptedId') IS NOT NULL`).all(owner,circleId??"");
+      ${scopedRows} AND json_extract(entry_json,'$.adoptedId') IS NOT NULL`).all(...scope);
+    const sources=derived.length||a.kind==="adopt"?scopedSuggestions(db,owner,grant,now,true):[];
     if(derived.length){
-      const valid=new Set(memorySuggestions(db,owner,circleId,true).map(s=>s.id));
-      for(const row of derived)if(!valid.has(String(row.suggestion)))remove(String(row.id));
+      const valid=new Set(sources.map(s=>s.id));
+      remove(derived.filter(row=>!valid.has(String(row.suggestion))).map(row=>String(row.id)));
     }
-    const view=():PersonalView=>{
-      const rows=db.prepare(`SELECT * FROM br_personal WHERE owner=?
-        AND COALESCE(json_extract(entry_json,'$.circleId'),'')=? ORDER BY updated DESC,id`).all(owner,circleId??"") as Row[];
-      return {...partition,items:rows.map(decode),revision:digest(owner,grant.scope,...rows.map(r=>r.id+"-"+r.version))};
+    // A supplied baseline controls projection only. Every response is based
+    // on the current authorized rows after expiry and source validation.
+    const keyOf=(r:PersonalRef)=>r.id+"-"+r.version;
+    const revisionOf=(rows:PersonalRef[])=>digest(owner,grant.scope,...rows.map(keyOf));
+    const before=a.kind==="clear" || (ifRevision && !known)
+      ? db.prepare("SELECT id,version "+orderedRows).all(...scope) as PersonalRef[] : undefined;
+    const baseline=known??before;
+    const view=(mutated=false):PersonalView=>{
+      if(baseline && ifRevision && ifRevision===revisionOf(baseline)){
+        const base=ifRevision;
+        if(!known && !mutated)return {...partition,revision:base,items:[],delta:{base}};
+        // A single scoped read returns the current order and changed bodies,
+        // even if another device edited the archive since the client's read.
+        const rows=db.prepare(`SELECT id,version,updated,expires,
+          CASE WHEN id || '-' || CAST(version AS TEXT) IN (SELECT value FROM json_each(?))
+          THEN NULL ELSE entry_json END AS entry_json ${orderedRows}`)
+          .all(JSON.stringify(baseline.map(keyOf)),...scope);
+        const order=rows.map(row=>({id:String(row.id),version:Number(row.version)}));
+        const revision=revisionOf(order);
+        if(revision===base)return {...partition,revision,items:[],delta:{base}};
+        const items=rows.flatMap(row=>row.entry_json===null?[]:[decode(row as Row)]);
+        return {...partition,revision,items,delta:{base,order}};
+      }
+      const rows=db.prepare(`SELECT ${columns} ${orderedRows}`).all(...scope) as Row[];
+      return {...partition,items:rows.map(decode),revision:revisionOf(rows)};
     };
     if(a.kind==="list")return view();
     if(a.kind==="suggestions"){
-      const result=view(), existing=new Set(result.items.map(row=>fingerprint(row,circleId)));
-      return {...result,suggestions:memorySuggestions(db,owner,circleId).filter(s=>!existing.has(fingerprint(s.item,circleId)))};
+      const suggestions=scopedSuggestions(db,owner,grant,now);
+      if(!suggestions.length)return {...view(),suggestions};
+      const keys=suggestions.map(s=>fingerprint(s.item,circleId));
+      const existing=new Set(db.prepare(`SELECT fingerprint ${scopedRows} AND fingerprint IN (SELECT value FROM json_each(?))`)
+        .all(...scope,JSON.stringify(keys)).map(row=>String(row.fingerprint)));
+      return {...view(),suggestions:suggestions.filter((_,i)=>!existing.has(String(keys[i])))};
     }
     if(a.kind==="save"||a.kind==="adopt"){
-      const suggestion=a.kind==="adopt"?resolveSuggestion(db,owner,a.suggestionId,circleId):undefined;
+      const suggestion=a.kind==="adopt"?sources.find(s=>s.id===a.suggestionId):undefined;
       if(a.kind==="adopt"&&!suggestion)stale("来源已改变或不可用，请刷新建议。");
       const items=a.kind==="save"?a.items:suggestion?[suggestion.item]:[];
       if(!Array.isArray(items)||!items.length||items.length>30)invalid("请选择 1 至 30 条资料。");
-      let inserted=0;
-      for(const rawItem of items){
+      const values=items.flatMap(rawItem=>{
         const item=sanitize(rawItem);
         const capture=readCapture(rawItem,now);
         const stored:Stored={...item,...partition,evidence:evidence(item,now,capture,suggestion),
           history:revision(item,suggestion?"adopted":"created",now),...(suggestion?{adoptedId:suggestion.id}:{})};
-        const result=db.prepare(`INSERT INTO br_personal(id,owner,version,updated,expires,entry_json,fingerprint)
-          VALUES(?,?,1,?,?,?,?) ON CONFLICT(owner,fingerprint) DO NOTHING`)
-          .run(randomUUID(),owner,now,now+item.days*day,JSON.stringify(stored),fingerprint(item,circleId));
-        inserted+=Number(result.changes);
-      }
+        return [randomUUID(),owner,now,now+item.days*day,JSON.stringify(stored),fingerprint(item,circleId)];
+      });
+      const inserted=Number(db.prepare(`INSERT INTO br_personal(id,owner,version,updated,expires,entry_json,fingerprint)
+        VALUES ${items.map(()=>"(?,?,1,?,?,?,?)").join(",")} ON CONFLICT(owner,fingerprint) DO NOTHING`).run(...values).changes);
       const count=db.prepare("SELECT COUNT(*) AS n FROM br_personal WHERE owner=?").get(owner);
       if(Number(count?.n)>300)invalid("最多保留 300 条资料，请先清理旧资料。");
-      return {...view(),notice:"新增 "+inserted+" 条，跳过 "+(items.length-inserted)+" 条重复资料。"};
+      return {...view(inserted>0),notice:"新增 "+inserted+" 条，跳过 "+(items.length-inserted)+" 条重复资料。"};
     }
     if(a.kind==="clear"){
-      const old=view();
-      if(a.revision!==old.revision)stale();
-      for(const row of old.items)remove(row.id);
+      if(!before || a.revision!==revisionOf(before))stale();
+      remove(before.map(row=>row.id));
     } else if(a.kind==="replace"||a.kind==="delete") {
       const row=entryFor(db,owner,a,circleId);
-      if(a.kind==="delete")remove(row.id);
+      if(a.kind==="delete")remove([row.id]);
       else {
         const item=sanitize(a.item,row);
         readCapture(a.item,now);
@@ -185,12 +216,12 @@ export function personalRequest(db:DatabaseSync,index:BotRankIndex,owner:string,
         const event=edited?"edited":item.scope==="matching"?"granted":"revoked";
         const stored:Stored={...item,...partition,history:revision(item,event,now,row),
           evidence:edited?evidence(item,now,undefined,undefined,"edit"):row.evidence};
-        revoke(db,index,owner,row.id);
+        revoke(db,index,owner,[row.id]);
         if(db.prepare(`UPDATE br_personal SET version=version+1,updated=?,expires=?,entry_json=?,fingerprint=?
           WHERE id=? AND version=? AND owner=?`).run(now,edited?now+item.days*day:row.expiresAt,
             JSON.stringify(stored),key,row.id,row.version,owner).changes!==1)stale();
       }
     } else invalid("未知档案操作。");
-    return view();
-  }));
+    return view(true);
+  }
 }

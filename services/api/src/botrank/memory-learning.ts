@@ -146,15 +146,18 @@ function preferences(db: DatabaseSync, owner: string, grant: Access, now: number
   return results;
 }
 
+// Only call within the current owner's transaction and rankContext after
+// checking access. Never persist this grant or a suggestion across requests.
+export function scopedSuggestions(db: DatabaseSync, owner: string, grant: Access, now: number, validation = false): MemorySuggestion[] {
+  const limit = validation ? Number.MAX_SAFE_INTEGER : 30;
+  return [...projects(db, owner, grant, now, limit), ...certificates(db, owner, grant, now, limit), ...preferences(db, owner, grant, now)]
+    .sort((a, b) => b.observedAt - a.observedAt || a.id.localeCompare(b.id));
+}
+
 export function memorySuggestions(db: DatabaseSync, owner: string, circleId?: string, validation = false): MemorySuggestion[] {
   return atomic(db, () => {
     const grant = access(db, owner, circleId);
-    return rankContext(db, owner, grant.scope, () => {
-      const now = Date.now();
-      const limit = validation ? Number.MAX_SAFE_INTEGER : 30;
-      return [...projects(db, owner, grant, now, limit), ...certificates(db, owner, grant, now, limit), ...preferences(db, owner, grant, now)]
-        .sort((a, b) => b.observedAt - a.observedAt || a.id.localeCompare(b.id));
-    });
+    return rankContext(db, owner, grant.scope, () => scopedSuggestions(db, owner, grant, Date.now(), validation));
   });
 }
 

@@ -159,3 +159,30 @@ it("enforces expiry without a sweep and purges expired source records on next ac
   expect((await a.rank({kind:"list"})).intents).toEqual([]);
   expect((await a.request({kind:"list"})).items).toEqual([]);
 });
+
+it("serves conditional reads without sending private text and never reuses another owner's revision",async()=>{
+  const {a,b}=await scenario();
+  const saved=await a.request(save);
+  const check={kind:"list",ifRevision:saved.revision};
+  const known=saved.items.map(({id,version})=>({id,version}));
+  const unchanged=await a.request(check);
+  expect(await a.request({...check,known})).toEqual(unchanged);
+  await a.request({...check,known:saved.items},400);
+  expect(await b.request({...check,known})).toEqual(await b.request({kind:"list"}));
+  expect(unchanged).toMatchObject({items:[],revision:saved.revision,delta:{base:saved.revision}});
+  expect(JSON.stringify(unchanged)).not.toContain(note);
+  for(const local of [true,false]){
+    expect(await a.cli(check,local)).toMatchObject({ok:true,data:{items:[],revision:saved.revision,delta:{base:saved.revision}}});
+    expect(await a.cli({...check,known},local)).toMatchObject({ok:true,data:{items:[],delta:{base:saved.revision}}});
+    expect(await a.cli({...check,known:saved.items},local)).toMatchObject({ok:false,error:{http_status:400}});
+    expect(await a.cli({kind:"list",ifRevision:note},local)).toMatchObject({ok:false,error:{http_status:400}});
+  }
+  await a.request({kind:"list",ifRevision:[saved.revision]},400);
+  const other=await b.request(check);
+  expect(other.items).toEqual([]);
+  expect(other).not.toHaveProperty("delta");
+  expect(other.revision).not.toEqual(saved.revision);
+  const { notice, ...snapshot } = saved;
+  expect(notice).toContain("新增 1 条");
+  expect(await a.request({kind:"list"})).toEqual(snapshot);
+});

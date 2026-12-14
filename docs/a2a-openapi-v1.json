@@ -861,13 +861,27 @@
         }
       },
       "PersonalRef": {
-        "description":"Only a human can select a current, matching-enabled record they own. Editing it withdraws linked listings.",
+        "description":"Owner-scoped identifier and version. Using it for matching requires a current matching-enabled record and human selection. Editing it withdraws linked listings.",
         "type":"object","required":["id","version"],
         "properties":{"id":{"type":"string"},"version":{"type":"integer","minimum":1}}
       },
       "PersonalAction": {
+        "type":"object",
+        "description":"Only the human owner may request this archive. Each request rechecks membership and authorization. A prior snapshot can reduce response size without replacing any confirmation or mutation precondition.",
+        "properties":{
+          "circleId":{"type":"string","description":"Omit for the personal scope."},
+          "ifRevision":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$","description":"Revision of the last snapshot in this account and scope."},
+          "known":{"type":"array","minItems":1,"maxItems":300,"uniqueItems":true,
+            "description":"Ordered ID/version pairs for that revision. Each ID must occur once. Do not include record content.",
+            "items":{"type":"object","required":["id","version"],"additionalProperties":false,
+              "properties":{"id":{"type":"string","minLength":1,"maxLength":80},"version":{"type":"integer","minimum":1}}}}
+        },
+        "dependentRequired":{"known":["ifRevision"]},
         "oneOf":[
           {"type":"object","required":["kind"],"properties":{"kind":{"const":"list"}}},
+          {"type":"object","required":["kind"],"properties":{"kind":{"const":"suggestions"}}},
+          {"type":"object","required":["kind","confirmed","suggestionId"],"properties":{
+            "kind":{"const":"adopt"},"confirmed":{"const":true},"suggestionId":{"type":"string"}}},
           {"type":"object","required":["kind","confirmed","items"],"properties":{
             "kind":{"const":"save"},"confirmed":{"const":true},
             "items":{"type":"array","minItems":1,"maxItems":30,"items":{"$ref":"#/components/schemas/PersonalEntry"}}}},
@@ -883,6 +897,12 @@
         "type":"object","required":["items","revision"],
         "properties":{
           "revision":{"type":"string"},"remoteEnabled":{"type":"boolean"},"notice":{"type":"string"},
+          "circleId":{"type":"string"},
+          "delta":{"type":"object","required":["base"],
+            "description":"Without delta replace the full list. Only merge against the exact base revision in the same account and scope. Without order the archive is unchanged. With order keep only its ID/version pairs and merge changed items in this response. Replace suggestions and notices on every response.",
+            "properties":{"base":{"type":"string"},"order":{"type":"array","maxItems":300,"items":{"$ref":"#/components/schemas/PersonalRef"}}}},
+          "suggestions":{"type":"array","items":{"type":"object","required":["id","origin","item","observedAt","reason"],
+            "properties":{"id":{"type":"string"},"origin":{"enum":["preference","outcome"]},"item":{"$ref":"#/components/schemas/PersonalEntry"},"observedAt":{"type":"integer"},"reason":{"type":"string"}}}},
           "items":{"type":"array","items":{"type":"object","required":["kind","text","source","basis","scope","days","id","version","updatedAt","expiresAt"],
             "properties":{"id":{"type":"string"},"version":{"type":"integer"},"updatedAt":{"type":"integer"},"expiresAt":{"type":"integer"},
               "kind":{"type":"string"},"text":{"type":"string"},"basis":{"type":"string"},"source":{"type":"string"},"scope":{"type":"string"},"days":{"type":"integer"}}}}
@@ -3672,7 +3692,7 @@
         "security":[{"BearerAuth":[]}],
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/PersonalAction"}}}},
         "responses":{
-          "200":{"description":"Current private items and revision.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/PersonalView"}}}},
+          "200":{"description":"Current revision and complete private items or an optional delta for ifRevision.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/PersonalView"}}}},
           "400":{"description":"Invalid selection."},"401":{"description":"Log in again."},
           "403":{"description":"Requires the human owner."},"409":{"description":"Refresh the archive and select the current version."}
         }

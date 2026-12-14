@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
-import type { PersonalEntry, PersonalMemory, PersonalView } from "../packages/contracts/src/index.js";
+import { mergePersonalView, type PersonalEntry, type PersonalMemory, type PersonalView } from "../packages/contracts/src/index.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { botRankFor } from "../services/api/src/botrank/service.js";
-import { digest } from "../services/api/src/botrank/store.js";
+import { CircleHub } from "../services/api/src/circle-hub.js";
+import { isPostgres, openPostgres, pgNative } from "../services/api/src/storage/postgres.js";
+import { atomic, digest, migrate } from "../services/api/src/botrank/store.js";
 
 const gateways: BotCampApiGateway[] = [];
 afterEach(() => {
@@ -89,6 +92,26 @@ it("deletes stored circle entries and their draft links on departure or removal"
   const personal = single(save());
   for (const voluntary of [true, false]) {
     const circleId = circle(voluntary ? "杭州主动离圈" : "杭州圈主移除");
+    if (isPostgres(db)) {
+      // Two independent PG sessions. Keep a permitted import uncommitted while
+      // the other session attempts to leave or remove that same member.
+      const url = process.env.BOTCAMP_PG_APP_URL ?? process.env.BOTCAMP_TEST_POSTGRES_URL;
+      if (!url) throw Error("Missing isolated PG test database");
+      const schema = String(pgNative(db, "SELECT current_schema() AS name").rows[0]?.name);
+      const peer = openPostgres({ url, schema, createSchema:false, bootstrap:false });
+      try {
+        const hub = new CircleHub(peer);
+        pgNative(peer, "SET lock_timeout='200ms'");
+        atomic(db, () => {
+          single(save(circleId, matching));
+          const depart = () => voluntary
+            ? hub.execute(owner, { kind:"leave", circleId, confirmed:true })
+            : hub.execute(founder, { kind:"remove", handle:"mem_player", circleId, confirmed:true });
+          expect(depart).toThrow(expect.objectContaining({code:"55P03"}));
+        });
+        expect(single(list(circleId)).text).toEqual(matching.text);
+      } finally { peer.close(); }
+    }
     const source = single(save(circleId, matching));
     const { draftId } = await preview(source, circleId);
     if (!draftId) throw Error("Missing draft");
@@ -238,4 +261,128 @@ it("distinguishes a user-restored quote from an edited or unanchored model summa
     for(const span of m.evidence?.spans??[])expect(m.text.slice(span.start,span.end)).toBe(span.quote);
   }
   expect(()=>save(undefined,{...summary,capture:{...capture,origin:"chat",comparison:"exact"}})).toThrow(invalid);
+});
+
+it("keeps a full 300-entry archive in sync with small deltas, atomic quota checks and scope-bound clears", () => {
+  const { owner, rank, list, save, circle } = setup();
+  const circleId = circle("分页对比");
+  const text = "我希望参加网球训练".repeat(65);
+  const batch = (start: number) => Array.from({length: 30}, (_, i) => ({ ...note, text: text + (start+i) }));
+  let snapshot = list();
+  for (let i = 0; i < 10; i++) {
+    const items = batch(i*30);
+    const added = rank.personal(owner, { kind: "save", confirmed: true, items, ifRevision: snapshot.revision });
+    expect(added.items).toHaveLength(30);
+    expect(added.delta?.order).toHaveLength(i*30+30);
+    snapshot = mergePersonalView(snapshot, added);
+  }
+  const full = list();
+  expect(snapshot.items).toEqual(full.items);
+  expect(snapshot.revision).toEqual(full.revision);
+  expect(full.items).toHaveLength(300);
+  expect(full).not.toHaveProperty("delta");
+  const check = { kind: "list", ifRevision: full.revision };
+  const unchanged = rank.personal(owner, check);
+  expect(JSON.stringify(unchanged).length).toBeLessThan(200);
+  expect(mergePersonalView(snapshot, unchanged)).toEqual(full);
+  const known = full.items.map(ref);
+  const same = rank.personal(owner, { ...check, known });
+  expect(same).toEqual(unchanged);
+  for (const malformed of [[], [known[0], known[0]], [...known, known[0]], [{ id:"legacy", version:1, text:"不可发送" }], [{id:"x",version:0}]]) {
+    expect(() => rank.personal(owner, { ...check, known:malformed })).toThrow(invalid);
+  }
+  expect(() => rank.personal(owner, { kind:"list", known })).toThrow(invalid);
+  expect(rank.personal(owner, { ...check, known:known.slice(1) })).toEqual(full);
+  const suggestions = rank.personal(owner, { ...check, kind: "suggestions" });
+  expect(suggestions.suggestions).toEqual([]);
+  expect(suggestions.items).toHaveLength(0);
+  expect(mergePersonalView(full, suggestions)).toEqual({ ...full, suggestions: [] });
+  const repeated = rank.personal(owner, { ...check, kind: "save", items: batch(0), confirmed: true });
+  expect(repeated.notice).toContain("跳过 30 条");
+  expect(repeated.items).toHaveLength(0);
+  expect(() => save(undefined, ...batch(271))).toThrow(invalid);
+  expect(() => save(circleId)).toThrow(invalid);
+  expect(list()).toEqual(full);
+  const row = full.items.at(-1);
+  if (!row) throw Error("Missing last entry");
+  const update = rank.personal(owner, { ...check, kind: "replace", confirmed: true, ...ref(row), item: { ...matching, text: row.text } });
+  expect(update.items).toHaveLength(1);
+  expect(JSON.stringify(update).length).toBeLessThan(JSON.stringify(full).length / 5);
+  snapshot = mergePersonalView(full, update);
+  expect(snapshot).toEqual(list());
+  const catchUp = rank.personal(owner, { ...check, known });
+  expect(catchUp).toEqual(update);
+  expect(mergePersonalView(full, catchUp)).toEqual(snapshot);
+  expect(() => rank.personal(owner, { ...check, known, kind:"clear", confirmed:true, revision:full.revision })).toThrow(stale);
+  expect(() => mergePersonalView(snapshot, update)).toThrow();
+  expect(() => mergePersonalView(full, { ...update, items: [] })).toThrow();
+  expect(() => mergePersonalView(full, { ...update, items: [...update.items, ...update.items] })).toThrow();
+  expect(() => mergePersonalView(full, update, circleId)).toThrow();
+  expect(() => mergePersonalView(full, { ...update, items: update.items.map(row => ({ ...row, circleId })) })).toThrow();
+  const deleted = rank.personal(owner, { kind: "delete", confirmed: true, ...ref(single(update)), ifRevision: snapshot.revision });
+  expect(deleted.items).toEqual([]);
+  expect(deleted.delta?.order).toHaveLength(299);
+  snapshot = mergePersonalView(snapshot, deleted);
+  expect(snapshot).toEqual(list());
+  const inside = save(circleId);
+  expect(() => rank.personal(owner, { kind: "clear", confirmed: true, revision: full.revision, ifRevision: snapshot.revision })).toThrow(stale);
+  const cleared = rank.personal(owner, { kind: "clear", confirmed: true, revision: snapshot.revision, ifRevision: snapshot.revision });
+  expect(cleared.delta).toEqual({ base: snapshot.revision, order: [] });
+  expect(mergePersonalView(snapshot, cleared)).toEqual(list());
+  expect(list(circleId).items).toEqual(inside.items);
+});
+
+it("falls back to a fresh archive after edits or expiry and checks membership even for an unchanged revision", () => {
+  vi.useFakeTimers({toFake:["Date"]});
+  const { owner, store, rank, save, replace, list, circle } = setup();
+  const circleId = circle("联合球局");
+  const personal = save();
+  const group = save(circleId);
+  const request = { kind: "list", circleId, ifRevision: group.revision };
+  expect(rank.personal(owner, { ...request, ifRevision: personal.revision })).toEqual(list(circleId));
+  const changed = replace(single(group), matching);
+  const refresh = rank.personal(owner, request);
+  expect(refresh).toEqual(changed);
+  expect(refresh).not.toHaveProperty("delta");
+  expect(() => rank.personal(owner, { kind:"delete", circleId, ...ref(single(group)), confirmed:true,
+    ifRevision:changed.revision })).toThrow(stale);
+  const current = { ...request, ifRevision: changed.revision };
+  expect(rank.personal(owner, current).delta).toEqual({ base:changed.revision });
+  vi.setSystemTime(single(changed).expiresAt);
+  const gone = rank.personal(owner, { ...current, known:changed.items.map(ref) });
+  expect(gone.delta).toEqual({ base:changed.revision, order:[] });
+  expect(mergePersonalView(changed, gone, circleId).items).toEqual([]);
+  const expired = rank.personal(owner, current);
+  expect(expired).toEqual(list(circleId));
+  expect(expired.items).toHaveLength(0);
+  expect(expired).not.toHaveProperty("delta");
+  expect(list().items).toHaveLength(0);
+  store.circleHub(owner, {kind:"leave", circleId, confirmed:true});
+  expect(() => rank.personal(owner, { ...request, ifRevision: expired.revision })).toThrow(denied);
+  expect(() => rank.personal(owner, { ...current, known:changed.items.map(ref) })).toThrow(denied);
+});
+
+it("upgrades a populated archive idempotently and replays both JSON indexes in an isolated SQLite restore", () => {
+  const { db, save, list, circle } = setup();
+  const circleId = circle("回迁测试");
+  db.exec("DROP INDEX br_personal_scope; DROP INDEX br_personal_adopted");
+  const before = single(save()), scoped = single(save(circleId));
+  migrate(db);
+  migrate(db);
+  expect(single(list())).toEqual(before);
+  expect(single(list(circleId))).toEqual(scoped);
+  const indexes = db.prepare(`SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='br_personal'
+    AND name IN ('br_personal_scope','br_personal_adopted') ORDER BY name`).all();
+  expect(indexes).toHaveLength(2);
+  const restored = new DatabaseSync(":memory:");
+  try {
+    restored.exec("CREATE TABLE br_personal(owner TEXT,entry_json TEXT,updated INTEGER,id TEXT,version INTEGER)");
+    for (const index of indexes) restored.exec(String(index.sql));
+    restored.prepare("INSERT INTO br_personal VALUES(?,?,?,?,?)").run("owner", JSON.stringify(scoped), scoped.updatedAt, scoped.id, scoped.version);
+    const found = restored.prepare(`SELECT id FROM br_personal INDEXED BY br_personal_scope
+      WHERE owner=? AND COALESCE(json_extract(entry_json,'$.circleId'),'')=? ORDER BY updated DESC,id`).all("owner", circleId);
+    expect(found).toEqual([{ id:scoped.id }]);
+    expect(restored.prepare(`SELECT id FROM br_personal INDEXED BY br_personal_adopted
+      WHERE owner=? AND json_extract(entry_json,'$.adoptedId') IS NOT NULL`).all("owner")).toEqual([]);
+  } finally { restored.close(); }
 });

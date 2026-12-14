@@ -287,7 +287,16 @@ it("turns a jointly approved CLI project into an owner-selected private memory a
   expect(await a.run(adopt, true)).toMatchObject({ok:true, data:{
     items:[{scope:"private",evidence:{verified:true, origin:"outcome"},history:[{event:"adopted"}]}],
   }});
+  const archive = await a.run({kind:"list"});
+  if (!archive.ok) throw Error(JSON.stringify(archive.error));
+  const ifRevision = (archive.data as PersonalView).revision;
+  expect(await a.run({kind:"suggestions", ifRevision})).toMatchObject({ok:true,
+    data:{items:[],delta:{base:ifRevision},suggestions:[]}});
   await collab(a, "message", task);
+  const refresh = await a.run({kind:"list", ifRevision});
+  if (!refresh.ok) throw Error(JSON.stringify(refresh.error));
+  expect(refresh.data).not.toHaveProperty("delta");
+  expect(refresh.data).toMatchObject({items:[]});
   expect(await a.run({kind:"list"})).toMatchObject({ok:true, data:{items:[]}});
   expect(await a.run(adopt)).toMatchObject({ok:false,error:{http_status:409}});
 });

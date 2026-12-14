@@ -442,6 +442,59 @@ def delivered(host, guest, outside):
     print("PASS verified participation loses platform verification on import")
 
 
+def large_archive(page):
+    initial = phone.list_memories(page)
+    click(page, "导入摘要")
+    entries = [f"我想参加第 {i} 期摄影练习班" for i in range(1, 31)]
+    with local_preview(page, "摄影练习班"):
+        chat = {"messages": [{"role": "user", "content": text} for text in entries]}
+        choose(page, "activities.json", json.dumps(chat, ensure_ascii=False).encode())
+        for i in range(1, 31):
+            if i in (11, 21):
+                click(page, "下一页")
+            page.get_by_label(f"保存第 {i} 条", exact=True).check()
+    with watch(page, "personal-agent", "save") as saved:
+        click(page, "保存到私有档案")
+    assert saved.value.ok
+    full = saved.value.json()
+    assert len(full["items"]) == len(initial) + 30
+    cards = page.get_by_test_id("personal-memory")
+    expect(cards).to_have_count(20)
+    unseen = full["items"][29]
+    expect(memory(page, unseen["text"])).to_have_count(0)
+    search = page.get_by_label("搜索档案", exact=True)
+    with local_preview(page, unseen["text"]):
+        search.fill(unseen["text"])
+        expect(cards).to_have_count(1)
+        expect(memory(page, unseen["text"])).to_be_visible()
+        search.fill("")
+        page.get_by_role("button", name="显示更多资料").click()
+        expect(cards).to_have_count(len(full["items"]))
+    with watch(page, "personal-agent", "list") as refreshed:
+        click(page, "刷新档案")
+    reply = refreshed.value.json()
+    assert refreshed.value.request.post_data_json == {
+        "kind": "list", "ifRevision": full["revision"],
+        "known": [{"id": row["id"], "version": row["version"]} for row in full["items"]],
+    }
+    assert reply["items"] == [] and reply["delta"] == {"base": full["revision"]}
+    assert reply["revision"] == full["revision"]
+    expect(cards).to_have_count(len(full["items"]))
+    with watch(page, "personal-agent", "delete") as removed:
+        row_confirm(page, memory(page, unseen["text"]), "删除", "确认删除")
+    delta = removed.value.json()
+    assert delta["items"] == [] and delta["delta"]["base"] == full["revision"]
+    assert delta["delta"]["order"] == [
+        {"id": item["id"], "version": item["version"]} for item in full["items"] if item["id"] != unseen["id"]
+    ]
+    search.fill(unseen["text"])
+    expect(cards).to_have_count(0)
+    search.fill("")
+    click(page, "合作机会")
+    assert [r["id"] for r in phone.list_memories(page)] == [r["id"] for r in delta["delta"]["order"]]
+    print("PASS large archive, local search beyond the first page, incremental refresh, deletion and full reload")
+
+
 def journey(_origin, host, guest):
     leaks = []
 
@@ -480,6 +533,7 @@ def journey(_origin, host, guest):
     outside = {latest["id"], other["id"]}
     circles(host, outside)
     delivered(host, guest, outside)
+    large_archive(host)
     assert not leaks, leaks
     print("PASS no HTTP request contained unselected, masked, assistant or abandoned branch markers")
 
