@@ -1229,7 +1229,8 @@ describe("V55 — mounted client state", () => {
     const view = await openApp();
     await authenticate(view, "login");
     const home = view.find("main", "opportunity-home");
-    const shell = view.children[0]!;
+    const shell = view.children[0];
+    if (!shell) throw new Error("Missing workspace before disconnect");
     expect(shell.attributes.class).toContain("bc-shell");
     await act(async () => { window.dispatchEvent(new Event("offline")); });
     const badge = view.find("div", "offline-status-badge");

@@ -117,11 +117,14 @@ export function isPersonalSelection(value: unknown): value is PersonalRef[] {
  * Never carry suggestions, notices or authorization flags between responses. */
 export function mergePersonalView(previous: PersonalView | undefined, response: PersonalView, circleId?: string): PersonalView {
   const { delta, ...view } = response;
-  const invalid = () => { throw new Error("档案范围或版本已变更，请刷新后再试。"); };
-  if (view.circleId !== circleId || view.items.some(item => item.circleId !== circleId)) return invalid();
+  const invalid = () => { throw new Error("档案版本已变更，请刷新后再试。"); };
+  const wrongScope = (snapshot: PersonalView) =>
+    snapshot.circleId !== circleId || snapshot.items.some(item => item.circleId !== circleId);
+  if (wrongScope(view) || (delta && previous && wrongScope(previous))) {
+    throw new Error("档案范围已变更，请刷新后再试。");
+  }
   if (!delta) return view;
-  if (!previous || previous.delta || previous.revision !== delta.base || previous.circleId !== circleId ||
-      previous.items.some(item => item.circleId !== circleId)) return invalid();
+  if (!previous || previous.delta || previous.revision !== delta.base) return invalid();
   if (!delta.order) {
     if (view.revision !== delta.base || view.items.length) return invalid();
     return { ...view, items: previous.items };
