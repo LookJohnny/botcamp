@@ -87,10 +87,12 @@ function quantities(r:IntentReader) {
   };
   for(const s of r.parts) {
     if(tierFrom(s,"pcs")) continue;
-    const amount=s.match(item)?.[0];
+    // A trailing per-piece price such as 22元一个 is not an order for one.
+    const pricedUnit=/(?:人民币|美元|元|CNY|USD)\s*1(?:个|件|只|套|盒|箱|双)(?!起订)/i;
+    const amount=s.replace(pricedUnit,"").match(item)?.[0];
     if(amount) {
       const key=min.test(s) ? "moq" : !r.demand && capacity.test(s) ? "capacity" : "quantity";
-      fromText(s,key);
+      fromText(s.replace(pricedUnit,""),key);
     } else if(min.test(s)) {
       const m=/(?:起订量?|MOQ|minimum order)[:\s]*(\d+\s*[千万k]?)/i.exec(s)?.[1];
       if(m) fromText(m,"moq");

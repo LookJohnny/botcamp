@@ -33,7 +33,7 @@ const domains: Array<[BotRankDomain,RegExp]> = [
   ["trade",/供应|采购|起订|报价|交货|保温杯|定制包装|交期|供货|求购|\b(?:buy|order|supplier|supply|source|purchase|moq|packaging|delivery|flasks?|tumblers?|units?|pcs)\b/i],
 ];
 const supplier= /job seeker|applicant|I (?:optimized|worked|led)|供货|供应|工厂|起订|求职|应聘|候选人|我负责|可提供|提供|承接|接单|单笔可投|投资人|投资方|可投|寻找项目|我会|我能|可做|支持定制|supplier|selling|offer(?:ing)?|provide|for sale|looking for (?:a )?(?:job|work|projects?)|investor|\bmoq\b/i;
-const buyer= /求购|采购|招聘|猎头|寻找投资|找投资人|融资|买方|委托|需要|求助|要求|想找|购买|寻找|需求|求供应|想买|hiring|recruit|buyer|purchase|looking (?:to buy|for)|\b(?:buy|need|seek|order|seeking|want)\b/i;
+const buyer= /求购|采购|招聘|猎头|寻找投资|找投资人|融资|买方|委托|需要|求助|要求|想找|购买|寻找|需求|求供应|想买|要买|打算买|计划买|hiring|recruit|buyer|purchase|looking (?:to buy|for)|\b(?:buy|need|seek|order|seeking|want)\b/i;
 
 export function inferDomain(text:string):BotRankDomain {
   return domains.find(([,re])=>re.test(text))?.[0] ?? "custom";
@@ -135,8 +135,12 @@ export function parseWindows(raw:string,defaultOffset=480):BotRankWindow[] {
       if(Number(h)<1 || Number(h)>12) return "99:00";
       return String(Number(h)%12+(ampm.toLowerCase()==="p" ? 12 : 0))+":"+(m ?? "00");
     });
-  const day=/((?:这|下|本)?(?:周|星期|礼拜)[一二三四五六日天末]|(?:next\s+)?(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|weekend))\s*(上午|中午|下午|早晨|早上|傍晚|晚上|morning|evening|afternoon|night)?\s*(?:(\d\d?|[一二两三四五六七八九十]{1,3})(?:[:点时](\d\d?|半)?分?|(?=\s*[-~到至]))\s*(?:[-~到至]|to)?\s*(?:(\d\d?|[一二两三四五六七八九十]{1,3})[:点时]?(\d\d?|半)?分?)?)?/gi;
-  for(const m of forClock.matchAll(day)){
+  // Keep weekday windows bounded when everyday wording separates date and time.
+  // Only strip parentheticals that are known city names, never an exception.
+  const clock=forClock.replace(/[（(]([^()（）]{1,32})[)）]/gu, (whole:string,note:string)=>
+    cities.some(([city,pattern])=>city===note || note.match(pattern)?.[0]===note) ? " " : whole);
+  const day=/((?:这|下|本)?(?:周|星期|礼拜)[一二三四五六日天末]|(?:next\s+)?(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|weekend))\s*(上午|中午|下午|早晨|早上|傍晚|晚上|morning|evening|afternoon|night)?\s*(?:(?:from|at)\s+)?(?:(\d\d?|[一二两三四五六七八九十]{1,3})(?:[:点时](\d\d?|半)?分?|(?=\s*[-~到至]))\s*(?:[-~到至]|to)?\s*(?:(\d\d?|[一二两三四五六七八九十]{1,3})[:点时]?(\d\d?|半)?分?)?)?/gi;
+  for(const m of clock.matchAll(day)){
     const token=m[1]?.toLowerCase() ?? "";
     const next=/^下|^next/.test(token);
     const idx=weekday.indexOf(token.slice(-1).replace("天","日"));

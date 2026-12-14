@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, CheckCircle2, Copy, ExternalLink, Import, LockKeyhole, RefreshCw, Trash2 } from "lucide-react";
 import {
-  parsePersonalSummary, personalKinds, personalPrompt, personalText,
+  parsePersonalSummary, personalKinds, personalPrompt, personalText, projectCautions,
   type PersonalAction, type PersonalEntry, type PersonalKind, type PersonalMemory, type PersonalView,
 } from "@botcamp/contracts";
 import { platformApi, resolveApiUrl } from "../api.js";
@@ -40,6 +40,8 @@ function Fields({ index, item, change }: { index: number; item: PersonalEntry; c
       <textarea aria-label={"第 " + index + " 条内容"} value={item.text} rows={3} required maxLength={800} spellCheck={false}
         onChange={e => change({ ...item, text: e.target.value })} />
     </label>
+    {(projectCautions("",item.text).length > 0 || /私人底价|预算底线|内部报价|不得外传|不许对外|保密|confidential|do not disclose/iu.test(item.text)) &&
+      <p role="alert" className="v55-alert">可能含有网址、联系方式或保密内容。保存会把这一条发送到本站，请先删除不愿上传的部分。</p>}
     <div className="pa-fields">
       <label>类型<select value={item.kind} onChange={e => change({ ...item, kind: e.target.value as PersonalKind })}>
         {personalKinds.map(k => <option value={k} key={k}>{kinds[k]}</option>)}
@@ -174,7 +176,7 @@ export default function PersonalAgentPanel({ name, scopeName, sharedText, loaded
     setNotice(""); setError("");
     try {
       const items = parsePersonalSummary(original, source);
-      if (!items.length) throw new Error("没有可整理的资料，请补充具体需求或经历。");
+      if (!items.length) throw new Error("没有可整理的资料。请选择「本人填写」，把下方摘要换成自己的需求原话，再点「在本机整理」。");
       setRows(items.map(item => ({ item, checked: false })));
       top();
     } catch (err) { setError(err instanceof Error ? err.message : "请检查摘要格式。"); top(); }
@@ -213,7 +215,7 @@ export default function PersonalAgentPanel({ name, scopeName, sharedText, loaded
         {!data && !busy && <button onClick={() => void send({ kind:"list" })}>重新连接</button>}
         {importing && !reviewing && <article className="v55-panel v55-hero v55-form">
           <h2>让熟悉你的助手帮你整理</h2>
-          <p>把提示词发给常用的 AI，再粘贴它整理的需求和经历。也可以自己写，每条之间留一空行。</p>
+          <p>把提示词发到相关对话，再将摘要贴到下方。若助手漏掉条件，可把选中的原话和提示词一起发给它，或直接自己填写。</p>
           <div className="pa-prompt">
             <label>来源助手<select value={source} onChange={e => { setSource(e.target.value); setNotice(""); }}>
               {sources.map(label => <option value={label} key={label}>{label}</option>)}
@@ -239,7 +241,7 @@ export default function PersonalAgentPanel({ name, scopeName, sharedText, loaded
           e.preventDefault();
           if (selected.length && data) void send({ kind: "save", items: selected.map(i => entry(i, "private")), confirmed: true });
         }}>
-          <p>来自{source}，共 {rows.length} 条。请核对推断和个人贡献，勾选要保存的资料。未勾选项留在本机，不会上传。</p>
+          <p>来自{source}，共 {rows.length} 条。请对照原话核对时间、数量、例外条件和个人贡献，有遗漏可直接补充。未勾选项留在本机，不会上传。</p>
           {rows.map(({ item, checked }, index) => <fieldset className="v55-panel" key={index} disabled={busy}>
             <label className="v55-check"><input type="checkbox" aria-label={"保存第 " + (index+1) + " 条"} checked={checked}
               onChange={e => change(index, { checked: e.target.checked })} />

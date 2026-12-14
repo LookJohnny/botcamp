@@ -43,19 +43,28 @@ export function parseSport(r:IntentReader) {
   } else if (r.field("time","时间") || /\d{4}-\d\d-\d\d/.test(r.text)) r.missing("time");
   const gap=r.field("level_gap","水平差") ?? ratingGap(r.text);
   if(gap) r.put("level_gap",Number(gap),gap);
-  const levels=r.parts.filter(s=>!/水平差|差距|级差|level gap|rating gap/i.test(s)).join(" ");
+  const partnerRange=/(?:\bpartners?\s+(?:from\s+)?levels?\s*|(?:对方|搭档|搭子|球友)(?:的)?(?:水平|级别)(?:为|在)?\s*)([0-7](?:\.\d+)?)\s*(?:-|–|~|to|至|到)\s*([0-7](?:\.\d+)?)(?!\.\d|[\d:点时])/i;
+  const target=partnerRange.exec(r.text);
+  const levels=r.parts.map(s=>s.replace(partnerRange,"")).filter(s=>!/水平差|差距|级差|level gap|rating gap/i.test(s)).join(" ");
   const rating=r.field("level","水平") ?? /(?:水平|等级|level|NTRP|rating)\s*[:：]?\s*([0-7](?:\.\d+)?)|(?<![\d.])([0-7](?:\.\d+)?)\s*级|(?<![\d.])([0-7]\.[05])(?![\d.])/i.exec(levels)?.slice(1).find(Boolean);
   if(rating && /^[0-7](?:\.\d+)?$/.test(rating)) r.put("level",Number(rating),rating);
   const level=r.facts.level;
-  if(typeof level==="number") {
+  if(target) {
+    const low=Number(target[1]),high=Number(target[2]);
+    if(low<=high) {
+      r.add({op:"between",field:"level",low,high});
+      r.evidence("level",target[0]);
+    } else r.missing("level");
+  }
+  if(typeof level==="number" && (!target || gap!==undefined)) {
     const tolerance=typeof r.facts.level_gap==="number" ? r.facts.level_gap : 0.5;
     r.add({op:"between",field:"level",low:level-tolerance,high:level+tolerance});
   } else if(gap!==undefined) r.missing("level");
   const form=r.field("format","单双打") ?? r.text;
   const singles=/单打|singles/i.test(form),doubles=/双打|doubles/i.test(form);
   if(singles || doubles) {
-    const noSingle=/(?:拒绝|不打|不要|不接受|no\s+|not\s+)单?打?(?:单打|singles)/i.test(form);
-    const noDouble=/(?:拒绝|不打|不要|不接受|no\s+|not\s+)(?:双打|doubles)/i.test(form);
+    const noSingle=/(?:拒绝|不打|不要|不接受|不涉及|不参与|no\s+|not\s+)(?:单打|singles)/i.test(form);
+    const noDouble=/(?:拒绝|不打|不要|不接受|不涉及|不参与|no\s+|not\s+)(?:双打|doubles)/i.test(form);
     const primary=singles && !noSingle ? "singles" : "doubles";
     const strict=/(?:只打|只接受|仅限|仅打|只要|only|必须)/i.test(form);
     if(noSingle && noDouble) r.missing("format");

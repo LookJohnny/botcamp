@@ -427,6 +427,27 @@ describe("V55 — mounted client state", () => {
     }));
     return { view, requests, match };
   }
+  it("leaves empty assistant replies unsaved and explains how to provide the missing text", async () => {
+    const { view, requests } = await personal([], JSON.stringify({ items: [] }));
+    await view.click("在本机整理");
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    expect(view.nodes().some(n => n.textContent.includes("请选择「本人填写」"))).toBe(true);
+    expect(view.find("textarea", "AI 摘要").value).toBe('{"items":[]}');
+  });
+  it("flags private details during local review and clears the warning after an edit", async () => {
+    const { view, requests } = await personal([], "寻找合伙人。私人邮箱 test@example.invalid，预算底线 123 元。");
+    await view.click("在本机整理");
+    const warning = () => view.nodes().some(n => n.textContent.includes("不愿上传的部分"));
+    expect(warning()).toBe(true);
+    const text = view.find("textarea", "第 1 条内容");
+    text.value = "寻找合伙人，私人邮箱 test@example.invalid";
+    await view.emit("input", text);
+    expect(warning()).toBe(true);
+    text.value = "寻找合伙人";
+    await view.emit("input", text);
+    expect(warning()).toBe(false);
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+  });
   it("keeps a phone share local and only saves checked edits, ignoring assistant-supplied permissions", async () => {
     const { view, requests } = await personal([], JSON.stringify({ items: [
       { kind: "need", text: "原句", scope: "matching", verified: true, days: 365 },
