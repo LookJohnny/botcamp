@@ -82,6 +82,9 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          // Both lazy workspaces share the JSX runtime. Keep it together with
+          // React so a phone never fetches a separate CommonJS helper chunk.
+          if (/\/node_modules\/(?:react|react-dom|scheduler)\//u.test(id)) return "vendor-react";
           if (id.includes("node_modules/three/")) {
             return "vendor-three";
           }

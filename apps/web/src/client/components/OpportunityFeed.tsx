@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowRight, Bookmark, CheckCircle2, ChevronRight, Clock3, Heart, LockKeyhole, Send } from "lucide-react";
+import { ArrowRight, Bookmark, CheckCircle2, ChevronRight, Clock3, Heart, LockKeyhole, NotebookPen, Send } from "lucide-react";
 import type { V55Feedback, V55Home, V55Intent, V55Opportunity } from "@botcamp/contracts";
 import { BotRankEntry, RankFeedbackMenu } from "./BotRankEntry.js";
 import { Sheet, modes, terms, when } from "./OpportunityKit.js";
@@ -62,13 +62,13 @@ export function GoalStarter({ idea, setIdea, edit, hasIntents = false, draft }: 
 }
 
 export function OpportunityFeed({ data, shelf, busy, edit, openProject, note, invite, feedback,
-  idea, setIdea, selected, select, write, paginate, canGoBack, openGoals, openRank, onRankChange }: {
+  idea, setIdea, selected, select, write, paginate, canGoBack, openGoals, openRank, openProfile, onRankChange }: {
   data: V55Home; shelf: PrivateShelf; busy: boolean; edit: (goal: LocalGoal, prior?: V55Intent) => void;
   idea: string; setIdea: (text: string) => void;
   openProject: (id: string) => void; note: (alias: string, peerKey: string) => void;
   invite: (op: V55Opportunity) => void; feedback: (op: V55Opportunity, code: V55Feedback) => void;
   selected: string; select: (id: string) => void; write: UpdateLocal;
-  openRank?: () => void; onRankChange?: () => void;
+  openRank?: () => void; openProfile?: () => void; onRankChange?: () => void;
   paginate: (forward: boolean) => void; canGoBack: boolean; openGoals: () => void;
 }) {
   const { circleId, opportunities, publicIntents, intents, nextCursor, checkedAt } = data.discovery;
@@ -93,8 +93,9 @@ export function OpportunityFeed({ data, shelf, busy, edit, openProject, note, in
   return <>
     <div className="v55-between v55-heading">
       <h1>{circleId ? "圈内合作机会" : "今天可以一起做什么？"}</h1>
-      <div className="v55-row">
+      <div className={openProfile && openRank ? "v55-row v55-quick-actions" : "v55-row"}>
         {openRank && <BotRankEntry open={openRank} />}
+        {openProfile && <button data-testid="open-personal-agent" onClick={openProfile}><NotebookPen /> AI 档案</button>}
         <button aria-pressed={savedOnly} onClick={() => setSavedOnly(!savedOnly)}><Bookmark /> 我的收藏</button>
         <button onClick={openGoals}>我的目标{intents.length ? " · " + String(intents.length) : ""}</button>
       </div>

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { ArrowRight, ChevronRight, Compass, Globe2, LockKeyhole, MessagesSquare, Plus, RefreshCw, Users, UsersRound } from "lucide-react";
-import type { V55Action, V55Home, V55Intent, V55Opportunity } from "@botcamp/contracts";
+import type { PersonalMemory, V55Action, V55Home, V55Intent, V55Opportunity } from "@botcamp/contracts";
 import { ApiHttpError, v55Api } from "../api.js";
 import type { ActorView, CircleSummaryView } from "../types.js";
 import { ConfirmSheet, Sheet, modes, when } from "./OpportunityKit.js";
@@ -15,7 +15,11 @@ import { accessShelf, emptyShelf, findReminder, shelfScope, type LocalGoal, type
 import "../styles/v55-opportunities.css";
 import "../styles/opportunity-circles.css";
 
+const PersonalAgentPanel = lazy(() => import("./PersonalAgentPanel.js"));
+
 export interface OpportunityHomeProps {
+  incomingShare?: { id: number; text: string } | null | undefined;
+  onShareConsumed?: () => void;
   me: ActorView | null;
   apiBaseUrl: string;
   joinedCircles?: readonly CircleSummaryView[];
@@ -31,7 +35,7 @@ export interface OpportunityHomeProps {
   initialProjectId?: string | null;
 }
 
-type View = "rank" | "home" | "work" | "people" | "goals" | "region";
+type View = "profile" | "rank" | "home" | "work" | "people" | "goals" | "region";
 type Popup =
   | { kind: "edit"; goal: LocalGoal; prior?: V55Intent }
   | { kind: "remove"; id: string }
@@ -73,7 +77,7 @@ function verifyCircle(home: V55Home, circleId: string | undefined) {
   return home;
 }
 
-function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, joinedCircles = [], onNotifyToast, initialProjectId,
+function Home({ scope, name, incomingShare, onShareConsumed, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, joinedCircles = [], onNotifyToast, initialProjectId,
   circleId: selectedCircle, onSelectCircle, onOpenCircleHub, onOpenCirclePosts, initialOpportunityId }:
   OpportunityHomeProps & { scope: string; name: string }) {
   const circleId = selectedCircle ?? undefined;
@@ -81,6 +85,21 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
   const [view, setView] = useState<View>(initialProjectId ? "work" : "home");
   const regionActive = view === "region";
   const rankActive = view === "rank";
+  const profileActive = view === "profile";
+  // Account and circle changes remount Home. Never persist a received share or use
+  // it to replace a member's existing goal, even when returning from a draft.
+  const [received, setReceived] = useState<{ id: number; text: string }>();
+  const [memory, setMemory] = useState<PersonalMemory>();
+  const handled = useRef<number>(undefined);
+  useEffect(() => {
+    if (!incomingShare || incomingShare.id === handled.current) return;
+    handled.current = incomingShare.id;
+    setReceived(incomingShare);
+    setMemory(undefined);
+    setPopup(null);
+    setView("profile");
+    onShareConsumed?.();
+  }, [incomingShare, onShareConsumed]);
   const { region } = useRegionInfo(true);
   const [regionRefresh, setRegionRefresh] = useState(0);
   const [popup, setPopup] = useState<Popup | null>(null);
@@ -174,7 +193,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     }
   }, [cursor, circleId]);
   useEffect(() => {
-    if (regionActive || rankActive) return;
+    if (regionActive || rankActive || profileActive) return;
     void refresh();
     const poll = () => { if (!document.hidden) void refresh(); };
     const timer = window.setInterval(poll, room ? 3500 : 15000);
@@ -186,7 +205,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
       window.removeEventListener("focus", poll);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [refresh, room, regionActive, rankActive]);
+  }, [refresh, room, regionActive, rankActive, profileActive]);
   const act = async (action: V55Action) => {
     if (pending.current) return null;
     if (circleId && (!circle || data?.discovery.circleId !== circleId)) {
@@ -238,8 +257,16 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
     }
   };
   const errorText = error || connectionError || diskError;
-  if (rankActive) return <BotRankWorkspace circleId={circleId} scopeName={circle?.title} initialText={idea} home={data ?? undefined}
-    onBack={() => navigate("home")} backLabel="合作机会" />;
+  if (profileActive) return <Suspense fallback={<main className="bc-stage v55-home"><p className="v55-empty">正在打开档案…</p></main>}>
+    <PersonalAgentPanel key={received?.id ?? "profile"} name={name} sharedText={received?.text}
+      loadedShare={() => setReceived(latest => latest && latest.id === received?.id ? { ...latest, text: "" } : latest)}
+      scopeName={circleId ? circle?.managed ? circle.title : null : "圈外机会"}
+      back={() => { setReceived(undefined); navigate("home"); }}
+      match={item => { setReceived(undefined); setMemory(item); navigate("rank"); }} />
+  </Suspense>;
+  if (rankActive) return <BotRankWorkspace circleId={circleId} scopeName={circle?.title} initialText={memory ? "" : idea}
+    memory={memory} home={data ?? undefined} backLabel={memory ? "AI 档案" : "合作机会"}
+    onBack={() => { setMemory(undefined); navigate(memory ? "profile" : "home"); }} />;
   return <main className="bc-stage v55-home" data-testid="opportunity-home">
     <header className="v55-toolbar">
       <nav aria-label="合作广场" className={region ? "bc-region-tabs" : undefined}>
@@ -300,7 +327,7 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
               ? (connectionError ? "未能查找来源机会，请刷新后重试。" : "正在查找来源机会…")
               : "当前页没有这条机会。它可能已失效、不可见或位于其他页。"}</p>}
           {data ? <OpportunityFeed data={data} shelf={shelf} busy={busy || loadedCursor !== cursor} edit={edit}
-            idea={idea} setIdea={setIdea} {...(!circleId || circle?.managed ? { openRank: () => navigate("rank") } : {})} onRankChange={() => void refresh()}
+            idea={idea} setIdea={setIdea} openProfile={() => navigate("profile")} {...(!circleId || circle?.managed ? { openRank: () => navigate("rank") } : {})} onRankChange={() => void refresh()}
             selected={selected} select={(id) => { setSelected(id); top(); }} write={loadPrivate}
             openProject={openProject} note={note} invite={(op) => open({ kind: "invite", id: op.opportunityId, peerKey: op.peerKey })}
             feedback={(op, code) => code === "check" ? void feedback(op, code) : open({ kind: "feedback", id: op.opportunityId })}
@@ -312,7 +339,10 @@ function Home({ scope, name, onOpenPlaza, onOpenSetup, onOpenAccountSwitch, join
             }} />
             : <>
               <div className="v55-between"><h1>{connectionError ? "可以先在本机起草目标" : "正在读取合作机会…"}</h1>
-                <button onClick={() => navigate("goals")}>我的目标</button></div>
+                <div className="v55-row">
+                  <button data-testid="open-personal-agent" onClick={() => navigate("profile")}>AI 档案</button>
+                  <button onClick={() => navigate("goals")}>我的目标</button>
+                </div></div>
               {connectionError && <GoalStarter idea={idea} setIdea={setIdea} edit={edit} />}
             </>}
         </>}

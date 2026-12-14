@@ -9,6 +9,8 @@ import { FirstRunOnboardingModal } from "../src/client/components/FirstRunOnboar
 import { CollaborationLinks } from "../src/client/components/CollaborationLinks.js";
 import * as clientUtils from "../src/client/utils.js";
 import { OpportunityHome } from "../src/client/components/OpportunityHome.js";
+import PersonalAgentPanel from "../src/client/components/PersonalAgentPanel.js";
+import BotRankWorkspace from "../src/client/components/BotRankWorkspace.js";
 import { InviteEditor, OpportunityFeed } from "../src/client/components/OpportunityFeed.js";
 import { draftGoal, IntentEditor, publishedGoalId, sharedGoal, toggleGrowthIdea } from "../src/client/components/OpportunityIntent.js";
 import { delivered, modelOptions, needsMe, ProjectRoom } from "../src/client/components/OpportunityProject.js";
@@ -410,6 +412,81 @@ describe("V55 — mounted client state", () => {
     await act(async () => root.render(element));
     return container;
   }
+  const privateItem: contracts.PersonalMemory = {
+    kind: "need", text: "杭州周六上午找网球搭子", source: "手机分享", scope: "private", basis: "inferred", days: 30,
+    id: "item-1", version: 4, updatedAt: Date.now(), expiresAt: Date.now() + 86400_000,
+  };
+  async function personal(items: contracts.PersonalMemory[], sharedText?: string) {
+    vi.spyOn(platformApi, "mobileNotify").mockResolvedValue({
+      subscriptionId: null, actorId: me.actor_id, publicKey: null, subscriptions: 0, pendingCount: 0,
+    });
+    const requests = vi.spyOn(platformApi, "personalAgent").mockResolvedValue({ items, revision: "rev-3" });
+    const match = vi.fn();
+    const view = await mount(createElement(PersonalAgentPanel, {
+      name: me.display_name, sharedText, back: noop, match, scopeName: "圈外机会",
+    }));
+    return { view, requests, match };
+  }
+  it("keeps a phone share local and only saves checked edits, ignoring assistant-supplied permissions", async () => {
+    const { view, requests } = await personal([], JSON.stringify({ items: [
+      { kind: "need", text: "原句", scope: "matching", verified: true, days: 365 },
+      { kind: "preference", text: "暂不分享的个人偏好" },
+    ] }));
+    await view.click("在本机整理");
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    expect(view.nodes().filter(n => n.type === "checkbox" && "checked" in n && n.checked)).toHaveLength(0);
+    const text = view.find("textarea", "第 1 条内容");
+    text.value = privateItem.text;
+    await view.emit("input", text);
+    await view.emit("click", Object.assign(view.find("input", "保存第 1 条"), { checked: true }));
+    requests.mockResolvedValue({ items: [privateItem], revision: "rev-4" });
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenLastCalledWith({ kind: "save", confirmed: true, items: [{
+      kind: "need", text: privateItem.text, source: "手机分享", scope: "private", basis: "inferred", days: 30,
+    }] });
+    expect(JSON.stringify(requests.mock.calls)).not.toMatch(/暂不分享|原句/);
+    expect(view.nodes().some(n => n.textContent === "去匹配")).toBe(false);
+  });
+  it("requires individual consent before handing off to a matching draft and revokes the actual version", async () => {
+    const { view, requests, match } = await personal([privateItem]);
+    await view.click("允许匹配");
+    expect(requests).toHaveBeenCalledTimes(1);
+    const enabled = { ...privateItem, scope: "matching", version: 5 } as const;
+    requests.mockResolvedValue({ items: [enabled], revision: "rev-4" });
+    await view.click("确认允许匹配");
+    expect(requests).toHaveBeenLastCalledWith(expect.objectContaining({
+      kind: "replace", id: privateItem.id, version: 4, item: expect.objectContaining({ scope: "matching" }),
+    }));
+    expect(match).not.toHaveBeenCalled();
+    await view.click("去匹配");
+    expect(match).toHaveBeenCalledExactlyOnceWith(enabled);
+    await view.click("撤回授权");
+    expect(requests).toHaveBeenCalledTimes(2);
+    await view.click("确认撤回");
+    expect(requests).toHaveBeenLastCalledWith(expect.objectContaining({
+      kind: "replace", confirmed: true, id: privateItem.id, version: 5, item: expect.objectContaining({ scope: "private" }),
+    }));
+  });
+  it("binds the selected memory version to an explicit preview only and clears it for a different draft", async () => {
+    const requests = vi.spyOn(platformApi, "botrank").mockResolvedValue({
+      cards: [], intents: [{ summary: "原有需求", intentId: "old", alias: "枫叶", domain: "sport", role: "buddy",
+        expiresAt: privateItem.expiresAt, autonomy: "none", disclosed: [] }],
+    });
+    const view = await mount(createElement(BotRankWorkspace, {
+      circleId: undefined, scopeName: undefined, onBack: noop, backLabel: "返回",
+      memory: { ...privateItem, scope: "matching" },
+    }));
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    expect(view.find("textarea", "匹配需求").value).toBe(privateItem.text);
+    await view.emit("submit", view.find("form"));
+    expect(requests).toHaveBeenLastCalledWith({
+      kind: "preview", text: privateItem.text, personalRef: { id: privateItem.id, version: 4 },
+    });
+    await view.click("取消");
+    await view.click("新需求");
+    expect(view.find("textarea", "匹配需求").value).toBe("");
+    expect(view.nodes().some(n => n.attributes["data-testid"] === "personal-origin")).toBe(false);
+  });
   async function openApp(offline = false, regionAvailable: boolean | (() => Promise<Response>) = true) {
     vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
       // The non-regional gateway resolves admission separately from workspace reads.

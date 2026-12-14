@@ -232,3 +232,18 @@ self.addEventListener("fetch", (event) => {
     );
   }
 });
+
+// Web Push is only a wake-up. Ignore incoming data and never display account,
+// circle, counterpart or agreement content on a shared device's lock screen.
+self.addEventListener("push", (event) => {
+  event.waitUntil(self.registration.showNotification("BotCamp", {
+    body: "有合作事项待你处理，登录后查看。",
+    tag: "botcamp-project",
+  }));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  if (event.notification.tag !== "botcamp-project") return;
+  event.notification.close();
+  event.waitUntil(self.clients.openWindow(new URL("/#bc-notifications", self.location.origin).href));
+});

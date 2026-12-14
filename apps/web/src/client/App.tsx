@@ -43,6 +43,7 @@ import {
   type HomeStartTaskParams,
 } from "./components/NewTaskHomeStage.js";
 import { CreateCircleModal, PlazaStage, type PlazaComposerDraft } from "./components/PlazaStage.js";
+import { readMobileEntry } from "./mobile-entry.js";
 import { OpportunityHome } from "./components/OpportunityHome.js";
 import { CircleHub } from "./components/CircleHub.js";
 import { notifyRegionChange } from "./components/region-sync.js";
@@ -377,6 +378,8 @@ export function App() {
   const [coachBarState, setCoachBarState] =
     useState<OnboardingCoachState>(INACTIVE_COACH_STATE);
   const [opportunitiesOpen, showOpportunities] = useState(true);
+  const [incomingShare, setIncomingShare] = useState<{id:number;text:string;owner:string}|null>(null);
+  const shareId = useRef(0);
   const [opportunityCircleId, setOpportunityCircleId] = useState<string | null>(null);
   const [sourceOpportunityId, setSourceOpportunityId] = useState<string | null>(null);
   const [circleHub, setCircleHub] = useState<{ id: string | null; create: boolean } | null>(null);
@@ -714,6 +717,7 @@ export function App() {
     meRef.current = null;
     setMe(null);
     setSwitchableHumans([]);
+    setIncomingShare(null);
     setHomeTaskDraft(null);
     homeAttempts.current = new WeakMap();
     setSendingHomeTask(null);
@@ -4496,6 +4500,44 @@ export function App() {
     setSection("plaza");
   };
 
+  // Consume each handoff once, including one that needs a first login. Clear
+  // the fragment immediately and discard an unclaimed draft after five minutes.
+  const pendingMobile = useRef<ReturnType<typeof readMobileEntry>>(null);
+  useEffect(() => {
+    let timer: number | undefined;
+    const receive = () => {
+      const entry = readMobileEntry();
+      if (entry) pendingMobile.current = entry;
+      if (!pendingMobile.current) return;
+      window.clearTimeout(timer);
+      if (pendingMobile.current.kind === "invalid") {
+        pendingMobile.current = null;
+        showToast("未收到有效的分享文本，请从来源应用重新分享，最多 4000 字。");
+        return;
+      }
+      if (!me || !sessionToken || isBootingAuth) {
+        timer = window.setTimeout(() => { pendingMobile.current = null; }, 300_000);
+        return;
+      }
+      const current = pendingMobile.current;
+      pendingMobile.current = null;
+      setCollaborationId(null);
+      setOpportunityCircleId(null);
+      setSourceOpportunityId(null);
+      setOpportunitiesOpen(true);
+      setSection("plaza");
+      if (current.kind === "share") {
+        setIncomingShare({id:++shareId.current,text:current.text,owner:me.actor_id});
+      }
+    };
+    receive();
+    window.addEventListener("hashchange",receive);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("hashchange", receive);
+    };
+  },[sessionToken,me?.actor_id,isBootingAuth,setOpportunitiesOpen,showToast]);
+
   const handleCreateCircle = async (req: CreateCircleRequest): Promise<void> => {
     const generation = sessionGenerationRef.current;
     const res = await platformApi.createCircle(req);
@@ -6564,6 +6606,8 @@ export function App() {
         />
       ) : showingOpportunities ? (
         <OpportunityHome
+          incomingShare={me && incomingShare?.owner===me.actor_id ? incomingShare : null}
+          onShareConsumed={() => setIncomingShare(null)}
           initialProjectId={collaborationId}
           initialOpportunityId={sourceOpportunityId}
           {...(!switchableHumans.length && { onOpenAccountSwitch: () => setModal({ kind: "register" }) })}

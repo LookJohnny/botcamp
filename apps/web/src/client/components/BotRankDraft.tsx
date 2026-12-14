@@ -3,7 +3,7 @@ import { ArrowRight, CheckCircle2, FileText, LockKeyhole, Plus, Sparkles, X } fr
 import {
   previewCapabilities, type BotRankConstraint, type BotRankDomain, type BotRankFacts, type BotRankIntent,
   type BotRankPreference, type BotRankRole, type BotRankValue, type CapabilityProfile, type RankAction,
-  type RankListing, type RankView, type V55Home, type V55Project, type CirclePolicy, type BotRankWindow,
+  type RankListing, type RankView, type V55Home, type V55Project, type CirclePolicy, type BotRankWindow, type PersonalMemory,
 } from "@botcamp/contracts";
 
 export const domains: Record<BotRankDomain, string> = {
@@ -86,17 +86,17 @@ export function Experience({ profile }: { profile: CapabilityProfile }) {
   </div>;
 }
 
-function ExperienceEditor({ selected, update, approved, approve, projects, run }: {
+function ExperienceEditor({ initialNotes, selected, update, approved, approve, projects, run }: {
   run: (action: RankAction) => Promise<RankView | undefined>;
-  projects: V55Project[];
+  initialNotes: string; projects: V55Project[];
   selected: CapabilityProfile | undefined; update: (profile: CapabilityProfile | undefined) => void;
   approved: boolean; approve: (enabled: boolean) => void;
 }) {
-  const [notes, setNotes] = useState("");
-  const [found, setFound] = useState<CapabilityProfile[]>();
+  const [notes, setNotes] = useState(initialNotes);
+  const [found, setFound] = useState(() => initialNotes ? previewCapabilities(initialNotes) : undefined);
   const [credentials, setCredentials] = useState<CapabilityProfile[]>();
   const change = (patch: Partial<CapabilityProfile>) => { if (selected) update({ ...selected, ...patch }); };
-  return <details>
+  return <details open={!!initialNotes}>
     <summary><FileText /> 附上工作经历{approved && " · 已选择"}</summary>
     <div className="br-stack">
       <button type="button" onClick={() => {
@@ -290,10 +290,10 @@ function DraftPreview({ intent, draftId, scopeName, previous, profile, back, sen
   </form>;
 }
 
-export function RankDraft({ initialText, scopeName, previous, data, run, close, busy, home, policy, circleId, founder }: {
+export function RankDraft({ initialText, memory, scopeName, previous, data, run, close, busy, home, policy, circleId, founder }: {
   founder: boolean;
   home: V55Home | undefined; policy: CirclePolicy | undefined; circleId: string | undefined;
-  initialText: string; scopeName: string; previous: RankListing | undefined; data: RankView;
+  memory: PersonalMemory | undefined; initialText: string; scopeName: string; previous: RankListing | undefined; data: RankView;
   run: (action: RankAction) => Promise<RankView | undefined>; close: () => void; busy: boolean;
 }) {
   const [text, setText] = useState(initialText);
@@ -302,7 +302,8 @@ export function RankDraft({ initialText, scopeName, previous, data, run, close, 
   const [extra, setExtra] = useState<Extra[]>([]);
   const [agentId, setAgentId] = useState("");
   const [represent, setRepresent] = useState(false);
-  const canRepresent = founder && !!circleId && !agentId && (!role || role === "supply") && domain !== "agent";
+  const personal = !!memory || previous?.personalBound;
+  const canRepresent = !personal && founder && !!circleId && !agentId && (!role || role === "supply") && domain !== "agent";
   const organization = canRepresent && represent;
   const [form, setForm] = useState<Record<string, string>>({});
   const projects = home?.projects.filter(p => p.phase === "delivered" && p.circleId === circleId) ?? [];
@@ -321,6 +322,7 @@ export function RankDraft({ initialText, scopeName, previous, data, run, close, 
       const fields = Object.entries(form).filter(([, v]) => v.trim());
       const result = await run({
         kind: "preview", text: text.trim(), ...(previous && { previousId: previous.intentId }),
+        ...(memory && { personalRef: { id: memory.id, version: memory.version } }),
         ...(domain && { domain }), ...(role && { role }), ...(agentId && { agentId }),
         ...(organization && { organization: true, role: "supply" }),
         ...parseExtras([...extra, ...fields.map(([field, value]) => ({ field, value, use: "fact", op: "eq", weight: 1 } as const))]),
@@ -333,6 +335,11 @@ export function RankDraft({ initialText, scopeName, previous, data, run, close, 
     } catch (err) { setError(err instanceof Error ? err.message : "请检查输入。"); }
   }
   return <article className="v55-panel v55-hero br-draft">
+    {personal && <div className="v55-quote" data-testid="personal-origin">
+      <b>来自 AI 档案{memory && <> · {memory.source} · {memory.basis === "inferred" ? "助手推断，请核对" : "本人整理，未经平台核验"}</>}</b>
+      <p>补充条件后仍与档案关联。{memory ? "匹配最晚到 " + new Date(memory.expiresAt).toLocaleString("zh-CN") + "。" : "匹配期限受档案有效期限制。"}
+        编辑、删除或撤回来源授权会停止相关匹配，已签约的履约记录保留。</p>
+    </div>}
     <form hidden={!!preview} className="v55-form" onSubmit={e => { e.preventDefault(); void prepare(); }}>
       <fieldset className="br-stack" disabled={busy}>
         <div className="v55-between">
@@ -369,7 +376,7 @@ export function RankDraft({ initialText, scopeName, previous, data, run, close, 
             </select></label>
           </div>
         </details>}
-        {!organization && !!home?.bots.length && <details>
+        {!personal && !organization && !!home?.bots.length && <details>
           <summary>代表我的助手匹配</summary>
           <label>参与匹配的身份<select value={agentId} onChange={e => setAgentId(e.target.value)}>
             <option value="">本人</option>
@@ -387,7 +394,7 @@ export function RankDraft({ initialText, scopeName, previous, data, run, close, 
           </div>
           <small>已从原话中识别的值可留空。圈规要求的字段必须齐全。</small>
         </details>}
-        {!organization && <ExperienceEditor projects={projects} run={run} selected={selected} update={v => { setSelected(v); approve(false); }} approved={approved} approve={approve} />}
+        {!organization && <ExperienceEditor initialNotes={memory?.kind === "ability" ? memory.text : ""} projects={projects} run={run} selected={selected} update={v => { setSelected(v); approve(false); }} approved={approved} approve={approve} />}
         <ExtraRules items={extra} set={setExtra} />
         {(data.localModel || data.cloudModel) && <label>整理方式
           <select value={model} onChange={e => setModel(e.target.value as typeof model)}>

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
-import type { CirclePolicy, RankEvent, RankFeedback, RankReference, RankTrace, V55Home } from "@botcamp/contracts";
+import type { CirclePolicy, PersonalMemory, RankEvent, RankFeedback, RankReference, RankTrace, V55Home } from "@botcamp/contracts";
 import { platformApi } from "../api.js";
 
 const Workspace = lazy(() => import("./BotRankWorkspace.js"));
@@ -9,6 +9,7 @@ export interface WorkspaceProps {
   circleId: string | undefined;
   scopeName: string | undefined;
   initialText?: string;
+  memory?: PersonalMemory | undefined;
   policy?: CirclePolicy | undefined;
   founder?: boolean;
   home?: V55Home | undefined;

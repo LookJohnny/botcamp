@@ -36,3 +36,20 @@
   .v55-home .v55-toolbar > .v55-row { gap: 3px; }
   .v55-home .v55-toolbar .v55-circles-link { padding-inline: 8px; }
 }
+
+/* Four shortcuts share a single row on phones. At narrower widths keep
+   labels and icons together on two even rows, even if the goal count grows. */
+@container opportunities (max-width: 455px) {
+  .v55-home .v55-quick-actions {
+    display: grid;
+    grid-template-columns: 1fr .9fr 1fr 1.22fr;
+    width: 100%;
+    gap: 5px;
+  }
+  .v55-home .v55-quick-actions button { padding-inline: 4px; min-height: 40px; }
+  .v55-home .v55-quick-actions svg { display: none; }
+}
+@container opportunities (max-width: 350px) {
+  .v55-home .v55-quick-actions { grid-template-columns: 1fr 1fr; }
+  .v55-home .v55-quick-actions svg { display: inline; }
+}

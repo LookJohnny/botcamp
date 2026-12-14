@@ -1,0 +1,55 @@
+.pa-home .v55-content { max-width: 780px; }
+.pa-home .v55-hero h2 { margin-top: 0; }
+.pa-home .v55-hero details { margin: 0; }
+.pa-home .v55-hero :is(select, textarea), .pa-home .pa-review :is(select, textarea, input[type=number]) {
+  background: var(--ui-surface);
+}
+.pa-home .pa-prompt, .pa-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+.pa-home .pa-prompt button { align-self: stretch; margin-top: calc(1.66 * var(--ui-font-control) + 5px); }
+.pa-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(82px, .48fr); }
+.pa-home .pa-review { padding: 0; }
+.pa-home .pa-review fieldset, .pa-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+.pa-home .pa-review fieldset {
+  margin: 0;
+  border: 1px solid var(--ui-line);
+}
+.pa-home .pa-review fieldset:has(:checked) { border-color: var(--ui-accent); }
+.pa-home .pa-review .v55-check { align-items: center; }
+.pa-home .pa-review .v55-pill { margin-left: auto; }
+.pa-review footer {
+  position: sticky;
+  bottom: 0;
+  background: var(--ui-canvas);
+  border-top: 1px solid var(--ui-line);
+  padding: 12px 0 max(12px, env(safe-area-inset-bottom));
+}
+.pa-review footer .v55-row { margin-top: 10px; justify-content: end; }
+.pa-home .v55-form .v55-row .v55-primary { padding-inline: 16px; font-size: var(--ui-font-control); }
+.pa-home .pa-card p { color: var(--ui-ink); }
+.pa-card small + small { margin-top: -10px; }
+.pa-settings { margin-block: 20px; }
+.pa-settings a { color: var(--ui-accent); font-size: var(--ui-font-control); }
+@container opportunities (max-width: 520px) {
+  .pa-home .v55-toolbar > .v55-row { width: auto; max-width: 60%; flex-wrap: nowrap; }
+  .pa-home .v55-toolbar small { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+  .pa-home .pa-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pa-home .pa-fields label:last-child { grid-column: 1 / -1; }
+  .pa-home :is(textarea, select, input[type=number]) { font-size: 16px; }
+  .pa-home .v55-row, .pa-home .pa-prompt { gap: 7px; }
+  .pa-home button { min-height: 42px; }
+}
+.pa-dates { display: flex; flex-wrap: wrap; gap: 0 12px; }
+@container opportunities (max-width: 360px) {
+  .pa-card .v55-primary svg { display: none; }
+  .pa-home .pa-card button { padding-inline: 5px; }
+}

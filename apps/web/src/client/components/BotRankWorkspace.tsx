@@ -97,14 +97,15 @@ function StartNegotiation({ card, busy, error, close, start }: {
 
 const permissionExpired = (err: unknown) => err instanceof ApiHttpError && [401, 403, 404].includes(err.status);
 
-export default function BotRankWorkspace({ circleId, scopeName, initialText, onBack, backLabel, home, policy, founder }: WorkspaceProps) {
+export default function BotRankWorkspace({ circleId, scopeName, initialText, memory, onBack, backLabel, home, policy, founder }: WorkspaceProps) {
   const [data, setData] = useState<RankView>();
   const [rules, setRules] = useState(policy);
   const [circleOwner, setCircleOwner] = useState(false);
   const settings = (policy ?? rules)?.botRank;
   const revokeOnly = !!circleId && ((!policy && !rules) || settings?.allowExchange === false);
   const [dialog, setDialog] = useState<WindowState>();
-  const [editing, setEditing] = useState<RankListing | "new" | undefined>(initialText?.trim() ? "new" : undefined);
+  const [editing, setEditing] = useState<RankListing | "new" | undefined>(memory || initialText?.trim() ? "new" : undefined);
+  const [seed, setSeed] = useState(memory);
   const [weights, setWeights] = useState<BotRankWeights>();
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -129,7 +130,10 @@ export default function BotRankWorkspace({ circleId, scopeName, initialText, onB
       if (request !== sequence.current) return;
       if (list || action.kind === "publish" || action.kind === "withdraw") {
         setData(next);
-        if (!list || action.intentId) setEditing(undefined);
+        if (!list || action.intentId) {
+          setEditing(undefined);
+          setSeed(undefined);
+        }
         if (!list) {
           setWeights(undefined);
           setDialog(undefined);
@@ -144,6 +148,7 @@ export default function BotRankWorkspace({ circleId, scopeName, initialText, onB
         setDialog(undefined);
         setData(undefined);
         setEditing(undefined);
+        setSeed(undefined);
       }
       setError(err instanceof Error ? err.message : "连接失败，请刷新后核对最新状态。");
     } finally {
@@ -178,6 +183,7 @@ export default function BotRankWorkspace({ circleId, scopeName, initialText, onB
   };
   const edit = (item: RankListing | "new") => {
     close();
+    setSeed(undefined);
     setEditing(item);
     setMessage("");
     top();
@@ -215,10 +221,10 @@ export default function BotRankWorkspace({ circleId, scopeName, initialText, onB
         {!data && <div className="v55-empty">{error
           ? <button onClick={() => refresh()} disabled={busy}>重试</button> : "正在读取匹配信息…"}</div>}
         {data && drafting && <RankDraft key={editing && editing !== "new" ? editing.intentId : "new"}
-          initialText={editing && editing !== "new" ? "" : initialText ?? ""} scopeName={scope}
+          initialText={editing && editing !== "new" ? "" : seed?.text ?? initialText ?? ""} memory={seed} scopeName={scope}
           previous={editing && editing !== "new" ? editing : undefined} data={data} run={run}
           home={home} policy={policy ?? rules} circleId={circleId} founder={!!circleId && (founder ?? circleOwner)}
-          busy={busy} close={() => { setEditing(undefined); setError(""); }} />}
+          busy={busy} close={() => { setSeed(undefined); setEditing(undefined); setError(""); }} />}
         {data && !drafting && <>
           <section className="v55-panel v55-hero br-stack" data-testid="rank-active">
             <label>我的需求<select value={data.intentId ?? ""} aria-label="切换匹配需求" disabled={busy}
@@ -230,6 +236,7 @@ export default function BotRankWorkspace({ circleId, scopeName, initialText, onB
             {current && <>
               <small>{current.alias} · 有效至 {when(new Date(current.expiresAt).toISOString())}</small>
               {current.organizationName && <Organization name={current.organizationName} />}
+              {current.personalBound && <small>关联 AI 档案 · 档案失效或撤回后将停止匹配。</small>}
               <div className="v55-row">
                 <button disabled={busy} onClick={() => edit(current)}>补充或修改</button>
                 <button disabled={busy} className="v55-link" onClick={() => show({ kind: "withdraw", item: current })}>撤回分享</button>

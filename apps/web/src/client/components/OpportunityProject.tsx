@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, AtSign, Check, Download, Heart, LockKeyhole, Send } from "lucide-react";
-import type { V55Action, V55Artifact, V55Home, V55Project, V55Provider } from "@botcamp/contracts";
+import { projectCautions } from "@botcamp/contracts";
+import type { V55ManagedBudget, V55ManualStep, V55Action, V55Artifact, V55Home, V55Project, V55Provider } from "@botcamp/contracts";
 import { ConfirmSheet, Sheet, phases, requestMarkdownDownload, when, type Act } from "./OpportunityKit.js";
 
 const providers: Record<V55Provider, string> = {
@@ -21,11 +22,12 @@ export function delivered(p: V55Project): boolean {
 }
 
 export function needsMe(p: V55Project): boolean {
-  return (p.phase === "invited" && p.side === "guest") || (p.phase === "proposal" && !p.myGrant)
+  return !!p.manualStep || (p.phase === "invited" && p.side === "guest") || (p.phase === "proposal" && !p.myGrant)
     || (p.phase === "review" && !!p.artifact && !p.artifact.mineAccepted);
 }
 
 export function requestLabel(p: V55Project) {
+  if (p.manualStep) return "待我回传";
   if (p.phase === "invited") return p.side === "guest" ? "待回应" : "已发出";
   if (p.phase === "proposal") return p.myGrant ? "等对方授权" : "待我授权";
   if (p.phase === "review") return p.artifact?.mineAccepted ? "等对方验收" : "待我验收";
@@ -49,6 +51,7 @@ function Artifact({ item, previous, project, busy, action }: {
   return <article className="v55-panel v55-artifact">
     <div className="v55-between"><h2>共同成果 · v{item.version}</h2><small>{when(item.createdAt)}</small></div>
     <div className="v55-report">{item.text}</div>
+    {item.cautions?.map(note => <p role="alert" className="v55-alert" key={note}>{note}</p>)}
     {project.phase === "review" && hasFullWidthTable(item.text) &&
       <p className="v55-hint">表格中的全角竖线「｜」可能影响 Markdown 显示。需要调整时，可退回修改并要求使用半角竖线「|」。</p>}
     {item.review && <div className="v55-soft"><b>复核意见</b><p className="v55-pre">{item.review}</p></div>}
@@ -58,9 +61,9 @@ function Artifact({ item, previous, project, busy, action }: {
         <div><b>当前版</b><p className="v55-pre">{item.text}</p></div>
       </div>
     </details>}
-    <details><summary>双方贡献与设备回执</summary>
+    <details><summary>双方贡献与执行回执</summary>
       {item.contributions.map((c) => <section key={c.from} className="v55-soft">
-        <b>{c.from}</b><p className="v55-pre">{c.text}</p>
+        <b>{c.from} · {c.method === "manual" ? "本人回传" : c.method === "managed" ? "站点模型" : "已配对设备"}</b><p className="v55-pre">{c.text}</p>
         <small>执行回执 {c.receipt}<br />内容校验值 {c.hash}</small>
       </section>)}
       <small>合并版本校验值 {item.hash}</small>
@@ -80,6 +83,42 @@ function Artifact({ item, previous, project, busy, action }: {
   </article>;
 }
 
+function ManualStep({ step, project, busy, act }: {
+  step: V55ManualStep; project: V55Project; busy: boolean; act: Act;
+}) {
+  const [text, setText] = useState("");
+  const [note, setNote] = useState("");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(step.prompt);
+      setNote("已复制提示词，请先检查要交给外部助手的内容。");
+    } catch {
+      setNote("请长按提示词，选择全部文字后复制。");
+    }
+  };
+  const submit = async () => {
+    if (busy || !text.trim() || text.length > step.maxChars) return;
+    await act({ kind: "submit-step", projectId: project.id, round: project.round, stepId: step.id, text, confirmed: true });
+  };
+  const label = { plan: "拟定分工", draftA: "起草我方内容", draftB: "起草我方内容",
+    merge: "合并双方草稿", review: "复核合并稿" }[step.step];
+  return <div className="v55-form">
+    <h3>轮到你{label}</h3>
+    <small>可直接写正文，或检查下方资料后把提示词复制给自己的 AI。对方内容仅作参考，请关闭外部工具，避免带入私人记录。</small>
+    <label>本步提示词<textarea aria-label="本步提示词" readOnly rows={4} value={step.prompt} /></label>
+    <div className="v55-row">
+      <button type="button" onClick={() => void copy()}>复制本步提示词</button>
+      <small role="status">{note}</small>
+    </div>
+    <label>本步正文<textarea aria-label="本步正文" placeholder="粘贴助手整理的结果，或直接在这里写。" spellCheck={false}
+      rows={5} value={text} disabled={busy} onChange={event => setText(event.target.value)} /></label>
+    {text.length <= step.maxChars && projectCautions(project.goal, text).map(warning => <p className="v55-alert" key={warning}>{warning}</p>)}
+    <small>提交后正文将用于本轮合作，与对方及本轮助手共享。请先移除机密信息。{text.length} / {step.maxChars} 字</small>
+    <button className="v55-primary" type="button" disabled={busy || !text.trim() || text.length > step.maxChars}
+      onClick={() => void submit()}>确认提交本步</button>
+  </div>;
+}
+
 type Decision = "grant" | "stop" | "approve" | "revise" | "decline" | "withdraw" | "accept";
 
 export function ProjectRoom({ project: p, data, busy, error, act, onNote, back, onOpenSetup, onSource }: {
@@ -96,11 +135,17 @@ export function ProjectRoom({ project: p, data, busy, error, act, onNote, back, 
   const [device, setDevice] = useState("");
   const [bot, setBot] = useState("");
   const [provider, setProvider] = useState<V55Provider | "">("");
+  const paired = data.bots.length > 0 && data.devices.length > 0;
+  const [mode, setMode] = useState<"paired" | "manual" | "managed">("manual");
+  const [budget, setBudget] = useState<V55ManagedBudget>();
   const [agree, setAgree] = useState(false);
   const [dialog, setDialog] = useState<{ kind: Decision; phase: string; round: number; hash?: string } | null>(null);
   const choose = (kind: Decision) => {
     setAgree(false);
-    if (kind === "grant") { setProvider(""); setBot(""); setDevice(""); }
+    if (kind === "grant") {
+      setProvider(""); setBot(""); setDevice(""); setMode(paired ? "paired" : "manual");
+      setBudget(data.managedBudget?.[p.side]);
+    }
     setDialog({ kind, phase: p.phase, round: p.round, ...(p.artifact ? { hash: p.artifact.hash } : {}) });
   };
   const previousDraft = p.previous[0];
@@ -116,14 +161,22 @@ export function ProjectRoom({ project: p, data, busy, error, act, onNote, back, 
   const selectedDevice = data.devices.find((d) => d.device_id === p.myGrant?.deviceId);
   const isActive = ["planning", "writing", "merging", "reviewing"].includes(p.phase);
   const current = p.phase === "chat" ? 0 : p.phase === "proposal" ? 1 : isActive ? 2 : p.phase === "review" ? 3 : 4;
+  const budgetChanged = mode === "managed" && JSON.stringify(budget) !== JSON.stringify(data.managedBudget?.[p.side]);
   const confirm = async () => {
     if (!dialog || dialog.round !== p.round || dialog.phase !== p.phase || dialog.hash !== p.artifact?.hash) return;
     const { kind, round, hash } = dialog;
     const projectId = p.id;
     let action: V55Action;
     if (kind === "grant") {
-      if (!agree || !hasDevice || !hasBot || !provider) return;
-      action = { kind, projectId, round, deviceId: device, botId: bot, provider };
+      if (!agree) return;
+      if (mode === "manual") action = { kind, projectId, round, provider: "manual", confirmed: true };
+      else if (mode === "managed") {
+        if (!budget || budgetChanged) return;
+        action = { kind, projectId, round, provider: "managed", budget, confirmed: true };
+      } else {
+        if (!hasDevice || !hasBot || !provider) return;
+        action = { kind, projectId, round, deviceId: device, botId: bot, provider };
+      }
     } else if (kind === "approve" || kind === "revise") {
       if (!hash) return;
       action = { kind, projectId, round, hash };
@@ -144,7 +197,7 @@ export function ProjectRoom({ project: p, data, busy, error, act, onNote, back, 
     revise: ["退回修改", "当前版本的确认将失效。请重新提出修改目标，双方重新授权后才能继续协作。"],
   } as const;
   const kind = dialog?.kind;
-  const stale = dialog && (dialog.round !== p.round || dialog.phase !== p.phase || dialog.hash !== p.artifact?.hash);
+  const stale = dialog && ((dialog.kind === "grant" && budgetChanged) || dialog.round !== p.round || dialog.phase !== p.phase || dialog.hash !== p.artifact?.hash);
   const send = async () => {
     if (!text.trim()) return;
     following.current = true;
@@ -213,14 +266,15 @@ export function ProjectRoom({ project: p, data, busy, error, act, onNote, back, 
             {p.plan ? <p className="v55-pre">{p.plan}</p> : <p>双方授权后，由两位助手规划分工、分别起草，再合并、复核并交给双方验收。</p>}
             {p.phase === "review" ? <p>助手已完成本轮任务，执行授权已结束。请查看下方成果。</p>
               : <p>{myBot} · {p.myGrant ? "已授权" : "待授权"} {theirBot} · {p.peerGranted ? "已授权" : "待授权"}</p>}
-            {p.myGrant && <small>{selectedBot?.display_name} · {selectedDevice?.device_label} · {
-              { local: "本机纯文本模型", codex: "OpenAI API", claude: "Claude" }[p.myGrant.provider]
+            {p.myGrant && <small>{selectedBot && selectedDevice && <>{selectedBot.display_name} · {selectedDevice.device_label} · </>}{
+              { local: "本机纯文本模型", codex: "OpenAI API", claude: "Claude", manual: "手机手动回传", managed: "站点模型" }[p.myGrant.provider]
             } · 有效至 {when(p.myGrant.expiresAt)}</small>}
           </div>
+          {p.manualStep && <ManualStep key={p.manualStep.id} project={p} step={p.manualStep} act={act} busy={busy} />}
           {p.phase !== "review" && <div className="v55-row v55-actions">
             {p.phase === "proposal" && !p.myGrant && <button className="v55-primary" disabled={busy} onClick={() => choose("grant")}>授权我的助手</button>}
             <button disabled={busy} onClick={() => choose("stop")}>{p.myGrant ? "撤回授权" : "退回提案"}</button>
-            {isActive && <small>等待设备回执，页面会自动更新。</small>}
+            {isActive && !p.manualStep && <small>等待本步完成，页面会自动更新。</small>}
           </div>}
         </>}
       </article>
@@ -236,9 +290,19 @@ export function ProjectRoom({ project: p, data, busy, error, act, onNote, back, 
             <div className="v55-report">{previousDraft.text}</div>
             <p className="v55-pre">{previousDraft.review}</p>
           </details>}
-          <p>只向双方选择的模型提供本次项目目标及协作产物。计划、各自贡献、复核意见和成果正文会分享至本群。禁止读取私聊、私人记忆、调用其他工具或向外发布。</p>
-          <p>有效期 24 小时，每方最多执行 3 次短文本任务，可能消耗你自己的模型额度。</p>
-          {data.bots.length && data.devices.length ? <>
+          <p>本轮有效期 24 小时。双方可将本轮目标、分工、草稿和复核意见交给各自选定的助手。请先核对资料，禁止读取私聊、私人记忆、调用其他工具或对外发布。</p>
+          <fieldset>
+            <legend>我方如何参与</legend>
+            <label className="v55-check"><input type="radio" name="v55-mode" checked={mode === "manual"}
+              onChange={() => { setMode("manual"); setAgree(false); }} />手机手动回传</label>
+            {paired && <label className="v55-check"><input type="radio" name="v55-mode" checked={mode === "paired"}
+              onChange={() => { setMode("paired"); setAgree(false); }} />使用配对设备</label>}
+            {budget && <label className="v55-check"><input type="radio" name="v55-mode" checked={mode === "managed"}
+              onChange={() => { setMode("managed"); setAgree(false); }} />由站点模型自动处理</label>}
+          </fieldset>
+          {mode === "manual" && <small>无需电脑。每一步由你填写或复制给自己的 AI 后回传，外部 AI 可能消耗你的额度。BotCamp 不会读取外部聊天历史。</small>}
+          {mode === "managed" && budget && <small>授权站点上的 {budget.model} 在你离线时处理本轮文本，最多 {budget.maxCalls} 次，每次输入不超过 {budget.maxInputChars} 字，输出不超过 {budget.maxOutputTokens} 个 token。仅使用站点本地模型。</small>}
+          {mode === "paired" && <><small>每方最多执行 3 次短文本任务，可能消耗自己的模型额度。</small>
             <label>我的助手<select value={bot} onChange={(e) => { setBot(e.target.value); setProvider(""); setAgree(false); }}>
               <option value="">选择助手</option>
               {data.bots.map((b) => <option key={b.actor_id} value={b.actor_id}>{b.display_name} · {b.oar_runtime_family}</option>)}
@@ -254,12 +318,10 @@ export function ProjectRoom({ project: p, data, busy, error, act, onNote, back, 
               <option value="">选择已启用纯文本协作的独立配对设备</option>
               {data.devices.map((d) => <option key={d.device_id} value={d.device_id}>{d.device_label}{d.online === false ? " · 离线等待" : ""}</option>)}
             </select></label>
-            <label className="v55-check"><input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />仅授权我方助手在以上范围执行</label>
-            <button className="v55-primary" disabled={!agree || !hasDevice || !hasBot || busy} onClick={() => void confirm()}>确认本轮授权</button>
-          </> : <>
-            <p className="v55-alert">暂无可用助手或独立配对设备。请先配对设备，启用纯文本协作并连接助手。</p>
-            {onOpenSetup && <button onClick={() => { setDialog(null); onOpenSetup(); }}>前往设置</button>}
           </>}
+          {!paired && onOpenSetup && <button className="v55-link" onClick={() => { setDialog(null); onOpenSetup(); }}>去设置中配对设备</button>}
+          <label className="v55-check"><input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />仅授权我方助手在以上范围执行</label>
+          <button className="v55-primary" disabled={!agree || (mode === "paired" && (!hasDevice || !hasBot)) || busy} onClick={() => void confirm()}>确认本轮授权</button>
         </div>
       </Sheet> : kind && <ConfirmSheet title={labels[kind][0]} label={labels[kind][0]} busy={busy} error={error}
         confirm={() => void confirm()} close={() => setDialog(null)}>{labels[kind][1]}</ConfirmSheet>}
