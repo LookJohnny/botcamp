@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 
 const WORKSPACE_PACKAGES = [
@@ -160,7 +161,7 @@ function main(): void {
   fs.mkdirSync(appOut, { recursive: true });
   fs.mkdirSync(runtimeBinOut, { recursive: true });
 
-  // 1. Validate & copy standalone Node 24 runtime binary
+  // Validate & copy standalone Node 24 runtime binary
   assertMacOsSelfContainedNodeBinary(nodeBinaryPath);
   const destNode = path.join(runtimeBinOut, "node");
   if (process.platform === "darwin") {
@@ -170,15 +171,24 @@ function main(): void {
   }
   fs.chmodSync(destNode, 0o755);
 
-  // 2. Copy root legal notices & package manifest
+  const production = stageRuntimeApplication(repoRoot, appOut, "desktop");
+  console.log(JSON.stringify({
+    event: "desktop_runtime_staged",
+    resources_dir: resourcesRoot,
+    ...production,
+  }));
+}
+
+// The portable archive and the desktop bundle share the compiled workspace,
+// owner-specific pnpm links, and storage drivers. Only native pruning differs.
+// Keep this file standalone so a portable archive can also be staged offline.
+export function stageRuntimeApplication(repoRoot: string, appOut: string, variant: "portable" | "desktop") {
+  // Copy root legal notices & package manifest
   for (const rootFile of ["LICENSE", "NOTICE", "package.json"]) {
-    const src = path.join(repoRoot, rootFile);
-    if (fs.existsSync(src)) {
-      fs.copyFileSync(src, path.join(appOut, rootFile));
-    }
+    fs.copyFileSync(path.join(repoRoot, rootFile), path.join(appOut, rootFile));
   }
 
-  // 3. Stage services (`services/api`, `services/worker`)
+  // Stage services (`services/api`, `services/worker`)
   for (const svc of ["api", "worker"] as const) {
     copySanitizedPackageJson(
       path.join(repoRoot, "services", svc, "package.json"),
@@ -197,7 +207,7 @@ function main(): void {
     );
   }
 
-  // 4. Stage apps (`apps/web`, `apps/runner`)
+  // Stage apps (`apps/web`, `apps/runner`)
   copySanitizedPackageJson(
     path.join(repoRoot, "apps", "web", "package.json"),
     path.join(appOut, "apps", "web", "package.json"),
@@ -223,7 +233,7 @@ function main(): void {
     path.join(appOut, "apps", "runner", "dist"),
   );
 
-  // 5. Stage internal `@botcamp/*` workspace packages & link root `node_modules/@botcamp/*`
+  // Stage internal `@botcamp/*` workspace packages & link root `node_modules/@botcamp/*`
   const rootBotcampScope = path.join(appOut, "node_modules", "@botcamp");
   fs.mkdirSync(rootBotcampScope, { recursive: true });
 
@@ -244,23 +254,37 @@ function main(): void {
     fs.symlinkSync(relTarget, linkPath, "dir");
   }
 
-  // 6. Stage production `.pnpm` virtual store closure for `@botiverse/oar`
-  const pnpmSrcRoot = path.join(repoRoot, "node_modules", ".pnpm");
-  const oarSymlink = path.join(
-    repoRoot,
-    "packages",
-    "oar-host",
-    "node_modules",
-    "@botiverse",
-    "oar",
-  );
-  const virtualDirs = collectReachablePnpmVirtualDirs(pnpmSrcRoot, oarSymlink);
+  // Resolve runtime dependencies from each owner, preserving pnpm peer variants.
+  const pnpmSrcRoot = fs.realpathSync(path.join(repoRoot, "node_modules", ".pnpm"));
+  const owners = [
+    "services/api", "services/worker", "apps/runner",
+    ...WORKSPACE_PACKAGES.map(pkg => path.join("packages", pkg)),
+  ];
+  const virtualDirs = new Set<string>();
+  const links: Array<{ owner: string; name: string; target: string }> = [];
+  for (const owner of owners) {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, owner, "package.json"), "utf8"),
+    ) as { dependencies?: Record<string, string> };
+    for (const [name, spec] of Object.entries(manifest.dependencies ?? {})) {
+      if (spec.startsWith("workspace:")) continue;
+      const entry = path.join(repoRoot, owner, "node_modules", name);
+      const target = path.relative(pnpmSrcRoot, fs.realpathSync(entry));
+      if (!target || target.startsWith("..") || path.isAbsolute(target)) {
+        throw new Error(`Production dependency ${owner} → ${name} is outside the pnpm store`);
+      }
+      for (const dir of collectReachablePnpmVirtualDirs(pnpmSrcRoot, entry)) {
+        virtualDirs.add(dir);
+      }
+      links.push({ owner, name, target });
+    }
+  }
   const pnpmDestRoot = path.join(appOut, "node_modules", ".pnpm");
   fs.mkdirSync(pnpmDestRoot, { recursive: true });
 
   // Use APFS clones for the entire dependency tree. The staging copy is pruned
   // and signed independently of the workspace, including its native modules.
-  if (process.platform === "darwin" && virtualDirs.size > 0) {
+  if (variant === "desktop" && process.platform === "darwin" && virtualDirs.size > 0) {
     const sources = Array.from(virtualDirs, (dir) => path.join(pnpmSrcRoot, dir));
     execFileSync("/bin/cp", ["-cR", ...sources, pnpmDestRoot]);
   } else {
@@ -268,36 +292,48 @@ function main(): void {
       copyDirectoryRequired(path.join(pnpmSrcRoot, virtualDir), path.join(pnpmDestRoot, virtualDir));
     }
   }
-  pruneNonTargetPlatformFiles(pnpmDestRoot);
+  if (variant === "desktop") pruneNonTargetPlatformFiles(pnpmDestRoot);
 
-  if (fs.existsSync(oarSymlink)) {
-    const oarReal = fs.realpathSync(oarSymlink);
-    const relFromPnpm = path.relative(pnpmSrcRoot, oarReal);
-    const destOarReal = path.join(pnpmDestRoot, relFromPnpm);
-    const destBotiverseScope = path.join(
-      appOut,
-      "packages",
-      "oar-host",
-      "node_modules",
-      "@botiverse",
-    );
-    fs.mkdirSync(destBotiverseScope, { recursive: true });
-    const relOarLink = path.relative(destBotiverseScope, destOarReal);
-    fs.symlinkSync(
-      relOarLink,
-      path.join(destBotiverseScope, "oar"),
-      "dir",
-    );
+  for (const { owner, name, target } of links) {
+    const link = path.join(appOut, owner, "node_modules", name);
+    const dest = path.join(pnpmDestRoot, target);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(path.relative(path.dirname(link), dest), link, "dir");
   }
 
-  console.log(
-    JSON.stringify({
-      event: "desktop_runtime_staged",
-      resources_dir: resourcesRoot,
-      workspace_packages: WORKSPACE_PACKAGES.length,
-      pnpm_prod_virtual_dirs: virtualDirs.size,
-    }),
-  );
+  checkLinks(fs.realpathSync(appOut));
+  // A development checkout above the staging dir must not mask missing modules.
+  const apiRequire = createRequire(path.join(appOut, "services/api/package.json"));
+  const bundledStore = fs.realpathSync(pnpmDestRoot) + path.sep;
+  for (const [name, symbol] of [["pg", "Pool"], ["@redis/client", "createClient"]] as const) {
+    if (!fs.realpathSync(apiRequire.resolve(name)).startsWith(bundledStore) ||
+        typeof apiRequire(name)[symbol] !== "function") {
+      throw new Error(`Expected the bundled ${name} runtime`);
+    }
+  }
+
+  for (const module of ["pg-worker", "pg-vector", "redis-bus", "object-admin"]) {
+    if (!fs.statSync(path.join(appOut, "services", "api", "dist", "storage", module + ".js")).size) {
+      throw new Error(`Missing bundled storage module ${module}`);
+    }
+  }
+  return { workspace_packages: WORKSPACE_PACKAGES.length, pnpm_prod_virtual_dirs: virtualDirs.size };
 }
 
-main();
+function checkLinks(root: string, dir = root): void {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      // realpath also rejects broken links before we sign or archive the tree.
+      if (path.isAbsolute(fs.readlinkSync(full)) || !fs.realpathSync(full).startsWith(root + path.sep)) {
+        throw new Error(`Non-portable runtime link: ${path.relative(root, full)}`);
+      }
+    } else if (entry.isDirectory()) {
+      checkLinks(root, full);
+    }
+  }
+}
+
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename) {
+  main();
+}

@@ -1,5 +1,6 @@
 """Local-only prelaunch: Linux bash, stock archives, synthetic fixture, no Runner."""
 import argparse
+import posixpath
 import os,shutil,subprocess,tempfile,json,time,hashlib,uuid,base64,http.client,re,select
 from pathlib import Path
 from datetime import datetime,timezone
@@ -175,6 +176,24 @@ console.log(JSON.stringify([human.session_token,peer.session_token]));
             assert tar.extractfile(lookup['VERSION']).read().strip()==version.encode()
             assert tar.extractfile(lookup['deploy/README.md']).read().find(b'--verify-backup-dir')>0
             log('PASS metadata and version, AppleDouble 0, 4 Compose stacks, Dockerfile for precompiled bundle, installer and deployment docs match source, documentation URLs pinned to source',len(members),'members')
+            # Check links in the actual archive, where a source checkout can no
+            # longer supply missing local targets. Do not fetch external URLs.
+            names={m.name[len(base):] for m in members if m.name.startswith(base)}
+            local=pinned=0
+            prefix=f'https://github.com/LookJohnny/botcamp/blob/{commit}/'
+            for name,member in lookup.items():
+                if not name.endswith('.md') or not (name.startswith(('docs/', 'deploy/')) or '/' not in name):
+                    continue
+                for link in re.findall(r'\]\(([^\s)]+)\)',tar.extractfile(member).read().decode()):
+                    target=re.split(r'[?#]',link,1)[0]
+                    if target.startswith(prefix):
+                        path=target[len(prefix):]
+                        assert (repo/path).resolve().is_relative_to(repo) and (repo/path).exists(), (name,link)
+                        pinned+=1
+                    elif target and not re.match(r'[a-zA-Z][\w+.-]*:',target):
+                        assert posixpath.normpath(posixpath.join(posixpath.dirname(name),target)) in names, (name,link)
+                        local+=1
+            log('PASS archive documentation',local,'local targets and',pinned,'source references verified offline')
     assert installer.read_bytes()==(repo/'scripts/install-cloud-or-cli.sh').read_bytes()
     verify_archive()
     if args.fresh:

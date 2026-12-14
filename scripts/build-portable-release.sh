@@ -44,77 +44,18 @@ mkdir -p "$BUNDLE_DIR/bin" "$OUT_DIR"
 export BOTCAMP_SOURCE_COMMIT="${BOTCAMP_SOURCE_COMMIT:-$(git rev-parse HEAD)}"
 REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" node --input-type=module - <<'NODE_STAGE'
 import fs from "node:fs";
-import { createRequire } from "node:module";
+import { stageRuntimeApplication } from "./scripts/stage-desktop-runtime.ts";
+import { portableDocumentation } from "./scripts/release-policy.ts";
 import path from "node:path";
 
 const repoRoot = fs.realpathSync(path.resolve(process.env.REPO_ROOT_ENV));
 const bundleDir = fs.realpathSync(path.resolve(process.env.BUNDLE_DIR_ENV));
 const version = process.env.VERSION_ENV;
 
-const WORKSPACE_PACKAGES = [
-  "agent-adapter",
-  "content",
-  "contracts",
-  "oar-host",
-  "policy",
-  "provider-clients",
-  "runtime-extensions",
-  "sync",
-  "task-core",
-];
+const production = stageRuntimeApplication(repoRoot, bundleDir, "portable");
 
-function copySanitizedPackageJson(srcPkgPath, destPkgPath) {
-  const raw = JSON.parse(fs.readFileSync(srcPkgPath, "utf8"));
-  if (raw.exports && typeof raw.exports === "object" && raw.exports["."] && typeof raw.exports["."] === "object") {
-    delete raw.exports["."]["@botcamp/source"];
-  }
-  fs.mkdirSync(path.dirname(destPkgPath), { recursive: true });
-  fs.writeFileSync(destPkgPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
-}
-
-function copyDirectoryRequired(srcDir, destDir) {
-  if (!fs.existsSync(srcDir)) {
-    throw new Error(`Missing required build directory: ${srcDir}`);
-  }
-  fs.mkdirSync(path.dirname(destDir), { recursive: true });
-  fs.cpSync(srcDir, destDir, { recursive: true, verbatimSymlinks: true });
-}
-
-function collectReachablePnpmVirtualDirs(pnpmRoot, entrySymlinkPath) {
-  const visited = new Set();
-  function visitRealDir(realPkgDir) {
-    const rel = path.relative(pnpmRoot, realPkgDir);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) return;
-    const virtualDir = rel.split(path.sep)[0];
-    if (!virtualDir || visited.has(virtualDir)) return;
-    visited.add(virtualDir);
-    const nmDir = path.join(pnpmRoot, virtualDir, "node_modules");
-    if (!fs.existsSync(nmDir)) return;
-    for (const entry of fs.readdirSync(nmDir, { withFileTypes: true })) {
-      const full = path.join(nmDir, entry.name);
-      if (entry.name.startsWith("@") && entry.isDirectory()) {
-        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
-          const subFull = path.join(full, sub.name);
-          if (sub.isSymbolicLink()) {
-            visitRealDir(fs.realpathSync(subFull));
-          }
-        }
-      } else if (entry.isSymbolicLink()) {
-        visitRealDir(fs.realpathSync(full));
-      }
-    }
-  }
-  if (fs.existsSync(entrySymlinkPath)) {
-    visitRealDir(fs.realpathSync(entrySymlinkPath));
-  }
-  return visited;
-}
-
-// Root legal/meta files & deploy baseline
-for (const relFile of [
-  "LICENSE",
-  "NOTICE",
-  "package.json",
+// Reference documentation and deployment files.
+const metadata = [
   "README.md",
   "README.zh-CN.md",
   path.join("scripts", "install-cloud-or-cli.sh"),
@@ -134,29 +75,13 @@ for (const relFile of [
   path.join("deploy", "docker-compose.region.yml"),
   path.join("deploy", "REGIONS.md"),
   path.join("deploy", "backup-region.sh"),
-]) {
+];
+for (const relFile of metadata) {
   const dest = path.join(bundleDir, relFile);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(path.join(repoRoot, relFile), dest);
 }
 fs.chmodSync(path.join(bundleDir, "deploy", "postgres", "init-app.sh"), 0o755);
-// Internal builds need immutable documentation URLs even before any tag exists.
-import { portableDocumentation } from "./scripts/release-policy.ts";
-for (const section of ["botrank", "postgres"]) {
-  const directory = path.join(bundleDir, "docs", section);
-  for (const filename of fs.readdirSync(directory)) {
-    const doc = path.join(directory, filename);
-    const text = fs.readFileSync(doc, "utf8")
-      .replaceAll("](../qa/", "](./docs/qa/")
-      .replaceAll("](../../services/api/src/", `](https://github.com/LookJohnny/botcamp/blob/${process.env.BOTCAMP_SOURCE_COMMIT}/services/api/src/`);
-    fs.writeFileSync(doc, portableDocumentation(text, process.env.BOTCAMP_SOURCE_COMMIT));
-  }
-}
-for (const name of ["README.md", "README.zh-CN.md", "deploy/README.md", "deploy/REGIONS.md"]) {
-  const readme = path.join(bundleDir, name);
-  const source = fs.readFileSync(readme, "utf8");
-  fs.writeFileSync(readme, portableDocumentation(source, process.env.BOTCAMP_SOURCE_COMMIT));
-}
 // The source Dockerfile requires the entire workspace. Portable images use
 // the same compiled packages and dependency closure as bin/botcamp.
 fs.copyFileSync(path.join(repoRoot, "deploy", "Dockerfile.portable"), path.join(bundleDir, "Dockerfile"));
@@ -164,143 +89,28 @@ fs.writeFileSync(path.join(bundleDir, ".dockerignore"),
   "*\n!package.json\n!apps/\n!services/\n!packages/\n!node_modules/\n");
 fs.writeFileSync(path.join(bundleDir, "VERSION"), `${version}\n`, "utf8");
 
-// Stage services (api + worker)
-for (const svc of ["api", "worker"]) {
-  copySanitizedPackageJson(
-    path.join(repoRoot, "services", svc, "package.json"),
-    path.join(bundleDir, "services", svc, "package.json"),
-  );
-  copyDirectoryRequired(
-    path.join(repoRoot, "services", svc, "dist"),
-    path.join(bundleDir, "services", svc, "dist"),
-  );
-}
-const migrationsDir = path.join(repoRoot, "services", "api", "migrations");
-if (fs.existsSync(migrationsDir)) {
-  copyDirectoryRequired(migrationsDir, path.join(bundleDir, "services", "api", "migrations"));
+// Internal builds need immutable documentation URLs even before any tag exists.
+for (const file of metadata.filter(name => name.endsWith(".md"))) {
+  const doc = path.join(bundleDir, file);
+  fs.writeFileSync(doc, portableDocumentation(fs.readFileSync(doc, "utf8"), process.env.BOTCAMP_SOURCE_COMMIT, {
+    file: file.split(path.sep).join("/"),
+    bundled: name => fs.existsSync(path.join(bundleDir, name)),
+    inSource: name => fs.existsSync(path.join(repoRoot, name)),
+  }));
 }
 
-// Stage apps (web + runner)
-copySanitizedPackageJson(
-  path.join(repoRoot, "apps", "web", "package.json"),
-  path.join(bundleDir, "apps", "web", "package.json"),
-);
-const webDistClient = path.join(repoRoot, "apps", "web", "dist", "client");
-copyDirectoryRequired(webDistClient, path.join(bundleDir, "apps", "web", "dist", "client"));
 for (const requiredPwaFile of ["index.html", "sw.js", "manifest.webmanifest"]) {
   const stagedPwaPath = path.join(bundleDir, "apps", "web", "dist", "client", requiredPwaFile);
   if (!fs.existsSync(stagedPwaPath) || !fs.statSync(stagedPwaPath).isFile() || fs.statSync(stagedPwaPath).size === 0) {
     throw new Error(`Missing required built PWA asset in staged bundle: apps/web/dist/client/${requiredPwaFile}`);
   }
 }
-const webPublic = path.join(repoRoot, "apps", "web", "public");
-if (fs.existsSync(webPublic)) {
-  copyDirectoryRequired(webPublic, path.join(bundleDir, "apps", "web", "public"));
-}
-
-copySanitizedPackageJson(
-  path.join(repoRoot, "apps", "runner", "package.json"),
-  path.join(bundleDir, "apps", "runner", "package.json"),
-);
-copyDirectoryRequired(
-  path.join(repoRoot, "apps", "runner", "dist"),
-  path.join(bundleDir, "apps", "runner", "dist"),
-);
-
-// Stage workspace packages + relative node_modules/@botcamp/* links
-const rootBotcampScope = path.join(bundleDir, "node_modules", "@botcamp");
-fs.mkdirSync(rootBotcampScope, { recursive: true });
-for (const pkg of WORKSPACE_PACKAGES) {
-  copySanitizedPackageJson(
-    path.join(repoRoot, "packages", pkg, "package.json"),
-    path.join(bundleDir, "packages", pkg, "package.json"),
-  );
-  copyDirectoryRequired(
-    path.join(repoRoot, "packages", pkg, "dist"),
-    path.join(bundleDir, "packages", pkg, "dist"),
-  );
-  const linkPath = path.join(rootBotcampScope, pkg);
-  const relTarget = path.relative(rootBotcampScope, path.join(bundleDir, "packages", pkg));
-  fs.symlinkSync(relTarget, linkPath, "dir");
-}
-
-// Resolve each production dependency from its owner. Keep pnpm's peer-specific
-// virtual paths and reconstruct relative links so the archive remains movable.
-const pnpmSrcRoot = fs.realpathSync(path.join(repoRoot, "node_modules", ".pnpm"));
-const owners = ["services/api", "services/worker", "apps/runner", ...WORKSPACE_PACKAGES.map(pkg => "packages/" + pkg)];
-const virtualDirs = new Set();
-const links = [];
-for (const owner of owners) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, owner, "package.json"), "utf8"));
-  for (const [name, spec] of Object.entries(manifest.dependencies ?? {})) {
-    if (spec.startsWith("workspace:")) continue;
-    const entry = path.join(repoRoot, owner, "node_modules", name);
-    const target = path.relative(pnpmSrcRoot, fs.realpathSync(entry));
-    if (!target || target.startsWith("..") || path.isAbsolute(target)) {
-      throw new Error(`Production dependency ${owner} → ${name} is outside the pnpm store`);
-    }
-    for (const dir of collectReachablePnpmVirtualDirs(pnpmSrcRoot, entry)) virtualDirs.add(dir);
-    links.push({ owner, name, target });
-  }
-}
-const pnpmDestRoot = path.join(bundleDir, "node_modules", ".pnpm");
-fs.mkdirSync(pnpmDestRoot, { recursive: true });
-for (const virtualDir of virtualDirs) {
-  fs.cpSync(path.join(pnpmSrcRoot, virtualDir), path.join(pnpmDestRoot, virtualDir), {
-    recursive: true,
-    verbatimSymlinks: true,
-  });
-}
-for (const { owner, name, target } of links) {
-  const link = path.join(bundleDir, owner, "node_modules", name);
-  fs.mkdirSync(path.dirname(link), { recursive: true });
-  fs.symlinkSync(path.relative(path.dirname(link), path.join(pnpmDestRoot, target)), link, "dir");
-}
-
-// Verify every staged symlink inside the bundle resolves strictly within bundleDir
-function assertAllSymlinksContainedInBundle(dirPath) {
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    const full = path.join(dirPath, entry.name);
-    if (entry.isSymbolicLink()) {
-      let resolvedTarget;
-      try {
-        resolvedTarget = fs.realpathSync(full);
-      } catch (err) {
-        throw new Error(
-          `Broken symlink in staged portable bundle: "${path.relative(bundleDir, full)}" (${err instanceof Error ? err.message : String(err)})`,
-        );
-      }
-      if (resolvedTarget !== bundleDir && !resolvedTarget.startsWith(`${bundleDir}${path.sep}`)) {
-        throw new Error(
-          `Symlink in staged portable bundle escapes bundle root: "${path.relative(bundleDir, full)}" -> "${resolvedTarget}"`,
-        );
-      }
-    } else if (entry.isDirectory()) {
-      assertAllSymlinksContainedInBundle(full);
-    }
-  }
-}
-assertAllSymlinksContainedInBundle(bundleDir);
-const apiRequire = createRequire(path.join(bundleDir, "services", "api", "package.json"));
-for (const [name, symbol] of [["pg", "Pool"], ["@redis/client", "createClient"]]) {
-  if (!fs.realpathSync(apiRequire.resolve(name)).startsWith(bundleDir + path.sep) ||
-      typeof apiRequire(name)[symbol] !== "function") {
-    throw new Error(`Missing bundled ${name} runtime`);
-  }
-}
-for (const module of ["pg-worker", "pg-vector", "redis-bus", "object-admin"]) {
-  if (!fs.statSync(path.join(bundleDir, "services", "api", "dist", "storage", module + ".js")).size) {
-    throw new Error(`Missing bundled storage module ${module}`);
-  }
-}
-
 console.log(
   JSON.stringify({
     event: "portable_bundle_staged",
     version,
     bundle_dir: bundleDir,
-    workspace_packages: WORKSPACE_PACKAGES.length,
-    pnpm_prod_virtual_dirs: virtualDirs.size,
+    ...production,
   }),
 );
 NODE_STAGE

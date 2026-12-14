@@ -1,6 +1,7 @@
 // Node 24, standard library only. The protected job does not install or run candidate code.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const candidate = "1.8.0-preview.2";
@@ -38,11 +39,27 @@ export function macBuildNumber(value: string) {
   return short + (stage === "preview" ? "b" : "fc") + n;
 }
 
-export function portableDocumentation(text: string, commit: string) {
+export function portableDocumentation(text: string, commit: string, source?: {
+  file: string;
+  bundled: (name: string) => boolean;
+  inSource: (name: string) => boolean;
+}) {
   requireMatch(/^[0-9a-f]{40}$/.test(commit), "Full source commit required for portable docs");
   const root = "](https://github.com/LookJohnny/botcamp/blob/" + commit + "/";
-  return text.replaceAll("](./docs/", root + "docs/")
+  const pinned = text.replaceAll("](./docs/", root + "docs/")
     .replace(/\]\((?:\.\/)?(?:deploy\/)?aws\//g, root + "deploy/aws/");
+  if (!source) return pinned;
+
+  // Keep offline guides and migration tools usable after relocation. Test
+  // harnesses and source files omitted from the archive follow its commit.
+  return pinned.replace(/\]\((?![a-z][a-z\d+.-]*:|\/)([^\s)#?]+)([?#][^\s)]*)?\)/gi,
+    (match, target: string, suffix = "") => {
+      const name = posix.join(posix.dirname(source.file), target);
+      requireMatch(name !== ".." && !name.startsWith("../"), `Link outside source tree: ${target}`);
+      if (source.bundled(name)) return match;
+      requireMatch(source.inSource(name), `Broken link in ${source.file}: ${target}`);
+      return root + name + suffix + ")";
+    });
 }
 
 interface Release {

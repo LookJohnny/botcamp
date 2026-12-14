@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -126,6 +126,33 @@ it("reserves historical versions and pins all external documentation to a full c
       expect(source).toContain("/releases/tag/v1.7.3");
     }
   }
+});
+
+it("pins test-only references in PostgreSQL guides and preserves offline tools, guides and anchors", () => {
+  const commit = "a".repeat(40);
+  const guides = ["README", "acceptance", "region-load", "migration"];
+  const render = (file: string, text: string) => portableDocumentation(text, commit, {
+    file,
+    bundled: name => name.endsWith(".md") || name.startsWith("scripts/postgres-migrate"),
+    inSource: existsSync,
+  });
+  const docs = guides.map(name => {
+    const file = `docs/postgres/${name}.md`;
+    return render(file, readFileSync(file, "utf8"));
+  }).join("\n");
+  const root = "https://github.com/LookJohnny/botcamp/blob/" + commit + "/";
+  for (const source of [
+    "scripts/test-postgres-local.sh", "vitest.postgres.config.ts", "deploy/aws/postgres/rehearse.test.mjs",
+    "tests/botrank-offline-http.test.ts", "deploy/aws/isolated-pair.mjs",
+  ]) expect(docs).toContain("](" + root + source + ")");
+  expect(docs).toContain("](../../scripts/postgres-migrate.mjs)");
+  expect(docs).toContain("](../botrank/migration.md)");
+  const file = "docs/postgres/acceptance.md";
+  const anchors = "[guide](migration.md#restore) [section](#test) [site](https://example.org/)";
+  expect(render(file, anchors)).toBe(anchors);
+  expect(render(file, "[test](../../vitest.postgres.config.ts#L1)")).toBe("[test](" + root + "vitest.postgres.config.ts#L1)");
+  expect(() => render(file, "[test](../../absent.ts)")).toThrow(/Broken link/);
+  expect(() => render(file, "[test](../../../outside.md)")).toThrow(/outside source tree/);
 });
 
 it("keeps the public channel independent and rejects unverified or wrongly labelled local candidates", () => {
