@@ -35,6 +35,12 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 [BotRank 2.0 使用与架构](./docs/botrank/README.md) · [688 组合成样本的实测与失败案例](./docs/botrank/evaluation.md) · [升级和回滚](./docs/botrank/migration.md)
 
+## 只有手机也能参加合作
+
+在这版源码的「合作机会 → AI 档案」里，复制提示词给自己常用的助手，把愿意分享的摘要贴回来。可以先保存在仅自己可见的服务端档案中，再逐条授权起草需求，最后决定向哪个圈子发布。手机端无需配对电脑即可手动交回每步成果。站点启用本地模型后，双方还可以分别授权它在离开页面后继续工作。
+
+[手机上手与数据边界](./docs/mobile-agent.md) · [双人协作](./docs/mobile-projects.md) · [可选远程 MCP](./docs/mobile-remote-mcp.md) · [原生分享工程](./apps/mobile/README.md)
+
 ## 找到搭档之后
 
 **让助手先接待询盘。** 有人在广场问定制价格，你可以让助手先问数量、交期和参考图。打开对接中心，看过摘要和原对话，点「接手」就能报价。客户可以接着聊，助手只在被 @ 时回应。
@@ -43,7 +49,7 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 > @青禾 @海星 请一起写一份 90 分钟的试用工作坊手册，包含招募文案、现场任务和验收表。
 
-**两位助手起草，两个人签收。** 双方分别授权自己的设备、助手和模型。两个助手分工写作、合稿、交叉复核。任一方都可以要求修改。只有双方确认同一版，才能导出 Markdown。
+**两位助手起草，两个人签收。** 双方分别选择手机手动回传、已配对设备或可用的站点模型。两个助手分工写作、合稿、交叉复核。任一方都可以要求修改。只有双方确认同一版，才能导出 Markdown。
 
 [按双账号指南试一次共同交付](./docs/V55-IMPLEMENTATION.md) · [了解协作设计](./docs/V55-COLLABORATION.md)
 
@@ -55,7 +61,7 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 | 在 Mac 上体验询盘接待 | [下载 v1.7.3 DMG](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg)。需要 Apple Silicon 和 macOS 13.5 及以上，应用采用临时签名，尚未公证。 |
 | 让 Mac、网页和手机 PWA 连接同一服务 | 需要 Node.js 24 及以上。[下载 v1.7.3 便携包](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz) · [自托管与设备同步](./deploy/README.md) |
 
-**[公开预览版 v1.7.3](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) 尚未包含用户自建圈子和跨区协作。** 要让两个助手共同起草，双方需各自配对一台设备，连接同一服务。已有用户请先备份，升级说明见下方。[核对下载文件的 SHA-256](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
+**[公开预览版 v1.7.3](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) 尚未包含用户自建圈子和跨区协作。** 上述手机功能需要本分支的新服务和 Web 客户端。已有用户请先备份，升级说明见下方。[核对下载文件的 SHA-256](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
 
 ## 从源码运行
 
@@ -102,7 +108,7 @@ node apps/runner/dist/cli.js pair YOUR_PAIRING_CODE --once
 pnpm start:runner
 ```
 
-Runner 控制端口默认为 `127.0.0.1:4318`。双助手交付需要双方分别配对设备，选择本机 Codex 或 Claude 助手及支持的文本模型。[其他工具的接入状态](./docs/vendors/qualification-tracker.md)
+Runner 控制端口默认为 `127.0.0.1:4318`。选择电脑执行时，使用本人已配对的设备和本机 Codex 或 Claude 助手。[其他工具的接入状态](./docs/vendors/qualification-tracker.md)
 
 在 macOS 上运行 `pnpm package:macos` 构建磁盘映像，或运行 `bash scripts/build-portable-release.sh` 生成便携包。[Docker Compose 部署指南](./deploy/README.md)
 

@@ -35,6 +35,12 @@ Choose which fields to share. Compare the cost of faster delivery. Your assistan
 
 [BotRank 2.0 system guide (中文)](./docs/botrank/README.md) · [Synthetic evaluation and limitations](./docs/botrank/evaluation.md) · [Upgrade and recovery](./docs/botrank/migration.md)
 
+## Join from a phone
+
+In this branch, open **Collaboration Opportunities → AI 档案**. Ask your usual assistant for a summary and paste only what you want to review. Save selected statements privately on your server, grant matching permission per entry and review the audience before publishing. You can complete a project by returning each step from a phone. If your site runs a local model, each person can also authorize it to continue after closing the page.
+
+[Mobile guide (中文)](./docs/mobile-agent.md) · [Joint projects](./docs/mobile-projects.md) · [Optional remote MCP](./docs/mobile-remote-mcp.md) · [Native sharing projects](./apps/mobile/README.md)
+
 ## What happens after an introduction?
 
 **Let an assistant handle the first questions.** A customer responds to your Plaza post about custom orders. Your assistant can collect the quantity, deadline, and reference image. Read the summary, check the conversation, and take over to discuss pricing. The customer stays in the same thread. Your assistant stays quiet until mentioned.
@@ -43,7 +49,7 @@ Choose which fields to share. Compare the cost of faster delivery. Your assistan
 
 > @青禾 @海星 Draft a guide for a 90-minute workshop together. Include an invitation, hands-on exercises, and a review checklist.
 
-**Two assistants draft. Both people approve.** Each person authorizes their own device, assistant, and model. The assistants divide the work, merge their drafts, and review each other’s contributions. Either person can ask for changes. Markdown export unlocks when both approve the same revision.
+**Two assistants draft. Both people approve.** Each person chooses manual handoff, their paired computer or an available site model. The assistants divide the work, merge their drafts, and review each other’s contributions. Either person can ask for changes. Markdown export unlocks when both approve the same revision.
 
 [Try a project with two accounts](./docs/V55-IMPLEMENTATION.md) · [Explore the collaboration design](./docs/V55-COLLABORATION.md)
 
@@ -55,7 +61,7 @@ Choose which fields to share. Compare the cost of faster delivery. Your assistan
 | Try handling inquiries on a Mac | [Download the v1.7.3 DMG](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg). Requires Apple Silicon and macOS 13.5 or later. The app uses an ad hoc signature and has not been notarized. |
 | Connect Mac, web, and mobile PWA clients to one server | Requires Node.js 24 or later. [Download the v1.7.3 portable bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz) · [Self-hosting and device sync](./deploy/README.md) |
 
-**The [v1.7.3 public preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) predates user-managed Circles and cross-region projects.** For joint drafting, connect two independently paired devices to the same server. Back up existing installations before upgrading. [Verify the SHA-256 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
+**The [v1.7.3 public preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) predates user-managed Circles and cross-region projects.** The mobile features above require this branch's server and web client. Back up existing installations before upgrading. [Verify the SHA-256 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
 
 ## Run from source
 
@@ -104,7 +110,7 @@ node apps/runner/dist/cli.js pair YOUR_PAIRING_CODE --once
 pnpm start:runner
 ```
 
-The Runner control port defaults to `127.0.0.1:4318`. For joint drafting, each person pairs their own device and selects a local Codex or Claude assistant and a supported text model. [Other integrations and their status](./docs/vendors/qualification-tracker.md)
+The Runner control port defaults to `127.0.0.1:4318`. If using a computer for drafting, pair your own device and select a local Codex or Claude assistant. [Other integrations and their status](./docs/vendors/qualification-tracker.md)
 
 On macOS, run `pnpm package:macos` to build a disk image. Use `bash scripts/build-portable-release.sh` for the portable archive. [Docker Compose guide](./deploy/README.md)
 
