@@ -207,9 +207,12 @@ export class RegionService {
         const at = field(raw.at, 32);
         if (!Number.isFinite(Date.parse(at))) invalid();
         const text = field(raw.text, 4000);
-        const previous = this.db.prepare("SELECT * FROM region_messages WHERE id=?").get(id);
-        if (previous && (previous.project !== room.id || previous.body !== text || previous.sent !== at)) conflict();
-        if (!previous) this.db.prepare("INSERT INTO region_messages VALUES (?,?,NULL,?,?)").run(id,room.id,text,at);
+        const inserted = this.db.prepare("INSERT INTO region_messages VALUES (?,?,NULL,?,?) ON CONFLICT(id) DO NOTHING")
+          .run(id,room.id,text,at);
+        if (!inserted.changes) {
+          const previous = this.db.prepare("SELECT project,body,sent FROM region_messages WHERE id=?").get(id);
+          if (!previous || previous.project !== room.id || previous.body !== text || previous.sent !== at) conflict();
+        }
       } else if (raw.type === "work") {
         this.work.receive(context(room), raw.event);
         if (object(raw.event) && raw.event.kind === "stop") this.cancelOutstanding(room.id, Number(raw.event.round));
@@ -221,16 +224,15 @@ export class RegionService {
   private duplicate(owner: string, key: unknown, content: unknown) {
     const request = field(key, 128);
     const fingerprint = digest(content);
+    const inserted = this.db.prepare("INSERT INTO region_requests VALUES (?,?,?) ON CONFLICT(owner,request) DO NOTHING")
+      .run(owner,request,fingerprint);
+    if (inserted.changes) return false;
     const found = this.db.prepare("SELECT fingerprint FROM region_requests WHERE owner=? AND request=?")
       .get(owner, request);
-    if (found) {
-      if (found.fingerprint !== fingerprint) {
-        throw new BotCampApiError(API_ERROR_CODES.IDEMPOTENCY_PARAMETER_CONFLICT, 409, "请求编号已经用于其他内容。");
-      }
-      return true;
+    if (found?.fingerprint !== fingerprint) {
+      throw new BotCampApiError(API_ERROR_CODES.IDEMPOTENCY_PARAMETER_CONFLICT, 409, "请求编号已经用于其他内容。");
     }
-    this.db.prepare("INSERT INTO region_requests VALUES (?,?,?)").run(owner,request,fingerprint);
-    return false;
+    return true;
   }
 
   private act(owner: string, input: Input) {
@@ -299,14 +301,18 @@ export class RegionService {
     } else invalid();
   }
 
+  private assertWritable() {
+    if (this.store.isBackupInProgress()) {
+      throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 503,
+        "本站正在备份，跨区操作暂时只读。请在备份结束后重试。", true);
+    }
+  }
+
   private async dispatch(owner: string, input?: unknown): Promise<RegionCard[]> {
     let cards: RegionCard[] = [];
     if (input !== undefined) {
       if (!object(input)) invalid();
-      if (this.store.isBackupInProgress()) {
-        throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 503,
-          "本站正在备份，跨区操作暂时只读。请在备份结束后重试。", true);
-      }
+      this.assertWritable();
       this.store.runAtomicTransaction(() => this.act(owner,input));
       if (input.kind === "search") {
         const query = field(input.query,80,true);
@@ -334,18 +340,28 @@ export class RegionService {
   }
 
   async request(owner: string, input?: unknown): Promise<RegionHome> {
-    const cards = await this.dispatch(owner, input);
-    const home = () => {
-      this.identity(owner);
+    const home = (cards: RegionCard[]) => {
+      // act has already ensured the identity in the write path.
+      if (input === undefined) this.identity(owner);
       const rooms = this.db.prepare("SELECT * FROM region_projects WHERE owner=? ORDER BY updated DESC,id").all(owner);
       return {
         ...this.metadata(owner), cards,
         projects:rooms.map(r => this.view(r as unknown as Room)),
       };
     };
+    // Send and render the committed view under the same writer lock. Remote
+    // searches still cross an await and must never keep a transaction open.
+    if (object(input) && input.kind === "message") {
+      this.assertWritable();
+      return this.store.runAtomicTransaction(() => {
+        this.act(owner,input);
+        return home([]);
+      });
+    }
+    const cards = await this.dispatch(owner, input);
     // Legacy reads ordinarily advance work. In backup mode they only render
     // committed state and must not acquire a BEGIN IMMEDIATE writer lock.
-    return this.store.isBackupInProgress() ? home() : this.store.runAtomicTransaction(home);
+    return this.store.isBackupInProgress() ? home(cards) : this.store.runAtomicTransaction(() => home(cards));
   }
 
   async sync(owner: string, cursor?: string, input?: unknown): Promise<RegionSyncResult> {
@@ -369,10 +385,14 @@ export class RegionService {
     if (before !== undefined && !anchor) invalid();
     // Timestamps can tie. Use the existing local order, and expose only the
     // oldest visible message ID so an anchor cannot be moved across projects.
+    // Bound receipt lookups by the requested page, including on a long-lived
+    // hot project. The secondary order is also the pagination tie breaker.
     const rows = this.db.prepare(`SELECT m.id,m.outbound,m.body,m.sent,o.state
-      FROM region_messages m LEFT JOIN region_outbox o ON o.id=m.outbound
-      WHERE m.project=? ${anchor ? "AND (m.sent,m.rowid)<(?,?)" : ""}
-      ORDER BY m.sent DESC,m.rowid DESC LIMIT ?`)
+      FROM (SELECT id,outbound,body,sent,rowid AS position FROM region_messages
+        WHERE project=? ${anchor ? "AND (sent,rowid)<(?,?)" : ""}
+        ORDER BY sent DESC,rowid DESC LIMIT ?) m
+      LEFT JOIN region_outbox o ON o.id=m.outbound
+      ORDER BY m.sent DESC,m.position DESC`)
       .all(id,...(anchor ? [String(anchor.sent),Number(anchor.position)] : []),limit+1);
     const more = rows.length > limit;
     if (more) rows.pop();

@@ -298,6 +298,9 @@ export function translateSchema(sql: string): string {
     const temp = !!table[1];
     const prefix = temp && key !== "region_revisions" ? "TEMP " : "";
     return `CREATE ${prefix}TABLE ${table[2] ?? ""}${key} (${columns(String(table[4]))}, ${rowid});
+      ${key === "region_messages" ? `
+        CREATE INDEX IF NOT EXISTS region_message_cursor ON region_messages(__bc_rowid);
+        CREATE INDEX IF NOT EXISTS region_message_page ON region_messages(project,sent,__bc_rowid);` : ""}
       ${key === "bc_idempotency_keys" ? "CREATE UNIQUE INDEX IF NOT EXISTS bc_idempotency_rowid ON bc_idempotency_keys(__bc_rowid);" : ""}
       ${temp ? "" : capture("table", key, source)}`;
   }

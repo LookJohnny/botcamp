@@ -137,9 +137,10 @@ class PostgresStore {
   }
 
   private begin(lock:boolean){
-    this.native("BEGIN");
-    // Preserve SQLite's BEGIN IMMEDIATE serialization across API processes.
-    if(lock)try{this.native("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",["writer:"+this.schema]);}
+    if(!lock){this.native("BEGIN");return;}
+    // One simple-query round trip. The schema is restricted by checkSchema,
+    // and the lock key stays identical across rolling upgrades.
+    try{this.native("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('writer:"+this.schema+"',0))");}
     catch(e){this.native("ROLLBACK");throw e;}
   }
 

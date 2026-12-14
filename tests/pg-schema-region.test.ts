@@ -138,6 +138,9 @@ it.runIf(url).each([1, 4])("orders signed events across PostgreSQL processes wit
   const projectId = room.id;
   expect((await duplicate).projects.map(project => project.id)).toEqual([projectId]);
   const db = a.store.getDatabaseHandle();
+  expect(pgNative(db, `SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()
+    AND tablename='region_messages' AND indexname IN ('region_message_cursor','region_message_page')
+    ORDER BY indexname`).rows).toEqual([{ indexname: "region_message_cursor" }, { indexname: "region_message_page" }]);
   expect(db.prepare("SELECT seq FROM region_outbox").all()).toEqual([{ seq: 1 }]);
 
   const firstRequest = us.hold(100);
@@ -157,6 +160,8 @@ it.runIf(url).each([1, 4])("orders signed events across PostgreSQL processes wit
   expect(changed).toMatchObject({ mode: "delta", projects: [{ messages: [{ text: "One event" }] }] });
   await a.pump();
   expect((await b.request()).projects[0]?.messages).toHaveLength(1);
+  expect(pgNative(db, `SELECT locktype FROM pg_locks WHERE pid=pg_backend_pid()
+    AND locktype='advisory'`).rows).toEqual([]);
 
   const host = { projectId, round: 1, consentTo: "us" }, guest = { projectId, round: 1, consentTo: "cn" };
   await a.request({ ...host, kind: "propose", round: 0, goal: "Draft the launch plan" });
@@ -204,4 +209,22 @@ it.runIf(url).each([1, 4])("orders signed events across PostgreSQL processes wit
   await a.pump();
   expect(a.service.relay.backlog().pending).toBe(0);
   expect((await b.request()).projects[0]?.messages.map(m => m.text)).toEqual(["One event", "Final receipt"]);
+
+  if (concurrency > 1) {
+    const rivalPump = replica();
+    await rivalPump.run({ kind: "open", schema: cn.schema, config: a.config });
+    const texts = ["a", "b", "c", "d", "e"];
+    for (const text of texts) await a.request({ ...action, text, requestId: "batch-" + text });
+    const before = us.count();
+    const entering = us.hold(160);
+    const draining = a.pump();
+    await Promise.race([entering, draining.then(() => { throw Error("No delivery"); })]);
+    await rivalPump.run({ kind: "pump" });
+    await draining;
+    expect(us.count() - before).toBe(1);
+    expect(a.service.relay.backlog().pending).toBe(0);
+    expect((await b.request()).projects[0]?.messages.map(m => m.text)).toEqual(["One event", "Final receipt", ...texts]);
+    expect(pgNative(db, `SELECT locktype FROM pg_locks WHERE pid=pg_backend_pid()
+      AND locktype='advisory'`).rows).toEqual([]);
+  }
 }, 60_000);

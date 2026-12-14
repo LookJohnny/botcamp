@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { RegionRelay, assertRegionLock, type RelayConfig } from "../services/api/src/a2a/region-relay.js";
@@ -306,4 +306,123 @@ it("limits an outage to exactly 64 of 300 ready lanes and drains every lane once
   expect(ids.every(id => sender.status(id) === "delivered")).toBe(true);
   expect(received.sort((a, b) => a - b)).toEqual(expected);
   expect(destination.prepare("SELECT count(*) AS n FROM region_inbox WHERE state='delivered'").get()?.n).toBe(300);
+});
+
+it("batches only adjacent chat in an advertised lane and replays lost receipts exactly once", async () => {
+  const sender = new RegionRelay(db(), cn, vi.fn());
+  const apply = vi.fn();
+  const peer = new RegionRelay(db(), us, apply);
+  const chat = (n: number) => ({ projectId: "P", type: "message", n });
+  const packets: unknown[][] = [];
+  transport(packet => {
+    const ack = peer.handle(packet);
+    if (Array.isArray(packet)) {
+      packets.push(packet);
+      if (packets.length === 1) return (ack as unknown[]).slice(1);
+    }
+    return ack;
+  });
+  const ids = Array.from({length: 12}, (_, i) => sender.enqueue(chat(i)));
+  const cancelled = sender.enqueue(chat(12));
+  sender.cancel(cancelled);
+  const work = { projectId: "P", type: "work" };
+  sender.enqueue(work);
+  sender.enqueue(chat(13));
+  await sender.flush();
+  expect(ids.map(id => sender.status(id))).toEqual(["delivered", ...Array(11).fill("pending")]);
+  expect(packets.map(group => group.length)).toEqual([8]);
+  expect(apply).toHaveBeenCalledTimes(9);
+  await sender.flush();
+  expect(sender.backlog().pending).toBe(0);
+  expect(ids.every(id => sender.status(id) === "delivered")).toBe(true);
+  expect(sender.status(cancelled)).toBe("rejected");
+  expect(packets.map(group => group.length)).toEqual([8, 8, 2]);
+  expect(apply.mock.calls.map(([body]) => body)).toEqual([
+    ...Array.from({length:12}, (_, i) => chat(i)), work, chat(13),
+  ]);
+  const [batch] = packets;
+  if (!batch) throw Error("No batch");
+  const other = new RegionRelay(db(), us, vi.fn());
+  expect(() => other.handle([...batch].reverse())).toThrow(/refused/);
+  expect(() => other.handle([...batch, ...batch])).toThrow(/refused/);
+  expect(() => other.handle([batch[0], {}])).toThrow(/refused/);
+});
+
+it("rolls back an interrupted message batch and falls back to a single delivery before retrying", async () => {
+  const sender = new RegionRelay(db(), cn, vi.fn());
+  const destination = db();
+  destination.exec("CREATE TABLE received(n INTEGER UNIQUE)");
+  let interrupt = true;
+  const peer = new RegionRelay(destination, us, input => {
+    const { n } = input as { n: number };
+    destination.prepare("INSERT INTO received VALUES (?)").run(n);
+    if (n === 3 && interrupt) throw Error("interrupted");
+  });
+  const sizes: number[] = [];
+  transport(packet => {
+    sizes.push(Array.isArray(packet) ? packet.length : 1);
+    return peer.handle(packet);
+  });
+  for (let n = 0; n < 5; n++) sender.enqueue({ projectId: "P", type: "message", n });
+  await sender.flush();
+  expect(sizes).toEqual([1, 4]);
+  expect(sender.backlog().pending).toBe(4);
+  expect(destination.prepare("SELECT n FROM received").all()).toEqual([{n:0}]);
+  interrupt = false;
+  await sender.flush();
+  expect(sizes).toEqual([1, 4, 1, 3]);
+  expect(sender.backlog().pending).toBe(0);
+  expect(destination.prepare("SELECT n FROM received ORDER BY n").all()).toEqual([0,1,2,3,4].map(n => ({n})));
+});
+
+it("does not send batches to an older v2 peer and recovers from a peer downgrade", async () => {
+  const sender = new RegionRelay(db(), cn, vi.fn());
+  const apply = vi.fn();
+  const peer = new RegionRelay(db(), us, apply);
+  let legacy = true;
+  const lengths: number[] = [];
+  transport(packet => {
+    lengths.push(Array.isArray(packet) ? packet.length : 1);
+    if (!legacy) return peer.handle(packet);
+    if (Array.isArray(packet)) throw Error("Old receiver");
+    const ack = peer.handle(packet) as {message: string};
+    const data = JSON.parse(Buffer.from(ack.message, "base64").toString());
+    delete data.messageBatch;
+    const message = Buffer.from(JSON.stringify(data)).toString("base64");
+    const mac = createHmac("sha256", Buffer.from(secret, "hex"))
+      .update("botcamp.regions.v2\n").update(message).digest("hex");
+    return { message, mac };
+  });
+  const send = () => sender.enqueue({ projectId: "P", type: "message" });
+  for (let n = 0; n < 4; n++) send();
+  await sender.flush();
+  expect(lengths).toEqual([1,1,1,1]);
+  legacy = false;
+  send();
+  await sender.flush();
+  legacy = true;
+  send(); send(); send();
+  await sender.flush();
+  expect(sender.backlog().pending).toBe(3);
+  await sender.flush();
+  expect(lengths).toEqual([1,1,1,1,1,3,1,1,1]);
+  expect(apply).toHaveBeenCalledTimes(8);
+  expect(sender.backlog().pending).toBe(0);
+});
+
+it("delivers the valid prefix and other lanes when a restored chat row cannot be read", async () => {
+  const source = db();
+  const sender = new RegionRelay(source, cn, vi.fn());
+  const peer = new RegionRelay(db(), us, vi.fn());
+  transport(packet => peer.handle(packet));
+  const send = (projectId: string) => sender.enqueue({ projectId, type: "message" });
+  send("A");
+  await sender.flush();
+  const prefix = send("A"), broken = send("A"), next = send("A"), other = send("B");
+  source.prepare("UPDATE region_outbox SET payload='{' WHERE id=?").run(broken);
+  await sender.flush();
+  expect([prefix, broken, next, other].map(id => sender.status(id)))
+    .toEqual(["delivered", "pending", "pending", "delivered"]);
+  expect(sender.backlog()).toMatchObject({ pending: 2, maxAttempts: 1 });
+  expect(source.prepare("SELECT payload FROM region_outbox WHERE id=?").get(broken)?.payload).toBe("{");
 });

@@ -31,11 +31,13 @@ export class RegionRevisions {
       ["propose", "INSERT ON main.region_work_rounds", "NEW.project_id"],
       ["work", "UPDATE OF state ON main.region_work_rounds WHEN NEW.state IS NOT OLD.state", "NEW.project_id"],
       ["receipt", "UPDATE OF state ON main.region_outbox WHEN NEW.state IS NOT OLD.state",
-        "(SELECT project FROM region_dispatch WHERE event=NEW.id)"],
+        "project FROM region_dispatch WHERE event=NEW.id"],
     ];
     for (const [name, change, project] of watches) {
+      // Receipt revisions require a single lookup, and no row for events
+      // without a dispatch. All other watched project keys are non-null.
       db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS region_revision_${name} AFTER ${change} BEGIN
-        INSERT INTO region_revisions(project) SELECT ${project} WHERE ${project} IS NOT NULL
+        INSERT INTO region_revisions(project) SELECT ${project}
         ON CONFLICT(project) DO UPDATE SET revision=excluded.revision;
       END`);
     }

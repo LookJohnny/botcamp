@@ -29,6 +29,7 @@ interface Frame {
   readonly body: unknown;
   readonly lane?: string;
   readonly previous?: number;
+  readonly messageBatch?: boolean;
 }
 
 // Keep the ordering key after discarding the payload, including for cancellations.
@@ -41,6 +42,11 @@ function projectLane(body: unknown): string {
 const route = "/v1/regions/exchange";
 const maxBody = 4 * 1024 * 1024;
 const maxPacket = 6 * 1024 * 1024;
+const maxMessages = 8;
+type Delivery = { head: QueueRow; frames: Frame[] };
+function chat(body: unknown) {
+  return isRecord(body) && body.type === "message" && typeof body.projectId === "string";
+}
 const hex = /^[a-f0-9]{64}$/i;
 const isRecord = (data: unknown): data is Record<string, unknown> =>
   typeof data === "object" && data !== null && !Array.isArray(data);
@@ -200,6 +206,7 @@ export class RegionRelay {
   readonly #workers = new Set<Promise<void>>();
   readonly #busy = new Set<string>();
   readonly #failed = new Set<string>();
+  #peerAcceptsBatch = false;
 
   constructor(db: DatabaseSync, config: RelayConfig, receive: (body: unknown) => unknown,
     paused: () => boolean = () => false) {
@@ -290,8 +297,16 @@ export class RegionRelay {
   // join the same PG writer order as project edits, so a lower revision cannot
   // commit behind an already visible higher one. Never hold it across fetch.
   #recordReceipt(write: () => void) {
-    if (isPostgres(this.#db) && !this.#db.isTransaction) savepoint(this.#db, "region_frame", write);
-    else write();
+    const db = this.#db;
+    if (!isPostgres(db) || db.isTransaction) return write();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      write();
+      db.exec("COMMIT");
+    } catch (error) {
+      if (db.isOpen && db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   // Keep a content-free cancellation in sequence. If a request already committed
@@ -344,12 +359,24 @@ export class RegionRelay {
       if (typeof lane !== "string" || !hex.test(lane) || typeof previous !== "number" ||
           !Number.isSafeInteger(previous) || previous < 0 || previous >= frame.seq ||
           (frame.op === "deliver" && lane !== projectLane(frame.body))) invalidPacket();
-      return { ...frame, lane, previous };
+      return { ...frame, lane, previous, messageBatch: decoded.messageBatch === true };
     }
     return frame;
   }
 
   handle(packet: unknown): unknown {
+    if (Array.isArray(packet)) {
+      if (this.#concurrency === 1 || packet.length < 2 || packet.length > maxMessages) invalidPacket();
+      const frames = packet.map(item => this.#open(item));
+      // Validate every signature and the complete chain before any side effect.
+      for (const [i, item] of frames.entries()) {
+        if (!item.lane || item.op !== "deliver" || !chat(item.body) ||
+            (i && (item.lane !== frames[0]?.lane || item.previous !== frames[i-1]?.seq))) invalidPacket();
+      }
+      if (this.#paused()) unavailable();
+      return savepoint(this.#db, "region_frame", () => frames.map(item =>
+        this.#seal({ ...item, op: "ack", messageBatch: true, body: this.#apply(item) })));
+    }
     const frame = this.#open(packet);
     if (frame.op === "ack" || (frame.op === "query" || frame.op === "probe") !== (frame.seq === 0)) invalidPacket();
     let body: unknown;
@@ -372,27 +399,28 @@ export class RegionRelay {
       if (this.#paused()) unavailable();
       body = savepoint(this.#db, "region_frame", () => this.#apply(frame));
     }
-    return this.#seal({ ...frame, op: "ack", body });
+    // Old v2 senders ignore the signed capability. No new wire format is
+    // sent until a valid response to a single delivery advertises support.
+    return this.#seal({ ...frame, op: "ack", body, ...(frame.lane ? { messageBatch: true } : {}) });
   }
 
   #apply(frame: Frame): Status {
     const { seq, id, op, body } = frame;
     const digest = op === "cancel" ? null : createHash("sha256").update(serialize(body)).digest("hex");
-    const seen = this.#db.prepare("SELECT * FROM region_inbox WHERE seq=?").get(seq);
-    if (seen) {
-      if (seen.id !== id || seen.lane !== (frame.lane ?? "") ||
-          (digest && seen.digest && seen.digest !== digest)) invalidPacket();
-      return seen.state === "delivered" ? "delivered" : "rejected";
+    // Check replay and predecessor against a single snapshot. Each new lane
+    // starts at the last v1 receipt, fencing mismatched cutovers.
+    const predecessor = frame.lane
+      ? "coalesce((SELECT max(seq) FROM region_inbox WHERE lane=?), (SELECT max(seq) FROM region_inbox WHERE lane=''), 0)"
+      : "coalesce((SELECT max(seq) FROM region_inbox),0)";
+    const receipt = this.#db.prepare(`SELECT i.id,i.lane,i.digest,i.state, ${predecessor} AS predecessor
+      FROM (SELECT 1 AS one) anchor LEFT JOIN region_inbox i ON i.seq=?`)
+      .get(...(frame.lane ? [frame.lane, seq] : [seq]));
+    if (receipt?.id != null) {
+      if (receipt.id !== id || receipt.lane !== (frame.lane ?? "") ||
+          (digest && receipt.digest && receipt.digest !== digest)) invalidPacket();
+      return receipt.state === "delivered" ? "delivered" : "rejected";
     }
-    if (frame.lane) {
-      // Every new lane starts at the last v1 receipt, fencing mismatched cutovers.
-      const last = this.#db.prepare(`SELECT coalesce(max(seq),
-        (SELECT max(seq) FROM region_inbox WHERE lane=''), 0) AS seq FROM region_inbox WHERE lane=?`).get(frame.lane);
-      if (frame.previous !== last?.seq) unavailable();
-    } else {
-      const last = this.#db.prepare("SELECT max(seq) AS seq FROM region_inbox").get()?.seq;
-      if (seq !== Number(last ?? 0) + 1) unavailable();
-    }
+    if ((frame.lane ? frame.previous : seq - 1) !== receipt?.predecessor) unavailable();
 
     let state: Status = "rejected";
     if (op !== "cancel") {
@@ -411,10 +439,15 @@ export class RegionRelay {
   }
 
   async #exchange(frame: Frame): Promise<unknown> {
+    return (await this.#exchangeFrames([frame]))[0];
+  }
+
+  async #exchangeFrames(frames: Frame[]): Promise<unknown[]> {
+    const packets = frames.map(frame => this.#seal(frame));
     const response = await fetch(this.#endpoint, {
       method: "POST", redirect: "error", credentials: "omit",
       signal: AbortSignal.any([this.#stop.signal, AbortSignal.timeout(10_000)]),
-      headers: { "content-type": "application/json" }, body: JSON.stringify(this.#seal(frame)),
+      headers: { "content-type": "application/json" }, body: JSON.stringify(packets.length === 1 ? packets[0] : packets),
     });
     if (!response.ok || !response.body) {
       await response.body?.cancel();
@@ -433,10 +466,50 @@ export class RegionRelay {
       }
       chunks.push(part.value);
     }
-    const ack = this.#open(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-    if (ack.op !== "ack" || ack.id !== frame.id || ack.seq !== frame.seq || ack.nonce !== frame.nonce ||
-        ack.lane !== frame.lane || ack.previous !== frame.previous) unavailable();
-    return ack.body;
+    const reply: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const replies = frames.length === 1 ? [reply] : reply;
+    if (!Array.isArray(replies) || replies.length !== frames.length) unavailable();
+    const acks = frames.map((frame, i) => {
+      const ack = this.#open(replies[i]);
+      if (ack.op !== "ack" || ack.id !== frame.id || ack.seq !== frame.seq || ack.nonce !== frame.nonce ||
+          ack.lane !== frame.lane || ack.previous !== frame.previous) unavailable();
+      return ack;
+    });
+    if (frames[0]?.lane) this.#peerAcceptsBatch = acks.every(ack => ack.messageBatch);
+    return acks.map(ack => ack.body);
+  }
+
+  // A batch is just adjacent signed messages within one already claimed
+  // lane. Stop at a cancellation, a work event, or an earlier failed send.
+  #frames(head: QueueRow, budget: number, tail?: QueueRow[]): Frame[] {
+    const lane = String(head.lane);
+    const frames: Frame[] = [];
+    const append = (row: QueueRow, previous: number) => {
+      // A corrupt restored row must not block earlier messages or other lanes.
+      let body: unknown;
+      try { body = row.payload === null ? null : JSON.parse(String(row.payload)); }
+      catch { return false; }
+      if (frames.length && !chat(body)) return false;
+      frames.push({
+        op: row.payload === null ? "cancel" : "deliver",
+        seq: Number(row.seq), id: String(row.id), nonce: randomUUID(),
+        ...(this.#concurrency > 1 ? { lane, previous } : {}), body,
+      });
+      return true;
+    };
+    if (!append(head, Number(head.previous))) return frames;
+    if (!this.#peerAcceptsBatch || budget < 2 || Number(head.attempts) || !chat(frames[0]?.body) ||
+        Buffer.byteLength(String(head.payload)) > 65536) return frames;
+    const rows = tail ?? this.#db.prepare(`SELECT id,seq,payload,attempts FROM region_outbox
+      WHERE done=0 AND lane=? AND seq>? ORDER BY seq LIMIT ?`)
+      .all(lane, Number(head.seq), Math.min(maxMessages, budget) - 1);
+    let previous = Number(head.seq);
+    for (const row of rows) {
+      // Leave large payloads for individual delivery, below the HTTP limit.
+      if (Number(row.attempts) || Buffer.byteLength(String(row.payload)) > 65536 || !append(row, previous)) break;
+      previous = Number(row.seq);
+    }
+    return frames;
   }
 
   async probe(withCheckpoint = false) {
@@ -468,9 +541,9 @@ export class RegionRelay {
     let remaining = batch * this.#concurrency;
     const next = () => {
       if (!remaining || this.#failed.size + this.#busy.size >= batch) return;
-      const row = this.#next();
-      if (row) remaining--;
-      return row;
+      const delivery = this.#next(remaining);
+      if (delivery) remaining -= Math.max(1, delivery.frames.length);
+      return delivery;
     };
     while (this.#workers.size < this.#concurrency) {
       const row = next();
@@ -488,13 +561,18 @@ export class RegionRelay {
       return head && Number(head.retry_after) <= Date.now() ? head : undefined;
     }
     // Consider only the oldest unfinished event per lane, even during backoff.
-    return db.prepare(`SELECT o.*, coalesce(
+    const candidate = `SELECT ${isPostgres(db) ? "o.id,o.lane" : "o.*"}, coalesce(
         (SELECT max(seq) FROM region_outbox WHERE lane=o.lane AND seq<o.seq),
         (SELECT max(seq) FROM region_outbox WHERE lane=''), 0) AS previous
       FROM region_outbox o
       WHERE o.done=0 AND o.retry_after<=? AND o.lane NOT IN (SELECT value FROM json_each(?))
-        AND NOT EXISTS (SELECT 1 FROM region_outbox p WHERE p.lane=o.lane AND p.done=0 AND p.seq<o.seq)
-      ORDER BY o.seq LIMIT 1`).get(Date.now(), JSON.stringify([...excluded]));
+        AND o.seq=(SELECT p.seq FROM region_outbox p WHERE p.lane=o.lane AND p.done=0 ORDER BY p.seq LIMIT 1)
+      ORDER BY o.seq LIMIT 1`;
+    // Keep the volatile lock call outside LIMIT so only one lane is acquired.
+    const query = isPostgres(db) ? `SELECT c.*, pg_try_advisory_lock(
+      hashtextextended('relay-lane:' || current_schema() || ':' || c.lane,0)) AS claimed
+      FROM (${candidate}) c` : candidate;
+    return db.prepare(query).get(Date.now(), JSON.stringify([...excluded]));
   }
 
   #unlock(lane: string): void {
@@ -503,11 +581,14 @@ export class RegionRelay {
     }
   }
 
-  #next(): QueueRow | undefined {
+  #next(budget: number): Delivery | undefined {
     const db = this.#db;
     if (this.#stop.signal.aborted || !db.isOpen || this.#paused()) return;
     const excluded = new Set([...this.#busy, ...this.#failed]);
-    if (!isPostgres(db)) return this.#candidate(excluded);
+    if (!isPostgres(db)) {
+      const head = this.#candidate(excluded);
+      return head && { head, frames: this.#frames(head, budget) };
+    }
     // A session lock covers the network round trip without an open transaction.
     // The dedicated connection releases it on process loss. Re-read after
     // acquisition in case the previous worker already committed the receipt.
@@ -515,16 +596,23 @@ export class RegionRelay {
       const row = this.#candidate(excluded);
       if (!row) return;
       const lane = String(row.lane);
-      const acquired = pgNative(db, `SELECT pg_try_advisory_lock(
-        hashtextextended('relay-lane:' || current_schema() || ':' || $1,0)) AS claimed`, [lane]);
-      if (acquired.rows[0]?.claimed) {
+      const acquired = this.#concurrency > 1 ? row.claimed : pgNative(db, `SELECT pg_try_advisory_lock(
+        hashtextextended('relay-lane:' || current_schema() || ':' || $1,0)) AS claimed`, [lane]).rows[0]?.claimed;
+      if (acquired) {
         let keep = false;
         try {
-          const live = db.prepare("SELECT * FROM region_outbox WHERE id=? AND done=0 AND retry_after<=?")
-            .get(String(row.id), Date.now());
-          if (live) {
+          // Re-read the head and its suffix in one snapshot, including any
+          // cancellations committed while we were acquiring the lane.
+          const size = this.#peerAcceptsBatch ? Math.min(maxMessages, budget) : 1;
+          const [live, ...tail] = db.prepare(`SELECT id,seq,lane,attempts,retry_after,
+              CASE WHEN id=? OR octet_length(payload)<=65536 THEN payload END AS payload
+            FROM region_outbox WHERE lane=? AND done=0 ORDER BY seq LIMIT ?`)
+            .all(String(row.id), lane, size);
+          if (live && live.id === row.id && Number(live.retry_after) <= Date.now()) {
+            const head = { ...live, previous: row.previous ?? 0 };
+            const frames = this.#frames(head, budget, tail);
             keep = true;
-            return { ...live, previous: row.previous ?? 0 };
+            return { head, frames };
           }
         } finally {
           if (!keep) this.#unlock(lane);
@@ -535,28 +623,25 @@ export class RegionRelay {
     }
   }
 
-  async #drain(first: QueueRow, next: () => QueueRow | undefined): Promise<void> {
+  async #drain(first: Delivery, next: () => Delivery | undefined): Promise<void> {
     const db = this.#db;
-    for (let row: QueueRow | undefined = first; row; row = next()) {
-      const lane = String(row.lane);
+    for (let item: Delivery | undefined = first; item; item = next()) {
+      const { head, frames } = item;
+      const lane = String(head.lane);
       this.#busy.add(lane);
       try {
-        const id = String(row.id);
-        const seq = Number(row.seq);
-        const cancelled = row.payload === null;
-        let state: unknown;
+        let states: unknown[];
         try {
-          state = await this.#exchange({
-            op: cancelled ? "cancel" : "deliver", seq, id, nonce: randomUUID(),
-            ...(this.#concurrency > 1 ? { lane, previous: Number(row.previous) } : {}),
-            body: cancelled ? null : JSON.parse(String(row.payload)),
-          });
-          if (state !== "delivered" && state !== "rejected") unavailable();
+          if (!frames.length) unavailable(); // Corrupt head: retain it and back off this lane.
+          states = await this.#exchangeFrames(frames);
+          if (states.some(state => state !== "delivered" && state !== "rejected")) unavailable();
         } catch {
           if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
-          const backoff = Number(row.attempts) === 0 ? 0 : Math.min(60_000, 500 * 2 ** Number(row.attempts));
+          // Fall back to an individual replay on response loss or a peer downgrade.
+          if (frames.length > 1) this.#peerAcceptsBatch = false;
+          const backoff = Number(head.attempts) === 0 ? 0 : Math.min(60_000, 500 * 2 ** Number(head.attempts));
           db.prepare("UPDATE region_outbox SET attempts=attempts+1,retry_after=? WHERE id=? AND done=0")
-            .run(Date.now() + backoff, id);
+            .run(Date.now() + backoff, String(head.id));
           if (this.#concurrency === 1) break;
           this.#failed.add(lane);
           continue;
@@ -564,10 +649,12 @@ export class RegionRelay {
         // A backup may have started while awaiting the peer. Replaying the same
         // envelope after it finishes retrieves the committed peer receipt.
         if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
-        const acknowledged = state;
-        this.#recordReceipt(() => {
-          db.prepare("UPDATE region_outbox SET payload=NULL,state=?,done=1 WHERE id=? AND done=0").run(acknowledged, id);
-        });
+        const record = () => {
+          const update = db.prepare("UPDATE region_outbox SET payload=NULL,state=?,done=1 WHERE id=? AND done=0");
+          for (const [i, frame] of frames.entries()) update.run(String(states[i]), frame.id);
+        };
+        if (frames.length > 1 && !isPostgres(db)) savepoint(db, "region_frame", record);
+        else this.#recordReceipt(record);
       } finally {
         this.#busy.delete(lane);
         this.#unlock(lane);
