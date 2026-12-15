@@ -74,7 +74,14 @@ export function maskMemoryText(text: string, preserveOffsets = false) {
 
 const human = /^(?:user|human|me|you|本人|用户|我|你)$/iu;
 const speaker = /^\s*(?:\[[^\]\n]{1,40}\]\s*)?(user|human|me|you|本人|用户|我|你|assistant|system|developer|tool|function|bot|AI|AI助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|系统|工具|机器人|引用|quote|model|模型)(?:说|\s+said)?\s*[:：]\s*/iu;
-const quote = /^\s*(?:>|＞|<blockquote\b|引用[：:]|转发[：:]|(?:客户|对方|他|她|别人|朋友|同事)(?:说|表示|写道)[：:“"]|[“「"].*[”」"]\s*$)/iu;
+const quote = /^\s*(?:>|＞|<blockquote\b|引用[：:]|转发[：:]|(?:客户|对方|他|她|别人|朋友|同事)(?:说|表示|写道)[：:“"]|(?:the |my )?(?:customer|client|friend|colleague|they|he|she) (?:said|wrote)[:“"]|[“「"].*[”」"]\s*$)/iu;
+
+export function containsOtherSpeaker(text:string) {
+  return text.split(/\r\n?|\n/u).some(line => {
+    const role = speaker.exec(line)?.[1];
+    return quote.test(line) || (role && !human.test(role));
+  });
+}
 
 function roleIs(m: Dict, role: RegExp) {
   const roles = [m.role, m.sender, record(m.author) ? m.author.role : m.author].filter(x => x !== undefined);
@@ -124,21 +131,45 @@ function continuation(previous: string, next: string): "replace" | "append" | un
   }
 }
 
+const jsonHuman = /^(?:human|user)$/iu;
+function visibleToOwner(value: Dict) {
+  const metadata = record(value.metadata) ? value.metadata : {};
+  // Parts inherit the sender only if they have no explicit attribution.
+  return [value, metadata].every(m =>
+    !m.hidden && m.is_visible !== false && !m.is_hidden && !m.is_quote && !m.quoted && !m.deleted &&
+    !m.is_visually_hidden_from_conversation && !m.is_user_system_message &&
+    (!m.recipient || m.recipient === "all") &&
+    (!("role" in m || "sender" in m || "author" in m) || roleIs(m, jsonHuman)));
+}
+
 function messageText(m: Dict): string | undefined {
-  if (!roleIs(m, /^(?:human|user)$/iu)) return;
-  const metadata = record(m.metadata) ? m.metadata : {};
-  if (m.hidden || m.is_visible === false || m.is_hidden || m.is_quote || m.quoted || m.deleted || metadata.is_visually_hidden_from_conversation ||
-      metadata.is_user_system_message || m.recipient && m.recipient !== "all") return;
+  if (!roleIs(m, jsonHuman) || !visibleToOwner(m)) return;
   const body = m.content;
   if (typeof body === "string") return body;
-  if (record(body) && body.content_type && body.content_type !== "text" && body.content_type !== "multimodal_text") return;
-  const parts = record(body) ? body.parts : body;
-  if (Array.isArray(parts) && parts.length) {
-    return parts.map(part => typeof part === "string" ? part :
-      record(part) && !part.is_quote && !part.quoted && (part.type === "text" || part.content_type === "text") && typeof part.text === "string"
-        ? part.text : "").filter(Boolean).join("\n");
+  if (record(body)) {
+    if (!visibleToOwner(body) || [body.type,body.content_type].some(
+      key => key !== undefined && key !== "text" && key !== "multimodal_text")) return;
+    if (!("parts" in body)) return typeof body.text === "string" ? body.text : undefined;
   }
-  return typeof m.text === "string" ? m.text : undefined;
+  const parts = record(body) ? body.parts : body;
+  if (Array.isArray(parts)) {
+    const lines: string[] = [];
+    for (const part of parts) {
+      if (typeof part === "string") {
+        lines.push(part);
+        continue;
+      }
+      if (!record(part)) return;
+      if (part.type !== "text" && part.content_type !== "text") continue; // media or tool result
+      // Never construct a shortened request by dropping a hidden, quoted,
+      // conflicting or malformed text part from the middle of the turn.
+      if (!visibleToOwner(part) || typeof part.text !== "string" ||
+          ("type" in part && part.type !== "text") || ("content_type" in part && part.content_type !== "text")) return;
+      lines.push(part.text);
+    }
+    return lines.join("\n");
+  }
+  return body == null && typeof m.text === "string" ? m.text : undefined;
 }
 
 // Walk backwards from the selected ChatGPT branch. A damaged ancestry must
@@ -228,10 +259,7 @@ export function importMemory(text: string, source: string, options: number | { n
     }
     if (!previous && result.items.length >= previewLimit) return truncate();
     if (body.length > 800) return skip("已跳过超过 800 字符的内容，请保留完整条件后单独整理。");
-    if (body.split(/\r\n?|\n/u).some(line => {
-      const role = speaker.exec(line)?.[1];
-      return quote.test(line) || (role && !human.test(role));
-    })) return skip("已跳过包含引用或其他角色的内容，请只粘贴本人原话。");
+    if (containsOtherSpeaker(body)) return skip("已跳过包含引用或其他角色的内容，请只粘贴本人原话。");
     const safe = maskMemoryText(body);
     if (!safe) return skip("已跳过含有密码或密钥的内容。");
     if (!safe.text.replaceAll(hidden, "").match(/[\p{L}\p{N}]/u)) return skip();

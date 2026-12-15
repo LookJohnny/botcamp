@@ -1,7 +1,8 @@
 import { personalKinds, personalText, type PersonalKind } from "./personal-agent.js";
-import { reviewMemory } from "./memory-review.js";
+import { refusesWithdrawal, reviewMemory } from "./memory-review.js";
+import { containsOtherSpeaker } from "./memory-import.js";
 import { halfDayMs, zonedTime } from "./memory-time.js";
-import { invalidSync, isMemorySyncText, memorySyncPacketLimit, unwrapSync } from "./memory-sync-guard.js";
+import { confidential, invalidSync, isMemorySyncText, memorySyncPacketLimit, unwrapSync } from "./memory-sync-guard.js";
 export { isMemorySyncText, memorySyncPacketLimit };
 export const memorySyncItemLimit = 8;
 export const memorySyncStatementLimit = 800;
@@ -70,11 +71,12 @@ const template = `请逐字提取上文中我的发言（user 角色），按原
 
 export function memorySyncPrompt(source:SyncSource,mode:keyof typeof modes="once"):string {
   if ((source !== "chatgpt" && source !== "doubao") || !Object.hasOwn(modes,mode)) throw new Error("请选择来源和整理范围。");
-  return template.replaceAll("{{name}}",source === "chatgpt" ? "ChatGPT" : "豆包")
+  const prompt = template.replaceAll("{{name}}",source === "chatgpt" ? "ChatGPT" : "豆包")
     .replaceAll("{{source}}",source).replaceAll("{{mode}}",modes[mode])
     .replaceAll("{{now}}",mode==="once" ? "" : ',"now":"<当前时间>"')
     .replaceAll("{{at}}",mode==="once" ? "" : '"at":"<消息时间>",')
     .replaceAll("{{previousAt}}",mode==="once" ? "" : ',"previousAt":"<旧消息时间>"');
+  return mode === "once" ? prompt + "\n隐私规则优先于以上分类。用户要求保密、禁止分享或保存的整条发言必须排除，绝不能作为 boundary 或任何资料。若没有其他可摘录的发言，只输出 coverage 为 current 且 items 为 [] 的 JSON。撤回合作需求与禁止分享是不同的指令。明确取消旧需求或表示不再需要时，务必输出一条 retire，不能省略。" : prompt;
 }
 
 function fail(): never {
@@ -114,6 +116,7 @@ function statement(raw:unknown) {
   if (typeof raw !== "string" || raw.length > memorySyncStatementLimit ||
       /\p{Cf}|^<[^<>]+>$|【已隐藏】|\[REDACTED_/iu.test(raw.trim()) || isMemorySyncText(raw)) fail();
   const value = personalText(raw, memorySyncStatementLimit);
+  if (containsOtherSpeaker(value)) throw new Error("请只提交本人原话，不要包含其他角色或引用。");
   if (reviewMemory(undefined,value).issues.some(issue => issue.code === "privacy")) {
     throw new Error("请移除敏感或禁止分享的信息，再重新整理。");
   }
@@ -129,6 +132,10 @@ function normalized(text:string) {
   return text.normalize("NFKC").toLowerCase().replace(/\s+/gu,"").replace(/[.!?。！？,，;；]+$/u,"");
 }
 
+function refused(op:SyncItem["op"],text:string,quote:string) {
+  return op === "retire" && (refusesWithdrawal(text) || refusesWithdrawal(quote));
+}
+
 function readItem(row:Record<string,unknown>):SyncItem {
   const {op,basis} = row;
   if (op !== "add" && op !== "update" && op !== "retire") fail();
@@ -136,6 +143,7 @@ function readItem(row:Record<string,unknown>):SyncItem {
   if ((op === "add") === ("previous" in row)) fail();
   const kind = personalKinds.find(value => value === row.kind) ?? fail();
   const text = statement(row.text), quote = statement(row.quote);
+  if (refused(op,text,quote)) throw new Error("原话中有拒绝撤回的表述，请核对操作。");
   if (op === "add") return {op,basis,kind,text,quote};
   const previous = statement(row.previous);
   if ([text,quote].some(value => normalized(value) === normalized(previous))) {
@@ -188,6 +196,15 @@ export function parseMemorySync(raw:unknown):SyncPacket {
 export function reviewSyncItem(item:SyncItem,original?:string): {
   status:"matched"|"mismatch"|"unverified"; warnings:string[];
 } {
+  // Also applied to older pending drafts and the owner's corrected wording.
+  if (refused(item.op,item.text,item.quote)) return {status:"mismatch",warnings:["原话未授权撤回，请核对操作。"]};
+  const statements=[item.text,item.quote,item.previous ?? ""];
+  if (statements.some(text => confidential.test(text.normalize("NFKC")))) {
+    return {status:"mismatch",warnings:["包含禁止分享或保存的内容。"]};
+  }
+  if (statements.some(containsOtherSpeaker)) {
+    return {status:"mismatch",warnings:["请只提交本人原话，不要包含其他角色或引用。"]};
+  }
   const check = reviewMemory(item.quote,item.text);
   const warnings = check.issues.map(issue => issue.message);
   if (item.basis === "inferred") warnings.push("这是推断，请确认符合本人意图。");

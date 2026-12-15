@@ -183,6 +183,16 @@ function dependencies(text: string, facts: Fact[]): Fact[] {
   return links;
 }
 
+// "取消" already counts as a negative cue. A set of negative words alone
+// cannot distinguish an instruction to cancel from a refusal to do so.
+export function refusesWithdrawal(text:string):boolean {
+  const folded=text.normalize("NFKC");
+  // Distinguish “不再需要纸杯，请撤回” from “不需要撤回”.
+  const zh = /(?:(?:不(?!(?:再)?需要)|没|未|拒绝|禁止|勿|别|无需)[^。,;!?\n]{0,12}|不(?:再)?需要\s*(?:再|立即|马上|自动)?\s*)(?:取消|撤回|撤销|撤单|删除|作废|终止|放弃|移除|停止)/u;
+  const en = /\b(?:not|never|without|cannot|\w+n['’]t|no (?:need|plans?) to)\s+(?:\w+\s+){0,3}(?:cancel(?:l?ed|l?ing)?|withdraw(?:n|ing)?|remove|delete|revoke|retire|terminate)\b/iu;
+  return zh.test(folded) || en.test(folded);
+}
+
 const negative = /从(?:来)?没(?:有)?|从未|不曾|不(?!(?:得|能|可)?(?:超过|低于|少于|多于|高于))(?:要|可|愿|能|会|想|许)?|没(?:有)?|未曾?|拒绝|禁止|取消|无需|\b(?:never|not|no|cannot|without|won't|don't|didn't)\b/giu;
 const cues: [Code, RegExp][] = [
   ["polarity", negative],
@@ -279,6 +289,7 @@ export function reviewMemory(original: string | undefined, draft: string): Memor
   const identical = original.trim() === draft.trim();
   const source = original === draft ? candidate : extract(clean, codes);
   if (!identical) {
+    if (refusesWithdrawal(clean) !== refusesWithdrawal(draft)) codes.add("polarity");
     compare(source, candidate, codes);
     if (!codes.size) {
       const literal = clean.toLowerCase();
