@@ -11,6 +11,7 @@ import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { createInterface } from "node:readline";
 import { clearTimeout, setTimeout } from "node:timers";
+import { setTimeout as wait } from "node:timers/promises";
 
 const [, , root, workers = "16", samples = "1000"] = process.argv;
 const concurrency = Number(workers), requests = Number(samples);
@@ -18,6 +19,8 @@ if (!root || process.argv.length > 5 || !Number.isInteger(concurrency) || concur
     !Number.isInteger(requests) || requests < Math.max(10, concurrency) || requests > 100_000) {
   throw new Error("Usage: node scripts/verify-core.mjs <extracted directory> [concurrency 1-128] [mixed HTTP requests 10-100000, >= concurrency]");
 }
+const seconds = Number(process.env.BOTCAMP_SOAK_SECONDS ?? 0);
+assert.ok(Number.isInteger(seconds) && seconds>=0 && seconds<=72*3600, "Expected 0 to 259200 soak seconds");
 const launcher = resolve(root, "bin/botcamp");
 assert.ok(statSync(launcher).isFile());
 const directory = mkdtempSync(join(tmpdir(), "botcamp-core-"));
@@ -304,6 +307,91 @@ async function stress(operations) {
   return metrics;
 }
 
+// Keep one process, database, peer stream and authenticated sessions alive for
+// the whole interval. Session expiry, dropped data or a stalled stream fail the run.
+async function soak(peer, operations, offset, ids) {
+  const controller = new globalThis.AbortController();
+  const stream = await globalThis.fetch(base + platform + "events", {
+    headers: { authorization: "Bearer " + peer }, redirect: "error", signal: controller.signal,
+  });
+  assert.equal(stream.status, 200);
+  const reader = stream.body.getReader();
+  const decoder = new globalThis.TextDecoder();
+  let remaining = "";
+  async function nextMessage() {
+    for (;;) {
+      const newline = remaining.indexOf("\n");
+      if (newline === -1) {
+        const chunk = await reader.read();
+        assert.ok(!chunk.done, "Lost persistent SSE connection");
+        remaining += decoder.decode(chunk.value, { stream: true });
+        assert.ok(remaining.length < 4 * 1024 * 1024);
+        continue;
+      }
+      const line = remaining.slice(0, newline);
+      remaining = remaining.slice(newline + 1);
+      if (!line.startsWith("data: ")) continue;
+      const event = JSON.parse(line.slice(6));
+      if (event.type === "im.message.created") return event.payload.message;
+    }
+  }
+
+  const snapshots = [], durations = [];
+  const start = performance.now();
+  async function observe(tick) {
+    const response = await globalThis.fetch(base + "/metrics", {
+      redirect:"error", signal:globalThis.AbortSignal.timeout(10_000),
+    });
+    assert.ok(response.ok);
+    const metrics = new Map((await response.text()).split("\n").map(line=>line.split(" ")));
+    const read = key => {
+      const value = Number(metrics.get("botcamp_" + key));
+      assert.ok(Number.isFinite(value), "Missing metric " + key);
+      return value;
+    };
+    const row = {
+      tick, elapsedMs:round(performance.now() - start), rss:read("process_rss_bytes"),
+      database:read("sqlite_db_bytes"), wal:read("sqlite_wal_bytes"),
+      subscribers:read("sse_subscribers_active"), dropped:read("sse_dropped_slow_total"),
+      overload:read("http_overload_total"),
+    };
+    assert.equal(row.subscribers,1);
+    assert.equal(row.dropped,0);
+    assert.equal(row.overload,0);
+    snapshots.push(row);
+    process.stderr.write(JSON.stringify(row) + "\n");
+  }
+  try {
+    await observe(0);
+    for (let tick=0; tick<seconds; tick++) {
+      const index = offset + tick;
+      const began = performance.now();
+      const timer = setTimeout(() => controller.abort(), 30_000);
+      try {
+        const [message] = await Promise.all([nextMessage(), ...Object.values(operations).map(run => run(index))]);
+        assert.equal(message.body, "约球消息 " + index);
+        assert.equal(message.message_id, ids.get(message.body));
+      } finally {
+        clearTimeout(timer);
+      }
+      durations.push(performance.now()-began);
+      const due = start + 1000*(tick+1);
+      if (performance.now()<due) await wait(due-performance.now());
+      if ((tick+1)%60===0 || tick+1===seconds) await observe(tick+1);
+    }
+    durations.sort((a,b)=>a-b);
+    const quantile = p => round(durations[Math.ceil(seconds*p)-1]);
+    return {
+      seconds, elapsedMs:round(performance.now()-start), delivered:durations.length,
+      requests:seconds*Object.keys(operations).length, snapshots,
+      batchMs:{p50:quantile(.5),p95:quantile(.95),p99:quantile(.99),max:quantile(1)},
+    };
+  } finally {
+    controller.abort();
+    await reader.cancel().catch(()=>{});
+  }
+}
+
 async function exercise() {
   const owner = await register("core_owner"), peer = await register("core_peer");
   const doubles = await register("core_doubles"), guest = await register("core_guest");
@@ -332,6 +420,10 @@ async function exercise() {
   report.operations = Object.keys(operations);
   report.stress = await stress(operations);
   report.uniqueMessages = Math.ceil(requests / report.operations.length);
+  if (seconds) {
+    report.soak = await soak(peer, operations, report.uniqueMessages, ids);
+    report.uniqueMessages += seconds;
+  }
   assert.equal(ids.size, report.uniqueMessages);
   assert.equal(new Set(ids.values()).size, ids.size);
   return async () => {
