@@ -5,7 +5,8 @@ import {
   type RegionCard, type RegionCode, type RegionHome, type RegionMessagePage, type RegionProject, type RegionSyncResult,
 } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
-import { RegionRelay, type RelayConfig } from "./region-relay.js";
+import { isPostgres, pgNative, prepareHotRead } from "../storage/postgres.js";
+import { deliveryStatus, RegionRelay, type RelayConfig } from "./region-relay.js";
 import { RegionRevisions } from "./region-sync.js";
 import { RegionWork, type WorkContext } from "./region-work.js";
 
@@ -20,6 +21,14 @@ interface Room {
   state: RegionProject["state"];
   last_event: string | null;
 }
+interface Account { gid: string; alias: string | null; summary: string | null }
+interface ViewRoom extends Room { receipt: string | null; has_work: number; has_proposals: number }
+const roomFields = "p.id,p.owner,p.local,p.peer,p.title,p.host,p.state,p.last_event";
+const viewRooms = `SELECT ${roomFields},
+    (SELECT state FROM region_outbox WHERE id=p.last_event) AS receipt,
+    EXISTS(SELECT 1 FROM region_work_rounds WHERE project_id=p.id) AS has_work,
+    EXISTS(SELECT 1 FROM region_suggestions WHERE project=p.id) AS has_proposals
+  FROM region_projects p`;
 const object = (v: unknown): v is Input => !!v && typeof v === "object" && !Array.isArray(v);
 function invalid(): never {
   throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请核对跨区操作、目标、正文或请求编号。");
@@ -38,6 +47,12 @@ function globalRef(v: unknown, region: RegionCode) {
   if (typeof v !== "string" || !v.startsWith(region + ":") ||
       !/^(cn|us):[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v)) invalid();
   return v;
+}
+function incomingMessage(raw: Input, peer: RegionCode) {
+  const id = globalRef(raw.id, peer);
+  const at = field(raw.at, 32);
+  if (!Number.isFinite(Date.parse(at))) invalid();
+  return {id,at,text:field(raw.text,4000)};
 }
 const context = (r: Room): WorkContext => ({projectId:r.id, ownerId:r.owner, isHost:!!r.host});
 const digest = (payload: unknown) => createHash("sha256").update(JSON.stringify(payload)).digest("hex");
@@ -118,8 +133,8 @@ export class RegionService {
 
   exchange(packet: unknown) {
     // During backup the relay only serves signed probes and directory reads.
-    if (this.store.isBackupInProgress()) return this.relay.handle(packet);
-    return this.store.runAtomicTransaction(() => this.relay.handle(packet));
+    if (this.store.isBackupInProgress() || this.db.isTransaction) return this.relay.handle(packet);
+    return this.relay.handle(packet, apply => this.store.runAtomicTransaction(apply));
   }
 
   identity(actor: string) {
@@ -136,7 +151,7 @@ export class RegionService {
   }
 
   private room(id: unknown): Room {
-    const row = this.db.prepare("SELECT * FROM region_projects WHERE id=?").get(field(id, 64));
+    const row = prepareHotRead(this.db, `SELECT ${roomFields} FROM region_projects p WHERE p.id=?`).get(field(id, 64));
     if (!row) deny();
     return row as unknown as Room;
   }
@@ -147,8 +162,12 @@ export class RegionService {
     return this.room(room.id);
   }
 
+  private enqueue(room: Room, type: string, data: Input) {
+    return this.relay.enqueue({type, projectId: room.id, from: room.local, to: room.peer, ...data});
+  }
+
   private send(room: Room, type: string, data: Input = {}) {
-    const id = this.relay.enqueue({type, projectId: room.id, from: room.local, to: room.peer, ...data});
+    const id = this.enqueue(room, type, data);
     const event = object(data.event) ? data.event : null;
     this.db.prepare("INSERT INTO region_dispatch VALUES (?,?,?,?)")
       .run(id,room.id,String(event?.kind ?? type),event ? Number(event.round) : null);
@@ -191,6 +210,28 @@ export class RegionService {
       this.create({id, owner:String(recipient.actor), local:to, peer:from, title:field(raw.title,120), host:0});
       return;
     }
+    if (raw.type === "message" && isPostgres(this.db)) {
+      const project = field(raw.projectId,64);
+      const {id,text,at} = incomingMessage(raw,this.relay.peer);
+      // Match both identities before any write. A duplicate is a success
+      // only for exactly the same project, body and timestamp. PostgreSQL
+      // data-modifying CTEs share a snapshot, so check RETURNING separately.
+      const result = pgNative(this.db,`WITH room AS (
+          SELECT id FROM region_projects WHERE id=$1 AND local=$2 AND peer=$3 AND state='active'
+        ), received AS (
+          INSERT INTO region_messages(id,project,outbound,body,sent)
+          SELECT $4,id,NULL,$5,$6 FROM room ON CONFLICT(id) DO NOTHING RETURNING id
+        ), changed AS (
+          UPDATE region_projects SET updated=$7 WHERE id=(SELECT id FROM room) AND (
+            EXISTS(SELECT 1 FROM received) OR
+            EXISTS(SELECT 1 FROM region_messages WHERE id=$4 AND project=$1 AND body=$5 AND sent=$6)
+          ) RETURNING id
+        ) SELECT EXISTS(SELECT 1 FROM room) AS allowed, EXISTS(SELECT 1 FROM changed) AS applied`,
+        [project,to,from,id,text,at,Date.now()], {reusePlan:true}).rows[0];
+      if (!result?.allowed) deny();
+      if (!result.applied) conflict();
+      return;
+    }
     const room = this.room(raw.projectId);
     if (room.local !== to || room.peer !== from) deny();
     if (raw.type === "close") {
@@ -203,10 +244,7 @@ export class RegionService {
     } else {
       if (room.state !== "active") deny();
       if (raw.type === "message") {
-        const id = globalRef(raw.id, this.relay.peer);
-        const at = field(raw.at, 32);
-        if (!Number.isFinite(Date.parse(at))) invalid();
-        const text = field(raw.text, 4000);
+        const {id,text,at} = incomingMessage(raw,this.relay.peer);
         const inserted = this.db.prepare("INSERT INTO region_messages VALUES (?,?,NULL,?,?) ON CONFLICT(id) DO NOTHING")
           .run(id,room.id,text,at);
         if (!inserted.changes) {
@@ -224,7 +262,7 @@ export class RegionService {
   private duplicate(owner: string, key: unknown, content: unknown) {
     const request = field(key, 128);
     const fingerprint = digest(content);
-    const inserted = this.db.prepare("INSERT INTO region_requests VALUES (?,?,?) ON CONFLICT(owner,request) DO NOTHING")
+    const inserted = this.db.prepare("INSERT INTO region_requests(owner,request,fingerprint) VALUES (?,?,?) ON CONFLICT(owner,request) DO NOTHING")
       .run(owner,request,fingerprint);
     if (inserted.changes) return false;
     const found = this.db.prepare("SELECT fingerprint FROM region_requests WHERE owner=? AND request=?")
@@ -235,20 +273,50 @@ export class RegionService {
     return true;
   }
 
-  private act(owner: string, input: Input) {
+  private act(owner: string, input: Input): Account | undefined {
     const {kind, consentTo, ...fields} = input;
-    const {globalId} = this.identity(owner);
     if (typeof kind !== "string") invalid();
     if (!["unpublish","close","stop","suggest","dismiss"].includes(kind) && consentTo !== this.relay.peer) {
       throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 403, "请本人核对跨区内容及接收地区后确认。");
     }
-    const recordDecision = () => {
-      this.db.prepare("INSERT INTO region_decisions VALUES (?,?,?,?,?,?)")
-        .run(owner,this.relay.peer,kind,typeof fields.projectId === "string" ? fields.projectId : null,digest(fields),Date.now());
-    };
+    const decision = () => [owner,this.relay.peer,kind,typeof fields.projectId === "string" ? fields.projectId : null,
+      digest(fields),Date.now()] as const;
+    const recordDecision = () => this.db.prepare("INSERT INTO region_decisions VALUES (?,?,?,?,?,?)").run(...decision());
+    if (kind === "message") {
+      // Recheck both owner and local identity in the same writer transaction.
+      // A valid room already has an account, so creation is never needed.
+      const room = prepareHotRead(this.db, `SELECT ${roomFields},a.gid,a.alias,a.summary
+        FROM region_projects p JOIN region_accounts a ON a.actor=p.owner AND a.gid=p.local
+        WHERE p.id=? AND p.owner=?`).get(field(fields.projectId,64),owner) as unknown as (Room & Account) | undefined;
+      if (!room || room.state === "closed") deny();
+      if (room.state !== "active") conflict();
+      const text = field(fields.text,4000);
+      if (this.duplicate(owner,fields.requestId,[kind,room.id,text])) return room;
+      const id = this.relay.region+":"+randomUUID();
+      const at = new Date().toISOString();
+      if (isPostgres(this.db)) {
+        const event = this.enqueue(room,kind,{id,at,text});
+        // A single statement within the same transaction as request/queue.
+        // Keep the project UPDATE so the revision trigger remains authoritative.
+        pgNative(this.db,`WITH consent AS (
+            INSERT INTO region_decisions(owner,destination,action,project,fingerprint,decided) VALUES($1,$2,$3,$4,$5,$6)
+          ), dispatch AS (
+            INSERT INTO region_dispatch(event,project,action,round) VALUES($7,$8,$3,NULL)
+          ), message AS (
+            INSERT INTO region_messages(id,project,outbound,body,sent) VALUES($9,$8,$7,$10,$11)
+          ) UPDATE region_projects SET last_event=$7,updated=$6 WHERE id=$8`,
+          [...decision(),event,room.id,id,text,at], {reusePlan:true});
+      } else {
+        recordDecision();
+        const event = this.send(room,kind,{id,at,text});
+        this.db.prepare("INSERT INTO region_messages VALUES (?,?,?,?,?)").run(id,room.id,event,text,at);
+      }
+      return room;
+    }
+    const {globalId} = this.identity(owner);
     // A retry with the original request ID replays an existing decision. Only
     // record consent once, after validating both the key and its content.
-    if (!["suggest","dismiss","invite","message"].includes(kind)) recordDecision();
+    if (!["suggest","dismiss","invite"].includes(kind)) recordDecision();
     if (kind === "search") return;
     if (kind === "publish" || kind === "unpublish") {
       this.db.prepare("UPDATE region_accounts SET alias=?,summary=? WHERE actor=?")
@@ -280,15 +348,7 @@ export class RegionService {
       return;
     }
     if (room.state !== "active") conflict();
-    if (kind === "message") {
-      const text = field(fields.text,4000);
-      if (this.duplicate(owner,fields.requestId,[kind,room.id,text])) return;
-      recordDecision();
-      const id = this.relay.region+":"+randomUUID();
-      const at = new Date().toISOString();
-      const event = this.send(room,"message",{id,at,text});
-      this.db.prepare("INSERT INTO region_messages VALUES (?,?,?,?,?)").run(id,room.id,event,text,at);
-    } else if (kind === "suggest") {
+    if (kind === "suggest") {
       const text = field(fields.text,4000);
       if (Number(this.db.prepare("SELECT COUNT(*) AS n FROM region_suggestions WHERE project=?").get(room.id)?.n) >= 20) {
         throw new BotCampApiError(API_ERROR_CODES.RATE_LIMITED, 429, "请本人先处理已有的本地建议。");
@@ -328,8 +388,8 @@ export class RegionService {
     return cards;
   }
 
-  private metadata(owner: string) {
-    const row = this.db.prepare("SELECT gid,alias,summary FROM region_accounts WHERE actor=?").get(owner);
+  private metadata(owner: string, account?: Account) {
+    const row = account ?? prepareHotRead(this.db,"SELECT gid,alias,summary FROM region_accounts WHERE actor=?").get(owner);
     if (!row) deny();
     const globalId = String(row.gid);
     return {
@@ -340,23 +400,20 @@ export class RegionService {
   }
 
   async request(owner: string, input?: unknown): Promise<RegionHome> {
-    const home = (cards: RegionCard[]) => {
+    const home = (cards: RegionCard[], account?: Account) => {
       // act has already ensured the identity in the write path.
       if (input === undefined) this.identity(owner);
-      const rooms = this.db.prepare("SELECT * FROM region_projects WHERE owner=? ORDER BY updated DESC,id").all(owner);
+      const rooms = prepareHotRead(this.db,`${viewRooms} WHERE p.owner=? ORDER BY p.updated DESC,p.id`).all(owner);
       return {
-        ...this.metadata(owner), cards,
-        projects:rooms.map(r => this.view(r as unknown as Room)),
+        ...this.metadata(owner, account), cards,
+        projects:rooms.map(r => this.view(r as unknown as ViewRoom)),
       };
     };
     // Send and render the committed view under the same writer lock. Remote
     // searches still cross an await and must never keep a transaction open.
     if (object(input) && input.kind === "message") {
       this.assertWritable();
-      return this.store.runAtomicTransaction(() => {
-        this.act(owner,input);
-        return home([]);
-      });
+      return this.store.runAtomicTransaction(() => home([],this.act(owner,input)));
     }
     const cards = await this.dispatch(owner, input);
     // Legacy reads ordinarily advance work. In backup mode they only render
@@ -367,7 +424,11 @@ export class RegionService {
   async sync(owner: string, cursor?: string, input?: unknown): Promise<RegionSyncResult> {
     if (cursor !== undefined && !/^[a-f0-9]{64}$/.test(cursor)) invalid();
     const cards = input === undefined ? undefined : await this.dispatch(owner, input);
-    return this.revisions.read(owner, this.metadata(owner), cursor, cards, id => this.view(this.room(id), true));
+    return this.revisions.read(owner, this.metadata(owner), cursor, cards, id => {
+      const row = prepareHotRead(this.db,`${viewRooms} WHERE p.id=? AND p.owner=?`).get(id,owner);
+      if (!row) deny();
+      return this.view(row as unknown as ViewRoom, true);
+    });
   }
 
   messages(owner: string, projectId: string, before?: string, limit = 50): RegionMessagePage {
@@ -387,13 +448,16 @@ export class RegionService {
     // oldest visible message ID so an anchor cannot be moved across projects.
     // Bound receipt lookups by the requested page, including on a long-lived
     // hot project. The secondary order is also the pagination tie breaker.
-    const rows = this.db.prepare(`SELECT m.id,m.outbound,m.body,m.sent,o.state
+    // Give generic PG plans the actual bound on the two snapshot paths.
+    // Arbitrary page sizes remain parameters to avoid unbounded plan shapes.
+    const snapshotLimit = !anchor && (limit === 50 || limit === 200) ? limit+1 : undefined;
+    const rows = prepareHotRead(this.db,`SELECT m.id,m.outbound,m.body,m.sent,o.state
       FROM (SELECT id,outbound,body,sent,rowid AS position FROM region_messages
         WHERE project=? ${anchor ? "AND (sent,rowid)<(?,?)" : ""}
-        ORDER BY sent DESC,rowid DESC LIMIT ?) m
+        ORDER BY sent DESC,rowid DESC LIMIT ${snapshotLimit ?? "?"}) m
       LEFT JOIN region_outbox o ON o.id=m.outbound
       ORDER BY m.sent DESC,m.position DESC`)
-      .all(id,...(anchor ? [String(anchor.sent),Number(anchor.position)] : []),limit+1);
+      .all(id,...(anchor ? [String(anchor.sent),Number(anchor.position)] : []),...(snapshotLimit ? [] : [limit+1]));
     const more = rows.length > limit;
     if (more) rows.pop();
     return {
@@ -405,14 +469,16 @@ export class RegionService {
     };
   }
 
-  private view(r: Room, incremental = false): RegionProject {
-    const work = r.state === "closed" ? null : this.work.view(context(r), !incremental && !this.store.isBackupInProgress());
+  private view(r: ViewRoom, incremental = false): RegionProject {
+    const advance = !incremental && !this.store.isBackupInProgress();
+    const work = r.state === "closed" || !r.has_work ? null : this.work.view(context(r), advance);
     const {messages, before} = this.page(r.id, incremental ? 50 : 200);
     return {
       id:r.id, title:r.title, isHost:!!r.host, peerId:r.peer, state:r.state, work,
-      delivery:r.last_event ? this.relay.status(r.last_event) : "delivered",
+      // Advancing work can cancel a previously pending grant in this transaction.
+      delivery:!r.last_event ? "delivered" : advance && work ? this.relay.status(r.last_event) : deliveryStatus(r.receipt),
       messages, ...(incremental ? {before} : {}),
-      proposals:this.db.prepare("SELECT id,body FROM region_suggestions WHERE project=? ORDER BY rowid").all(r.id)
+      proposals:!r.has_proposals ? [] : this.db.prepare("SELECT id,body FROM region_suggestions WHERE project=? ORDER BY rowid").all(r.id)
         .map(s => ({id:String(s.id),text:String(s.body)})),
     };
   }

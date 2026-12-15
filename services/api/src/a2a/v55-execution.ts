@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import { API_ERROR_CODES, BotCampApiError, type V55Provider } from "@botcamp/contracts";
 import type { PlatformStore, RunnerBotJobView } from "../platform-store.js";
+import { prepareHotRead } from "../storage/postgres.js";
 
 interface Target {
   readonly ownerActorId: string;
@@ -92,7 +93,7 @@ export class V55Execution {
   listDevices(ownerActorId: string) {
     const now = Date.now();
     const cutoff = now - 45_000;
-    const rows = this.db.prepare(`
+    const rows = prepareHotRead(this.db, `
       SELECT d.device_id, d.device_label, d.last_seen_at, EXISTS (
         SELECT 1 FROM runner_bot_jobs j
         WHERE j.job_kind = 'v55_text' AND j.target_device_id = d.device_id
@@ -113,7 +114,7 @@ export class V55Execution {
   }
 
   listBots(ownerActorId: string): readonly ProjectBot[] {
-    return this.db.prepare(`
+    return prepareHotRead(this.db, `
       SELECT actor_id, handle, display_name, oar_runtime_family FROM platform_actors
       WHERE kind = 'bot' AND bot_engine = 'local_oar' AND owner_actor_id = ?
         AND oar_runtime_family IN ('codex', 'claude') ORDER BY created_at, actor_id

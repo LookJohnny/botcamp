@@ -86,6 +86,10 @@ async function pair(concurrency: number) {
       return gateway.platformEvents;
     }
     return {url,start,request,signup,person,store,events,disconnect:(value:boolean)=>{offline=value;},
+      relay:()=> {
+        if (!gateway?.regions) throw Error("Gateway is offline");
+        return gateway.regions.relay;
+      },
       flush:()=> {
         if (!gateway?.regions) throw Error("Gateway is offline");
         return gateway.regions.pump();
@@ -219,6 +223,38 @@ it.each([1,4])("replays a disk queue after restart, deduplicates at both ends an
   expect((await a.home()).projects[0]).toMatchObject({state:"closed",work:null});
   expect((await b.home()).projects[0]?.messages).toHaveLength(1);
   expect(await a.cli("message",{...msg,requestId:"again"})).toMatchObject({ok:false,error:{http_status:403}});
+},15000);
+
+it("rolls back an entire failed message batch, then retries without losing receipts or bypassing project checks",async()=>{
+  vi.spyOn(RegionService.prototype,"start").mockImplementation(() => {});
+  const {cn,us,a,b,projectId} = await project(4);
+  const db = us.store().getDatabaseHandle();
+  const receipts = () => db.prepare("SELECT count(*) AS n FROM region_inbox").get()?.n;
+  const before = receipts();
+  db.exec("CREATE UNIQUE INDEX fail_duplicate_body ON region_messages(body)");
+  const message = {projectId,text:"same content",consentTo:"us"};
+  await a.home("message",{...message,requestId:"a"});
+  await a.home("message",{...message,requestId:"b"});
+  await cn.flush();
+  expect((await b.home()).projects[0]?.messages).toHaveLength(0);
+  expect(receipts()).toBe(before);
+  expect(cn.relay().backlog()).toMatchObject({pending:2,maxAttempts:1});
+  db.exec("DROP INDEX fail_duplicate_body");
+  await cn.flush();
+  const messages = (await b.home()).projects[0]?.messages;
+  expect(messages).toHaveLength(2);
+  const first = messages?.[0];
+  if (!first) throw Error("Expected replayed message");
+  const relay = cn.relay();
+  const body = {type:"message",projectId,from:a.globalId,to:b.globalId,id:first.id,text:first.text,at:first.at};
+  const replay = relay.enqueue(body);
+  const altered = relay.enqueue({...body,text:"changed"});
+  const foreign = relay.enqueue({...body,from:"cn:"+randomUUID(),id:"cn:"+randomUUID()});
+  const last = relay.enqueue({...body,id:"cn:"+randomUUID(),at:new Date().toISOString(),text:"last"});
+  await cn.flush();
+  expect([replay,altered,foreign,last].map(id=>relay.status(id))).toEqual(["delivered","rejected","rejected","delivered"]);
+  expect((await b.home()).projects[0]?.messages.map(m=>m.text)).toEqual(["same content","same content","last"]);
+  expect(relay.backlog().pending).toBe(0);
 },15000);
 
 it.each([1,4])("restricts MCP to delegated status, preapproved search and local suggestions through logout (concurrency %i)",async concurrency=>{

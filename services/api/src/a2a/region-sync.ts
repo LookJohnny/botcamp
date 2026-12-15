@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { RegionHome, RegionProject, RegionSyncResult } from "@botcamp/contracts";
+import { prepareHotRead } from "../storage/postgres.js";
 
 type Metadata = Omit<RegionHome, "cards" | "projects">;
 interface Checkpoint { globalId: string; dataVersion: number; revision: number; targets: string }
@@ -58,7 +59,7 @@ export class RegionRevisions {
     // External SQLite writers bypass local TEMP triggers. PostgreSQL instead
     // invalidates old checkpoints when the shared revision table is replaced.
     const dataVersion = Number(this.db.prepare("PRAGMA data_version").get()?.data_version);
-    const rows = this.db.prepare(`SELECT p.id, coalesce(v.revision,0) AS revision
+    const rows = prepareHotRead(this.db, `SELECT p.id, coalesce(v.revision,0) AS revision
       FROM region_projects p LEFT JOIN temp.region_revisions v ON v.project=p.id
       WHERE p.owner=? AND p.local=? ORDER BY p.updated DESC,p.id`).all(owner, metadata.globalId) as
         unknown as {id: string; revision: number}[];

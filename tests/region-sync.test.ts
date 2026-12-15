@@ -72,6 +72,29 @@ it("uses bounded SQL and pages ties in both directions of the delivery log witho
   expect(ack.projects[0]?.delivery).toBe("pending");
 });
 
+it("rolls back dispatch, queue, decisions, revisions and retry keys on an outbound insert failure",async()=>{
+  const {service,owner,db,projectId,sync,send} = await fixture();
+  const first = await send(1);
+  const message = {kind:"message",projectId,consentTo:"us",text:"body-1",requestId:"retry"};
+  // A real storage error after the queue insert. Neither a retry key nor an
+  // unfillable FIFO gap can survive the failed transaction.
+  db.exec("CREATE UNIQUE INDEX fail_duplicate_body ON region_messages(body)");
+  await expect(service.request(owner,message)).rejects.toThrow(/unique/i);
+  db.exec("DROP INDEX fail_duplicate_body");
+  expect(await sync(first.cursor)).toMatchObject({mode:"unchanged"});
+  for (const table of ["region_outbox","region_requests","region_decisions","region_messages","region_dispatch"]) {
+    expect(db.prepare("SELECT count(*) AS n FROM "+table).get()?.n).toBe(1);
+  }
+  const second = await service.request(owner,message);
+  expect(second.projects[0]?.messages).toHaveLength(2);
+  expect(await service.request(owner,message)).toEqual(second);
+  await expect(service.request(owner,{...message,text:"other"})).rejects.toMatchObject({httpStatus:409});
+  expect(db.prepare("SELECT seq FROM region_outbox ORDER BY seq").all()).toEqual([{seq:1},{seq:2}]);
+  for (const table of ["region_requests","region_decisions","region_messages","region_dispatch"]) {
+    expect(db.prepare("SELECT count(*) AS n FROM "+table).get()?.n).toBe(2);
+  }
+});
+
 it.each(["expiry","revocation"])("ignores rolled-back changes and redacts work on grant %s without writing during a backup",async reason=>{
   const {service,store,owner,db,projectId,sync} = await fixture();
   const snapshot = await sync(undefined,{kind:"propose",projectId,round:0,goal:"Goal",consentTo:"us"});

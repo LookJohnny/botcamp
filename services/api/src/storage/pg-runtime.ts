@@ -33,7 +33,7 @@ const readers:Record<string,string>={
   workspace_task_reviews:workspace,
   platform_task_scoped_grants:"false",
 };
-export const protectedTables=[...Object.keys(readers),"__bc_sse_ticket","__bc_feed_snapshot","br_intents","br_exchange","br_identity","br_personal","br_personal_links"];
+export const protectedTables=[...Object.keys(readers),"__bc_sse_ticket","__bc_feed_snapshot","br_intents","br_exchange","br_identity","br_personal","br_personal_links","br_sync_inbox","br_sync_sources"];
 
 export function initSharedState(db:DatabaseSync) {
   pgNative(db,`
@@ -53,13 +53,15 @@ export function initSharedState(db:DatabaseSync) {
     ${policy("__bc_sse_ticket","false","false")}
     ${policy("__bc_feed_snapshot",own,own)}`);
 }
-export function initRankPolicies(db:DatabaseSync, includePersonal=true) {
+export function initRankPolicies(db:DatabaseSync, includePersonal=true, includeSync=includePersonal) {
   if (!isPostgres(db)) return;
   // A peer's active intent is evaluated by the server only inside the
   // authorized scope. Disclosure is a separate, narrower projection.
   const visible = `(${own}) OR (current_setting('botcamp.mode',true)='request'
     AND scope=current_setting('botcamp.scope',true) AND status='active')`;
+  const inbox = `${own} AND scope=current_setting('botcamp.scope',true)`;
   pgNative(db,policy("br_intents",visible,own)+policy("br_identity",own,own)+policy("br_exchange",own,own)
+    +(includeSync ? policy("br_sync_sources",inbox,inbox)+policy("br_sync_inbox",inbox,inbox) : "")
     +(includePersonal ? policy("br_personal",own,own)+policy("br_personal_links",own,own) : ""));
 }
 

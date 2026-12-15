@@ -103,10 +103,10 @@ class PostgresStore {
     }
     return response;
   }
-  native(sql:string,args:SQLInputValue[]=[]):Result{
+  native(sql:string,args:SQLInputValue[]=[],reusePlan=false):Result{
     if(this.closed)throw new Error("Database is closed");
     Atomics.store(this.signal,0,0);
-    this.channel.port1.postMessage({sql,args});
+    this.channel.port1.postMessage({sql,args,reusePlan});
     let result:Result;
     try{result=this.receive();}
     catch(error){
@@ -144,7 +144,7 @@ class PostgresStore {
     catch(e){this.native("ROLLBACK");throw e;}
   }
 
-  private statement(text:string,args:SQLInputValue[]):Result{
+  private statement(text:string,args:SQLInputValue[],reusePlan=false):Result{
     const sql=text.trim().replace(/;\s*$/,"");
     if(!sql)return none();
     if(/^BEGIN\b/i.test(sql)){this.begin(/IMMEDIATE|EXCLUSIVE/i.test(sql));return none();}
@@ -178,7 +178,7 @@ class PostgresStore {
       this.plans.set(sql,plan);
     }
     if(!plan.trim())return none();
-    const result=this.native(plan,args);
+    const result=this.native(plan,args,reusePlan);
     for(const row of result.rows){
       delete row.__bc_rowid;
       delete row.__bc_fts;
@@ -194,8 +194,8 @@ class PostgresStore {
   function(name:string){
     if(!["unicode_lower","__a2a_before_deadline"].includes(name))throw new Error("Missing PostgreSQL function");
   }
-  prepare(sql:string){
-    const run=(...args:SQLInputValue[])=>this.statement(sql,args);
+  prepare(sql:string,reusePlan=false){
+    const run=(...args:SQLInputValue[])=>this.statement(sql,args,reusePlan);
     return {
       get:(...args:SQLInputValue[])=>run(...args).rows[0],
       all:(...args:SQLInputValue[])=>run(...args).rows,
@@ -223,8 +223,14 @@ export function openPostgres(options:PostgresOptions):DatabaseSync{
   return new PostgresStore(options) as unknown as DatabaseSync;
 }
 export function isPostgres(db:DatabaseSync):boolean{return db instanceof PostgresStore;}
-export function pgNative(db:DatabaseSync,sql:string,args:SQLInputValue[]=[]):Result{
+// Opt in only for parameterized SQL with fixed projections. SELECT * may
+// change its result type during a rolling migration and invalidate a PG plan.
+export function prepareHotRead(db:DatabaseSync,sql:string){
+  const session:unknown=db;
+  return session instanceof PostgresStore ? session.prepare(sql,true) as unknown as ReturnType<DatabaseSync["prepare"]> : db.prepare(sql);
+}
+export function pgNative(db:DatabaseSync,sql:string,args:SQLInputValue[]=[],options?:{reusePlan:true}):Result{
   const session=db as unknown;
   if(!(session instanceof PostgresStore))throw new TypeError("PostgreSQL connection required");
-  return session.native(sql,args);
+  return session.native(sql,args,options?.reusePlan);
 }
