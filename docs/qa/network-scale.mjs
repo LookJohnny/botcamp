@@ -243,10 +243,13 @@ async function coordinate() {
       let reported = false;
       c.on("error",fail);
       c.on("message",message=>{ if (message?.gateway) reported = true; });
-      exits.push(new Promise(resolve=>c.once("close",code=>{
-        if (code!==0 || !reported) fail();
-        resolve();
-      })));
+      exits.push(new Promise(resolve=>{
+        if (!c.pid) return resolve(); // Spawn failure reports via "error" only.
+        c.once("exit",code=>{
+          if (code!==0 || !reported) fail();
+          resolve();
+        });
+      }));
     }
     let ready, holdMs;
     for (let phase=1; phase<=phases.length; phase++) {
