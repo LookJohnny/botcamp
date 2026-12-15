@@ -76,8 +76,12 @@ export class HttpAdmission {
       this.bytes -= held;
       this.active--;
     };
-    res.once("close", release);
-    res.once("finish", release);
+    // Embedded transports may finish synchronously without stream notifications.
+    const streaming = typeof res.once === "function";
+    if (streaming) {
+      res.once("close", release);
+      res.once("finish", release);
+    }
     req.once("aborted", release);
     req.once("error", release);
     req.on("data", (chunk: Buffer) => {
@@ -103,7 +107,7 @@ export class HttpAdmission {
         } else res.destroy();
       }).finally(() => {
         processing = false;
-        if (res.writableFinished || res.destroyed) release();
+        if (!streaming || res.writableFinished || res.destroyed) release();
       });
     });
   }
