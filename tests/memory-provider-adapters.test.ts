@@ -83,3 +83,17 @@ it("honors an explicit refusal about the previous message only within its select
   expect(read(lines(first,{...withdrawal,sessionId:"another"}),"claude").items)
     .toMatchObject([{item:{text:original}}]);
 });
+
+it.each(syncSources)("rejects opt-outs misclassified as a boundary for %s without discarding legitimate restrictions", source => {
+  const action = {source,op:"add",kind:"boundary"};
+  const valid = supplementMemorySync({...action,original:"工作日只能在下午参加会议。"});
+  expect(parseMemorySync(valid)).toEqual(valid);
+  const empty = {...valid,items:[]};
+  expect(parseMemorySync(empty)).toEqual(empty);
+  const refused = "请勿分享或保存我的行程。我明晚去上海打网球。";
+  const invalid = {...valid.items[0],text:refused,quote:refused};
+  expect(() => supplementMemorySync({...action,original:refused})).toThrow(/禁止分享/u);
+  for (const items of [[invalid],[...valid.items,invalid]]) {
+    expect(() => parseMemorySync({...valid,items})).toThrow(/禁止分享/u);
+  }
+});

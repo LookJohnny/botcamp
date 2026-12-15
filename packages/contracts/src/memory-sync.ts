@@ -77,7 +77,7 @@ export function memorySyncPrompt(source:SyncSource,mode:SyncMode="once"):string 
     .replaceAll("{{now}}",mode==="once" ? "" : ',"now":"<当前时间>"')
     .replaceAll("{{at}}",mode==="once" ? "" : '"at":"<消息时间>",')
     .replaceAll("{{previousAt}}",mode==="once" ? "" : ',"previousAt":"<旧消息时间>"');
-  return mode === "once" ? prompt + "\n最后检查一遍：更正和取消都需要两句不同的原话，previous 来自较早的 user 消息，text 和 quote 来自较晚的 user 消息。不再需要原来的事项时，必须保留一条 retire 变更供本人核对。禁止分享或保存的指令不能记为 boundary，包含这种指令的整条发言都要跳过。如果同一件事先提出再取消，提取的是取消这件事的事实。此时 items 只有一条 retire，不能是空数组。例如先想租相机、后来取消租赁，应记为撤回，不能遗漏。这里只演示分类，禁止把示例写入结果。" : prompt;
+  return mode === "once" ? prompt + "\n最后检查一遍：更正和取消都需要两句不同的原话，previous 来自较早的 user 消息，text 和 quote 来自较晚的 user 消息。不再需要原来的事项时，必须保留一条 retire 变更供本人核对。先区分两种意思。拒绝保存或分享是拒绝授权，整条消息不得摘录，也不能作为 boundary。只有这种消息时返回 current 和空数组 []。撤回原需求是更新合作状态，必须输出 retire。如果同一件事先提出再取消，提取的是取消这件事的事实。此时 items 只有一条 retire，不能是空数组。例如先想租相机、后来取消租赁，应记为撤回，不能遗漏。这里只演示分类，禁止把示例写入结果。" : prompt;
 }
 
 function fail(): never {
