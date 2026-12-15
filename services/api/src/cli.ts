@@ -13,7 +13,7 @@ import {
 import {postgresFromEnv} from "./storage/postgres.js";
 import {redisBusFromEnv} from "./storage/redis-bus.js";
 import {
-  exportMemory, importMemory, isPersonalSelection, memoryImportMaxBytes, personalPrompt, parsePersonalSummary, reviewMemory,
+  exportMemory, importMemory, isPersonalSelection, memoryImportMaxBytes, personalPrompt, parsePersonalSummary, reconcileMemory, reviewMemory,
   memoryProviders, syncModes, syncSources, checkMemorySyncAction, isSyncWriteKey, previewMemorySupplement, previewMemorySync,
   syncInboxReceipt, syncInboxRequest, syncTemplate,
   type PersonalAction, type PersonalView,
@@ -430,7 +430,8 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     incremental:"Optional ifRevision from the last list. Include known, its ordered id/version pairs, for concurrent edits. A delta contains changed items and, when changed, the complete new id/version order. Otherwise replace the whole list.",
     scope:"Supply circleId on each operation to use the owner's separate archive in that circle.",
     privacy:"Use --json - to read a human-confirmed action from standard input. Matching requires separate permission and publication.",
-    offline:"collab personal prompt [source] | parse [source] | import [source] [--recent] | review. Supply the summary, original text or review JSON on stdin.",
+    offline:"collab personal prompt [source] | parse [source] | import [source] [--recent] | review | reconcile. Supply the summary, original text or review JSON on stdin.",
+    reconcile:{text:"selected statements or transcript",summary:"assistant summary",source:"optional label",known:["optional previously selected statement"],recent:false},
     review:{draft:"summary to check",original:"optional source excerpt"},
     export:"collab personal export (--db-path FILE | --api-url URL | --postgres) --json -",
     sync:"collab personal sync --help",
@@ -448,6 +449,11 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     } catch {
       invalidCli("Check the source and the supplied UTF-8 chat or memory export.");
     }
+  }
+  if (args[0] === "personal" && args[1] === "reconcile") {
+    if (args.length !== 2) invalidCli("Use collab personal reconcile < file.");
+    try { return reconcileMemory(JSON.parse(readMemoryInput(stdinFd, memoryImportMaxBytes * 2))); }
+    catch { invalidCli("Supply selected text and summary, optionally source, recent and known statements."); }
   }
   if (args[0] === "personal" && args[1] === "review") {
     if (args.length !== 2) invalidCli("Use collab personal review < file.");

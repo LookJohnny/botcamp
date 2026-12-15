@@ -54,6 +54,7 @@ export * from "./botrank-capability.js";
 export * from "./botrank.js";
 export * from "./personal-agent.js";
 export * from "./memory-import.js";
+export * from "./memory-reconcile.js";
 export * from "./memory-review.js";
 export * from "./mobile-notify.js";
 export * from "./memory-providers.js";

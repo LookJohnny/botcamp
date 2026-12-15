@@ -4,7 +4,7 @@ import { halfDayMs, messageTime } from "./memory-time.js";
 /** Offline preview only. File names, external IDs, hidden messages and claims
  * about identity or consent never become profile fields. */
 import { redactBotcampMemorySecrets } from "./cli-memory.js";
-import { personalKinds, personalText, type MemoryCandidate, type PersonalKind } from "./personal-agent.js";
+import { classifyMemory, personalKinds, personalText, type MemoryCandidate, type PersonalKind } from "./personal-agent.js";
 
 export const memoryImportMaxBytes = 8 * 1024 * 1024;
 const previewLimit = 300;
@@ -15,21 +15,21 @@ export interface MemoryImportResult {
   redactions: number;
   warnings: string[];
   truncated: boolean;
+  /** Number of already selected statements excluded from this local delta. */
+  unchanged?: number;
+}
+
+export function memoryTextKey(value: string) {
+  return value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+export function memoryIsConfidential(value: string) {
+  return confidential.test(value.normalize("NFKC"));
 }
 
 type Dict = Record<string, unknown>;
 function record(v: unknown): v is Dict {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function classify(text: string): PersonalKind {
-  if (/从未|不考虑|暂不|禁止|不接受|不愿|never (?:led|worked)|not open to/iu.test(text) &&
-      !/寻找|想找|求购|采购|招聘|looking for/iu.test(text)) return "boundary";
-  if (/采购|购买|求购|寻找|想找|招[募聘]|需要|找.{0,16}搭[子档]|求职|希望融资|\b(?:looking for|need|buy|want|seek|hiring)\b/iu.test(text)) return "need";
-  if (/供应|供货|可提供|能提供|接单|承接|\b(?:supply|supplier|offer|provide)\b/iu.test(text)) return "offer";
-  if (/负责|主导|独立完成|参与过|\bI (?:led|worked|implemented)\b/iu.test(text)) return "ability";
-  if (/兴趣|爱好|喜欢|\bhobb(?:y|ies)\b/iu.test(text)) return "interest";
-  return "preference";
 }
 
 const hidden = "【已隐藏】";
@@ -130,9 +130,15 @@ const supplements: [RegExp, RegExp][] = [
 // Only a specific backward reference to the immediately preceding user turn
 // can retire a draft. Recency, shared keywords and an assistant's paraphrase
 // alone cannot change any other item.
-function continuation(previous: string, next: string): "replace" | "append" | undefined {
+function continuation(previous: string, next: string): "replace" | "append" | "withdraw" | undefined {
   if (/[?？]/u.test(next) || /另(?:一|外一)|其他订单|\b(?:another|different) (?:order|project|job)\b/iu.test(next)) return;
-  if (replaceLast.test(next)) return "replace";
+  const replace = replaceLast.exec(next);
+  if (replace) {
+    const rest = next.slice(replace[0].length);
+    if (/^[\s。.!！]*$/u.test(rest)) return "withdraw";
+    if (/^(?:[\s。，,、.!！:：;；]|改为|改成)/u.test(rest)) return "replace";
+    return;
+  }
   const cancelled = cancelledItinerary(next);
   if (cancelled && previous.includes(cancelled.subject) &&
       /(?:去|出发|约|打球|搭子|单打|双打|计划|行程|安排|打算|机票|车票|出差|旅游)/u.test(previous) &&
@@ -258,7 +264,9 @@ function jsonInput(text: string): unknown {
 
 /** A local, inert extraction. The caller must separately review and select
  * entries. No field in an imported message grants matching or publication. */
-export function importMemory(text: string, source: string, options: number | { now?: number; recent?: boolean } = {}): MemoryImportResult {
+export function importMemory(text: string, source: string, options: number | {
+  now?: number; recent?: boolean; known?: readonly string[];
+} = {}): MemoryImportResult {
   const now = typeof options === "number" ? options : options.now ?? Date.now();
   const recent = typeof options === "object" && options.recent === true;
   if (!Number.isSafeInteger(now) || now <= 0) throw new Error("请检查本机时间。");
@@ -271,6 +279,15 @@ export function importMemory(text: string, source: string, options: number | { n
   }
   const label = personalText(source, 40);
   if (maskMemoryText(label)?.count !== 0) throw new Error("请勿在来源中填写敏感信息。");
+  const known = typeof options === "object" ? options.known : undefined;
+  if (known !== undefined && (!Array.isArray(known) || known.length > previewLimit ||
+      known.some(t => typeof t !== "string" || !t.trim() || t.length > 800))) {
+    throw new Error("请提供最多 300 条已核对原话。");
+  }
+  const accepted = new Set(known?.map(memoryTextKey));
+  // Resolve supplements and corrections before comparing the completed
+  // statement. A known prefix can have a new delivery deadline attached.
+  const limit = previewLimit + accepted.size;
   const result: MemoryImportResult = { items: [], skipped: 0, redactions: 0, warnings: [], truncated: false };
   const warnings = new Set<string>(), seen = new Set<string>();
   const skip = (message?: string): undefined => {
@@ -284,10 +301,9 @@ export function importMemory(text: string, source: string, options: number | { n
     if (records > recordLimit) throw new Error("记录过多，请按对话分批导入。");
   }
 
-  const keyOf = (value: string) => value.normalize("NFKC").replace(/\s+/gu, " ").toLowerCase();
   function removePrevious(previous: MemoryCandidate) {
     result.items.pop();
-    seen.delete(keyOf(previous.item.text));
+    seen.delete(memoryTextKey(previous.item.text));
     result.redactions -= previous.redactions;
   }
   function truncate() {
@@ -305,17 +321,16 @@ export function importMemory(text: string, source: string, options: number | { n
     if (recent && (observedAt === undefined || observedAt > now || observedAt < now - halfDayMs)) {
       return skip("最近 12 小时只保留时间明确且在范围内的本人消息。");
     }
-    if (origin === "chat") {
-      const folded = body.normalize("NFKC");
-      if (confidential.test(folded)) {
-        if (previous && previous === result.items.at(-1) && excludesPrevious(folded)) {
+    if (origin === "chat" || origin === "original") {
+      if (memoryIsConfidential(body)) {
+        if (previous && previous === result.items.at(-1) && excludesPrevious(body.normalize("NFKC"))) {
           removePrevious(previous);
           skip("已按本人明确要求跳过同一对话中的上一条消息。");
         }
         return skip("已跳过含有保密或禁止保存要求的整条消息。");
       }
     }
-    if (!previous && result.items.length >= previewLimit) return truncate();
+    if (!previous && result.items.length >= limit) return truncate();
     if (body.length > 800) return skip("已跳过超过 800 字符的内容，请保留完整条件后单独整理。");
     if (containsOtherSpeaker(body)) return skip("已跳过包含引用或其他角色的内容，请只粘贴本人原话。");
     const safe = maskMemoryText(body);
@@ -327,6 +342,10 @@ export function importMemory(text: string, source: string, options: number | { n
       const link = continuation(previous.item.text, safe.text);
       if (link) {
         removePrevious(previous);
+        if (link === "withdraw") {
+          skip();
+          return skip("已跳过本人明确撤销的上一条及撤销指令。如该条已入档，请单独撤回。");
+        }
         if (link === "replace") {
           skip("已跳过同一对话中被明确撤销的上一条，请核对新的要求。");
         } else {
@@ -343,14 +362,14 @@ export function importMemory(text: string, source: string, options: number | { n
         }
       }
     }
-    if (result.items.length >= previewLimit) return truncate();
-    const key = keyOf(safe.text);
+    if (result.items.length >= limit) return truncate();
+    const key = memoryTextKey(safe.text);
     if (seen.has(key)) return skip("已合并重复内容。");
     seen.add(key);
     result.redactions += safe.count;
     const candidate: MemoryCandidate = {
       item: {
-        text: safe.text, kind: kind ?? classify(safe.text), basis: "inferred",
+        text: safe.text, kind: kind ?? classifyMemory(safe.text), basis: "inferred",
         source: origin === "transfer" ? "档案迁移" : label, scope: "private", days,
       },
       origin, locator, redactions: safe.count,
@@ -498,7 +517,19 @@ export function importMemory(text: string, source: string, options: number | { n
       flush(rows.length);
     } else json(data);
   } else if (raw) plain(raw);
-  if (!result.items.length) warnings.add("未找到可供核对的本人原话。");
+  if (accepted.size) {
+    let added = 0, unchanged = 0;
+    result.items = result.items.filter(({item}) => {
+      if (accepted.has(memoryTextKey(item.text))) { unchanged++; return false; }
+      if (++added <= previewLimit) return true;
+      truncate();
+      return false;
+    });
+    result.unchanged = unchanged;
+    result.redactions = result.items.reduce((count,c) => count + c.redactions, 0);
+    if (unchanged) warnings.add("已略过 " + unchanged + " 条相同原话。");
+  }
+  if (!result.items.length && !result.unchanged) warnings.add("未找到可供核对的本人原话。");
   if (result.redactions) warnings.add("已隐藏部分敏感内容，仍请核对姓名、联系方式及其他隐私。");
   result.warnings = Array.from(warnings);
   return result;

@@ -1,7 +1,7 @@
 import {randomBytes, randomUUID} from "node:crypto";
 import type {DatabaseSync} from "node:sqlite";
 import {
-  memoryProviderNames, syncSources, checkMemorySyncAction, isSyncWriteKey, parseMemorySync, reviewSyncItem,
+  memoryProviderNames, memoryTextKey, syncSources, checkMemorySyncAction, isSyncWriteKey, parseMemorySync, reviewSyncItem,
   type MemorySyncAction, type MemorySyncView, type PersonalAction, type PersonalEntry,
   type SyncDraft, type SyncItem, type SyncPacket, type SyncSource,
 } from "@botcamp/contracts";
@@ -45,8 +45,8 @@ export function sweepMemorySync(db:DatabaseSync,now=Date.now()) {
 function fingerprint(owner:string,scope:string,source:SyncSource,item:SyncItem) {
   // Coverage, timestamps and transport are not part of the claim. Replaying
   // the same claim via a Shortcut and manually must not duplicate the draft.
-  const fold = (s:string) => s.normalize("NFKC").replace(/\s+/gu," ").trim().toLowerCase();
-  return digest(owner,scope,source,item.op,item.kind,item.basis,fold(item.text),fold(item.previous??""),fold(item.quote));
+  return digest(owner,scope,source,item.op,item.kind,item.basis,
+    memoryTextKey(item.text),memoryTextKey(item.previous??""),memoryTextKey(item.quote));
 }
 
 function stage({db,owner,scope,now}:Inbox,packet:SyncPacket,channel:SyncDraft["channel"]) {

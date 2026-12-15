@@ -235,6 +235,16 @@ it("checks draft delegation and revocation on local MCP while keeping all text o
     items:[{origin:"chat",item:{text, scope:"private", source:"豆包"}}]}}});
   expect(JSON.stringify(preview)).not.toContain("私人条件");
   expect(JSON.stringify(preview)).not.toContain("模型输出");
+  const pair={text:archive,source:"豆包",summary:'{"items":[]}'};
+  const compared=await cli(["reconcile"],JSON.stringify(pair));
+  if (!compared.ok) throw Error("Local reconciliation failed");
+  expect(compared.data).toMatchObject({missing:1,status:pending,items:[{item:{text,scope:"private"}}]});
+  expect(await call("import",pair)).toMatchObject({result:{structuredContent:compared.data}});
+  expect(await call("import",{...pair,known:[text]})).toMatchObject({
+    result:{structuredContent:{items:[],unchanged:1,status:pending}},
+  });
+  expect(await call("import",{...pair,confirmed:true})).toMatchObject(denied);
+  expect((await cli(["reconcile"],JSON.stringify({...pair,confirmed:true}))).ok).toBe(false);
   expect(await call("import", {text:timestampedChat(),recent:true})).toMatchObject({
     result:{structuredContent:{items:[{item:{text}}],skipped:2,status:pending}},
   });

@@ -1,9 +1,9 @@
 import { isSyncMode, isSyncSource, memoryProviderNames, type SyncSource, type SyncMode } from "./memory-providers.js";
 import { personalKinds, personalText, type PersonalKind } from "./personal-agent.js";
 import { refusesWithdrawal, reviewMemory } from "./memory-review.js";
-import { containsOtherSpeaker } from "./memory-import.js";
+import { containsOtherSpeaker, memoryIsConfidential } from "./memory-import.js";
 import { halfDayMs, zonedTime } from "./memory-time.js";
-import { confidential, invalidSync, isMemorySyncText, memorySyncPacketLimit, unwrapSync } from "./memory-sync-guard.js";
+import { invalidSync, isMemorySyncText, memorySyncPacketLimit, unwrapSync } from "./memory-sync-guard.js";
 export { isMemorySyncText, memorySyncPacketLimit };
 export const memorySyncItemLimit = 8;
 export const memorySyncStatementLimit = 800;
@@ -220,7 +220,7 @@ export function reviewSyncItem(item:SyncItem,original?:string): {
   // Also applied to older pending drafts and the owner's corrected wording.
   if (refused(item.op,item.text,item.quote)) return {status:"mismatch",warnings:["原话未授权撤回，请核对操作。"]};
   const statements=[item.text,item.quote,item.previous ?? ""];
-  if (statements.some(text => confidential.test(text.normalize("NFKC")))) {
+  if (statements.some(memoryIsConfidential)) {
     return {status:"mismatch",warnings:["包含禁止分享或保存的内容。"]};
   }
   if (statements.some(containsOtherSpeaker)) {
