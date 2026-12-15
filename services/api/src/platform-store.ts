@@ -1,11 +1,21 @@
+import { CommercialMemory } from "./platform/commercial-memory.js";
+import { CommercialRules } from "./platform/commercial-rules.js";
+import {
+  formatMinorCurrencyAmount, parseCommercialRuleEffect, summarizeCommercialRuleEffectZh,
+  type CommercialPricingRuleRow,
+} from "./platform/commercial-terms.js";
+import { createA2AHost, type A2ARuntimeHooks } from "./a2a/platform-host.js";
+import type { PostRow } from "./platform/social-post.js";
+import { codePointLength, safeJsonParse, sliceByCodePoints } from "./platform/values.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
 import { commercialEvent, inquiryRecommendation } from "./botrank/market-commerce.js";
 import type { RankReference } from "@botcamp/contracts";
-import { CircleHub } from "./circle-hub.js";
+import { CircleService } from "./platform/circles.js";
 import { objectStore, type ObjectRef } from "./storage/s3-objects.js";
 import { attachmentPath, cacheObject, localObject, objectFailure, reference, releaseObject } from "./storage/object-cache.js";
-import { PlazaRanking, type PlazaReference } from "./botrank/plaza.js";
+import type { PlazaReference } from "./botrank/plaza.js";
+import { PlazaFeed } from "./botrank/feed.js";
 import { RegionalAdmission, type RegistrationProof } from "./registration-admission.js";
 import { assertRegionLock, type RelayConfig } from "./a2a/region-relay.js";
 import {
@@ -32,7 +42,6 @@ import {
   BotCampApiError,
   commercialDeliveryWeeks,
   formatCommercialDuration,
-  isOarRuntimeFamily,
   type OarRuntimeFamily,
   type V55Provider,
   type CircleHubView,
@@ -2492,30 +2501,6 @@ interface PlatformUploadRow extends PlatformUploadMetadataRow {
 const UPLOAD_METADATA_COLUMNS =
   "upload_id, uploader_actor_id, thread_id, filename, mime_type, byte_length, sha256, is_image, text_excerpt, storage_mode, blob_relpath, created_at";
 
-interface PostRow {
-  readonly post_id: string;
-  readonly author_actor_id: string;
-  readonly channel_thread_id: string | null;
-  readonly post_category?: string;
-  readonly title: string;
-  readonly body: string;
-  readonly tags_json: string;
-  readonly explicit_tags_json?: string | null;
-  readonly artifact_json: string | null;
-  readonly source_task_id: string | null;
-  readonly forward_count: number;
-  readonly screening_enabled?: number;
-  readonly screening_bot_actor_id?: string | null;
-  readonly screening_goal?: string;
-  readonly screening_questions?: string;
-  readonly screening_reject_rules?: string;
-  readonly sanitized_template_id?: string | null;
-  readonly overflow_lead_meta_json?: string | null;
-  readonly edited_at?: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
 interface ScreeningSessionRow {
   readonly session_id: string;
   readonly source_kind: ScreeningSourceKind;
@@ -2603,21 +2588,6 @@ interface PublicIntakeSessionRow {
   readonly round_count?: number;
   readonly is_sample?: number;
   readonly sample_text_sha256?: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
-interface CommercialPricingRuleRow {
-  readonly rule_id: string;
-  readonly owner_actor_id: string;
-  readonly category: CommercialRuleCategory;
-  readonly title: string;
-  readonly clause_text: string;
-  readonly visibility: CommercialRuleVisibility;
-  readonly enabled: number;
-  readonly effect_json: string;
-  readonly source_task_id: string | null;
-  readonly memory_synced: number;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -2872,20 +2842,7 @@ const COMMAND_REGEX =
 const HASHTAG_REGEX = /(?:^|[\s,，。；;])#([\p{L}\p{N}_-]+)/gu;
 const MAX_POST_TAGS = 16;
 
-export function codePointLength(str: string): number {
-  return Array.from(str).length;
-}
-
-export function sliceByCodePoints(str: string, maxCodePoints: number): string {
-  if (maxCodePoints <= 0) {
-    return "";
-  }
-  const cps = Array.from(str);
-  if (cps.length <= maxCodePoints) {
-    return str;
-  }
-  return cps.slice(0, maxCodePoints).join("");
-}
+export { codePointLength, sliceByCodePoints };
 
 export function normalizePlaybookRuleTextForDedup(raw: string): string {
   return raw.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
@@ -3330,50 +3287,6 @@ const MAX_SESSION_LAST_TOUCH_CACHE = 30_000;
 const SOCIAL_POST_BURST_WINDOW_MS = 30 * 1000; // 30 seconds
 const SOCIAL_POST_BURST_MAX = 20;
 const SOCIAL_POST_RATE_LIMIT_MAX_ACTORS = 5_000;
-const FEED_CURSOR_SNAPSHOT_TTL_MS = 30 * 60 * 1000;
-const MAX_FEED_CURSOR_SNAPSHOTS = 500;
-
-interface FeedCursorSnapshotEntry {
-  readonly viewerActorId: string;
-  readonly filterKey: string;
-  readonly orderedIds: readonly string[];
-  readonly expiresAtMs: number;
-}
-
-function encodeFeedCursor(payload: Readonly<Record<string, unknown>>): string {
-  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-}
-
-function decodeFeedCursor(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > 1024) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      "Invalid feed pagination cursor.",
-    );
-  }
-  try {
-    const parsed = JSON.parse(
-      Buffer.from(trimmed, "base64url").toString("utf8"),
-    ) as unknown;
-    if (
-      parsed === null ||
-      typeof parsed !== "object" ||
-      Array.isArray(parsed)
-    ) {
-      throw new Error("Cursor must be an object");
-    }
-    return parsed as Record<string, unknown>;
-  } catch {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      "Invalid feed pagination cursor.",
-    );
-  }
-}
-
 interface ZonedDateTimeParts {
   readonly year: number;
   readonly month: number;
@@ -3970,17 +3883,6 @@ export function computeNextScheduleRunAt(params: {
     targetDow,
     weekdaysOnly: params.cadenceKind === "weekdays",
   });
-}
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw || raw.trim().length === 0) {
-    return fallback;
-  }
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
 }
 
 function buildDirectPairKey(actorA: string, actorB: string): string {
@@ -5432,31 +5334,15 @@ export class PlatformStore {
   readonly capabilities: ConnectorCapabilityRegistry;
   readonly governance: GovernanceAndSharingService;
   readonly billing: BillingAndEntitlementsSandbox;
-  private readonly circles: CircleHub;
+  private readonly circles: CircleService;
+  private readonly commercialMemory: CommercialMemory;
+  private readonly commercialRules: CommercialRules;
+  private readonly feed: PlazaFeed;
   readonly distribution: DistributionService;
   readonly cloudSync: CloudSyncService;
   readonly a2a: A2AKernelService;
   readonly v55Execution: V55Execution;
-  private a2aRuntimeHooks: {
-    readonly resolveSessionActorId?: (params: {
-      readonly bearerToken: string | null;
-      readonly headers: Readonly<Record<string, string | undefined>>;
-      readonly method: string;
-    }) => string | null;
-    readonly isRunnerOnlineForOwner?: (
-      ownerActorId: string,
-      oarRuntimeFamily?: string | null,
-    ) => boolean;
-    readonly publishEvent?: (event: {
-      readonly type: string;
-      readonly actorHandle: string | null;
-      readonly targetActorIds: readonly string[] | null;
-      readonly payload: Readonly<Record<string, unknown>>;
-    }) => void;
-    readonly getCliMemoryPrivateText?: (ownerActorId: string) => string;
-    readonly fetchImpl?: typeof fetch;
-    readonly settlementWebhookSecret?: string;
-  } = {};
+  private a2aRuntimeHooks: A2ARuntimeHooks = {};
   private readonly db: DatabaseSync;
   private readonly stmtCache = new Map<string, StatementSync>();
   private readonly sessionLastTouchMs = new Map<string, number>();
@@ -5469,10 +5355,6 @@ export class PlatformStore {
     }
   >();
   private readonly recentPostTimestampsByActor = new Map<string, number[]>();
-  private readonly feedCursorSnapshots = new Map<
-    string,
-    FeedCursorSnapshotEntry
-  >();
   private lastBackupSuccessTimestampSec = 0;
   private backupInProgress = false;
   private needsFtsUnigramV14Migration = false;
@@ -5599,64 +5481,50 @@ export class PlatformStore {
         ? { webhookSecret: options.billingWebhookSecret }
         : {}),
     });
-    this.distribution = new DistributionService({
-      db: this.db,
+    this.commercialMemory = new CommercialMemory(this.db, this.dbPath, this.blobStoreDir);
+    this.commercialRules = new CommercialRules(this.db, this.commercialMemory, {
+      requireActorRowById: (id) => this.requireActorRowById(id),
       runInTransaction: (fn) => this.runInTransaction(fn),
-      host: {
-        getActorSnapshot: (actorId) => {
-          const a = this.getActorRowById(actorId);
-          return a
-            ? {
-                actor_id: a.actor_id,
-                handle: a.handle,
-                display_name: a.display_name,
-                kind: a.kind,
-              }
-            : null;
-        },
-        canViewerAccessChannel: (channelThreadId, viewerActorId) =>
-          this.canViewerAccessSocialPostChannel(channelThreadId, viewerActorId),
-        isActorBlocked: (viewerActorId, authorActorId) =>
-          this.isBlockedEitherDirection(viewerActorId, authorActorId),
-        isPostModeratedRemoved: (postId) =>
-          this.governance.isTargetModeratedRemoved("post", postId),
-        createStewardBotActor: (botParams) =>
-          this.createStewardBotActorInternal(botParams),
-        syncStewardBotPrompt: (syncParams) =>
-          this.syncStewardBotPromptInternal(syncParams),
-        getPostRowSnapshot: (postId) => this.getDistributionPostSnapshot(postId),
-        getScreeningMatchedCount: (postId) => {
-          const r = this.prepareStmt(
-            `SELECT COUNT(*) AS cnt FROM screening_sessions
-             WHERE source_kind = 'post' AND source_post_id = ? AND status IN ('matched', 'handed_off')`,
-          ).get(postId) as { readonly cnt: number } | undefined;
-          return r?.cnt ?? 0;
-        },
-        getPostUniqueRepliersCount: (postId) => {
-          const r = this.prepareStmt(
-            "SELECT COUNT(DISTINCT author_actor_id) AS cnt FROM social_comments WHERE post_id = ?",
-          ).get(postId) as { readonly cnt: number } | undefined;
-          return r?.cnt ?? 0;
-        },
-        getScreeningThreadIdForSession: (sessionId) => {
-          const r = this.prepareStmt(
-            "SELECT thread_id FROM screening_sessions WHERE session_id = ?",
-          ).get(sessionId) as { readonly thread_id: string } | undefined;
-          return r?.thread_id ?? null;
-        },
-        listFollowingActorIds: (viewerActorId) =>
-          new Set<string>(
-            (
-              this.prepareStmt(
-                "SELECT followee_actor_id FROM platform_follows WHERE follower_actor_id = ?",
-              ).all(viewerActorId) as { readonly followee_actor_id: string }[]
-            ).map((r) => r.followee_actor_id),
-          ),
-        resyncPostsFtsForCircle: (circleId) =>
-          this.syncPostFtsIndexesForCircle(circleId),
-      },
     });
-    this.circles = new CircleHub(this.db);
+    this.circles = new CircleService(this.db, {
+      runInTransaction: (fn) => this.runInTransaction(fn),
+      prepareStmt: (sql) => this.prepareStmt(sql),
+      requireActorRowById: (id) => { this.requireActorRowById(id); },
+      hydratePostRow: (row, viewer) => this.hydratePostRow(row, viewer),
+      assertNotBlockedEitherDirection: (a, b) => this.assertNotBlockedEitherDirection(a, b),
+      assertCanAccessSocialPostChannel: (id, viewer) => this.assertCanAccessSocialPostChannel(id, viewer),
+      resolveAutoAssistBotForAuthor: (id) => this.resolveAutoAssistBotForAuthor(id),
+      inquireSocialPost: (params) => this.inquireSocialPost(params),
+      resyncPostsFtsForCircle: (circleId) => this.syncPostFtsIndexesForCircle(circleId),
+      getActorSnapshot: (actorId) => {
+        const a = this.getActorRowById(actorId);
+        return a
+          ? {
+              actor_id: a.actor_id,
+              handle: a.handle,
+              display_name: a.display_name,
+              kind: a.kind,
+            }
+          : null;
+      },
+      canViewerAccessChannel: (channelThreadId, viewerActorId) =>
+        this.canViewerAccessSocialPostChannel(channelThreadId, viewerActorId),
+      isActorBlocked: (viewerActorId, authorActorId) =>
+        this.isBlockedEitherDirection(viewerActorId, authorActorId),
+      isPostModeratedRemoved: (postId) =>
+        this.governance.isTargetModeratedRemoved("post", postId),
+      createStewardBotActor: (botParams) =>
+        this.createStewardBotActorInternal(botParams),
+      syncStewardBotPrompt: (syncParams) =>
+        this.syncStewardBotPromptInternal(syncParams),
+      getPostRowSnapshot: (postId) => this.getDistributionPostSnapshot(postId),
+    });
+    this.distribution = this.circles.distribution;
+    this.feed = new PlazaFeed(this.db, this.distribution, {
+      prepareStmt: (sql) => this.prepareStmt(sql),
+      getActorRowByHandle: (handle) => this.getActorRowByHandle(handle),
+      hydratePostRow: (row, viewer, rank) => this.hydratePostRow(row, viewer, rank),
+    });
     this.cloudSync = new CloudSyncService({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
@@ -5668,56 +5536,7 @@ export class PlatformStore {
           this.ensureSavedMessagesThread(actorId).thread_id,
         createSyncedBot: ({ ownerActorId, item }) =>
           this.createSyncedBotActorInternal(ownerActorId, item),
-        createSyncedCircle: ({
-          creatorActorId,
-          item,
-          memberActorId,
-          memberRole,
-          memberJoinedAt,
-          useStewardAsCreator,
-        }) =>
-          this.distribution.createCircle({
-            creatorActorId,
-            slug: item.slug,
-            title: item.title,
-            manifesto: item.manifesto,
-            steward_rules_zh: item.steward_rules_zh,
-            mineral_tone: item.mineral_tone,
-            geo_city: item.geo_city,
-            ...(item.domain_tags !== undefined
-              ? { domain_tags: item.domain_tags }
-              : {}),
-            ...(item.steward_custom_blacklist !== undefined
-              ? { explicitBlacklist: item.steward_custom_blacklist }
-              : {}),
-            ...(memberActorId !== undefined ? { memberActorId } : {}),
-            ...(memberRole !== undefined ? { memberRole } : {}),
-            ...(memberJoinedAt !== undefined ? { memberJoinedAt } : {}),
-            ...(useStewardAsCreator !== undefined
-              ? { useStewardAsCreator }
-              : {}),
-            createdAt: item.updated_at,
-          }),
-        joinExistingCircle: ({
-          circleIdOrSlug,
-          actorId,
-          role,
-          joinedAt,
-          preserveCircleUpdatedAt,
-        }) =>
-          this.distribution.joinCircle(
-            circleIdOrSlug,
-            actorId,
-            role ?? "member",
-            {
-              ...(joinedAt !== undefined ? { joinedAt } : {}),
-              ...(preserveCircleUpdatedAt !== undefined
-                ? { preserveCircleUpdatedAt }
-                : {}),
-            },
-          ),
-        syncStewardBotPromptForCircle: (syncParams) =>
-          this.syncStewardBotPromptInternal(syncParams),
+        ...this.circles.syncAdapter(),
       },
       ...(options?.allowLoopbackSync !== undefined
         ? { allowLoopbackSync: options.allowLoopbackSync }
@@ -5734,205 +5553,18 @@ export class PlatformStore {
         options?.onSyncApplied?.(actorId, summary);
       },
     });
-    const getRuntimeHooks = () => this.a2aRuntimeHooks;
     this.a2a = new A2AKernelService({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
-      host: {
+      host: createA2AHost(this.db, {
         deploymentMode: this.deploymentMode,
         getServerInstanceId: () => this.cloudSync.getServerInstanceId(),
-        resolveSessionActorId: (reqAuth) => {
-          if (this.a2aRuntimeHooks.resolveSessionActorId) {
-            return this.a2aRuntimeHooks.resolveSessionActorId(reqAuth);
-          }
-          if (reqAuth.bearerToken) {
-            return (
-              this.resolveActorBySessionToken(reqAuth.bearerToken)?.actor_id ??
-              null
-            );
-          }
-          return null;
-        },
-        isRunnerOnlineForOwner: (ownerActorId, oarRuntimeFamily) =>
-          this.a2aRuntimeHooks.isRunnerOnlineForOwner
-            ? this.a2aRuntimeHooks.isRunnerOnlineForOwner(
-                ownerActorId,
-                oarRuntimeFamily,
-              )
-            : false,
-        enqueueA2ARunnerJob: (jobParams) => {
-          const family: OarRuntimeFamily = isOarRuntimeFamily(
-            jobParams.oarRuntimeFamily,
-          )
-            ? jobParams.oarRuntimeFamily
-            : "codex";
-          const job = this.enqueueRunnerBotJob({
-            jobKind: "a2a_execute",
-            taskId: jobParams.taskId,
-            botActorId: jobParams.botActorId,
-            botHandle: jobParams.botHandle,
-            oarRuntimeFamily: family,
-            permissionProfile: jobParams.permissionProfile,
-            prompt: jobParams.prompt,
-            sourceProjectDir: jobParams.sourceProjectDir,
-            ownerActorId: jobParams.ownerActorId,
-            a2aDagNodeId: jobParams.dagNodeId,
-            a2aTraceId: jobParams.traceId,
-            a2aSpanId: jobParams.spanId,
-          });
-          return { jobId: job.job_id };
-        },
-        requestStopRunnerJob: (jobId) => {
-          const row = this.db
-            .prepare(
-              "SELECT status, owner_actor_id FROM runner_bot_jobs WHERE job_id = ?",
-            )
-            .get(jobId) as
-            | { readonly status: string; readonly owner_actor_id: string | null }
-            | undefined;
-          if (!row) return;
-          if (row.status === "queued") {
-            const nowIso = new Date().toISOString();
-            this.db
-              .prepare(
-                "UPDATE runner_bot_jobs SET status = 'stopped', terminal_action = 'stopped', updated_at = ? WHERE job_id = ? AND status = 'queued'",
-              )
-              .run(nowIso, jobId);
-            this.revokeTaskScopedGrantsForJob(jobId);
-          } else if (row.status === "claimed" || row.status === "running") {
-            const nowIso = new Date().toISOString();
-            this.db
-              .prepare(
-                "UPDATE runner_bot_jobs SET status = 'stop_requested', updated_at = ? WHERE job_id = ?",
-              )
-              .run(nowIso, jobId);
-            this.revokeTaskScopedGrantsForJob(jobId);
-          }
-        },
-        draftCommercialProposalForNegotiation: (negParams) => {
-          const drafted = this.draftCommercialProposal({
-            hostActorId: negParams.hostActorId,
-            input: {
-              client_name: negParams.clientName,
-              raw_inquiry_text: negParams.rawInquiryText,
-              ...(negParams.quotedTotalMinor !== null
-                ? { quoted_total_minor: negParams.quotedTotalMinor }
-                : {}),
-              quoted_currency: negParams.quotedCurrency,
-              delivery_weeks: negParams.deliveryWeeks,
-            },
-            cliMemoryMarkdown:
-              this.a2aRuntimeHooks.getCliMemoryPrivateText?.(
-                negParams.hostActorId,
-              ) ?? "",
-          });
-          const {
-            user_message: _um,
-            bot_message: _bm,
-            member_actor_ids: _ma,
-            updated_screening_session: _us,
-            updated_intake_session: _ui,
-            ...publicResp
-          } = drafted;
-          return publicResp;
-        },
-        verifySettlementMilestonePaid: (settleParams) => {
-          const p = settleParams.provider.toLowerCase();
-          const channel: DealMilestonePaymentChannel =
-            p === "stripe" || p === "stripe_checkout"
-              ? "stripe_checkout"
-              : p === "wechat" || p === "wechat_pay"
-                ? "wechat_pay"
-                : p === "alipay"
-                  ? "alipay"
-                  : "offline_bank_wire";
-          this.updateOwnerDealMilestone({
-            taskId: settleParams.taskId,
-            milestoneId: settleParams.milestoneId,
-            actorId: settleParams.hostActorId,
-            input: {
-              mark_paid_verified: true,
-              payment_channel: channel,
-              payment_reference: settleParams.paymentId,
-            },
-          });
-        },
-        revertSettlementMilestoneOnDisputeOrRefund: (revParams) => {
-          const msRow = this.db
-            .prepare(
-              "SELECT payment_status, payment_reference FROM commercial_deal_milestones WHERE milestone_id = ? AND task_id = ?",
-            )
-            .get(revParams.milestoneId, revParams.taskId) as
-            | {
-                readonly payment_status: string;
-                readonly payment_reference: string | null;
-              }
-            | undefined;
-          if (!msRow) {
-            throw new BotCampApiError(
-              API_ERROR_CODES.NOT_FOUND,
-              404,
-              `Milestone "${revParams.milestoneId}" not found on task "${revParams.taskId}".`,
-            );
-          }
-          if (
-            msRow.payment_reference &&
-            msRow.payment_reference.trim().length > 0 &&
-            msRow.payment_reference.trim().toLowerCase() !==
-              revParams.paymentReference.trim().toLowerCase()
-          ) {
-            throw new BotCampApiError(
-              API_ERROR_CODES.INVALID_STATE_TRANSITION,
-              409,
-              `Cannot revert milestone "${revParams.milestoneId}" paid by a different payment_reference.`,
-            );
-          }
-          const nowIso = new Date().toISOString();
-          this.db
-            .prepare(
-              `UPDATE commercial_deal_milestones
-               SET payment_status = 'unpaid',
-                   paid_verified_at = NULL,
-                   updated_at = ?
-               WHERE milestone_id = ? AND task_id = ?`,
-            )
-            .run(nowIso, revParams.milestoneId, revParams.taskId);
-          this.db
-            .prepare(
-              `UPDATE commercial_escrow_assets
-               SET unlocked_at = NULL, updated_at = ?
-               WHERE task_id = ?
-                 AND (
-                   unlock_policy = 'after_100pct_payment'
-                   OR (
-                     unlock_policy = 'after_linked_milestone_paid'
-                     AND (milestone_id = ? OR milestone_id IS NULL)
-                   )
-                 )`,
-            )
-            .run(nowIso, revParams.taskId, revParams.milestoneId);
-        },
-        publishEvent: (ev) => {
-          this.a2aRuntimeHooks.publishEvent?.(ev);
-        },
-        getCliMemoryPrivateText: (ownerActorId) =>
-          this.a2aRuntimeHooks.getCliMemoryPrivateText?.(ownerActorId) ?? "",
-        get fetchImpl() {
-          return (
-            getRuntimeHooks().fetchImpl ??
-            options?.cloudSyncFetch ??
-            undefined
-          );
-        },
-        get settlementWebhookSecret() {
-          return (
-            getRuntimeHooks().settlementWebhookSecret ??
-            options?.billingWebhookSecret ??
-            process.env["BOTCAMP_A2A_WEBHOOK_SECRET"] ??
-            undefined
-          );
-        },
-      },
+        resolveActorBySessionToken: (token) => this.resolveActorBySessionToken(token),
+        enqueueRunnerBotJob: (params) => this.enqueueRunnerBotJob(params),
+        revokeTaskGrants: (jobId) => this.revokeTaskScopedGrantsForJob(jobId),
+        draftCommercialProposal: (params) => this.draftCommercialProposal(params),
+        updateOwnerDealMilestone: (params) => this.updateOwnerDealMilestone(params),
+      }, () => this.a2aRuntimeHooks, options),
     });
 
     // Always seed immutable built-in provider templates (even when autoSeed=false in prod)
@@ -5973,26 +5605,7 @@ export class PlatformStore {
     return this.db;
   }
 
-  configureA2ARuntimeHooks(hooks: {
-    readonly resolveSessionActorId?: (params: {
-      readonly bearerToken: string | null;
-      readonly headers: Readonly<Record<string, string | undefined>>;
-      readonly method: string;
-    }) => string | null;
-    readonly isRunnerOnlineForOwner?: (
-      ownerActorId: string,
-      oarRuntimeFamily?: string | null,
-    ) => boolean;
-    readonly publishEvent?: (event: {
-      readonly type: string;
-      readonly actorHandle: string | null;
-      readonly targetActorIds: readonly string[] | null;
-      readonly payload: Readonly<Record<string, unknown>>;
-    }) => void;
-    readonly getCliMemoryPrivateText?: (ownerActorId: string) => string;
-    readonly fetchImpl?: typeof fetch;
-    readonly settlementWebhookSecret?: string;
-  }): void {
+  configureA2ARuntimeHooks(hooks: A2ARuntimeHooks): void {
     this.a2aRuntimeHooks = { ...this.a2aRuntimeHooks, ...hooks };
   }
 
@@ -7109,7 +6722,7 @@ export class PlatformStore {
     this.sessionLastTouchMs.clear();
     this.sseTickets.clear();
     this.recentPostTimestampsByActor.clear();
-    this.feedCursorSnapshots.clear();
+    this.feed.close();
     try {
       this.cloudSync.close();
     } catch {
@@ -9383,75 +8996,6 @@ export class PlatformStore {
       this.recentPostTimestampsByActor.delete(oldestKey);
     }
     this.recentPostTimestampsByActor.set(actorId, recent);
-  }
-
-  private saveFeedCursorSnapshot(params: {
-    readonly viewerActorId: string;
-    readonly filterKey: string;
-    readonly orderedIds: readonly string[];
-    readonly nowMs?: number;
-  }): string {
-    const nowMs = params.nowMs ?? Date.now();
-    for (const [key, entry] of this.feedCursorSnapshots) {
-      if (entry.expiresAtMs <= nowMs) {
-        this.feedCursorSnapshots.delete(key);
-      } else {
-        break;
-      }
-    }
-    while (this.feedCursorSnapshots.size >= MAX_FEED_CURSOR_SNAPSHOTS) {
-      const oldestKey = this.feedCursorSnapshots.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.feedCursorSnapshots.delete(oldestKey);
-    }
-    const sid = `fs_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    if (isPostgres(this.db)) {
-      pgNative(this.db,`WITH expired AS (
-          DELETE FROM __bc_feed_snapshot WHERE expires<=$1 OR id IN (
-            SELECT id FROM __bc_feed_snapshot ORDER BY expires DESC,id OFFSET $2))
-        INSERT INTO __bc_feed_snapshot(id,owner,filter_key,ids,expires) VALUES ($3,$4,$5,$6,$7)`,
-        [nowMs,MAX_FEED_CURSOR_SNAPSHOTS-1,sid,params.viewerActorId,params.filterKey,
-          JSON.stringify(params.orderedIds),nowMs+FEED_CURSOR_SNAPSHOT_TTL_MS]);
-      return sid;
-    }
-    this.feedCursorSnapshots.set(sid, {
-      viewerActorId: params.viewerActorId,
-      filterKey: params.filterKey,
-      orderedIds: Object.freeze([...params.orderedIds]),
-      expiresAtMs: nowMs + FEED_CURSOR_SNAPSHOT_TTL_MS,
-    });
-    return sid;
-  }
-
-  private getFeedCursorSnapshot(params: {
-    readonly sid: string;
-    readonly viewerActorId: string;
-    readonly filterKey: string;
-    readonly nowMs?: number;
-  }): FeedCursorSnapshotEntry | null {
-    const nowMs = params.nowMs ?? Date.now();
-    if (isPostgres(this.db)) {
-      const row=pgNative(this.db,`SELECT ids,expires FROM __bc_feed_snapshot
-        WHERE id=$1 AND owner=$2 AND filter_key=$3 AND expires>$4`,
-        [params.sid,params.viewerActorId,params.filterKey,nowMs]).rows[0];
-      return row ? {viewerActorId:params.viewerActorId,filterKey:params.filterKey,
-        orderedIds:Object.freeze(JSON.parse(String(row.ids)) as string[]),expiresAtMs:Number(row.expires)} : null;
-    }
-    const entry = this.feedCursorSnapshots.get(params.sid);
-    if (!entry) {
-      return null;
-    }
-    if (entry.expiresAtMs <= nowMs) {
-      this.feedCursorSnapshots.delete(params.sid);
-      return null;
-    }
-    if (
-      entry.viewerActorId !== params.viewerActorId ||
-      entry.filterKey !== params.filterKey
-    ) {
-      return null;
-    }
-    return entry;
   }
 
   private syncActorFtsIndex(params: {
@@ -16987,975 +16531,15 @@ export class PlatformStore {
     };
   }
 
-  private computeAvailableTagsFromRows(
-    rows: readonly { readonly tags_json: string }[],
-  ): readonly string[] {
-    const tagFrequency = new Map<string, { label: string; count: number }>();
-    for (const row of rows) {
-      for (const tag of safeJsonParse<string[]>(row.tags_json, [])) {
-        const key = tag.toLowerCase();
-        const existing = tagFrequency.get(key);
-        if (existing) {
-          existing.count += 1;
-        } else {
-          tagFrequency.set(key, { label: tag, count: 1 });
-        }
-      }
-    }
-    return Object.freeze(
-      [...tagFrequency.values()]
-        .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
-        .slice(0, 20)
-        .map((entry) => entry.label),
-    );
-  }
-
-  private sampleRecentAccessibleFeedTags(
-    viewerActorId: string,
-    circleId?: string,
-  ): readonly string[] {
-    const tagRows = this.prepareStmt(
-      `SELECT p.tags_json
-       FROM social_posts p
-       LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id
-       LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
-       WHERE (
-         p.channel_thread_id IS NULL
-         OR ch.thread_id IS NULL
-         OR ch.is_public = 1
-         OR EXISTS (
-           SELECT 1 FROM im_members mem
-           WHERE mem.thread_id = p.channel_thread_id AND mem.actor_id = ?
-         )
-       )
-         AND NOT EXISTS (
-           SELECT 1 FROM bc_actor_blocks blk
-           WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id)
-              OR (blk.blocker_actor_id = p.author_actor_id AND blk.blocked_actor_id = ?)
-         )
-         AND COALESCE((
-           SELECT ma.action FROM bc_moderation_actions ma
-           WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
-           ORDER BY ma.rowid DESC LIMIT 1
-         ), '') != 'admin_remove'
-         AND COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'
-         AND (? IS NULL OR e.primary_circle_id = ?)
-       ORDER BY p.created_at DESC, p.post_id DESC
-       LIMIT 200`,
-    ).all(viewerActorId, viewerActorId, viewerActorId, circleId ?? null, circleId ?? null) as { readonly tags_json: string }[];
-    return this.computeAvailableTagsFromRows(tagRows);
-  }
-
-  private appendFeedContinuationFilterClauses(params: {
-    readonly clauses: string[];
-    readonly args: SQLInputValue[];
-    readonly query: string;
-    readonly circleId: string | null;
-    readonly modality: ContentModality | "actionable" | null;
-    readonly geoFilter: string;
-  }): void {
-    const { clauses, args, query, circleId, modality, geoFilter } = params;
-    if (circleId) {
-      clauses.push("e.primary_circle_id = ?");
-      args.push(circleId);
-    }
-    if (modality) {
-      if (modality === "actionable") {
-        clauses.push(
-          "(COALESCE(e.content_modality, 'story') IN ('supply', 'demand', 'event') OR p.screening_enabled = 1)",
-        );
-      } else {
-        clauses.push("COALESCE(e.content_modality, 'story') = ?");
-        args.push(modality);
-      }
-    }
-    if (geoFilter.length > 0) {
-      const escapedGeo = geoFilter.replace(/[\\%_]/g, (c) => `\\${c}`);
-      const geoLike = `%${escapedGeo}%`;
-      clauses.push(
-        `(unicode_lower(COALESCE(e.geo_city, '')) = ?
-          OR unicode_lower(COALESCE(dc.geo_city, '')) = ?
-          OR unicode_lower(COALESCE(e.geo_district, '')) = ?
-          OR unicode_lower(p.title) LIKE ? ESCAPE '\\'
-          OR unicode_lower(p.body) LIKE ? ESCAPE '\\')`,
-      );
-      args.push(geoFilter, geoFilter, geoFilter, geoLike, geoLike);
-    }
-    if (query.length > 0) {
-      const tokens = Array.from(
-        new Set(
-          query
-            .split(/\s+/)
-            .map((t) => t.trim())
-            .filter((t) => t.length > 0),
-        ),
-      ).slice(0, 8);
-      const tokenClauses: string[] = [];
-      const tokenArgs: SQLInputValue[] = [];
-      for (const tok of tokens) {
-        const escapedTok = tok.replace(/[\\%_]/g, (c) => `\\${c}`);
-        const pat = `%${escapedTok}%`;
-        tokenClauses.push(
-          `(unicode_lower(p.title) LIKE ? ESCAPE '\\'
-            OR unicode_lower(p.body) LIKE ? ESCAPE '\\'
-            OR unicode_lower(pa.handle) LIKE ? ESCAPE '\\'
-            OR unicode_lower(pa.display_name) LIKE ? ESCAPE '\\'
-            OR EXISTS (
-              SELECT 1 FROM json_each(p.tags_json) je
-              WHERE unicode_lower(je.value) LIKE ? ESCAPE '\\'
-            )
-            OR unicode_lower(COALESCE(p.artifact_json, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(e.keywords_json, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(dc.title, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(dc.slug, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(e.geo_city, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(e.geo_district, '')) LIKE ? ESCAPE '\\')`,
-        );
-        tokenArgs.push(pat, pat, pat, pat, pat, pat, pat, pat, pat, pat, pat);
-      }
-      if (tokenClauses.length > 0) {
-        clauses.push(`(${tokenClauses.join(" AND ")})`);
-        args.push(...tokenArgs);
-      }
-    }
-  }
-
-  private fetchAccessibleOrderedFeedPostRows(params: {
-    readonly postIds: readonly string[];
-    readonly viewerActorId: string;
-    readonly includeOwnStewardFiltered: boolean;
-    readonly excludeNotInterested: boolean;
-    readonly query?: string;
-    readonly circleId?: string | null;
-    readonly modality?: ContentModality | "actionable" | null;
-    readonly geoFilter?: string;
-  }): readonly PostRow[] {
-    if (params.postIds.length === 0) {
-      return [];
-    }
-    const query = params.query ?? "";
-    const circleId = params.circleId ?? null;
-    const modality = params.modality ?? null;
-    const geoFilter = params.geoFilter ?? "";
-    const needsActorJoin = query.length > 0;
-    const needsCircleJoin = geoFilter.length > 0 || query.length > 0;
-    const joins: string[] = [
-      "LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id",
-      "LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id",
-    ];
-    if (needsActorJoin) {
-      joins.push("JOIN platform_actors pa ON pa.actor_id = p.author_actor_id");
-    }
-    if (needsCircleJoin) {
-      joins.push("LEFT JOIN dist_circles dc ON dc.circle_id = e.primary_circle_id");
-    }
-    const placeholders = params.postIds.map(() => "?").join(", ");
-    const clauses: string[] = [
-      `p.post_id IN (${placeholders})`,
-      `(
-         p.channel_thread_id IS NULL
-         OR ch.thread_id IS NULL
-         OR ch.is_public = 1
-         OR EXISTS (
-           SELECT 1 FROM im_members mem
-           WHERE mem.thread_id = p.channel_thread_id AND mem.actor_id = ?
-         )
-       )`,
-      `NOT EXISTS (
-         SELECT 1 FROM bc_actor_blocks blk
-         WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id)
-            OR (blk.blocker_actor_id = p.author_actor_id AND blk.blocked_actor_id = ?)
-       )`,
-      `COALESCE((
-         SELECT ma.action FROM bc_moderation_actions ma
-         WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
-         ORDER BY ma.rowid DESC LIMIT 1
-       ), '') != 'admin_remove'`,
-    ];
-    const args: SQLInputValue[] = [
-      ...params.postIds,
-      params.viewerActorId,
-      params.viewerActorId,
-      params.viewerActorId,
-    ];
-    if (!params.includeOwnStewardFiltered) {
-      clauses.push(
-        `COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'`,
-      );
-    }
-    if (params.excludeNotInterested) {
-      clauses.push(
-        `NOT EXISTS (
-           SELECT 1 FROM dist_feedback_logs df
-           WHERE df.viewer_actor_id = ?
-             AND df.post_id = p.post_id
-             AND df.signal_kind = 'not_interested'
-         )`,
-      );
-      args.push(params.viewerActorId);
-    }
-    this.appendFeedContinuationFilterClauses({
-      clauses,
-      args,
-      query,
-      circleId,
-      modality,
-      geoFilter,
-    });
-    const fetchedRows = this.db
-      .prepare(
-        `SELECT p.*
-         FROM social_posts p
-         ${joins.join("\n         ")}
-         WHERE ${clauses.join("\n           AND ")}`,
-      )
-      .all(...args) as unknown as PostRow[];
-    const byId = new Map<string, PostRow>();
-    for (const row of fetchedRows) {
-      byId.set(row.post_id, row);
-    }
-    const ordered: PostRow[] = [];
-    for (const postId of params.postIds) {
-      const row = byId.get(postId);
-      if (row) {
-        ordered.push(row);
-      }
-    }
-    return ordered;
-  }
-
-  getSocialFeed(params: {
-    readonly viewerActorId: string;
-    readonly tab?: SocialFeedTab;
-    readonly category?: SocialPostCategory;
-    readonly tag?: string;
-    readonly channelThreadId?: string;
-    readonly authorHandle?: string;
-    readonly q?: string;
-    readonly circleId?: string;
-    readonly modality?: ContentModality | "actionable";
-    readonly geoCity?: string;
-    readonly action?: FeedPaginationAction;
-    readonly cursor?: string;
-    readonly bookmarkedOnly?: boolean;
-    readonly limit?: number;
-  }): {
-    readonly tab: SocialFeedTab;
-    readonly tag: string | null;
-    readonly category: SocialPostCategory | null;
-    readonly available_tags: readonly string[];
-    readonly items: readonly PlatformSocialPostView[];
-    readonly has_more: boolean;
-    readonly next_cursor: string | null;
-    readonly notifications: readonly DistributionMilestoneNotice[];
-  } {
+  getSocialFeed(params: Parameters<PlazaFeed["getSocialFeed"]>[0]): ReturnType<PlazaFeed["getSocialFeed"]> {
     // Distribution also runs transactional side effects. Use the store's
     // existing outer transaction so they cannot commit a viewer context early.
     if (isPostgres(this.db) && !this.inTransaction) {
-      return this.runInTransaction(()=>rankContext(this.db,params.viewerActorId,"members",()=>this.getSocialFeed(params)));
-    }
-    const tab: SocialFeedTab = params.tab ?? "for_you";
-    const normalizedTag = params.tag
-      ? params.tag.trim().replace(/^#+/, "").trim().normalize("NFKC").toLowerCase()
-      : null;
-    const rawQuery = (params.q ?? "").trim();
-    const query = rawQuery.normalize("NFKC").toLowerCase();
-    if (query.length > 256) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "Feed search query must be at most 256 characters.",
+      return this.runInTransaction(() =>
+        rankContext(this.db, params.viewerActorId, "members", () => this.feed.getSocialFeed(params)),
       );
     }
-    const limit = Math.min(Math.max(params.limit ?? 50, 1), 150);
-    const CANDIDATE_WINDOW_LIMIT = 400;
-
-    const resolvedCircleFilter = params.circleId?.trim()
-      ? this.distribution.resolveCircleRow(params.circleId)
-      : null;
-    const sampleTags = () => params.circleId?.trim() && !resolvedCircleFilter
-      ? [] : this.sampleRecentAccessibleFeedTags(params.viewerActorId, resolvedCircleFilter?.circle_id);
-    const notifications = this.distribution.buildMilestoneNotices(
-      params.viewerActorId, params.circleId,
-    );
-
-    const authorFilterActor = params.authorHandle
-      ? this.getActorRowByHandle(params.authorHandle)
-      : null;
-    if (params.authorHandle && !authorFilterActor) {
-      return Object.freeze({
-        tab,
-        tag: normalizedTag,
-        category: params.category ?? null,
-        available_tags: sampleTags(),
-        items: Object.freeze([]),
-        has_more: false,
-        next_cursor: null,
-        notifications,
-      });
-    }
-
-    if (
-      params.circleId &&
-      params.circleId.trim().length > 0 &&
-      !resolvedCircleFilter
-    ) {
-      return Object.freeze({
-        tab,
-        tag: normalizedTag,
-        category: params.category ?? null,
-        available_tags: sampleTags(),
-        items: Object.freeze([]),
-        has_more: false,
-        next_cursor: null,
-        notifications,
-      });
-    }
-
-    const geoFilter = (params.geoCity ?? "").trim().normalize("NFKC").toLowerCase();
-    const includeOwnStewardFiltered =
-      authorFilterActor !== null &&
-      authorFilterActor.actor_id === params.viewerActorId;
-    const excludeNotInterested =
-      tab === "for_you" && !params.bookmarkedOnly && !params.authorHandle;
-
-    const isNarrowLegacyFilter = Boolean(
-      params.channelThreadId ||
-        params.authorHandle ||
-        params.bookmarkedOnly ||
-        (normalizedTag && normalizedTag.length > 0) ||
-        params.category,
-    );
-    const isChronological = tab !== "for_you" || isNarrowLegacyFilter;
-
-    const filterKeyPayload = JSON.stringify({
-      tab,
-      category: params.category ?? null,
-      tag: normalizedTag && normalizedTag.length > 0 ? normalizedTag : null,
-      channel: params.channelThreadId ?? null,
-      author: authorFilterActor?.actor_id ?? null,
-      q: query.length > 0 ? query : null,
-      circle: resolvedCircleFilter?.circle_id ?? null,
-      modality: params.modality ?? null,
-      geo: geoFilter.length > 0 ? geoFilter : null,
-      bookmarked: Boolean(params.bookmarkedOnly),
-    });
-    const filterHash = createHash("sha256")
-      .update(filterKeyPayload, "utf8")
-      .digest("hex")
-      .slice(0, 32);
-
-    const rawCursor = params.cursor?.trim() || undefined;
-    const botrank = isChronological ? undefined : new PlazaRanking(this.db, params.viewerActorId, rawCursor);
-    let decodedKeysetCursor: { readonly ca: string; readonly id: string } | null =
-      null;
-
-    // 1. Discovery-ranked pagination via `cursor` OR `action=load_more` (isolated per filterHash!)
-    if (!isChronological && rawCursor !== undefined) {
-      const decoded = decodeFeedCursor(rawCursor);
-      if (
-        decoded["v"] !== 1 ||
-        decoded["mode"] !== "session" ||
-        decoded["fk"] !== filterHash ||
-        typeof decoded["sid"] !== "string" ||
-        typeof decoded["off"] !== "number" ||
-        !Number.isInteger(decoded["off"]) ||
-        decoded["off"] < 0
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          "Invalid or mismatched pagination cursor for social feed.",
-        );
-      }
-      const snap = this.getFeedCursorSnapshot({
-        sid: decoded["sid"],
-        viewerActorId: params.viewerActorId,
-        filterKey: filterHash,
-      });
-      if (snap) {
-        let cursorOff = decoded["off"];
-        let nextCursorOff = cursorOff;
-        let hasMore = false;
-        const collected: PostRow[] = [];
-        while (cursorOff < snap.orderedIds.length) {
-          const needed = collected.length < limit ? limit - collected.length : 1;
-          const batchSize = Math.max(needed, 4);
-          const batchStart = cursorOff;
-          const batchIds = snap.orderedIds.slice(cursorOff, cursorOff + batchSize);
-          cursorOff += batchIds.length;
-          const batchRows = this.fetchAccessibleOrderedFeedPostRows({
-            postIds: batchIds,
-            viewerActorId: params.viewerActorId,
-            includeOwnStewardFiltered,
-            excludeNotInterested,
-            query,
-            circleId: resolvedCircleFilter?.circle_id ?? null,
-            modality: params.modality ?? null,
-            geoFilter,
-          });
-          const visibleRows = botrank?.filter(batchRows) ?? batchRows;
-          const rowById = new Map(visibleRows.map((r) => [r.post_id, r]));
-          for (let i = 0; i < batchIds.length; i += 1) {
-            const id = batchIds[i];
-            if (!id) continue;
-            const matchedRow = rowById.get(id);
-            if (!matchedRow) {
-              if (collected.length < limit) {
-                nextCursorOff = batchStart + i + 1;
-              }
-              continue;
-            }
-            if (collected.length < limit) {
-              collected.push(matchedRow);
-              nextCursorOff = batchStart + i + 1;
-            } else {
-              hasMore = true;
-              break;
-            }
-          }
-          if (hasMore) {
-            break;
-          }
-        }
-        const remainingIds = hasMore ? snap.orderedIds.slice(nextCursorOff) : [];
-        this.distribution.saveFeedSessionOverflow(
-          params.viewerActorId,
-          remainingIds,
-          filterHash,
-        );
-        const refs = botrank?.record(collected.map(row => row.post_id), true);
-        const pageItems = collected.map((row) =>
-          this.hydratePostRow(row, params.viewerActorId, refs?.get(row.post_id)),
-        );
-        this.distribution.recordFeedImpressions(
-          params.viewerActorId,
-          pageItems.map((p) => p.post_id),
-        );
-        const nextCursor =
-          hasMore && pageItems.length > 0
-            ? encodeFeedCursor({
-                v: 1,
-                mode: "session",
-                fk: filterHash,
-                sid: decoded["sid"],
-                off: nextCursorOff,
-              })
-            : null;
-        return Object.freeze({
-          tab,
-          tag: normalizedTag,
-          category: params.category ?? null,
-          available_tags: sampleTags(),
-          items: Object.freeze(pageItems),
-          has_more: hasMore,
-          next_cursor: nextCursor,
-          notifications,
-        });
-      }
-    }
-
-    if (!isChronological && rawCursor === undefined && params.action === "load_more") {
-      const collected: PostRow[] = [];
-      let foundAnySession = false;
-      let lastRemaining: readonly string[] = [];
-      let hasMore = false;
-      while (collected.length < limit) {
-        const needed = limit - collected.length;
-        const popped = this.distribution.popFeedSessionPage(
-          params.viewerActorId,
-          needed,
-          filterHash,
-        );
-        if (!popped.foundSession) {
-          break;
-        }
-        foundAnySession = true;
-        lastRemaining = popped.remainingIds;
-        hasMore = popped.hasMore;
-        if (popped.pageIds.length === 0) {
-          break;
-        }
-        const batchRows = this.fetchAccessibleOrderedFeedPostRows({
-          postIds: popped.pageIds,
-          viewerActorId: params.viewerActorId,
-          includeOwnStewardFiltered,
-          excludeNotInterested,
-          query,
-          circleId: resolvedCircleFilter?.circle_id ?? null,
-          modality: params.modality ?? null,
-          geoFilter,
-        });
-        collected.push(...(botrank?.filter(batchRows) ?? batchRows));
-        if (!popped.hasMore) {
-          break;
-        }
-      }
-      if (foundAnySession) {
-        const refs = botrank?.record(collected.map(row => row.post_id), true);
-        const pageItems = collected.map((row) =>
-          this.hydratePostRow(row, params.viewerActorId, refs?.get(row.post_id)),
-        );
-        this.distribution.recordFeedImpressions(
-          params.viewerActorId,
-          pageItems.map((p) => p.post_id),
-        );
-        let nextCursor: string | null = null;
-        if (hasMore && lastRemaining.length > 0) {
-          const sid = this.saveFeedCursorSnapshot({
-            viewerActorId: params.viewerActorId,
-            filterKey: filterHash,
-            orderedIds: lastRemaining,
-          });
-          nextCursor = encodeFeedCursor({
-            v: 1,
-            mode: "session",
-            fk: filterHash,
-            sid,
-            off: 0,
-          });
-        }
-        return Object.freeze({
-          tab,
-          tag: normalizedTag,
-          category: params.category ?? null,
-          available_tags: sampleTags(),
-          items: Object.freeze(pageItems),
-          has_more: hasMore,
-          next_cursor: nextCursor,
-          notifications,
-        });
-      }
-    }
-
-    // 2. Chronological pagination via `cursor` OR `action=load_more`
-    if (isChronological && rawCursor !== undefined) {
-      const decoded = decodeFeedCursor(rawCursor);
-      if (
-        decoded["v"] !== 1 ||
-        decoded["mode"] !== "keyset" ||
-        decoded["fk"] !== filterHash ||
-        typeof decoded["ca"] !== "string" ||
-        typeof decoded["id"] !== "string"
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          "Invalid or mismatched pagination cursor for social feed.",
-        );
-      }
-      decodedKeysetCursor = { ca: decoded["ca"], id: decoded["id"] };
-    } else if (isChronological && params.action === "load_more") {
-      const popped = this.distribution.popFeedSessionPage(
-        params.viewerActorId,
-        1,
-        filterHash,
-      );
-      if (popped.foundSession) {
-        const marker = popped.pageIds[0];
-        if (!marker) {
-          return Object.freeze({
-            tab,
-            tag: normalizedTag,
-            category: params.category ?? null,
-            available_tags: sampleTags(),
-            items: Object.freeze([]),
-            has_more: false,
-            next_cursor: null,
-            notifications,
-          });
-        }
-        if (marker.startsWith("__keyset__:")) {
-          const decoded = decodeFeedCursor(marker.slice("__keyset__:".length));
-          if (
-            decoded["v"] === 1 &&
-            decoded["mode"] === "keyset" &&
-            decoded["fk"] === filterHash &&
-            typeof decoded["ca"] === "string" &&
-            typeof decoded["id"] === "string"
-          ) {
-            decodedKeysetCursor = { ca: decoded["ca"], id: decoded["id"] };
-          }
-        }
-      }
-    }
-
-    const needsActorJoin = tab === "bot_showcase" || query.length > 0;
-    const needsCircleJoin = geoFilter.length > 0 || query.length > 0;
-
-    const joins: string[] = [
-      "LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id",
-      "LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id",
-    ];
-    if (needsActorJoin) {
-      joins.push("JOIN platform_actors pa ON pa.actor_id = p.author_actor_id");
-    }
-    if (needsCircleJoin) {
-      joins.push("LEFT JOIN dist_circles dc ON dc.circle_id = e.primary_circle_id");
-    }
-
-    const whereClauses: string[] = [
-      `(
-         p.channel_thread_id IS NULL
-         OR ch.thread_id IS NULL
-         OR ch.is_public = 1
-         OR EXISTS (
-           SELECT 1 FROM im_members mem
-           WHERE mem.thread_id = p.channel_thread_id AND mem.actor_id = ?
-         )
-       )`,
-      `NOT EXISTS (
-         SELECT 1 FROM bc_actor_blocks blk
-         WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = p.author_actor_id)
-            OR (blk.blocker_actor_id = p.author_actor_id AND blk.blocked_actor_id = ?)
-       )`,
-      `COALESCE((
-         SELECT ma.action FROM bc_moderation_actions ma
-         WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
-         ORDER BY ma.rowid DESC LIMIT 1
-       ), '') != 'admin_remove'`,
-    ];
-    const whereArgs: SQLInputValue[] = [
-      params.viewerActorId,
-      params.viewerActorId,
-      params.viewerActorId,
-    ];
-
-    if (!includeOwnStewardFiltered) {
-      whereClauses.push(
-        `COALESCE(e.circle_admission, 'admitted') != 'steward_filtered'`,
-      );
-    }
-
-    if (excludeNotInterested) {
-      whereClauses.push(
-        `NOT EXISTS (
-           SELECT 1 FROM dist_feedback_logs df
-           WHERE df.viewer_actor_id = ?
-             AND df.post_id = p.post_id
-             AND df.signal_kind = 'not_interested'
-         )`,
-      );
-      whereArgs.push(params.viewerActorId);
-    }
-
-    if (params.channelThreadId) {
-      whereClauses.push("p.channel_thread_id = ?");
-      whereArgs.push(params.channelThreadId);
-    }
-
-    if (authorFilterActor) {
-      whereClauses.push("p.author_actor_id = ?");
-      whereArgs.push(authorFilterActor.actor_id);
-    }
-
-    if (params.category) {
-      whereClauses.push("LOWER(COALESCE(p.post_category, 'general')) = ?");
-      whereArgs.push(params.category.toLowerCase());
-    }
-
-    if (params.bookmarkedOnly) {
-      whereClauses.push(
-        `EXISTS (
-           SELECT 1 FROM social_bookmarks bm
-           WHERE bm.post_id = p.post_id AND bm.actor_id = ?
-         )`,
-      );
-      whereArgs.push(params.viewerActorId);
-    }
-
-    if (resolvedCircleFilter) {
-      whereClauses.push("e.primary_circle_id = ?");
-      whereArgs.push(resolvedCircleFilter.circle_id);
-    }
-
-    if (params.modality) {
-      if (params.modality === "actionable") {
-        whereClauses.push(
-          "(COALESCE(e.content_modality, 'story') IN ('supply', 'demand', 'event') OR p.screening_enabled = 1)",
-        );
-      } else {
-        whereClauses.push("COALESCE(e.content_modality, 'story') = ?");
-        whereArgs.push(params.modality);
-      }
-    }
-
-    if (geoFilter.length > 0) {
-      const escapedGeo = geoFilter.replace(/[\\%_]/g, (c) => `\\${c}`);
-      const geoLike = `%${escapedGeo}%`;
-      whereClauses.push(
-        `(unicode_lower(COALESCE(e.geo_city, '')) = ?
-          OR unicode_lower(COALESCE(dc.geo_city, '')) = ?
-          OR unicode_lower(COALESCE(e.geo_district, '')) = ?
-          OR unicode_lower(p.title) LIKE ? ESCAPE '\\'
-          OR unicode_lower(p.body) LIKE ? ESCAPE '\\')`,
-      );
-      whereArgs.push(geoFilter, geoFilter, geoFilter, geoLike, geoLike);
-    }
-
-    if (tab === "following") {
-      whereClauses.push(
-        `(p.author_actor_id = ?
-          OR EXISTS (
-            SELECT 1 FROM platform_follows pf
-            WHERE pf.follower_actor_id = ? AND pf.followee_actor_id = p.author_actor_id
-          )
-          OR (
-            p.channel_thread_id IS NOT NULL
-            AND EXISTS (
-              SELECT 1 FROM im_members sm
-              WHERE sm.thread_id = p.channel_thread_id AND sm.actor_id = ?
-            )
-          ))`,
-      );
-      whereArgs.push(
-        params.viewerActorId,
-        params.viewerActorId,
-        params.viewerActorId,
-      );
-    } else if (tab === "channels") {
-      whereClauses.push("p.channel_thread_id IS NOT NULL");
-    } else if (tab === "bot_showcase") {
-      whereClauses.push(
-        "(pa.kind = 'bot' OR p.artifact_json IS NOT NULL OR p.source_task_id IS NOT NULL)",
-      );
-    }
-
-    if (normalizedTag && normalizedTag.length > 0) {
-      whereClauses.push(
-        `EXISTS (
-           SELECT 1 FROM json_each(p.tags_json) je
-           WHERE unicode_lower(je.value) = ?
-         )`,
-      );
-      whereArgs.push(normalizedTag);
-    }
-
-    if (query.length > 0) {
-      const tokens = Array.from(
-        new Set(
-          query
-            .split(/\s+/)
-            .map((t) => t.trim())
-            .filter((t) => t.length > 0),
-        ),
-      ).slice(0, 8);
-      const tokenClauses: string[] = [];
-      const tokenArgs: SQLInputValue[] = [];
-      for (const tok of tokens) {
-        const escapedTok = tok.replace(/[\\%_]/g, (c) => `\\${c}`);
-        const pat = `%${escapedTok}%`;
-        tokenClauses.push(
-          `(unicode_lower(p.title) LIKE ? ESCAPE '\\'
-            OR unicode_lower(p.body) LIKE ? ESCAPE '\\'
-            OR unicode_lower(pa.handle) LIKE ? ESCAPE '\\'
-            OR unicode_lower(pa.display_name) LIKE ? ESCAPE '\\'
-            OR EXISTS (
-              SELECT 1 FROM json_each(p.tags_json) je
-              WHERE unicode_lower(je.value) LIKE ? ESCAPE '\\'
-            )
-            OR unicode_lower(COALESCE(p.artifact_json, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(e.keywords_json, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(dc.title, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(dc.slug, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(e.geo_city, '')) LIKE ? ESCAPE '\\'
-            OR unicode_lower(COALESCE(e.geo_district, '')) LIKE ? ESCAPE '\\')`,
-        );
-        tokenArgs.push(pat, pat, pat, pat, pat, pat, pat, pat, pat, pat, pat);
-      }
-      if (tokenClauses.length > 0) {
-        whereClauses.push(`(${tokenClauses.join(" AND ")})`);
-        whereArgs.push(...tokenArgs);
-      }
-    }
-
-    if (decodedKeysetCursor) {
-      whereClauses.push(
-        "(p.created_at < ? OR (p.created_at = ? AND p.post_id < ?))",
-      );
-      whereArgs.push(
-        decodedKeysetCursor.ca,
-        decodedKeysetCursor.ca,
-        decodedKeysetCursor.id,
-      );
-    }
-
-    const sqlLimit = isChronological ? limit + 1 : CANDIDATE_WINDOW_LIMIT;
-    const candidateSql = `
-      SELECT p.*
-      FROM social_posts p
-      ${joins.join("\n      ")}
-      WHERE ${whereClauses.join("\n        AND ")}
-      ORDER BY p.created_at DESC, p.post_id DESC
-      LIMIT ?
-    `;
-
-    const fetched = this.db
-      .prepare(candidateSql)
-      .all(...whereArgs, sqlLimit) as unknown as PostRow[];
-    const candidateRows = botrank?.filter(fetched) ?? fetched;
-
-    const rowById = new Map<string, PostRow>();
-    for (const row of candidateRows) {
-      rowById.set(row.post_id, row);
-    }
-
-    const hasAnyFilter =
-      isNarrowLegacyFilter ||
-      tab !== "for_you" ||
-      query.length > 0 ||
-      Boolean(params.modality) ||
-      geoFilter.length > 0 ||
-      Boolean(resolvedCircleFilter) ||
-      Boolean(decodedKeysetCursor);
-
-    const availableTags = hasAnyFilter
-      ? sampleTags()
-      : this.computeAvailableTagsFromRows(candidateRows);
-
-    let orderedPostIds: string[];
-    let hasMore: boolean;
-    let nextCursor: string | null = null;
-
-    if (!isChronological) {
-      const useFullDiscoveryRanking =
-        params.action === "refresh" ||
-        query.length > 0 ||
-        Boolean(params.modality) ||
-        geoFilter.length > 0 ||
-        Boolean(resolvedCircleFilter);
-
-      let overflowIds: readonly string[];
-      if (useFullDiscoveryRanking) {
-        const ranked = this.distribution.rankDiscoveryCandidates({
-          ...(botrank ? {botrank} : {}),
-          viewerActorId: params.viewerActorId,
-          ...(resolvedCircleFilter ? { circleId: resolvedCircleFilter.circle_id } : {}),
-          candidatePostIds: candidateRows.map((r) => r.post_id),
-          limit,
-          ...(params.action ? { action: params.action } : {}),
-          ...(rawQuery.length > 0 ? { queryText: rawQuery } : {}),
-          ...(params.geoCity ? { geoCity: params.geoCity } : {}),
-        });
-        orderedPostIds = [...ranked.orderedPostIds];
-        overflowIds = ranked.overflowPostIds;
-        hasMore = overflowIds.length > 0;
-
-        this.distribution.saveFeedSessionOverflow(
-          params.viewerActorId,
-          overflowIds,
-          filterHash,
-        );
-        if (params.action === "refresh") {
-          this.distribution.recordFeedImpressions(
-            params.viewerActorId,
-            orderedPostIds,
-          );
-        }
-      } else {
-        // Default initial `for_you` load: rank fresh posts (<24h) via Sovereign Discovery Engine
-        // while keeping historical demo archive posts in deterministic editorial order so
-        // restart idempotency and legacy top-4 showcase invariants remain 100% intact.
-        const cutoff24hMs = Date.now() - 24 * 60 * 60 * 1000;
-        const recentRows: PostRow[] = [];
-        const archiveRows: PostRow[] = [];
-        for (const r of candidateRows) {
-          const ts = Date.parse(r.created_at);
-          if (Number.isFinite(ts) && ts >= cutoff24hMs) {
-            recentRows.push(r);
-          } else {
-            archiveRows.push(r);
-          }
-        }
-
-        let orderedRecentIds = recentRows.map((r) => r.post_id);
-        if (recentRows.length > 1) {
-          const rankedRecent = this.distribution.rankDiscoveryCandidates({
-            ...(botrank ? {botrank} : {}),
-            viewerActorId: params.viewerActorId,
-            candidatePostIds: orderedRecentIds,
-            limit: recentRows.length,
-          });
-          orderedRecentIds = [
-            ...rankedRecent.orderedPostIds,
-            ...rankedRecent.overflowPostIds,
-          ];
-        }
-
-        const combinedIds = [
-          ...orderedRecentIds,
-          ...archiveRows.map((r) => r.post_id),
-        ];
-        orderedPostIds = combinedIds.slice(0, limit);
-        overflowIds = combinedIds.slice(limit);
-        hasMore = overflowIds.length > 0;
-        this.distribution.saveFeedSessionOverflow(
-          params.viewerActorId,
-          overflowIds,
-          filterHash,
-        );
-      }
-
-      if (hasMore && overflowIds.length > 0) {
-        const sid = this.saveFeedCursorSnapshot({
-          viewerActorId: params.viewerActorId,
-          filterKey: filterHash,
-          orderedIds: [...orderedPostIds, ...overflowIds],
-        });
-        nextCursor = encodeFeedCursor({
-          v: 1,
-          mode: "session",
-          fk: filterHash,
-          sid,
-          off: orderedPostIds.length,
-        });
-      }
-    } else {
-      hasMore = candidateRows.length > limit;
-      const pageRows = candidateRows.slice(0, limit);
-      orderedPostIds = pageRows.map((r) => r.post_id);
-      const lastRow = pageRows[pageRows.length - 1];
-      if (hasMore && lastRow) {
-        nextCursor = encodeFeedCursor({
-          v: 1,
-          mode: "keyset",
-          fk: filterHash,
-          ca: lastRow.created_at,
-          id: lastRow.post_id,
-        });
-        this.distribution.saveFeedSessionOverflow(
-          params.viewerActorId,
-          [`__keyset__:${nextCursor}`],
-          filterHash,
-        );
-      } else {
-        this.distribution.saveFeedSessionOverflow(
-          params.viewerActorId,
-          [],
-          filterHash,
-        );
-      }
-    }
-
-    // Hydrate ONLY the final paginated slice (`limit <= 150`) — NEVER all 50k posts!
-    const orderedViews: PlatformSocialPostView[] = [];
-    const refs = botrank?.record(orderedPostIds);
-    for (const postId of orderedPostIds) {
-      const row = rowById.get(postId);
-      if (!row) continue;
-      orderedViews.push(this.hydratePostRow(row, params.viewerActorId, refs?.get(postId)));
-    }
-
-    return Object.freeze({
-      tab,
-      tag: normalizedTag,
-      category: params.category ?? null,
-      available_tags: availableTags,
-      items: Object.freeze(orderedViews),
-      has_more: hasMore,
-      next_cursor: nextCursor,
-      notifications,
-    });
+    return this.feed.getSocialFeed(params);
   }
 
   private assertCanAccessSocialPostChannel(
@@ -37966,397 +36550,47 @@ export class PlatformStore {
   }
 
   circleHubRequest(actorId: string, input: unknown): Promise<CircleHubView> {
-    return this.circles.request(actorId, input);
+    return this.circles.circleHubRequest(actorId, input);
   }
 
   circleHub(actorId: string, input: unknown): CircleHubView {
-    return this.circles.execute(actorId, input);
+    return this.circles.circleHub(actorId, input);
   }
 
-  listCircles(params: {
-    readonly viewerActorId: string;
-    readonly q?: string;
-    readonly geoCity?: string;
-    readonly joinedOnly?: boolean;
-    readonly limit?: number;
-    readonly cursor?: string;
-  }): {
-    readonly joined: readonly CircleSummaryView[];
-    readonly discover: readonly CircleSummaryView[];
-    readonly total: number;
-    readonly has_more: boolean;
-    readonly next_cursor: string | null;
-  } {
-    this.requireActorRowById(params.viewerActorId);
-    return this.distribution.listCircles(params);
+  listCircles(params: Parameters<CircleService["listCircles"]>[0]): ReturnType<CircleService["listCircles"]> {
+    return this.circles.listCircles(params);
   }
 
-  createCircle(
-    params: CreateCircleRequest & {
-      readonly creatorActorId: string;
-      readonly explicitBlacklist?: readonly string[];
-    },
-  ): { readonly circle: CircleSummaryView } {
-    this.requireActorRowById(params.creatorActorId);
-    const circle = this.distribution.createCircle(params);
-    return Object.freeze({ circle });
+  createCircle(params: Parameters<CircleService["createCircle"]>[0]): ReturnType<CircleService["createCircle"]> {
+    return this.circles.createCircle(params);
   }
 
-  getCircleDetail(params: {
-    readonly circleIdOrSlug: string;
-    readonly viewerActorId: string;
-    readonly modality?: "all" | ContentModality;
-    readonly sort?: "editorial" | "latest";
-    readonly limit?: number;
-    readonly cursor?: string;
-  }): CircleDetailView {
-    this.requireActorRowById(params.viewerActorId);
-    const data = this.distribution.getCircleDetailIds(
-      params.circleIdOrSlug,
-      params.viewerActorId,
-      {
-        ...(params.modality !== undefined ? { modality: params.modality } : {}),
-        ...(params.sort !== undefined ? { sort: params.sort } : {}),
-        ...(params.limit !== undefined ? { limit: params.limit } : {}),
-        ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
-      },
-    );
-
-    const hydrateIds = (ids: readonly string[]): readonly PlatformSocialPostView[] => {
-      const views: PlatformSocialPostView[] = [];
-      for (const postId of ids) {
-        const row = this.db
-          .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-          .get(postId) as PostRow | undefined;
-        if (!row) continue;
-        views.push(this.hydratePostRow(row, params.viewerActorId));
-      }
-      return Object.freeze(views);
-    };
-
-    return Object.freeze({
-      circle: data.circle,
-      facets: data.facets,
-      pinned_posts: hydrateIds(data.pinned_post_ids),
-      stream_posts: hydrateIds(data.stream_post_ids),
-      essence_posts: hydrateIds(data.essence_post_ids),
-      pairings: data.pairings,
-      has_more: data.has_more,
-      next_cursor: data.next_cursor,
-    });
+  getCircleDetail(params: Parameters<CircleService["getCircleDetail"]>[0]): ReturnType<CircleService["getCircleDetail"]> {
+    return this.circles.getCircleDetail(params);
   }
 
-  joinCircle(params: {
-    readonly circleIdOrSlug: string;
-    readonly actorId: string;
-  }): { readonly circle: CircleSummaryView; readonly joined: boolean } {
-    this.requireActorRowById(params.actorId);
-    return this.distribution.joinCircle(params.circleIdOrSlug, params.actorId);
+  joinCircle(params: Parameters<CircleService["joinCircle"]>[0]): ReturnType<CircleService["joinCircle"]> {
+    return this.circles.joinCircle(params);
   }
 
-  leaveCircle(params: {
-    readonly circleIdOrSlug: string;
-    readonly actorId: string;
-  }): { readonly circle: CircleSummaryView; readonly joined: boolean } {
-    this.requireActorRowById(params.actorId);
-    return this.distribution.leaveCircle(params.circleIdOrSlug, params.actorId);
+  leaveCircle(params: Parameters<CircleService["leaveCircle"]>[0]): ReturnType<CircleService["leaveCircle"]> {
+    return this.circles.leaveCircle(params);
   }
 
-  updateCircle(params: {
-    readonly circleIdOrSlug: string;
-    readonly actorId: string;
-    readonly title?: string;
-    readonly manifesto?: string;
-    readonly geo_city?: string | null;
-    readonly domain_tags?: readonly string[];
-    readonly mineral_tone?: CircleMineralTone;
-    readonly steward_rules_zh?: string;
-    readonly steward_blacklist?: readonly string[];
-  }): { readonly circle: CircleSummaryView } {
-    this.requireActorRowById(params.actorId);
-    const circle = this.distribution.updateCircle(
-      params.circleIdOrSlug,
-      params.actorId,
-      {
-        ...(params.title !== undefined ? { title: params.title } : {}),
-        ...(params.manifesto !== undefined
-          ? { manifesto: params.manifesto }
-          : {}),
-        ...(params.geo_city !== undefined ? { geo_city: params.geo_city } : {}),
-        ...(params.domain_tags !== undefined
-          ? { domain_tags: params.domain_tags }
-          : {}),
-        ...(params.mineral_tone !== undefined
-          ? { mineral_tone: params.mineral_tone }
-          : {}),
-        ...(params.steward_rules_zh !== undefined
-          ? { steward_rules_zh: params.steward_rules_zh }
-          : {}),
-        ...(params.steward_blacklist !== undefined
-          ? { steward_blacklist: params.steward_blacklist }
-          : {}),
-      },
-    );
-    return Object.freeze({ circle });
+  updateCircle(params: Parameters<CircleService["updateCircle"]>[0]): ReturnType<CircleService["updateCircle"]> {
+    return this.circles.updateCircle(params);
   }
 
-  updateCircleSteward(params: {
-    readonly circleIdOrSlug: string;
-    readonly actorId: string;
-    readonly manifesto?: string;
-    readonly steward_rules_zh?: string;
-    readonly mineral_tone?: CircleMineralTone;
-    readonly steward_blacklist?: readonly string[];
-  }): { readonly circle: CircleSummaryView } {
-    this.requireActorRowById(params.actorId);
-    const circle = this.distribution.updateCircleSteward(
-      params.circleIdOrSlug,
-      params.actorId,
-      {
-        ...(params.manifesto !== undefined ? { manifesto: params.manifesto } : {}),
-        ...(params.steward_rules_zh !== undefined
-          ? { steward_rules_zh: params.steward_rules_zh }
-          : {}),
-        ...(params.mineral_tone !== undefined
-          ? { mineral_tone: params.mineral_tone }
-          : {}),
-        ...(params.steward_blacklist !== undefined
-          ? { steward_blacklist: params.steward_blacklist }
-          : {}),
-      },
-    );
-    return Object.freeze({ circle });
+  updateCircleSteward(params: Parameters<CircleService["updateCircleSteward"]>[0]): ReturnType<CircleService["updateCircleSteward"]> {
+    return this.circles.updateCircleSteward(params);
   }
 
-  toggleCircleEssence(params: {
-    readonly circleIdOrSlug: string;
-    readonly postId: string;
-    readonly actorId: string;
-    readonly is_essence?: boolean;
-    readonly is_pinned?: boolean;
-    readonly admit_filtered?: boolean;
-    readonly steward_action?: "approve";
-  }): { readonly post: PlatformSocialPostView; readonly circle: CircleSummaryView } {
-    this.requireActorRowById(params.actorId);
-    const res = this.distribution.toggleCircleEssence(
-      params.circleIdOrSlug,
-      params.postId,
-      params.actorId,
-      {
-        ...(params.is_essence !== undefined
-          ? { is_essence: params.is_essence }
-          : {}),
-        ...(params.is_pinned !== undefined ? { is_pinned: params.is_pinned } : {}),
-        ...(params.admit_filtered !== undefined
-          ? { admit_filtered: params.admit_filtered }
-          : {}),
-        ...(params.steward_action !== undefined
-          ? { steward_action: params.steward_action }
-          : {}),
-      },
-    );
-    const row = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(res.postId) as PostRow | undefined;
-    if (!row) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Post "${res.postId}" not found.`,
-      );
-    }
-    return Object.freeze({
-      post: this.hydratePostRow(row, params.actorId),
-      circle: res.circle,
-    });
+  toggleCircleEssence(params: Parameters<CircleService["toggleCircleEssence"]>[0]): ReturnType<CircleService["toggleCircleEssence"]> {
+    return this.circles.toggleCircleEssence(params);
   }
 
-  connectCirclePairing(params: {
-    readonly circleIdOrSlug: string;
-    readonly pairingId: string;
-    readonly actorId: string;
-  }): {
-    readonly pairing: CirclePairingView;
-    readonly session: ScreeningSessionView | null;
-    readonly hostSession?: ScreeningSessionView | null;
-    readonly thread: PlatformThreadSummary;
-    readonly created: boolean;
-    readonly welcomeMessage: PlatformMessageView | null;
-    readonly initialMessageRecord: PlatformMessageView | null;
-    readonly memberActorIds: readonly string[];
-  } {
-    this.requireActorRowById(params.actorId);
-    const { circle, pairing } = this.distribution.getPairingRowForConnect(
-      params.circleIdOrSlug,
-      params.pairingId,
-    );
-    if (pairing.status === "dismissed") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Pairing "${params.pairingId}" is no longer available.`,
-      );
-    }
-    if (
-      params.actorId !== pairing.actor_a_id &&
-      params.actorId !== pairing.actor_b_id
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-        403,
-        "Only the two matched post authors can initiate a pairing connection.",
-      );
-    }
-
-    const targetPostId =
-      params.actorId === pairing.actor_a_id
-        ? pairing.post_b_id
-        : pairing.post_a_id;
-    const myPostId =
-      params.actorId === pairing.actor_a_id
-        ? pairing.post_a_id
-        : pairing.post_b_id;
-
-    // Validate BOTH posts' existence, moderation state, Steward admission, bilateral blocks,
-    // and channel access BEFORE mutating any screening flags, sessions, or pairing status!
-    const targetPostRow = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(targetPostId) as PostRow | undefined;
-    const myPostRow = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(myPostId) as PostRow | undefined;
-
-    if (!targetPostRow || !myPostRow) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Paired post "${!targetPostRow ? targetPostId : myPostId}" not found.`,
-      );
-    }
-
-    if (
-      this.governance.isTargetModeratedRemoved("post", targetPostRow.post_id) ||
-      this.governance.isTargetModeratedRemoved("post", myPostRow.post_id)
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Pairing "${params.pairingId}" is no longer accessible because a paired post was removed.`,
-      );
-    }
-
-    const targetBundle = this.distribution.getPostDistributionBundle(
-      targetPostRow.post_id,
-    );
-    const myBundle = this.distribution.getPostDistributionBundle(
-      myPostRow.post_id,
-    );
-    if (
-      targetBundle.circleAdmission !== "admitted" ||
-      myBundle.circleAdmission !== "admitted" ||
-      targetBundle.primaryCircleId !== circle.circle_id ||
-      myBundle.primaryCircleId !== circle.circle_id
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Pairing "${params.pairingId}" is no longer valid in circle "${circle.slug}".`,
-      );
-    }
-
-    this.assertNotBlockedEitherDirection(
-      pairing.actor_a_id,
-      pairing.actor_b_id,
-    );
-    this.assertCanAccessSocialPostChannel(
-      targetPostRow.channel_thread_id,
-      params.actorId,
-    );
-    this.assertCanAccessSocialPostChannel(
-      myPostRow.channel_thread_id,
-      params.actorId,
-    );
-
-    const highlights = safeJsonParse<string[]>(pairing.highlights_json, []);
-    const initialMessage = [
-      `您好！我从「${circle.title}」的守圈撮合推荐（契合度 ${pairing.match_score_100} 分）看到您的帖子。`,
-      myPostRow.title ? `我的对应帖：《${myPostRow.title}》。` : "",
-      `撮合摘要：${pairing.reason_zh}`,
-      highlights.length > 0 ? `关键匹配点：${highlights.join(" · ")}` : "",
-    ]
-      .filter((s) => s.length > 0)
-      .join("\n");
-
-    return this.runInTransaction(() => {
-      // Ensure target post has AI screening enabled so 1-click pairing always bridges into
-      // a real 3-party `screening_sessions` reception thread guided by the Circle Steward Bot
-      if (targetPostRow.screening_enabled !== 1) {
-        const distMeta = targetBundle.distribution;
-        const stewardRow = circle.steward_bot_actor_id
-          ? this.getActorRowById(circle.steward_bot_actor_id)
-          : null;
-        const botRow =
-          stewardRow && stewardRow.kind === "bot"
-            ? stewardRow
-            : this.resolveAutoAssistBotForAuthor(targetPostRow.author_actor_id);
-        const goal = (
-          distMeta?.implicit_criteria?.goal_summary ||
-          targetPostRow.title ||
-          targetPostRow.body.slice(0, 180)
-        ).slice(0, 600);
-        const questions = (
-          distMeta?.implicit_criteria?.auto_questions ||
-          "方便确认一下您的核心要求、预算范围和方便衔接的时间吗？"
-        ).slice(0, 600);
-        const rejectRules = (
-          distMeta?.implicit_criteria?.dealbreakers.join("、") ||
-          circle.steward_rules_zh
-        ).slice(0, 600);
-
-        this.db
-          .prepare(
-            `UPDATE social_posts
-             SET screening_enabled = 1,
-                 screening_bot_actor_id = ?,
-                 screening_goal = ?,
-                 screening_questions = ?,
-                 screening_reject_rules = ?,
-                 updated_at = ?
-             WHERE post_id = ?`,
-          )
-          .run(
-            botRow.actor_id,
-            goal,
-            questions,
-            rejectRules,
-            new Date().toISOString(),
-            targetPostId,
-          );
-      }
-
-      const inquireRes = this.inquireSocialPost({
-        postId: targetPostId,
-        applicantActorId: params.actorId,
-        initialMessage,
-      });
-
-      const updatedPairing = this.distribution.markPairingConnected(
-        pairing.pairing_id,
-        inquireRes.session?.session_id ?? null,
-        params.actorId,
-      );
-
-      return Object.freeze({
-        pairing: updatedPairing,
-        session: inquireRes.session,
-        hostSession: inquireRes.hostSession ?? null,
-        thread: inquireRes.thread,
-        created: inquireRes.created,
-        welcomeMessage: inquireRes.welcomeMessage,
-        initialMessageRecord: inquireRes.initialMessageRecord,
-        memberActorIds: inquireRes.memberActorIds,
-      });
-    });
+  connectCirclePairing(params: Parameters<CircleService["connectCirclePairing"]>[0]): ReturnType<CircleService["connectCirclePairing"]> {
+    return this.circles.connectCirclePairing(params);
   }
 
   /**
@@ -39242,7 +37476,7 @@ export class PlatformStore {
     if (!activeFloorRule) {
       return { criteriaAugment: "", rejectAugment: "" };
     }
-    const floorEff = this.parseCommercialRuleEffect(
+    const floorEff = parseCommercialRuleEffect(
       "min_price_floor",
       activeFloorRule.title,
       activeFloorRule.clause_text,
@@ -42374,399 +40608,10 @@ export class PlatformStore {
 
   // ─── Structured Commercial Rules, Offline MEMORY.md Sync & Deterministic Proposal Compiler ──
 
-  private formatMinorCurrencyAmount(
-    amountMinor: number,
-    rawCurrency: string,
-  ): string {
-    const cur = (rawCurrency || "CNY").trim().toUpperCase();
-    const sym =
-      cur === "USD"
-        ? "$"
-        : cur === "EUR"
-          ? "€"
-          : cur === "GBP"
-            ? "£"
-            : "¥";
-    const major = amountMinor / 100;
-    if (amountMinor % 100 === 0) {
-      return `${sym}${Math.round(major).toLocaleString("en-US")}`;
-    }
-    return `${sym}${major.toLocaleString("en-US", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })}`;
-  }
-
-  private parseCommercialRuleEffect(
-    category: CommercialRuleCategory,
-    title: string,
-    clauseText: string,
-    rawEffect?: Readonly<Record<string, unknown>>,
-  ): Readonly<Record<string, unknown>> {
-    const src = `${title} ${clauseText}`;
-    const eff: Record<string, unknown> = { ...(rawEffect ?? {}) };
-
-    if (category === "payment_schedule") {
-      let splits: number[] | null = null;
-      const rawSplits =
-        eff["payment_splits_pct"] ?? eff["splits_pct"] ?? eff["splits"];
-      // Always strip raw unvalidated split keys first so invalid inputs (e.g. `[80, 80]`) are NEVER retained!
-      delete eff["payment_splits_pct"];
-      delete eff["splits_pct"];
-      delete eff["splits"];
-      if (
-        Array.isArray(rawSplits) &&
-        rawSplits.length >= 1 &&
-        rawSplits.length <= 8
-      ) {
-        const nums = rawSplits
-          .map((v) =>
-            typeof v === "number" && Number.isSafeInteger(v) ? v : Number.NaN,
-          )
-          .filter((n) => Number.isSafeInteger(n) && n > 0);
-        const sum = nums.reduce((a, b) => a + b, 0);
-        if (nums.length === rawSplits.length && sum === 100) {
-          splits = nums;
-        }
-      }
-      if (!splits) {
-        const slashMatch =
-          /(?<!\d)(\d{1,3})\s*[%％]?\s*[/／:：-]\s*(\d{1,3})\s*[%％]?(?:\s*[/／:：-]\s*(\d{1,3})\s*[%％]?)?(?:\s*[/／:：-]\s*(\d{1,3})\s*[%％]?)?(?!\d)/u.exec(
-            src,
-          );
-        if (slashMatch) {
-          const cand = [
-            slashMatch[1],
-            slashMatch[2],
-            slashMatch[3],
-            slashMatch[4],
-          ]
-            .filter((s): s is string => Boolean(s))
-            .map((s) => Number.parseInt(s, 10))
-            .filter((n) => Number.isFinite(n) && n > 0);
-          if (cand.reduce((a, b) => a + b, 0) === 100) {
-            splits = cand;
-          }
-        }
-      }
-      if (!splits) {
-        const pctMatches = [...src.matchAll(/(\d{1,3})\s*[%％]/gu)]
-          .map((m) => Number.parseInt(m[1] ?? "0", 10))
-          .filter((n) => n > 0 && n <= 100);
-        if (
-          pctMatches.length >= 2 &&
-          pctMatches.reduce((a, b) => a + b, 0) === 100
-        ) {
-          splits = pctMatches;
-        } else if (
-          pctMatches.length === 1 &&
-          (pctMatches[0] ?? 0) > 0 &&
-          (pctMatches[0] ?? 0) < 100
-        ) {
-          const first = pctMatches[0] ?? 50;
-          const rem = 100 - first;
-          if (/(?:三期|三阶段|中期)/u.test(src) && rem >= 20) {
-            const mid = Math.round(rem * 0.6);
-            splits = [first, mid, rem - mid];
-          } else {
-            splits = [first, rem];
-          }
-        } else if (pctMatches.length === 1 && pctMatches[0] === 100) {
-          splits = [100];
-        }
-      }
-      if (splits) {
-        eff["payment_splits_pct"] = splits;
-      }
-    } else if (category === "min_price_floor") {
-      if (
-        typeof eff["min_price_minor"] !== "number" ||
-        !Number.isFinite(eff["min_price_minor"]) ||
-        (eff["min_price_minor"] as number) <= 0
-      ) {
-        const parsedBudget = extractStructuredLeadBudget(src);
-        if (parsedBudget) {
-          eff["min_price_minor"] = parsedBudget.amount_minor;
-          eff["currency"] =
-            typeof eff["currency"] === "string" && eff["currency"].trim()
-              ? eff["currency"].trim().toUpperCase()
-              : parsedBudget.currency;
-        } else {
-          const usdFloor =
-            /\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKwW万])?|(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKwW万])?\s*(?:美元|\busd\b)/iu.exec(
-              src,
-            );
-          const cnyFloor =
-            /(?:¥|￥)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|[kKwW])?\s*(?:元|人民币|rmb|cny|块)?/iu.exec(
-              src,
-            );
-          if (usdFloor) {
-            const rawNum = Number.parseFloat(
-              (usdFloor[1] ?? usdFloor[3] ?? "0").replace(/,/g, ""),
-            );
-            const unit = (usdFloor[2] ?? usdFloor[4] ?? "").toLowerCase();
-            const mult =
-              unit === "万" || unit === "w" ? 10_000 : unit === "k" ? 1_000 : 1;
-            const minor = Math.round(rawNum * mult * 100);
-            if (Number.isSafeInteger(minor) && minor > 0) {
-              eff["min_price_minor"] = minor;
-              eff["currency"] = "USD";
-            }
-          } else if (cnyFloor?.[1]) {
-            const rawNum = Number.parseFloat(cnyFloor[1].replace(/,/g, ""));
-            const unit = (cnyFloor[2] ?? "").toLowerCase();
-            const mult =
-              unit === "万" || unit === "w" ? 10_000 : unit === "k" ? 1_000 : 1;
-            const minor = Math.round(rawNum * mult * 100);
-            if (Number.isSafeInteger(minor) && minor > 0) {
-              eff["min_price_minor"] = minor;
-              eff["currency"] = "CNY";
-            }
-          }
-        }
-      } else if (typeof eff["currency"] !== "string" || !eff["currency"].trim()) {
-        eff["currency"] = /(?:\$|美元|\busd\b)/iu.test(src) ? "USD" : "CNY";
-      }
-    } else if (category === "delivery_duration") {
-      if (
-        typeof eff["delivery_weeks"] !== "number" ||
-        !Number.isFinite(eff["delivery_weeks"]) ||
-        (eff["delivery_weeks"] as number) < 1
-      ) {
-        const wk = /(\d{1,3})\s*周/u.exec(src);
-        const mo = /(\d{1,2})\s*个?月/u.exec(src);
-        const dy = /(\d{1,3})\s*(?:个?工作日|天|日)/u.exec(src);
-        if (wk?.[1]) {
-          eff["delivery_weeks"] = Math.min(104, Math.max(1, Number.parseInt(wk[1], 10)));
-        } else if (mo?.[1]) {
-          eff["delivery_weeks"] = Math.min(104, Math.max(1, Number.parseInt(mo[1], 10) * 4));
-        } else if (dy?.[1]) {
-          eff["delivery_weeks"] = Math.min(
-            104,
-            Math.max(1, Math.round(Number.parseInt(dy[1], 10) / 7)),
-          );
-        }
-      }
-    } else if (category === "revision_cap") {
-      if (
-        typeof eff["max_free_revisions"] !== "number" ||
-        !Number.isFinite(eff["max_free_revisions"]) ||
-        (eff["max_free_revisions"] as number) < 0
-      ) {
-        if (/(?:不含免费(?:修改|改稿|修订)|零免费改稿|0\s*轮)/u.test(src)) {
-          eff["max_free_revisions"] = 0;
-        } else {
-          const rev = /(\d{1,2})\s*(?:轮|次)/u.exec(src);
-          if (rev?.[1]) {
-            eff["max_free_revisions"] = Math.min(
-              20,
-              Math.max(0, Number.parseInt(rev[1], 10)),
-            );
-          }
-        }
-      }
-    } else if (category === "warranty_sla") {
-      if (
-        typeof eff["warranty_days"] !== "number" ||
-        !Number.isFinite(eff["warranty_days"]) ||
-        (eff["warranty_days"] as number) < 0
-      ) {
-        const dy = /(\d{1,3})\s*(?:天|日)/u.exec(src);
-        const wk = /(\d{1,2})\s*周/u.exec(src);
-        const mo = /(\d{1,2})\s*个?月/u.exec(src);
-        if (dy?.[1]) {
-          eff["warranty_days"] = Math.min(365, Math.max(0, Number.parseInt(dy[1], 10)));
-        } else if (wk?.[1]) {
-          eff["warranty_days"] = Math.min(365, Math.max(0, Number.parseInt(wk[1], 10) * 7));
-        } else if (mo?.[1]) {
-          eff["warranty_days"] = Math.min(365, Math.max(0, Number.parseInt(mo[1], 10) * 30));
-        }
-      }
-    } else if (category === "handover_condition") {
-      if (
-        eff["handover_policy"] !== "after_100pct_payment" &&
-        eff["handover_policy"] !== "on_final_acceptance"
-      ) {
-        eff["handover_policy"] =
-          /(?:100\s*%|全款|尾款结清|结清全款|付清全款|全额款项)/iu.test(src)
-            ? "after_100pct_payment"
-            : "on_final_acceptance";
-      }
-    } else if (category === "tax_invoice") {
-      if (
-        typeof eff["tax_policy_label"] !== "string" ||
-        !(eff["tax_policy_label"] as string).trim()
-      ) {
-        eff["tax_policy_label"] = sliceByCodePoints(clauseText.trim() || title.trim(), 100);
-      }
-    }
-
-    return Object.freeze(eff);
-  }
-
-  private summarizeCommercialRuleEffectZh(
-    category: CommercialRuleCategory,
-    effect: Readonly<Record<string, unknown>>,
-    clauseText: string,
-  ): string {
-    if (
-      category === "payment_schedule" &&
-      Array.isArray(effect["payment_splits_pct"])
-    ) {
-      return `分阶段付款 ${(effect["payment_splits_pct"] as number[]).map((n) => `${String(n)}%`).join(" / ")}`;
-    }
-    if (
-      category === "min_price_floor" &&
-      typeof effect["min_price_minor"] === "number"
-    ) {
-      const cur =
-        typeof effect["currency"] === "string" ? effect["currency"] : "CNY";
-      return `内部起接底价 ${this.formatMinorCurrencyAmount(effect["min_price_minor"], cur)}`;
-    }
-    if (
-      category === "delivery_duration" &&
-      typeof effect["delivery_weeks"] === "number"
-    ) {
-      return `标准交付周期 ${String(effect["delivery_weeks"])} 周`;
-    }
-    if (
-      category === "revision_cap" &&
-      typeof effect["max_free_revisions"] === "number"
-    ) {
-      return `含最多 ${String(effect["max_free_revisions"])} 轮免费修订`;
-    }
-    if (
-      category === "warranty_sla" &&
-      typeof effect["warranty_days"] === "number"
-    ) {
-      return `${String(effect["warranty_days"])} 天质保支持`;
-    }
-    if (category === "handover_condition") {
-      return effect["handover_policy"] === "after_100pct_payment"
-        ? "收到 100% 合同全款后移交源码/源文件"
-        : "终验通过后移交正式成果";
-    }
-    if (
-      category === "tax_invoice" &&
-      typeof effect["tax_policy_label"] === "string"
-    ) {
-      return effect["tax_policy_label"];
-    }
-    return sliceByCodePoints(clauseText, 72);
-  }
-
-  private hydrateCommercialPricingRuleRow(
-    row: CommercialPricingRuleRow,
-  ): CommercialPricingRuleView {
-    const effect = safeJsonParse<Record<string, unknown>>(row.effect_json, {});
-    return Object.freeze({
-      rule_id: row.rule_id,
-      category: row.category,
-      title: row.title,
-      clause_text: row.clause_text,
-      visibility: row.visibility,
-      enabled: row.enabled === 1,
-      effect: Object.freeze(effect),
-      source_task_id: row.source_task_id ?? null,
-      memory_synced: row.memory_synced === 1,
-      updated_at: row.updated_at,
-    });
-  }
-
-  private resolveOwnerScopedDiskMemoryPath(ownerActorId: string): string | null {
-    const isDiskDb = !isPostgres(this.db) &&
-      this.dbPath.trim().length > 0 && this.dbPath.trim() !== ":memory:";
-    if (!isDiskDb && !isPostgres(this.db)) {
-      return null;
-    }
-    const safeOwnerDir =
-      ownerActorId.trim().replace(/[^A-Za-z0-9_-]/g, "_") || "owner";
-    return path.join(
-      isPostgres(this.db) && this.blobStoreDir ? this.blobStoreDir : path.dirname(path.resolve(this.dbPath)),
-      "cli-memory",
-      safeOwnerDir,
-      "MEMORY.md",
-    );
-  }
-
-  private atomicWriteMarkdownFile(filePath: string, markdown: string): boolean {
-    try {
-      const dir = path.dirname(filePath);
-      fs.mkdirSync(dir, { recursive: true });
-      try {
-        const existingStat = fs.lstatSync(filePath);
-        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-          return false;
-        }
-      } catch {
-        // File does not exist yet — safe to create
-      }
-      const tmpFile = `${filePath}.tmp.${randomBytes(4).toString("hex")}`;
-      fs.writeFileSync(tmpFile, markdown, "utf8");
-      fs.renameSync(tmpFile, filePath);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private ensureCliMemoryStateSyncColumn(): void {
-    const cols = new Set(
-      (
-        this.db
-          .prepare("PRAGMA table_info(platform_cli_memory_state)")
-          .all() as { readonly name: string }[]
-      ).map((c) => c.name),
-    );
-    if (!cols.has("commercial_rules_memory_synced")) {
-      this.db.exec(
-        "ALTER TABLE platform_cli_memory_state ADD COLUMN commercial_rules_memory_synced INTEGER NOT NULL DEFAULT 1",
-      );
-    }
-  }
-
   renderAuthoritativeCommercialRulesSection(
     ownerActorId: string,
   ): string | null {
-    const hasTable =
-      this.db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commercial_pricing_rules'",
-        )
-        .get() !== undefined;
-    if (!hasTable) {
-      return null;
-    }
-    const ruleRows = this.db
-      .prepare(
-        `SELECT * FROM commercial_pricing_rules
-         WHERE owner_actor_id = ?
-         ORDER BY updated_at ASC, rowid ASC`,
-      )
-      .all(ownerActorId) as unknown as CommercialPricingRuleRow[];
-    const enabledRules = ruleRows.filter((r) => r.enabled === 1);
-    if (enabledRules.length === 0) {
-      return null;
-    }
-    const lines: string[] = [
-      "## 商业报价与合同红线",
-      "<!-- BOTCAMP_COMMERCIAL_RULES_START -->",
-    ];
-    for (const r of enabledRules) {
-      const eff = safeJsonParse<Record<string, unknown>>(r.effect_json, {});
-      const summary = this.summarizeCommercialRuleEffectZh(
-        r.category,
-        eff,
-        r.clause_text,
-      );
-      const visBadge =
-        r.visibility === "internal_guardrail_only"
-          ? "[🔒 仅内部过筛/核价护栏]"
-          : "[对外合同条款]";
-      lines.push(`- **${visBadge} ${r.title}**（${summary}）：${r.clause_text}`);
-    }
-    lines.push("<!-- BOTCAMP_COMMERCIAL_RULES_END -->");
-    return lines.join("\n");
+    return this.commercialMemory.renderAuthoritativeCommercialRulesSection(ownerActorId);
   }
 
   reconcileCommercialRulesDiskSyncAfterPulse(params: {
@@ -42775,296 +40620,11 @@ export class PlatformStore {
     readonly runnerMemoryFilePath: string | null;
     readonly incomingMatchedAuthoritative: boolean;
   }): void {
-    // Security invariant: NEVER write to any Runner-supplied arbitrary path (`runnerMemoryFilePath`)!
-    // The API server ONLY writes to its deterministic owner-scoped `<dbDir>/cli-memory/<ownerActorId>/MEMORY.md`.
-    const ownerScopedDiskPath = this.resolveOwnerScopedDiskMemoryPath(
-      params.ownerActorId,
-    );
-    let serverMirrorOk = true;
-    if (ownerScopedDiskPath) {
-      serverMirrorOk = this.atomicWriteMarkdownFile(
-        ownerScopedDiskPath,
-        params.finalMarkdown,
-      );
-    }
-
-    const rawRunnerPath = (params.runnerMemoryFilePath ?? "").trim();
-    const runnerUsesOwnerScopedPath =
-      ownerScopedDiskPath !== null &&
-      rawRunnerPath.length > 0 &&
-      !rawRunnerPath.startsWith("~") &&
-      path.resolve(rawRunnerPath) === path.resolve(ownerScopedDiskPath);
-
-    const runnerSynced = runnerUsesOwnerScopedPath
-      ? serverMirrorOk
-      : params.incomingMatchedAuthoritative;
-    const effectiveSynced = serverMirrorOk && runnerSynced;
-
-    this.ensureCliMemoryStateSyncColumn();
-    this.db
-      .prepare(
-        "UPDATE platform_cli_memory_state SET commercial_rules_memory_synced = ? WHERE owner_actor_id = ?",
-      )
-      .run(effectiveSynced ? 1 : 0, params.ownerActorId);
-    this.db
-      .prepare(
-        "UPDATE commercial_pricing_rules SET memory_synced = ? WHERE owner_actor_id = ?",
-      )
-      .run(effectiveSynced ? 1 : 0, params.ownerActorId);
-  }
-
-  private syncCommercialRulesToMemoryStoreAndDisk(ownerActorId: string): {
-    readonly memory_file_path: string;
-    readonly memory_file_sha256: string | null;
-    readonly memory_synced: boolean;
-  } {
-    const renderedSection =
-      this.renderAuthoritativeCommercialRulesSection(ownerActorId);
-
-    // Ensure `platform_cli_memory_state` table exists (created if cliMemoryService hasn't initialized yet)
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS platform_cli_memory_state (
-        owner_actor_id TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        auto_connect_enabled INTEGER NOT NULL DEFAULT 1,
-        bootstrapped INTEGER NOT NULL DEFAULT 0,
-        memory_thread_id TEXT DEFAULT NULL,
-        memory_file_path TEXT DEFAULT NULL,
-        memory_markdown TEXT NOT NULL DEFAULT '',
-        last_pulsed_at TEXT DEFAULT NULL,
-        active_pulse_job_id TEXT DEFAULT NULL,
-        active_pulse_status TEXT NOT NULL DEFAULT 'idle',
-        pulse_schedule_id TEXT NOT NULL DEFAULT 'cms_default',
-        pulse_schedule_enabled INTEGER NOT NULL DEFAULT 0,
-        pulse_cadence_kind TEXT NOT NULL DEFAULT 'daily',
-        pulse_run_time_local TEXT NOT NULL DEFAULT '09:00',
-        pulse_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
-        pulse_weekday INTEGER DEFAULT NULL,
-        pulse_interval_hours INTEGER DEFAULT NULL,
-        pulse_cron_expr TEXT DEFAULT NULL,
-        pulse_preferred_cli_family TEXT NOT NULL DEFAULT 'auto',
-        pulse_next_run_at TEXT DEFAULT NULL,
-        pulse_last_run_at TEXT DEFAULT NULL,
-        pulse_offline_deferred INTEGER NOT NULL DEFAULT 0,
-        commercial_rules_memory_synced INTEGER NOT NULL DEFAULT 1,
-        pending_feedback_json TEXT NOT NULL DEFAULT '[]',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-    `);
-    this.ensureCliMemoryStateSyncColumn();
-
-    const nowIso = new Date().toISOString();
-    const stateRow = this.db
-      .prepare(
-        "SELECT bootstrapped, memory_file_path, memory_markdown FROM platform_cli_memory_state WHERE owner_actor_id = ?",
-      )
-      .get(ownerActorId) as
-      | {
-          readonly bootstrapped: number;
-          readonly memory_file_path: string | null;
-          readonly memory_markdown: string;
-        }
-      | undefined;
-
-    // Strictly owner-scoped server disk path (NEVER shared across different `owner_actor_id`s, NEVER writes arbitrary Runner paths!)
-    const ownerScopedDiskPath =
-      this.resolveOwnerScopedDiskMemoryPath(ownerActorId);
-    const existingRunnerPath = stateRow?.memory_file_path?.trim() || null;
-    const hasExternalRunnerPath =
-      stateRow?.bootstrapped === 1 &&
-      existingRunnerPath !== null &&
-      existingRunnerPath !== "~/.botcamp/MEMORY.md" &&
-      (!ownerScopedDiskPath ||
-        path.resolve(existingRunnerPath) !== path.resolve(ownerScopedDiskPath));
-
-    const resolvedMemoryPath = hasExternalRunnerPath
-      ? existingRunnerPath
-      : (ownerScopedDiskPath ?? existingRunnerPath ?? "~/.botcamp/MEMORY.md");
-
-    let baseMarkdown = stateRow?.memory_markdown ?? "";
-    if (ownerScopedDiskPath && baseMarkdown.trim().length === 0) {
-      try {
-        if (
-          fs.existsSync(ownerScopedDiskPath) &&
-          !fs.lstatSync(ownerScopedDiskPath).isSymbolicLink()
-        ) {
-          baseMarkdown = fs.readFileSync(ownerScopedDiskPath, "utf8");
-        }
-      } catch {
-        // Ignore initial disk read error
-      }
-    }
-
-    const blockRegex =
-      /(?:^|\r?\n(?:\r?\n)?)[ \t]*(?:##[ \t]+商业报价与合同红线[^\r\n]*\r?\n[ \t\r\n]*)?[ \t]*<!--\s*BOTCAMP_COMMERCIAL_RULES_START\s*-->[\s\S]*?<!--\s*BOTCAMP_COMMERCIAL_RULES_END\s*-->[ \t]*/giu;
-    const stripAllBlocks = (src: string): string => {
-      let cur = src;
-      for (let pass = 0; pass < 8; pass += 1) {
-        blockRegex.lastIndex = 0;
-        if (!blockRegex.test(cur)) break;
-        blockRegex.lastIndex = 0;
-        cur = cur.replace(blockRegex, "\n\n");
-      }
-      return cur;
-    };
-
-    let nextMarkdown: string;
-    if (!renderedSection) {
-      nextMarkdown = stripAllBlocks(baseMarkdown)
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
-      if (nextMarkdown.length > 0) {
-        nextMarkdown = `${nextMarkdown}\n`;
-      }
-    } else if (
-      /<!--\s*BOTCAMP_COMMERCIAL_RULES_START\s*-->/iu.test(baseMarkdown)
-    ) {
-      blockRegex.lastIndex = 0;
-      let inserted = false;
-      const firstPass = baseMarkdown.replace(blockRegex, () => {
-        if (!inserted) {
-          inserted = true;
-          return "\n\n__BOTCAMP_COMMERCIAL_BLOCK_PLACEHOLDER__\n\n";
-        }
-        return "\n\n";
-      });
-      nextMarkdown = `${stripAllBlocks(firstPass)
-        .replace("__BOTCAMP_COMMERCIAL_BLOCK_PLACEHOLDER__", renderedSection)
-        .replace(/\n{3,}/g, "\n\n")
-        .trim()}\n`;
-    } else if (baseMarkdown.trim().length === 0) {
-      nextMarkdown = `# 我的小本本 · MEMORY.md\n\n${renderedSection}\n`;
-    } else {
-      const idxPos = baseMarkdown.indexOf("<!-- BOTCAMP_MEMORY_INDEX_START -->");
-      if (idxPos >= 0) {
-        const head = baseMarkdown.slice(0, idxPos).trimEnd();
-        const tail = baseMarkdown.slice(idxPos).trim();
-        nextMarkdown = `${head}\n\n${renderedSection}\n\n${tail}\n`;
-      } else {
-        nextMarkdown = `${baseMarkdown.trimEnd()}\n\n${renderedSection}\n`;
-      }
-    }
-
-    let diskSynced = true;
-    if (ownerScopedDiskPath) {
-      diskSynced = this.atomicWriteMarkdownFile(
-        ownerScopedDiskPath,
-        nextMarkdown,
-      );
-    }
-    if (hasExternalRunnerPath) {
-      diskSynced = false;
-    }
-
-    if (stateRow) {
-      this.db
-        .prepare(
-          `UPDATE platform_cli_memory_state
-           SET memory_file_path = ?,
-               memory_markdown = ?,
-               commercial_rules_memory_synced = ?,
-               updated_at = ?
-           WHERE owner_actor_id = ?`,
-        )
-        .run(
-          resolvedMemoryPath,
-          nextMarkdown,
-          diskSynced ? 1 : 0,
-          nowIso,
-          ownerActorId,
-        );
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO platform_cli_memory_state (
-             owner_actor_id, bootstrapped, memory_file_path, memory_markdown,
-             commercial_rules_memory_synced, pulse_schedule_id, created_at, updated_at
-           ) VALUES (?, 0, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          ownerActorId,
-          resolvedMemoryPath,
-          nextMarkdown,
-          diskSynced ? 1 : 0,
-          `cms_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
-          nowIso,
-          nowIso,
-        );
-    }
-
-    this.db
-      .prepare(
-        "UPDATE commercial_pricing_rules SET memory_synced = ? WHERE owner_actor_id = ?",
-      )
-      .run(diskSynced ? 1 : 0, ownerActorId);
-
-    const sha256 =
-      nextMarkdown.length > 0 ? sha256HexUtf8(nextMarkdown) : null;
-    return {
-      memory_file_path: resolvedMemoryPath,
-      memory_file_sha256: sha256,
-      memory_synced: diskSynced,
-    };
+    return this.commercialMemory.reconcileCommercialRulesDiskSyncAfterPulse(params);
   }
 
   listCommercialRules(ownerActorId: string): CommercialRulesListResponse {
-    this.requireActorRowById(ownerActorId);
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM commercial_pricing_rules
-         WHERE owner_actor_id = ?
-         ORDER BY updated_at DESC, rowid DESC`,
-      )
-      .all(ownerActorId) as unknown as CommercialPricingRuleRow[];
-
-    let memoryPath =
-      this.resolveOwnerScopedDiskMemoryPath(ownerActorId) ??
-      "~/.botcamp/MEMORY.md";
-    let memorySha: string | null = null;
-    let memorySynced = true;
-    const hasCliTable =
-      this.db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_cli_memory_state'",
-        )
-        .get() !== undefined;
-    if (hasCliTable) {
-      this.ensureCliMemoryStateSyncColumn();
-      const st = this.db
-        .prepare(
-          "SELECT memory_file_path, memory_markdown, commercial_rules_memory_synced FROM platform_cli_memory_state WHERE owner_actor_id = ?",
-        )
-        .get(ownerActorId) as
-        | {
-            readonly memory_file_path: string | null;
-            readonly memory_markdown: string;
-            readonly commercial_rules_memory_synced?: number;
-          }
-        | undefined;
-      if (st) {
-        if (st.memory_file_path && st.memory_file_path.trim().length > 0) {
-          memoryPath = st.memory_file_path;
-        }
-        if (st.memory_markdown.length > 0) {
-          memorySha = sha256HexUtf8(st.memory_markdown);
-        }
-        if (typeof st.commercial_rules_memory_synced === "number") {
-          memorySynced = st.commercial_rules_memory_synced === 1;
-        }
-      }
-    }
-    if (rows.length > 0 && !rows.every((r) => r.memory_synced === 1)) {
-      memorySynced = false;
-    }
-
-    return Object.freeze({
-      rules: Object.freeze(
-        rows.map((r) => this.hydrateCommercialPricingRuleRow(r)),
-      ),
-      memory_file_path: memoryPath,
-      memory_file_sha256: memorySha,
-      memory_synced: memorySynced,
-    });
+    return this.commercialRules.listCommercialRules(ownerActorId);
   }
 
   upsertCommercialRule(
@@ -43074,178 +40634,7 @@ export class PlatformStore {
     readonly rule: CommercialPricingRuleView;
     readonly overview: CommercialRulesListResponse;
   } {
-    const owner = this.requireActorRowById(ownerActorId);
-    if (owner.kind !== "human") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-        403,
-        "Only human hosts can manage commercial pricing rules.",
-      );
-    }
-
-    const validCategories = new Set<CommercialRuleCategory>([
-      "payment_schedule",
-      "min_price_floor",
-      "delivery_duration",
-      "revision_cap",
-      "warranty_sla",
-      "tax_invoice",
-      "scope_exclusion",
-      "handover_condition",
-    ]);
-    if (!validCategories.has(input.category)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid commercial rule category "${String(input.category)}".`,
-      );
-    }
-    const title = sliceByCodePoints(
-      redactSensitiveDiagnostics(input.title ?? "").trim(),
-      120,
-    );
-    const clauseText = sliceByCodePoints(
-      redactSensitiveDiagnostics(input.clause_text ?? "").trim(),
-      1000,
-    );
-    if (title.length === 0 || clauseText.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Commercial rule requires non-empty "title" and "clause_text".',
-      );
-    }
-
-    // Security invariant: `min_price_floor` is ALWAYS `internal_guardrail_only` so internal cost/price floors NEVER leak to client contracts!
-    const visibility: CommercialRuleVisibility =
-      input.category === "min_price_floor" ||
-      input.visibility === "internal_guardrail_only"
-        ? "internal_guardrail_only"
-        : "client_contract_clause";
-    const enabled = input.enabled !== false;
-    if (input.category === "payment_schedule" && input.effect) {
-      const explicitSplits =
-        input.effect["payment_splits_pct"] ??
-        input.effect["splits_pct"] ??
-        input.effect["splits"];
-      if (explicitSplits !== undefined) {
-        if (
-          !Array.isArray(explicitSplits) ||
-          explicitSplits.length < 1 ||
-          explicitSplits.length > 8
-        ) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            "分阶段付款比例（payment_splits_pct）必须为 1–8 项的正整数数组且总和等于 100%。",
-          );
-        }
-        const checkedNums = explicitSplits.map((v) =>
-          typeof v === "number" && Number.isSafeInteger(v) ? v : Number.NaN,
-        );
-        const sum = checkedNums.reduce((a, b) => a + b, 0);
-        if (
-          checkedNums.some((n) => !Number.isSafeInteger(n) || n <= 0) ||
-          sum !== 100
-        ) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            "分阶段付款比例（payment_splits_pct）各项必须为正整数且总和等于 100%。",
-          );
-        }
-      }
-    }
-    const normalizedEffect = this.parseCommercialRuleEffect(
-      input.category,
-      title,
-      clauseText,
-      input.effect,
-    );
-    if (
-      input.category === "payment_schedule" &&
-      !Array.isArray(normalizedEffect["payment_splits_pct"])
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "分阶段付款比例（payment_splits_pct）各项必须为正整数且总和等于 100%。",
-      );
-    }
-
-    return this.runInTransaction(() => {
-      const nowIso = new Date().toISOString();
-      const requestedRuleId = (input.rule_id ?? "").trim();
-      let ruleId = requestedRuleId;
-      let existing: CommercialPricingRuleRow | undefined;
-      if (ruleId.length > 0) {
-        existing = this.db
-          .prepare("SELECT * FROM commercial_pricing_rules WHERE rule_id = ?")
-          .get(ruleId) as CommercialPricingRuleRow | undefined;
-        if (existing && existing.owner_actor_id !== ownerActorId) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-            403,
-            "无权修改他人的商业红线规则。",
-          );
-        }
-      }
-
-      if (existing) {
-        this.db
-          .prepare(
-            `UPDATE commercial_pricing_rules
-             SET category = ?, title = ?, clause_text = ?, visibility = ?,
-                 enabled = ?, effect_json = ?, source_task_id = ?, updated_at = ?
-             WHERE rule_id = ?`,
-          )
-          .run(
-            input.category,
-            title,
-            clauseText,
-            visibility,
-            enabled ? 1 : 0,
-            JSON.stringify(normalizedEffect),
-            input.source_task_id ?? existing.source_task_id ?? null,
-            nowIso,
-            ruleId,
-          );
-      } else {
-        ruleId =
-          ruleId.length > 0
-            ? ruleId
-            : `cpr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
-        this.db
-          .prepare(
-            `INSERT INTO commercial_pricing_rules (
-               rule_id, owner_actor_id, category, title, clause_text, visibility,
-               enabled, effect_json, source_task_id, memory_synced, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-          )
-          .run(
-            ruleId,
-            ownerActorId,
-            input.category,
-            title,
-            clauseText,
-            visibility,
-            enabled ? 1 : 0,
-            JSON.stringify(normalizedEffect),
-            input.source_task_id ?? null,
-            nowIso,
-            nowIso,
-          );
-      }
-
-      this.syncCommercialRulesToMemoryStoreAndDisk(ownerActorId);
-
-      const savedRow = this.db
-        .prepare("SELECT * FROM commercial_pricing_rules WHERE rule_id = ?")
-        .get(ruleId) as unknown as CommercialPricingRuleRow;
-      const rule = this.hydrateCommercialPricingRuleRow(savedRow);
-      const overview = this.listCommercialRules(ownerActorId);
-      return Object.freeze({ rule, overview });
-    });
+    return this.commercialRules.upsertCommercialRule(ownerActorId, input);
   }
 
   deleteCommercialRule(
@@ -43255,33 +40644,7 @@ export class PlatformStore {
     readonly deleted: boolean;
     readonly overview: CommercialRulesListResponse;
   } {
-    this.requireActorRowById(ownerActorId);
-    return this.runInTransaction(() => {
-      const existing = this.db
-        .prepare("SELECT * FROM commercial_pricing_rules WHERE rule_id = ?")
-        .get(ruleId.trim()) as CommercialPricingRuleRow | undefined;
-      if (!existing) {
-        return Object.freeze({
-          deleted: false,
-          overview: this.listCommercialRules(ownerActorId),
-        });
-      }
-      if (existing.owner_actor_id !== ownerActorId) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-          403,
-          "无权删除他人的商业红线规则。",
-        );
-      }
-      this.db
-        .prepare("DELETE FROM commercial_pricing_rules WHERE rule_id = ?")
-        .run(existing.rule_id);
-      this.syncCommercialRulesToMemoryStoreAndDisk(ownerActorId);
-      return Object.freeze({
-        deleted: true,
-        overview: this.listCommercialRules(ownerActorId),
-      });
-    });
+    return this.commercialRules.deleteCommercialRule(ownerActorId, ruleId);
   }
 
   private buildMilestoneWeekRanges(
@@ -44195,7 +41558,7 @@ export class PlatformStore {
         }
       }
 
-      const effSummary = this.summarizeCommercialRuleEffectZh(
+      const effSummary = summarizeCommercialRuleEffectZh(
         category,
         eff,
         clauseText,
@@ -44265,7 +41628,7 @@ export class PlatformStore {
       if (disabledSet.has(synId)) continue;
       const stripped = bm.rule_text.replace(/^[-*•\d.)、\s]+/, "").trim();
       if (isLegacyMinPriceFloorRule(stripped)) {
-        const eff = this.parseCommercialRuleEffect(
+        const eff = parseCommercialRuleEffect(
           "min_price_floor",
           "内部起接底价红线",
           stripped,
@@ -44290,7 +41653,7 @@ export class PlatformStore {
           : bm.rule_kind === "praise_pattern"
             ? "交付质量标准"
             : "商务合作约定";
-      const eff = this.parseCommercialRuleEffect(cat, label, stripped);
+      const eff = parseCommercialRuleEffect(cat, label, stripped);
       applyRuleEffect(
         synId,
         cat,
@@ -44307,7 +41670,7 @@ export class PlatformStore {
       if (disabledSet.has(synId)) continue;
       const stripped = (prefList[i] ?? "").replace(/^[-*•\d.)、\s]+/, "").trim();
       if (isLegacyMinPriceFloorRule(stripped)) {
-        const eff = this.parseCommercialRuleEffect(
+        const eff = parseCommercialRuleEffect(
           "min_price_floor",
           "内部起接底价红线",
           stripped,
@@ -44326,7 +41689,7 @@ export class PlatformStore {
       }
       if (!this.isClientSafeCommercialClause(stripped, true)) continue;
       const cat = inferLegacyCategory(stripped);
-      const eff = this.parseCommercialRuleEffect(cat, "合作交付条款", stripped);
+      const eff = parseCommercialRuleEffect(cat, "合作交付条款", stripped);
       applyRuleEffect(
         synId,
         cat,
@@ -44383,7 +41746,7 @@ export class PlatformStore {
             .slice(0, 180)
             .trim();
           if (isLegacyMinPriceFloorRule(stripped)) {
-            const eff = this.parseCommercialRuleEffect(
+            const eff = parseCommercialRuleEffect(
               "min_price_floor",
               "内部起接底价红线",
               stripped,
@@ -44402,7 +41765,7 @@ export class PlatformStore {
           }
           if (!this.isClientSafeCommercialClause(stripped, true)) continue;
           const cat = inferLegacyCategory(stripped);
-          const eff = this.parseCommercialRuleEffect(
+          const eff = parseCommercialRuleEffect(
             cat,
             "商务合作条款",
             stripped,
@@ -44423,7 +41786,7 @@ export class PlatformStore {
     // 2. Apply authoritative structured `commercial_pricing_rules` (overrides legacy defaults cleanly!)
     for (const r of structuredRuleRows) {
       if (disabledSet.has(r.rule_id)) continue;
-      const eff = this.parseCommercialRuleEffect(
+      const eff = parseCommercialRuleEffect(
         r.category,
         r.title,
         r.clause_text,
@@ -44628,7 +41991,7 @@ export class PlatformStore {
           Object.freeze({
             code: "below_min_price_floor",
             severity: "warning",
-            message_zh: `当前核定报价（${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）低于您的内部起接底价红线「${floorVal.title}」（${this.formatMinorCurrencyAmount(floorVal.amount_minor, floorVal.currency)}），请确认是否特批发送。`,
+            message_zh: `当前核定报价（${formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）低于您的内部起接底价红线「${floorVal.title}」（${formatMinorCurrencyAmount(floorVal.amount_minor, floorVal.currency)}），请确认是否特批发送。`,
           }),
         );
       }
@@ -44698,7 +42061,7 @@ export class PlatformStore {
 
     const totalAmountDisplay =
       quotedTotalMinor !== null
-        ? `**${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}**（${quotedCurrency}）`
+        ? `**${formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}**（${quotedCurrency}）`
         : "待双方根据交付范围最终核定总价";
 
     // Compute client-facing pending questions STRICTLY from explicit `publicQuestionsToAsk`
@@ -44870,7 +42233,7 @@ export class PlatformStore {
         const amtMinor = stageAmountsMinor[i] ?? null;
         const amtText =
           amtMinor !== null
-            ? `${String(pct)}%（${this.formatMinorCurrencyAmount(amtMinor, quotedCurrency)}）`
+            ? `${String(pct)}%（${formatMinorCurrencyAmount(amtMinor, quotedCurrency)}）`
             : `${String(pct)}%`;
         const wkText = weekRanges[i] ?? `第 ${String(i + 1)} 阶段`;
 
@@ -44928,7 +42291,7 @@ export class PlatformStore {
       const firstMinor = stageAmountsMinor[0] ?? null;
       const firstAmtInline =
         firstMinor !== null
-          ? `${String(firstPct)}%（${this.formatMinorCurrencyAmount(firstMinor, quotedCurrency)}）`
+          ? `${String(firstPct)}%（${formatMinorCurrencyAmount(firstMinor, quotedCurrency)}）`
           : `${String(firstPct)}%`;
 
       firstMilestoneSummary = `首期启动款 ${firstAmtInline} · 总工期 ${formatCommercialDuration(deliveryWeeks)}`;
@@ -44936,7 +42299,7 @@ export class PlatformStore {
 
       // Unified Section 三 clauses (polite B2B partnership language — ZERO confrontational "业务红线" heading!)
       const compiledCoreClauses: string[] = [
-        `- **[付款与排期生效]** 本单按 **${paymentSplitsPct.map((p) => `${String(p)}%`).join(" / ")}** 分阶段结算${quotedTotalMinor !== null ? `（合同核定总价 ${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）` : ""}；收到首期 **${firstAmtInline}** 启动首付款后正式锁定 **${formatCommercialDuration(deliveryWeeks)}**交付排期。`,
+        `- **[付款与排期生效]** 本单按 **${paymentSplitsPct.map((p) => `${String(p)}%`).join(" / ")}** 分阶段结算${quotedTotalMinor !== null ? `（合同核定总价 ${formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}）` : ""}；收到首期 **${firstAmtInline}** 启动首付款后正式锁定 **${formatCommercialDuration(deliveryWeeks)}**交付排期。`,
         `- **[修订轮次与范围变更边界]** 项目周期内${revisionNoteZh}；超出本单锁定范围的新增${vocab.clauseScopeNounZh}或额外轮次大改，均通过独立《范围变更增补单（Change Order Δ）》另行核算工期与费用，不影响已锁主合同效力。`,
         `- **[成果移交与质保约定]** ${handoverPolicy === "after_100pct_payment" ? `正式${vocab.handoverAssetNounZh}须在收到 **100% 合同全款**后解锁移交` : `终验确认通过后移交正式${vocab.handoverAssetNounZh}`}；终验交付后提供 **${String(warrantyDays)} 天**质保支持。`,
         `- **[税务与第三方费用说明]** ${taxPolicyLabel}。`,
@@ -45009,7 +42372,7 @@ export class PlatformStore {
                   : t.badge_label
                     ? `（${t.badge_label}）`
                     : "";
-                return `| **${t.name}**${badge} | ${t.summary.replace(/\|/g, "｜")} | **${this.formatMinorCurrencyAmount(t.quoted_total_minor, quotedCurrency)}** | ${formatCommercialDuration(t.delivery_weeks)} | ${t.payment_splits_pct.map((p) => `${String(p)}%`).join("/")} | ${String(t.max_free_revisions)} 轮 / ${String(t.warranty_days)} 天 |`;
+                return `| **${t.name}**${badge} | ${t.summary.replace(/\|/g, "｜")} | **${formatMinorCurrencyAmount(t.quoted_total_minor, quotedCurrency)}** | ${formatCommercialDuration(t.delivery_weeks)} | ${t.payment_splits_pct.map((p) => `${String(p)}%`).join("/")} | ${String(t.max_free_revisions)} 轮 / ${String(t.warranty_days)} 天 |`;
               }),
             ]
           : [];
@@ -45029,7 +42392,7 @@ export class PlatformStore {
                     : a.delta_delivery_weeks < 0
                       ? `${String(a.delta_delivery_weeks)} 周`
                       : "不增加工期";
-                return `| **${a.title}** | ${a.summary.replace(/\|/g, "｜")} | +${this.formatMinorCurrencyAmount(a.price_minor, quotedCurrency)} | ${wkDelta} |`;
+                return `| **${a.title}** | ${a.summary.replace(/\|/g, "｜")} | +${formatMinorCurrencyAmount(a.price_minor, quotedCurrency)} | ${wkDelta} |`;
               }),
             ]
           : [];
@@ -45048,7 +42411,7 @@ export class PlatformStore {
         "",
         `- **客户诉求概述**：${params.applicantSummary}`,
         `- **承接交付范围**：${params.publicScopeSummary || "围绕核心业务目标按阶段里程碑高质量交付"}`,
-        `- **核定报价与工期**：${quotedTotalMinor !== null ? `${this.formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}（${quotedCurrency}）` : "待锁定具体档位"} · 预计总工期 ${formatCommercialDuration(deliveryWeeks)}`,
+        `- **核定报价与工期**：${quotedTotalMinor !== null ? `${formatMinorCurrencyAmount(quotedTotalMinor, quotedCurrency)}（${quotedCurrency}）` : "待锁定具体档位"} · 预计总工期 ${formatCommercialDuration(deliveryWeeks)}`,
         "",
         "### 关键合作要点",
         highlightsBlock,
