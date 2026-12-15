@@ -7,7 +7,7 @@ import {
 import type { PlatformStore } from "../platform-store.js";
 import { isPostgres, pgNative, prepareHotRead } from "../storage/postgres.js";
 import { deliveryStatus, RegionRelay, type RelayConfig } from "./region-relay.js";
-import { RegionRevisions } from "./region-sync.js";
+import { RegionRevisions, type RegionAccount as Account } from "./region-sync.js";
 import { RegionWork, type WorkContext } from "./region-work.js";
 
 type Input = Record<string, unknown>;
@@ -21,7 +21,6 @@ interface Room {
   state: RegionProject["state"];
   last_event: string | null;
 }
-interface Account { gid: string; alias: string | null; summary: string | null }
 interface ViewRoom extends Room { receipt: string | null; has_work: number; has_proposals: number }
 const roomFields = "p.id,p.owner,p.local,p.peer,p.title,p.host,p.state,p.last_event";
 const viewRooms = `SELECT ${roomFields},
@@ -395,7 +394,7 @@ export class RegionService {
     return {
       globalId, region:this.relay.region, peerRegion:this.relay.peer,
       profile: row.alias ? {globalId,alias:String(row.alias),summary:String(row.summary)} : null,
-      devices:this.store.v55Execution.listDevices(owner), bots:this.store.v55Execution.listBots(owner),
+      ...this.store.v55Execution.listTargets(owner),
     };
   }
 
@@ -424,7 +423,7 @@ export class RegionService {
   async sync(owner: string, cursor?: string, input?: unknown): Promise<RegionSyncResult> {
     if (cursor !== undefined && !/^[a-f0-9]{64}$/.test(cursor)) invalid();
     const cards = input === undefined ? undefined : await this.dispatch(owner, input);
-    return this.revisions.read(owner, this.metadata(owner), cursor, cards, id => {
+    return this.revisions.read(owner, account => this.metadata(owner,account), cursor, cards, id => {
       const row = prepareHotRead(this.db,`${viewRooms} WHERE p.id=? AND p.owner=?`).get(id,owner);
       if (!row) deny();
       return this.view(row as unknown as ViewRoom, true);

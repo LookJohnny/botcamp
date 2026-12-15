@@ -1,9 +1,12 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { RegionHome, RegionProject, RegionSyncResult } from "@botcamp/contracts";
-import { prepareHotRead } from "../storage/postgres.js";
+import { isPostgres, prepareHotRead } from "../storage/postgres.js";
 
 type Metadata = Omit<RegionHome, "cards" | "projects">;
+export interface RegionAccount { gid: string; alias: string | null; summary: string | null }
+interface Revision { id: string; revision: number }
+interface Snapshot extends RegionAccount { data_version: number; projects: Revision[] | null }
 interface Checkpoint { globalId: string; dataVersion: number; revision: number; targets: string }
 
 /** SQLite TEMP triggers track one local writer. On PostgreSQL pg-schema.ts
@@ -54,15 +57,29 @@ export class RegionRevisions {
     for (const row of rows) this.announcedRevision = Math.max(this.announcedRevision, Number(row.revision));
   }
 
-  read(owner: string, metadata: Metadata, cursor: string | undefined, cards: RegionHome["cards"] | undefined,
+  private postgresSnapshot(owner: string): Snapshot | undefined {
+    if (!isPostgres(this.db)) return;
+    // Read PG's generation and project high-water marks together, including
+    // accounts with no projects. Do not load message bodies on idle syncs.
+    return prepareHotRead(this.db, `SELECT a.gid,a.alias,a.summary,
+      pg_relation_filenode(to_regclass('region_revisions')) AS data_version,
+      (SELECT json_agg(r) FROM (
+        SELECT p.id, coalesce(v.revision,0) AS revision
+        FROM region_projects p LEFT JOIN region_revisions v ON v.project=p.id
+        WHERE p.owner=a.actor AND p.local=a.gid ORDER BY p.updated DESC,p.id
+      ) r) AS projects FROM region_accounts a WHERE a.actor=?`).get(owner) as unknown as Snapshot | undefined;
+  }
+
+  read(owner: string, describe: (account?: RegionAccount) => Metadata, cursor: string | undefined, cards: RegionHome["cards"] | undefined,
     load: (id: string) => RegionProject): RegionSyncResult {
-    // External SQLite writers bypass local TEMP triggers. PostgreSQL instead
-    // invalidates old checkpoints when the shared revision table is replaced.
-    const dataVersion = Number(this.db.prepare("PRAGMA data_version").get()?.data_version);
-    const rows = prepareHotRead(this.db, `SELECT p.id, coalesce(v.revision,0) AS revision
+    const snapshot = this.postgresSnapshot(owner);
+    const metadata = describe(snapshot);
+    // External SQLite writers bypass local TEMP triggers.
+    const dataVersion = Number(snapshot ? snapshot.data_version : this.db.prepare("PRAGMA data_version").get()?.data_version);
+    const rows = snapshot ? snapshot.projects ?? [] : this.db.prepare(`SELECT p.id, coalesce(v.revision,0) AS revision
       FROM region_projects p LEFT JOIN temp.region_revisions v ON v.project=p.id
       WHERE p.owner=? AND p.local=? ORDER BY p.updated DESC,p.id`).all(owner, metadata.globalId) as
-        unknown as {id: string; revision: number}[];
+        unknown as Revision[];
     const {globalId, region} = metadata;
     // A grant can expire even while the scheduler is paused for a backup.
     // Only retain expiry for projects that have actually been shown to a client.

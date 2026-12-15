@@ -72,6 +72,47 @@ it("uses bounded SQL and pages ties in both directions of the delivery log witho
   expect(ack.projects[0]?.delivery).toBe("pending");
 });
 
+it("keeps ordered target lists and account-scoped revision snapshots equivalent to the legacy reads",async()=>{
+  const {store,service,owner,projectId,sync} = await fixture();
+  const other = store.registerHumanAccount({
+    handle:"empty_reader",home_region:"cn",display_name:"Other",password:"fixture-Other-2026!",
+  }).actor.actor_id;
+  service.identity(other);
+  const empty = await service.sync(other);
+  expect(empty).toMatchObject({mode:"snapshot",projectIds:[],projects:[],devices:[],bots:[]});
+  expect(await service.sync(other,empty.cursor)).toMatchObject({mode:"unchanged"});
+  const bot = (ownerActorId:string,displayName:string) => store.createBotActor({
+    ownerActorId,displayName,botEngine:"local_oar",oarRuntimeFamily:"codex",
+    systemPrompt:"private",a2aCardVisibility:"private",
+  });
+  const device = (ownerActorId:string) => store.exchangeRunnerPairCode({
+    shortCode:store.createRunnerPairIntent({ownerActorId}).short_code,
+  }).device_id;
+  bot(other,"Other");
+  device(other);
+  bot(owner,"First");
+  bot(owner,"Second");
+  const first = device(owner), second = device(owner);
+  const execution = store.v55Execution;
+  const expected = () => ({devices:execution.listDevices(owner),bots:execution.listBots(owner)});
+  vi.setSystemTime(Date.now()+60_000);
+  execution.notePoll(second);
+  const targets = expected();
+  const snapshot = await sync(undefined,{kind:"publish",alias:"Owner",summary:"Profile",consentTo:"us"});
+  expect(snapshot).toMatchObject({mode:"snapshot",projectIds:[projectId],profile:{alias:"Owner"},...targets});
+  expect(execution.listTargets(owner)).toEqual(targets);
+  expect(targets.devices).toHaveLength(2);
+  expect(targets.bots).toHaveLength(2);
+  expect(targets.devices.find(d=>d.device_id===first)?.online).toBe(false);
+  expect(targets.devices.find(d=>d.device_id===second)?.online).toBe(true);
+  expect(await sync(snapshot.cursor)).toMatchObject({mode:"unchanged"});
+  store.revokePairedDeviceCredential({deviceId:first});
+  const delta = await sync(snapshot.cursor);
+  expect(delta).toMatchObject({mode:"delta",projects:[],...expected()});
+  expect((await service.request(owner)).devices).toEqual(expected().devices);
+  expect(await sync(delta.cursor,{kind:"unpublish"})).toMatchObject({mode:"delta",profile:null,projects:[]});
+});
+
 it("rolls back dispatch, queue, decisions, revisions and retry keys on an outbound insert failure",async()=>{
   const {service,owner,db,projectId,sync,send} = await fixture();
   const first = await send(1);
