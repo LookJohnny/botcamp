@@ -72,6 +72,8 @@ python3 docs/qa/mobile-sdk.py
 python3 docs/qa/mobile-sdk.py --node
 ```
 
+两条命令均可加 `--sync` 切换为单独授权 `personal.sync` 的验收。两种来源各投递一条合成草稿，重复投递一次。核对工具仅返回回执、无审批权限，撤权后本人看到两条待核对草稿，私人档案仍为空。
+
 默认使用临时 SQLite。已准备独立回环 PostgreSQL 测试库时，可将 `BOTCAMP_PG_APP_URL` 指向测试角色，分别追加 `--postgres`。脚本为每次运行创建独立模式并核验数据库内实际有账号写入。Node SDK 会探测可选的服务端 SSE，JSON 响应模式下该 GET 应返回 405，随后 SDK 可继续通过 POST 使用工具。这里的两个回调客户端都使用本机浏览器配对，不能推断特定厂商客户端或真机可用性。
 
 ### 其他预注册客户端
