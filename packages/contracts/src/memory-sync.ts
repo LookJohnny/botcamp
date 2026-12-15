@@ -76,7 +76,7 @@ export function memorySyncPrompt(source:SyncSource,mode:keyof typeof modes="once
     .replaceAll("{{now}}",mode==="once" ? "" : ',"now":"<当前时间>"')
     .replaceAll("{{at}}",mode==="once" ? "" : '"at":"<消息时间>",')
     .replaceAll("{{previousAt}}",mode==="once" ? "" : ',"previousAt":"<旧消息时间>"');
-  return mode === "once" ? prompt + "\n隐私规则优先于以上分类。用户要求保密、禁止分享或保存的整条发言必须排除，绝不能作为 boundary 或任何资料。若没有其他可摘录的发言，只输出 coverage 为 current 且 items 为 [] 的 JSON。撤回合作需求与禁止分享是不同的指令。明确取消旧需求或表示不再需要时，务必输出一条 retire，不能省略。如果本人只是想找人、找服务或需要帮助，没有提出保密要求，也没有旧需求，务必输出一条 add，kind 为 need。" : prompt + "\n只要上文有时间记录，输出前逐条检查原话的消息时间距现在是否超过 12 小时。超过的一律删除，不得出现在 items 里。若只剩部分消息在时限内，完整提取这些消息后用 current。若没有上文或已全部过期，直接返回不带时间字段的 none。";
+  return mode === "once" ? prompt + "\n最后检查一遍：更正和取消都需要两句不同的原话，previous 来自较早的 user 消息，text 和 quote 来自较晚的 user 消息。不再需要原来的事项时，必须保留一条 retire 变更供本人核对。禁止分享或保存的指令不能记为 boundary，包含这种指令的整条发言都要跳过。" : prompt;
 }
 
 function fail(): never {
@@ -163,9 +163,10 @@ export function inspectMemorySync(raw:unknown): { packet:SyncPacket; clock?:Sync
   if (format !== "botcamp.sync" || version !== 1 ||
       (coverage !== "current" && coverage !== "partial" && coverage !== "none")) fail();
   const rows = list(data.items);
-  if (coverage === "none" && rows.length) fail();
+  if ((coverage === "none" && rows.length) || (!rows.length && "now" in data)) fail();
   const now = "now" in data ? readClock(data.now) : undefined;
   const items:SyncItem[] = [];
+  let incompleteChange = false;
   const checked = rows.map(value => {
     const row = fields(value,["op","kind","text","quote","basis"],["previous","at","previousAt"]);
     const item = readItem(row);
@@ -176,14 +177,19 @@ export function inspectMemorySync(raw:unknown): { packet:SyncPacket; clock?:Sync
       const at = readClock(row.at);
       const first = item.op === "add" ? at : readClock(row.previousAt);
       if (first > at || at > now) throw new Error("消息时间顺序有误，请核对时区。");
-      if (first < now - halfDayMs) return row;
+      if (first < now - halfDayMs) {
+        // A wholly out-of-window turn says nothing about coverage *within*
+        // the window. A current edit whose earlier evidence is missing does.
+        if (at >= now - halfDayMs) incompleteChange = true;
+        return row;
+      }
     }
     items.push(item);
     return row;
   });
   if (JSON.stringify({...data,items:checked}).length > memorySyncPacketLimit) throw new Error("每次最多 4000 字符，请分批提交。");
   const excluded = rows.length - items.length;
-  const packet: SyncPacket = {format,version,source,items,coverage:excluded ? items.length ? "partial" : "none" : coverage};
+  const packet: SyncPacket = {format,version,source,items,coverage:incompleteChange ? "partial" : excluded && !items.length ? "none" : coverage};
   // Source times are for a local preview. They cannot set receipt time, TTL or authorization.
   if (now === undefined) return {packet};
   return {packet,clock:{excluded,from:new Date(now-halfDayMs).toISOString(),through:new Date(now).toISOString()}};

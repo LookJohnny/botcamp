@@ -20,6 +20,7 @@ it("honours both edges and excludes the whole revision if its evidence predates 
   expect(()=>inspectMemorySync(envelope([{...row,at:before,quote:"内部成本80元"}]))).toThrow();
 });
 it("rejects incomplete, reordered or unknown time metadata",()=>{
+  expect(()=>inspectMemorySync(envelope([]))).toThrow();
   for (const bad of [after,"2026-12-14T12:45","2026-11-31T10:00Z","2026-12-12T24:00Z",
     "2026-12-13T09:00-00:00","2026-12-13T09:00+14:01",123,null,undefined]) {
     expect(()=>inspectMemorySync(envelope([{...row,at:bad}]))).toThrow();
@@ -48,4 +49,16 @@ it("never revives a discarded ChatGPT branch and preserves the selected quote",(
   const mapping={root:{parent:null,message:null},old:{parent:"root",message:turn("已被改写")},final:{parent:"root",message:turn(text)}};
   expect(preview([{mapping,current_node:"final"}])).toEqual([text]);
   expect(preview([{mapping,current_node:"unknown"}])).toEqual([]);
+});
+
+it("reports missing current changes separately from wholly out-of-window evidence",()=>{
+  const stale={...row,at:before,text:"过期发言",quote:"过期发言"};
+  const recent=envelope([stale,row]);
+  expect(inspectMemorySync(recent)).toMatchObject({
+    packet:{coverage:"current",items:[{text}]},clock:{excluded:1},
+  });
+  expect(inspectMemorySync({...recent,coverage:"partial"}).packet.coverage).toBe("partial");
+  expect(inspectMemorySync(envelope([{...edit,previousAt:before}])).packet).toMatchObject({
+    coverage:"partial",items:[],
+  });
 });
