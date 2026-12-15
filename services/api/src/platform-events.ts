@@ -32,6 +32,7 @@ export interface PlatformRealtimeEvent<T = unknown> {
 }
 
 export interface PlatformEventAccessChecks {
+  readonly projectThreadMessage?: (threadId: string, messageId: string, viewerActorId: string) => unknown | null;
   readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
   readonly resolveActorIdByHandle?: (handle: string) => string | null;
   readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
@@ -151,6 +152,8 @@ export interface ExternalEventEnvelope<T = unknown> {
   readonly payload: T;
   readonly timestamp: string;
   readonly event_id?: string;
+  /** A peer with the same store can hydrate this reference for each viewer. */
+  readonly projected_message_id?: string;
 }
 
 export interface ExternalEventBusAdapter {
@@ -238,6 +241,7 @@ export class PlatformEventHub {
     null;
   private canAccessThread: ((threadId: string, actorId: string) => boolean) | null =
     null;
+  private projectThreadMessage: PlatformEventAccessChecks["projectThreadMessage"];
   private droppedSlowTotal = 0;
   private closed = false;
 
@@ -274,8 +278,15 @@ export class PlatformEventHub {
         if (envelope.origin_node_id === this.nodeId) {
           return;
         }
+        const project = this.projectThreadMessage;
+        const { thread_id: threadId, projected_message_id: messageId } = envelope;
+        const lookup = envelope.type === "sync.applied" && threadId && messageId &&
+          envelope.target_actor_ids && project && this.canAccessThread
+          ? (viewer: string) => project(threadId, messageId, viewer)
+          : undefined;
         this.publishLocal({
-          type: envelope.type,
+          type: lookup ? "im.message.created" : envelope.type,
+          ...(lookup ? { transformForSubscriber: lookup } : {}),
           actorHandle: envelope.actor_handle,
           ...(envelope.sender_actor_id !== undefined
             ? { senderActorId: envelope.sender_actor_id }
@@ -292,6 +303,9 @@ export class PlatformEventHub {
   }
 
   configureAccessChecks(checks: PlatformEventAccessChecks): void {
+    if (checks.projectThreadMessage !== undefined) {
+      this.projectThreadMessage = checks.projectThreadMessage;
+    }
     if (checks.isBlockedBetween !== undefined) {
       this.isBlockedBetween = checks.isBlockedBetween;
     }
@@ -455,7 +469,8 @@ export class PlatformEventHub {
             return null;
           }
         } catch {
-          // Ignore access-check failure on torn-down store
+          // A torn-down store cannot authorize delivery or replay.
+          return null;
         }
       }
     }
@@ -467,7 +482,8 @@ export class PlatformEventHub {
           return null;
         }
       } catch {
-        // Ignore access-check failure on torn-down store
+        // A torn-down store cannot authorize delivery or replay.
+        return null;
       }
     }
 
@@ -570,6 +586,7 @@ export class PlatformEventHub {
   }
 
   publish<T>(params: {
+    readonly projectedMessageId?: string;
     readonly type: PlatformEventType;
     readonly actorHandle?: string | null;
     readonly senderActorId?: string | null;
@@ -591,9 +608,16 @@ export class PlatformEventHub {
         params.payload,
         params.threadId,
       );
-      const envelope: ExternalEventEnvelope<T> = Object.freeze({
+      // Functions cannot cross a bus. Never serialize the sender's privileged
+      // view as a substitute. Peers without projection support receive the same
+      // refresh signal as the Redis adapter and re-fetch via authenticated APIs.
+      const privateProjection = params.transformForSubscriber !== undefined &&
+        params.targetActorIds != null;
+      const envelope: ExternalEventEnvelope = Object.freeze({
         origin_node_id: this.nodeId,
-        type: event.type,
+        type: privateProjection ? "sync.applied" : event.type,
+        ...(privateProjection && event.type === "im.message.created" && params.projectedMessageId
+          ? { projected_message_id: params.projectedMessageId } : {}),
         actor_handle: event.actor_handle,
         ...(resolvedSenderId !== null
           ? { sender_actor_id: resolvedSenderId }
@@ -603,7 +627,7 @@ export class PlatformEventHub {
           params.targetActorIds !== undefined && params.targetActorIds !== null
             ? Object.freeze([...params.targetActorIds])
             : null,
-        payload: event.payload,
+        payload: privateProjection ? Object.freeze({}) : event.payload,
         timestamp: event.timestamp,
         event_id: event.id,
       });

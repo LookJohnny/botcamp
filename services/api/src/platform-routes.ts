@@ -1,3 +1,9 @@
+import {
+  deliverHumanMessage,
+  deliverInitialMessage,
+  publishThreadMessage,
+  sendThreadMessage,
+} from "./thread-transport.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
 import { botRankFor } from "./botrank/service.js";
@@ -2518,26 +2524,10 @@ export async function handlePlatformRoute(
       });
 
       if (submitted.threadMessage && submitted.threadId) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: submitted.threadMessage.sender.handle,
-          targetActorIds: submitted.threadMemberActorIds,
-          payload: Object.freeze({
-            thread_id: submitted.threadId,
-            message: submitted.threadMessage,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: submitted.threadMessage.sender.handle,
-          targetActorIds: submitted.threadMemberActorIds,
-          payload: Object.freeze({
-            thread_id: submitted.threadId,
-            last_message_seq: submitted.threadMessage.seq,
-            last_message_at: submitted.threadMessage.created_at,
-            reason: "client_revision_requested",
-          }),
-        });
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: submitted.threadMessage,
+          memberActorIds: submitted.threadMemberActorIds,
+        }, "client_revision_requested");
       }
 
       ctx.events.publish({
@@ -3204,14 +3194,9 @@ export async function handlePlatformRoute(
         }),
       });
       if (res.welcomeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.welcomeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.welcomeMessage,
-          }),
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.welcomeMessage,
+          memberActorIds: res.memberActorIds,
         });
       }
       if (res.session) {
@@ -3247,32 +3232,7 @@ export async function handlePlatformRoute(
       }
     }
 
-    if (res.initialMessageRecord && !res.initialMessageDeduplicated) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          last_message_seq: res.initialMessageRecord.seq,
-          last_message_at: res.initialMessageRecord.created_at,
-          reason: "new_message",
-        }),
-      });
-      ctx.orchestrator?.onHumanThreadMessage({
-        threadId: res.thread.thread_id,
-        message: res.initialMessageRecord,
-      });
-    }
+    deliverInitialMessage(ctx, res);
 
     return {
       status: res.created ? 201 : 200,
@@ -3479,15 +3439,9 @@ export async function handlePlatformRoute(
         reason: "created",
       }),
     });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      senderActorId: me.actor_id,
-      targetActorIds: res.memberActorIds,
-      payload: Object.freeze({
-        thread_id: res.thread.thread_id,
-        message: res.systemMessage,
-      }),
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: res.systemMessage,
+      memberActorIds: res.memberActorIds,
     });
 
     return {
@@ -3697,14 +3651,9 @@ export async function handlePlatformRoute(
     });
 
     if (res.systemMessage) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: threadId,
-          message: res.systemMessage,
-        }),
+      publishThreadMessage(ctx.store, ctx.events, {
+        message: res.systemMessage,
+        memberActorIds: res.memberActorIds,
       });
     }
     if (res.addedHandles.length > 0) {
@@ -3896,8 +3845,8 @@ export async function handlePlatformRoute(
         headerIdempotencyKey ?? bodyIdempotencyKey ?? bodyClientMsgId;
       const clientMessageId = bodyClientMsgId ?? effectiveIdempotencyKey;
 
-      const executeSendMessageCore = () => {
-        const res = ctx.store.sendMessage({
+      const executeSendMessageCore = () =>
+        sendThreadMessage(ctx, {
           threadId,
           senderActorId: me.actor_id,
           body,
@@ -3907,75 +3856,7 @@ export async function handlePlatformRoute(
           attachments: payload["attachments"],
           taskId,
           clientMessageId,
-        });
-
-        ctx.events.clearTypingSilently(threadId, me.actor_id);
-
-        if (!res.deduplicated) {
-          const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
-            me.actor_id,
-            res.memberActorIds,
-          );
-          const needsPerRecipientHydration = Boolean(
-            forwardedPostId ||
-              forwardedMessageId ||
-              replyToMessageId ||
-              res.message.forwarded_post ||
-              res.message.forwarded_message ||
-              res.message.reply_to ||
-              res.message.task_card,
-          );
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            senderActorId: me.actor_id,
-            threadId,
-            targetActorIds: deliveryTargets,
-            payload: Object.freeze({
-              thread_id: threadId,
-              message: res.message,
-            }),
-            ...(needsPerRecipientHydration
-              ? {
-                  transformForSubscriber: (viewerActorId: string) => {
-                    const hydrated = ctx.store.getMessageByIdForViewer(
-                      res.message.message_id,
-                      viewerActorId,
-                    );
-                    return hydrated
-                      ? Object.freeze({
-                          thread_id: threadId,
-                          message: hydrated,
-                        })
-                      : null;
-                  },
-                }
-              : {}),
-          });
-          ctx.events.publish({
-            type: "im.thread.updated",
-            actorHandle: me.handle,
-            senderActorId: me.actor_id,
-            threadId,
-            targetActorIds: deliveryTargets,
-            payload: Object.freeze({
-              thread_id: threadId,
-              last_message_seq: res.message.seq,
-              last_message_at: res.message.created_at,
-              reason: "new_message",
-            }),
-          });
-          ctx.orchestrator?.onHumanThreadMessage({
-            threadId,
-            message: res.message,
-            ...(collabExecutionMode !== undefined
-              ? { collabExecutionMode }
-              : {}),
-          });
-        }
-
-        return res;
-      };
+        }, collabExecutionMode !== undefined ? { collabExecutionMode } : {});
 
       if (effectiveIdempotencyKey !== null) {
         let executedFresh: ReturnType<typeof executeSendMessageCore> | null =
@@ -4558,26 +4439,7 @@ export async function handlePlatformRoute(
       note,
     });
 
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
-      payload: Object.freeze({
-        thread_id: res.thread.thread_id,
-        message: res.message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
-      payload: Object.freeze({
-        thread_id: res.thread.thread_id,
-        last_message_seq: res.message.seq,
-        last_message_at: res.message.created_at,
-        reason: "saved_collected",
-      }),
-    });
+    publishThreadMessage(ctx.store, ctx.events, res, "saved_collected");
 
     return {
       status: 201,
@@ -5061,14 +4923,9 @@ export async function handlePlatformRoute(
         }),
       });
       if (res.welcomeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.welcomeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.welcomeMessage,
-          }),
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.welcomeMessage,
+          memberActorIds: res.memberActorIds,
         });
       }
       if (res.session) {
@@ -5104,32 +4961,7 @@ export async function handlePlatformRoute(
       }
     }
 
-    if (res.initialMessageRecord && !res.initialMessageDeduplicated) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          last_message_seq: res.initialMessageRecord.seq,
-          last_message_at: res.initialMessageRecord.created_at,
-          reason: "new_message",
-        }),
-      });
-      ctx.orchestrator?.onHumanThreadMessage({
-        threadId: res.thread.thread_id,
-        message: res.initialMessageRecord,
-      });
-    }
+    deliverInitialMessage(ctx, res);
 
     return {
       status: res.created ? 201 : 200,
@@ -5373,61 +5205,19 @@ export async function handlePlatformRoute(
       ...(commentBody !== undefined ? { commentBody } : {}),
     });
 
-    const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
-      me.actor_id,
-      res.memberActorIds,
-    );
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      senderActorId: me.actor_id,
-      threadId: res.thread_id,
-      targetActorIds: deliveryTargets,
-      payload: Object.freeze({
-        thread_id: res.thread_id,
-        message: res.message,
-      }),
-      transformForSubscriber: (viewerActorId: string) => {
-        const hydrated = ctx.store.getMessageByIdForViewer(
-          res.message.message_id,
-          viewerActorId,
-        );
-        return hydrated
-          ? Object.freeze({
-              thread_id: res.thread_id,
-              message: hydrated,
-            })
-          : null;
-      },
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: me.handle,
-      senderActorId: me.actor_id,
-      threadId: res.thread_id,
-      targetActorIds: deliveryTargets,
-      payload: Object.freeze({
-        thread_id: res.thread_id,
-        last_message_seq: res.message.seq,
-        last_message_at: res.message.created_at,
-        reason: "post_forwarded",
-      }),
-    });
-    ctx.events.publish({
-      type: "social.post.updated",
-      actorHandle: me.handle,
-      targetActorIds: ctx.store.getSocialPostEventTargetActorIdsByPostId(
-        res.post.post_id,
-      ),
-      payload: Object.freeze({
-        post_id: res.post.post_id,
-        update_kind: "forward",
-        forward_count: res.post.forward_count,
-      }),
-    });
-    ctx.orchestrator?.onHumanThreadMessage({
-      threadId: res.thread_id,
-      message: res.message,
+    deliverHumanMessage(ctx, res, {}, () => {
+      ctx.events.publish({
+        type: "social.post.updated",
+        actorHandle: me.handle,
+        targetActorIds: ctx.store.getSocialPostEventTargetActorIdsByPostId(
+          res.post.post_id,
+        ),
+        payload: Object.freeze({
+          post_id: res.post.post_id,
+          update_kind: "forward",
+          forward_count: res.post.forward_count,
+        }),
+      });
     });
 
     return {
@@ -5723,14 +5513,9 @@ export async function handlePlatformRoute(
         }),
       });
       if (res.welcomeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.welcomeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.welcomeMessage,
-          }),
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.welcomeMessage,
+          memberActorIds: res.memberActorIds,
         });
       }
       if (res.session) {
@@ -5755,32 +5540,7 @@ export async function handlePlatformRoute(
       }
     }
 
-    if (res.initialMessageRecord) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          last_message_seq: res.initialMessageRecord.seq,
-          last_message_at: res.initialMessageRecord.created_at,
-          reason: "new_message",
-        }),
-      });
-      ctx.orchestrator?.onHumanThreadMessage({
-        threadId: res.thread.thread_id,
-        message: res.initialMessageRecord,
-      });
-    }
+    deliverInitialMessage(ctx, res);
 
     return {
       status: 200,
@@ -5982,25 +5742,15 @@ export async function handlePlatformRoute(
 
       if (res.transitioned) {
         if (res.systemMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.systemMessage,
-            }),
+          publishThreadMessage(ctx.store, ctx.events, {
+            message: res.systemMessage,
+            memberActorIds: res.memberActorIds,
           });
         }
         if (res.greetingMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.greetingMessage,
-            }),
+          publishThreadMessage(ctx.store, ctx.events, {
+            message: res.greetingMessage,
+            memberActorIds: res.memberActorIds,
           });
         }
         ctx.events.publish({
@@ -6063,14 +5813,9 @@ export async function handlePlatformRoute(
 
     if (res.transitioned) {
       if (res.politeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.politeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.politeMessage,
-          }),
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.politeMessage,
+          memberActorIds: res.memberActorIds,
         });
         ctx.events.publish({
           type: "im.thread.updated",
@@ -6701,35 +6446,14 @@ export async function handlePlatformRoute(
       readyLocalOarFamily,
     });
 
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: drafted.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: drafted.thread_id,
-        message: drafted.user_message,
-      }),
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: drafted.user_message,
+      memberActorIds: drafted.member_actor_ids,
     });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: drafted.bot_message.sender.handle,
-      targetActorIds: drafted.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: drafted.thread_id,
-        message: drafted.bot_message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: drafted.bot_message.sender.handle,
-      targetActorIds: drafted.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: drafted.thread_id,
-        last_message_seq: drafted.bot_message.seq,
-        last_message_at: drafted.bot_message.created_at,
-        reason: "commercial_proposal_drafted",
-      }),
-    });
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: drafted.bot_message,
+      memberActorIds: drafted.member_actor_ids,
+    }, "commercial_proposal_drafted");
     ctx.events.publish({
       type: "workspace.task.updated",
       actorHandle: drafted.bot_message.sender.handle,
@@ -7214,24 +6938,12 @@ export async function handlePlatformRoute(
             threadId ??
             ctx.store.createOrGetDirectThread(me.actor_id, botActor.handle)
               .thread.thread_id;
-          const sent = ctx.store.sendMessage({
+          sendThreadMessage(ctx, {
             threadId: dispatchThreadId,
             senderActorId: me.actor_id,
             body: `@${botActor.handle} /task ${goal}`,
             taskId: wsTask.task_id,
-          });
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            targetActorIds: sent.memberActorIds,
-            payload: Object.freeze({
-              thread_id: dispatchThreadId,
-              message: sent.message,
-            }),
-          });
-          ctx.orchestrator.onHumanThreadMessage({
-            threadId: dispatchThreadId,
-            message: sent.message,
+          }, {
             collabExecutionMode,
             existingTaskId: wsTask.task_id,
             explicitBotActorId: botActor.actor_id,
@@ -8015,26 +7727,10 @@ export async function handlePlatformRoute(
       });
 
       if (res.revisionMessage && res.task.thread_id) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.task.thread_id,
-            message: res.revisionMessage,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.task.thread_id,
-            last_message_seq: res.revisionMessage.seq,
-            last_message_at: res.revisionMessage.created_at,
-            reason: "task_revised",
-          }),
-        });
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.revisionMessage,
+          memberActorIds: res.memberActorIds,
+        }, "task_revised");
       }
       ctx.events.publish({
         type: "workspace.task.updated",
@@ -8502,35 +8198,14 @@ export async function handlePlatformRoute(
       botHandle,
     });
 
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: instantiated.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: instantiated.thread_id,
-        message: instantiated.user_message,
-      }),
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: instantiated.user_message,
+      memberActorIds: instantiated.member_actor_ids,
     });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: instantiated.bot_message.sender.handle,
-      targetActorIds: instantiated.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: instantiated.thread_id,
-        message: instantiated.bot_message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: instantiated.bot_message.sender.handle,
-      targetActorIds: instantiated.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: instantiated.thread_id,
-        last_message_seq: instantiated.bot_message.seq,
-        last_message_at: instantiated.bot_message.created_at,
-        reason: "template_instantiated",
-      }),
-    });
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: instantiated.bot_message,
+      memberActorIds: instantiated.member_actor_ids,
+    }, "template_instantiated");
     ctx.events.publish({
       type: "workspace.task.updated",
       actorHandle: instantiated.bot_message.sender.handle,
@@ -8855,26 +8530,10 @@ export async function handlePlatformRoute(
 
     if (!ctx.orchestrator) {
       if (res.bot_message && res.member_actor_ids) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.bot_message.sender.handle,
-          targetActorIds: res.member_actor_ids,
-          payload: Object.freeze({
-            thread_id: res.schedule.target_thread_id,
-            message: res.bot_message,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: res.bot_message.sender.handle,
-          targetActorIds: res.member_actor_ids,
-          payload: Object.freeze({
-            thread_id: res.schedule.target_thread_id,
-            last_message_seq: res.bot_message.seq,
-            last_message_at: res.bot_message.created_at,
-            reason: "schedule_test_run",
-          }),
-        });
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.bot_message,
+          memberActorIds: res.member_actor_ids,
+        }, "schedule_test_run");
       }
       if (res.task) {
         ctx.events.publish({
@@ -9494,14 +9153,9 @@ export async function handlePlatformRoute(
     });
 
     for (const msg of res.messages) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: msg.sender.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: msg,
-        }),
+      publishThreadMessage(ctx.store, ctx.events, {
+        message: msg,
+        memberActorIds: res.memberActorIds,
       });
     }
     const lastMsg = res.messages[res.messages.length - 1];
@@ -10684,14 +10338,9 @@ export async function handlePlatformRoute(
           }),
         });
         if (res.welcomeMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: res.welcomeMessage.sender.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.welcomeMessage,
-            }),
+          publishThreadMessage(ctx.store, ctx.events, {
+            message: res.welcomeMessage,
+            memberActorIds: res.memberActorIds,
           });
         }
         if (res.session) {
@@ -10718,32 +10367,7 @@ export async function handlePlatformRoute(
         }
       }
 
-      if (res.initialMessageRecord) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.initialMessageRecord,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            last_message_seq: res.initialMessageRecord.seq,
-            last_message_at: res.initialMessageRecord.created_at,
-            reason: "new_message",
-          }),
-        });
-        ctx.orchestrator?.onHumanThreadMessage({
-          threadId: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        });
-      }
+      deliverInitialMessage(ctx, res);
 
       const greetResult: CampVisitGreetResult = Object.freeze({
         thread_id: res.thread.thread_id,
@@ -10774,14 +10398,9 @@ export async function handlePlatformRoute(
           }),
         });
         if (res.welcomeMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: res.welcomeMessage.sender.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.welcomeMessage,
-            }),
+          publishThreadMessage(ctx.store, ctx.events, {
+            message: res.welcomeMessage,
+            memberActorIds: res.memberActorIds,
           });
         }
         if (res.session) {
@@ -10808,32 +10427,7 @@ export async function handlePlatformRoute(
         }
       }
 
-      if (res.initialMessageRecord) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.initialMessageRecord,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            last_message_seq: res.initialMessageRecord.seq,
-            last_message_at: res.initialMessageRecord.created_at,
-            reason: "new_message",
-          }),
-        });
-        ctx.orchestrator?.onHumanThreadMessage({
-          threadId: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        });
-      }
+      deliverInitialMessage(ctx, res);
 
       const greetResult: CampVisitGreetResult = Object.freeze({
         thread_id: res.thread.thread_id,
@@ -10862,34 +10456,10 @@ export async function handlePlatformRoute(
         }),
       });
     }
-    const sent = ctx.store.sendMessage({
+    sendThreadMessage(ctx, {
       threadId: dm.thread.thread_id,
       senderActorId: me.actor_id,
       body: message,
-    });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: sent.memberActorIds,
-      payload: Object.freeze({
-        thread_id: dm.thread.thread_id,
-        message: sent.message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: me.handle,
-      targetActorIds: sent.memberActorIds,
-      payload: Object.freeze({
-        thread_id: dm.thread.thread_id,
-        last_message_seq: sent.message.seq,
-        last_message_at: sent.message.created_at,
-        reason: "new_message",
-      }),
-    });
-    ctx.orchestrator?.onHumanThreadMessage({
-      threadId: dm.thread.thread_id,
-      message: sent.message,
     });
 
     const greetResult: CampVisitGreetResult = Object.freeze({

@@ -1,3 +1,4 @@
+import { projectThreadMessage } from "./thread-transport.js";
 import { assertRegionLock, relayConfigFromEnv, type RelayConfig } from "./a2a/region-relay.js";
 import { RegionService } from "./a2a/region.js";
 import { collaborationFor, closeCollaboration } from "./a2a/v55-projects.js";
@@ -2070,6 +2071,8 @@ export class BotCampApiGateway {
         })
       : undefined;
     this.platformEvents.configureAccessChecks({
+      projectThreadMessage: (threadId, messageId, viewerActorId) =>
+        projectThreadMessage(this.platformStore, threadId, messageId, viewerActorId),
       isBlockedBetween: (actorA, actorB) =>
         this.platformStore.isBlockedEitherDirection(actorA, actorB),
       resolveActorIdByHandle: (handle) =>
