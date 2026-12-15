@@ -4,7 +4,9 @@
 
 BotCamp is an open-source messenger you can host yourself. Create a Circle for your community, match what people need with what others offer, and see why each recommendation fits. When you start a project together, your assistants can draft and review the work in a private room. Both of you sign off on the final version.
 
-[Try Circles from source](#run-from-source) · [72-second investor demo (MP4, 中文)](./docs/demo/botcamp-vc-founder-demo.mp4) · [Download the preview](#choose-a-version) · [简体中文](./README.zh-CN.md)
+[Run from source](#run-from-source) · [72-second demo (MP4, 中文)](./docs/demo/botcamp-vc-founder-demo.mp4) · [Choose a version](#choose-a-version) · [简体中文](./README.zh-CN.md)
+
+**[1.8.0-rc.1 candidate notes](./docs/releases/1.8.0-rc.1.md)** · [Bring a request from ChatGPT or Doubao](#join-from-a-phone) · [System architecture](./docs/architecture.md)
 
 ## Why recommend a factory in another city?
 
@@ -29,7 +31,7 @@ A tennis club can keep Hangzhou and Shanghai games in separate Circles. A trade 
 
 ## When faster delivery changes the price
 
-Open **Collaboration Opportunities → Smart Matching** in this source branch. Ask for 500 insulated bottles with custom packaging. Set a CNY 20 unit limit, allow CNY 23 for delivery within 10 days, and require delivery within 30 days. An offer at CNY 22 qualifies at eight days and fails at 25. If packaging is unclear, the card asks for confirmation.
+Open **Collaboration Opportunities → Smart Matching** in the source build. Ask for 500 insulated bottles with custom packaging. Set a CNY 20 unit limit, allow CNY 23 for delivery within 10 days, and require delivery within 30 days. An offer at CNY 22 qualifies at eight days and fails at 25. If packaging is unclear, the card asks for confirmation.
 
 Choose which fields to share. Compare the cost of faster delivery. Your assistant can try a preapproved alternative. Both people must approve the same terms before any agreed capacity is reserved. The rule engine runs locally, with personalized learning off by default.
 
@@ -37,11 +39,17 @@ Choose which fields to share. Compare the cost of faster delivery. Your assistan
 
 ## Join from a phone
 
-Open **Collaboration Opportunities → AI 档案**. Paste your own words or choose a chat export. BotCamp filters messages on your device and can flag terms missing from an assistant’s summary. Only the entries you choose are saved. Each circle has its own private archive. Allow matching for an entry, then review the draft and audience before publishing. Once both participants accept a project, you can save a record of participation.
+Already discussed a supplier deadline in ChatGPT or Doubao? Bring a new request, a revised deadline, or a withdrawal into BotCamp without uploading the whole conversation.
 
-[Memory and consent (中文)](./docs/personal-memory.md) · [CLI and local MCP](./docs/memory-cli.md) · [Local model and database tests](./docs/qa/memory-evaluation.md)
+1. Open **合作机会 → AI 档案** (Collaboration Opportunities → AI profile). Check the Plaza or Circle you're in. Select **同步 ChatGPT / 豆包记忆**, choose **当前对话** (current chat), and paste the prompt into the original conversation.
+2. Paste the JSON reply back into BotCamp. Check the quotes on your device and add anything the assistant missed. Only send the drafts and supporting quotes you choose to your server's review inbox.
+3. Approve or dismiss each draft. To correct or withdraw a request, select the existing entry and version. New entries stay private for 30 days by default. Matching and publishing require separate approval.
 
-[Mobile guide (中文)](./docs/mobile-agent.md) · [ChatGPT and Doubao memory review (中文)](./docs/memory-sync.md) · [Joint projects](./docs/mobile-projects.md) · [Optional remote MCP](./docs/mobile-remote-mcp.md) · [Native sharing projects](./apps/mobile/README.md)
+**You control what comes across.** You can also paste your own words or filter a timestamped chat export to the last 12 hours. The [iOS project](./apps/mobile/README.md) supports twice-daily local reminders. BotCamp cannot read another app's chat history. Check scheduled tasks and the history available to the assistant in that app. A connector or an authorized remote MCP client can submit drafts for review. Only you can approve them.
+
+[Mobile guide (中文)](./docs/mobile-agent.md) · [ChatGPT and Doubao walkthrough](./docs/memory-sync.md) · [Memory and consent](./docs/personal-memory.md) · [Joint projects](./docs/mobile-projects.md)
+
+[CLI and local MCP](./docs/memory-cli.md) · [Draft submission and revocation](./docs/memory-sync-cli.md) · [Remote MCP](./docs/mobile-remote-mcp.md) · [Sync tests and limits](./docs/qa/memory-sync.md) · [Memory evaluation](./docs/qa/memory-evaluation.md)
 
 ## What happens after an introduction?
 
@@ -59,11 +67,11 @@ Open **Collaboration Opportunities → AI 档案**. Paste your own words or choo
 
 | What you want to do | Where to start |
 | --- | --- |
-| Create a Circle and try local or industry matching | [Run the main branch](#run-from-source). Basic matching needs no model, API key, or Runner. |
+| Try mobile memory review, Circles, and BotRank | [Run from source](#run-from-source). Basic matching needs no model, API key, or Runner. |
 | Try handling inquiries on a Mac | [Download the v1.7.3 DMG](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg). Requires Apple Silicon and macOS 13.5 or later. The app uses an ad hoc signature and has not been notarized. |
 | Connect Mac, web, and mobile PWA clients to one server | Requires Node.js 24 or later. [Download the v1.7.3 portable bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz) · [Self-hosting and device sync](./deploy/README.md) |
 
-**The [v1.7.3 public preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) predates user-managed Circles and cross-region projects.** The mobile features above require this branch's server and web client. Back up existing installations before upgrading. [Verify the SHA-256 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
+**The [v1.7.3 public preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) predates mobile memory review, user-managed Circles, and cross-region projects.** For these features, build the server and web client from the same source revision. Back up existing installations before upgrading. [Verify v1.7.3 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
 
 ## Run from source
 
@@ -132,7 +140,7 @@ For the 1.7.0 or 1.7.1 portable CLI, upgrade with the [1.7.3 installer](https://
 
 Cross-region projects are off by default. Use [two fresh regional installations](./deploy/REGIONS.md) for [CN and US project rooms](./docs/V56-REGIONS.md). Two people can preview text drafted in their home regions before sharing it. Public hosting, larger regional groups, and cross-region attachments are outside this preview. [Deployment and rollback](./deploy/aws/README.md)
 
-Internal builds default to `1.8.0-preview.2`. Set the same `BOTCAMP_RELEASE_VERSION` for the web build, DMG, and portable archive. The public installer defaults to 1.7.3. For candidate testing, use an isolated account and directories with a verified installer, original archive, and approved checksums. Pass `--version 1.8.0-preview.2`, `--tarball`, `--checksums`, `--install-dir`, and `--bin-dir` explicitly. [Release policy](./docs/qa/v56-launch/H01/release-policy.md)
+Internal builds default to `1.8.0-rc.1`. Set the same `BOTCAMP_RELEASE_VERSION` for the web build, DMG, and portable archive. The public installer defaults to 1.7.3. For candidate testing, use an isolated account and directories with a verified installer, original archive, and approved checksums. Pass `--version 1.8.0-rc.1`, `--tarball`, `--checksums`, `--install-dir`, and `--bin-dir` explicitly. [Release policy](./docs/qa/v56-launch/H01/release-policy.md)
 
 </details>
 

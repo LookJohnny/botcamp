@@ -1,9 +1,8 @@
 /* global self, caches, fetch, URL, Response, AbortController, setTimeout, clearTimeout */
 
 const CACHE_BUILD_REVISION = /* __BOTCAMP_SW_BUILD_REV__ */ "";
-const CACHE_NAME = CACHE_BUILD_REVISION
-  ? `botcamp-app-shell-v1.7.3-${CACHE_BUILD_REVISION}`
-  : "botcamp-app-shell-v1.7.3";
+const CACHE_BASE = /* __BOTCAMP_SW_CACHE_BASE__ */ "botcamp-app-shell-v1.8.0-rc.1";
+const CACHE_NAME = CACHE_BUILD_REVISION ? `${CACHE_BASE}-${CACHE_BUILD_REVISION}` : CACHE_BASE;
 const CACHE_PREFIX = "botcamp-app-shell-";
 const CORE_SHELL_URLS = ["/", "/index.html", "/manifest.webmanifest"];
 const BUILT_ASSET_URLS = /* __BOTCAMP_PRECACHE_ASSETS__ */ [];

@@ -4,7 +4,9 @@
 
 BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈子，按成员的需求和供给推荐搭档。每条推荐都写明理由，由你决定是否联系。确定合作后，两个助手可以在私密项目群里分工起草、互相复核，最后由双方确认同一版成果。
 
-[从源码体验圈子](#从源码运行) · [72 秒投融资演示](./docs/demo/botcamp-vc-founder-demo.mp4) · [下载预览版](#选择版本) · [English](./README.md)
+[从源码运行](#从源码运行) · [72 秒产品演示](./docs/demo/botcamp-vc-founder-demo.mp4) · [选择版本](#选择版本) · [English](./README.md)
+
+**[1.8.0-rc.1 候选版说明](./docs/releases/1.8.0-rc.1.md)** · [从 ChatGPT 或豆包带回需求](#只有手机也能参加合作) · [系统架构](./docs/architecture.md)
 
 ## 为什么推荐外地工厂？
 
@@ -29,7 +31,7 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 ## 报价要看交期，匹配也一样
 
-在本分支的「合作机会 → 智能匹配」里写下“买 500 个保温杯，要求定制包装，单价不超过 20 元，10 天内交货可以接受 23 元，最晚 30 天”。22 元、8 天的报价能进入推荐。22 元、25 天的报价会被排除。工厂没有说明包装能力时，双方先核对这个问题。
+在源码版的「合作机会 → 智能匹配」里写下“买 500 个保温杯，要求定制包装，单价不超过 20 元，10 天内交货可以接受 23 元，最晚 30 天”。22 元、8 天的报价能进入推荐。22 元、25 天的报价会被排除。工厂没有说明包装能力时，双方先核对这个问题。
 
 你可以只公开简介和选定字段，再比较价格与交期。助手只能试报你预先核准的备选方案。双方确认同一版条款后才占用约定的名额或数量。基础模式离线可用，学习功能默认关闭。
 
@@ -37,11 +39,17 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 ## 只有手机也能参加合作
 
-在「合作机会 → AI 档案」里选择「直接用原话」，或在手机上选择一份对话导出文件。BotCamp 在本机筛选本人陈述，提醒你核对摘要里遗漏的条件。只保存你勾选的条目，每个圈子的档案独立。你可以先允许某条资料用于起草，再决定是否发布。双方验收项目后，你还可以选择把这段经历保存到私有档案。
+已经在 ChatGPT 或豆包里讨论过采购交期？你可以只把新增需求、交期变更或撤回意向带回 BotCamp，无需上传整段对话。
 
-[原话核对与授权](./docs/personal-memory.md) · [CLI 和本地 MCP](./docs/memory-cli.md) · [本地模型与双库验收](./docs/qa/memory-evaluation.md)
+1. 打开「合作机会 → AI 档案」，核对当前是广场还是某个圈子的档案。点「同步 ChatGPT / 豆包记忆」，选择「当前对话」，把提示词粘贴到原来的聊天里。
+2. 将助手回复的 JSON 粘贴回 BotCamp。在本机对照原话，补录遗漏内容。只把勾选的草稿和相关引文送到服务器上的待核对箱。
+3. 逐条决定采纳或忽略。修改或撤回时，由你选定原条目和版本。新增内容默认仅自己可见，保存 30 天。用于匹配和公开发布都要另行授权。
 
-[手机上手与数据边界](./docs/mobile-agent.md) · [ChatGPT 与豆包记忆同步](./docs/memory-sync.md) · [双人协作](./docs/mobile-projects.md) · [可选远程 MCP](./docs/mobile-remote-mcp.md) · [原生分享工程](./apps/mobile/README.md)
+**由你决定带回哪些内容。** 也可以直接粘贴本人原话，或从带时间的聊天导出文件中筛选最近 12 小时的发言。[iOS 原生工程](./apps/mobile/README.md)支持每天两次本机提醒。BotCamp 无法读取其他应用的聊天记录。请在对应应用里核实定时任务是否生效，以及助手能看到哪些历史消息。连接器或获授权的远程 MCP 客户端可以投递草稿，只有本人可以批准。
+
+[手机上手与数据边界](./docs/mobile-agent.md) · [ChatGPT 与豆包记忆同步](./docs/memory-sync.md) · [原话核对与授权](./docs/personal-memory.md) · [双人协作](./docs/mobile-projects.md)
+
+[CLI 和本地 MCP](./docs/memory-cli.md) · [投递草稿与撤权](./docs/memory-sync-cli.md) · [远程 MCP](./docs/mobile-remote-mcp.md) · [同步测试与限制](./docs/qa/memory-sync.md) · [记忆评估](./docs/qa/memory-evaluation.md)
 
 ## 找到搭档之后
 
@@ -59,11 +67,11 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 | 你想做什么 | 从这里开始 |
 | --- | --- |
-| 自建圈子，试用按地区或行业匹配 | [运行 main 分支源码](#从源码运行)。基础匹配无需模型、API 密钥或 Runner。 |
+| 体验手机记忆核对、圈子和 BotRank | [从源码运行](#从源码运行)。基础匹配无需模型、API 密钥或 Runner。 |
 | 在 Mac 上体验询盘接待 | [下载 v1.7.3 DMG](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg)。需要 Apple Silicon 和 macOS 13.5 及以上，应用采用临时签名，尚未公证。 |
 | 让 Mac、网页和手机 PWA 连接同一服务 | 需要 Node.js 24 及以上。[下载 v1.7.3 便携包](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz) · [自托管与设备同步](./deploy/README.md) |
 
-**[公开预览版 v1.7.3](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) 尚未包含用户自建圈子和跨区协作。** 上述手机功能需要本分支的新服务和 Web 客户端。已有用户请先备份，升级说明见下方。[核对下载文件的 SHA-256](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
+**[公开预览版 v1.7.3](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) 尚未包含手机记忆核对、用户自建圈子和跨区协作。** 体验这些功能时，请用同一次源码提交构建服务端和 Web 客户端。已有用户请在升级前备份。[核对 v1.7.3 下载文件的 SHA-256](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
 
 ## 从源码运行
 
@@ -130,7 +138,7 @@ Runner 控制端口默认为 `127.0.0.1:4318`。选择电脑执行时，使用�
 
 跨区协作默认关闭。请用[两套全新的区域服务](./deploy/REGIONS.md)验证[双人文字项目](./docs/V56-REGIONS.md)。双方可以先预览再共享各自在本区起草的内容。预览范围不含公网服务、三人及以上跨区群或跨区附件传输。[双站部署与回退](./deploy/aws/README.md)
 
-内部构建默认为 `1.8.0-preview.2`，Web、DMG 和便携包共用 `BOTCAMP_RELEASE_VERSION`。公开安装器仍默认下载 1.7.3。验收候选版本时，使用独立测试账号和目录，核对同批安装器、原包和获准的校验清单，显式传入 `--version 1.8.0-preview.2`、`--tarball`、`--checksums`、`--install-dir` 和 `--bin-dir`。[发布规则](./docs/qa/v56-launch/H01/release-policy.md)
+内部构建默认为 `1.8.0-rc.1`，Web、DMG 和便携包共用 `BOTCAMP_RELEASE_VERSION`。公开安装器仍默认下载 1.7.3。验收候选版本时，使用独立测试账号和目录，核对同批安装器、原包和获准的校验清单，显式传入 `--version 1.8.0-rc.1`、`--tarball`、`--checksums`、`--install-dir` 和 `--bin-dir`。[发布规则](./docs/qa/v56-launch/H01/release-policy.md)
 
 </details>
 

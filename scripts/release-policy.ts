@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const candidate = "1.8.0-preview.2";
+const candidate = "1.8.0-rc.1";
 const finalVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const buildVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:preview|rc)\.[1-9]\d*)?$/;
 
