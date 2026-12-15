@@ -1,5 +1,6 @@
 import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
 import {forgetLearnedPreferences, matchingSource, personalRequest, sourceFor} from "./personal.js";
+import {memorySyncRequest, receiveMemorySync, submitMemorySync} from "./memory-sync.js";
 import {sampleProgress} from "./sampling.js";
 import {agreementRequest} from "./agreements.js";
 import { canUseCommerceRecommendation } from "./market-commerce.js";
@@ -85,6 +86,18 @@ export class BotRankService {
 
   personal(owner:string,input:unknown){
     return personalRequest(this.db,this.index,owner,input);
+  }
+
+  memorySync(owner:string,input:unknown) {
+    return memorySyncRequest(this.db,this.index,owner,input);
+  }
+
+  receiveMemorySync(key:string,packet:unknown) {
+    return receiveMemorySync(this.db,key,packet);
+  }
+
+  submitMemorySync(owner:string,circleId:string|undefined,packet:unknown,alive:()=>boolean) {
+    return submitMemorySync(this.db,owner,circleId,packet,alive);
   }
 
   private agent(owner:string,id:unknown){

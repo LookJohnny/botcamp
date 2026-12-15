@@ -5,6 +5,7 @@ import { handleMobileRemote, isMobileRemoteForm } from "./mobile-remote.js";
 import { tickMobileNotifications, stopMobileNotifications } from "./mobile-notify.js";
 import {PostgresTasks} from "./storage/pg-async.js";
 import {botRankFor} from "./botrank/service.js";
+import {sweepMemorySync} from "./botrank/memory-sync.js";
 import {isPostgres} from "./storage/postgres.js";
 import {postgresSize} from "./storage/pg-runtime.js";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -2615,6 +2616,7 @@ export class BotCampApiGateway {
     const prunedStaticAssets = this.pruneInvalidStaticAssets();
     collaborationFor(this.platformStore).advanceDue();
     tickMobileNotifications(this.platformStore);
+    sweepMemorySync(this.platformStore.getDatabaseHandle(),nowMs);
 
     return Object.freeze({
       expired_runner_jobs: expiredJobs.length,
@@ -4416,6 +4418,19 @@ export class BotCampApiGateway {
 
       const deviceCredentialHeader = headers["x-device-credential"]?.trim();
       const bearerToken = extractBearerToken(headers["authorization"]);
+
+      // The inbox accepts only its own source-bound bearer capability. Never
+      // infer an owner from a cookie, actor header, query string or packet.
+      if (req.method === "POST" && pathname === "/v1/memory-sync/inbox") {
+        if (!bearerToken || parsedUrl.searchParams.size) {
+          throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"请使用同步写入凭据。");
+        }
+        if (headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+          throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,415,"请使用 JSON 提交同步摘要。");
+        }
+        const body = botRankFor(this.platformStore).receiveMemorySync(bearerToken,req.body);
+        return {status:202,headers:{"cache-control":"no-store"},body};
+      }
 
       // Unauthenticated Runner bootstrap pairing exchange (`POST /v1/runner/pair-exchange`)
       if (req.method === "POST" && pathname === "/v1/runner/pair-exchange") {
@@ -7027,7 +7042,8 @@ export class BotCampApiGateway {
         return;
       }
 
-      const MAX_HTTP_BODY_BYTES = 6 * 1024 * 1024;
+      const syncRequest = parsedUrl.pathname === "/v1/memory-sync/inbox" || parsedUrl.pathname === "/v1/platform/memory-sync";
+      const MAX_HTTP_BODY_BYTES = syncRequest ? 128 * 1024 : 6 * 1024 * 1024;
       const chunks: Buffer[] = [];
       let totalBodyBytes = 0;
       let bodyTooLarge = false;
@@ -7050,7 +7066,7 @@ export class BotCampApiGateway {
               new BotCampApiError(
                 API_ERROR_CODES.VALIDATION_FAILED,
                 413,
-                "Request payload exceeds the 6 MiB HTTP limit.",
+                syncRequest ? "同步摘要超过 128 KiB。" : "Request payload exceeds the 6 MiB HTTP limit.",
               ).toEnvelope(correlationId),
             ),
             () => {

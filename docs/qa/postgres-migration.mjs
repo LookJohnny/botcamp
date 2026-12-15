@@ -28,6 +28,8 @@ const content = Buffer.from("合作邀约 | opportunity\n");
 const regionConfig = { region: "cn", admission: "open", peerUrl: "https://us.invalid",
   secret: randomBytes(32).toString("hex") };
 const synthetic = { autoSeed: false, regionConfig };
+const syncPacket = {format:"botcamp.sync",version:1,coverage:"current",source:"doubao",
+  items:[{op:"add",kind:"need",text:"我想核对样品包装。",quote:"我想核对样品包装。",basis:"explicit"}]};
 
 async function seed(store) {
   const db = store.getDatabaseHandle();
@@ -49,6 +51,8 @@ async function seed(store) {
   db.prepare(`INSERT INTO task_commercial_compilations(task_id,host_actor_id,delivery_weeks,created_at,updated_at)
     VALUES (?,?,?,?,?)`).run(taskId, a, 30 / 7, now, now);
   const service = botRankFor(store);
+  const {writeKey}=service.memorySync(b,{kind:"issue",source:"doubao",days:2,confirmed:true});
+  service.receiveMemorySync(writeKey,syncPacket);
   const [personal]=service.personal(b,{kind:"save",confirmed:true,items:[{kind:"need",source:"AI",
     text:"保温杯采购偏好",days:4,basis:"explicit",scope:"matching"}]}).items;
   const publish = async (id, role, text) => {
@@ -73,7 +77,7 @@ async function seed(store) {
     INSERT INTO migration_history(id,parent,payload,metric,label,stamp)
     VALUES (2,3,x'00ff',-0.75,'中文',9007199254740993),(3,NULL,NULL,0.25,'',-8),(100,NULL,NULL,NULL,NULL,0);
     DELETE FROM migration_history WHERE id=100`);
-  return { a, b, c, threadId, taskId, recommendationId, token: owner.session_token, upload: upload.upload_id,
+  return { a, b, c, threadId, taskId, recommendationId, writeKey, token: owner.session_token, upload: upload.upload_id,
     intentId: view.intentId, matchId: view.cards[0].matchId };
 }
 
@@ -92,6 +96,14 @@ async function verifyUser(store, fixture) {
   assert.throws(() => store.getUploadRawForActor(upload, c), { httpStatus: 403 });
   const service = botRankFor(store);
   assert.equal(service.personal(a,{kind:"list"}).items.length,0);
+  assert.equal(service.memorySync(a,{kind:"list"}).pending.length,0);
+  assert.equal(service.receiveMemorySync(fixture.writeKey,syncPacket).status,"pending_owner_review");
+  const inbox=service.memorySync(b,{kind:"list"});
+  assert.equal(inbox.writeKey,undefined);
+  assert.equal(inbox.pending.length,1);
+  assert.equal(inbox.pending[0].item.quote,syncPacket.items[0].quote);
+  const digestRow=store.getDatabaseHandle().prepare("SELECT key_hash FROM br_sync_sources WHERE owner=?").get(b);
+  assert.ok(digestRow.key_hash && digestRow.key_hash !== fixture.writeKey);
   const [source]=service.personal(b,{kind:"list"}).items;
   assert.equal(source.text,"保温杯采购偏好");
   assert.equal(store.getDatabaseHandle().prepare("SELECT memory FROM br_personal_links WHERE intent=? AND owner=?").get(intentId,b).memory,source.id);
@@ -142,7 +154,10 @@ try {
   assert.ok(imported.tableCount > 100 && imported.sequences > 100);
   assert.ok(imported.tables.some(t => t.name === "br_matches" && t.count === 1));
   assert.equal(imported.inventory.files, 1);
-  assert.equal(imported.protectedTables, 16);
+  assert.equal(imported.protectedTables, 18);
+  for (const table of ["br_sync_inbox","br_sync_sources"]) {
+    assert.ok(imported.tables.some(t => t.name === table && t.count === 1));
+  }
   const verified = JSON.parse(execFileSync(process.execPath, [
     fileURLToPath(new URL("../../scripts/postgres-migrate.mjs", import.meta.url)), "verify", "--offline",
     "--schema", namespace, "--bundle", bundle, "--blobs", blobs, "--trusted", trusted,

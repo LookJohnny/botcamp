@@ -203,7 +203,7 @@ export function personalRequest(db:DatabaseSync,index:BotRankIndex,owner:string,
       if(a.kind==="delete")remove([row.id]);
       else {
         const item=sanitize(a.item,row);
-        readCapture(a.item,now);
+        const capture=readCapture(a.item,now);
         const edited=item.text!==row.text || item.kind!==row.kind || item.source!==row.source ||
           item.basis!==row.basis || item.days!==row.days;
         const derived=row.evidence?.origin==="outcome"||row.evidence?.origin==="preference";
@@ -215,7 +215,8 @@ export function personalRequest(db:DatabaseSync,index:BotRankIndex,owner:string,
           stale("已存在相同资料。");
         const event=edited?"edited":item.scope==="matching"?"granted":"revoked";
         const stored:Stored={...item,...partition,history:revision(item,event,now,row),
-          evidence:edited?evidence(item,now,undefined,undefined,"edit"):row.evidence};
+          // An unanchored summary remains low-confidence after a correction.
+          evidence:edited?evidence(item,now,capture?.origin==="summary"&&!capture.comparison?capture:undefined,undefined,"edit"):row.evidence};
         revoke(db,index,owner,[row.id]);
         if(db.prepare(`UPDATE br_personal SET version=version+1,updated=?,expires=?,entry_json=?,fingerprint=?
           WHERE id=? AND version=? AND owner=?`).run(now,edited?now+item.days*day:row.expiresAt,
