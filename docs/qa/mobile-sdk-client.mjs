@@ -15,7 +15,8 @@ const sdk = existsSync(direct) ? direct : new URL("../../node_modules/.pnpm/node
 const load = path => import(new URL("dist/esm/"+path+".js",sdk).href);
 
 async function run(){
-  const {origin,client} = await receive();
+  const {origin,client,packets} = await receive();
+  const granted = packets.length ? ["personal.sync"] : ["botrank.preview","personal.prompt"];
   assert.match(origin,/^http:\/\/127\.0\.0\.1:\d+$/);
   assert.match(client.redirectUri,/^http:\/\/localhost:\d+\/callback$/);
   const {Client} = await load("client/index");
@@ -52,24 +53,35 @@ async function run(){
   assert.equal(callback.iss,origin);
   assert.equal(callback.state,state);
   await transport.finishAuth(callback.code);
-  assert.deepEqual(oauth.tokens().scope.split(" ").sort(),["botrank.preview","personal.prompt"]);
+  assert.deepEqual(oauth.tokens().scope.split(" ").sort(),granted);
   const live=new StreamableHTTPClientTransport(endpoint,{authProvider:oauth,fetch:observe});
   await mcp.connect(live);
   assert.equal(mcp.getServerVersion()?.name,"botcamp-mobile");
   log("PASS SDK initialize "+mcp.getServerVersion().name);
   const names=(await mcp.listTools()).tools.map(tool=>tool.name).sort();
-  assert.deepEqual(names,["botrank.preview","personal.prompt"]);
+  assert.deepEqual(names,granted);
   log("PASS SDK listTools "+names.join(", "));
-  const prompt=await mcp.callTool({name:"personal.prompt",arguments:{source:"测试助手"}});
-  assert.ok(prompt.structuredContent.template.includes("测试助手"));
-  const preview=await mcp.callTool({name:"botrank.preview",arguments:{text:"杭州周六上午找网球搭子，3.5级，只打单打"}});
-  assert.equal(preview.structuredContent.status,"pending_owner_review");
-  assert.equal(preview.structuredContent.draft.facts.city,"杭州");
-  log("PASS SDK callTool prompt and private tennis preview");
+  if (packets.length) {
+    for (const packet of packets) {
+      const result=await mcp.callTool({name:"personal.sync",arguments:{packet}});
+      assert.ok(!result.isError);
+      assert.deepEqual(result.structuredContent,{status:"pending_owner_review"});
+      assert.equal(result.content.length,1);
+      assert.deepEqual(JSON.parse(result.content[0].text),result.structuredContent);
+    }
+    log("PASS SDK callTool two sources, retry, minimal receipts");
+  } else {
+    const prompt=await mcp.callTool({name:"personal.prompt",arguments:{source:"测试助手"}});
+    assert.ok(prompt.structuredContent.template.includes("测试助手"));
+    const preview=await mcp.callTool({name:"botrank.preview",arguments:{text:"杭州周六上午找网球搭子，3.5级，只打单打"}});
+    assert.equal(preview.structuredContent.status,"pending_owner_review");
+    assert.equal(preview.structuredContent.draft.facts.city,"杭州");
+    log("PASS SDK callTool prompt and private tennis preview");
+  }
   assert.ok(observations.includes("GET /.well-known/oauth-authorization-server 200"));
   assert.ok(observations.includes("GET /.well-known/oauth-protected-resource/v1/mcp/mobile 200"));
   assert.ok(observations.includes("POST /v1/mcp/mobile/token 200"));
-  for (const name of ["botrank.list","project.review","botrank.publish"]) {
+  for (const name of ["botrank.list","project.review","botrank.publish","personal.list","personal.sync.decide"]) {
     await assert.rejects(mcp.callTool({name,arguments:{}}),err => err.code === -32602);
   }
   log("PASS unselected, unregistered and unavailable tools rejected by gateway");

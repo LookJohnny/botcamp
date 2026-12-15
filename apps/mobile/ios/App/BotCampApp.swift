@@ -2,14 +2,21 @@ import SwiftUI
 
 @main
 struct BotCampApp: App {
+    @UIApplicationDelegateAdaptor(MemoryReminders.self) private var reminders
+    @Environment(\.scenePhase) private var phase
+
     var body: some Scene {
         WindowGroup {
-            ReviewView().tint(Color.botCampAccent)
+            ReviewView().environmentObject(reminders).tint(Color.botCampAccent)
+        }
+        .onChange(of: phase) { next in
+            if next == .active { reminders.apply(.refresh) }
         }
     }
 }
 
 private struct ReviewView: View {
+    @EnvironmentObject private var reminders: MemoryReminders
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
     @AppStorage("trustedOrigin") private var site = ""
@@ -28,6 +35,17 @@ private struct ReviewView: View {
         NavigationStack {
             Form {
                 Section {
+                    Button {
+                        reminders.showPrompt = true
+                    } label: {
+                        HStack {
+                            Label("从豆包或 ChatGPT 整理记忆", systemImage: "clock.arrow.circlepath")
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundColor(.secondary)
+                        }
+                    }
+                }
+                Section {
                     TextEditor(text: $text).frame(minHeight: 156)
                         .autocorrectionDisabled()
                         .accessibilityLabel("待分享的文字")
@@ -41,9 +59,9 @@ private struct ReviewView: View {
                 } header: {
                     Label("核对分享内容", systemImage: "square.and.pencil")
                 } footer: {
-                    Text("在豆包等应用分享纯文本并打开 BotCamp，或在此输入。待取文字在本机保留 15 分钟，读取时移除。")
+                    Text("从聊天应用分享纯文本后打开 BotCamp，或在此输入。记忆同步请保留完整 JSON，不要摘要。待取文字在本机保留 15 分钟，读取时移除。")
                 }
-                if OnDeviceSummary.available {
+                if OnDeviceSummary.available && !text.contains("botcamp.sync") {
                     Section("使用本机模型") {
                         if busy { ProgressView("正在本机整理") }
                         if let summary {
@@ -75,6 +93,7 @@ private struct ReviewView: View {
             .scrollContentBackground(.hidden)
             .background(Color.botCampCanvas)
             .navigationTitle("BotCamp")
+            .navigationDestination(isPresented: $reminders.showPrompt) { MemorySyncView() }
             .onAppear { takeNext(quiet: true) }
             .onChange(of: phase) { next in
                 if next == .active { takeNext(quiet: true) }
@@ -125,7 +144,10 @@ private struct ReviewView: View {
     private func takeNext(quiet: Bool) {
         guard text.isEmpty else { return }
         do {
-            if let value = try Inbox.take() { text = value }
+            if let value = try Inbox.take() {
+                text = value
+                reminders.showPrompt = false
+            }
             else if !quiet { message = "没有待取的文字，可能已超过 15 分钟。" }
         } catch { message = "无法打开待核对区。请检查共享权限，也可以直接输入。" }
     }

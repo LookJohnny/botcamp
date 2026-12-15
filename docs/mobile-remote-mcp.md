@@ -17,14 +17,14 @@
 
 ```sh
 export BOTCAMP_REMOTE_MCP_ORIGIN='https://camp.example'
-export BOTCAMP_REMOTE_MCP_CLIENTS='[{"clientId":"my-assistant","name":"我的助手","redirectUri":"https://assistant.example/oauth/callback","scopes":["personal.prompt","botrank.preview","botrank.list","circle.discover","circle.suggest","project.review","botrank.delegate"]}]'
+export BOTCAMP_REMOTE_MCP_CLIENTS='[{"clientId":"my-assistant","name":"我的助手","redirectUri":"https://assistant.example/oauth/callback","scopes":["personal.prompt","personal.sync","botrank.preview","botrank.list","circle.discover","circle.suggest","project.review","botrank.delegate"]}]'
 ```
 
 - 站点源只接受协议、主机和可选端口，不含末尾的斜杠。HTTPS 终止代理要保留原始 Host，启用 Secure 会话 Cookie。明文 HTTP 仅供 localhost、127.0.0.1 或 IPv6 回环联调。
 - 每个 clientId 只对应一条预注册回调。回调必须使用不同主机名，避免浏览器把同主机、不同端口的 Cookie 发送给对方。禁止片段、用户信息、预先填好的 code、iss、state 或 error 参数。客户端不需要共享密码。
 - 代理应避免记录查询、表单和身份头。发现路径及工具路径见下表。客户端通过自己的后端调用工具，浏览器只负责在 BotCamp 站点完成授权和撤销。
 - 当前每个站点运行一个网关进程。授权码和访问令牌保存为进程内摘要，关联本人现有会话，仅在进程内检查。重启、改变注册配置或撤销会话后需要重新授权。多副本部署需要共享的原子兑换与撤销服务，不能仅靠负载均衡分配请求。
-- 未新增数据库表或迁移。停用时移除两项配置并重启单网关，原有本地 MCP 和已配对设备可以继续工作。
+- OAuth 授权仍保存在进程内。记忆草稿进入已有网关的私人待核对列表。停用时移除两项配置并重启单网关，原有本地 MCP 和已配对设备可以继续工作。撤销授权不会自动清空已提交的草稿。
 
 | 路径 | 方法 | 用途 |
 | --- | --- | --- |
@@ -43,6 +43,7 @@ export BOTCAMP_REMOTE_MCP_CLIENTS='[{"clientId":"my-assistant","name":"我的助
 | 工具 | 参数 | 结果 |
 | --- | --- | --- |
 | `personal.prompt` | 可选 source | 整理提示词和导入格式，不读取档案 |
+| `personal.sync` | packet，选中的 [botcamp.sync v1 JSON 字符串](memory-sync-cli.md) | 仅向本人授权的全站或单圈私人列表写入待核对草稿。只返回 pending_owner_review，不能读取、批准或修改档案 |
 | `botrank.preview` | text | 规则提取的预览，仅供本人核对，不写入发布草稿，不调用外部模型 |
 | `botrank.list` | 可选 intentId | 当前授权范围最多 30 条已发布的需求简介、10 条推荐摘要，沿用推荐曝光记录 |
 | `circle.discover` | 可选 query | 可发现的圈子目录，最多 30 条，隐藏本人加入情况和成员资料 |
@@ -70,6 +71,8 @@ python3 docs/qa/mobile-remote.py
 python3 docs/qa/mobile-sdk.py
 python3 docs/qa/mobile-sdk.py --node
 ```
+
+两条命令均可加 `--sync` 切换为单独授权 `personal.sync` 的验收。两种来源各投递一条合成草稿，重复投递一次。核对工具仅返回回执、无审批权限，撤权后本人看到两条待核对草稿，私人档案仍为空。
 
 默认使用临时 SQLite。已准备独立回环 PostgreSQL 测试库时，可将 `BOTCAMP_PG_APP_URL` 指向测试角色，分别追加 `--postgres`。脚本为每次运行创建独立模式并核验数据库内实际有账号写入。Node SDK 会探测可选的服务端 SSE，JSON 响应模式下该 GET 应返回 405，随后 SDK 可继续通过 POST 使用工具。这里的两个回调客户端都使用本机浏览器配对，不能推断特定厂商客户端或真机可用性。
 

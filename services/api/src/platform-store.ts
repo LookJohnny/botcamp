@@ -1,5 +1,5 @@
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
-import {isPostgres, openPostgres, pgNative, type PostgresOptions} from "./storage/postgres.js";
+import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
 import { commercialEvent, inquiryRecommendation } from "./botrank/market-commerce.js";
 import type { RankReference } from "@botcamp/contracts";
 import { CircleHub } from "./circle-hub.js";
@@ -2234,6 +2234,15 @@ export interface PlatformStoreOptions {
     actorId: string,
     summary: { readonly pulled: number; readonly pushed: number },
   ) => void;
+}
+
+interface MessageFtsInput {
+  readonly messageId: string;
+  readonly threadId: string;
+  readonly body: string;
+  readonly attachmentsJson: string;
+  readonly retractedAt?: string | null;
+  readonly streamingState?: PlatformStreamingState;
 }
 
 interface ActorRow {
@@ -4529,8 +4538,9 @@ function mapRunnerBotJobRow(row: RunnerBotJobRow): RunnerBotJobView {
   });
 }
 
+type PublicActorRow = Omit<ActorRow, "password_hash" | "system_prompt" | "updated_at" | "is_demo_account" | "a2a_card_visibility">;
 function mapActorRowToPublic(
-  row: ActorRow,
+  row: PublicActorRow,
   gatekeeperBotHandle: string | null = null,
   ownerHandle: string | null = null,
 ): PublicActorView {
@@ -5717,7 +5727,7 @@ export class PlatformStore {
         : {}),
       onSyncApplied: (actorId, summary) => {
         try {
-          this.syncMissingFtsAfterCloudSync(actorId);
+          this.runInTransaction(() => this.syncMissingFtsAfterCloudSync(actorId));
         } catch {
           // Best-effort FTS sync after cloud replication
         }
@@ -7108,10 +7118,10 @@ export class PlatformStore {
     this.db.close();
   }
 
-  private prepareStmt(sql: string): StatementSync {
+  private prepareStmt(sql: string, reusePlan = false): StatementSync {
     let stmt = this.stmtCache.get(sql);
     if (!stmt) {
-      stmt = this.db.prepare(sql);
+      stmt = reusePlan ? prepareHotRead(this.db, sql) : this.db.prepare(sql);
       this.stmtCache.set(sql, stmt);
     }
     return stmt;
@@ -9162,17 +9172,12 @@ export class PlatformStore {
     return parts.join(" ");
   }
 
-  private syncMessageFtsIndex(params: {
-    readonly messageId: string;
-    readonly threadId: string;
-    readonly body: string;
-    readonly attachmentsJson: string;
-    readonly retractedAt?: string | null;
-    readonly streamingState?: PlatformStreamingState;
-  }): void {
-    this.prepareStmt("DELETE FROM im_messages_fts WHERE message_id = ?").run(
-      params.messageId,
-    );
+  private syncMessageFtsIndex(params: MessageFtsInput): void {
+    this.deleteMessageFtsIndex(params.messageId);
+    this.insertMessageFtsEntry(params);
+  }
+
+  private insertMessageFtsEntry(params: MessageFtsInput): void {
     if (params.retractedAt || params.streamingState === "streaming") {
       return;
     }
@@ -9623,8 +9628,14 @@ export class PlatformStore {
         readonly retracted_at: string | null;
         readonly streaming_state: PlatformStreamingState;
       }[];
+      // FTS5 stores message_id UNINDEXED. Clearing it per message scans
+      // the full index repeatedly. Replace only this owner's saved thread
+      // inside the refresh transaction, including when it is now empty.
+      this.prepareStmt("DELETE FROM im_messages_fts WHERE thread_id = ?").run(
+        savedThread.thread_id,
+      );
       for (const m of msgs) {
-        this.syncMessageFtsIndex({
+        this.insertMessageFtsEntry({
           messageId: m.message_id,
           threadId: m.thread_id,
           body: m.body,
@@ -9964,7 +9975,7 @@ export class PlatformStore {
 
   // ─── Internal Row Helpers ────────────────────────────────────────────────
 
-  private mapActorRow(row: ActorRow): PublicActorView {
+  private mapActorRow(row: PublicActorRow): PublicActorView {
     let gatekeeperBotHandle: string | null = null;
     if (row.gatekeeper_bot_actor_id) {
       const botRow = this.getActorRowById(row.gatekeeper_bot_actor_id);
@@ -10254,13 +10265,21 @@ export class PlatformStore {
     }
     const nowMs = Date.now();
 
+    // Revalidate every session lookup, including after a remote await. Keep
+    // credentials and private prompts out of the worker response.
     const row = this.prepareStmt(
-      `SELECT a.*, s.created_at AS session_created_at, s.expires_at AS session_expires_at, s.last_seen_at AS session_last_seen_at
+      `SELECT a.actor_id, a.handle, a.display_name, a.kind, a.avatar_hue, a.avatar_emoji, a.bio, a.role_title,
+              a.owner_actor_id, a.bot_engine, a.oar_runtime_family, a.connector_id, a.cloud_provider_id, a.cloud_model,
+              a.default_permission_profile, a.slash_commands_json, a.online_state, a.bot_template_id,
+              a.bot_ask_questions, a.bot_reject_rules, a.gatekeeper_enabled, a.gatekeeper_bot_actor_id,
+              a.gatekeeper_welcome_tip, a.gatekeeper_rules, a.villager_spec_json, a.created_at,
+              s.created_at AS session_created_at, s.expires_at AS session_expires_at, s.last_seen_at AS session_last_seen_at
        FROM platform_sessions s
        JOIN platform_actors a ON a.actor_id = s.actor_id
        WHERE s.session_token = ? AND s.revoked_at IS NULL`,
+      true,
     ).get(trimmed) as
-      | (ActorRow & {
+      | (PublicActorRow & {
           readonly session_created_at: string;
           readonly session_expires_at: string | null;
           readonly session_last_seen_at: string;

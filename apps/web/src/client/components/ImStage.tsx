@@ -34,7 +34,8 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import type { MessageCursor, MessageWindow } from "../im-message-window.js";
 import { buildUploadRawUrl } from "../api.js";
 import { selectComposerFiles, uploadedAttachment, validateUploadSizes } from "../composer-uploads.js";
 import {
@@ -252,7 +253,8 @@ export interface ImStageProps {
     threadId: string,
     nextMode: PlatformThreadCollabMode,
   ) => Promise<void> | void;
-  readonly highlightedMessageId?: string | null;
+  readonly messageWindow: MessageWindow | null;
+  readonly onMessagePage: (threadId: string, cursor: MessageCursor) => void;
   readonly onUploadFile: (
     file: File,
     threadId: string,
@@ -449,7 +451,8 @@ export function ImStage({
   onToggleWorkspaceDrawer,
   onToggleGroupBotMode,
   onToggleGroupCollabMode,
-  highlightedMessageId = null,
+  messageWindow,
+  onMessagePage,
   onUploadFile,
   uploads: { files: pendingUploads, busy: uploadingFiles },
   onChangeUploads,
@@ -614,24 +617,39 @@ export function ImStage({
     };
   }, [headerMoreOpen]);
 
-  // Jump & scroll smoothly to highlighted search target message
-  useEffect(() => {
-    if (!highlightedMessageId) return;
-    const timer = window.setTimeout(() => {
-      const target = listRef.current?.querySelector(
-        `[data-msg-id="${highlightedMessageId}"]`,
-      );
-      if (target instanceof HTMLElement) {
-        target.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    }, 60);
+  // Cursor identity stays stable during SSE refreshes. Only begin the
+  // highlight after the authorized target has actually mounted.
+  const cursor = messageWindow?.cursor;
+  const focusId = messageWindow?.focusId;
+  const [highlight, setHighlight] = useState<MessageCursor | null>(null);
+  const highlightedMessageId = highlight === cursor && cursor?.kind === "hit"
+    ? cursor.messageId : null;
+  const inHistory = messageWindow?.throughSeq != null;
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el || !cursor) return;
+    if (cursor.kind === "latest") {
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (!focusId) return;
+    const target = el.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(focusId)}"]`);
+    if (!target) return;
+    target.scrollIntoView({ behavior: "instant", block: "center" });
+    if (cursor.kind !== "hit") return;
+    setHighlight(cursor);
+    const timer = window.setTimeout(() => setHighlight(null), 3500);
     return () => window.clearTimeout(timer);
-  }, [highlightedMessageId, messages]);
+  }, [cursor, focusId]);
 
   // Auto-scroll to bottom when opening a chat thread or when new messages arrive
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    if (cursor && cursor.kind !== "latest") {
+      prevMsgCountRef.current = messages.length;
+      return;
+    }
     const isFirstLoad = prevMsgCountRef.current === 0 && messages.length > 0;
     if (
       isFirstLoad &&
@@ -660,6 +678,7 @@ export function ImStage({
     isCliMemoryThreadForEffect,
     cliMemoryOverview?.intents.length,
     highlightedMessageId,
+    cursor,
   ]);
 
   // Compute @mention autocomplete suggestions
@@ -1511,7 +1530,7 @@ export function ImStage({
     cliChatLogOpen ||
     hasConversationalCliMessages ||
     localOutboundMessages.length > 0 ||
-    Boolean(highlightedMessageId);
+    Boolean(cursor);
 
   const handleThreadScheduleIntent = async (
     intent: CliDiscoveredIntentView,
@@ -2354,6 +2373,29 @@ export function ImStage({
         </div>
       ) : null}
 
+      {messageWindow && (messageWindow.hasOlder || inHistory || (cursor && cursor.kind !== "latest")) ? (
+        <nav className="bc-message-pages" aria-label="会话历史">
+          {messageWindow.hasOlder && messages[0] ? (
+            <button type="button" data-testid="im-page-before" onClick={() => {
+              const first = messages[0];
+              if (first) onMessagePage(thread.thread_id, { kind: "before", seq: first.seq });
+            }}>更早消息</button>
+          ) : null}
+          {inHistory ? (
+            <button type="button" data-testid="im-page-after" onClick={() => {
+              const last = messages.at(-1);
+              if (last) onMessagePage(thread.thread_id, { kind: "after", seq: last.seq });
+            }}>后续消息</button>
+          ) : null}
+          {cursor && cursor.kind !== "latest" ? (
+            <button type="button" data-testid="im-page-latest" onClick={() =>
+              onMessagePage(thread.thread_id, { kind: "latest" })}>
+              回到最新{inHistory && thread.unread_count ? ` (${String(thread.unread_count)})` : ""}
+            </button>
+          ) : null}
+        </nav>
+      ) : null}
+
       {/* Message Stream (or Airy Interactive Intent Card Feed inside CLI Memory Callback Thread) */}
       <div
         className={`bc-chat-canvas ${isCliMemoryThread ? "bc-cli-memory-feed-canvas" : ""}`}
@@ -2385,7 +2427,7 @@ export function ImStage({
                     return (
                       <div
                         key={msg.message_id}
-                        className="bc-system-pill"
+                        className={`bc-system-pill ${highlightedMessageId === msg.message_id ? "highlighted" : ""}`}
                         data-msg-id={msg.message_id}
                       >
                         {msg.body}

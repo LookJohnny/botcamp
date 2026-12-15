@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import {execFileSync, spawnSync} from "node:child_process";
+import {checkLatency} from "./latency.mjs";
+import {spawnSync} from "node:child_process";
 import {resolve} from "node:path";
 import process from "node:process";
 import {test} from "node:test";
@@ -25,7 +26,9 @@ test("the local harness accepts no target URL, credentials, unbounded or impossi
 });
 
 function load(...args) {
-  const report = JSON.parse(execFileSync(process.execPath,[tool,...isolated,...args],{env,encoding:"utf8",timeout:60000}));
+  const result = spawnSync(process.execPath,[tool,...isolated,...args],{env,encoding:"utf8",timeout:60000});
+  assert.equal(result.status,0,[result.error,result.stderr,result.stdout].join("\n"));
+  const report = JSON.parse(result.stdout);
   assert.equal(report.ok,true);
   assert.equal(report.synthetic,true);
   assert.equal(report.diagnostics.startedOperations,report.diagnostics.plannedOperations);
@@ -77,4 +80,21 @@ test("distinct sessions, a bilateral hotspot, disconnected peer, replay and SSE 
   assert.equal(run.recovery.pendingAfterDrain,0);
   assert.ok(run.recovery.sseReconnectMs>0);
   assert.ok(run.recovery.sseCatchupMs>=run.recovery.sseReconnectMs);
+});
+
+test("a clean drain alone cannot pass the two-site latency gate",()=>{
+  const steady = {submitted:2,requests:3,repeats:0,deliveryToPeer:{successes:2},errors:0,
+    latency:{message:{successes:2,p95Ms:150},sync:{successes:1,p95Ms:200}}};
+  const site = {steady,errors:0,duplicates:0,missing:0,rejected:0,unexpected:0};
+  const report = {site:"both",ok:true,synthetic:true,sites:{cn:site,us:site},seconds:3,concurrency:2,
+    diagnostics:{plannedOperations:6,startedOperations:6}};
+  assert.equal(checkLatency(report).us.syncP95,200);
+  for(const p95Ms of [null,undefined,Number.NaN,-1,150.01]) {
+    assert.throws(()=>checkLatency({...report,sites:{cn:site,us:{...site,steady:{...steady,latency:{
+      ...steady.latency,message:{successes:2,p95Ms},
+    }}}}}));
+  }
+  assert.throws(()=>checkLatency({...report,diagnostics:{plannedOperations:6,startedOperations:5}}));
+  assert.throws(()=>checkLatency({...report,sites:{cn:site,us:{...site,missing:1}}}));
+  assert.throws(()=>checkLatency({...report,outage:1000,recovery:{pendingAfterDrain:1}}));
 });

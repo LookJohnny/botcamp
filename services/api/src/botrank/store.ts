@@ -112,6 +112,18 @@ export function migrate(db:DatabaseSync) {
     CREATE INDEX IF NOT EXISTS br_personal_adopted ON br_personal(
       owner,(COALESCE(json_extract(entry_json,'$.circleId'),'')))
       WHERE json_extract(entry_json,'$.adoptedId') IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS br_sync_sources(
+      owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      scope TEXT NOT NULL,source TEXT NOT NULL,received INTEGER,coverage TEXT,
+      key_hash TEXT UNIQUE,key_expires INTEGER,PRIMARY KEY(owner,scope,source));
+    CREATE INDEX IF NOT EXISTS br_sync_keys ON br_sync_sources(key_expires) WHERE key_expires IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS br_sync_inbox(
+      id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      scope TEXT NOT NULL,source TEXT NOT NULL,fingerprint TEXT NOT NULL,
+      received INTEGER NOT NULL,expires INTEGER NOT NULL,payload TEXT,
+      UNIQUE(owner,scope,source,fingerprint));
+    CREATE INDEX IF NOT EXISTS br_sync_expiry ON br_sync_inbox(expires);
+    CREATE INDEX IF NOT EXISTS br_sync_pending ON br_sync_inbox(owner,scope,received,id) WHERE payload IS NOT NULL;
     CREATE TABLE IF NOT EXISTS br_personal_links(
       intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
       owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
@@ -178,6 +190,10 @@ export function leaveRankScope(db:DatabaseSync,circle:string,owner:string){
     }
     db.prepare("DELETE FROM br_intents WHERE owner=? AND scope=?").run(owner,scope);
     db.prepare("DELETE FROM br_identity WHERE owner=? AND scope=?").run(owner,scope);
+    if(table(db,"br_sync_sources")){
+      db.prepare("DELETE FROM br_sync_sources WHERE owner=? AND scope=?").run(owner,scope);
+      db.prepare("DELETE FROM br_sync_inbox WHERE owner=? AND scope=?").run(owner,scope);
+    }
     if(table(db,"br_personal")) db.prepare(
       "DELETE FROM br_personal WHERE owner=? AND json_extract(entry_json,'$.circleId')=?"
     ).run(owner,circle);

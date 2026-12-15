@@ -1,3 +1,4 @@
+import { confidential } from "./memory-sync-guard.js";
 import { cancelledItinerary, maskMemoryText } from "./memory-import.js";
 import type { MemoryReview, MemorySpan } from "./personal-agent.js";
 
@@ -39,7 +40,6 @@ function result(codes: Set<Code>, evidence: MemorySpan[] = []): MemoryReview {
   return { status, confidence, issues, evidence };
 }
 
-const confidential = /保密|机密|禁止(?:外传|披露)|不(?:能|可|许|要)(?:对外)?(?:透露|公开|分享)|confidential|do not (?:disclose|share)/iu;
 const revision = /更正|重新确认|改(?:了|成|为|到)|调整(?:为|到)|纠正|以.+为准|correction|instead|revised?|changed? to/iu;
 const condition = /如果|若|只有|否则|除非|加急|正常|通常|常规|分批|分档|阶梯|任选|或者|二选一|\b(?:if|when|unless|or|otherwise|normally|standard)\b/iu;
 
@@ -183,6 +183,16 @@ function dependencies(text: string, facts: Fact[]): Fact[] {
   return links;
 }
 
+// "取消" already counts as a negative cue. A set of negative words alone
+// cannot distinguish an instruction to cancel from a refusal to do so.
+export function refusesWithdrawal(text:string):boolean {
+  const folded=text.normalize("NFKC");
+  // Distinguish “不再需要纸杯，请撤回” from “不需要撤回”.
+  const zh = /(?:(?:不(?!(?:再)?需要)|没|未|拒绝|禁止|勿|别|无需)[^。,;!?\n]{0,12}|不(?:再)?需要\s*(?:再|立即|马上|自动)?\s*)(?:取消|撤回|撤销|撤单|删除|作废|终止|放弃|移除|停止)/u;
+  const en = /\b(?:not|never|without|cannot|\w+n['’]t|no (?:need|plans?) to)\s+(?:\w+\s+){0,3}(?:cancel(?:l?ed|l?ing)?|withdraw(?:n|ing)?|remove|delete|revoke|retire|terminate)\b/iu;
+  return zh.test(folded) || en.test(folded);
+}
+
 const negative = /从(?:来)?没(?:有)?|从未|不曾|不(?!(?:得|能|可)?(?:超过|低于|少于|多于|高于))(?:要|可|愿|能|会|想|许)?|没(?:有)?|未曾?|拒绝|禁止|取消|无需|\b(?:never|not|no|cannot|without|won't|don't|didn't)\b/giu;
 const cues: [Code, RegExp][] = [
   ["polarity", negative],
@@ -279,6 +289,7 @@ export function reviewMemory(original: string | undefined, draft: string): Memor
   const identical = original.trim() === draft.trim();
   const source = original === draft ? candidate : extract(clean, codes);
   if (!identical) {
+    if (refusesWithdrawal(clean) !== refusesWithdrawal(draft)) codes.add("polarity");
     compare(source, candidate, codes);
     if (!codes.size) {
       const literal = clean.toLowerCase();

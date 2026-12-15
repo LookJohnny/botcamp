@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Download, ExternalLink, Import, LockKeyhole, RefreshCw, Trash2 } from "lucide-react";
-import { exportMemory, mergePersonalView, personalText, reviewMemory, type PersonalAction, type PersonalMemory, type PersonalRef, type PersonalView } from "@botcamp/contracts";
+import { exportMemory, isMemorySyncText, mergePersonalView, personalText, reviewMemory, type PersonalAction, type PersonalMemory, type PersonalRef, type PersonalView } from "@botcamp/contracts";
+import MemorySyncPanel from "./MemorySyncPanel.js";
 import PersonalMemoryImport, { basis, entry, Fields, kinds, type ImportStage } from "./PersonalMemoryImport.js";
 import { ApiHttpError, platformApi, resolveApiUrl } from "../api.js";
 import { ConfirmSheet, Sheet } from "./OpportunityKit.js";
@@ -61,6 +62,8 @@ function Modify({ dialog, busy, error, close, send }: {
 export default function PersonalAgentPanel({ name, scopeName, circleId, sharedText, loadedShare, back, match }: Props) {
   const [data, setData] = useState<PersonalView>();
   const [importing, setImporting] = useState(!!sharedText);
+  const [direct, setDirect] = useState(false);
+  const [syncInput, setSyncInput] = useState(() => sharedText && isMemorySyncText(sharedText) ? sharedText : undefined);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(pageSize);
   const [stage, setStage] = useState<ImportStage>(sharedText ? "draft" : "empty");
@@ -69,6 +72,7 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
   useEffect(() => {
     if (sharedText) loadedShare?.();
   }, [sharedText, loadedShare]);
+  useEffect(() => { if (syncInput) setSyncInput(""); }, [syncInput]);
   const [dialog, setDialog] = useState<Dialog>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -84,6 +88,7 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
   const reviewing = stage === "review";
   const top = () => scroller.current?.scrollTo({ top: 0 });
   function reset() {
+    setDirect(false);
     setQuery(""); setLimit(pageSize); setStage("empty"); setError(""); setNotice(""); setDialog(undefined); setImporting(false); top();
   }
   const request = useCallback(async (action: PersonalAction, previous?: PersonalView) => {
@@ -157,6 +162,11 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
     }
     setDialog(undefined); setError("");
   };
+  if (syncInput !== undefined) return <MemorySyncPanel initialText={syncInput} name={name} circleId={circleId}
+    scopeName={scopeName} archive={current} archiveBusy={busy} archiveError={error}
+    refresh={() => send({ kind: "list" })} back={original => {
+      reset(); setSyncInput(undefined); setImporting(original || !current.length); setDirect(original);
+    }} />;
   return <main className="bc-stage v55-home pa-home" data-testid="personal-agent">
     <header className="v55-toolbar">
       <button type="button" className="v55-link" onClick={leave} disabled={busy}>
@@ -190,7 +200,12 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
               onClick={() => setDialog({ kind: "export" })}><Download /> 导出档案</button>}
           </div>}
         </div>
+        {stage === "empty" && data && <button className="v55-soft pa-sync-entry" data-testid="open-memory-sync"
+          type="button" disabled={busy} onClick={() => setSyncInput("")}>
+          <RefreshCw /> 同步 ChatGPT / 豆包记忆 <ArrowRight />
+        </button>}
         {importing && <PersonalMemoryImport sharedText={sharedText} busy={busy || !data} top={top} onStage={setStage}
+          initialDirect={direct} openSync={setSyncInput}
           clearError={() => setError("")} save={items => void send({ kind: "save", items, confirmed: true })} />}
         {!importing && data && <>
           <p>你有 {current.length} 条有效资料。允许匹配后可逐条用来起草需求，发布前仍要由你确认。</p>

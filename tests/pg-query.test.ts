@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { translateQuery } from "../services/api/src/storage/pg-query.js";
-import { openPostgres, pgNative } from "../services/api/src/storage/postgres.js";
+import { openPostgres, pgNative, prepareHotRead } from "../services/api/src/storage/postgres.js";
 
 const translate=(sql:string)=>translateQuery(sql,()=>undefined);
 
@@ -69,6 +69,28 @@ describe.runIf(url)("PostgreSQL compatibility with native SQLite reference",()=>
       } finally {wake.mockRestore();}
       expect(pgNative(session,"SELECT pg_backend_pid() AS id, 2 AS value").rows).toEqual([{id:pid,value:2}]);
     } finally {session.close();}
+  });
+
+  it("bounds connection-local fixed projections and observes revocations and additive migrations",()=>{
+    const reader=openPostgres({url:String(url),schema,createSchema:false,bootstrap:false});
+    try {
+      pg.exec("CREATE TABLE access_binding(id TEXT PRIMARY KEY, owner TEXT); INSERT INTO access_binding VALUES ('one','a'),('two','b')");
+      const lookup=prepareHotRead(reader,"SELECT owner FROM access_binding WHERE id=?");
+      const count=(db:DatabaseSync)=>pgNative(db,"SELECT count(*) AS n FROM pg_prepared_statements WHERE name LIKE 'bc_hot_%'").rows[0]?.n;
+      expect(lookup.get("one")).toEqual({owner:"a"});
+      expect(lookup.get("two")).toEqual({owner:"b"});
+      expect(count(reader)).toBe(1);
+      expect(count(pg)).toBe(0);
+      pg.exec("ALTER TABLE access_binding ADD COLUMN detail TEXT; DELETE FROM access_binding WHERE id='one'");
+      expect(lookup.get("one")).toBeUndefined();
+      expect(lookup.get("two")).toEqual({owner:"b"});
+      for(let i=0;i<40;++i){
+        const query=prepareHotRead(reader,`SELECT owner, ${i} AS idx FROM access_binding WHERE id=?`);
+        expect(query.get("two")).toEqual({owner:"b",idx:i});
+      }
+      expect(count(reader)).toBe(32);
+      expect(lookup.get("one")).toBeUndefined();
+    } finally {reader.close();}
   });
 
   it("replaces using the composite primary key, resets defaults and advances rowid",()=>{

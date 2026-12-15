@@ -2864,7 +2864,8 @@ export async function handlePlatformRoute(
     return {status:200,headers:{"cache-control":"private, no-store"},body:result};
   }
 
-  if ((pathname === "/v1/platform/personal-agent" || pathname === "/v1/platform/mobile-notify") && method === "POST") {
+  if ((pathname === "/v1/platform/personal-agent" || pathname === "/v1/platform/mobile-notify" ||
+       pathname === "/v1/platform/memory-sync") && method === "POST") {
     const token = resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
     if (me.kind !== "human" || searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
@@ -2872,7 +2873,9 @@ export async function handlePlatformRoute(
     const input = asObject(req.body);
     const body = pathname === "/v1/platform/personal-agent"
       ? {...botRankFor(ctx.store).personal(me.actor_id,input),remoteEnabled:mobileRemoteEnabled(ctx.store)}
-      : mobileNotifyFor(ctx.store).request(me.actor_id,input,token);
+      : pathname === "/v1/platform/memory-sync"
+        ? botRankFor(ctx.store).memorySync(me.actor_id,input)
+        : mobileNotifyFor(ctx.store).request(me.actor_id,input,token);
     return {status:200,headers:{"cache-control":"private, no-store"},body};
   }
 

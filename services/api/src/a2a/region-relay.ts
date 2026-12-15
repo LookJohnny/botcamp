@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import { readFileSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
-import { isPostgres, pgNative } from "../storage/postgres.js";
+import { isPostgres, pgNative, prepareHotRead } from "../storage/postgres.js";
 
 export interface RelayConfig {
   readonly region: "cn" | "us";
@@ -19,6 +19,9 @@ export interface RelayConfig {
 
 type Region = RelayConfig["region"];
 type Status = "pending" | "delivered" | "rejected";
+export function deliveryStatus(state: unknown): Status {
+  return state === "pending" || state === "delivered" ? state : "rejected";
+}
 type QueueRow = Record<string, SQLOutputValue>;
 type Operation = "deliver" | "cancel" | "query" | "probe" | "ack";
 interface Frame {
@@ -44,9 +47,12 @@ const maxBody = 4 * 1024 * 1024;
 const maxPacket = 6 * 1024 * 1024;
 const maxMessages = 8;
 type Delivery = { head: QueueRow; frames: Frame[] };
-function chat(body: unknown) {
+function chat(body: unknown): body is Record<string, unknown> {
   return isRecord(body) && body.type === "message" && typeof body.projectId === "string";
 }
+// Returning false guarantees no business writes. The ordinary handler then
+// resolves each frame independently, including mixed approvals and denials.
+type ApplyNewMessages = (bodies: readonly Record<string, unknown>[]) => boolean;
 const hex = /^[a-f0-9]{64}$/i;
 const isRecord = (data: unknown): data is Record<string, unknown> =>
   typeof data === "object" && data !== null && !Array.isArray(data);
@@ -199,6 +205,7 @@ export class RegionRelay {
   readonly #endpoint: string;
   readonly #key: Buffer;
   readonly #receive: (body: unknown) => unknown;
+  readonly #applyNewMessages: ApplyNewMessages | undefined;
   readonly #stop = new AbortController();
   readonly #concurrency: number;
   readonly #checkpointFile: string | undefined;
@@ -209,8 +216,9 @@ export class RegionRelay {
   #peerAcceptsBatch = false;
 
   constructor(db: DatabaseSync, config: RelayConfig, receive: (body: unknown) => unknown,
-    paused: () => boolean = () => false) {
+    paused: () => boolean = () => false, applyNewMessages?: ApplyNewMessages) {
     this.#paused = paused;
+    this.#applyNewMessages = isPostgres(db) ? applyNewMessages : undefined;
     assertRegionLock(db, config);
     this.region = config.region;
     this.peer = this.region === "cn" ? "us" : "cn";
@@ -265,12 +273,16 @@ export class RegionRelay {
       // V1 requires contiguous committed numbers. PostgreSQL sequences advance on
       // rollback. Serialize assignment with the enclosing transaction and use
       // the retained outbox (including cancellations) as the committed cursor.
-      savepoint(db, "region_frame", () => {
+      const insert = () => {
+        // Acquire before reading max(seq) so a waited-on transaction's
+        // committed rows are visible under READ COMMITTED.
         pgNative(db, "SELECT pg_advisory_xact_lock(hashtextextended('relay-enqueue:' || current_schema(),0))");
         pgNative(db, `INSERT INTO region_outbox(seq,id,payload,enqueued_at,lane)
           SELECT coalesce(max(seq),0)+1,$1,$2,$3,$4 FROM region_outbox
-          RETURNING nextval(pg_get_serial_sequence('region_outbox','seq'))`, [...fields]);
-      });
+          RETURNING nextval(pg_get_serial_sequence('region_outbox','seq'))`, [...fields], {reusePlan:true});
+      };
+      if (db.isTransaction) insert();
+      else savepoint(db, "region_frame", insert);
     } else {
       db.prepare("INSERT INTO region_outbox(id,payload,enqueued_at,lane) VALUES (?,?,?,?)").run(...fields);
     }
@@ -290,7 +302,7 @@ export class RegionRelay {
 
   status(id: string): Status {
     const state = this.#db.prepare("SELECT state FROM region_outbox WHERE id=?").get(id)?.state;
-    return state === "pending" || state === "delivered" ? state : "rejected";
+    return deliveryStatus(state);
   }
 
   // Revision cursors advance by a high-water mark. Standalone receipts must
@@ -364,7 +376,10 @@ export class RegionRelay {
     return frame;
   }
 
-  handle(packet: unknown): unknown {
+  handle(packet: unknown, transaction?: <T>(apply: () => T) => T): unknown {
+    // A standalone relay owns a savepoint. The platform can instead supply
+    // its outer writer transaction. Per-event business savepoints remain.
+    const commit = transaction ?? (<T>(apply: () => T) => savepoint(this.#db, "region_frame", apply));
     if (Array.isArray(packet)) {
       if (this.#concurrency === 1 || packet.length < 2 || packet.length > maxMessages) invalidPacket();
       const frames = packet.map(item => this.#open(item));
@@ -374,8 +389,12 @@ export class RegionRelay {
             (i && (item.lane !== frames[0]?.lane || item.previous !== frames[i-1]?.seq))) invalidPacket();
       }
       if (this.#paused()) unavailable();
-      return savepoint(this.#db, "region_frame", () => frames.map(item =>
-        this.#seal({ ...item, op: "ack", messageBatch: true, body: this.#apply(item) })));
+      return commit(() => {
+        const delivered = this.#deliverNewBatch(frames);
+        return frames.map(item => this.#seal({
+          ...item, op: "ack", messageBatch: true, body: delivered ? "delivered" : this.#apply(item),
+        }));
+      });
     }
     const frame = this.#open(packet);
     if (frame.op === "ack" || (frame.op === "query" || frame.op === "probe") !== (frame.seq === 0)) invalidPacket();
@@ -397,11 +416,45 @@ export class RegionRelay {
       serialize(body);
     } else {
       if (this.#paused()) unavailable();
-      body = savepoint(this.#db, "region_frame", () => this.#apply(frame));
+      body = commit(() => this.#apply(frame));
     }
     // Old v2 senders ignore the signed capability. No new wire format is
     // sent until a valid response to a single delivery advertises support.
     return this.#seal({ ...frame, op: "ack", body, ...(frame.lane ? { messageBatch: true } : {}) });
+  }
+
+  // The caller has verified every signature and same-lane predecessor link,
+  // and holds the platform writer transaction. Never speculate on replays.
+  #deliverNewBatch(frames: readonly Frame[]): boolean {
+    const first = frames[0];
+    if (!this.#applyNewMessages || !first?.lane) return false;
+    const bodies = frames.map(frame => frame.body);
+    if (!bodies.every(chat) || new Set(frames.map(f => f.id)).size !== frames.length) return false;
+    const entries = JSON.stringify(frames.map(({seq,id,body}) => ({
+      seq,id,digest:createHash("sha256").update(serialize(body)).digest("hex"),
+    })));
+    const args = [first.lane,entries];
+    const check = pgNative(this.#db,`SELECT coalesce(
+        (SELECT max(seq) FROM region_inbox WHERE lane=$1),
+        (SELECT max(seq) FROM region_inbox WHERE lane=''),0) AS predecessor,
+      NOT EXISTS (
+        SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS f(seq bigint,id text)
+        WHERE EXISTS (SELECT 1 FROM region_inbox i WHERE i.seq=f.seq)
+           OR EXISTS (SELECT 1 FROM region_inbox i WHERE i.id=f.id)
+      ) AS fresh`,args,{reusePlan:true}).rows[0];
+    if (!check?.fresh || first.previous !== check.predecessor) return false;
+    try {
+      if (!this.#applyNewMessages(bodies)) return false;
+      const result = pgNative(this.#db,`INSERT INTO region_inbox(seq,id,digest,state,lane)
+        SELECT seq,id,digest,'delivered',$1 FROM jsonb_to_recordset($2::jsonb)
+          AS f(seq bigint,id text,digest text) ORDER BY seq`,args,{reusePlan:true});
+      if (result.changes !== frames.length) unavailable();
+      return true;
+    } catch {
+      // A storage error must abort the transaction, including messages and
+      // their revisions. Do not attempt the fallback after a partial write.
+      unavailable();
+    }
   }
 
   #apply(frame: Frame): Status {
@@ -412,7 +465,7 @@ export class RegionRelay {
     const predecessor = frame.lane
       ? "coalesce((SELECT max(seq) FROM region_inbox WHERE lane=?), (SELECT max(seq) FROM region_inbox WHERE lane=''), 0)"
       : "coalesce((SELECT max(seq) FROM region_inbox),0)";
-    const receipt = this.#db.prepare(`SELECT i.id,i.lane,i.digest,i.state, ${predecessor} AS predecessor
+    const receipt = prepareHotRead(this.#db, `SELECT i.id,i.lane,i.digest,i.state, ${predecessor} AS predecessor
       FROM (SELECT 1 AS one) anchor LEFT JOIN region_inbox i ON i.seq=?`)
       .get(...(frame.lane ? [frame.lane, seq] : [seq]));
     if (receipt?.id != null) {
@@ -569,15 +622,16 @@ export class RegionRelay {
         AND o.seq=(SELECT p.seq FROM region_outbox p WHERE p.lane=o.lane AND p.done=0 ORDER BY p.seq LIMIT 1)
       ORDER BY o.seq LIMIT 1`;
     // Keep the volatile lock call outside LIMIT so only one lane is acquired.
-    const query = isPostgres(db) ? `SELECT c.*, pg_try_advisory_lock(
+    const query = isPostgres(db) ? `SELECT c.id,c.lane,c.previous, pg_try_advisory_lock(
       hashtextextended('relay-lane:' || current_schema() || ':' || c.lane,0)) AS claimed
       FROM (${candidate}) c` : candidate;
-    return db.prepare(query).get(Date.now(), JSON.stringify([...excluded]));
+    return prepareHotRead(db, query).get(Date.now(), JSON.stringify([...excluded]));
   }
 
   #unlock(lane: string): void {
     if (this.#db.isOpen && isPostgres(this.#db)) {
-      pgNative(this.#db, "SELECT pg_advisory_unlock(hashtextextended('relay-lane:' || current_schema() || ':' || $1,0))", [lane]);
+      pgNative(this.#db, "SELECT pg_advisory_unlock(hashtextextended('relay-lane:' || current_schema() || ':' || $1,0))",
+        [lane], {reusePlan:true});
     }
   }
 
@@ -604,7 +658,7 @@ export class RegionRelay {
           // Re-read the head and its suffix in one snapshot, including any
           // cancellations committed while we were acquiring the lane.
           const size = this.#peerAcceptsBatch ? Math.min(maxMessages, budget) : 1;
-          const [live, ...tail] = db.prepare(`SELECT id,seq,lane,attempts,retry_after,
+          const [live, ...tail] = prepareHotRead(db, `SELECT id,seq,lane,attempts,retry_after,
               CASE WHEN id=? OR octet_length(payload)<=65536 THEN payload END AS payload
             FROM region_outbox WHERE lane=? AND done=0 ORDER BY seq LIMIT ?`)
             .all(String(row.id), lane, size);
@@ -650,6 +704,15 @@ export class RegionRelay {
         // envelope after it finishes retrieves the committed peer receipt.
         if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
         const record = () => {
+          if (frames.length > 1 && isPostgres(db)) {
+            // One acknowledged lane, one writer transaction. Every changed
+            // row still fires its revision trigger, even for a mixed result.
+            const receipts = frames.map(({id}, i) => ({id, state:states[i]}));
+            pgNative(db, `UPDATE region_outbox o SET payload=NULL,state=r.state,done=1
+              FROM jsonb_to_recordset($1::jsonb) AS r(id text,state text)
+              WHERE o.id=r.id AND o.done=0`, [JSON.stringify(receipts)], {reusePlan:true});
+            return;
+          }
           const update = db.prepare("UPDATE region_outbox SET payload=NULL,state=?,done=1 WHERE id=? AND done=0");
           for (const [i, frame] of frames.entries()) update.run(String(states[i]), frame.id);
         };

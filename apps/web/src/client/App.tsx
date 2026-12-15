@@ -20,6 +20,13 @@ import {
 } from "./components/CliMemoryHubModal.js";
 import { isCliMemoryThreadTitle } from "./cli-memory-helpers.js";
 import { CloudSyncModal } from "./components/CloudSyncModal.js";
+import {
+  loadMessageWindow,
+  mergeThreadSnapshotWithLiveMessages,
+  visibleMessages,
+  type MessageCursor,
+  type MessageWindow,
+} from "./im-message-window.js";
 import { ContextSidebar } from "./components/ContextSidebar.js";
 import { DeterministicSetupModal } from "./components/DeterministicSetupModal.js";
 import { DirectoryStage } from "./components/DirectoryStage.js";
@@ -243,44 +250,6 @@ function mergePublicPostEditFields(
       ? { distribution: patch.distribution }
       : {}),
   };
-}
-
-function mergeThreadSnapshotWithLiveMessages(
-  snapshot: readonly MessageView[],
-  currentLive: readonly MessageView[] | undefined,
-): readonly MessageView[] {
-  if (!currentLive || currentLive.length === 0) {
-    return snapshot;
-  }
-  const maxSnapshotSeq = snapshot.reduce(
-    (max, msg) => (msg.seq > max ? msg.seq : max),
-    0,
-  );
-  const liveById = new Map<string, MessageView>();
-  for (const liveMsg of currentLive) {
-    liveById.set(liveMsg.message_id, liveMsg);
-  }
-  const mergedById = new Map<string, MessageView>();
-  for (const snapMsg of snapshot) {
-    const liveMatch = liveById.get(snapMsg.message_id);
-    if (
-      liveMatch &&
-      (liveMatch.updated_at > snapMsg.updated_at ||
-        (Boolean(liveMatch.is_retracted) && !snapMsg.is_retracted) ||
-        (liveMatch.streaming_state === "final" &&
-          snapMsg.streaming_state === "streaming"))
-    ) {
-      mergedById.set(snapMsg.message_id, liveMatch);
-    } else {
-      mergedById.set(snapMsg.message_id, snapMsg);
-    }
-  }
-  for (const liveMsg of currentLive) {
-    if (!mergedById.has(liveMsg.message_id) && liveMsg.seq > maxSnapshotSeq) {
-      mergedById.set(liveMsg.message_id, liveMsg);
-    }
-  }
-  return [...mergedById.values()].sort((a, b) => a.seq - b.seq);
 }
 
 function computeSseBackoffDelayMs(attempt: number): number {
@@ -571,9 +540,10 @@ export function App() {
     setBootError(null);
     setServerSwitchNonce((n) => n + 1);
   }, []);
-  const [highlightedMessageId, setHighlightedMessageId] = useState<
-    string | null
-  >(null);
+  const [messageWindow, setMessageWindow] = useState<MessageWindow | null>(null);
+  const [searchRevision, setSearchRevision] = useState(0);
+  const messageTargetRef = useRef<{ threadId: string; cursor: MessageCursor } | null>(null);
+  const readingHistoryRef = useRef<string | null>(null);
   const [focusedPlazaPostId, setFocusedPlazaPostId] = useState<string | null>(
     null,
   );
@@ -595,7 +565,21 @@ export function App() {
   const authTransitionSeqRef = useRef<number>(0);
   const activeSseCleanupRef = useRef<(() => void) | null>(null);
   const postDispatchTimersRef = useRef<Set<number>>(new Set());
-  const messageReqSeqByThreadRef = useRef<Map<string, number>>(new Map());
+  // Each request has its own live-ID set. Clearing it also invalidates any
+  // request that started before a session, access or visibility change.
+  const messageRequests = useRef(new Map<string, Set<string>>());
+  const clearMessageWindow = useCallback(() => {
+    messageTargetRef.current = null;
+    readingHistoryRef.current = null;
+    setMessageWindow(null);
+  }, []);
+  const invalidateRetracted = useCallback((threadId: string, messageId: string) => {
+    messageRequests.current.delete(threadId);
+    setSearchRevision((rev) => rev + 1);
+    const target = messageTargetRef.current;
+    if (target?.threadId === threadId && target.cursor.kind === "hit" &&
+        target.cursor.messageId === messageId) clearMessageWindow();
+  }, [clearMessageWindow]);
   const circleRequestSeqRef = useRef<number>(0);
   const circlesListSeqRef = useRef(0);
   const feedRequestSeqRef = useRef<number>(0);
@@ -686,7 +670,8 @@ export function App() {
     setToastClickable(false);
     setToast(null);
     clearAllPostDispatchTimers();
-    messageReqSeqByThreadRef.current.clear();
+    messageRequests.current.clear();
+    clearMessageWindow();
     ownStewardFilteredPostsRef.current.clear();
     seenCommentIdsRef.current.clear();
     circleRequestSeqRef.current += 1;
@@ -704,7 +689,7 @@ export function App() {
     needsInitialSseCatchupRef.current = true;
     lastAppliedDeepLinkKeyRef.current = null;
     return nextGen;
-  }, [clearAllPostDispatchTimers]);
+  }, [clearAllPostDispatchTimers, clearMessageWindow]);
 
   const clearAccountScopedClientState = useCallback(() => {
     if (toastTimerRef.current !== null && typeof window !== "undefined") {
@@ -780,7 +765,6 @@ export function App() {
     setBlockedHandles(new Set());
     setFocusedPlazaPostId(null);
     setFocusedPostStatus("idle");
-    setHighlightedMessageId(null);
     setWorkspaceSubTab("screening");
     setScreeningFilter("all");
     setWorkspaceFilter("all");
@@ -1418,34 +1402,46 @@ export function App() {
   const refreshMessages = useCallback(
     async (threadId: string, expectedGen = sessionGenerationRef.current) => {
       const requestActorId = meRef.current?.actor_id ?? null;
-      const scopeKey = `${String(expectedGen)}::${threadId}`;
-      const reqSeq = (messageReqSeqByThreadRef.current.get(scopeKey) ?? 0) + 1;
-      messageReqSeqByThreadRef.current.set(scopeKey, reqSeq);
-
-      const res = await platformApi.listMessages(threadId);
-      if (
-        sessionGenerationRef.current !== expectedGen ||
-        messageReqSeqByThreadRef.current.get(scopeKey) !== reqSeq
-      ) {
+      if (sessionGenerationRef.current !== expectedGen) return;
+      const liveIds = new Set<string>();
+      messageRequests.current.set(threadId, liveIds);
+      const target = messageTargetRef.current;
+      const cursor = target?.threadId === threadId ? target.cursor : null;
+      const current = () =>
+        sessionGenerationRef.current === expectedGen &&
+        messageRequests.current.get(threadId) === liveIds &&
+        (!cursor || (target === messageTargetRef.current && selectedThreadRef.current === threadId));
+      let snapshot;
+      try {
+        snapshot = await loadMessageWindow(
+          (range) => platformApi.listMessages(threadId, range), cursor, current,
+        );
+        if (!snapshot || !current()) return;
+      } catch (err) {
+        if (!current()) return;
+        if (!cursor) throw err;
+        clearMessageWindow();
+        showToast("消息加载失败，请重新搜索或稍后重试");
         return;
+      } finally {
+        if (messageRequests.current.get(threadId) === liveIds) {
+          messageRequests.current.delete(threadId);
+        }
       }
-
-      let maxDisplayedSeq = res.messages.reduce(
-        (max, m) => (m.seq > max ? m.seq : max),
-        0,
-      );
-      setMessagesByThread((prev) => {
-        const merged = mergeThreadSnapshotWithLiveMessages(
-          res.messages,
-          prev[threadId],
-        );
-        maxDisplayedSeq = merged.reduce(
-          (max, m) => (m.seq > max ? m.seq : max),
-          0,
-        );
-        return { ...prev, [threadId]: merged };
-      });
-
+      const res = snapshot.latest;
+      if (selectedThreadRef.current === threadId) {
+        if (snapshot.missingHit) {
+          messageTargetRef.current = null;
+          showToast("消息已撤回或不再可见，请重新搜索");
+        }
+        readingHistoryRef.current = snapshot.window.throughSeq === null ? null : threadId;
+        setMessageWindow(snapshot.window);
+      }
+      setMessagesByThread((prev) => ({
+        ...prev,
+        [threadId]: mergeThreadSnapshotWithLiveMessages(snapshot.messages, prev[threadId], liveIds),
+      }));
+      const maxDisplayedSeq = res.messages.at(-1)?.seq ?? 0;
       const isImVisible = sectionRef.current === "im";
       const isThreadActivelyVisible =
         isImVisible &&
@@ -1456,6 +1452,8 @@ export function App() {
         requestActorId === null || meRef.current?.actor_id === requestActorId;
 
       if (
+        snapshot.window.throughSeq === null &&
+        maxDisplayedSeq > 0 &&
         res.thread.unread_count > 0 &&
         sessionGenerationRef.current === expectedGen &&
         sameActor &&
@@ -1481,7 +1479,7 @@ export function App() {
           .catch(() => undefined);
       }
     },
-    [],
+    [clearMessageWindow, showToast],
   );
 
   const refreshFeed = useCallback(
@@ -2373,6 +2371,13 @@ export function App() {
     refreshCircleDetail,
   ]);
 
+  useEffect(() => {
+    const target = messageTargetRef.current;
+    if (target && (target.threadId !== selectedThreadId || section !== "im" || imHomeMode)) {
+      clearMessageWindow();
+    }
+  }, [selectedThreadId, section, imHomeMode, clearMessageWindow]);
+
   // Load messages when selectedThreadId changes
   useEffect(() => {
     if (!sessionToken || !selectedThreadId) return;
@@ -2589,6 +2594,7 @@ export function App() {
           const threadId = payload["thread_id"] as string | undefined;
           const msg = payload["message"] as MessageView | undefined;
           if (threadId && msg) {
+            messageRequests.current.get(threadId)?.add(msg.message_id);
             setMessagesByThread((prev) => {
               const current = prev[threadId] ?? [];
               if (current.some((m) => m.message_id === msg.message_id)) {
@@ -2622,6 +2628,7 @@ export function App() {
               isImVisible &&
               !imHomeModeRef.current &&
               selectedThreadRef.current === threadId &&
+              readingHistoryRef.current !== threadId &&
               (!isMobileViewportNow() || mobileImViewRef.current === "chat") &&
               msg.sender.handle !== meRef.current?.handle
             ) {
@@ -2637,6 +2644,7 @@ export function App() {
           const messageId = payload["message_id"] as string | undefined;
           const updateKind = payload["update_kind"] as string | undefined;
           if (threadId && messageId) {
+            if (updateKind === "retracted") invalidateRetracted(threadId, messageId);
             setMessagesByThread((prev) => {
               const list = prev[threadId];
               if (!list) return prev;
@@ -2652,7 +2660,11 @@ export function App() {
                 ...prev,
                 [threadId]: list.map((m) => {
                   if (m.message_id !== messageId) return m;
+                  if (m.is_retracted) return m;
                   if (fullMsg) return fullMsg;
+                  if (updateKind === "retracted") {
+                    return { ...m, body: "", attachments: [], is_retracted: true };
+                  }
                   return {
                     ...m,
                     ...(reactions !== undefined ? { reactions } : {}),
@@ -3341,6 +3353,7 @@ export function App() {
     recordIncomingComment,
     mapPostAcrossViews,
     purgeUnavailablePostAcrossViews,
+    invalidateRetracted,
     showToast,
   ]);
 
@@ -3681,6 +3694,10 @@ export function App() {
       } else {
         await platformApi.blockActor(handle);
         if (sessionGenerationRef.current !== opGen) return;
+        messageRequests.current.clear();
+        clearMessageWindow();
+        setMessagesByThread({});
+        setSearchRevision((rev) => rev + 1);
         setBlockedHandles((prev) => {
           const next = new Set(prev);
           next.add(lower);
@@ -4066,15 +4083,17 @@ export function App() {
     messageId: string,
     body: string,
   ): Promise<void> => {
+    const operation = sessionGenerationRef.current;
     try {
       const res = await platformApi.editMessage(messageId, body);
+      if (sessionGenerationRef.current !== operation) return;
       setMessagesByThread((prev) => {
         const list = prev[res.message.thread_id];
         if (!list) return prev;
         return {
           ...prev,
           [res.message.thread_id]: list.map((m) =>
-            m.message_id === messageId ? res.message : m,
+            m.message_id === messageId && !m.is_retracted ? res.message : m,
           ),
         };
       });
@@ -4091,8 +4110,11 @@ export function App() {
   };
 
   const handleRetractMessage = async (messageId: string): Promise<void> => {
+    const operation = sessionGenerationRef.current;
     try {
       const res = await platformApi.retractMessage(messageId);
+      if (sessionGenerationRef.current !== operation) return;
+      invalidateRetracted(res.message.thread_id, messageId);
       setMessagesByThread((prev) => {
         const list = prev[res.message.thread_id];
         if (!list) return prev;
@@ -4173,19 +4195,20 @@ export function App() {
     }
   };
 
+  const handleMessagePage = (threadId: string, cursor: MessageCursor): void => {
+    const changed = selectedThreadRef.current !== threadId;
+    handleSelectThread(threadId);
+    messageTargetRef.current = { threadId, cursor };
+    readingHistoryRef.current = cursor.kind === "latest" ? null : threadId;
+    // A changed thread already triggers the selected-thread load effect.
+    if (!changed) void refreshMessages(threadId).catch(() => undefined);
+  };
+
   const handleJumpToSearchMessage = (
     threadId: string,
     messageId: string,
-  ): void => {
-    setSection("im");
-    openThreadInChat(threadId);
-    setMobileImView("chat");
-    void refreshMessages(threadId);
-    setHighlightedMessageId(messageId);
-    window.setTimeout(() => {
-      setHighlightedMessageId((curr) => (curr === messageId ? null : curr));
-    }, 3500);
-  };
+    seq: number,
+  ): void => handleMessagePage(threadId, { kind: "hit", seq, messageId });
 
   const handleControlRunner = async (
     action: RunnerControlAction,
@@ -4855,6 +4878,11 @@ export function App() {
       showToast("请先登录账号后再发送消息");
       return;
     }
+    if (messageTargetRef.current?.threadId === params.threadId &&
+        messageTargetRef.current.cursor.kind !== "latest" &&
+        selectedThreadRef.current === params.threadId) {
+      handleMessagePage(params.threadId, { kind: "latest" });
+    }
     const senderHandle = senderActor.handle;
     const serverKey = apiBaseUrlRef.current;
     const sendGen = sessionGenerationRef.current;
@@ -4905,6 +4933,7 @@ export function App() {
       if (sessionGenerationRef.current !== sendGen) {
         return;
       }
+      messageRequests.current.get(params.threadId)?.add(res.message.message_id);
       setMessagesByThread((prev) => {
         const cur = prev[params.threadId] ?? [];
         if (cur.some((m) => m.message_id === res.message.message_id)) {
@@ -5356,6 +5385,10 @@ export function App() {
     () => threads.find((t) => t.thread_id === selectedThreadId) ?? null,
     [threads, selectedThreadId],
   );
+  const currentWindow = messageWindow?.threadId === selectedThreadId ? messageWindow : null;
+  const currentMessages = useMemo(() => selectedThreadId
+    ? visibleMessages(messagesByThread[selectedThreadId] ?? [], currentWindow) : [],
+  [messagesByThread, selectedThreadId, currentWindow]);
   const channelThreads = useMemo(
     () => threads.filter((t) => t.thread_kind === "channel"),
     [threads],
@@ -6227,6 +6260,7 @@ export function App() {
             }
             setDrawer({ kind: "workspace_task", taskId: task.task_id });
           }}
+          searchRevision={searchRevision}
           onJumpToSearchMessage={handleJumpToSearchMessage}
           onJumpToSearchPost={(postId) => {
             setOpportunitiesOpen(false);
@@ -6377,9 +6411,9 @@ export function App() {
         <ImStage
           me={me}
           thread={selectedThread}
-          messages={
-            selectedThread ? (messagesByThread[selectedThread.thread_id] ?? []) : []
-          }
+          messages={currentMessages}
+          messageWindow={currentWindow}
+          onMessagePage={handleMessagePage}
           activeTypers={
             selectedThread
               ? (
@@ -6541,7 +6575,6 @@ export function App() {
           onToggleGroupCollabMode={(tid, nextMode) =>
             handleToggleGroupCollabMode(tid, nextMode)
           }
-          highlightedMessageId={highlightedMessageId}
           onUploadFile={async (file, threadId) => {
             if (sessionGenerationRef.current !== renderSessionGen) throw new Error("账号已切换，已取消上传");
             return handleUploadFile(file, threadId);

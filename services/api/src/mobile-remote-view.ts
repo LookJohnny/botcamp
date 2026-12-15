@@ -43,7 +43,8 @@ export function approvalPage(input: {
   handle: string; client: ClientLabel; nonce: string; scopes: Scope[]; circles: CircleLabel[]; choices:ReturnType<typeof targets>; notice?: string;
 }) {
   const {client, handle, nonce, scopes, circles} = input;
-  const audience = scopes.some(scope => scope.startsWith("botrank.") || scope === "circle.suggest");
+  const sync = scopes.includes("personal.sync");
+  const audience = sync || scopes.some(scope => scope.startsWith("botrank.") || scope === "circle.suggest");
   const onlyCircle = scopes.length === 1 && scopes[0] === "circle.suggest";
   const accounts = circles.map(c => `<option value="${escape(c.id)}">${escape(c.name)} · ${escape(c.id.slice(-6))}</option>`).join("");
   const checkbox = scopes.map(s => {
@@ -63,10 +64,10 @@ export function approvalPage(input: {
       <input type="hidden" name="request" value="${nonce}">
       <p>仅显示该助手已登记且本次申请的工具。没有勾选的操作不会授权。</p>
       <fieldset><legend>本次允许的操作</legend>${checkbox}</fieldset>
-      ${audience ? `<section>匹配与拟稿的范围
+      ${audience ? `<section>${sync ? "匹配、拟稿与记忆草稿的范围" : "匹配与拟稿的范围"}
         <select aria-label="选择授权范围" name="audience">
           ${onlyCircle ? "" : '<option value="members">本站成员范围</option>'}${accounts}
-        </select><small>仅限一个范围。按圈规拟稿需要选择已加入的圈子。找圈子仅查询可发现的目录。</small>
+        </select><small>仅限一个范围。${sync ? "记忆草稿仅你可见。选择本站成员范围会写入你的全站私人待核对列表。选择圈子则写入该圈的私人待核对列表。" : ""}按圈规拟稿需要选择已加入的圈子。找圈子仅查询可发现的目录。</small>
       </section>` : ""}
       <p>有效期 10 分钟，可随时撤回。助手不能代你发布、签约或验收。仅勾选试报并指定对象时才可转发既有备选。对方已收到的信息无法远程收回。</p>
       <button name="decision" value="deny">拒绝并返回</button>

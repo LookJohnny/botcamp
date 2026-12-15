@@ -19,7 +19,9 @@ targets:
     platform: iOS
     sources:
       - path: App
-        excludes: [Info.plist]
+        excludes: [Info.plist, MemorySyncPrompt.txt]
+      - path: App/MemorySyncPrompt.txt
+        buildPhase: resources
       - path: Shared
         excludes: [Share.entitlements]
     settings:

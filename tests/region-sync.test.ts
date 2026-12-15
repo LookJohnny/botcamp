@@ -72,6 +72,70 @@ it("uses bounded SQL and pages ties in both directions of the delivery log witho
   expect(ack.projects[0]?.delivery).toBe("pending");
 });
 
+it("keeps ordered target lists and account-scoped revision snapshots equivalent to the legacy reads",async()=>{
+  const {store,service,owner,projectId,sync} = await fixture();
+  const other = store.registerHumanAccount({
+    handle:"empty_reader",home_region:"cn",display_name:"Other",password:"fixture-Other-2026!",
+  }).actor.actor_id;
+  service.identity(other);
+  const empty = await service.sync(other);
+  expect(empty).toMatchObject({mode:"snapshot",projectIds:[],projects:[],devices:[],bots:[]});
+  expect(await service.sync(other,empty.cursor)).toMatchObject({mode:"unchanged"});
+  const bot = (ownerActorId:string,displayName:string) => store.createBotActor({
+    ownerActorId,displayName,botEngine:"local_oar",oarRuntimeFamily:"codex",
+    systemPrompt:"private",a2aCardVisibility:"private",
+  });
+  const device = (ownerActorId:string) => store.exchangeRunnerPairCode({
+    shortCode:store.createRunnerPairIntent({ownerActorId}).short_code,
+  }).device_id;
+  bot(other,"Other");
+  device(other);
+  bot(owner,"First");
+  bot(owner,"Second");
+  const first = device(owner), second = device(owner);
+  const execution = store.v55Execution;
+  const expected = () => ({devices:execution.listDevices(owner),bots:execution.listBots(owner)});
+  vi.setSystemTime(Date.now()+60_000);
+  execution.notePoll(second);
+  const targets = expected();
+  const snapshot = await sync(undefined,{kind:"publish",alias:"Owner",summary:"Profile",consentTo:"us"});
+  expect(snapshot).toMatchObject({mode:"snapshot",projectIds:[projectId],profile:{alias:"Owner"},...targets});
+  expect(execution.listTargets(owner)).toEqual(targets);
+  expect(targets.devices).toHaveLength(2);
+  expect(targets.bots).toHaveLength(2);
+  expect(targets.devices.find(d=>d.device_id===first)?.online).toBe(false);
+  expect(targets.devices.find(d=>d.device_id===second)?.online).toBe(true);
+  expect(await sync(snapshot.cursor)).toMatchObject({mode:"unchanged"});
+  store.revokePairedDeviceCredential({deviceId:first});
+  const delta = await sync(snapshot.cursor);
+  expect(delta).toMatchObject({mode:"delta",projects:[],...expected()});
+  expect((await service.request(owner)).devices).toEqual(expected().devices);
+  expect(await sync(delta.cursor,{kind:"unpublish"})).toMatchObject({mode:"delta",profile:null,projects:[]});
+});
+
+it("rolls back dispatch, queue, decisions, revisions and retry keys on an outbound insert failure",async()=>{
+  const {service,owner,db,projectId,sync,send} = await fixture();
+  const first = await send(1);
+  const message = {kind:"message",projectId,consentTo:"us",text:"body-1",requestId:"retry"};
+  // A real storage error after the queue insert. Neither a retry key nor an
+  // unfillable FIFO gap can survive the failed transaction.
+  db.exec("CREATE UNIQUE INDEX fail_duplicate_body ON region_messages(body)");
+  await expect(service.request(owner,message)).rejects.toThrow(/unique/i);
+  db.exec("DROP INDEX fail_duplicate_body");
+  expect(await sync(first.cursor)).toMatchObject({mode:"unchanged"});
+  for (const table of ["region_outbox","region_requests","region_decisions","region_messages","region_dispatch"]) {
+    expect(db.prepare("SELECT count(*) AS n FROM "+table).get()?.n).toBe(1);
+  }
+  const second = await service.request(owner,message);
+  expect(second.projects[0]?.messages).toHaveLength(2);
+  expect(await service.request(owner,message)).toEqual(second);
+  await expect(service.request(owner,{...message,text:"other"})).rejects.toMatchObject({httpStatus:409});
+  expect(db.prepare("SELECT seq FROM region_outbox ORDER BY seq").all()).toEqual([{seq:1},{seq:2}]);
+  for (const table of ["region_requests","region_decisions","region_messages","region_dispatch"]) {
+    expect(db.prepare("SELECT count(*) AS n FROM "+table).get()?.n).toBe(2);
+  }
+});
+
 it.each(["expiry","revocation"])("ignores rolled-back changes and redacts work on grant %s without writing during a backup",async reason=>{
   const {service,store,owner,db,projectId,sync} = await fixture();
   const snapshot = await sync(undefined,{kind:"propose",projectId,round:0,goal:"Goal",consentTo:"us"});

@@ -70,11 +70,12 @@ test("HTTPS pilot → public → pilot retains sessions, signed regional identit
   }
   await Promise.all(sockets.map(socket => new Promise(done => socket.close(done))));
   const ca = readFileSync(join(root, "tls.pem"));
-  function call(url, path, body, cookie) {
+  function call(url, path, body, cookie, writeKey) {
     return new Promise((resolve, reject) => {
       const r = request(url + path, {
         ca, agent:false, method:body ? "POST" : "GET",
-        headers:{"Content-Type":"application/json", Origin:url, "Sec-Fetch-Site":"same-origin", ...(cookie ? {cookie} : {})},
+        headers:{"Content-Type":"application/json", Origin:url, "Sec-Fetch-Site":"same-origin", ...(cookie ? {cookie} : {}),
+          ...(writeKey ? {Authorization:"Bearer "+writeKey} : {})},
       }, res => {
         let reply = "";
         res.on("data", chunk => {reply += chunk;});
@@ -139,6 +140,7 @@ test("HTTPS pilot → public → pilot retains sessions, signed regional identit
   // home page can otherwise hide a missing client route in the proxy.
   const routes = [
     ["/v1/platform/personal-agent", {kind:"list"}, "items"],
+    ["/v1/platform/memory-sync", {kind:"list"}, "pending"],
     ["/v1/platform/botrank", {kind:"list"}, "cards"],
     ["/v1/platform/botrank/assistant", {kind:"list"}, "cards"],
     ["/v1/platform/circle-hub", {kind:"discover"}, "circles"],
@@ -152,13 +154,31 @@ test("HTTPS pilot → public → pilot retains sessions, signed regional identit
     }
   }
   assert.deepEqual(failures, []);
+  // Exercise both exact ingress paths with independent owner and connector
+  // credentials. An accepted delivery stays in review even when retried.
+  const sync = "/v1/platform/memory-sync", inbox = "/v1/memory-sync/inbox";
+  const issue = await call(clients,sync,{kind:"issue",source:"chatgpt",days:1,confirmed:true},session);
+  assert.equal(issue.status,200);
+  const {writeKey} = JSON.parse(issue.reply);
+  const text = "希望找杭州的网球搭子";
+  const packet = {format:"botcamp.sync",version:1,source:"chatgpt",coverage:"current",
+    items:[{op:"add",kind:"need",basis:"explicit",text,quote:text}]};
   for (const url of [pilot, clients]) {
+    assert.equal((await call(url,inbox,packet,session)).status,401);
+    assert.equal((await call(url,inbox+"/unknown",packet)).status,404);
+    const receipt = await call(url,inbox,packet,undefined,writeKey);
+    assert.equal(receipt.status,202);
+    assert.deepEqual(JSON.parse(receipt.reply),{status:"pending_owner_review"});
+    const drafts = JSON.parse((await call(url,sync,{kind:"list"},session)).reply).pending;
+    assert.deepEqual(drafts.map(d => [d.source,d.channel,d.item.text]),[["chatgpt","connector",text]]);
     for (const [path, body] of routes) {
       assert.equal((await call(url, path, body)).status, 401, path);
       assert.equal((await call(url, path + "/unknown", body, session)).status, 404, path);
     }
     assert.equal((await call(url, "/v1/platform/botrank/assistant", {kind:"publish"}, session)).status, 403);
   }
+  assert.equal((await call(pilot,sync,{kind:"revoke",source:"chatgpt",confirmed:true},session)).status,200);
+  assert.equal((await call(clients,inbox,packet,undefined,writeKey)).status,403);
   const globalId = JSON.parse(card.reply).globalId;
   assert.match(globalId,/^cn:/);
   cn.env.BOTCAMP_ADMISSION_OPERATOR = "1";

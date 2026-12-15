@@ -1,3 +1,5 @@
+import { confidential, isMemorySyncText, looksLikeSyncPacket, redirectSync } from "./memory-sync-guard.js";
+import { halfDayMs, messageTime } from "./memory-time.js";
 /** Offline preview only. File names, external IDs, hidden messages and claims
  * about identity or consent never become profile fields. */
 import { redactBotcampMemorySecrets } from "./cli-memory.js";
@@ -17,17 +19,6 @@ export interface MemoryImportResult {
 type Dict = Record<string, unknown>;
 function record(v: unknown): v is Dict {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-// Source timestamps are hints, never authorization timestamps.
-function observed(raw: unknown): number | undefined {
-  if (typeof raw === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/i.test(raw)) {
-    const at = Date.parse(raw);
-    return Number.isFinite(at) && at > 0 ? at : undefined;
-  }
-  if (typeof raw === "string" && /^\d{1,13}(\.\d+)?$/.test(raw)) raw = Number(raw);
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw >= 10_000_000_000_000) return;
-  return Math.round(raw < 10_000_000_000 ? raw * 1000 : raw);
 }
 
 function classify(text: string): PersonalKind {
@@ -83,7 +74,14 @@ export function maskMemoryText(text: string, preserveOffsets = false) {
 
 const human = /^(?:user|human|me|you|本人|用户|我|你)$/iu;
 const speaker = /^\s*(?:\[[^\]\n]{1,40}\]\s*)?(user|human|me|you|本人|用户|我|你|assistant|system|developer|tool|function|bot|AI|AI助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|系统|工具|机器人|引用|quote|model|模型)(?:说|\s+said)?\s*[:：]\s*/iu;
-const quote = /^\s*(?:>|＞|<blockquote\b|引用[：:]|转发[：:]|(?:客户|对方|他|她|别人|朋友|同事)(?:说|表示|写道)[：:“"]|[“「"].*[”」"]\s*$)/iu;
+const quote = /^\s*(?:>|＞|<blockquote\b|引用[：:]|转发[：:]|(?:客户|对方|他|她|别人|朋友|同事)(?:说|表示|写道)[：:“"]|(?:the |my )?(?:customer|client|friend|colleague|they|he|she) (?:said|wrote)[:“"]|[“「"].*[”」"]\s*$)/iu;
+
+export function containsOtherSpeaker(text:string) {
+  return text.split(/\r\n?|\n/u).some(line => {
+    const role = speaker.exec(line)?.[1];
+    return quote.test(line) || (role && !human.test(role));
+  });
+}
 
 function roleIs(m: Dict, role: RegExp) {
   const roles = [m.role, m.sender, record(m.author) ? m.author.role : m.author].filter(x => x !== undefined);
@@ -92,6 +90,23 @@ function roleIs(m: Dict, role: RegExp) {
 
 const assistant = /^(?:assistant|bot|ai|ai助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|机器人|model|模型)$/iu;
 const replaceLast = /^(?:请)?(?:(?:上一条|上条|刚才那条)(?:消息|需求)?(?:作废|撤销|取消|不算)|(?:作废|忽略|撤销|取消)上一条(?:消息|需求)?|(?:please )?(?:ignore|discard|cancel|replace) (?:my |the )?(?:previous|last) (?:message|request)\b)/iu;
+// A refusal about this message must not remove another request. Only
+// an explicit reference within the same clause can withdraw its predecessor.
+const previousTurn = /(?:上一条|上条|前一条|刚才那条)(?:消息|发言|需求|内容)?|\b(?:last|previous)\s+(?:message|request|turn)\b/iu;
+function excludesPrevious(text: string) {
+  if (containsOtherSpeaker(text) || /[?？]/u.test(text)) return false;
+  return text.split(/[。.!;\n]/u).some(sentence => {
+    const clauses=sentence.split(",");
+    return clauses.some((clause,i) => {
+      if (!confidential.test(clause)) return false;
+      if (previousTurn.test(clause)) return true;
+      // Topic separated by a comma, as in “上一条，请不要保存”.
+      const topic=clauses[i-1]?.trim();
+      return !!topic && previousTurn.exec(topic)?.[0] === topic;
+    });
+  });
+}
+
 const planChanged = /^(?:(?:我的?)?(?:原?计划|安排|行程)(?:改了|变了|有变|已变更|调整了)|之前的计划作废|取消原计划|(?:my )?plans?(?: have| has)? changed\b|change of plans\b|i (?:have )?changed my plans?\b)/iu;
 const cancellation = /(?:取消|放弃|不再去|不去)([\p{Script=Han}]{2,12})|\b(?:cancel(?:led)?|drop(?:ped)?|no longer going to) (?:the )?([a-z]{3,})\b/iu;
 /** Only retire an explicit leading itinerary followed by a replacement.
@@ -133,21 +148,45 @@ function continuation(previous: string, next: string): "replace" | "append" | un
   }
 }
 
+const jsonHuman = /^(?:human|user)$/iu;
+function visibleToOwner(value: Dict) {
+  const metadata = record(value.metadata) ? value.metadata : {};
+  // Parts inherit the sender only if they have no explicit attribution.
+  return [value, metadata].every(m =>
+    !m.hidden && m.is_visible !== false && !m.is_hidden && !m.is_quote && !m.quoted && !m.deleted &&
+    !m.is_visually_hidden_from_conversation && !m.is_user_system_message &&
+    (!m.recipient || m.recipient === "all") &&
+    (!("role" in m || "sender" in m || "author" in m) || roleIs(m, jsonHuman)));
+}
+
 function messageText(m: Dict): string | undefined {
-  if (!roleIs(m, /^(?:human|user)$/iu)) return;
-  const metadata = record(m.metadata) ? m.metadata : {};
-  if (m.hidden || m.is_visible === false || m.is_hidden || m.is_quote || m.quoted || m.deleted || metadata.is_visually_hidden_from_conversation ||
-      metadata.is_user_system_message || m.recipient && m.recipient !== "all") return;
+  if (!roleIs(m, jsonHuman) || !visibleToOwner(m)) return;
   const body = m.content;
   if (typeof body === "string") return body;
-  if (record(body) && body.content_type && body.content_type !== "text" && body.content_type !== "multimodal_text") return;
-  const parts = record(body) ? body.parts : body;
-  if (Array.isArray(parts) && parts.length) {
-    return parts.map(part => typeof part === "string" ? part :
-      record(part) && !part.is_quote && !part.quoted && (part.type === "text" || part.content_type === "text") && typeof part.text === "string"
-        ? part.text : "").filter(Boolean).join("\n");
+  if (record(body)) {
+    if (!visibleToOwner(body) || [body.type,body.content_type].some(
+      key => key !== undefined && key !== "text" && key !== "multimodal_text")) return;
+    if (!("parts" in body)) return typeof body.text === "string" ? body.text : undefined;
   }
-  return typeof m.text === "string" ? m.text : undefined;
+  const parts = record(body) ? body.parts : body;
+  if (Array.isArray(parts)) {
+    const lines: string[] = [];
+    for (const part of parts) {
+      if (typeof part === "string") {
+        lines.push(part);
+        continue;
+      }
+      if (!record(part)) return;
+      if (part.type !== "text" && part.content_type !== "text") continue; // media or tool result
+      // Never construct a shortened request by dropping a hidden, quoted,
+      // conflicting or malformed text part from the middle of the turn.
+      if (!visibleToOwner(part) || typeof part.text !== "string" ||
+          ("type" in part && part.type !== "text") || ("content_type" in part && part.content_type !== "text")) return;
+      lines.push(part.text);
+    }
+    return lines.join("\n");
+  }
+  return body == null && typeof m.text === "string" ? m.text : undefined;
 }
 
 // Walk backwards from the selected ChatGPT branch. A damaged ancestry must
@@ -190,7 +229,10 @@ function jsonInput(text: string): unknown {
 
 /** A local, inert extraction. The caller must separately review and select
  * entries. No field in an imported message grants matching or publication. */
-export function importMemory(text: string, source: string, now = Date.now()): MemoryImportResult {
+export function importMemory(text: string, source: string, options: number | { now?: number; recent?: boolean } = {}): MemoryImportResult {
+  const now = typeof options === "number" ? options : options.now ?? Date.now();
+  const recent = typeof options === "object" && options.recent === true;
+  if (!Number.isSafeInteger(now) || now <= 0) throw new Error("请检查本机时间。");
   if (typeof text !== "string" || text.length > memoryImportMaxBytes ||
       new TextEncoder().encode(text).length > memoryImportMaxBytes) {
     throw new Error("文件超过 8 MiB，请按对话分批导入。");
@@ -214,6 +256,11 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
   }
 
   const keyOf = (value: string) => value.normalize("NFKC").replace(/\s+/gu, " ").toLowerCase();
+  function removePrevious(previous: MemoryCandidate) {
+    result.items.pop();
+    seen.delete(keyOf(previous.item.text));
+    result.redactions -= previous.redactions;
+  }
   function truncate() {
     result.truncated = true;
     return skip("仅预览前 300 条候选，请分批导入其余内容。");
@@ -225,12 +272,23 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
     let { kind } = context;
     const body = raw.trim();
     if (!body) return skip();
+    if (isMemorySyncText(body)) return skip(redirectSync);
+    if (recent && (observedAt === undefined || observedAt > now || observedAt < now - halfDayMs)) {
+      return skip("最近 12 小时只保留时间明确且在范围内的本人消息。");
+    }
+    if (origin === "chat") {
+      const folded = body.normalize("NFKC");
+      if (confidential.test(folded)) {
+        if (previous && previous === result.items.at(-1) && excludesPrevious(folded)) {
+          removePrevious(previous);
+          skip("已按本人明确要求跳过同一对话中的上一条消息。");
+        }
+        return skip("已跳过含有保密或禁止保存要求的整条消息。");
+      }
+    }
     if (!previous && result.items.length >= previewLimit) return truncate();
     if (body.length > 800) return skip("已跳过超过 800 字符的内容，请保留完整条件后单独整理。");
-    if (body.split(/\r\n?|\n/u).some(line => {
-      const role = speaker.exec(line)?.[1];
-      return quote.test(line) || (role && !human.test(role));
-    })) return skip("已跳过包含引用或其他角色的内容，请只粘贴本人原话。");
+    if (containsOtherSpeaker(body)) return skip("已跳过包含引用或其他角色的内容，请只粘贴本人原话。");
     const safe = maskMemoryText(body);
     if (!safe) return skip("已跳过含有密码或密钥的内容。");
     if (!safe.text.replaceAll(hidden, "").match(/[\p{L}\p{N}]/u)) return skip();
@@ -239,9 +297,7 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
     if (previous && previous === result.items.at(-1)) {
       const link = continuation(previous.item.text, safe.text);
       if (link) {
-        result.items.pop();
-        seen.delete(keyOf(previous.item.text));
-        result.redactions -= previous.redactions;
+        removePrevious(previous);
         if (link === "replace") {
           skip("已跳过同一对话中被明确撤销的上一条，请核对新的要求。");
         } else {
@@ -300,7 +356,7 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
         return skip();
       }
       previous = add(body, "chat", "c" + (index + 1) + ":m" + (i + 1), {
-        previous, observedAt: observed(message.create_time ?? message.created_at ?? message.timestamp ?? message.createdAt),
+        previous, observedAt: messageTime(message),
       });
     });
   }
@@ -327,6 +383,7 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
   }
 
   function json(data: unknown) {
+    if (looksLikeSyncPacket(data)) throw Error(redirectSync);
     if (record(data) && "format" in data) return transfer(data);
     if (record(data) && ("mapping" in data || "messages" in data || "chat_messages" in data)) {
       return conversation(data, 0);
@@ -381,6 +438,7 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
   }
 
   const raw = text.trim();
+  if (isMemorySyncText(raw)) throw Error(redirectSync);
   if (raw.startsWith("\x60\x60\x60")) throw new Error("请将 AI 回复粘贴到摘要入口核对。");
   if (raw.startsWith("{") || (raw.startsWith("[") && !speaker.test(raw))) json(jsonInput(raw));
   else if (raw) plain(raw);

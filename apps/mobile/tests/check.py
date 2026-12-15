@@ -65,16 +65,28 @@ if not args.native_only:
     """))
     assert project["targets"]["BotCamp"]["dependencies"] == [{"target": "BotCampCapture", "embed": True}]
     assert project["targets"]["BotCampCapture"]["settings"]["base"]["APPLICATION_EXTENSION_API_ONLY"]
+    prompt_resource = {"path": "App/MemorySyncPrompt.txt", "buildPhase": "resources"}
+    app_sources = project["targets"]["BotCamp"]["sources"]
+    assert app_sources.count(prompt_resource) == 1
+    assert "MemorySyncPrompt.txt" in next(x["excludes"] for x in app_sources if x["path"] == "App")
+    assert Path("ios", prompt_resource["path"]).is_file()
     for target in project["targets"].values():
         assert Path("ios", target["settings"]["base"]["INFOPLIST_FILE"]).is_file()
         assert "Shared" in [x["path"] for x in target["sources"]]
-        assert all(Path("ios", x["path"]).is_dir() for x in target["sources"])
+        assert all(Path("ios", x["path"]).is_dir() for x in target["sources"] if x != prompt_resource)
+    assert prompt_resource not in project["targets"]["BotCampCapture"]["sources"]
 share = Path("ios/Share/ShareViewController.swift").read_text()
 inbox = Path("ios/Shared/Inbox.swift").read_text()
 intent = Path("ios/App/CaptureIntent.swift").read_text()
 assert "Inbox.save(" in intent and "Inbox.save(" in share and "openURL" not in share
 assert ".completeFileProtection" in inbox and "isExcludedFromBackup = true" in inbox and "900.0" in inbox
 assert "authenticationPolicy" in intent and "SharePayload.link(" not in intent
+assert "MemorySyncIntent()" in intent and "mode.prompt(for: source" in intent
+host = Path("ios/App/BotCampApp.swift").read_text()
+assert "MemorySyncView()" in host and "UIApplicationDelegateAdaptor(MemoryReminders.self)" in host
+sync = Path("ios/App/MemorySyncView.swift").read_text()
+assert "ShareLink(item: prompt)" in sync and ".localOnly: true" in sync
+assert "UIPasteboard.general.string" not in sync and "openURL" not in sync
 print("PASS  Android manifest, resources and iOS target wiring")
 
 target = "https://camp.example.org"
@@ -159,6 +171,54 @@ with tempfile.TemporaryDirectory(prefix=".native-test-", dir=".") as temp:
         executable = str(Path(temp, "test").resolve())
         run("swiftc", "ios/Shared/SharePayload.swift", "tests/main.swift", "-o", executable)
         check("iOS Swift payload", run(executable, stdin=sample))
+        run("swiftc", "-frontend", "-parse", *sorted(Path("ios").glob("*/*.swift")))
+        emit = str(Path(temp, "emit-prompts").resolve())
+        shutil.copy("ios/App/MemorySyncPrompt.txt", temp)
+        run("swiftc", "-parse-as-library", "ios/App/MemorySync.swift", "tests/MemorySyncTests.swift", "-o", emit)
+        prompts = json.loads(run(emit))
+        print("PASS  Swift prompt rendering · 720 local clock pairs, permission, repair and rollback")
+        if not args.native_only:
+            # Fill the example fields as a synthetic reply, then use the actual Swift link encoder.
+            replies = []
+            samples = {"<类型>": "need", "<原句>": "我想找杭州周六的网球搭子。",
+                       "<旧原句>": "我想找杭州周五的网球搭子。", "<最新原句>": "网球改到周六上午。",
+                       "<撤回原句>": "取消周五网球安排。", "<当前时间>": "2026-05-06T21:00:00+08:00",
+                       "<消息时间>": "2026-05-06T18:00:00+08:00", "<旧消息时间>": "2026-05-06T09:00:00+08:00"}
+            for prompt in prompts.values():
+                for field, example in samples.items():
+                    prompt = prompt.replace(field, example)
+                replies.extend(line for line in prompt.splitlines() if line.startswith("{"))
+            assert len(replies) == 24
+            urls = run(executable, stdin="".join(encode(target) + ":" + encode(text) + "\n"
+                                                 for text in replies)).splitlines()
+            assert len(urls) == len(replies)
+            run("node", "--input-type=module", "-e", """
+                import {readFileSync} from "node:fs";
+                import {registerHooks} from "node:module";
+                import {deepStrictEqual} from "node:assert";
+                import {parseMobileEntry} from "../web/src/client/mobile-entry.ts";
+                registerHooks({resolve(path, context, next) {
+                    if(context.parentURL?.includes("/packages/contracts/src/") &&
+                       path.startsWith("./") && path.endsWith(".js")) path=path.slice(0,-3)+".ts";
+                    return next(path, context);
+                }});
+                const {memorySyncPrompt, parseMemorySync}=await import("../../packages/contracts/src/memory-sync.ts");
+                const {prompts, replies, urls} = JSON.parse(readFileSync(0,"utf8"));
+                for (const source of ["doubao", "chatgpt"]) for (const mode of ["once", "halfday", "scheduled"]) {
+                    if (prompts[source+"."+mode] !== memorySyncPrompt(source, mode))
+                        throw Error("Swift prompt differs for "+source+" "+mode);
+                }
+                replies.forEach((text, i) => {
+                    const target = new URL(urls[i]);
+                    const entry = parseMobileEntry(target.hash);
+                    deepStrictEqual(entry, {kind:"share", text});
+                    const expected = JSON.parse(text);
+                    delete expected.now;
+                    for (const item of expected.items) { delete item.at; delete item.previousAt; }
+                    deepStrictEqual(parseMemorySync(entry.text), expected);
+                });
+            """, stdin=json.dumps(dict(prompts=prompts, replies=replies, urls=urls)))
+            print("PASS  iOS and contract prompts agree byte for byte · 2 sources × 3 modes · 24 example round trips")
     elif args.require_swift:
         raise RuntimeError("swiftc is required")
     else:

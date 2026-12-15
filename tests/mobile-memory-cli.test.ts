@@ -24,6 +24,14 @@ const archive = JSON.stringify({messages:[
   {role:"user", content:text}, {role:"assistant", content:"不要将这条模型输出当作本人原话"},
 ]});
 const pending = "pending_owner_review";
+function timestampedChat() {
+  const now = Date.now();
+  return JSON.stringify({messages:[
+    {role:"user", content:text, timestamp:now - 60_000},
+    {role:"user", content:"我想找一名英语翻译", timestamp:now - 13 * 3_600_000},
+    {role:"user", content:"这条需求没有日期"},
+  ]});
+}
 
 async function cli(args: string[], stdin: string | Buffer) {
   const dir = mkdtempSync(join(tmpdir(), "bc-memory-stdin-"));
@@ -82,6 +90,10 @@ it("previews only user excerpts and checks the source independently of credentia
     items:[{origin:"chat", item:{source:"豆包", text, scope:"private"}}]}});
   expect(JSON.stringify(draft)).not.toContain("模型输出");
   expect(await cli(["import"], text)).toMatchObject({ok:true, data:{items:[{origin:"original", item:{text}}]}});
+  expect(await cli(["import","ChatGPT","--recent"],timestampedChat())).toMatchObject({
+    ok:true,data:{items:[{item:{text,source:"ChatGPT"}}],skipped:2,status:pending},
+  });
+  expect(await cli(["import","--recent","--recent"],timestampedChat())).toMatchObject({ok:false});
   const review = (draft: string, original?: string) => cli(["review"], JSON.stringify({draft, original}));
   expect(await review(text, text)).toMatchObject({ok:true, data:{status:pending, review:{status:"ready"}}});
   expect(await review(text)).toMatchObject({ok:true, data:{status:pending,
@@ -223,6 +235,10 @@ it("checks draft delegation and revocation on local MCP while keeping all text o
     items:[{origin:"chat",item:{text, scope:"private", source:"豆包"}}]}}});
   expect(JSON.stringify(preview)).not.toContain("私人条件");
   expect(JSON.stringify(preview)).not.toContain("模型输出");
+  expect(await call("import", {text:timestampedChat(),recent:true})).toMatchObject({
+    result:{structuredContent:{items:[{item:{text}}],skipped:2,status:pending}},
+  });
+  expect(await call("import", {text:timestampedChat(),recent:"yes"})).toMatchObject({error:{data:{http_status:400}}});
   expect(await call("review", {original:text, draft:text})).toMatchObject({
     result:{structuredContent:{status:pending,review:{status:"ready"}}},
   });

@@ -8,7 +8,13 @@ import { parse } from "yaml";
 import { macBuildNumber, portableDocumentation, publish, resolveVersion } from "../scripts/release-policy.ts";
 
 const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
-const candidate = "1.8.0-preview.2";
+const candidate = "1.8.0-rc.1";
+
+it("pins the unbuilt PWA fallback and built client to the same candidate", () => {
+  expect(resolveVersion()).toBe(candidate);
+  const template = readFileSync("apps/web/public/sw.js", "utf8");
+  expect(template).toContain('/* __BOTCAMP_SW_CACHE_BASE__ */ "botcamp-app-shell-v' + candidate + '"');
+});
 
 it("keeps builds read-only and isolates production publication in a protected manual job", () => {
   const source = readFileSync(".github/workflows/release-macos.yml", "utf8");
@@ -58,6 +64,8 @@ it.each([
   ["push", "refs/heads/main", candidate],
   ["pull_request", "refs/pull/17/merge", candidate],
   ["workflow_dispatch", "refs/heads/work", candidate],
+  ["push", "refs/heads/candidates/1.8.0-rc.1", candidate],
+  ["push", "refs/tags/v1.8.0-preview.2", "1.8.0-preview.2"],
   ["push", "refs/tags/v1.8.0-preview.1", "1.8.0-preview.1"],
   ["push", "refs/tags/v1.8.0-rc.1", "1.8.0-rc.1"],
   ["push", "refs/tags/v1.8.0", "1.8.0"],
@@ -73,7 +81,7 @@ it.each([
 it("fails closed without approval, for non-final releases, and on any candidate identity drift", () => {
   const { env, api, responses, release, writes } = fixture();
   for (const change of [{ AUTHORIZE: "" }, { APPROVED_RELEASE: "" }, { RELEASE_VERSION: candidate },
-    { RELEASE_VERSION: "1.8.0-rc.1" }, { RELEASE_VERSION: "1.7.3" }, { RELEASE_VERSION: "01.8.0" },
+    { RELEASE_VERSION: "1.8.0-preview.2" }, { RELEASE_VERSION: "1.7.3" }, { RELEASE_VERSION: "01.8.0" },
     { MANIFEST_SHA256: sha("different") }, { RELEASE_COMMIT: "b".repeat(40) }]) {
     expect(() => publish({ ...env, ...change }, api)).toThrow();
   }
@@ -181,8 +189,8 @@ it("keeps the public channel independent and rejects unverified or wrongly label
 });
 
 it("keeps macOS bundle metadata valid while preserving the full release identifier", () => {
-  expect(macBuildNumber(candidate)).toBe("1.8.0b2");
-  expect(macBuildNumber("1.8.0-rc.1")).toBe("1.8.0fc1");
+  expect(macBuildNumber("1.8.0-preview.2")).toBe("1.8.0b2");
+  expect(macBuildNumber(candidate)).toBe("1.8.0fc1");
   expect(macBuildNumber("1.8.0")).toBe("1.8.0");
   expect(() => macBuildNumber("1.8.0-rc.256")).toThrow(/build number/);
   const plist = readFileSync("desktop/macos/Info.plist", "utf8");

@@ -1,4 +1,6 @@
+import type { MemorySyncAction, MemorySyncView } from "@botcamp/contracts";
 import { collaborationEndpoint, type CircleHubAction, type CircleHubView, type RankAction, type RankView, type PersonalAction, type PersonalView, type MobileNotifyAction, type MobileNotifyView } from "@botcamp/contracts";
+import { IM_PAGE_SIZE, type MessageRange } from "./im-message-window.js";
 import type { RegistrationMode, RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
   A2AAgentCard,
@@ -431,6 +433,9 @@ export const platformApi = {
   personalAgent(action: PersonalAction): Promise<PersonalView> {
     return apiRequest("/v1/platform/personal-agent", { method: "POST", body: action });
   },
+  memorySync(action: MemorySyncAction): Promise<MemorySyncView> {
+    return apiRequest("/v1/platform/memory-sync", { method: "POST", body: action });
+  },
   mobileNotify(action: MobileNotifyAction): Promise<MobileNotifyView> {
     return apiRequest("/v1/platform/mobile-notify", { method: "POST", body: action });
   },
@@ -763,13 +768,16 @@ export const platformApi = {
     }
   },
 
-  listMessages(threadId: string): Promise<{
+  listMessages(threadId: string, range?: MessageRange): Promise<{
     readonly thread: ThreadSummary;
     readonly messages: readonly MessageView[];
     readonly tasks: readonly WorkspaceTask[];
+    readonly has_older: boolean;
   }> {
+    const suffix = !range ? "" : `?limit=${String(IM_PAGE_SIZE)}&` +
+      ("beforeSeq" in range ? `before_seq=${String(range.beforeSeq)}` : `after_seq=${String(range.afterSeq)}`);
     return apiRequest(
-      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/messages`,
+      `/v1/platform/im/threads/${encodeURIComponent(threadId)}/messages${suffix}`,
     );
   },
 

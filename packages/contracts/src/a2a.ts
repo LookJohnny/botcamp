@@ -347,6 +347,10 @@ export type ReverseMcpToolName =
   | "personal.import"
   | "personal.review"
   | "personal.pending"
+  | "personal.sync"
+  | "personal.sync_prompt"
+  | "personal.sync_preview"
+  | "personal.sync_supplement"
   | "botrank.list"
   | "botrank.preview"
   | "botrank.feedback"
@@ -360,8 +364,13 @@ export type ReverseMcpToolName =
 
 /** Explicit local delegation. A V54 task grant never implies access to a project. */
 export interface CollaborationMcpScope {
-  /** Template and local preview only. No archive read/write or confirmation. */
-  readonly personal?: { readonly drafts?: boolean; readonly pendingCount?: boolean };
+  /** Independent delegations. syncWriteKey is held by the trusted host only.
+   * It can submit drafts to one inbox, never read an archive or confirm a change. */
+  readonly personal?: {
+    readonly drafts?: boolean;
+    readonly pendingCount?: boolean;
+    readonly syncWriteKey?: string;
+  };
   readonly projectIds: readonly string[];
   readonly readOpportunities?: boolean;
   /** Explicit, immutable delegation for reading member listings and proposing private drafts.

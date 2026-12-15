@@ -159,18 +159,26 @@ export default function BotRankWorkspace({ circleId, scopeName, initialText, mem
     }
   }, [circleId]);
 
+  // A successful CircleHub poll creates a new policy object. It must not
+  // invalidate an in-flight negotiation. The hub unmounts this workspace
+  // when membership or the policy version actually changes.
   useEffect(() => {
     void run({ kind: "list" });
-    if (circleId && !policy) {
-      void platformApi.circleHub({ kind: "view", circleId }).then(next => {
-        if (next.circle?.id === circleId && next.canPost) {
-          setRules(next.circle.policy);
-          setCircleOwner(next.circle.role === "founder");
-        }
-      }).catch(() => undefined);
-    }
     return () => { ++sequence.current; };
-  }, [run, circleId, policy]);
+  }, [run]);
+
+  const hasPolicy = !!policy;
+  useEffect(() => {
+    if (!circleId || hasPolicy) return;
+    let active = true;
+    void platformApi.circleHub({ kind: "view", circleId }).then(next => {
+      if (active && next.circle?.id === circleId && next.canPost) {
+        setRules(next.circle.policy);
+        setCircleOwner(next.circle.role === "founder");
+      }
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [circleId, hasPolicy]);
 
   const close = () => { setDialog(undefined); setError(""); };
   const show = (next: WindowState) => { setDialog(next); setError(""); setMessage(""); };

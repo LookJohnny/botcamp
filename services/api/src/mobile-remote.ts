@@ -170,7 +170,7 @@ function browser(
     }
     return managementPage(actor.handle, approved.filter(({g}) => validSession(store, g)).map(({g}) => g));
   }
-  const usesAudience = (s: Scope) => s === "botrank.list" || s === "botrank.preview" || s === "circle.suggest";
+  const usesAudience = (s: Scope) => s === "botrank.list" || s === "botrank.preview" || s === "circle.suggest" || s === "personal.sync";
   const joined = () => store.circleHub(owner, {kind:"discover"}).circles.filter(c =>
     c.role && !c.archived && c.status === "joined");
   if (!post) {

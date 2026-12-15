@@ -9,6 +9,7 @@ import { FirstRunOnboardingModal } from "../src/client/components/FirstRunOnboar
 import { CollaborationLinks } from "../src/client/components/CollaborationLinks.js";
 import * as clientUtils from "../src/client/utils.js";
 import { OpportunityHome } from "../src/client/components/OpportunityHome.js";
+import { CircleHub } from "../src/client/components/CircleHub.js";
 import PersonalAgentPanel from "../src/client/components/PersonalAgentPanel.js";
 import BotRankWorkspace from "../src/client/components/BotRankWorkspace.js";
 import { InviteEditor, OpportunityFeed } from "../src/client/components/OpportunityFeed.js";
@@ -427,6 +428,93 @@ describe("V55 — mounted client state", () => {
     }));
     return { view, requests, match };
   }
+  const syncItem: contracts.SyncItem = {
+    kind: "need", op: "add", basis: "explicit", text: "周六找人一起打网球。🎾", quote: "周六找人一起打网球。🎾",
+  };
+  const syncPacket: contracts.SyncPacket = {
+    format: "botcamp.sync", source: "doubao", coverage: "current", version: 1, items: [syncItem],
+  };
+  it.each(["AI 摘要", "本人原话", "sync-paste"])("keeps the %s editor and undo history after rejected sync text or file", async label => {
+    const inbox = vi.spyOn(platformApi, "memorySync").mockResolvedValue({ pending: [], sources: [] });
+    const { view, requests } = await personal([]);
+    const syncing = label === "sync-paste";
+    if (syncing) await view.click("open-memory-sync");
+    if (label === "本人原话") await view.click("直接用原话");
+    const field = view.find("textarea", label);
+    const valid = JSON.stringify(syncPacket).padEnd(4000);
+    const oversize = valid + " ";
+    const inspect = syncing ? "sync-preview" : "在本机整理";
+    expect(field.attributes).not.toHaveProperty("maxlength");
+    field.value = oversize;
+    await view.emit("input", field);
+    await view.click(inspect);
+    expect(view.find("textarea", label)).toBe(field);
+    expect(field.value).toBe(oversize);
+    const file = view.find("input", syncing ? "sync-file" : "选择对话文件");
+    for (const contents of [oversize, '{"format":"botcamp.sync"', new Uint8Array([0xff, 0xff])]) {
+      await view.emit("change", Object.assign(file, { files: [new File([contents], "reply.json")] }));
+      expect(view.find("textarea", label)).toBe(field);
+      expect(field.value).toBe(oversize);
+    }
+    expect(inbox).toHaveBeenCalledTimes(syncing ? 1 : 0);
+    field.value = valid;
+    await view.emit("input", field);
+    await view.click(inspect);
+    expect(view.find("button", "sync-submit").attributes).toHaveProperty("disabled");
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+  });
+  it("routes a shared packet to local review and only submits explicitly selected drafts in the current circle", async () => {
+    const inbox = vi.spyOn(platformApi, "memorySync").mockResolvedValue({ pending: [], sources: [] });
+    const shared = JSON.stringify({ ...syncPacket, items: [syncItem,
+      { ...syncItem, text: "未勾选的资料", quote: "未勾选的资料" }] });
+    const { view, requests } = await personal([], shared, "tennis");
+    const row = view.find("fieldset", "sync-preview-item");
+    const checkbox = row.find("input");
+    await view.emit("click", Object.assign(checkbox, { checked: true }));
+    const original = row.find("textarea", "sync-original");
+    original.value = "独立对照内容";
+    await view.emit("input", original);
+    expect(checkbox).toHaveProperty("checked", false);
+    expect(checkbox.attributes).toHaveProperty("disabled");
+    original.value = syncItem.quote;
+    await view.emit("input", original);
+    expect(checkbox.attributes).not.toHaveProperty("disabled");
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ kind: "list", circleId: "tennis" });
+    await view.emit("click", Object.assign(checkbox, { checked: true }));
+    await view.click("sync-submit");
+    expect(inbox).toHaveBeenLastCalledWith({
+      kind: "submit", confirmed: true, circleId: "tennis", packet: { ...syncPacket, coverage: "partial" },
+    });
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list", circleId: "tennis" });
+  });
+  it("requires an explicit versioned selection and a second confirmation before retirement", async () => {
+    const item: contracts.SyncItem = { ...syncItem, op: "retire", text: "取消网球计划。", quote: "取消网球计划。", previous: privateItem.text };
+    const draft: contracts.SyncDraft = { id: "draft", item, source: "doubao", coverage: "partial", channel: "manual",
+      receivedAt: Date.now(), expiresAt: Date.now() + 86400_000 };
+    const inbox = vi.spyOn(platformApi, "memorySync").mockResolvedValue({ pending: [draft], sources: [] });
+    const { view, requests } = await personal([privateItem]);
+    await view.click("open-memory-sync");
+    expect(view.find("button", "sync-accept").attributes).toHaveProperty("disabled");
+    const choose = () => view.emit("change", Object.assign(view.find("select", "sync-target"), { value: privateItem.id }));
+    await choose();
+    await view.click("sync-accept");
+    await view.click("取消");
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    requests.mockResolvedValueOnce({ items: [{ ...privateItem, version: 5 }], revision: "rev-5" });
+    await view.click("sync-refresh");
+    expect(view.find("button", "sync-accept").attributes).toHaveProperty("disabled");
+    await choose();
+    await view.click("sync-accept");
+    expect(inbox).toHaveBeenCalledTimes(2);
+    inbox.mockResolvedValue({ pending: [], sources: [] });
+    requests.mockResolvedValueOnce({ items: [], revision: "rev-6" });
+    await view.click("确认撤回并删除");
+    expect(inbox).toHaveBeenLastCalledWith({
+      kind: "decide", id: draft.id, decision: "accept", target: { id: privateItem.id, version: 5 }, confirmed: true,
+    });
+    expect(requests.mock.calls.map(([action]) => action.kind)).toEqual(["list", "list", "list"]);
+  });
   it("leaves empty assistant replies unsaved and explains how to provide the missing text", async () => {
     const { view, requests } = await personal([], JSON.stringify({ items: [] }));
     await view.click("在本机整理");
@@ -601,6 +689,60 @@ describe("V55 — mounted client state", () => {
     expect(requests).toHaveBeenLastCalledWith(expect.objectContaining({
       kind: "replace", confirmed: true, id: privateItem.id, version: 5, item: expect.objectContaining({ scope: "private" }),
     }));
+  });
+  it.each(["unchanged", "new version", "revoked"])("handles %s circle permissions during a pending negotiation read", async change => {
+    const circleId = "trade-circle";
+    const circle: contracts.CircleDirectoryItem = {
+      id: circleId, name: "供需圈", description: "", version: 1, members: 2,
+      role: "member", status: "joined", archived: false, activity7d: 0,
+      policy: { template: "trade", region: "any", city: "", tags: [], admission: "open",
+        fields: [], rules: "", kinds: ["supply", "demand"], autoMatch: true, moderate: false,
+        botRank: { requireSample: true } },
+    };
+    const hub: contracts.CircleHubView = {
+      circles: [circle], circle, canPost: true, listings: [], recommendations: [], notices: [],
+    };
+    // Every HTTP response contains a fresh policy object, even at the same version.
+    const polls = vi.spyOn(platformApi, "circleHub").mockImplementation(async () => structuredClone(hub));
+    const listing: contracts.RankView = {
+      circleId, intentId: "supply",
+      intents: [{ intentId: "supply", alias: "卖家", summary: "供应保温杯", domain: "trade",
+        role: "supply", expiresAt: now + 86_400_000, autonomy: "none", disclosed: [] }],
+      cards: [{ matchId: "match", negotiationId: "deal", recommendationId: "rec", alias: "买家",
+        summary: "采购保温杯", facts: {}, status: "SATISFIED", satisfied: [], missing: [], reasons: [],
+        next: "查看协商进度", samples: 0, score: 1 }],
+    };
+    const pending = Promise.withResolvers<contracts.RankView>();
+    const rank = vi.spyOn(platformApi, "botrank").mockResolvedValueOnce(listing).mockReturnValueOnce(pending.promise);
+    const view = await mount(createElement(CircleHub, {
+      viewerHandle: "seller", initialCircleId: circleId, onClose: noop, onMembershipChange: noop,
+    }));
+    await view.click("open-botrank");
+    await view.click("查看协商");
+    expect(rank).toHaveBeenLastCalledWith({ kind: "negotiate", action: { op: "view" }, matchId: "match", circleId });
+    if (change === "new version") circle.version++;
+    if (change === "revoked") hub.canPost = false;
+    await act(async () => timers.get(20_000)?.());
+    expect(polls).toHaveBeenCalledTimes(2);
+    await act(async () => pending.resolve({ ...listing, negotiation: {
+      negotiationId: "deal", matchId: "match", state: "open", version: 2, expiresAt: at(86_400_000),
+      maxRounds: 8, tokenBudget: 8192, budgetUsed: 100, confirmedByMe: false, confirmedByPeer: true,
+      completedByMe: false, completedByPeer: false, selectedHash: "offer",
+      rounds: [{ round: 1, source: "human", formal: true, mine: false, at: at(0),
+        proposals: [{ hash: "offer", terms: { scope: "500个保温杯" } }] }],
+    } }));
+    if (change !== "unchanged") {
+      expect(view.find("main", "circle-hub")).toBeDefined();
+      expect(view.nodes().some(node => node.tagName === "DIALOG")).toBe(false);
+      if (change === "revoked") expect(() => view.find("button", "open-botrank")).toThrow();
+      return;
+    }
+    expect(view.find("button", "查看寄样记录").attributes).not.toHaveProperty("disabled");
+    expect(view.find("button", "选择此方案").attributes).toHaveProperty("disabled");
+    rank.mockResolvedValueOnce({ ...listing, sample: { sent: true, received: true, role: "supply" } });
+    await view.click("查看寄样记录");
+    expect(view.find("button", "选择此方案").attributes).not.toHaveProperty("disabled");
+    expect(rank.mock.calls.map(([action]) => action.kind)).toEqual(["list", "negotiate", "sample"]);
   });
   it("binds the selected memory version to an explicit preview only and clears it for a different draft", async () => {
     const requests = vi.spyOn(platformApi, "botrank").mockResolvedValue({

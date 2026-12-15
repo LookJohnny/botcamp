@@ -70,6 +70,17 @@
 .pa-home .pa-card .pa-evidence { margin: 0; font-size: var(--ui-font-note); }
 .pa-home .pa-evidence small { display: block; margin: 3px 0; }
 .pa-home .pa-review .v55-alert { margin: 0; }
+.pa-home .pa-sync-entry {
+  justify-content: space-between;
+  width: 100%;
+  color: var(--ui-accent);
+  min-height: 48px;
+}
+.pa-home .pa-modes label,
+.pa-home .pa-card label,
+.pa-home .pa-card select { min-width: 0; max-width: 100%; }
+.pa-home .pa-card small { overflow-wrap: anywhere; }
+.pa-home details .pa-card { margin-top: 14px; }
 @container opportunities (max-width: 520px) {
   .pa-home .pa-upload { grid-template-columns: minmax(0, 1fr); }
   .pa-home .pa-modes button { padding-inline: 5px; }

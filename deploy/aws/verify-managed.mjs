@@ -131,6 +131,12 @@ test("managed " + mode + " database, TLS and actual gateway cold restart", {time
         const draft = await post(base,"botrank",{kind:"preview",text:"采购500个保温杯，必须定制包装。"},200,account.session_token);
         await post(base,"botrank",{kind:"publish",draftId:draft.draftId,summary:"采购保温杯",alias:"采购部",
           disclosed:[],confirmed:true},200,account.session_token);
+        const text = "希望找杭州的网球搭子";
+        const inbox = await post(base,"memory-sync",{kind:"submit",confirmed:true,packet:{
+          format:"botcamp.sync",version:1,source:"doubao",coverage:"current",
+          items:[{op:"add",kind:"need",basis:"explicit",text,quote:text}],
+        }},200,account.session_token);
+        assert.equal(inbox.pending.length,1);
       } finally {
         old.kill("SIGTERM");
         assert.equal((await stopped)[0],0);
@@ -143,7 +149,9 @@ test("managed " + mode + " database, TLS and actual gateway cold restart", {time
       const result = move("import");
       sql("REVOKE CREATE ON DATABASE botcamp FROM botcamp_app;", "botcamp");
       assert.equal(result.dataSha256,move("verify").dataSha256);
-      assert.equal(result.protectedTables,16);
+      assert.equal(result.protectedTables,18);
+      assert.equal(sql(`SELECT count(*) FROM pg_class WHERE relnamespace='botcamp'::regnamespace
+        AND relname IN ('br_sync_sources','br_sync_inbox') AND relrowsecurity AND relforcerowsecurity;`, "botcamp"),"2");
     }
     const flags = sql("SELECT rolsuper, rolbypassrls, rolcreaterole, has_database_privilege(rolname, 'botcamp','CREATE') FROM pg_roles WHERE rolname='botcamp_app';");
     assert.equal(flags,"f|f|f|f");
@@ -179,6 +187,9 @@ test("managed " + mode + " database, TLS and actual gateway cold restart", {time
           const account = await post(base,"auth/login",buyer,200);
           await post(base,"botrank",{kind:"list"},200,account.session_token);
           assert.equal(sql("SELECT count(*) FROM botcamp.br_intents;", "botcamp"),"1");
+          const inbox = await post(base,"memory-sync",{kind:"list"},200,account.session_token);
+          assert.deepEqual(inbox.pending.map(d => [d.source,d.channel,d.item.text]),[["doubao","manual","希望找杭州的网球搭子"]]);
+          assert.equal(sql("SELECT count(*) FROM botcamp.br_personal;", "botcamp"),"0");
         } else {
           assert.equal(sql("SELECT handle,kind,is_demo_account FROM botcamp.platform_actors ORDER BY handle;", "botcamp"),
             "data_helper|bot|0\ndoc_helper|bot|0");

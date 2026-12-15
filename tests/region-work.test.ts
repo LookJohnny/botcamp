@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalBotJobWorker } from "../apps/runner/src/bot-job-worker.js";
 import goals from "../docs/qa/v56-model-goals.json" with { type: "json" };
@@ -400,6 +400,49 @@ describe("Regional co-delivery using isolated member stores", () => {
       expect(user.claim()).toBeNull();
       expect(user.view()?.phase).toBe("stopped");
     }
+  });
+
+  it.each(["pending", "delivered"])("reports the new stop receipt when a %s grant expires during a home read", async state => {
+    vi.useFakeTimers();
+    const gateway = new BotCampApiGateway({
+      platformDbPath: ":memory:", cleanWorkspaceBootstrap: true, autoSeedPlatform: false,
+      regionConfig: { region: "cn", admission: "open", peerUrl: "https://us.invalid", secret: randomBytes(32).toString("hex") },
+    });
+    gateways.push(gateway);
+    const service = gateway.regions;
+    if (!service) throw Error("Missing regional service");
+    const store = gateway.platformStore;
+    const db = store.getDatabaseHandle();
+    const owner = store.registerHumanAccount({
+      handle: "region_owner", home_region: "cn", display_name: "Owner", password: "WorkLocalTest!2026",
+    }).actor.actor_id;
+    const bot = store.createBotActor({
+      ownerActorId: owner, displayName: "本地助手", botEngine: "local_oar",
+      oarRuntimeFamily: "codex", systemPrompt: "PRIVATE", a2aCardVisibility: "private",
+    });
+    const device = store.exchangeRunnerPairCode({ shortCode: store.createRunnerPairIntent({ ownerActorId: owner }).short_code });
+    const id = "cn:" + randomUUID();
+    db.prepare(`INSERT INTO region_projects(id,owner,local,peer,title,host,state,updated)
+      VALUES (?,?,?,?,?,1,'active',?)`).run(id, owner, service.identity(owner).globalId, "us:" + randomUUID(), "Test", Date.now());
+    const request = (args: object) => service.request(owner, { projectId: id, consentTo: "us", ...args });
+    await request({ kind: "propose", round: 0, goal: "制作手册" });
+    const grant = await request({ kind: "grant", round: 1, deviceId: device.device_id, botId: bot.actor_id });
+    const expires = Date.parse(grant.projects[0]?.work?.expiresAt ?? "");
+    expect(expires).toBeGreaterThan(Date.now());
+    if (state === "delivered") db.exec("UPDATE region_outbox SET state='delivered',done=1,payload=NULL");
+    const before = await service.sync(owner);
+    expect(before).toMatchObject({ projects: [{ delivery: state, work: { myGranted: true } }] });
+
+    // Do not fire the pump. The next legacy home read must advance the work,
+    // persist a stop and return the receipt of that same new event.
+    vi.setSystemTime(expires);
+    const home = await service.request(owner);
+    expect(db.prepare(`SELECT d.action,o.state FROM region_projects p
+      JOIN region_dispatch d ON d.event=p.last_event JOIN region_outbox o ON o.id=d.event
+      WHERE p.id=?`).get(id)).toEqual({ action: "stop", state: "pending" });
+    const stopped = { projects: [{ delivery: "pending", work: { phase: "stopped", myGranted: false } }] };
+    expect(await service.sync(owner, before.cursor)).toMatchObject({ mode: "delta", ...stopped });
+    expect(home).toMatchObject(stopped);
   });
 
   it("stops after device revocation or project closure without releasing a private preview", async () => {

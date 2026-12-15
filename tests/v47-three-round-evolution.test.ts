@@ -10,6 +10,7 @@ import {
   type WorkspaceTaskView,
 } from "../services/api/src/index.ts";
 import { InMemorySharedEventBus } from "../services/api/src/platform-events.ts";
+import { resolveVersion } from "../scripts/release-policy.ts";
 import { PlatformStore } from "../services/api/src/platform-store.ts";
 
 interface HttpRes<T = unknown> {
@@ -683,7 +684,7 @@ describe("v1.2 -> v1.4 Three-Round 20-Subagent Evolution & Scale Acceptance", ()
       expectRawText: true,
     });
     expect(swRes.status).toBe(200);
-    expect(swRes.rawText).toContain("botcamp-app-shell-v" + (process.env["BOTCAMP_RELEASE_VERSION"] || "1.7.3"));
+    expect(swRes.rawText).toContain("botcamp-app-shell-v" + resolveVersion(process.env["BOTCAMP_RELEASE_VERSION"]));
 
     const metricsRes = await reqHttp(nodeA.server, "GET", "/metrics", {
       expectRawText: true,

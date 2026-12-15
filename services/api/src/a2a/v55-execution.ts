@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import { API_ERROR_CODES, BotCampApiError, type V55Provider } from "@botcamp/contracts";
 import type { PlatformStore, RunnerBotJobView } from "../platform-store.js";
+import { isPostgres, prepareHotRead } from "../storage/postgres.js";
 
 interface Target {
   readonly ownerActorId: string;
@@ -16,6 +17,26 @@ interface ProjectBot {
   readonly display_name: string;
   readonly oar_runtime_family: "codex" | "claude";
 }
+
+interface DeviceRow {
+  device_id: string;
+  device_label: string;
+  last_seen_at: string | null;
+  active_job: number | boolean;
+}
+const devicesSql = `
+  SELECT d.device_id, d.device_label, d.last_seen_at, EXISTS (
+    SELECT 1 FROM runner_bot_jobs j
+    WHERE j.job_kind = 'v55_text' AND j.target_device_id = d.device_id
+      AND j.claimed_by_device_id = d.device_id AND j.owner_actor_id = d.owner_actor_id
+      AND j.status IN ('claimed', 'running') AND j.lease_expires_at > ?
+  ) AS active_job
+  FROM platform_paired_device_credentials d
+  WHERE d.owner_actor_id = ? AND d.revoked_at IS NULL ORDER BY d.created_at, d.device_id`;
+const botsSql = `
+  SELECT actor_id, handle, display_name, oar_runtime_family FROM platform_actors
+  WHERE kind = 'bot' AND bot_engine = 'local_oar' AND owner_actor_id = ?
+    AND oar_runtime_family IN ('codex', 'claude') ORDER BY created_at, actor_id`;
 
 interface Execution extends Target {
   readonly peer?: Target;
@@ -91,33 +112,34 @@ export class V55Execution {
 
   listDevices(ownerActorId: string) {
     const now = Date.now();
+    const rows = prepareHotRead(this.db, devicesSql).all(new Date(now).toISOString(), ownerActorId);
+    return this.deviceViews(rows as unknown as DeviceRow[], now);
+  }
+
+  private deviceViews(rows: DeviceRow[], now: number) {
     const cutoff = now - 45_000;
-    const rows = this.db.prepare(`
-      SELECT d.device_id, d.device_label, d.last_seen_at, EXISTS (
-        SELECT 1 FROM runner_bot_jobs j
-        WHERE j.job_kind = 'v55_text' AND j.target_device_id = d.device_id
-          AND j.claimed_by_device_id = d.device_id AND j.owner_actor_id = d.owner_actor_id
-          AND j.status IN ('claimed', 'running') AND j.lease_expires_at > ?
-      ) AS active_job
-      FROM platform_paired_device_credentials d
-      WHERE d.owner_actor_id = ? AND d.revoked_at IS NULL ORDER BY d.created_at, d.device_id
-    `).all(new Date(now).toISOString(), ownerActorId) as {
-      device_id: string; device_label: string; last_seen_at: string | null; active_job: number;
-    }[];
     return rows.map(({ device_id, device_label, last_seen_at, active_job }) => ({
       device_id,
       device_label,
       online: (this.lastPoll.get(device_id) ?? 0) > cutoff ||
-        active_job === 1 || Date.parse(last_seen_at ?? "") > cutoff,
+        active_job === 1 || active_job === true || Date.parse(last_seen_at ?? "") > cutoff,
     }));
   }
 
   listBots(ownerActorId: string): readonly ProjectBot[] {
-    return this.db.prepare(`
-      SELECT actor_id, handle, display_name, oar_runtime_family FROM platform_actors
-      WHERE kind = 'bot' AND bot_engine = 'local_oar' AND owner_actor_id = ?
-        AND oar_runtime_family IN ('codex', 'claude') ORDER BY created_at, actor_id
-    `).all(ownerActorId) as unknown as ProjectBot[];
+    return prepareHotRead(this.db, botsSql).all(ownerActorId) as unknown as ProjectBot[];
+  }
+
+  listTargets(owner: string) {
+    if (!isPostgres(this.db)) return {devices:this.listDevices(owner), bots:this.listBots(owner)};
+    // One PG snapshot, two ordered lists. Avoid joining devices to bots:
+    // either list can be empty and neither should multiply the other.
+    const now = Date.now();
+    const result = prepareHotRead(this.db, `SELECT
+      (SELECT json_agg(d) FROM (${devicesSql}) d) AS devices,
+      (SELECT json_agg(b) FROM (${botsSql}) b) AS bots`)
+      .get(new Date(now).toISOString(),owner,owner) as unknown as {devices:DeviceRow[] | null;bots:ProjectBot[] | null};
+    return {devices:this.deviceViews(result.devices ?? [],now), bots:result.bots ?? []};
   }
 
   private findTarget(target: Target) {

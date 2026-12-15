@@ -65,7 +65,8 @@ export interface ContextSidebarProps {
   readonly onOpenCreateChannelModal: () => void;
   readonly pendingTasks: readonly WorkspaceTask[];
   readonly onJumpToPendingTask: (task: WorkspaceTask) => void;
-  readonly onJumpToSearchMessage: (threadId: string, messageId: string) => void;
+  readonly searchRevision?: number;
+  readonly onJumpToSearchMessage: (threadId: string, messageId: string, seq: number) => void;
   readonly onJumpToSearchPost: (postId: string) => void;
   readonly onJumpToSearchArtifact: (taskId: string, filename?: string) => void;
   // Plaza props
@@ -283,6 +284,7 @@ export function ContextSidebar({
   onOpenCreateGroupModal,
   onOpenCreateChannelModal,
   pendingTasks,
+  searchRevision,
   onJumpToSearchMessage,
   onJumpToSearchPost,
   onJumpToSearchArtifact,
@@ -370,6 +372,7 @@ export function ContextSidebar({
     }
     let cancelled = false;
     const reqGen = ++searchGenerationRef.current;
+    setSearchResults(null);
     setSearchLoading(true);
     const timer = window.setTimeout(() => {
       void platformApi
@@ -394,7 +397,7 @@ export function ContextSidebar({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, section, me, identityScopeKey]);
+  }, [searchQuery, section, me, identityScopeKey, searchRevision]);
 
   if (section === "im") {
     const q = searchQuery.trim().toLowerCase();
@@ -940,7 +943,7 @@ export function ContextSidebar({
                     data-testid={`search-hit-msg-${hit.message_id}`}
                     onClick={() => {
                       setSavedOnlyMode(false);
-                      onJumpToSearchMessage(hit.thread_id, hit.message_id);
+                      onJumpToSearchMessage(hit.thread_id, hit.message_id, hit.seq);
                       setSearchQuery("");
                       setSearchResults(null);
                     }}

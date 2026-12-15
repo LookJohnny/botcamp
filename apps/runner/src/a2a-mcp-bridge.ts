@@ -4,6 +4,8 @@ import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
   importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint,
+  isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
+  personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
 } from "@botcamp/contracts";
 import type {
@@ -171,15 +173,30 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
   ]);
 
 const MAX_BRIDGE_BODY_BYTES = 512 * 1024;
+const syncSource = {type:"string", enum:["chatgpt", "doubao"]};
+const syncPacket = {type:"string", minLength:1, maxLength:memorySyncPacketLimit, description:"botcamp.sync v1 JSON string with selected changes only."};
+const syncStatement = {type:"string", minLength:1, maxLength:memorySyncStatementLimit};
 const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
+  {name:"personal.sync_prompt", description:"Get a ChatGPT or Doubao memory draft template. Does not schedule a task.",
+    inputSchema:{type:"object",additionalProperties:false,required:["source"],
+      properties:{source:syncSource,mode:{type:"string",enum:["once","halfday","scheduled"]}}}},
+  {name:"personal.sync_preview", description:"Check supplied changes locally. Compare against one independent original per retained change. Does not submit or approve.",
+    inputSchema:{type:"object",additionalProperties:false,required:["packet"],
+      properties:{packet:syncPacket,originals:{type:"array",maxItems:memorySyncItemLimit,items:{type:"string",maxLength:8000}}}}},
+  {name:"personal.sync_supplement", description:"Prepare a missing change locally from a selected original. Never writes an archive.",
+    inputSchema:{type:"object",additionalProperties:false,required:["source","op","kind","original"],
+      properties:{source:syncSource,op:{type:"string",enum:["add","update","retire"]},
+        kind:{type:"string",enum:personalKinds},original:syncStatement,previous:syncStatement}}},
+  {name:"personal.sync",description:"Send only selected changes to a preauthorized private inbox for owner review. No list, approval or archive access.",
+    inputSchema:{type:"object",additionalProperties:false,required:["packet"],properties:{packet:syncPacket}}},
   {name:"personal.prompt",description:"Get a profile summary template. Does not read the owner's archive.",
     inputSchema:{type:"object",additionalProperties:false,properties:{source:{type:"string",maxLength:40}}}},
   {name:"personal.parse",description:"Locally preview assistant-supplied text for human review. Cannot save, share or publish.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
       properties:{text:{type:"string",maxLength:40000},source:{type:"string",maxLength:40}}}},
-  {name:"personal.import",description:"Preview only the supplied chat excerpt locally. Supply UTF-8 text, never a file path. Does not read, save or disclose profile records.",
+  {name:"personal.import",description:"Preview only the supplied chat excerpt locally. Set recent to limit to user messages dated in the last 12 hours. Supply UTF-8 text, never a file path. Does not read, save or disclose profile records.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
-      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40}}}},
+      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40},recent:{type:"boolean"}}}},
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
@@ -795,7 +812,8 @@ class CollaborationTools {
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
     this.#scope = {
       projectIds: [...scope.projectIds],
-      personal: {drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true},
+      personal: {drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
+        ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
       ...(scope.botrank?{botrank:{
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
         feedback:scope.botrank.feedback===true,clarify:scope.botrank.clarify===true,counteroffer:scope.botrank.counteroffer===true,
@@ -845,7 +863,9 @@ class CollaborationTools {
     const tools = collaborationTools.filter(tool =>
       tool.name === "collaboration.status" || this.#scope.allowPropose);
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
-    tools.push(...personalTools.filter(t=>t.name==="personal.pending"?this.#scope.personal?.pendingCount:this.#scope.personal?.drafts));
+    const personal = this.#scope.personal;
+    tools.push(...personalTools.filter(t => t.name === "personal.pending" ? personal?.pendingCount :
+      t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
     if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
       t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true));
@@ -854,6 +874,29 @@ class CollaborationTools {
     await this.#request("/v1/platform/region");
     return tools.concat(regionalTools.filter(tool => tool.name === "region.search" ? !!regional.search
       : regional.projectIds.length > 0 && (tool.name === "region.status" || regional.allowSuggest)));
+  }
+
+  async #submitSync(packet: unknown) {
+    const key = this.#scope.personal?.syncWriteKey;
+    if (!key) throw humanOnly();
+    let request;
+    try {
+      if (typeof packet !== "string") throw Error("Expected JSON text.");
+      request = syncInboxRequest(this.#endpoint, key, packet);
+    } catch {
+      throw new ReverseMcpError("Check the supplied memory packet.", 400, "VALIDATION_FAILED");
+    }
+    // The human session is checked separately. Never use it to submit on the Agent's behalf.
+    await this.#request(collaborationEndpoint({links:true}));
+    try {
+      const response = await this.#fetch(request.url, {...request.init, signal:AbortSignal.timeout(this.#timeout)});
+      if (!response.ok) throw new ReverseMcpError("Check the write grant and source.", response.status,
+        response.status === 403 ? "FORBIDDEN_RESOURCE_DOMAIN" : "VALIDATION_FAILED");
+      return syncInboxReceipt(response.status, await response.json());
+    } catch (error) {
+      if (error instanceof ReverseMcpError) throw error;
+      throw new ReverseMcpError("Check the inbox before retrying.", 502, "OUTCOME_UNKNOWN_RECONCILE_REQUIRED");
+    }
   }
 
   #delegatedCircle(value: unknown): string {
@@ -959,17 +1002,30 @@ class CollaborationTools {
         const result=await this.#request("/v1/platform/mobile-notify",{kind:"status"}) as {pendingCount:number};
         return done({pendingCount:result.pendingCount});
       }
+      if (tool_name === "personal.sync") return done(await this.#submitSync(args.packet));
       if(!this.#scope.personal?.drafts)throw humanOnly();
       // Check that the delegation is still active without sending the supplied text to the API.
       await this.#request(collaborationEndpoint({links:true}));
+      if (tool_name.startsWith("personal.sync_")) {
+        try {
+          if (tool_name === "personal.sync_prompt") return done(syncTemplate(args.source, args.mode));
+          if (tool_name === "personal.sync_supplement") return done(previewMemorySupplement(args));
+          if (tool_name === "personal.sync_preview" && typeof args.packet === "string") {
+            return done(previewMemorySync(args.packet, args.originals));
+          }
+        } catch {
+          // A malformed packet may contain personal data.
+        }
+        throw new ReverseMcpError("Check the supplied memory draft.", 400, "VALIDATION_FAILED");
+      }
       if (tool_name === "personal.import") {
         const source = args.source === undefined ? "AI" : args.source;
         if (typeof args.text !== "string" || Buffer.byteLength(args.text) > MAX_BRIDGE_BODY_BYTES ||
-            typeof source !== "string" || source.length > 40) {
+            typeof source !== "string" || source.length > 40 || (args.recent !== undefined && typeof args.recent !== "boolean")) {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
         }
         try {
-          return done({ ...importMemory(args.text, source), status: "pending_owner_review" });
+          return done({ ...importMemory(args.text, source, {recent:args.recent === true}), status: "pending_owner_review" });
         } catch {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
         }

@@ -73,7 +73,7 @@ node services/api/dist/cli.js collab mobile-notify --api-url "$BOTCAMP_URL"
 
 - [PersonalAction](../packages/contracts/src/personal-agent.ts) 对应 POST `/v1/platform/personal-agent`。支持 list、save、replace、delete、clear、suggestions 和 adopt。参阅[命令行示例](memory-cli.md)。写入需要本人确认。403 表示当前会话不具备权限，409 需要重新读取，禁止自动用新版本覆盖。CLI 也支持现有的 --db-path 或 --postgres。
 - [RankAction](../packages/contracts/src/botrank.ts) 的 preview 使用 `personalRef: {id,version}` 绑定当前来源，传入核对后的 text。服务在模型提取前后及发布时复核，拒绝助手代用档案、跨账号或过期来源。重复意图不会转移到另一个来源。本人列表只标识是否绑定，其他人看不到来源编号。
-- [本地 MCP](../apps/runner/src/a2a-mcp-bridge.ts) 的 CollaborationMcpScope.personal.drafts 授权 personal.prompt、personal.parse、personal.import、personal.review，pendingCount 单独授权 personal.pending。仅模板、本机预览和待办总数。授权后助手仍不能读取私人档案、替本人授予权限、发布或签收。外部 MCP 权限由远程同意页单独决定。
+- [本地 MCP](../apps/runner/src/a2a-mcp-bridge.ts) 的 CollaborationMcpScope.personal.drafts 授权模板和本机预览，pendingCount 单独授权 personal.pending。向私人待核对列表发送[手机记忆草稿](memory-sync-cli.md)需单独的 syncWriteKey。授权后助手仍不能读取私人档案、替本人批准、发布或签收。外部 MCP 权限由远程同意页单独决定。
 - Web 与 CLI 调用同一[档案服务](../services/api/src/botrank/personal.ts)。授权撤销在事务内移除匹配索引、清空原意向内容、停止未签协商。跨设备同时修改时使用版本检查，PostgreSQL 对同账号的操作再加事务锁。
 
 ## 更新与恢复
