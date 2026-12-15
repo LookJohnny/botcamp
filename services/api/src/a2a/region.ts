@@ -472,11 +472,18 @@ export class RegionService {
   private view(r: ViewRoom, incremental = false): RegionProject {
     const advance = !incremental && !this.store.isBackupInProgress();
     const work = r.state === "closed" || !r.has_work ? null : this.work.view(context(r), advance);
+    // A legacy read can expire a grant and enqueue a stop in this transaction.
+    // In that case the project now points at a different outbound event.
+    const latest = advance && work?.phase === "stopped"
+      ? prepareHotRead(this.db, `SELECT p.last_event, o.state AS receipt
+          FROM region_projects p LEFT JOIN region_outbox o ON o.id=p.last_event
+          WHERE p.id=? AND p.owner=?`).get(r.id, r.owner)
+      : r;
+    if (!latest) deny();
     const {messages, before} = this.page(r.id, incremental ? 50 : 200);
     return {
       id:r.id, title:r.title, isHost:!!r.host, peerId:r.peer, state:r.state, work,
-      // Advancing work can cancel a previously pending grant in this transaction.
-      delivery:!r.last_event ? "delivered" : advance && work ? this.relay.status(r.last_event) : deliveryStatus(r.receipt),
+      delivery:latest.last_event ? deliveryStatus(latest.receipt) : "delivered",
       messages, ...(incremental ? {before} : {}),
       proposals:!r.has_proposals ? [] : this.db.prepare("SELECT id,body FROM region_suggestions WHERE project=? ORDER BY rowid").all(r.id)
         .map(s => ({id:String(s.id),text:String(s.body)})),
