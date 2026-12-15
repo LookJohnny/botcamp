@@ -486,11 +486,13 @@ export class RegionService {
     // Give generic PG plans the actual bound on the two snapshot paths.
     // Arbitrary page sizes remain parameters to avoid unbounded plan shapes.
     const snapshotLimit = !anchor && (limit === 50 || limit === 200) ? limit+1 : undefined;
-    const rows = prepareHotRead(this.db,`SELECT m.id,m.outbound,m.body,m.sent,o.state
+    // Lookup by unique receipt id. A join can scan the entire historical
+    // outbox on each page when PostgreSQL chooses a hash join.
+    const rows = prepareHotRead(this.db,`SELECT m.id,m.outbound,m.body,m.sent,
+        (SELECT state FROM region_outbox o WHERE o.id=m.outbound) AS state
       FROM (SELECT id,outbound,body,sent,rowid AS position FROM region_messages
         WHERE project=? ${anchor ? "AND (sent,rowid)<(?,?)" : ""}
         ORDER BY sent DESC,rowid DESC LIMIT ${snapshotLimit ?? "?"}) m
-      LEFT JOIN region_outbox o ON o.id=m.outbound
       ORDER BY m.sent DESC,m.position DESC`)
       .all(id,...(anchor ? [String(anchor.sent),Number(anchor.position)] : []),...(snapshotLimit ? [] : [limit+1]));
     const more = rows.length > limit;
