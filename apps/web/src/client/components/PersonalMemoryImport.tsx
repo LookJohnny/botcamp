@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, CheckCircle2, Copy, FileUp, LockKeyhole } from "lucide-react";
 import {
-  importMemory, memoryImportMaxBytes, parsePersonalSummary, personalKinds, personalPrompt, projectCautions, reviewMemory,
+  importMemory, inspectMemorySync, isMemorySyncText, memoryImportMaxBytes, parsePersonalSummary, personalKinds, personalPrompt, projectCautions, reviewMemory,
   type PersonalEntry, type PersonalKind,
 } from "@botcamp/contracts";
 
@@ -57,8 +57,8 @@ function candidate(item: PersonalEntry, original?: string, capture?: Capture): R
   };
 }
 
-function fromFile(text: string, direct: boolean): Batch {
-  const result = importMemory(text, direct ? "本人填写" : "本地文件");
+function fromFile(text: string, direct: boolean, recent: boolean): Batch {
+  const result = importMemory(text, direct ? "本人填写" : "本地文件", { recent });
   if (!result.items.length) throw new Error(result.warnings[0] || "没有可整理的本人陈述。请检查对话格式或直接使用原话。");
   const warnings = [...result.warnings];
   if (result.skipped) warnings.push("已跳过 " + result.skipped + " 条。");
@@ -176,14 +176,27 @@ function Review({ batch, back, save, busy, top }: {
   </form>;
 }
 
-export default function PersonalMemoryImport({ sharedText, busy, save, top, onStage, clearError }: {
+export async function readPersonalFile(selected: File): Promise<string> {
+  if (!/\.(txt|json)$/iu.test(selected.name) || selected.size > memoryImportMaxBytes) {
+    throw new Error("请选择不超过 8 MB 的 TXT 或 JSON 文件。");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(await selected.arrayBuffer());
+  } catch {
+    throw new Error("文件读取失败。请使用 UTF-8 编码的 TXT 或 JSON 文件。");
+  }
+}
+
+export default function PersonalMemoryImport({ sharedText, busy, save, top, onStage, clearError, initialDirect, openSync }: {
   sharedText: string | undefined; busy: boolean; save: (items: PersonalEntry[]) => void;
+  initialDirect: boolean; openSync: (raw: string) => void;
   top: () => void; onStage: (stage: ImportStage) => void; clearError: () => void;
 }) {
   const [source, setSource] = useState(sharedText ? "手机分享" : "ChatGPT");
   const [text, setText] = useState(sharedText ?? "");
-  const [direct, setDirect] = useState(false);
+  const [direct, setDirect] = useState(initialDirect);
   const [compare, setCompare] = useState(false);
+  const [recent, setRecent] = useState(false);
   const [reference, setReference] = useState("");
   const [batch, setBatch] = useState<Batch>();
   const [reading, setReading] = useState(false);
@@ -210,21 +223,25 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
   function parse(value: string, mode: "file" | "direct" | "summary") {
     setNotice(""); setError(""); clearError();
     try {
-      setBatch(mode === "summary" ? fromSummary(value, source, compare ? reference : "") : fromFile(value, mode === "direct"));
+      // Do not interpret sync envelopes (including malformed ones) as
+      // personal statements. Validate before unmounting this editor so
+      // rejected pastes and files retain the original text and undo stack.
+      if (isMemorySyncText(value)) {
+        inspectMemorySync(value);
+        openSync(value); return;
+      }
+      setBatch(mode === "summary" ? fromSummary(value, source, compare ? reference : "") : fromFile(value, mode === "direct", mode === "file" && recent));
     } catch (err) { setError(err instanceof Error ? err.message : "请检查资料格式。"); }
     top();
   }
   async function readFile(selected: File) {
-    if (!/\.(txt|json)$/iu.test(selected.name) || selected.size > memoryImportMaxBytes) {
-      setError("请选择不超过 8 MB 的 TXT 或 JSON 文件。"); return;
-    }
     const seq = ++request.current;
     setReading(true); setError("");
     try {
-      const bytes = await selected.arrayBuffer();
-      if (seq === request.current) parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes), "file");
-    } catch {
-      if (seq === request.current) setError("文件读取失败。请使用 UTF-8 编码的 TXT 或 JSON 文件。");
+      const raw = await readPersonalFile(selected);
+      if (seq === request.current) parse(raw, "file");
+    } catch (err) {
+      if (seq === request.current) setError(err instanceof Error ? err.message : "文件读取失败。");
     } finally {
       if (seq === request.current) setReading(false);
     }
@@ -256,7 +273,7 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
       </details>
     </>}
     <label>{direct ? "本人原话" : "AI 摘要"}
-      <textarea aria-label={direct ? "本人原话" : "AI 摘要"} rows={4} autoComplete="off" spellCheck={false} value={text}
+      <textarea aria-label={direct ? "本人原话" : "AI 摘要"} rows={4} autoComplete="off" spellCheck={false} value={text} readOnly={reading}
         placeholder="杭州周六上午，想找 3.5 级网球单打搭子。" onChange={e => setText(e.target.value)} />
     </label>
     {!direct && <div>
@@ -272,7 +289,7 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
         onClick={() => parse(text, direct ? "direct" : "summary")}>
         在本机整理 <ArrowRight />
       </button>
-      {(text || reference) && <button className="v55-link" type="button" onClick={() => {
+      {(text || reference) && <button className="v55-link" type="button" disabled={reading} onClick={() => {
         setText(""); setReference(""); setError(""); setCompare(false);
       }}>清空原文</button>}
     </div>
@@ -287,5 +304,9 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
       </button>
       <small>也可导入本机对话或 BotCamp 档案，支持 TXT 和 JSON，最大 8 MB。</small>
     </div>
+    <label className="v55-check">
+      <input type="checkbox" data-testid="memory-recent" checked={recent} disabled={reading} onChange={e => setRecent(e.target.checked)} />
+      只整理对话文件中最近 12 小时的本人发言（跳过时间不明的内容）
+    </label>
   </article>;
 }

@@ -427,6 +427,93 @@ describe("V55 — mounted client state", () => {
     }));
     return { view, requests, match };
   }
+  const syncItem: contracts.SyncItem = {
+    kind: "need", op: "add", basis: "explicit", text: "周六找人一起打网球。🎾", quote: "周六找人一起打网球。🎾",
+  };
+  const syncPacket: contracts.SyncPacket = {
+    format: "botcamp.sync", source: "doubao", coverage: "current", version: 1, items: [syncItem],
+  };
+  it.each(["AI 摘要", "本人原话", "sync-paste"])("keeps the %s editor and undo history after rejected sync text or file", async label => {
+    const inbox = vi.spyOn(platformApi, "memorySync").mockResolvedValue({ pending: [], sources: [] });
+    const { view, requests } = await personal([]);
+    const syncing = label === "sync-paste";
+    if (syncing) await view.click("open-memory-sync");
+    if (label === "本人原话") await view.click("直接用原话");
+    const field = view.find("textarea", label);
+    const valid = JSON.stringify(syncPacket).padEnd(4000);
+    const oversize = valid + " ";
+    const inspect = syncing ? "sync-preview" : "在本机整理";
+    expect(field.attributes).not.toHaveProperty("maxlength");
+    field.value = oversize;
+    await view.emit("input", field);
+    await view.click(inspect);
+    expect(view.find("textarea", label)).toBe(field);
+    expect(field.value).toBe(oversize);
+    const file = view.find("input", syncing ? "sync-file" : "选择对话文件");
+    for (const contents of [oversize, '{"format":"botcamp.sync"', new Uint8Array([0xff, 0xff])]) {
+      await view.emit("change", Object.assign(file, { files: [new File([contents], "reply.json")] }));
+      expect(view.find("textarea", label)).toBe(field);
+      expect(field.value).toBe(oversize);
+    }
+    expect(inbox).toHaveBeenCalledTimes(syncing ? 1 : 0);
+    field.value = valid;
+    await view.emit("input", field);
+    await view.click(inspect);
+    expect(view.find("button", "sync-submit").attributes).toHaveProperty("disabled");
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+  });
+  it("routes a shared packet to local review and only submits explicitly selected drafts in the current circle", async () => {
+    const inbox = vi.spyOn(platformApi, "memorySync").mockResolvedValue({ pending: [], sources: [] });
+    const shared = JSON.stringify({ ...syncPacket, items: [syncItem,
+      { ...syncItem, text: "未勾选的资料", quote: "未勾选的资料" }] });
+    const { view, requests } = await personal([], shared, "tennis");
+    const row = view.find("fieldset", "sync-preview-item");
+    const checkbox = row.find("input");
+    await view.emit("click", Object.assign(checkbox, { checked: true }));
+    const original = row.find("textarea", "sync-original");
+    original.value = "独立对照内容";
+    await view.emit("input", original);
+    expect(checkbox).toHaveProperty("checked", false);
+    expect(checkbox.attributes).toHaveProperty("disabled");
+    original.value = syncItem.quote;
+    await view.emit("input", original);
+    expect(checkbox.attributes).not.toHaveProperty("disabled");
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ kind: "list", circleId: "tennis" });
+    await view.emit("click", Object.assign(checkbox, { checked: true }));
+    await view.click("sync-submit");
+    expect(inbox).toHaveBeenLastCalledWith({
+      kind: "submit", confirmed: true, circleId: "tennis", packet: { ...syncPacket, coverage: "partial" },
+    });
+    expect(requests).toHaveBeenCalledExactlyOnceWith({ kind: "list", circleId: "tennis" });
+  });
+  it("requires an explicit versioned selection and a second confirmation before retirement", async () => {
+    const item: contracts.SyncItem = { ...syncItem, op: "retire", text: "取消网球计划。", quote: "取消网球计划。", previous: privateItem.text };
+    const draft: contracts.SyncDraft = { id: "draft", item, source: "doubao", coverage: "partial", channel: "manual",
+      receivedAt: Date.now(), expiresAt: Date.now() + 86400_000 };
+    const inbox = vi.spyOn(platformApi, "memorySync").mockResolvedValue({ pending: [draft], sources: [] });
+    const { view, requests } = await personal([privateItem]);
+    await view.click("open-memory-sync");
+    expect(view.find("button", "sync-accept").attributes).toHaveProperty("disabled");
+    const choose = () => view.emit("change", Object.assign(view.find("select", "sync-target"), { value: privateItem.id }));
+    await choose();
+    await view.click("sync-accept");
+    await view.click("取消");
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ kind: "list" });
+    requests.mockResolvedValueOnce({ items: [{ ...privateItem, version: 5 }], revision: "rev-5" });
+    await view.click("sync-refresh");
+    expect(view.find("button", "sync-accept").attributes).toHaveProperty("disabled");
+    await choose();
+    await view.click("sync-accept");
+    expect(inbox).toHaveBeenCalledTimes(2);
+    inbox.mockResolvedValue({ pending: [], sources: [] });
+    requests.mockResolvedValueOnce({ items: [], revision: "rev-6" });
+    await view.click("确认撤回并删除");
+    expect(inbox).toHaveBeenLastCalledWith({
+      kind: "decide", id: draft.id, decision: "accept", target: { id: privateItem.id, version: 5 }, confirmed: true,
+    });
+    expect(requests.mock.calls.map(([action]) => action.kind)).toEqual(["list", "list", "list"]);
+  });
   it("leaves empty assistant replies unsaved and explains how to provide the missing text", async () => {
     const { view, requests } = await personal([], JSON.stringify({ items: [] }));
     await view.click("在本机整理");
