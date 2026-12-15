@@ -90,6 +90,23 @@ function roleIs(m: Dict, role: RegExp) {
 
 const assistant = /^(?:assistant|bot|ai|ai助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|机器人|model|模型)$/iu;
 const replaceLast = /^(?:请)?(?:(?:上一条|上条|刚才那条)(?:消息|需求)?(?:作废|撤销|取消|不算)|(?:作废|忽略|撤销|取消)上一条(?:消息|需求)?|(?:please )?(?:ignore|discard|cancel|replace) (?:my |the )?(?:previous|last) (?:message|request)\b)/iu;
+// A refusal about this message must not remove another request. Only
+// an explicit reference within the same clause can withdraw its predecessor.
+const previousTurn = /(?:上一条|上条|前一条|刚才那条)(?:消息|发言|需求|内容)?|\b(?:last|previous)\s+(?:message|request|turn)\b/iu;
+function excludesPrevious(text: string) {
+  if (containsOtherSpeaker(text) || /[?？]/u.test(text)) return false;
+  return text.split(/[。.!;\n]/u).some(sentence => {
+    const clauses=sentence.split(",");
+    return clauses.some((clause,i) => {
+      if (!confidential.test(clause)) return false;
+      if (previousTurn.test(clause)) return true;
+      // Topic separated by a comma, as in “上一条，请不要保存”.
+      const topic=clauses[i-1]?.trim();
+      return !!topic && previousTurn.exec(topic)?.[0] === topic;
+    });
+  });
+}
+
 const planChanged = /^(?:(?:我的?)?(?:原?计划|安排|行程)(?:改了|变了|有变|已变更|调整了)|之前的计划作废|取消原计划|(?:my )?plans?(?: have| has)? changed\b|change of plans\b|i (?:have )?changed my plans?\b)/iu;
 const cancellation = /(?:取消|放弃|不再去|不去)([\p{Script=Han}]{2,12})|\b(?:cancel(?:led)?|drop(?:ped)?|no longer going to) (?:the )?([a-z]{3,})\b/iu;
 /** Only retire an explicit leading itinerary followed by a replacement.
@@ -239,6 +256,11 @@ export function importMemory(text: string, source: string, options: number | { n
   }
 
   const keyOf = (value: string) => value.normalize("NFKC").replace(/\s+/gu, " ").toLowerCase();
+  function removePrevious(previous: MemoryCandidate) {
+    result.items.pop();
+    seen.delete(keyOf(previous.item.text));
+    result.redactions -= previous.redactions;
+  }
   function truncate() {
     result.truncated = true;
     return skip("仅预览前 300 条候选，请分批导入其余内容。");
@@ -251,11 +273,18 @@ export function importMemory(text: string, source: string, options: number | { n
     const body = raw.trim();
     if (!body) return skip();
     if (isMemorySyncText(body)) return skip(redirectSync);
-    if (recent && confidential.test(body.normalize("NFKC"))) {
-      return skip("已跳过含有保密或禁止保存要求的整条消息。");
-    }
     if (recent && (observedAt === undefined || observedAt > now || observedAt < now - halfDayMs)) {
       return skip("最近 12 小时只保留时间明确且在范围内的本人消息。");
+    }
+    if (origin === "chat") {
+      const folded = body.normalize("NFKC");
+      if (confidential.test(folded)) {
+        if (previous && previous === result.items.at(-1) && excludesPrevious(folded)) {
+          removePrevious(previous);
+          skip("已按本人明确要求跳过同一对话中的上一条消息。");
+        }
+        return skip("已跳过含有保密或禁止保存要求的整条消息。");
+      }
     }
     if (!previous && result.items.length >= previewLimit) return truncate();
     if (body.length > 800) return skip("已跳过超过 800 字符的内容，请保留完整条件后单独整理。");
@@ -268,9 +297,7 @@ export function importMemory(text: string, source: string, options: number | { n
     if (previous && previous === result.items.at(-1)) {
       const link = continuation(previous.item.text, safe.text);
       if (link) {
-        result.items.pop();
-        seen.delete(keyOf(previous.item.text));
-        result.redactions -= previous.redactions;
+        removePrevious(previous);
         if (link === "replace") {
           skip("已跳过同一对话中被明确撤销的上一条，请核对新的要求。");
         } else {

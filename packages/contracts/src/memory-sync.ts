@@ -188,6 +188,14 @@ export function inspectMemorySync(raw:unknown): { packet:SyncPacket; clock?:Sync
     return row;
   });
   if (JSON.stringify({...data,items:checked}).length > memorySyncPacketLimit) throw new Error("每次最多 4000 字符，请分批提交。");
+  // The same old statement cannot be both an independent new draft and
+  // the target of a change. Reject the whole selection rather than reorder
+  // checkbox indices, guess timestamps or resurrect a retired request.
+  const replaced = new Set(items.flatMap(item => item.previous ? [normalized(item.previous)] : []));
+  if (items.some(item => item.op === "add" &&
+      (replaced.has(normalized(item.quote)) || replaced.has(normalized(item.text))))) {
+    throw new Error("同一条旧内容同时被标为新增和变更。请移除对应的新增项，只保留更正或撤回。");
+  }
   const excluded = rows.length - items.length;
   const packet: SyncPacket = {format,version,source,items,coverage:incompleteChange ? "partial" : excluded && !items.length ? "none" : coverage};
   // Source times are for a local preview. They cannot set receipt time, TTL or authorization.

@@ -1,6 +1,6 @@
 // Permit an intervening object ("不要把这条消息发给…"), but do not
 // connect unrelated clauses ("不打双打。请分享约球信息。").
-export const confidential = /保密|机密|(?:禁止|勿|(?<!特|分|区|类|个|差|级|鉴)别|拒绝|不(?:能|可|许|要|得|准|允许|授权|同意))[^，。！？,;；!?\n]{0,24}(?:外传|披露|透露|公开|分享|保存|同步|上传|上报|转发|发送|发给|记录到|存储)|\b(?:confidential|(?:do\s+not|don['’]t|never|no)\s+(?:disclose|share|save|sync(?:hroni[sz]e)?|upload|send|store|forward|publish|record)\b)/iu;
+export const confidential = /保密|机密|(?:禁止|勿|(?<!特|分|区|类|个|差|级|鉴)别|拒绝|不(?:能|可|许|要|得|准|允许|授权|同意|希望|愿意))[^，。！？,;；!?\n]{0,24}(?:外传|披露|透露|公开|分享|保存|同步|上传|上报|转发|发送|发给|记录|记住|存储)|\b(?:confidential|keep\s+(?:this|it|that|(?:my|the)\s+(?:(?:last|previous)\s+)?(?:message|request|turn))\s+private\b|(?:do\s+not|don['’]t|never|no)\s+(?:disclose|share|save|sync(?:hroni[sz]e)?|upload|send|store|forward|publish|record)\b)/iu;
 export const memorySyncPacketLimit = 4000;
 export const invalidSync = "请粘贴完整的 BotCamp 记忆整理 JSON，不要添加其他字段。";
 export const redirectSync = "请在记忆整理入口核对这条回复。";
