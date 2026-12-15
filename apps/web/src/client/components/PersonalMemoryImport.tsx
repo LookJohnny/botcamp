@@ -76,12 +76,14 @@ function fromFile(text: string, direct: boolean, recent: boolean, fileSource: st
   const rows = result.items.map(({ item, origin, locator, observedAt, redactions },i) => {
     const check=compared?.checks[i];
     const draft=check?.summaryIndex===undefined ? undefined : drafts[check.summaryIndex];
+    // The owner supplied this paragraph for comparison only. Its position
+    // belongs to the local editor, not to the assistant's summary.
+    if (draft && origin==="original") {
+      return candidate(draft,item.text,{origin:"summary",reviewed:true,...(redactions?{redactions}:{})});
+    }
     const capture:Capture = {
       origin, locator, redactions, reviewed: true, ...(observedAt !== undefined ? { observedAt } : {}),
     };
-    if (draft && origin==="original") {
-      return candidate(draft,item.text,{...capture,origin:"summary"});
-    }
     const row=candidate(direct && origin === "original" ? { ...item, basis: "explicit" } : item, item.text, capture);
     if (check?.status==="missing") row.missing=true;
     if (check?.status==="changed") row.changed=true;
