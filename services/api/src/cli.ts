@@ -908,7 +908,8 @@ function runServerCli() {
     host === "127.0.0.1" || host === "localhost" || host === "::1";
   const isExplicitLocalWorkstation =
     process.env["BOTCAMP_LOCAL_WORKSTATION"] === "1";
-  const bootstrapToken =
+  const bootstrapDisabled = process.env["BOTCAMP_DISABLE_RUNNER"] === "1";
+  const bootstrapToken = bootstrapDisabled ? "" :
     explicitDevCred.length > 0
       ? explicitDevCred
       : isLocalLoopback && (!disableDemoSeed || isExplicitLocalWorkstation)
@@ -918,7 +919,7 @@ function runServerCli() {
     (process.env["BOTCAMP_DEVICE_ID"] ?? DEFAULT_LOCAL_DEV_DEVICE_ID).trim() ||
     DEFAULT_LOCAL_DEV_DEVICE_ID;
   const shareBootstrapDeviceOnLocalWorkstation =
-    isLocalLoopback && (isExplicitLocalWorkstation || bootstrapToken.length >= 12);
+    !bootstrapDisabled && isLocalLoopback && (isExplicitLocalWorkstation || bootstrapToken.length >= 12);
 
   const regionConfig = relayConfigFromEnv();
   if (!postgres && regionConfig && platformDbPath !== ":memory:") holdRegionalWriter(platformDbPath);
