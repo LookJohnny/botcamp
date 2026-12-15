@@ -23,11 +23,11 @@ interface Room {
 }
 interface ViewRoom extends Room { receipt: string | null; has_work: number; has_proposals: number }
 const roomFields = "p.id,p.owner,p.local,p.peer,p.title,p.host,p.state,p.last_event";
-const viewRooms = `SELECT ${roomFields},
-    (SELECT state FROM region_outbox WHERE id=p.last_event) AS receipt,
+const roomsWithReceipts = "FROM region_projects p LEFT JOIN region_outbox o ON o.id=p.last_event";
+const viewRooms = `SELECT ${roomFields},o.state AS receipt,
     EXISTS(SELECT 1 FROM region_work_rounds WHERE project_id=p.id) AS has_work,
     EXISTS(SELECT 1 FROM region_suggestions WHERE project=p.id) AS has_proposals
-  FROM region_projects p`;
+  ${roomsWithReceipts}`;
 const object = (v: unknown): v is Input => !!v && typeof v === "object" && !Array.isArray(v);
 function invalid(): never {
   throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请核对跨区操作、目标、正文或请求编号。");
@@ -513,7 +513,7 @@ export class RegionService {
     // In that case the project now points at a different outbound event.
     const latest = advance && work?.phase === "stopped"
       ? prepareHotRead(this.db, `SELECT p.last_event, o.state AS receipt
-          FROM region_projects p LEFT JOIN region_outbox o ON o.id=p.last_event
+          ${roomsWithReceipts}
           WHERE p.id=? AND p.owner=?`).get(r.id, r.owner)
       : r;
     if (!latest) deny();
