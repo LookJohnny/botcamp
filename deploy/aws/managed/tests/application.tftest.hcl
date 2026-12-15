@@ -174,8 +174,8 @@ run "cn_gateway" {
       one([for c in aws_lb_listener_rule.peer["api"].condition : one(c.source_ip).values if length(c.source_ip) > 0]) == toset(["203.0.113.10/32", "203.0.113.20/32"]) &&
       one([for c in aws_lb_listener_rule.peer["api"].condition : one(c.http_request_method).values if length(c.http_request_method) > 0]) == toset(["POST"]) &&
       one([for c in aws_lb_listener_rule.peer["api"].condition : one(c.path_pattern).values if length(c.path_pattern) > 0]) == toset(["/v1/regions/exchange"]) &&
-      alltrue([for route in ["/v1/platform/botrank", "/v1/platform/botrank/assistant", "/v1/platform/circle-hub", "/v1/platform/events", "/v1/regions/info", "/v1/platform/auth/*", "/v1/mcp/reverse"] : contains(local.client_paths, route)]) &&
-      alltrue([for route in ["/metrics", "/*", "/v1/*", "/v1/platform/*", "/v1/platform/admin/*", "/v1/regions/*", "/v1/regions/exchange"] : !contains(local.client_paths, route)]) &&
+      alltrue([for route in ["/v1/platform/botrank", "/v1/platform/botrank/assistant", "/v1/platform/circle-hub", "/v1/platform/events", "/v1/regions/info", "/v1/platform/auth/*", "/v1/mcp/reverse", "/v1/platform/memory-sync", "/v1/memory-sync/inbox"] : contains(local.client_paths, route)]) &&
+      alltrue([for route in ["/metrics", "/*", "/v1/*", "/v1/platform/*", "/v1/platform/admin/*", "/v1/regions/*", "/v1/regions/exchange", "/v1/platform/memory-sync/*", "/v1/memory-sync/*"] : !contains(local.client_paths, route)]) &&
       toset(flatten([for rule in aws_lb_listener_rule.client : [for c in rule.condition : tolist(one(c.path_pattern).values) if length(c.path_pattern) > 0]])) == toset(local.client_paths)
     )
     error_message = "Never expose metrics, admin or exchange via the approved client paths."
