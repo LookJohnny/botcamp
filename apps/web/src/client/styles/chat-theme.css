@@ -94,6 +94,34 @@
   border-bottom-left-radius: var(--ui-control-radius);
 }
 .bc-im-stage .bc-msg-row.highlighted .bc-bubble { border-color: var(--ui-accent); }
+.bc-im-stage .bc-system-pill.highlighted,
+.bc-im-stage .bc-msg-row-pulse-receipt.highlighted {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+.bc-message-pages {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--ui-canvas);
+  border-bottom: 1px solid var(--ui-line);
+}
+.bc-message-pages button {
+  min-height: var(--ui-control-height);
+  padding: 4px 10px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-control-radius);
+  background: var(--ui-surface);
+  color: var(--ui-accent);
+  font-size: var(--ui-font-body);
+}
+.bc-message-pages button:is(:hover, :focus-visible) {
+  border-color: var(--ui-accent);
+  background: var(--ui-wash);
+}
 /* In narrow threads, keep message tools inside the feed's edges. */
 @container conversation (max-width: 1020px) {
   .bc-msg-row:first-child { margin-top: 16px; }
