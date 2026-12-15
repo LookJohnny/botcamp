@@ -24,3 +24,7 @@ export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T
     return fallback;
   }
 }
+
+export function normalizePlaybookRuleTextForDedup(raw: string): string {
+  return raw.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}

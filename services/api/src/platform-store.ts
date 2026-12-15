@@ -1,3 +1,6 @@
+import { PlatformSearchIndex, tokenizeForIndexedFts } from "./platform/search-index.js";
+import { ScheduleService } from "./platform/schedules.js";
+import { initPlatformSchema } from "./platform/schema.js";
 import { CommercialMemory } from "./platform/commercial-memory.js";
 import { CommercialRules } from "./platform/commercial-rules.js";
 import {
@@ -6,7 +9,7 @@ import {
 } from "./platform/commercial-terms.js";
 import { createA2AHost, type A2ARuntimeHooks } from "./a2a/platform-host.js";
 import type { PostRow } from "./platform/social-post.js";
-import { codePointLength, safeJsonParse, sliceByCodePoints } from "./platform/values.js";
+import { codePointLength, normalizePlaybookRuleTextForDedup, safeJsonParse, sliceByCodePoints } from "./platform/values.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
 import { commercialEvent, inquiryRecommendation } from "./botrank/market-commerce.js";
@@ -36,7 +39,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
-import { extractFts5Tokens, tokenizeForFts5 } from "@botcamp/content";
+import { extractFts5Tokens } from "@botcamp/content";
 import {
   API_ERROR_CODES,
   BotCampApiError,
@@ -95,7 +98,7 @@ import {
   decodeStrictBase64Payload,
   sanitizeUploadFilename,
 } from "./cloud-sync-service.js";
-import { A2AKernelService, initA2ASchema } from "./a2a/index.js";
+import { A2AKernelService } from "./a2a/index.js";
 import { V55Execution } from "./a2a/v55-execution.js";
 import {
   CIRCLE_STEWARD_PRESETS,
@@ -339,7 +342,6 @@ import {
   buildBuiltinDeliverableForPrompt,
   buildDefaultSlotsForTaskTemplate,
   buildSimpleUnifiedDiff,
-  ensureGoldenPathsSchema,
   ensureSeedStarterReusableTemplates,
   extractOfferTokenFromInput,
   extractPromotionMemorySeeds,
@@ -2245,15 +2247,6 @@ export interface PlatformStoreOptions {
   ) => void;
 }
 
-interface MessageFtsInput {
-  readonly messageId: string;
-  readonly threadId: string;
-  readonly body: string;
-  readonly attachmentsJson: string;
-  readonly retractedAt?: string | null;
-  readonly streamingState?: PlatformStreamingState;
-}
-
 interface ActorRow {
   readonly actor_id: string;
   readonly handle: string;
@@ -2500,6 +2493,42 @@ interface PlatformUploadRow extends PlatformUploadMetadataRow {
 
 const UPLOAD_METADATA_COLUMNS =
   "upload_id, uploader_actor_id, thread_id, filename, mime_type, byte_length, sha256, is_image, text_excerpt, storage_mode, blob_relpath, created_at";
+
+interface InquiryInput {
+  readonly applicantActorId: string;
+  readonly initialMessage?: string;
+  readonly clientMessageId?: string;
+}
+
+interface InquiryResult {
+  readonly session: ScreeningSessionView | null;
+  readonly hostSession?: ScreeningSessionView | null;
+  readonly thread: PlatformThreadSummary;
+  readonly created: boolean;
+  readonly welcomeMessage: PlatformMessageView | null;
+  readonly initialMessageRecord: PlatformMessageView | null;
+  readonly initialMessageDeduplicated: boolean;
+  readonly memberActorIds: readonly string[];
+}
+
+interface InquiryParticipants {
+  readonly host: ActorRow;
+  readonly applicant: ActorRow;
+  readonly body: string;
+  readonly clientMessageId: string | undefined;
+}
+
+interface ScreeningSetup {
+  readonly assistantBot: ActorRow;
+  readonly sessionTitle: string;
+  readonly criteriaSummary: string;
+  readonly rejectRules: string;
+  readonly questionsToAsk: string;
+  readonly welcomeBody: string;
+  readonly source:
+    | { kind: "post"; postId: string }
+    | { kind: "profile"; superseded: ScreeningSessionRow | undefined };
+}
 
 interface ScreeningSessionRow {
   readonly session_id: string;
@@ -2844,9 +2873,7 @@ const MAX_POST_TAGS = 16;
 
 export { codePointLength, sliceByCodePoints };
 
-export function normalizePlaybookRuleTextForDedup(raw: string): string {
-  return raw.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
-}
+export { normalizePlaybookRuleTextForDedup };
 
 export function validateAndNormalizeSlashCommands(
   raw: unknown,
@@ -3287,603 +3314,8 @@ const MAX_SESSION_LAST_TOUCH_CACHE = 30_000;
 const SOCIAL_POST_BURST_WINDOW_MS = 30 * 1000; // 30 seconds
 const SOCIAL_POST_BURST_MAX = 20;
 const SOCIAL_POST_RATE_LIMIT_MAX_ACTORS = 5_000;
-interface ZonedDateTimeParts {
-  readonly year: number;
-  readonly month: number;
-  readonly day: number;
-  readonly hour: number;
-  readonly minute: number;
-  readonly second: number;
-  readonly weekday: number;
-}
 
-const WEEKDAY_SHORT_TO_INDEX: Readonly<Record<string, number>> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6,
-};
-
-export function isValidIanaTimeZone(timeZone: string): boolean {
-  const trimmed = timeZone.trim();
-  if (trimmed.length === 0 || trimmed.length > 80) {
-    return false;
-  }
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).format(new Date(0));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function getZonedDateTimeParts(
-  utcMs: number,
-  timeZone: string,
-): ZonedDateTimeParts {
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-  let year = 1970;
-  let month = 1;
-  let day = 1;
-  let hour = 0;
-  let minute = 0;
-  let second = 0;
-  let weekday = 0;
-  for (const part of fmt.formatToParts(new Date(utcMs))) {
-    if (part.type === "year") {
-      year = Number.parseInt(part.value, 10);
-    } else if (part.type === "month") {
-      month = Number.parseInt(part.value, 10);
-    } else if (part.type === "day") {
-      day = Number.parseInt(part.value, 10);
-    } else if (part.type === "hour") {
-      const h = Number.parseInt(part.value, 10);
-      hour = h === 24 ? 0 : h;
-    } else if (part.type === "minute") {
-      minute = Number.parseInt(part.value, 10);
-    } else if (part.type === "second") {
-      second = Number.parseInt(part.value, 10);
-    } else if (part.type === "weekday") {
-      weekday = WEEKDAY_SHORT_TO_INDEX[part.value] ?? 0;
-    }
-  }
-  return { year, month, day, hour, minute, second, weekday };
-}
-
-function zonedWallClockToUtcMs(params: {
-  readonly year: number;
-  readonly month: number;
-  readonly day: number;
-  readonly hour: number;
-  readonly minute: number;
-  readonly timeZone: string;
-}): number {
-  const targetAsUtc = Date.UTC(
-    params.year,
-    params.month - 1,
-    params.day,
-    params.hour,
-    params.minute,
-    0,
-    0,
-  );
-  let guess = targetAsUtc;
-  for (let iter = 0; iter < 3; iter += 1) {
-    const zoned = getZonedDateTimeParts(guess, params.timeZone);
-    const zonedAsUtc = Date.UTC(
-      zoned.year,
-      zoned.month - 1,
-      zoned.day,
-      zoned.hour,
-      zoned.minute,
-      zoned.second,
-      0,
-    );
-    const diff = targetAsUtc - zonedAsUtc;
-    if (diff === 0) {
-      break;
-    }
-    guess += diff;
-  }
-  return guess;
-}
-
-function computeNextZonedWallClockIso(params: {
-  readonly nowMs: number;
-  readonly hour: number;
-  readonly minute: number;
-  readonly timeZone: string;
-  readonly targetDow: number | null;
-  readonly weekdaysOnly: boolean;
-}): string {
-  const nowParts = getZonedDateTimeParts(params.nowMs, params.timeZone);
-  for (let dayOffset = 0; dayOffset <= 14; dayOffset += 1) {
-    const cal = new Date(
-      Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + dayOffset),
-    );
-    const candidateMs = zonedWallClockToUtcMs({
-      year: cal.getUTCFullYear(),
-      month: cal.getUTCMonth() + 1,
-      day: cal.getUTCDate(),
-      hour: params.hour,
-      minute: params.minute,
-      timeZone: params.timeZone,
-    });
-    if (candidateMs <= params.nowMs) {
-      continue;
-    }
-    const candParts = getZonedDateTimeParts(candidateMs, params.timeZone);
-    if (params.weekdaysOnly && (candParts.weekday === 0 || candParts.weekday === 6)) {
-      continue;
-    }
-    if (params.targetDow !== null && candParts.weekday !== params.targetDow) {
-      continue;
-    }
-    return new Date(candidateMs).toISOString();
-  }
-  return new Date(params.nowMs + 24 * 3600_000).toISOString();
-}
-
-interface ParsedCronSchedule {
-  readonly minutes: readonly number[];
-  readonly hours: readonly number[];
-  readonly doms: readonly number[];
-  readonly months: readonly number[];
-  readonly dows: readonly number[];
-  readonly domWildcard: boolean;
-  readonly dowWildcard: boolean;
-}
-
-function parseCronFieldValues(
-  rawField: string,
-  fieldLabel: string,
-  min: number,
-  max: number,
-  mapSevenToZero = false,
-): { readonly values: readonly number[]; readonly isWildcard: boolean } {
-  const field = rawField.trim();
-  if (field.length === 0) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid cron_expr: empty ${fieldLabel} field.`,
-    );
-  }
-  const valueSet = new Set<number>();
-  const segments = field.split(",");
-  const isWildcard = segments.some(
-    (seg) => (seg.split("/")[0] ?? "") === "*",
-  );
-  for (const seg of segments) {
-    if (seg.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid cron_expr: empty segment in ${fieldLabel} field "${field}".`,
-      );
-    }
-    const slashParts = seg.split("/");
-    if (slashParts.length > 2) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid cron_expr: malformed step "${seg}" in ${fieldLabel} field.`,
-      );
-    }
-    const basePart = slashParts[0] ?? "";
-    let step = 1;
-    if (slashParts.length === 2) {
-      const rawStep = slashParts[1] ?? "";
-      if (!/^\d+$/.test(rawStep)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid cron_expr: step "${rawStep}" in ${fieldLabel} field must be a positive integer.`,
-        );
-      }
-      step = Number.parseInt(rawStep, 10);
-      if (!Number.isFinite(step) || step < 1) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid cron_expr: step "${rawStep}" in ${fieldLabel} field must be >= 1.`,
-        );
-      }
-    }
-
-    let rangeStart: number;
-    let rangeEnd: number;
-    if (basePart === "*") {
-      rangeStart = min;
-      rangeEnd = mapSevenToZero ? 6 : max;
-    } else if (basePart.includes("-")) {
-      const bounds = basePart.split("-");
-      if (
-        bounds.length !== 2 ||
-        !/^\d+$/.test(bounds[0] ?? "") ||
-        !/^\d+$/.test(bounds[1] ?? "")
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid cron_expr: malformed range "${basePart}" in ${fieldLabel} field.`,
-        );
-      }
-      rangeStart = Number.parseInt(bounds[0] ?? "", 10);
-      rangeEnd = Number.parseInt(bounds[1] ?? "", 10);
-      if (
-        rangeStart < min ||
-        rangeStart > max ||
-        rangeEnd < min ||
-        rangeEnd > max ||
-        rangeStart > rangeEnd
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid cron_expr: range "${basePart}" out of bounds [${String(min)}-${String(max)}] in ${fieldLabel} field.`,
-        );
-      }
-    } else {
-      if (slashParts.length === 2 || !/^\d+$/.test(basePart)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid cron_expr: invalid token "${seg}" in ${fieldLabel} field.`,
-        );
-      }
-      const exact = Number.parseInt(basePart, 10);
-      if (exact < min || exact > max) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid cron_expr: value "${basePart}" out of bounds [${String(min)}-${String(max)}] in ${fieldLabel} field.`,
-        );
-      }
-      rangeStart = exact;
-      rangeEnd = exact;
-    }
-
-    for (let v = rangeStart; v <= rangeEnd; v += step) {
-      valueSet.add(mapSevenToZero && v === 7 ? 0 : v);
-    }
-  }
-  const values = Array.from(valueSet).sort((a, b) => a - b);
-  if (values.length === 0) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid cron_expr: ${fieldLabel} field "${field}" matched no values.`,
-    );
-  }
-  return { values: Object.freeze(values), isWildcard };
-}
-
-function matchesCronCalendarDay(
-  parsed: Pick<ParsedCronSchedule, "domWildcard" | "dowWildcard">,
-  domSet: ReadonlySet<number>,
-  dowSet: ReadonlySet<number>,
-  day: number,
-  weekday: number,
-): boolean {
-  const domMatch = domSet.has(day);
-  const dowMatch = dowSet.has(weekday);
-  return parsed.domWildcard || parsed.dowWildcard
-    ? domMatch && dowMatch
-    : domMatch || dowMatch;
-}
-
-export function parseAndValidateCronExpr(rawCron: string): ParsedCronSchedule {
-  const cleaned = rawCron.trim();
-  if (cleaned.length === 0 || cleaned.length > 120) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      "Invalid cron_expr: must be a non-empty 5-field cron expression (max 120 characters).",
-    );
-  }
-  const fields = cleaned.split(/\s+/);
-  if (fields.length !== 5) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid cron_expr "${cleaned}": expected exactly 5 fields (minute hour day-of-month month day-of-week).`,
-    );
-  }
-  const minField = parseCronFieldValues(fields[0] ?? "", "minute", 0, 59);
-  const hourField = parseCronFieldValues(fields[1] ?? "", "hour", 0, 23);
-  const domField = parseCronFieldValues(fields[2] ?? "", "day-of-month", 1, 31);
-  const monthField = parseCronFieldValues(fields[3] ?? "", "month", 1, 12);
-  const dowField = parseCronFieldValues(
-    fields[4] ?? "",
-    "day-of-week",
-    0,
-    7,
-    true,
-  );
-
-  const parsedSchedule: ParsedCronSchedule = Object.freeze({
-    minutes: minField.values,
-    hours: hourField.values,
-    doms: domField.values,
-    months: monthField.values,
-    dows: dowField.values,
-    domWildcard: domField.isWildcard,
-    dowWildcard: dowField.isWildcard,
-  });
-
-  // Verify at least one executable calendar day exists using the exact same Vixie DOM/DOW
-  // date-matching predicate as `computeNextCronRunIso` (accepts `0 9 31 2 1` via union,
-  // rejects impossible schedules like `0 9 31 2 *`).
-  const maxDayByMonth: Readonly<Record<number, number>> = {
-    1: 31,
-    2: 29,
-    3: 31,
-    4: 30,
-    5: 31,
-    6: 30,
-    7: 31,
-    8: 31,
-    9: 30,
-    10: 31,
-    11: 30,
-    12: 31,
-  };
-  const domSet = new Set(domField.values);
-  const dowSet = new Set(dowField.values);
-  let hasPossibleCalendarDay = false;
-  outer: for (const m of monthField.values) {
-    const maxD = maxDayByMonth[m] ?? 31;
-    for (let d = 1; d <= maxD; d += 1) {
-      for (let wd = 0; wd <= 6; wd += 1) {
-        if (matchesCronCalendarDay(parsedSchedule, domSet, dowSet, d, wd)) {
-          hasPossibleCalendarDay = true;
-          break outer;
-        }
-      }
-    }
-  }
-  if (!hasPossibleCalendarDay) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid cron_expr "${cleaned}": no valid calendar day exists for the specified month and day-of-month.`,
-    );
-  }
-
-  return parsedSchedule;
-}
-
-function daysInCalendarMonth(year: number, month: number): number {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
-}
-
-function computeNextCronRunIso(
-  parsed: ParsedCronSchedule,
-  timeZone: string,
-  fromMs: number,
-): string {
-  const monthSet = new Set(parsed.months);
-  const domSet = new Set(parsed.doms);
-  const dowSet = new Set(parsed.dows);
-  const hourSet = new Set(parsed.hours);
-  const minuteSet = new Set(parsed.minutes);
-  const firstHour = parsed.hours[0] ?? 0;
-  const firstMinute = parsed.minutes[0] ?? 0;
-
-  // Start at the next whole minute strictly after `fromMs` in target timezone
-  const startMs = (Math.floor(fromMs / 60_000) + 1) * 60_000;
-  const startParts = getZonedDateTimeParts(startMs, timeZone);
-  let year = startParts.year;
-  let month = startParts.month;
-  let day = startParts.day;
-  let hour = startParts.hour;
-  let minute = startParts.minute;
-  const maxYear = year + 28;
-
-  const advanceDay = (): void => {
-    day += 1;
-    if (day > daysInCalendarMonth(year, month)) {
-      day = 1;
-      month += 1;
-      if (month > 12) {
-        month = 1;
-        year += 1;
-      }
-    }
-    hour = firstHour;
-    minute = firstMinute;
-  };
-
-  let guard = 0;
-  while (year <= maxYear && guard < 15_000) {
-    guard += 1;
-
-    if (!monthSet.has(month)) {
-      const nextMonth = parsed.months.find((m) => m > month);
-      if (nextMonth !== undefined) {
-        month = nextMonth;
-      } else {
-        year += 1;
-        month = parsed.months[0] ?? 1;
-      }
-      day = 1;
-      hour = firstHour;
-      minute = firstMinute;
-      continue;
-    }
-
-    const maxDay = daysInCalendarMonth(year, month);
-    if (day > maxDay) {
-      day = 1;
-      month += 1;
-      if (month > 12) {
-        month = 1;
-        year += 1;
-      }
-      hour = firstHour;
-      minute = firstMinute;
-      continue;
-    }
-
-    const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-    const dayMatches = matchesCronCalendarDay(
-      parsed,
-      domSet,
-      dowSet,
-      day,
-      weekday,
-    );
-    if (!dayMatches) {
-      advanceDay();
-      continue;
-    }
-
-    if (!hourSet.has(hour)) {
-      const nextHour = parsed.hours.find((h) => h > hour);
-      if (nextHour !== undefined) {
-        hour = nextHour;
-        minute = firstMinute;
-      } else {
-        advanceDay();
-      }
-      continue;
-    }
-
-    if (!minuteSet.has(minute)) {
-      const nextMin = parsed.minutes.find((m) => m > minute);
-      if (nextMin !== undefined) {
-        minute = nextMin;
-      } else {
-        const nextHour = parsed.hours.find((h) => h > hour);
-        if (nextHour !== undefined) {
-          hour = nextHour;
-          minute = firstMinute;
-        } else {
-          advanceDay();
-        }
-      }
-      continue;
-    }
-
-    const candidateMs = zonedWallClockToUtcMs({
-      year,
-      month,
-      day,
-      hour,
-      minute,
-      timeZone,
-    });
-    const resolved = getZonedDateTimeParts(candidateMs, timeZone);
-    const wallClockExists =
-      resolved.year === year &&
-      resolved.month === month &&
-      resolved.day === day &&
-      resolved.hour === hour &&
-      resolved.minute === minute;
-
-    if (candidateMs > fromMs && wallClockExists) {
-      return new Date(candidateMs).toISOString();
-    }
-
-    // Move forward by 1 minute (handles DST spring-forward non-existent wall clock or <= fromMs)
-    const nextMin = parsed.minutes.find((m) => m > minute);
-    if (nextMin !== undefined) {
-      minute = nextMin;
-    } else {
-      const nextHour = parsed.hours.find((h) => h > hour);
-      if (nextHour !== undefined) {
-        hour = nextHour;
-        minute = firstMinute;
-      } else {
-        advanceDay();
-      }
-    }
-  }
-
-  throw new BotCampApiError(
-    API_ERROR_CODES.VALIDATION_FAILED,
-    400,
-    "Unable to compute next run time for cron_expr within the next 8 years.",
-  );
-}
-
-export function computeNextScheduleRunAt(params: {
-  readonly status: BotScheduleStatus;
-  readonly cadenceKind: BotScheduleCadenceKind;
-  readonly runTimeLocal: string;
-  readonly timezone?: string | null;
-  readonly weekday: number | null;
-  readonly intervalHours: number | null;
-  readonly intervalMinutes: number | null;
-  readonly cronExpr: string | null;
-  readonly fromMs?: number;
-}): string | null {
-  if (params.status !== "active") {
-    return null;
-  }
-  const nowMs = params.fromMs ?? Date.now();
-  const effectiveTimeZone =
-    params.timezone && isValidIanaTimeZone(params.timezone)
-      ? params.timezone.trim()
-      : "Asia/Shanghai";
-
-  if (params.cronExpr && params.cronExpr.trim().length > 0) {
-    const parsedCron = parseAndValidateCronExpr(params.cronExpr);
-    return computeNextCronRunIso(parsedCron, effectiveTimeZone, nowMs);
-  }
-
-  if (
-    params.intervalMinutes !== null &&
-    Number.isFinite(params.intervalMinutes) &&
-    params.intervalMinutes >= 1
-  ) {
-    return new Date(nowMs + params.intervalMinutes * 60_000).toISOString();
-  }
-
-  if (
-    params.cadenceKind === "interval_hours" &&
-    params.intervalHours !== null &&
-    params.intervalHours >= 1
-  ) {
-    return new Date(nowMs + params.intervalHours * 3600_000).toISOString();
-  }
-
-  const timeMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(
-    params.runTimeLocal.trim(),
-  );
-  const targetHour = timeMatch?.[1] ? Number.parseInt(timeMatch[1], 10) : 9;
-  const targetMinute = timeMatch?.[2] ? Number.parseInt(timeMatch[2], 10) : 0;
-  const targetDow =
-    params.cadenceKind === "weekly" &&
-    params.weekday !== null &&
-    params.weekday >= 0 &&
-    params.weekday <= 6
-      ? params.weekday
-      : null;
-
-  return computeNextZonedWallClockIso({
-    nowMs,
-    hour: targetHour,
-    minute: targetMinute,
-    timeZone: effectiveTimeZone,
-    targetDow,
-    weekdaysOnly: params.cadenceKind === "weekdays",
-  });
-}
+export { computeNextScheduleRunAt, parseAndValidateCronExpr, isValidIanaTimeZone } from "./platform/schedule-time.js";
 
 function buildDirectPairKey(actorA: string, actorB: string): string {
   return actorA < actorB ? `${actorA}::${actorB}` : `${actorB}::${actorA}`;
@@ -5334,6 +4766,7 @@ export class PlatformStore {
   readonly capabilities: ConnectorCapabilityRegistry;
   readonly governance: GovernanceAndSharingService;
   readonly billing: BillingAndEntitlementsSandbox;
+  private readonly schedules: ScheduleService;
   private readonly circles: CircleService;
   private readonly commercialMemory: CommercialMemory;
   private readonly commercialRules: CommercialRules;
@@ -5357,7 +4790,8 @@ export class PlatformStore {
   private readonly recentPostTimestampsByActor = new Map<string, number[]>();
   private lastBackupSuccessTimestampSec = 0;
   private backupInProgress = false;
-  private needsFtsUnigramV14Migration = false;
+  private readonly fts: PlatformSearchIndex;
+  private tokenizeForIndexedFts = tokenizeForIndexedFts;
   private closed = false;
   private inTransaction = false;
   private readonly objects = objectStore();
@@ -5407,7 +4841,21 @@ export class PlatformStore {
       PRAGMA cache_size = -65536;
       PRAGMA temp_store = MEMORY;
     `);
+    this.fts = new PlatformSearchIndex(this.db, {
+      tokenize: text => this.tokenizeForIndexedFts(text),
+      prepare: sql => this.prepareStmt(sql),
+      transaction: work => this.runInTransaction(work),
+      removed: postId => this.governance.isTargetModeratedRemoved("post", postId),
+    });
     this.initSchema();
+    this.schedules = new ScheduleService(this, {
+      closed: () => this.closed,
+      prepare: sql => this.prepareStmt(sql),
+      actor: id => this.mapActorRow(this.requireActorRowById(id)),
+      byHandle: handle => this.requireActorRowByHandle(handle),
+      thread: id => this.getThreadRow(id),
+      requireMember: (thread, owner) => this.requireThreadMembership(thread, owner),
+    });
     if (options?.postgres) initSharedState(this.db, options.postgres.quotaPartitions);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
@@ -5454,7 +4902,7 @@ export class PlatformStore {
                   }
                 | undefined;
               if (row) {
-                this.syncCommentFtsIndex({
+                this.fts.syncCommentFtsIndex({
                   commentId: row.comment_id,
                   postId: row.post_id,
                   body: row.body,
@@ -5467,7 +4915,7 @@ export class PlatformStore {
                 "DELETE FROM dist_posts_fts WHERE post_id = ?",
               ).run(target_id);
             } else {
-              this.syncPostFtsIndexById(target_id);
+              this.fts.syncPostFtsIndexById(target_id);
             }
           }
         },
@@ -5495,7 +4943,7 @@ export class PlatformStore {
       assertCanAccessSocialPostChannel: (id, viewer) => this.assertCanAccessSocialPostChannel(id, viewer),
       resolveAutoAssistBotForAuthor: (id) => this.resolveAutoAssistBotForAuthor(id),
       inquireSocialPost: (params) => this.inquireSocialPost(params),
-      resyncPostsFtsForCircle: (circleId) => this.syncPostFtsIndexesForCircle(circleId),
+      resyncPostsFtsForCircle: (circleId) => this.fts.syncPostFtsIndexesForCircle(circleId),
       getActorSnapshot: (actorId) => {
         const a = this.getActorRowById(actorId);
         return a
@@ -5546,7 +4994,7 @@ export class PlatformStore {
         : {}),
       onSyncApplied: (actorId, summary) => {
         try {
-          this.runInTransaction(() => this.syncMissingFtsAfterCloudSync(actorId));
+          this.runInTransaction(() => this.fts.syncMissingFtsAfterCloudSync(actorId));
         } catch {
           // Best-effort FTS sync after cloud replication
         }
@@ -5591,8 +5039,7 @@ export class PlatformStore {
 
     // Always backfill missing enrichments and actor FTS rows (safe when autoSeed=false too)
     this.distribution.backfillMissingPostEnrichments();
-    this.syncMissingActorsFts();
-    this.migrateFtsUnigramV14IfNeeded();
+    this.fts.finishStartup();
     this.sweepExpiredRunnerJobLeases();
     if(options?.postgres) pgNative(this.db,"SELECT pg_advisory_unlock(hashtextextended($1,0))",["init:"+options.postgres.schema]);
     } catch(error) {
@@ -7068,1859 +6515,11 @@ export class PlatformStore {
   }
 
   private initSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS platform_actors (
-        actor_id TEXT PRIMARY KEY,
-        handle TEXT NOT NULL UNIQUE,
-        display_name TEXT NOT NULL,
-        kind TEXT NOT NULL CHECK (kind IN ('human', 'bot')),
-        avatar_hue INTEGER NOT NULL DEFAULT 210,
-        avatar_emoji TEXT NOT NULL DEFAULT '🙂',
-        bio TEXT NOT NULL DEFAULT '',
-        role_title TEXT NOT NULL DEFAULT '',
-        password_hash TEXT,
-        is_demo_account INTEGER NOT NULL DEFAULT 0,
-        owner_actor_id TEXT REFERENCES platform_actors(actor_id),
-        bot_engine TEXT CHECK (bot_engine IS NULL OR bot_engine IN ('local_oar', 'cloud_api', 'builtin')),
-        oar_runtime_family TEXT CHECK (oar_runtime_family IS NULL OR length(trim(oar_runtime_family)) > 0),
-        connector_id TEXT,
-        cloud_provider_id TEXT,
-        cloud_model TEXT,
-        system_prompt TEXT NOT NULL DEFAULT '',
-        default_permission_profile TEXT CHECK (default_permission_profile IS NULL OR default_permission_profile IN ('read_only_probe', 'managed_workspace')),
-        slash_commands_json TEXT NOT NULL DEFAULT '[]',
-        online_state TEXT NOT NULL DEFAULT 'online' CHECK (online_state IN ('online', 'offline', 'busy')),
-        bot_template_id TEXT DEFAULT NULL,
-        bot_ask_questions TEXT NOT NULL DEFAULT '',
-        bot_reject_rules TEXT NOT NULL DEFAULT '',
-        gatekeeper_enabled INTEGER NOT NULL DEFAULT 0,
-        gatekeeper_bot_actor_id TEXT DEFAULT NULL,
-        gatekeeper_welcome_tip TEXT NOT NULL DEFAULT '',
-        gatekeeper_rules TEXT NOT NULL DEFAULT '',
-        villager_spec_json TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS platform_sessions (
-        session_token TEXT PRIMARY KEY,
-        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        created_at TEXT NOT NULL,
-        last_seen_at TEXT NOT NULL,
-        revoked_at TEXT,
-        expires_at TEXT DEFAULT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_platform_sessions_actor ON platform_sessions(actor_id);
-
-      CREATE TABLE IF NOT EXISTS platform_follows (
-        follower_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        followee_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (follower_actor_id, followee_actor_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_platform_follows_followee ON platform_follows(followee_actor_id);
-
-      CREATE TABLE IF NOT EXISTS im_threads (
-        thread_id TEXT PRIMARY KEY,
-        thread_kind TEXT NOT NULL CHECK (thread_kind IN ('direct', 'group', 'channel')),
-        direct_pair_key TEXT UNIQUE,
-        handle TEXT UNIQUE,
-        title TEXT NOT NULL DEFAULT '',
-        description TEXT NOT NULL DEFAULT '',
-        avatar_hue INTEGER NOT NULL DEFAULT 205,
-        avatar_emoji TEXT NOT NULL DEFAULT '💬',
-        workspace_label TEXT,
-        source_project_dir TEXT DEFAULT NULL,
-        is_public INTEGER NOT NULL DEFAULT 0,
-        is_saved_messages INTEGER NOT NULL DEFAULT 0,
-        is_screening_thread INTEGER NOT NULL DEFAULT 0,
-        screening_session_id TEXT DEFAULT NULL,
-        pinned_message_id TEXT DEFAULT NULL,
-        bot_mode TEXT NOT NULL DEFAULT 'smart' CHECK (bot_mode IN ('smart', 'mention_only')),
-        collab_mode TEXT NOT NULL DEFAULT 'off' CHECK (collab_mode IN ('off', 'auto_review')),
-        reviewer_bot_handle TEXT DEFAULT NULL,
-        created_by_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        last_message_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_im_threads_last_msg ON im_threads(last_message_at DESC);
-
-      CREATE TABLE IF NOT EXISTS im_group_creation_requests (
-        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        client_id TEXT NOT NULL,
-        fingerprint TEXT NOT NULL,
-        thread_id TEXT NOT NULL UNIQUE REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-        PRIMARY KEY (actor_id, client_id)
-      );
-
-      CREATE TABLE IF NOT EXISTS im_members (
-        thread_id TEXT NOT NULL REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member', 'subscriber', 'bot')),
-        pinned INTEGER NOT NULL DEFAULT 0,
-        muted INTEGER NOT NULL DEFAULT 0,
-        last_read_seq INTEGER NOT NULL DEFAULT 0,
-        joined_at TEXT NOT NULL,
-        PRIMARY KEY (thread_id, actor_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_im_members_actor ON im_members(actor_id);
-
-      CREATE TABLE IF NOT EXISTS im_messages (
-        message_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-        seq INTEGER NOT NULL,
-        sender_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        sender_snapshot_json TEXT DEFAULT NULL,
-        message_kind TEXT NOT NULL DEFAULT 'text' CHECK (message_kind IN ('text', 'system', 'forward', 'task_event', 'bot_stream')),
-        body TEXT NOT NULL,
-        reply_to_message_id TEXT REFERENCES im_messages(message_id),
-        forwarded_post_id TEXT,
-        forwarded_message_id TEXT REFERENCES im_messages(message_id),
-        mentions_json TEXT NOT NULL DEFAULT '[]',
-        commands_json TEXT NOT NULL DEFAULT '[]',
-        attachments_json TEXT NOT NULL DEFAULT '[]',
-        task_id TEXT,
-        streaming_state TEXT NOT NULL DEFAULT 'final' CHECK (streaming_state IN ('streaming', 'final', 'error')),
-        client_message_id TEXT,
-        client_intent_fingerprint TEXT DEFAULT NULL,
-        edited_at TEXT DEFAULT NULL,
-        retracted_at TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE (thread_id, seq),
-        UNIQUE (thread_id, sender_actor_id, client_message_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_im_messages_thread_seq ON im_messages(thread_id, seq);
-
-      CREATE TABLE IF NOT EXISTS platform_uploads (
-        upload_id TEXT PRIMARY KEY,
-        uploader_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        thread_id TEXT REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-        filename TEXT NOT NULL,
-        mime_type TEXT NOT NULL,
-        byte_length INTEGER NOT NULL,
-        sha256 TEXT NOT NULL,
-        is_image INTEGER NOT NULL DEFAULT 0,
-        text_excerpt TEXT DEFAULT NULL,
-        data_base64 TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_platform_uploads_thread ON platform_uploads(thread_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_platform_uploads_uploader ON platform_uploads(uploader_actor_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS im_reactions (
-        message_id TEXT NOT NULL REFERENCES im_messages(message_id) ON DELETE CASCADE,
-        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        emoji TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (message_id, actor_id, emoji)
-      );
-      CREATE INDEX IF NOT EXISTS idx_im_reactions_msg ON im_reactions(message_id);
-
-      CREATE TABLE IF NOT EXISTS social_posts (
-        post_id TEXT PRIMARY KEY,
-        author_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        channel_thread_id TEXT REFERENCES im_threads(thread_id),
-        post_category TEXT NOT NULL DEFAULT 'general',
-        title TEXT NOT NULL DEFAULT '',
-        body TEXT NOT NULL,
-        tags_json TEXT NOT NULL DEFAULT '[]',
-        explicit_tags_json TEXT DEFAULT NULL,
-        artifact_json TEXT,
-        source_task_id TEXT,
-        forward_count INTEGER NOT NULL DEFAULT 0,
-        screening_enabled INTEGER NOT NULL DEFAULT 0,
-        screening_bot_actor_id TEXT DEFAULT NULL,
-        screening_goal TEXT NOT NULL DEFAULT '',
-        screening_questions TEXT NOT NULL DEFAULT '',
-        screening_reject_rules TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_social_posts_created ON social_posts(created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_social_posts_author ON social_posts(author_actor_id);
-      CREATE INDEX IF NOT EXISTS idx_social_posts_channel ON social_posts(channel_thread_id);
-
-      CREATE TABLE IF NOT EXISTS social_comments (
-        comment_id TEXT PRIMARY KEY,
-        post_id TEXT NOT NULL REFERENCES social_posts(post_id) ON DELETE CASCADE,
-        author_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        parent_comment_id TEXT REFERENCES social_comments(comment_id),
-        body TEXT NOT NULL,
-        mentions_json TEXT NOT NULL DEFAULT '[]',
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_social_comments_post ON social_comments(post_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS social_post_reactions (
-        post_id TEXT NOT NULL REFERENCES social_posts(post_id) ON DELETE CASCADE,
-        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        emoji TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (post_id, actor_id, emoji)
-      );
-      CREATE INDEX IF NOT EXISTS idx_social_post_reactions_post ON social_post_reactions(post_id);
-
-      CREATE TABLE IF NOT EXISTS social_bookmarks (
-        post_id TEXT NOT NULL REFERENCES social_posts(post_id) ON DELETE CASCADE,
-        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (post_id, actor_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_social_bookmarks_actor ON social_bookmarks(actor_id);
-
-      CREATE TABLE IF NOT EXISTS workspace_tasks (
-        task_id TEXT PRIMARY KEY,
-        thread_id TEXT REFERENCES im_threads(thread_id),
-        message_id TEXT,
-        title TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        requested_by_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        assigned_bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        permission_profile TEXT NOT NULL DEFAULT 'managed_workspace' CHECK (permission_profile IN ('read_only_probe', 'managed_workspace')),
-        status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'waiting_approval', 'stop_requested', 'delivered', 'accepted', 'failed', 'stopped', 'verification_required')),
-        status_label_zh TEXT NOT NULL,
-        revision INTEGER NOT NULL DEFAULT 1,
-        source_project_dir TEXT DEFAULT NULL,
-        active_job_id TEXT DEFAULT NULL,
-        diff_sha256 TEXT DEFAULT NULL,
-        apply_status TEXT NOT NULL DEFAULT 'not_applicable' CHECK (apply_status IN ('not_applicable', 'pending_apply', 'applying', 'applied', 'conflict', 'rolled_back')),
-        apply_error TEXT DEFAULT NULL,
-        applied_paths_json TEXT NOT NULL DEFAULT '[]',
-        applied_at TEXT DEFAULT NULL,
-        summary TEXT NOT NULL DEFAULT '',
-        needs_user_decision INTEGER NOT NULL DEFAULT 0,
-        pending_decision_summary TEXT,
-        logs_json TEXT NOT NULL DEFAULT '[]',
-        previous_artifacts_json TEXT NOT NULL DEFAULT '[]',
-        last_annotations_json TEXT NOT NULL DEFAULT '[]',
-        deliverable_meta_json TEXT NOT NULL DEFAULT '{}',
-        published_post_id TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_workspace_tasks_thread ON workspace_tasks(thread_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS workspace_artifacts (
-        artifact_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        revision INTEGER NOT NULL DEFAULT 1,
-        filename TEXT NOT NULL,
-        language TEXT NOT NULL DEFAULT 'text',
-        content TEXT NOT NULL,
-        unified_diff TEXT,
-        summary TEXT NOT NULL DEFAULT '',
-        change_kind TEXT DEFAULT NULL,
-        base_sha256 TEXT DEFAULT NULL,
-        next_sha256 TEXT DEFAULT NULL,
-        base_content TEXT DEFAULT NULL,
-        content_base64 TEXT DEFAULT NULL,
-        base_content_base64 TEXT DEFAULT NULL,
-        base_mode INTEGER DEFAULT NULL,
-        next_mode INTEGER DEFAULT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_workspace_artifacts_task ON workspace_artifacts(task_id);
-
-      CREATE TABLE IF NOT EXISTS workspace_task_reviews (
-        review_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        revision INTEGER NOT NULL DEFAULT 1,
-        delegation_depth INTEGER NOT NULL DEFAULT 1 CHECK (delegation_depth = 1),
-        reviewer_bot_actor_id TEXT REFERENCES platform_actors(actor_id) ON DELETE SET NULL,
-        reviewer_snapshot_json TEXT DEFAULT NULL,
-        triggered_by TEXT NOT NULL CHECK (triggered_by IN ('auto_handoff', 'manual_handoff', 'dual_mention')),
-        status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed', 'stopped')),
-        verdict TEXT CHECK (verdict IS NULL OR verdict IN ('approved', 'changes_requested', 'comment')),
-        summary TEXT NOT NULL DEFAULT '',
-        instructions TEXT NOT NULL DEFAULT '',
-        job_id TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_workspace_task_reviews_task ON workspace_task_reviews(task_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS cloud_llm_providers (
-        provider_id TEXT PRIMARY KEY,
-        display_name TEXT NOT NULL,
-        protocol TEXT NOT NULL CHECK (protocol IN ('openai_compatible', 'anthropic_messages')),
-        base_url TEXT NOT NULL,
-        default_model TEXT NOT NULL,
-        api_key TEXT,
-        is_builtin_template INTEGER NOT NULL DEFAULT 0,
-        created_by_actor_id TEXT REFERENCES platform_actors(actor_id),
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS cloud_llm_provider_actor_configs (
-        provider_id TEXT NOT NULL REFERENCES cloud_llm_providers(provider_id) ON DELETE CASCADE,
-        actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        display_name TEXT,
-        protocol TEXT CHECK (protocol IS NULL OR protocol IN ('openai_compatible', 'anthropic_messages')),
-        base_url TEXT,
-        default_model TEXT,
-        api_key TEXT,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (provider_id, actor_id)
-      );
-
-      CREATE TABLE IF NOT EXISTS runner_bot_jobs (
-        job_id TEXT PRIMARY KEY,
-        job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse', 'commercial_wbs_probe', 'a2a_execute', 'v55_text')),
-        task_id TEXT REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        thread_id TEXT REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-        bot_message_id TEXT REFERENCES im_messages(message_id) ON DELETE CASCADE,
-        target_comment_post_id TEXT REFERENCES social_posts(post_id) ON DELETE CASCADE,
-        parent_comment_id TEXT REFERENCES social_comments(comment_id) ON DELETE SET NULL,
-        bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        bot_handle TEXT NOT NULL,
-        oar_runtime_family TEXT NOT NULL CHECK (length(trim(oar_runtime_family)) > 0),
-        permission_profile TEXT NOT NULL DEFAULT 'managed_workspace' CHECK (permission_profile IN ('read_only_probe', 'managed_workspace')),
-        prompt TEXT NOT NULL,
-        source_project_dir TEXT,
-        target_attempt_id TEXT DEFAULT NULL,
-        expected_diff_sha256 TEXT DEFAULT NULL,
-        patch_manifest_json TEXT DEFAULT NULL,
-        memory_pulse_payload_json TEXT DEFAULT NULL,
-        wbs_probe_payload_json TEXT DEFAULT NULL,
-        input_files_json TEXT NOT NULL DEFAULT '[]',
-        delegation_depth INTEGER NOT NULL DEFAULT 0,
-        review_id TEXT DEFAULT NULL,
-        a2a_dag_node_id TEXT DEFAULT NULL,
-        a2a_trace_id TEXT DEFAULT NULL,
-        a2a_span_id TEXT DEFAULT NULL,
-        status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'claimed', 'running', 'stop_requested', 'stopped', 'completed', 'failed')),
-        claimed_by_device_id TEXT,
-        owner_actor_id TEXT DEFAULT NULL,
-        target_device_id TEXT DEFAULT NULL,
-        lease_epoch INTEGER NOT NULL DEFAULT 0,
-        lease_expires_at TEXT DEFAULT NULL,
-        terminal_action TEXT DEFAULT NULL,
-        terminal_receipt_sha256 TEXT DEFAULT NULL,
-        error_message TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_runner_bot_jobs_status ON runner_bot_jobs(status, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS platform_task_scoped_grants (
-        grant_id TEXT PRIMARY KEY,
-        job_id TEXT NOT NULL REFERENCES runner_bot_jobs(job_id) ON DELETE CASCADE,
-        task_id TEXT,
-        thread_id TEXT,
-        device_id TEXT NOT NULL,
-        permission_profile TEXT NOT NULL CHECK (permission_profile IN ('read_only_probe', 'managed_workspace')),
-        allowed_upload_ids_json TEXT NOT NULL DEFAULT '[]',
-        token_sha256 TEXT NOT NULL UNIQUE,
-        expires_at TEXT NOT NULL,
-        revoked_at TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_platform_task_scoped_grants_job ON platform_task_scoped_grants(job_id);
-      CREATE INDEX IF NOT EXISTS idx_platform_task_scoped_grants_hash ON platform_task_scoped_grants(token_sha256);
-
-      CREATE TABLE IF NOT EXISTS screening_sessions (
-        session_id TEXT PRIMARY KEY,
-        source_kind TEXT NOT NULL CHECK (source_kind IN ('post', 'profile')),
-        source_post_id TEXT REFERENCES social_posts(post_id) ON DELETE SET NULL,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        applicant_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        assistant_bot_actor_id TEXT REFERENCES platform_actors(actor_id) ON DELETE SET NULL,
-        assistant_bot_snapshot_json TEXT DEFAULT NULL,
-        auto_screening_active INTEGER NOT NULL DEFAULT 1,
-        followup_count INTEGER NOT NULL DEFAULT 0,
-        thread_id TEXT NOT NULL REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        criteria_summary TEXT NOT NULL DEFAULT '',
-        reject_rules TEXT NOT NULL DEFAULT '',
-        questions_to_ask TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'collecting' CHECK (status IN ('collecting', 'matched', 'borderline', 'mismatched', 'handed_off', 'declined')),
-        status_label_zh TEXT NOT NULL DEFAULT 'AI 正在了解情况',
-        match_score INTEGER DEFAULT NULL,
-        applicant_summary TEXT NOT NULL DEFAULT '',
-        reason_summary TEXT NOT NULL DEFAULT '',
-        qa_highlights_json TEXT NOT NULL DEFAULT '[]',
-        linked_proposal_task_id TEXT DEFAULT NULL,
-        handed_off_at TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_screening_sessions_host ON screening_sessions(host_actor_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_screening_sessions_applicant ON screening_sessions(applicant_actor_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_screening_sessions_post ON screening_sessions(source_post_id, applicant_actor_id);
-      CREATE INDEX IF NOT EXISTS idx_screening_sessions_thread ON screening_sessions(thread_id);
-
-      CREATE TABLE IF NOT EXISTS public_intake_links (
-        link_id TEXT PRIMARY KEY,
-        slug TEXT NOT NULL UNIQUE,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        source_kind TEXT NOT NULL DEFAULT 'profile' CHECK (source_kind IN ('profile', 'post')),
-        source_post_id TEXT DEFAULT NULL REFERENCES social_posts(post_id) ON DELETE SET NULL,
-        public_title TEXT NOT NULL DEFAULT '',
-        public_welcome TEXT NOT NULL DEFAULT '',
-        criteria_summary TEXT NOT NULL DEFAULT '',
-        questions_to_ask TEXT NOT NULL DEFAULT '',
-        reject_rules TEXT NOT NULL DEFAULT '',
-        service_menu_json TEXT NOT NULL DEFAULT '[]',
-        sample_deliverable_preview TEXT NOT NULL DEFAULT '',
-        availability_label TEXT NOT NULL DEFAULT '',
-        response_sla_label TEXT NOT NULL DEFAULT '',
-        quick_prompts_json TEXT NOT NULL DEFAULT '[]',
-        referred_by_slug TEXT DEFAULT NULL,
-        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'revoked')),
-        views_count INTEGER NOT NULL DEFAULT 0,
-        sessions_count INTEGER NOT NULL DEFAULT 0,
-        matched_count INTEGER NOT NULL DEFAULT 0,
-        shielded_count INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_public_intake_links_host ON public_intake_links(host_actor_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_public_intake_links_slug ON public_intake_links(slug);
-
-      CREATE TABLE IF NOT EXISTS public_intake_sessions (
-        intake_session_id TEXT PRIMARY KEY,
-        link_id TEXT NOT NULL,
-        slug TEXT NOT NULL,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        source_channel TEXT NOT NULL DEFAULT 'public_link' CHECK (source_channel IN ('public_link', 'pasted_inquiry')),
-        guest_token_sha256 TEXT NOT NULL DEFAULT '',
-        guest_display_name TEXT NOT NULL DEFAULT '',
-        guest_org TEXT NOT NULL DEFAULT '',
-        guest_contact_kind TEXT DEFAULT NULL CHECK (guest_contact_kind IS NULL OR guest_contact_kind IN ('wechat', 'email', 'phone')),
-        guest_contact_value TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'collecting' CHECK (status IN ('collecting', 'matched', 'borderline', 'mismatched', 'handed_off', 'declined')),
-        match_score INTEGER DEFAULT NULL,
-        applicant_summary TEXT NOT NULL DEFAULT '',
-        reason_summary TEXT NOT NULL DEFAULT '',
-        qa_highlights_json TEXT NOT NULL DEFAULT '[]',
-        scorecard_json TEXT NOT NULL DEFAULT '{}',
-        messages_json TEXT NOT NULL DEFAULT '[]',
-        followup_count INTEGER NOT NULL DEFAULT 0,
-        counted_matched INTEGER NOT NULL DEFAULT 0,
-        counted_shielded INTEGER NOT NULL DEFAULT 0,
-        submitted_at TEXT DEFAULT NULL,
-        host_action_status TEXT NOT NULL DEFAULT 'unread' CHECK (host_action_status IN ('unread', 'shortlisted', 'proposal_drafted', 'archived')),
-        linked_proposal_task_id TEXT DEFAULT NULL,
-        linked_thread_id TEXT DEFAULT NULL,
-        intake_track TEXT NOT NULL DEFAULT 'consultative' CHECK (intake_track IN ('consultative', 'vip_fast_track', 'paid_discovery')),
-        preferred_contact_window TEXT NOT NULL DEFAULT '',
-        budget_status_note TEXT NOT NULL DEFAULT '',
-        allow_peer_overflow_referral INTEGER NOT NULL DEFAULT 0,
-        continuation_token TEXT DEFAULT NULL,
-        last_inquiry_sha256 TEXT DEFAULT NULL,
-        round_count INTEGER NOT NULL DEFAULT 1,
-        is_sample INTEGER NOT NULL DEFAULT 0,
-        sample_text_sha256 TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_public_intake_sessions_host ON public_intake_sessions(host_actor_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_public_intake_sessions_link ON public_intake_sessions(link_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_public_intake_sessions_slug ON public_intake_sessions(slug, intake_session_id);
-
-      CREATE TABLE IF NOT EXISTS commercial_pricing_rules (
-        rule_id TEXT PRIMARY KEY,
-        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        category TEXT NOT NULL CHECK (category IN (
-          'payment_schedule',
-          'min_price_floor',
-          'delivery_duration',
-          'revision_cap',
-          'warranty_sla',
-          'tax_invoice',
-          'scope_exclusion',
-          'handover_condition'
-        )),
-        title TEXT NOT NULL,
-        clause_text TEXT NOT NULL,
-        visibility TEXT NOT NULL DEFAULT 'client_contract_clause' CHECK (visibility IN ('client_contract_clause', 'internal_guardrail_only')),
-        enabled INTEGER NOT NULL DEFAULT 1,
-        effect_json TEXT NOT NULL DEFAULT '{}',
-        source_task_id TEXT DEFAULT NULL,
-        memory_synced INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_commercial_pricing_rules_owner ON commercial_pricing_rules(owner_actor_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS commercial_deal_ledger (
-        deal_id TEXT PRIMARY KEY,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        source_screening_session_id TEXT UNIQUE DEFAULT NULL,
-        source_intake_session_id TEXT UNIQUE DEFAULT NULL,
-        proposal_task_id TEXT UNIQUE DEFAULT NULL,
-        is_sample INTEGER NOT NULL DEFAULT 0,
-        inquiry_status TEXT NOT NULL DEFAULT 'collecting',
-        identified_currency TEXT DEFAULT NULL,
-        identified_budget_minor INTEGER DEFAULT NULL,
-        quoted_currency TEXT DEFAULT NULL,
-        quoted_total_minor INTEGER DEFAULT NULL,
-        locked_accepted_revision INTEGER DEFAULT NULL,
-        locked_accepted_sha256 TEXT DEFAULT NULL,
-        locked_accepted_currency TEXT DEFAULT NULL,
-        locked_accepted_minor INTEGER DEFAULT NULL,
-        locked_accepted_receipt_code TEXT DEFAULT NULL,
-        locked_accepted_at TEXT DEFAULT NULL,
-        inquiry_created_at TEXT DEFAULT NULL,
-        first_quoted_at TEXT DEFAULT NULL,
-        first_accepted_at TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_commercial_deal_ledger_host ON commercial_deal_ledger(host_actor_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_commercial_deal_ledger_task ON commercial_deal_ledger(proposal_task_id);
-
-      CREATE TABLE IF NOT EXISTS task_commercial_compilations (
-        task_id TEXT PRIMARY KEY REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        source_screening_session_id TEXT DEFAULT NULL,
-        source_intake_session_id TEXT DEFAULT NULL,
-        client_name TEXT NOT NULL DEFAULT '',
-        contact_line TEXT NOT NULL DEFAULT '',
-        applicant_summary TEXT NOT NULL DEFAULT '',
-        public_scope_summary TEXT NOT NULL DEFAULT '',
-        public_questions_to_ask TEXT NOT NULL DEFAULT '',
-        qa_highlights_json TEXT NOT NULL DEFAULT '[]',
-        deliverable_kind TEXT NOT NULL DEFAULT 'quote_proposal' CHECK (deliverable_kind IN ('quote_proposal', 'due_diligence_memo')),
-        industry_template_kind TEXT NOT NULL DEFAULT 'software_ai',
-        pricing_mode TEXT NOT NULL DEFAULT 'single',
-        tiers_json TEXT NOT NULL DEFAULT '[]',
-        addons_json TEXT NOT NULL DEFAULT '[]',
-        default_tier_id TEXT DEFAULT NULL,
-        domain_ir_json TEXT DEFAULT NULL,
-        narrative_blocks_json TEXT NOT NULL DEFAULT '[]',
-        wbs_probe_status TEXT NOT NULL DEFAULT 'none',
-        quoted_total_minor INTEGER DEFAULT NULL,
-        quoted_currency TEXT NOT NULL DEFAULT 'CNY',
-        delivery_weeks INTEGER NOT NULL DEFAULT 4,
-        payment_splits_pct_json TEXT NOT NULL DEFAULT '[50,30,20]',
-        payment_splits_override_json TEXT DEFAULT NULL,
-        is_sample INTEGER NOT NULL DEFAULT 0,
-        max_free_revisions INTEGER NOT NULL DEFAULT 2,
-        warranty_days INTEGER NOT NULL DEFAULT 14,
-        handover_policy TEXT NOT NULL DEFAULT 'on_final_acceptance' CHECK (handover_policy IN ('after_100pct_payment', 'on_final_acceptance')),
-        tax_policy_label TEXT NOT NULL DEFAULT '',
-        disabled_rule_ids_json TEXT NOT NULL DEFAULT '[]',
-        applied_rules_json TEXT NOT NULL DEFAULT '[]',
-        internal_assessment_json TEXT DEFAULT NULL,
-        scorecard_snapshot_json TEXT NOT NULL DEFAULT '{}',
-        diagnostics_json TEXT NOT NULL DEFAULT '[]',
-        first_milestone_summary TEXT DEFAULT NULL,
-        kickoff_next_step_note TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_task_commercial_compilations_host ON task_commercial_compilations(host_actor_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS task_commercial_compilation_revisions (
-        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        revision INTEGER NOT NULL,
-        industry_template_kind TEXT NOT NULL DEFAULT 'software_ai',
-        pricing_mode TEXT NOT NULL DEFAULT 'single',
-        tiers_json TEXT NOT NULL DEFAULT '[]',
-        addons_json TEXT NOT NULL DEFAULT '[]',
-        default_tier_id TEXT DEFAULT NULL,
-        domain_ir_json TEXT DEFAULT NULL,
-        narrative_blocks_json TEXT NOT NULL DEFAULT '[]',
-        wbs_probe_status TEXT NOT NULL DEFAULT 'none',
-        quoted_total_minor INTEGER DEFAULT NULL,
-        quoted_currency TEXT NOT NULL DEFAULT 'CNY',
-        delivery_weeks INTEGER NOT NULL DEFAULT 4,
-        payment_splits_pct_json TEXT NOT NULL DEFAULT '[50,30,20]',
-        payment_splits_override_json TEXT DEFAULT NULL,
-        max_free_revisions INTEGER NOT NULL DEFAULT 2,
-        warranty_days INTEGER NOT NULL DEFAULT 14,
-        handover_policy TEXT NOT NULL DEFAULT 'on_final_acceptance' CHECK (handover_policy IN ('after_100pct_payment', 'on_final_acceptance')),
-        tax_policy_label TEXT NOT NULL DEFAULT '',
-        disabled_rule_ids_json TEXT NOT NULL DEFAULT '[]',
-        applied_rules_json TEXT NOT NULL DEFAULT '[]',
-        diagnostics_json TEXT NOT NULL DEFAULT '[]',
-        first_milestone_summary TEXT DEFAULT NULL,
-        kickoff_next_step_note TEXT DEFAULT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (task_id, revision)
-      );
-
-      CREATE TABLE IF NOT EXISTS client_acceptance_links (
-        link_id TEXT PRIMARY KEY,
-        token TEXT NOT NULL UNIQUE,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        task_id TEXT NOT NULL UNIQUE REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
-        views_count INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_client_acceptance_links_host ON client_acceptance_links(host_actor_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_client_acceptance_links_token ON client_acceptance_links(token);
-      CREATE INDEX IF NOT EXISTS idx_client_acceptance_links_task ON client_acceptance_links(task_id);
-
-      CREATE TABLE IF NOT EXISTS client_acceptance_events (
-        event_id TEXT PRIMARY KEY,
-        link_id TEXT NOT NULL REFERENCES client_acceptance_links(link_id) ON DELETE CASCADE,
-        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        kind TEXT NOT NULL CHECK (kind IN ('accepted', 'revision_requested')),
-        revision INTEGER NOT NULL,
-        content_sha256 TEXT NOT NULL,
-        signer_name TEXT NOT NULL DEFAULT '',
-        signer_org TEXT NOT NULL DEFAULT '',
-        signer_contact TEXT NOT NULL DEFAULT '',
-        note TEXT NOT NULL DEFAULT '',
-        receipt_code TEXT DEFAULT NULL,
-        selected_tier_id TEXT DEFAULT NULL,
-        selected_addon_ids_json TEXT NOT NULL DEFAULT '[]',
-        locked_total_minor INTEGER DEFAULT NULL,
-        locked_currency TEXT DEFAULT NULL,
-        locked_delivery_weeks INTEGER DEFAULT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_client_acceptance_events_link ON client_acceptance_events(link_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_client_acceptance_events_task ON client_acceptance_events(task_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS commercial_reference_assets (
-        asset_id TEXT PRIMARY KEY,
-        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        alias TEXT NOT NULL,
-        local_path TEXT NOT NULL DEFAULT '',
-        local_dir_hint TEXT NOT NULL DEFAULT '',
-        stack_tags_json TEXT NOT NULL DEFAULT '[]',
-        enabled INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_commercial_reference_assets_owner ON commercial_reference_assets(owner_actor_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS commercial_change_orders (
-        change_order_id TEXT PRIMARY KEY,
-        change_order_code TEXT NOT NULL,
-        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        base_locked_revision INTEGER NOT NULL,
-        base_locked_receipt_code TEXT NOT NULL,
-        sequence_no INTEGER NOT NULL,
-        reason_kind TEXT NOT NULL CHECK (reason_kind IN ('scope_addition', 'exceeded_free_revisions', 'schedule_expedite', 'spec_reduction')),
-        title TEXT NOT NULL,
-        delta_items_json TEXT NOT NULL DEFAULT '[]',
-        delta_amount_minor INTEGER NOT NULL,
-        currency TEXT NOT NULL DEFAULT 'CNY',
-        delta_delivery_weeks INTEGER NOT NULL DEFAULT 0,
-        settlement_policy TEXT NOT NULL DEFAULT 'upfront_100pct' CHECK (settlement_policy IN ('upfront_100pct', 'split_50_50', 'append_to_final_milestone')),
-        content_sha256 TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'awaiting_client' CHECK (status IN ('draft', 'awaiting_client', 'accepted_locked', 'declined', 'revoked')),
-        signer_name TEXT DEFAULT NULL,
-        signer_org TEXT DEFAULT NULL,
-        signer_contact TEXT DEFAULT NULL,
-        note TEXT DEFAULT NULL,
-        receipt_code TEXT DEFAULT NULL,
-        signed_at TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_commercial_change_orders_task ON commercial_change_orders(task_id, sequence_no ASC);
-      CREATE INDEX IF NOT EXISTS idx_commercial_change_orders_host ON commercial_change_orders(host_actor_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS commercial_deal_milestones (
-        milestone_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        source_change_order_id TEXT DEFAULT NULL REFERENCES commercial_change_orders(change_order_id) ON DELETE SET NULL,
-        sequence_order INTEGER NOT NULL DEFAULT 0,
-        stage_code TEXT NOT NULL,
-        title TEXT NOT NULL,
-        deliverable_summary TEXT NOT NULL DEFAULT '',
-        split_pct INTEGER DEFAULT NULL,
-        amount_minor INTEGER NOT NULL DEFAULT 0,
-        currency TEXT NOT NULL DEFAULT 'CNY',
-        planned_week_range TEXT NOT NULL DEFAULT '',
-        preview_note_md TEXT NOT NULL DEFAULT '',
-        delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'in_progress', 'preview_submitted', 'client_accepted')),
-        payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid', 'client_proof_submitted', 'paid_verified')),
-        payment_channel TEXT DEFAULT NULL CHECK (payment_channel IS NULL OR payment_channel IN ('offline_bank_wire', 'stripe_checkout', 'wechat_pay', 'alipay')),
-        payment_reference TEXT DEFAULT NULL,
-        client_accepted_at TEXT DEFAULT NULL,
-        client_acceptance_receipt_code TEXT DEFAULT NULL,
-        paid_verified_at TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_commercial_deal_milestones_task ON commercial_deal_milestones(task_id, sequence_order ASC, created_at ASC);
-      CREATE INDEX IF NOT EXISTS idx_commercial_deal_milestones_host ON commercial_deal_milestones(host_actor_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS commercial_escrow_assets (
-        asset_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-        host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        milestone_id TEXT DEFAULT NULL REFERENCES commercial_deal_milestones(milestone_id) ON DELETE SET NULL,
-        filename TEXT NOT NULL,
-        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
-        byte_size INTEGER NOT NULL DEFAULT 0,
-        blob_sha256 TEXT NOT NULL,
-        content_text TEXT DEFAULT NULL,
-        content_base64 TEXT DEFAULT NULL,
-        file_manifest_preview_json TEXT NOT NULL DEFAULT '[]',
-        unlock_policy TEXT NOT NULL DEFAULT 'after_100pct_payment' CHECK (unlock_policy IN ('after_100pct_payment', 'after_linked_milestone_paid', 'on_final_acceptance', 'manual_host_release')),
-        unlocked_at TEXT DEFAULT NULL,
-        handover_certificate_code TEXT DEFAULT NULL,
-        download_count INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_commercial_escrow_assets_task ON commercial_escrow_assets(task_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS platform_onboarding_progress (
-        actor_id TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        guide_thread_id TEXT REFERENCES im_threads(thread_id) ON DELETE SET NULL,
-        step1_demo_done INTEGER NOT NULL DEFAULT 0,
-        step2_bot_adopted INTEGER NOT NULL DEFAULT 0,
-        step3_post_published INTEGER NOT NULL DEFAULT 0,
-        adopted_bot_handle TEXT DEFAULT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS platform_camp_harvests (
-        harvest_id TEXT PRIMARY KEY,
-        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-        harvest_kind TEXT NOT NULL CHECK (harvest_kind IN ('matched_candidate', 'screened_guard', 'task_artifact', 'collab_review', 'camp_patrol')),
-        badge_emoji TEXT NOT NULL,
-        title TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        reward_leaves INTEGER NOT NULL DEFAULT 10,
-        source_screening_session_id TEXT DEFAULT NULL,
-        source_task_id TEXT DEFAULT NULL,
-        source_task_revision INTEGER DEFAULT NULL,
-        source_thread_id TEXT DEFAULT NULL,
-        collected_at TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_camp_harvests_owner ON platform_camp_harvests(owner_actor_id, collected_at, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_camp_harvests_screening ON platform_camp_harvests(source_screening_session_id, harvest_kind);
-      CREATE INDEX IF NOT EXISTS idx_camp_harvests_task ON platform_camp_harvests(source_task_id, harvest_kind);
-
-      CREATE TABLE IF NOT EXISTS platform_camp_prosperity (
-        actor_id TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        leaves_points INTEGER NOT NULL DEFAULT 0,
-        harvested_count INTEGER NOT NULL DEFAULT 0,
-        last_briefing_date_key TEXT DEFAULT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS platform_bot_memories (
-        memory_id TEXT PRIMARY KEY,
-        bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        rule_kind TEXT NOT NULL CHECK (rule_kind IN ('must_ask', 'pitfall_avoid', 'faq_answer', 'praise_pattern')),
-        rule_text TEXT NOT NULL,
-        normalized_rule_text TEXT DEFAULT NULL,
-        source_session_id TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_bot_memories_bot ON platform_bot_memories(bot_actor_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_bot_memories_owner ON platform_bot_memories(owner_actor_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS platform_meta (
-        meta_key TEXT PRIMARY KEY,
-        meta_value TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS platform_camp_escalations (
-        escalation_id TEXT PRIMARY KEY,
-        owner_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-        visitor_name TEXT NOT NULL,
-        question_text TEXT NOT NULL,
-        options_json TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('pending', 'resolved')),
-        chosen_answer TEXT DEFAULT NULL,
-        source_thread_id TEXT DEFAULT NULL,
-        created_at TEXT NOT NULL,
-        resolved_at TEXT DEFAULT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_camp_escalations_owner ON platform_camp_escalations(owner_actor_id, status, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_camp_escalations_bot ON platform_camp_escalations(bot_actor_id, status, created_at DESC);
-    `);
-
-    const ensureColumns = (
-      tableName: string,
-      additions: readonly { readonly name: string; readonly definition: string }[],
-    ): void => {
-      const existingCols = this.db
-        .prepare(`PRAGMA table_info(${tableName})`)
-        .all() as { readonly name: string }[];
-      const names = new Set(existingCols.map((c) => c.name));
-      for (const col of additions) {
-        if (!names.has(col.name)) {
-          this.db.exec(
-            `ALTER TABLE ${tableName} ADD COLUMN ${col.name} ${col.definition};`,
-          );
-        }
-      }
-    };
-
-    // Lossless idempotent column upgrades across v0.8 -> v0.9 -> v1.0 -> v1.1 SQLite DBs
-    ensureColumns("platform_actors", [
-      { name: "cloud_model", definition: "TEXT" },
-      { name: "bot_template_id", definition: "TEXT DEFAULT NULL" },
-      { name: "bot_ask_questions", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "bot_reject_rules", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "gatekeeper_enabled", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "gatekeeper_bot_actor_id", definition: "TEXT DEFAULT NULL" },
-      { name: "gatekeeper_welcome_tip", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "gatekeeper_rules", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "villager_spec_json", definition: "TEXT DEFAULT NULL" },
-      { name: "a2a_card_visibility", definition: "TEXT NOT NULL DEFAULT 'auto'" },
-    ]);
-    ensureColumns("social_posts", [
-      { name: "post_category", definition: "TEXT NOT NULL DEFAULT 'general'" },
-      { name: "screening_enabled", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "screening_bot_actor_id", definition: "TEXT DEFAULT NULL" },
-      { name: "screening_goal", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "screening_questions", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "screening_reject_rules", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "sanitized_template_id", definition: "TEXT DEFAULT NULL" },
-      { name: "overflow_lead_meta_json", definition: "TEXT DEFAULT NULL" },
-      { name: "edited_at", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("im_threads", [
-      { name: "bot_mode", definition: "TEXT NOT NULL DEFAULT 'smart'" },
-      { name: "source_project_dir", definition: "TEXT DEFAULT NULL" },
-      { name: "collab_mode", definition: "TEXT NOT NULL DEFAULT 'off'" },
-      { name: "reviewer_bot_handle", definition: "TEXT DEFAULT NULL" },
-      { name: "is_saved_messages", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "is_screening_thread", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "screening_session_id", definition: "TEXT DEFAULT NULL" },
-      { name: "pinned_message_id", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("im_messages", [
-      { name: "edited_at", definition: "TEXT DEFAULT NULL" },
-      { name: "retracted_at", definition: "TEXT DEFAULT NULL" },
-      { name: "client_intent_fingerprint", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("workspace_tasks", [
-      { name: "revision", definition: "INTEGER NOT NULL DEFAULT 1" },
-      { name: "source_project_dir", definition: "TEXT DEFAULT NULL" },
-      { name: "active_job_id", definition: "TEXT DEFAULT NULL" },
-      { name: "diff_sha256", definition: "TEXT DEFAULT NULL" },
-      { name: "apply_status", definition: "TEXT NOT NULL DEFAULT 'not_applicable'" },
-      { name: "apply_error", definition: "TEXT DEFAULT NULL" },
-      { name: "applied_paths_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "applied_at", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("workspace_artifacts", [
-      { name: "revision", definition: "INTEGER NOT NULL DEFAULT 1" },
-      { name: "change_kind", definition: "TEXT DEFAULT NULL" },
-      { name: "base_sha256", definition: "TEXT DEFAULT NULL" },
-      { name: "next_sha256", definition: "TEXT DEFAULT NULL" },
-      { name: "base_content", definition: "TEXT DEFAULT NULL" },
-      { name: "content_base64", definition: "TEXT DEFAULT NULL" },
-      { name: "base_content_base64", definition: "TEXT DEFAULT NULL" },
-      { name: "base_mode", definition: "INTEGER DEFAULT NULL" },
-      { name: "next_mode", definition: "INTEGER DEFAULT NULL" },
-    ]);
-    ensureColumns("runner_bot_jobs", [
-      { name: "job_kind", definition: "TEXT NOT NULL DEFAULT 'execute'" },
-      { name: "target_attempt_id", definition: "TEXT DEFAULT NULL" },
-      { name: "expected_diff_sha256", definition: "TEXT DEFAULT NULL" },
-      { name: "patch_manifest_json", definition: "TEXT DEFAULT NULL" },
-      { name: "memory_pulse_payload_json", definition: "TEXT DEFAULT NULL" },
-      { name: "wbs_probe_payload_json", definition: "TEXT DEFAULT NULL" },
-      { name: "input_files_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "delegation_depth", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "review_id", definition: "TEXT DEFAULT NULL" },
-      { name: "a2a_dag_node_id", definition: "TEXT DEFAULT NULL" },
-      { name: "a2a_trace_id", definition: "TEXT DEFAULT NULL" },
-      { name: "a2a_span_id", definition: "TEXT DEFAULT NULL" },
-      { name: "lease_epoch", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "lease_expires_at", definition: "TEXT DEFAULT NULL" },
-      { name: "terminal_action", definition: "TEXT DEFAULT NULL" },
-      { name: "terminal_receipt_sha256", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("platform_camp_prosperity", [
-      { name: "last_briefing_date_key", definition: "TEXT DEFAULT NULL" },
-    ]);
-
-    // Losslessly relax pre-v0.9 / pre-BC06 CHECK constraints on `workspace_tasks.status`
-    // (adds 'stopped', 'stop_requested', 'verification_required')
-    const wtSchema = this.db
-      .prepare(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'workspace_tasks'",
-      )
-      .get() as { readonly sql?: string } | undefined;
-    if (
-      wtSchema?.sql &&
-      /CHECK\s*\([^)]*status\s+IN\s*\(/i.test(wtSchema.sql) &&
-      (!wtSchema.sql.includes("'stopped'") ||
-        !wtSchema.sql.includes("'stop_requested'") ||
-        !wtSchema.sql.includes("'verification_required'"))
-    ) {
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
-        this.db.exec(`
-          CREATE TABLE workspace_tasks__v09_mig (
-            task_id TEXT PRIMARY KEY,
-            thread_id TEXT REFERENCES im_threads(thread_id),
-            message_id TEXT,
-            title TEXT NOT NULL,
-            goal TEXT NOT NULL,
-            requested_by_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-            assigned_bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-            permission_profile TEXT NOT NULL DEFAULT 'managed_workspace' CHECK (permission_profile IN ('read_only_probe', 'managed_workspace')),
-            status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'waiting_approval', 'stop_requested', 'delivered', 'accepted', 'failed', 'stopped', 'verification_required')),
-            status_label_zh TEXT NOT NULL,
-            revision INTEGER NOT NULL DEFAULT 1,
-            source_project_dir TEXT DEFAULT NULL,
-            active_job_id TEXT DEFAULT NULL,
-            diff_sha256 TEXT DEFAULT NULL,
-            apply_status TEXT NOT NULL DEFAULT 'not_applicable' CHECK (apply_status IN ('not_applicable', 'pending_apply', 'applying', 'applied', 'conflict', 'rolled_back')),
-            apply_error TEXT DEFAULT NULL,
-            applied_paths_json TEXT NOT NULL DEFAULT '[]',
-            applied_at TEXT DEFAULT NULL,
-            summary TEXT NOT NULL DEFAULT '',
-            needs_user_decision INTEGER NOT NULL DEFAULT 0,
-            pending_decision_summary TEXT,
-            logs_json TEXT NOT NULL DEFAULT '[]',
-            published_post_id TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-          INSERT INTO workspace_tasks__v09_mig (
-            task_id, thread_id, message_id, title, goal,
-            requested_by_actor_id, assigned_bot_actor_id, permission_profile,
-            status, status_label_zh, revision, source_project_dir, active_job_id,
-            diff_sha256, apply_status, apply_error, applied_paths_json, applied_at,
-            summary, needs_user_decision, pending_decision_summary, logs_json,
-            published_post_id, created_at, updated_at
-          )
-          SELECT
-            task_id, thread_id, message_id, title, goal,
-            requested_by_actor_id, assigned_bot_actor_id, permission_profile,
-            status, status_label_zh, revision, source_project_dir, active_job_id,
-            diff_sha256, apply_status, apply_error, applied_paths_json, applied_at,
-            summary, needs_user_decision, pending_decision_summary, logs_json,
-            published_post_id, created_at, updated_at
-          FROM workspace_tasks;
-          DROP TABLE workspace_tasks;
-          ALTER TABLE workspace_tasks__v09_mig RENAME TO workspace_tasks;
-          CREATE INDEX IF NOT EXISTS idx_workspace_tasks_thread ON workspace_tasks(thread_id, updated_at DESC);
-        `);
-        this.db.exec("COMMIT;");
-      } catch (error) {
-        try {
-          this.db.exec("ROLLBACK;");
-        } catch {
-          // Ignore rollback failure
-        }
-        throw error;
-      } finally {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    }
-
-    // Losslessly relax pre-v0.9 CHECK constraints on `runner_bot_jobs.status` (adds 'stop_requested' & 'stopped')
-    const rjSchema = this.db
-      .prepare(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'runner_bot_jobs'",
-      )
-      .get() as { readonly sql?: string } | undefined;
-    if (
-      rjSchema?.sql &&
-      /CHECK\s*\([^)]*status\s+IN\s*\(/i.test(rjSchema.sql) &&
-      (!rjSchema.sql.includes("'stop_requested'") || !rjSchema.sql.includes("'stopped'"))
-    ) {
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
-        this.db.exec(`
-          CREATE TABLE runner_bot_jobs__v09_mig (
-            job_id TEXT PRIMARY KEY,
-            job_kind TEXT NOT NULL DEFAULT 'execute' CHECK (job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse')),
-            task_id TEXT REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-            thread_id TEXT REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-            bot_message_id TEXT REFERENCES im_messages(message_id) ON DELETE CASCADE,
-            target_comment_post_id TEXT REFERENCES social_posts(post_id) ON DELETE CASCADE,
-            parent_comment_id TEXT REFERENCES social_comments(comment_id) ON DELETE SET NULL,
-            bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-            bot_handle TEXT NOT NULL,
-            oar_runtime_family TEXT NOT NULL CHECK (length(trim(oar_runtime_family)) > 0),
-            permission_profile TEXT NOT NULL DEFAULT 'managed_workspace' CHECK (permission_profile IN ('read_only_probe', 'managed_workspace')),
-            prompt TEXT NOT NULL,
-            source_project_dir TEXT,
-            target_attempt_id TEXT DEFAULT NULL,
-            expected_diff_sha256 TEXT DEFAULT NULL,
-            patch_manifest_json TEXT DEFAULT NULL,
-            input_files_json TEXT NOT NULL DEFAULT '[]',
-            delegation_depth INTEGER NOT NULL DEFAULT 0,
-            review_id TEXT DEFAULT NULL,
-            status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'claimed', 'running', 'stop_requested', 'stopped', 'completed', 'failed')),
-            claimed_by_device_id TEXT,
-            lease_epoch INTEGER NOT NULL DEFAULT 0,
-            lease_expires_at TEXT DEFAULT NULL,
-            terminal_action TEXT DEFAULT NULL,
-            terminal_receipt_sha256 TEXT DEFAULT NULL,
-            error_message TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-          INSERT INTO runner_bot_jobs__v09_mig (
-            job_id, job_kind, task_id, thread_id, bot_message_id,
-            target_comment_post_id, parent_comment_id, bot_actor_id, bot_handle,
-            oar_runtime_family, permission_profile, prompt, source_project_dir,
-            target_attempt_id, expected_diff_sha256, patch_manifest_json,
-            input_files_json, delegation_depth, review_id,
-            status, claimed_by_device_id, lease_epoch, lease_expires_at,
-            terminal_action, terminal_receipt_sha256, error_message, created_at, updated_at
-          )
-          SELECT
-            job_id, job_kind, task_id, thread_id, bot_message_id,
-            target_comment_post_id, parent_comment_id, bot_actor_id, bot_handle,
-            oar_runtime_family, permission_profile, prompt, source_project_dir,
-            target_attempt_id, expected_diff_sha256, patch_manifest_json,
-            input_files_json, delegation_depth, review_id,
-            status, claimed_by_device_id, COALESCE(lease_epoch, 0), lease_expires_at,
-            terminal_action, terminal_receipt_sha256, error_message, created_at, updated_at
-          FROM runner_bot_jobs;
-          DROP TABLE runner_bot_jobs;
-          ALTER TABLE runner_bot_jobs__v09_mig RENAME TO runner_bot_jobs;
-          CREATE INDEX IF NOT EXISTS idx_runner_bot_jobs_status ON runner_bot_jobs(status, created_at ASC);
-        `);
-        this.db.exec("COMMIT;");
-      } catch (error) {
-        try {
-          this.db.exec("ROLLBACK;");
-        } catch {
-          // Ignore rollback failure
-        }
-        throw error;
-      } finally {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    }
-
-    // Losslessly widen legacy 3-runtime `oar_runtime_family IN ('antigravity', 'claude', 'codex')` CHECK constraints
-    // on existing `platform_actors` and `runner_bot_jobs` SQLite tables so all 18 mainstream Agent CLIs can be stored.
-    for (const tableName of ["platform_actors", "runner_bot_jobs"] as const) {
-      const tblSchema = this.db
-        .prepare(
-          "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
-        )
-        .get(tableName) as { readonly sql?: string } | undefined;
-      if (
-        tblSchema?.sql &&
-        /oar_runtime_family[^,\n)]*IN\s*\(\s*'antigravity'\s*,\s*'claude'\s*,\s*'codex'\s*\)/i.test(
-          tblSchema.sql,
-        )
-      ) {
-        const migName = `${tableName}__v15_oar_mig`;
-        const rewrittenCreateSql = tblSchema.sql
-          .replace(
-            new RegExp(`CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["'\`]?${tableName}["'\`]?`, "i"),
-            `CREATE TABLE ${migName}`,
-          )
-          .replace(
-            /oar_runtime_family\s+IN\s*\(\s*'antigravity'\s*,\s*'claude'\s*,\s*'codex'\s*\)/gi,
-            "length(trim(oar_runtime_family)) > 0",
-          );
-        const dependentObjects = this.db
-          .prepare(
-            "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
-          )
-          .all(tableName) as unknown as { readonly sql: string }[];
-        const colRows = this.db
-          .prepare(`PRAGMA table_info(${tableName})`)
-          .all() as unknown as { readonly name: string }[];
-        const colList = colRows.map((c) => `"${c.name}"`).join(", ");
-        this.db.exec("PRAGMA foreign_keys = OFF;");
-        this.db.exec("PRAGMA legacy_alter_table = ON;");
-        this.db.exec("BEGIN IMMEDIATE;");
-        try {
-          this.db.exec(`
-            DROP TABLE IF EXISTS ${migName};
-            ${rewrittenCreateSql};
-            INSERT INTO ${migName} (${colList}) SELECT ${colList} FROM ${tableName};
-            DROP TABLE ${tableName};
-            ALTER TABLE ${migName} RENAME TO ${tableName};
-          `);
-          for (const dep of dependentObjects) {
-            this.db.exec(`${dep.sql};`);
-          }
-          if (tableName === "platform_actors") {
-            this.db.exec(
-              "CREATE INDEX IF NOT EXISTS idx_actors_owner_kind_created ON platform_actors(owner_actor_id, kind, created_at);",
-            );
-          } else {
-            this.db.exec(
-              "CREATE INDEX IF NOT EXISTS idx_runner_bot_jobs_status ON runner_bot_jobs(status, created_at ASC);",
-            );
-          }
-          this.db.exec("COMMIT;");
-        } catch (error) {
-          try {
-            this.db.exec("ROLLBACK;");
-          } catch {
-            // Ignore rollback failure
-          }
-          throw error;
-        } finally {
-          this.db.exec("PRAGMA legacy_alter_table = OFF;");
-          this.db.exec("PRAGMA foreign_keys = ON;");
-        }
-      }
-    }
-
-    // Preserve existing jobs and grants when widening the Runner job kind constraint.
-    const rjJobKindSchema = this.db
-      .prepare(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'runner_bot_jobs'",
-      )
-      .get() as { readonly sql?: string } | undefined;
-    if (
-      rjJobKindSchema?.sql &&
-      /job_kind[^,\n)]*IN\s*\(/i.test(rjJobKindSchema.sql) &&
-      (!rjJobKindSchema.sql.includes("'memory_pulse'") ||
-        !rjJobKindSchema.sql.includes("'commercial_wbs_probe'") ||
-        !rjJobKindSchema.sql.includes("'a2a_execute'") ||
-        !rjJobKindSchema.sql.includes("'v55_text'"))
-    ) {
-      const migName = "runner_bot_jobs__v54_a2a_mig";
-      const renamedSql = rjJobKindSchema.sql.replace(
-        /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`]?runner_bot_jobs["'`]?/i,
-        `CREATE TABLE ${migName}`,
-      );
-      const finalCreateSql = renamedSql.replace(
-        /job_kind\s+IN\s*\([^)]*\)/gi,
-        "job_kind IN ('execute', 'apply_changes', 'rollback_changes', 'memory_pulse', 'commercial_wbs_probe', 'a2a_execute', 'v55_text')",
-      );
-      const dependentObjects = this.db
-        .prepare(
-          "SELECT sql FROM sqlite_master WHERE tbl_name = 'runner_bot_jobs' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
-        )
-        .all() as unknown as { readonly sql: string }[];
-      const colRows = this.db
-        .prepare("PRAGMA table_info(runner_bot_jobs)")
-        .all() as unknown as { readonly name: string }[];
-      const colList = colRows.map((c) => `"${c.name}"`).join(", ");
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      this.db.exec("PRAGMA legacy_alter_table = ON;");
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
-        this.db.exec(`
-          DROP TABLE IF EXISTS ${migName};
-          ${finalCreateSql};
-          INSERT INTO ${migName} (${colList}) SELECT ${colList} FROM runner_bot_jobs;
-          DROP TABLE runner_bot_jobs;
-          ALTER TABLE ${migName} RENAME TO runner_bot_jobs;
-        `);
-        for (const dep of dependentObjects) {
-          this.db.exec(`${dep.sql};`);
-        }
-        this.db.exec(
-          "CREATE INDEX IF NOT EXISTS idx_runner_bot_jobs_status ON runner_bot_jobs(status, created_at ASC);",
-        );
-        this.db.exec("COMMIT;");
-      } catch (error) {
-        try {
-          this.db.exec("ROLLBACK;");
-        } catch {
-          // Ignore rollback failure
-        }
-        throw error;
-      } finally {
-        this.db.exec("PRAGMA legacy_alter_table = OFF;");
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    }
-
-    ensureColumns("platform_uploads", [
-      { name: "storage_mode", definition: "TEXT NOT NULL DEFAULT 'inline_base64'" },
-      { name: "blob_relpath", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("platform_sessions", [
-      { name: "expires_at", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("workspace_tasks", [
-      { name: "previous_artifacts_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "last_annotations_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "deliverable_meta_json", definition: "TEXT NOT NULL DEFAULT '{}'" },
-    ]);
-    ensureColumns("platform_camp_harvests", [
-      { name: "source_task_revision", definition: "INTEGER DEFAULT NULL" },
-    ]);
-    // Migrate legacy `workspace_task_reviews` so `reviewer_bot_actor_id` is nullable (ON DELETE SET NULL)
-    // and preserves `reviewer_snapshot_json` audit records even after a custom reviewer Bot is deleted.
-    const reviewColInfo = this.db
-      .prepare("PRAGMA table_info(workspace_task_reviews)")
-      .all() as { readonly name: string; readonly notnull: number }[];
-    const reviewerCol = reviewColInfo.find(
-      (c) => c.name === "reviewer_bot_actor_id",
-    );
-    const hasReviewerSnapshotCol = reviewColInfo.some(
-      (c) => c.name === "reviewer_snapshot_json",
-    );
-    if (reviewerCol && reviewerCol.notnull === 1) {
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
-        this.db.exec(`
-          CREATE TABLE workspace_task_reviews__audit_mig (
-            review_id TEXT PRIMARY KEY,
-            task_id TEXT NOT NULL REFERENCES workspace_tasks(task_id) ON DELETE CASCADE,
-            revision INTEGER NOT NULL DEFAULT 1,
-            delegation_depth INTEGER NOT NULL DEFAULT 1 CHECK (delegation_depth = 1),
-            reviewer_bot_actor_id TEXT REFERENCES platform_actors(actor_id) ON DELETE SET NULL,
-            reviewer_snapshot_json TEXT DEFAULT NULL,
-            triggered_by TEXT NOT NULL CHECK (triggered_by IN ('auto_handoff', 'manual_handoff', 'dual_mention')),
-            status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed', 'stopped')),
-            verdict TEXT CHECK (verdict IS NULL OR verdict IN ('approved', 'changes_requested', 'comment')),
-            summary TEXT NOT NULL DEFAULT '',
-            instructions TEXT NOT NULL DEFAULT '',
-            job_id TEXT DEFAULT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-          INSERT INTO workspace_task_reviews__audit_mig (
-            review_id, task_id, revision, delegation_depth, reviewer_bot_actor_id,
-            reviewer_snapshot_json, triggered_by, status, verdict, summary,
-            instructions, job_id, created_at, updated_at
-          )
-          SELECT
-            review_id, task_id, revision, delegation_depth, reviewer_bot_actor_id,
-            ${hasReviewerSnapshotCol ? "reviewer_snapshot_json" : "NULL"},
-            triggered_by, status, verdict, summary,
-            instructions, job_id, created_at, updated_at
-          FROM workspace_task_reviews;
-          DROP TABLE workspace_task_reviews;
-          ALTER TABLE workspace_task_reviews__audit_mig RENAME TO workspace_task_reviews;
-          CREATE INDEX IF NOT EXISTS idx_workspace_task_reviews_task ON workspace_task_reviews(task_id, created_at ASC);
-        `);
-        this.db.exec("COMMIT;");
-      } catch (error) {
-        try {
-          this.db.exec("ROLLBACK;");
-        } catch {
-          // Ignore rollback failure
-        }
-        throw error;
-      } finally {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    } else if (!hasReviewerSnapshotCol) {
-      ensureColumns("workspace_task_reviews", [
-        { name: "reviewer_snapshot_json", definition: "TEXT DEFAULT NULL" },
-      ]);
-    }
-    ensureColumns("runner_bot_jobs", [
-      { name: "owner_actor_id", definition: "TEXT DEFAULT NULL" },
-      { name: "target_device_id", definition: "TEXT DEFAULT NULL" },
-      { name: "terminal_action", definition: "TEXT DEFAULT NULL" },
-      { name: "terminal_receipt_sha256", definition: "TEXT DEFAULT NULL" },
-      { name: "memory_pulse_payload_json", definition: "TEXT DEFAULT NULL" },
-      { name: "wbs_probe_payload_json", definition: "TEXT DEFAULT NULL" },
-      { name: "a2a_dag_node_id", definition: "TEXT DEFAULT NULL" },
-      { name: "a2a_trace_id", definition: "TEXT DEFAULT NULL" },
-      { name: "a2a_span_id", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("screening_sessions", [
-      { name: "linked_proposal_task_id", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("public_intake_links", [
-      { name: "service_menu_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "sample_deliverable_preview", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "availability_label", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "response_sla_label", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "quick_prompts_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "referred_by_slug", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("public_intake_sessions", [
-      { name: "intake_track", definition: "TEXT NOT NULL DEFAULT 'consultative'" },
-      { name: "preferred_contact_window", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "budget_status_note", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "allow_peer_overflow_referral", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "continuation_token", definition: "TEXT DEFAULT NULL" },
-      { name: "last_inquiry_sha256", definition: "TEXT DEFAULT NULL" },
-      { name: "round_count", definition: "INTEGER NOT NULL DEFAULT 1" },
-      { name: "is_sample", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "sample_text_sha256", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("task_commercial_compilations", [
-      { name: "public_questions_to_ask", definition: "TEXT NOT NULL DEFAULT ''" },
-      { name: "payment_splits_override_json", definition: "TEXT DEFAULT NULL" },
-      { name: "is_sample", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "industry_template_kind", definition: "TEXT NOT NULL DEFAULT 'software_ai'" },
-      { name: "pricing_mode", definition: "TEXT NOT NULL DEFAULT 'single'" },
-      { name: "tiers_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "addons_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "default_tier_id", definition: "TEXT DEFAULT NULL" },
-      { name: "domain_ir_json", definition: "TEXT DEFAULT NULL" },
-      { name: "narrative_blocks_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "wbs_probe_status", definition: "TEXT NOT NULL DEFAULT 'none'" },
-    ]);
-    ensureColumns("task_commercial_compilation_revisions", [
-      { name: "industry_template_kind", definition: "TEXT NOT NULL DEFAULT 'software_ai'" },
-      { name: "pricing_mode", definition: "TEXT NOT NULL DEFAULT 'single'" },
-      { name: "tiers_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "addons_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "default_tier_id", definition: "TEXT DEFAULT NULL" },
-      { name: "domain_ir_json", definition: "TEXT DEFAULT NULL" },
-      { name: "narrative_blocks_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "wbs_probe_status", definition: "TEXT NOT NULL DEFAULT 'none'" },
-    ]);
-    ensureColumns("client_acceptance_events", [
-      { name: "selected_tier_id", definition: "TEXT DEFAULT NULL" },
-      { name: "selected_addon_ids_json", definition: "TEXT NOT NULL DEFAULT '[]'" },
-      { name: "locked_total_minor", definition: "INTEGER DEFAULT NULL" },
-      { name: "locked_currency", definition: "TEXT DEFAULT NULL" },
-      { name: "locked_delivery_weeks", definition: "INTEGER DEFAULT NULL" },
-    ]);
-    this.db.exec(`
-      UPDATE client_acceptance_events
-      SET locked_currency = COALESCE(
-        (
-          SELECT r.quoted_currency
-          FROM task_commercial_compilation_revisions r
-          WHERE r.task_id = client_acceptance_events.task_id
-            AND r.revision = client_acceptance_events.revision
-          LIMIT 1
-        ),
-        (
-          SELECT COALESCE(d.locked_accepted_currency, d.quoted_currency)
-          FROM commercial_deal_ledger d
-          WHERE d.proposal_task_id = client_acceptance_events.task_id
-          LIMIT 1
-        ),
-        (
-          SELECT c.quoted_currency
-          FROM task_commercial_compilations c
-          WHERE c.task_id = client_acceptance_events.task_id
-          LIMIT 1
-        )
-      )
-      WHERE kind = 'accepted' AND locked_currency IS NULL;
-    `);
-    const hasCliStateTable =
-      this.db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_cli_memory_state'",
-        )
-        .get() !== undefined;
-    if (hasCliStateTable) {
-      ensureColumns("platform_cli_memory_state", [
-        {
-          name: "commercial_rules_memory_synced",
-          definition: "INTEGER NOT NULL DEFAULT 1",
-        },
-      ]);
-    }
-    // Backfill legacy pre-migration `task_commercial_compilations` rows for `is_sample` and `payment_splits_override_json`
-    // preserving exact saved deal payment splits unconditionally across schema upgrades!
-    this.db.exec(`
-      UPDATE task_commercial_compilations
-      SET is_sample = 1
-      WHERE COALESCE(is_sample, 0) = 0
-        AND (
-          source_intake_session_id IN (
-            SELECT intake_session_id FROM public_intake_sessions WHERE COALESCE(is_sample, 0) = 1
-          )
-          OR task_id IN (
-            SELECT proposal_task_id FROM commercial_deal_ledger WHERE is_sample = 1 AND proposal_task_id IS NOT NULL
-          )
-        );
-      UPDATE task_commercial_compilations
-      SET payment_splits_override_json = payment_splits_pct_json
-      WHERE payment_splits_override_json IS NULL;
-    `);
-    ensureGoldenPathsSchema(this.db);
-    ensureColumns("platform_paired_device_credentials", [
-      { name: "revoked_at", definition: "TEXT DEFAULT NULL" },
-      { name: "last_seen_at", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("platform_bot_schedules", [
-      { name: "cron_expr", definition: "TEXT DEFAULT NULL" },
-      { name: "interval_minutes", definition: "INTEGER DEFAULT NULL" },
-      { name: "next_run_at", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("social_posts", [
-      { name: "explicit_tags_json", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("im_messages", [
-      { name: "sender_snapshot_json", definition: "TEXT DEFAULT NULL" },
-    ]);
-    ensureColumns("platform_bot_memories", [
-      { name: "normalized_rule_text", definition: "TEXT DEFAULT NULL" },
-    ]);
-    // Migrate legacy `screening_sessions` so `assistant_bot_actor_id` is nullable (ON DELETE SET NULL)
-    // and preserves historical sessions + bot snapshot identity even after a custom gatekeeper Bot is deleted.
-    const scrColInfo = this.db
-      .prepare("PRAGMA table_info(screening_sessions)")
-      .all() as { readonly name: string; readonly notnull: number }[];
-    const scrBotCol = scrColInfo.find(
-      (c) => c.name === "assistant_bot_actor_id",
-    );
-    const hasScrSnapshotCol = scrColInfo.some(
-      (c) => c.name === "assistant_bot_snapshot_json",
-    );
-    const hasScrAutoActiveCol = scrColInfo.some(
-      (c) => c.name === "auto_screening_active",
-    );
-    const hasScrFollowupCol = scrColInfo.some(
-      (c) => c.name === "followup_count",
-    );
-    const hasScrLinkedProposalCol = scrColInfo.some(
-      (c) => c.name === "linked_proposal_task_id",
-    );
-    if (scrBotCol && scrBotCol.notnull === 1) {
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
-        this.db.exec(`
-          CREATE TABLE screening_sessions__history_mig (
-            session_id TEXT PRIMARY KEY,
-            source_kind TEXT NOT NULL CHECK (source_kind IN ('post', 'profile')),
-            source_post_id TEXT REFERENCES social_posts(post_id) ON DELETE SET NULL,
-            host_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-            applicant_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id),
-            assistant_bot_actor_id TEXT REFERENCES platform_actors(actor_id) ON DELETE SET NULL,
-            assistant_bot_snapshot_json TEXT DEFAULT NULL,
-            auto_screening_active INTEGER NOT NULL DEFAULT 1,
-            followup_count INTEGER NOT NULL DEFAULT 0,
-            thread_id TEXT NOT NULL REFERENCES im_threads(thread_id) ON DELETE CASCADE,
-            title TEXT NOT NULL,
-            criteria_summary TEXT NOT NULL DEFAULT '',
-            reject_rules TEXT NOT NULL DEFAULT '',
-            questions_to_ask TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'collecting' CHECK (status IN ('collecting', 'matched', 'borderline', 'mismatched', 'handed_off', 'declined')),
-            status_label_zh TEXT NOT NULL DEFAULT 'AI 正在了解情况',
-            match_score INTEGER DEFAULT NULL,
-            applicant_summary TEXT NOT NULL DEFAULT '',
-            reason_summary TEXT NOT NULL DEFAULT '',
-            qa_highlights_json TEXT NOT NULL DEFAULT '[]',
-            linked_proposal_task_id TEXT DEFAULT NULL,
-            handed_off_at TEXT DEFAULT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-          INSERT INTO screening_sessions__history_mig (
-            session_id, source_kind, source_post_id, host_actor_id, applicant_actor_id,
-            assistant_bot_actor_id, assistant_bot_snapshot_json, auto_screening_active, followup_count,
-            thread_id, title, criteria_summary, reject_rules, questions_to_ask,
-            status, status_label_zh, match_score, applicant_summary, reason_summary,
-            qa_highlights_json, linked_proposal_task_id, handed_off_at, created_at, updated_at
-          )
-          SELECT
-            session_id, source_kind, source_post_id, host_actor_id, applicant_actor_id,
-            assistant_bot_actor_id,
-            ${hasScrSnapshotCol ? "assistant_bot_snapshot_json" : "NULL"},
-            ${hasScrAutoActiveCol ? "COALESCE(auto_screening_active, 1)" : "CASE WHEN status IN ('handed_off', 'declined') THEN 0 ELSE 1 END"},
-            ${hasScrFollowupCol ? "COALESCE(followup_count, 0)" : "0"},
-            thread_id, title, criteria_summary, reject_rules, questions_to_ask,
-            status, status_label_zh, match_score, applicant_summary, reason_summary,
-            qa_highlights_json,
-            ${hasScrLinkedProposalCol ? "linked_proposal_task_id" : "NULL"},
-            handed_off_at, created_at, updated_at
-          FROM screening_sessions;
-          DROP TABLE screening_sessions;
-          ALTER TABLE screening_sessions__history_mig RENAME TO screening_sessions;
-          CREATE INDEX IF NOT EXISTS idx_screening_sessions_host ON screening_sessions(host_actor_id, updated_at DESC);
-          CREATE INDEX IF NOT EXISTS idx_screening_sessions_applicant ON screening_sessions(applicant_actor_id, updated_at DESC);
-          CREATE INDEX IF NOT EXISTS idx_screening_sessions_post ON screening_sessions(source_post_id, applicant_actor_id);
-          CREATE INDEX IF NOT EXISTS idx_screening_sessions_thread ON screening_sessions(thread_id);
-        `);
-        this.db.exec("COMMIT;");
-      } catch (error) {
-        try {
-          this.db.exec("ROLLBACK;");
-        } catch {
-          // Ignore rollback failure
-        }
-        throw error;
-      } finally {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    } else {
-      ensureColumns("screening_sessions", [
-        { name: "assistant_bot_snapshot_json", definition: "TEXT DEFAULT NULL" },
-        {
-          name: "auto_screening_active",
-          definition: "INTEGER NOT NULL DEFAULT 1",
-        },
-        { name: "followup_count", definition: "INTEGER NOT NULL DEFAULT 0" },
-        { name: "linked_proposal_task_id", definition: "TEXT DEFAULT NULL" },
-      ]);
-    }
-    ensureColumns("public_intake_sessions", [
-      { name: "counted_matched", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "counted_shielded", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "linked_proposal_task_id", definition: "TEXT DEFAULT NULL" },
-      { name: "linked_thread_id", definition: "TEXT DEFAULT NULL" },
-    ]);
-    // Backfill normalized_rule_text for existing bot playbook memories and create dedup index
-    const unnormalizedMemories = this.db
-      .prepare(
-        "SELECT memory_id, owner_actor_id, bot_actor_id, rule_kind, rule_text FROM platform_bot_memories WHERE normalized_rule_text IS NULL ORDER BY created_at ASC",
-      )
-      .all() as {
-      readonly memory_id: string;
-      readonly owner_actor_id: string;
-      readonly bot_actor_id: string;
-      readonly rule_kind: string;
-      readonly rule_text: string;
-    }[];
-    if (unnormalizedMemories.length > 0) {
-      const seenKeys = new Set<string>(
-        (
-          this.db
-            .prepare(
-              "SELECT owner_actor_id, bot_actor_id, rule_kind, normalized_rule_text FROM platform_bot_memories WHERE normalized_rule_text IS NOT NULL",
-            )
-            .all() as {
-            readonly owner_actor_id: string;
-            readonly bot_actor_id: string;
-            readonly rule_kind: string;
-            readonly normalized_rule_text: string;
-          }[]
-        ).map(
-          (r) =>
-            `${r.owner_actor_id}::${r.bot_actor_id}::${r.rule_kind}::${r.normalized_rule_text}`,
-        ),
-      );
-      const updMem = this.db.prepare(
-        "UPDATE platform_bot_memories SET normalized_rule_text = ? WHERE memory_id = ?",
-      );
-      const delDupMem = this.db.prepare(
-        "DELETE FROM platform_bot_memories WHERE memory_id = ?",
-      );
-      for (const m of unnormalizedMemories) {
-        const norm = normalizePlaybookRuleTextForDedup(m.rule_text);
-        const key = `${m.owner_actor_id}::${m.bot_actor_id}::${m.rule_kind}::${norm}`;
-        if (seenKeys.has(key)) {
-          delDupMem.run(m.memory_id);
-        } else {
-          seenKeys.add(key);
-          updMem.run(norm, m.memory_id);
-        }
-      }
-    }
-    this.db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_memories_dedup
-        ON platform_bot_memories(owner_actor_id, bot_actor_id, rule_kind, normalized_rule_text)
-        WHERE normalized_rule_text IS NOT NULL;
-    `);
-
-    // 10k-50k single-node composite indexes covering hot EXPLAIN QUERY PLAN paths
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_actors_owner_kind_created ON platform_actors(owner_actor_id, kind, created_at);
-      CREATE INDEX IF NOT EXISTS idx_tasks_requester_updated ON workspace_tasks(requested_by_actor_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_tasks_thread_decision ON workspace_tasks(thread_id, needs_user_decision);
-      CREATE INDEX IF NOT EXISTS idx_im_messages_task_seq ON im_messages(task_id, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_im_threads_kind_public ON im_threads(thread_kind, is_public);
-      CREATE INDEX IF NOT EXISTS idx_screening_kind_post_status ON screening_sessions(source_kind, source_post_id, status);
-      CREATE INDEX IF NOT EXISTS idx_social_posts_author_created ON social_posts(author_actor_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_social_posts_channel_created ON social_posts(channel_thread_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_runner_jobs_task_status ON runner_bot_jobs(task_id, status);
-      CREATE INDEX IF NOT EXISTS idx_runner_jobs_owner_status ON runner_bot_jobs(owner_actor_id, status);
-      CREATE INDEX IF NOT EXISTS idx_runner_jobs_msg_status ON runner_bot_jobs(bot_message_id, status);
-      CREATE INDEX IF NOT EXISTS idx_runner_jobs_due ON runner_bot_jobs(status, lease_expires_at)
-        WHERE status IN ('claimed', 'running', 'stop_requested') AND lease_expires_at IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_platform_uploads_sha256 ON platform_uploads(sha256);
-      CREATE INDEX IF NOT EXISTS idx_bot_schedules_due ON platform_bot_schedules(status, next_run_at);
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS im_messages_fts USING fts5(
-        message_id UNINDEXED,
-        thread_id,
-        body_tok,
-        attachment_tok,
-        tokenize = "unicode61 tokenchars '_-'"
-      );
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS social_comments_fts USING fts5(
-        comment_id UNINDEXED,
-        post_id UNINDEXED,
-        body_tok,
-        tokenize = "unicode61 tokenchars '_-'"
-      );
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS actors_fts USING fts5(
-        actor_id UNINDEXED,
-        handle_tok,
-        display_name_tok,
-        role_title_tok,
-        bio_tok,
-        tokenize = "unicode61 tokenchars '_-'"
-      );
-
-      -- Drop raw untokenized insert/update triggers so syncMessageFtsIndex / syncCommentFtsIndex
-      -- do not incur double FTS write amplification on every message/comment write.
-      DROP TRIGGER IF EXISTS trg_im_messages_fts_ai;
-      DROP TRIGGER IF EXISTS trg_im_messages_fts_au_body;
-      DROP TRIGGER IF EXISTS trg_social_comments_fts_ai;
-
-      CREATE TRIGGER IF NOT EXISTS trg_im_messages_fts_au_retract
-      AFTER UPDATE OF retracted_at ON im_messages
-      WHEN NEW.retracted_at IS NOT NULL
-      BEGIN
-        DELETE FROM im_messages_fts WHERE message_id = OLD.message_id;
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_im_messages_fts_ad
-      AFTER DELETE ON im_messages
-      BEGIN
-        DELETE FROM im_messages_fts WHERE message_id = OLD.message_id;
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_social_comments_fts_ad
-      AFTER DELETE ON social_comments
-      BEGIN
-        DELETE FROM social_comments_fts WHERE comment_id = OLD.comment_id;
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_actors_fts_ad
-      AFTER DELETE ON platform_actors
-      BEGIN
-        DELETE FROM actors_fts WHERE actor_id = OLD.actor_id;
-      END;
-    `);
-
-    // Migrate shared system bots owned by `act_alice` in upgraded workspaces so they stay unowned (`owner_actor_id = NULL`)
-    this.db.exec(`
-      UPDATE platform_actors
-      SET owner_actor_id = NULL
-      WHERE kind = 'bot'
-        AND handle IN ('doc_helper', 'data_helper', 'screening_helper', 'guide', 'agy_architect', 'agy_reviewer', 'claude_reviewer')
-        AND owner_actor_id = 'act_alice';
-    `);
-    initA2ASchema(this.db);
+    initPlatformSchema(this.db);
     this.stmtCache.clear();
-    const unigramMigrated = this.db
-      .prepare(
-        "SELECT meta_value FROM platform_meta WHERE meta_key = 'fts_unigram_v14_migrated'",
-      )
-      .get() as { readonly meta_value: string } | undefined;
-    if (unigramMigrated?.meta_value !== "1") {
-      const hasExistingRows =
-        this.db.prepare("SELECT 1 FROM im_messages LIMIT 1").get() !==
-          undefined ||
-        this.db.prepare("SELECT 1 FROM social_posts LIMIT 1").get() !==
-          undefined ||
-        this.db.prepare("SELECT 1 FROM social_comments LIMIT 1").get() !==
-          undefined ||
-        this.db.prepare("SELECT 1 FROM platform_actors LIMIT 1").get() !==
-          undefined;
-      if (!hasExistingRows) {
-        this.db
-          .prepare(
-            `INSERT OR REPLACE INTO platform_meta (meta_key, meta_value, updated_at)
-             VALUES ('fts_unigram_v14_migrated', '1', ?)`,
-          )
-          .run(new Date().toISOString());
-        this.needsFtsUnigramV14Migration = false;
-      } else {
-        this.needsFtsUnigramV14Migration = true;
-      }
-    } else {
-      this.needsFtsUnigramV14Migration = false;
-    }
-
+    this.fts.inspectMigration();
     this.backfillDealMilestonesForSignedContractsIfMissing();
-
-    if (!this.needsFtsUnigramV14Migration) {
-      this.backfillFtsIndexesIfEmpty();
-    }
-  }
-
-  private tokenizeForIndexedFts(text: string): string {
-    if (!text || text.trim().length === 0) {
-      return "";
-    }
-    const base = tokenizeForFts5(text);
-    const normalized = text.normalize("NFKC").toLowerCase();
-    const rawIdents = normalized.match(/[a-z0-9]+(?:[_-][a-z0-9]+)+/g);
-    if (!rawIdents || rawIdents.length === 0) {
-      return base;
-    }
-    const extra = Array.from(new Set(rawIdents)).join(" ");
-    return base.length > 0 ? `${base} ${extra}` : extra;
-  }
-
-  private buildMessageAttachmentSearchText(
-    attachmentsJson: string,
-    uploadExcerptMap?: ReadonlyMap<
-      string,
-      { readonly filename: string; readonly text_excerpt: string | null }
-    >,
-  ): string {
-    if (!attachmentsJson || attachmentsJson === "[]") {
-      return "";
-    }
-    const atts = safeJsonParse<PlatformMessageAttachment[]>(attachmentsJson, []);
-    if (atts.length === 0) {
-      return "";
-    }
-    const parts: string[] = [];
-    for (const att of atts) {
-      if (att.title) parts.push(att.title);
-      if (att.filename) parts.push(att.filename);
-      if (att.content) parts.push(att.content);
-      if (att.bot_handle) parts.push(att.bot_handle);
-      if (att.bot_display_name) parts.push(att.bot_display_name);
-      if (att.bot_role_title) parts.push(att.bot_role_title);
-      if (att.upload_id) {
-        const up = uploadExcerptMap
-          ? uploadExcerptMap.get(att.upload_id)
-          : (this.prepareStmt(
-              "SELECT filename, text_excerpt FROM platform_uploads WHERE upload_id = ?",
-            ).get(att.upload_id) as
-              | { readonly filename: string; readonly text_excerpt: string | null }
-              | undefined);
-        if (up) {
-          if (up.filename) parts.push(up.filename);
-          if (up.text_excerpt) parts.push(up.text_excerpt);
-        }
-      }
-    }
-    return parts.join(" ");
-  }
-
-  private syncMessageFtsIndex(params: MessageFtsInput): void {
-    this.deleteMessageFtsIndex(params.messageId);
-    this.insertMessageFtsEntry(params);
-  }
-
-  private insertMessageFtsEntry(params: MessageFtsInput): void {
-    if (params.retractedAt || params.streamingState === "streaming") {
-      return;
-    }
-    const bodyTok = this.tokenizeForIndexedFts(params.body);
-    const attachmentText = this.buildMessageAttachmentSearchText(
-      params.attachmentsJson,
-    );
-    const attachmentTok = this.tokenizeForIndexedFts(attachmentText);
-    this.prepareStmt(
-      `INSERT INTO im_messages_fts (message_id, thread_id, body_tok, attachment_tok)
-       VALUES (?, ?, ?, ?)`,
-    ).run(params.messageId, params.threadId, bodyTok, attachmentTok);
-  }
-
-  private deleteMessageFtsIndex(messageId: string): void {
-    this.prepareStmt("DELETE FROM im_messages_fts WHERE message_id = ?").run(
-      messageId,
-    );
-  }
-
-  private syncCommentFtsIndex(params: {
-    readonly commentId: string;
-    readonly postId: string;
-    readonly body: string;
-  }): void {
-    this.prepareStmt("DELETE FROM social_comments_fts WHERE comment_id = ?").run(
-      params.commentId,
-    );
-    this.prepareStmt(
-      `INSERT INTO social_comments_fts (comment_id, post_id, body_tok)
-       VALUES (?, ?, ?)`,
-    ).run(params.commentId, params.postId, this.tokenizeForIndexedFts(params.body));
-  }
-
-  private syncPostFtsIndexById(postId: string): void {
-    this.prepareStmt("DELETE FROM dist_posts_fts WHERE post_id = ?").run(postId);
-    if (this.governance.isTargetModeratedRemoved("post", postId)) {
-      return;
-    }
-    const row = this.prepareStmt(
-      `SELECT p.post_id, p.title, p.body, p.tags_json, p.artifact_json,
-              a.handle AS author_handle, a.display_name AS author_display_name,
-              e.keywords_json, e.geo_city, e.geo_district,
-              c.title AS circle_title, c.slug AS circle_slug
-       FROM social_posts p
-       LEFT JOIN platform_actors a ON a.actor_id = p.author_actor_id
-       LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
-       LEFT JOIN dist_circles c ON c.circle_id = e.primary_circle_id
-       WHERE p.post_id = ?
-       LIMIT 1`,
-    ).get(postId) as
-      | {
-          readonly post_id: string;
-          readonly title: string;
-          readonly body: string;
-          readonly tags_json: string;
-          readonly artifact_json: string | null;
-          readonly author_handle: string | null;
-          readonly author_display_name: string | null;
-          readonly keywords_json: string | null;
-          readonly geo_city: string | null;
-          readonly geo_district: string | null;
-          readonly circle_title: string | null;
-          readonly circle_slug: string | null;
-        }
-      | undefined;
-    if (!row) {
-      return;
-    }
-    const tags =
-      row.tags_json && row.tags_json !== "[]"
-        ? safeJsonParse<string[]>(row.tags_json, [])
-        : [];
-    const keywords =
-      row.keywords_json && row.keywords_json !== "[]"
-        ? safeJsonParse<string[]>(row.keywords_json, [])
-        : [];
-    const artifact = row.artifact_json
-      ? safeJsonParse<PlatformPostArtifact | null>(row.artifact_json, null)
-      : null;
-    const keywordParts: string[] = [];
-    if (keywords.length > 0) keywordParts.push(...keywords);
-    if (tags.length > 0) keywordParts.push(...tags);
-    if (row.author_handle) keywordParts.push(row.author_handle);
-    if (row.author_display_name) keywordParts.push(row.author_display_name);
-    if (artifact) {
-      if (artifact.title) keywordParts.push(artifact.title);
-      if (artifact.filename) keywordParts.push(artifact.filename);
-      if (artifact.content) {
-        keywordParts.push(artifact.content.slice(0, 1200));
-      }
-    }
-    const circleText =
-      row.circle_title || row.circle_slug
-        ? `${row.circle_title ?? ""} ${row.circle_slug ?? ""}`.trim()
-        : "";
-    const geoText =
-      row.geo_city || row.geo_district
-        ? `${row.geo_city ?? ""} ${row.geo_district ?? ""}`.trim()
-        : "";
-    this.prepareStmt(
-      `INSERT INTO dist_posts_fts (
-         post_id, title_tok, body_tok, keywords_tok, circle_tok, geo_tok
-       ) VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(
-      row.post_id,
-      tokenizeForFts5(row.title),
-      tokenizeForFts5(row.body),
-      keywordParts.length > 0 ? tokenizeForFts5(keywordParts.join(" ")) : "",
-      circleText.length > 0 ? tokenizeForFts5(circleText) : "",
-      geoText.length > 0 ? tokenizeForFts5(geoText) : "",
-    );
-  }
-
-  private syncPostFtsIndexesForAuthor(actorId: string): void {
-    const postRows = this.prepareStmt(
-      "SELECT post_id FROM social_posts WHERE author_actor_id = ?",
-    ).all(actorId) as { readonly post_id: string }[];
-    for (const r of postRows) {
-      this.syncPostFtsIndexById(r.post_id);
-    }
-  }
-
-  private syncPostFtsIndexesForCircle(circleId: string): void {
-    const postRows = this.prepareStmt(
-      "SELECT post_id FROM dist_post_enrichments WHERE primary_circle_id = ?",
-    ).all(circleId) as { readonly post_id: string }[];
-    for (const r of postRows) {
-      this.syncPostFtsIndexById(r.post_id);
-    }
+    this.fts.backfillIfEmpty();
   }
 
   private pruneSocialPostRateLimitBuckets(nowMs: number): void {
@@ -8998,525 +6597,6 @@ export class PlatformStore {
     this.recentPostTimestampsByActor.set(actorId, recent);
   }
 
-  private syncActorFtsIndex(params: {
-    readonly actorId: string;
-    readonly handle: string;
-    readonly displayName: string;
-    readonly roleTitle: string;
-    readonly bio: string;
-  }): void {
-    this.prepareStmt("DELETE FROM actors_fts WHERE actor_id = ?").run(
-      params.actorId,
-    );
-    this.prepareStmt(
-      `INSERT INTO actors_fts (actor_id, handle_tok, display_name_tok, role_title_tok, bio_tok)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run(
-      params.actorId,
-      this.tokenizeForIndexedFts(params.handle),
-      this.tokenizeForIndexedFts(params.displayName),
-      this.tokenizeForIndexedFts(params.roleTitle),
-      this.tokenizeForIndexedFts(params.bio),
-    );
-  }
-
-  private syncActorFtsIndexById(actorId: string): void {
-    const row = this.prepareStmt(
-      `SELECT actor_id, handle, display_name, role_title, bio
-       FROM platform_actors
-       WHERE actor_id = ?`,
-    ).get(actorId) as
-      | {
-          readonly actor_id: string;
-          readonly handle: string;
-          readonly display_name: string;
-          readonly role_title: string;
-          readonly bio: string;
-        }
-      | undefined;
-    if (!row) {
-      this.prepareStmt("DELETE FROM actors_fts WHERE actor_id = ?").run(actorId);
-      return;
-    }
-    this.syncActorFtsIndex({
-      actorId: row.actor_id,
-      handle: row.handle,
-      displayName: row.display_name,
-      roleTitle: row.role_title,
-      bio: row.bio,
-    });
-  }
-
-  private syncMissingActorsFts(): void {
-    if(isPostgres(this.db)){
-      // Bound both process memory and SQL round trips on first boot following
-      // a bulk import. Lock just this page of source rows before tokenizing.
-      let cursor="";
-      for(;;){
-        const page=this.runInTransaction(()=>{
-          const rows=pgNative(this.db,`SELECT a.actor_id,a.handle,a.display_name,a.role_title,a.bio
-            FROM platform_actors a WHERE a.actor_id>$1 AND NOT EXISTS
-              (SELECT 1 FROM actors_fts f WHERE f.actor_id=a.actor_id)
-            ORDER BY a.actor_id LIMIT 512 FOR UPDATE OF a`,[cursor]).rows;
-          if(!rows.length)return 0;
-          const values=rows.map(a=>[a.actor_id,...[a.handle,a.display_name,a.role_title,a.bio]
-            .map(v=>this.tokenizeForIndexedFts(String(v??"")))]);
-          pgNative(this.db,`INSERT INTO actors_fts(actor_id,handle_tok,display_name_tok,role_title_tok,bio_tok)
-            SELECT item->>0,item->>1,item->>2,item->>3,item->>4
-            FROM jsonb_array_elements($1::jsonb) AS b(item)
-            WHERE NOT EXISTS (SELECT 1 FROM actors_fts f WHERE f.actor_id=item->>0)`,[JSON.stringify(values)]);
-          cursor=String(rows.at(-1)?.actor_id);
-          return rows.length;
-        });
-        if(page<512)return;
-      }
-    }
-    const actorCountRow = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM platform_actors")
-      .get() as { readonly cnt: number };
-    const ftsCountRow = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM actors_fts")
-      .get() as { readonly cnt: number };
-    if (actorCountRow.cnt === 0) {
-      return;
-    }
-    if (ftsCountRow.cnt === actorCountRow.cnt && ftsCountRow.cnt > 0) {
-      return;
-    }
-    const existingIds = new Set<string>(
-      (
-        this.db.prepare("SELECT actor_id FROM actors_fts").all() as {
-          readonly actor_id: string;
-        }[]
-      ).map((r) => r.actor_id),
-    );
-    const allActors = this.db
-      .prepare(
-        "SELECT actor_id, handle, display_name, role_title, bio FROM platform_actors",
-      )
-      .all() as {
-      readonly actor_id: string;
-      readonly handle: string;
-      readonly display_name: string;
-      readonly role_title: string;
-      readonly bio: string;
-    }[];
-    const missing = allActors.filter((a) => !existingIds.has(a.actor_id));
-    if (missing.length === 0) {
-      return;
-    }
-    this.runInTransaction(() => {
-      const insertStmt = this.db.prepare(
-        `INSERT INTO actors_fts (actor_id, handle_tok, display_name_tok, role_title_tok, bio_tok)
-         VALUES (?, ?, ?, ?, ?)`,
-      );
-      for (const a of missing) {
-        insertStmt.run(
-          a.actor_id,
-          this.tokenizeForIndexedFts(a.handle),
-          this.tokenizeForIndexedFts(a.display_name),
-          this.tokenizeForIndexedFts(a.role_title),
-          this.tokenizeForIndexedFts(a.bio),
-        );
-      }
-    });
-  }
-
-  private syncMissingFtsAfterCloudSync(actorId: string): void {
-    // Re-sync this actor & any custom bots owned by this actor into actors_fts
-    const actorRows = this.db
-      .prepare(
-        `SELECT actor_id, handle, display_name, role_title, bio
-         FROM platform_actors
-         WHERE actor_id = ? OR owner_actor_id = ?`,
-      )
-      .all(actorId, actorId) as {
-      readonly actor_id: string;
-      readonly handle: string;
-      readonly display_name: string;
-      readonly role_title: string;
-      readonly bio: string;
-    }[];
-    for (const a of actorRows) {
-      this.syncActorFtsIndex({
-        actorId: a.actor_id,
-        handle: a.handle,
-        displayName: a.display_name,
-        roleTitle: a.role_title,
-        bio: a.bio,
-      });
-    }
-
-    // Re-sync saved messages thread into im_messages_fts (cloud-sync inserts saved notes directly)
-    const savedThread = this.db
-      .prepare(
-        `SELECT t.thread_id
-         FROM im_threads t
-         JOIN im_members m ON m.thread_id = t.thread_id
-         WHERE t.is_saved_messages = 1 AND m.actor_id = ?
-         LIMIT 1`,
-      )
-      .get(actorId) as { readonly thread_id: string } | undefined;
-    if (savedThread) {
-      const msgs = this.db
-        .prepare(
-          `SELECT message_id, thread_id, body, attachments_json, retracted_at, streaming_state
-           FROM im_messages
-           WHERE thread_id = ?`,
-        )
-        .all(savedThread.thread_id) as {
-        readonly message_id: string;
-        readonly thread_id: string;
-        readonly body: string;
-        readonly attachments_json: string;
-        readonly retracted_at: string | null;
-        readonly streaming_state: PlatformStreamingState;
-      }[];
-      // FTS5 stores message_id UNINDEXED. Clearing it per message scans
-      // the full index repeatedly. Replace only this owner's saved thread
-      // inside the refresh transaction, including when it is now empty.
-      this.prepareStmt("DELETE FROM im_messages_fts WHERE thread_id = ?").run(
-        savedThread.thread_id,
-      );
-      for (const m of msgs) {
-        this.insertMessageFtsEntry({
-          messageId: m.message_id,
-          threadId: m.thread_id,
-          body: m.body,
-          attachmentsJson: m.attachments_json,
-          retractedAt: m.retracted_at,
-          streamingState: m.streaming_state,
-        });
-      }
-    }
-  }
-
-  private backfillFtsIndexesIfEmpty(): void {
-    const ftsMsgAny = this.db
-      .prepare("SELECT 1 FROM im_messages_fts LIMIT 1")
-      .get();
-    if (!ftsMsgAny) {
-      const msgAny = this.db
-        .prepare("SELECT 1 FROM im_messages WHERE retracted_at IS NULL LIMIT 1")
-        .get();
-      if (msgAny) {
-        const uploadRows = this.db
-          .prepare(
-            "SELECT upload_id, filename, text_excerpt FROM platform_uploads WHERE text_excerpt IS NOT NULL OR filename != ''",
-          )
-          .all() as {
-          readonly upload_id: string;
-          readonly filename: string;
-          readonly text_excerpt: string | null;
-        }[];
-        const uploadMap = new Map<
-          string,
-          { readonly filename: string; readonly text_excerpt: string | null }
-        >();
-        for (const u of uploadRows) {
-          uploadMap.set(u.upload_id, u);
-        }
-        const rows = this.db
-          .prepare(
-            `SELECT message_id, thread_id, body, attachments_json
-             FROM im_messages
-             WHERE retracted_at IS NULL AND streaming_state != 'streaming'`,
-          )
-          .all() as {
-          readonly message_id: string;
-          readonly thread_id: string;
-          readonly body: string;
-          readonly attachments_json: string;
-        }[];
-        if (rows.length > 0) {
-          this.runInTransaction(() => {
-            const insertStmt = this.db.prepare(
-              `INSERT INTO im_messages_fts (message_id, thread_id, body_tok, attachment_tok)
-               VALUES (?, ?, ?, ?)`,
-            );
-            for (const r of rows) {
-              const bodyTok = this.tokenizeForIndexedFts(r.body);
-              const attText = this.buildMessageAttachmentSearchText(
-                r.attachments_json,
-                uploadMap,
-              );
-              const attTok = this.tokenizeForIndexedFts(attText);
-              insertStmt.run(r.message_id, r.thread_id, bodyTok, attTok);
-            }
-          });
-        }
-      }
-    }
-
-    const ftsCommentAny = this.db
-      .prepare("SELECT 1 FROM social_comments_fts LIMIT 1")
-      .get();
-    if (!ftsCommentAny) {
-      const commentAny = this.db
-        .prepare("SELECT 1 FROM social_comments LIMIT 1")
-        .get();
-      if (commentAny) {
-        const rows = this.db
-          .prepare(
-            `SELECT c.comment_id, c.post_id, c.body
-             FROM social_comments c
-             WHERE COALESCE((
-               SELECT ma.action FROM bc_moderation_actions ma
-               WHERE ma.target_kind = 'comment' AND ma.target_id = c.comment_id
-               ORDER BY ma.rowid DESC LIMIT 1
-             ), '') != 'admin_remove'`,
-          )
-          .all() as {
-          readonly comment_id: string;
-          readonly post_id: string;
-          readonly body: string;
-        }[];
-        if (rows.length > 0) {
-          this.runInTransaction(() => {
-            const insertStmt = this.db.prepare(
-              `INSERT INTO social_comments_fts (comment_id, post_id, body_tok)
-               VALUES (?, ?, ?)`,
-            );
-            for (const r of rows) {
-              insertStmt.run(
-                r.comment_id,
-                r.post_id,
-                this.tokenizeForIndexedFts(r.body),
-              );
-            }
-          });
-        }
-      }
-    }
-  }
-
-  private migrateFtsUnigramV14IfNeeded(): void {
-    if (!this.needsFtsUnigramV14Migration) {
-      const migrated = this.db
-        .prepare(
-          "SELECT meta_value FROM platform_meta WHERE meta_key = 'fts_unigram_v14_migrated'",
-        )
-        .get() as { readonly meta_value: string } | undefined;
-      if (migrated?.meta_value === "1") {
-        return;
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-    const uploadRows = this.db
-      .prepare(
-        "SELECT upload_id, filename, text_excerpt FROM platform_uploads WHERE text_excerpt IS NOT NULL OR filename != ''",
-      )
-      .all() as {
-      readonly upload_id: string;
-      readonly filename: string;
-      readonly text_excerpt: string | null;
-    }[];
-    const uploadMap = new Map<
-      string,
-      { readonly filename: string; readonly text_excerpt: string | null }
-    >();
-    for (const u of uploadRows) {
-      uploadMap.set(u.upload_id, u);
-    }
-
-    const hasDistPostsFts =
-      this.db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dist_posts_fts'",
-        )
-        .get() !== undefined;
-
-    this.runInTransaction(() => {
-      // 1. Rebuild im_messages_fts with CJK unigrams + bigrams
-      this.db.exec("DELETE FROM im_messages_fts;");
-      const msgRows = this.db
-        .prepare(
-          `SELECT message_id, thread_id, body, attachments_json
-           FROM im_messages
-           WHERE retracted_at IS NULL AND streaming_state != 'streaming'`,
-        )
-        .all() as {
-        readonly message_id: string;
-        readonly thread_id: string;
-        readonly body: string;
-        readonly attachments_json: string;
-      }[];
-      if (msgRows.length > 0) {
-        const insertMsgFts = this.db.prepare(
-          `INSERT INTO im_messages_fts (message_id, thread_id, body_tok, attachment_tok)
-           VALUES (?, ?, ?, ?)`,
-        );
-        for (const r of msgRows) {
-          const bodyTok = this.tokenizeForIndexedFts(r.body);
-          const attTok =
-            r.attachments_json && r.attachments_json !== "[]"
-              ? this.tokenizeForIndexedFts(
-                  this.buildMessageAttachmentSearchText(
-                    r.attachments_json,
-                    uploadMap,
-                  ),
-                )
-              : "";
-          insertMsgFts.run(r.message_id, r.thread_id, bodyTok, attTok);
-        }
-      }
-
-      // 2. Rebuild social_comments_fts with CJK unigrams + bigrams
-      this.db.exec("DELETE FROM social_comments_fts;");
-      const commentRows = this.db
-        .prepare(
-          `SELECT c.comment_id, c.post_id, c.body
-           FROM social_comments c
-           WHERE COALESCE((
-             SELECT ma.action FROM bc_moderation_actions ma
-             WHERE ma.target_kind = 'comment' AND ma.target_id = c.comment_id
-             ORDER BY ma.rowid DESC LIMIT 1
-           ), '') != 'admin_remove'`,
-        )
-        .all() as {
-        readonly comment_id: string;
-        readonly post_id: string;
-        readonly body: string;
-      }[];
-      if (commentRows.length > 0) {
-        const insertCommentFts = this.db.prepare(
-          `INSERT INTO social_comments_fts (comment_id, post_id, body_tok)
-           VALUES (?, ?, ?)`,
-        );
-        for (const r of commentRows) {
-          insertCommentFts.run(
-            r.comment_id,
-            r.post_id,
-            this.tokenizeForIndexedFts(r.body),
-          );
-        }
-      }
-
-      // 3. Rebuild actors_fts with CJK unigrams + bigrams
-      this.db.exec("DELETE FROM actors_fts;");
-      const actorRows = this.db
-        .prepare(
-          "SELECT actor_id, handle, display_name, role_title, bio FROM platform_actors",
-        )
-        .all() as {
-        readonly actor_id: string;
-        readonly handle: string;
-        readonly display_name: string;
-        readonly role_title: string;
-        readonly bio: string;
-      }[];
-      if (actorRows.length > 0) {
-        const insertActorFts = this.db.prepare(
-          `INSERT INTO actors_fts (actor_id, handle_tok, display_name_tok, role_title_tok, bio_tok)
-           VALUES (?, ?, ?, ?, ?)`,
-        );
-        for (const a of actorRows) {
-          insertActorFts.run(
-            a.actor_id,
-            this.tokenizeForIndexedFts(a.handle),
-            this.tokenizeForIndexedFts(a.display_name),
-            this.tokenizeForIndexedFts(a.role_title),
-            this.tokenizeForIndexedFts(a.bio),
-          );
-        }
-      }
-
-      // 4. Rebuild dist_posts_fts with CJK unigrams + bigrams
-      if (hasDistPostsFts) {
-        this.db.exec("DELETE FROM dist_posts_fts;");
-        const postRows = this.db
-          .prepare(
-            `SELECT p.post_id, p.title, p.body, p.tags_json, p.artifact_json,
-                    a.handle AS author_handle, a.display_name AS author_display_name,
-                    e.keywords_json, e.geo_city, e.geo_district,
-                    c.title AS circle_title, c.slug AS circle_slug
-             FROM social_posts p
-             LEFT JOIN platform_actors a ON a.actor_id = p.author_actor_id
-             LEFT JOIN dist_post_enrichments e ON e.post_id = p.post_id
-             LEFT JOIN dist_circles c ON c.circle_id = e.primary_circle_id
-             WHERE COALESCE((
-               SELECT ma.action FROM bc_moderation_actions ma
-               WHERE ma.target_kind = 'post' AND ma.target_id = p.post_id
-               ORDER BY ma.rowid DESC LIMIT 1
-             ), '') != 'admin_remove'`,
-          )
-          .all() as {
-          readonly post_id: string;
-          readonly title: string;
-          readonly body: string;
-          readonly tags_json: string;
-          readonly artifact_json: string | null;
-          readonly author_handle: string | null;
-          readonly author_display_name: string | null;
-          readonly keywords_json: string | null;
-          readonly geo_city: string | null;
-          readonly geo_district: string | null;
-          readonly circle_title: string | null;
-          readonly circle_slug: string | null;
-        }[];
-        if (postRows.length > 0) {
-          const insertPostFts = this.db.prepare(
-            `INSERT INTO dist_posts_fts (
-               post_id, title_tok, body_tok, keywords_tok, circle_tok, geo_tok
-             ) VALUES (?, ?, ?, ?, ?, ?)`,
-          );
-          for (const p of postRows) {
-            const tags =
-              p.tags_json && p.tags_json !== "[]"
-                ? safeJsonParse<string[]>(p.tags_json, [])
-                : [];
-            const keywords =
-              p.keywords_json && p.keywords_json !== "[]"
-                ? safeJsonParse<string[]>(p.keywords_json, [])
-                : [];
-            const artifact = p.artifact_json
-              ? safeJsonParse<PlatformPostArtifact | null>(p.artifact_json, null)
-              : null;
-            const keywordParts: string[] = [];
-            if (keywords.length > 0) keywordParts.push(...keywords);
-            if (tags.length > 0) keywordParts.push(...tags);
-            if (p.author_handle) keywordParts.push(p.author_handle);
-            if (p.author_display_name) keywordParts.push(p.author_display_name);
-            if (artifact) {
-              if (artifact.title) keywordParts.push(artifact.title);
-              if (artifact.filename) keywordParts.push(artifact.filename);
-              if (artifact.content) {
-                keywordParts.push(artifact.content.slice(0, 1200));
-              }
-            }
-            const circleText =
-              p.circle_title || p.circle_slug
-                ? `${p.circle_title ?? ""} ${p.circle_slug ?? ""}`.trim()
-                : "";
-            const geoText =
-              p.geo_city || p.geo_district
-                ? `${p.geo_city ?? ""} ${p.geo_district ?? ""}`.trim()
-                : "";
-            insertPostFts.run(
-              p.post_id,
-              tokenizeForFts5(p.title),
-              tokenizeForFts5(p.body),
-              keywordParts.length > 0
-                ? tokenizeForFts5(keywordParts.join(" "))
-                : "",
-              circleText.length > 0 ? tokenizeForFts5(circleText) : "",
-              geoText.length > 0 ? tokenizeForFts5(geoText) : "",
-            );
-          }
-        }
-      }
-
-      this.db
-        .prepare(
-          `INSERT OR REPLACE INTO platform_meta (meta_key, meta_value, updated_at)
-           VALUES ('fts_unigram_v14_migrated', '1', ?)`,
-        )
-        .run(nowIso);
-    });
-    this.needsFtsUnigramV14Migration = false;
-  }
-
   // ─── Internal Row Helpers ────────────────────────────────────────────────
 
   private mapActorRow(row: PublicActorRow): PublicActorView {
@@ -9567,7 +6647,7 @@ export class PlatformStore {
         nowIso,
       );
     const createdGuide = this.requireActorRowByHandle("guide");
-    this.syncActorFtsIndexById(createdGuide.actor_id);
+    this.fts.syncActorFtsIndexById(createdGuide.actor_id);
     return createdGuide;
   }
 
@@ -9601,7 +6681,7 @@ export class PlatformStore {
         nowIso,
       );
     const createdHelper = this.requireActorRowByHandle("screening_helper");
-    this.syncActorFtsIndexById(createdHelper.actor_id);
+    this.fts.syncActorFtsIndexById(createdHelper.actor_id);
     return createdHelper;
   }
 
@@ -9703,6 +6783,67 @@ export class PlatformStore {
         API_ERROR_CODES.NOT_FOUND,
         404,
         `Profile "@${handle}" not found.`,
+      );
+    }
+    return row;
+  }
+
+  // Keep raw lookups independent of hydration and viewer-specific permissions.
+  // Only call afterWrite for a record just inserted/updated by the same operation.
+  private afterWrite<T>(row: T | undefined): T {
+    if (row === undefined) throw new Error("Unable to read back the saved record");
+    return row;
+  }
+
+  private getDirectThreadRow(directPairKey: string): ThreadRow | undefined {
+    return this.prepareStmt(
+      "SELECT * FROM im_threads WHERE direct_pair_key = ?",
+    ).get(directPairKey) as ThreadRow | undefined;
+  }
+
+  private getMessageRow(messageId: string): MessageRow | undefined {
+    return this.prepareStmt(
+      "SELECT * FROM im_messages WHERE message_id = ?",
+    ).get(messageId) as MessageRow | undefined;
+  }
+
+  private getPostRow(postId: string): PostRow | undefined {
+    return this.prepareStmt(
+      "SELECT * FROM social_posts WHERE post_id = ?",
+    ).get(postId) as PostRow | undefined;
+  }
+
+  private getWorkspaceTaskRow(taskId: string): WorkspaceTaskRow | undefined {
+    return this.prepareStmt(
+      "SELECT * FROM workspace_tasks WHERE task_id = ?",
+    ).get(taskId) as WorkspaceTaskRow | undefined;
+  }
+
+  private getPublicIntakeLinkRow(linkId: string): PublicIntakeLinkRow | undefined {
+    return this.prepareStmt(
+      "SELECT * FROM public_intake_links WHERE link_id = ?",
+    ).get(linkId) as PublicIntakeLinkRow | undefined;
+  }
+
+  private getPublicIntakeSessionRow(intakeSessionId: string): PublicIntakeSessionRow | undefined {
+    return this.prepareStmt(
+      "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
+    ).get(intakeSessionId) as PublicIntakeSessionRow | undefined;
+  }
+
+  private getTaskCommercialCompilationRow(taskId: string): TaskCommercialCompilationRow | undefined {
+    return this.prepareStmt(
+      "SELECT * FROM task_commercial_compilations WHERE task_id = ?",
+    ).get(taskId) as TaskCommercialCompilationRow | undefined;
+  }
+
+  private requireWorkspaceTaskRow(taskId: string): WorkspaceTaskRow {
+    const row = this.getWorkspaceTaskRow(taskId);
+    if (!row) {
+      throw new BotCampApiError(
+        API_ERROR_CODES.NOT_FOUND,
+        404,
+        `Workspace task "${taskId}" not found.`,
       );
     }
     return row;
@@ -10164,7 +7305,7 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
-      this.syncActorFtsIndex({
+      this.fts.syncActorFtsIndex({
         actorId,
         handle: params.handle,
         displayName: params.displayName,
@@ -10621,7 +7762,7 @@ export class PlatformStore {
           .run(nowIso, actorId, gatekeeperBotActorId ?? "");
       }
 
-      this.syncActorFtsIndex({
+      this.fts.syncActorFtsIndex({
         actorId,
         handle: current.handle,
         displayName,
@@ -10630,7 +7771,7 @@ export class PlatformStore {
       });
 
       if (displayName !== current.display_name) {
-        this.syncPostFtsIndexesForAuthor(actorId);
+        this.fts.syncPostFtsIndexesForAuthor(actorId);
       }
     });
     return this.mapActorRow(this.requireActorRowById(actorId));
@@ -11629,9 +8770,7 @@ export class PlatformStore {
   ensureSavedMessagesThread(actorId: string): PlatformThreadSummary {
     const actor = this.requireActorRowById(actorId);
     const pairKey = `saved::${actor.actor_id}`;
-    const existing = this.db
-      .prepare("SELECT * FROM im_threads WHERE direct_pair_key = ?")
-      .get(pairKey) as ThreadRow | undefined;
+    const existing = this.getDirectThreadRow(pairKey);
     if (existing) {
       return this.hydrateThreadSummary(existing, actor.actor_id);
     }
@@ -11641,9 +8780,7 @@ export class PlatformStore {
     const threadId = `thr_saved_${actor.actor_id}`;
 
     return this.runInTransaction(() => {
-      const again = this.db
-        .prepare("SELECT * FROM im_threads WHERE direct_pair_key = ?")
-        .get(pairKey) as ThreadRow | undefined;
+      const again = this.getDirectThreadRow(pairKey);
       if (again) {
         return this.hydrateThreadSummary(again, actor.actor_id);
       }
@@ -11684,9 +8821,7 @@ export class PlatformStore {
     const guideBot = this.ensureGuideBotRow();
     const pairKey = buildDirectPairKey(actor.actor_id, guideBot.actor_id);
 
-    const existing = this.db
-      .prepare("SELECT * FROM im_threads WHERE direct_pair_key = ?")
-      .get(pairKey) as ThreadRow | undefined;
+    const existing = this.getDirectThreadRow(pairKey);
 
     if (existing) {
       this.ensureOnboardingProgressRow(actor.actor_id, existing.thread_id);
@@ -11697,9 +8832,7 @@ export class PlatformStore {
     const threadId = `thr_guide_${actor.actor_id}`;
 
     return this.runInTransaction(() => {
-      const again = this.db
-        .prepare("SELECT * FROM im_threads WHERE direct_pair_key = ?")
-        .get(pairKey) as ThreadRow | undefined;
+      const again = this.getDirectThreadRow(pairKey);
       if (again) {
         this.ensureOnboardingProgressRow(actor.actor_id, again.thread_id);
         return this.hydrateThreadSummary(again, actor.actor_id);
@@ -12049,9 +9182,7 @@ export class PlatformStore {
     this.assertNotBlockedEitherDirection(initiator.actor_id, target.actor_id);
 
     const pairKey = buildDirectPairKey(initiator.actor_id, target.actor_id);
-    const existing = this.db
-      .prepare("SELECT * FROM im_threads WHERE direct_pair_key = ?")
-      .get(pairKey) as ThreadRow | undefined;
+    const existing = this.getDirectThreadRow(pairKey);
 
     if (existing) {
       return Object.freeze({
@@ -13618,7 +10749,7 @@ export class PlatformStore {
     const effectiveStreamingState: PlatformStreamingState =
       params.streamingState ?? "final";
     if (effectiveStreamingState === "final") {
-      this.syncMessageFtsIndex({
+      this.fts.syncMessageFtsIndex({
         messageId,
         threadId: params.threadId,
         body: params.body,
@@ -13627,9 +10758,7 @@ export class PlatformStore {
       });
     }
 
-    const insertedRow = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(messageId) as unknown as MessageRow;
+    const insertedRow = this.afterWrite(this.getMessageRow(messageId));
 
     return {
       message: this.hydrateMessageRow(insertedRow, params.senderActorId),
@@ -14735,9 +11864,7 @@ export class PlatformStore {
     readonly thread: PlatformThreadSummary;
     readonly memberActorIds: readonly string[];
   } {
-    const row = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(params.messageId) as MessageRow | undefined;
+    const row = this.getMessageRow(params.messageId);
     if (!row) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -14798,7 +11925,7 @@ export class PlatformStore {
         row.message_id,
       );
 
-    this.syncMessageFtsIndex({
+    this.fts.syncMessageFtsIndex({
       messageId: row.message_id,
       threadId: row.thread_id,
       body: nextBody,
@@ -14806,9 +11933,7 @@ export class PlatformStore {
       streamingState: row.streaming_state,
     });
 
-    const updated = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(row.message_id) as unknown as MessageRow;
+    const updated = this.afterWrite(this.getMessageRow(row.message_id));
     const threadRow = this.requireThreadRow(row.thread_id);
 
     return Object.freeze({
@@ -14828,9 +11953,7 @@ export class PlatformStore {
     readonly deleted_upload_ids: readonly string[];
     readonly memberActorIds: readonly string[];
   } {
-    const row = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(params.messageId) as MessageRow | undefined;
+    const row = this.getMessageRow(params.messageId);
     if (!row) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -14894,7 +12017,7 @@ export class PlatformStore {
         )
         .run(nowIso, nowIso, row.message_id);
 
-      this.deleteMessageFtsIndex(row.message_id);
+      this.fts.deleteMessageFtsIndex(row.message_id);
 
       // Scrub any historical idempotency response snapshot referencing this message
       this.db
@@ -14949,9 +12072,7 @@ export class PlatformStore {
         }
       }
 
-      const updatedMsg = this.db
-        .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-        .get(row.message_id) as unknown as MessageRow;
+      const updatedMsg = this.afterWrite(this.getMessageRow(row.message_id));
       const updatedThread = this.requireThreadRow(thread.thread_id);
 
       return Object.freeze({
@@ -15063,9 +12184,7 @@ export class PlatformStore {
     const note = params.note?.trim() ?? "";
 
     if (messageId) {
-      const srcRow = this.db
-        .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-        .get(messageId) as MessageRow | undefined;
+      const srcRow = this.getMessageRow(messageId);
       if (!srcRow) {
         throw new BotCampApiError(
           API_ERROR_CODES.NOT_FOUND,
@@ -15113,9 +12232,7 @@ export class PlatformStore {
     }
 
     // Collect a Social Plaza post
-    const postRow = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(postId as string) as PostRow | undefined;
+    const postRow = this.getPostRow(postId as string);
     if (!postRow) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -16511,9 +13628,7 @@ export class PlatformStore {
     readonly created_at: string;
     readonly updated_at: string;
   } | null {
-    const row = this.prepareStmt(
-      "SELECT * FROM social_posts WHERE post_id = ?",
-    ).get(postId) as PostRow | undefined;
+    const row = this.getPostRow(postId);
     if (!row) {
       return null;
     }
@@ -16856,9 +13971,7 @@ export class PlatformStore {
         : {}),
     });
 
-    const row = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(postId) as unknown as PostRow;
+    const row = this.afterWrite(this.getPostRow(postId));
 
     if (screeningEnabled === 1) {
       const authorRow = this.getActorRowById(params.authorActorId);
@@ -16890,9 +14003,7 @@ export class PlatformStore {
     readonly isModeratedRemoved: boolean;
   } {
     this.requireActorRowById(params.actorId);
-    const existing = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(params.postId) as PostRow | undefined;
+    const existing = this.getPostRow(params.postId);
     if (!existing) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -17101,7 +14212,7 @@ export class PlatformStore {
           )
           .run(refreshedForwardBody, nowIso, existing.post_id);
         for (const fm of affectedForwards) {
-          this.syncMessageFtsIndex({
+          this.fts.syncMessageFtsIndex({
             messageId: fm.message_id,
             threadId: fm.thread_id,
             body: refreshedForwardBody,
@@ -17113,9 +14224,7 @@ export class PlatformStore {
       }
     });
 
-    const refreshed = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(existing.post_id) as unknown as PostRow;
+    const refreshed = this.afterWrite(this.getPostRow(existing.post_id));
     return Object.freeze({
       post: this.hydratePostRow(refreshed, params.actorId),
       targetActorIds: this.getSocialPostEventTargetActorIds(
@@ -17506,7 +14615,7 @@ export class PlatformStore {
         nowIso,
       );
 
-    this.syncCommentFtsIndex({
+    this.fts.syncCommentFtsIndex({
       commentId,
       postId: params.postId,
       body,
@@ -17537,9 +14646,7 @@ export class PlatformStore {
     readonly post: PlatformSocialPostView;
     readonly memberActorIds: readonly string[];
   } {
-    const postRow = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(params.postId) as PostRow | undefined;
+    const postRow = this.getPostRow(params.postId);
     if (
       !postRow ||
       this.governance.isTargetModeratedRemoved("post", postRow.post_id) ||
@@ -17623,9 +14730,7 @@ export class PlatformStore {
         forwardedPostId: params.postId,
       });
 
-      const updatedPostRow = this.db
-        .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-        .get(params.postId) as unknown as PostRow;
+      const updatedPostRow = this.afterWrite(this.getPostRow(params.postId));
 
       return Object.freeze({
         thread_id: resolvedThreadId,
@@ -18010,21 +15115,7 @@ export class PlatformStore {
     });
   }
 
-  inquireSocialPost(params: {
-    readonly postId: string;
-    readonly applicantActorId: string;
-    readonly initialMessage?: string;
-    readonly clientMessageId?: string;
-  }): {
-    readonly session: ScreeningSessionView | null;
-    readonly hostSession?: ScreeningSessionView | null;
-    readonly thread: PlatformThreadSummary;
-    readonly created: boolean;
-    readonly welcomeMessage: PlatformMessageView | null;
-    readonly initialMessageRecord: PlatformMessageView | null;
-    readonly initialMessageDeduplicated: boolean;
-    readonly memberActorIds: readonly string[];
-  } {
+  private inquiryBody(params: InquiryInput): string {
     const trimmedInitial = params.initialMessage?.trim() ?? "";
     if (trimmedInitial.length > 16_000) {
       throw new BotCampApiError(
@@ -18033,10 +15124,169 @@ export class PlatformStore {
         "initial_message must be at most 16000 characters.",
       );
     }
+    return trimmedInitial;
+  }
 
-    const postRow = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(params.postId) as PostRow | undefined;
+  private sendInquiryMessage(threadId: string, inquiry: InquiryParticipants) {
+    const { applicant, body, clientMessageId } = inquiry;
+    const sent = body ? this.sendMessage({
+      threadId,
+      senderActorId: applicant.actor_id,
+      body,
+      ...(clientMessageId ? { clientMessageId } : {}),
+    }) : null;
+    return {
+      initialMessageRecord: sent?.message ?? null,
+      initialMessageDeduplicated: sent?.deduplicated ?? false,
+    };
+  }
+
+  private openDirectInquiry(inquiry: InquiryParticipants): InquiryResult {
+    const { host, applicant } = inquiry;
+    const dm = this.createOrGetDirectThread(applicant.actor_id, host.handle);
+    const initial = this.sendInquiryMessage(dm.thread.thread_id, inquiry);
+    return Object.freeze({
+      session: null,
+      thread: this.getThreadSummaryForActor(dm.thread.thread_id, applicant.actor_id),
+      created: dm.created,
+      welcomeMessage: null,
+      ...initial,
+      memberActorIds: dm.memberActorIds,
+    });
+  }
+
+  private finishScreeningInquiry(
+    inquiry: InquiryParticipants,
+    sessionId: string,
+    threadId: string,
+    welcomeMessage: PlatformMessageView | null = null,
+    newPostId?: string,
+  ): InquiryResult {
+    const { applicant, host } = inquiry;
+    const initial = this.sendInquiryMessage(threadId, inquiry);
+    // A message can update the session. Read it back before producing both views.
+    const row = this.requireScreeningSessionRowById(sessionId);
+    const threadRow = this.requireThreadRow(threadId);
+    if (newPostId !== undefined) {
+      this.distribution.recordPostFeedback({
+        viewerActorId: applicant.actor_id,
+        postId: newPostId,
+        kind: "high_value",
+      });
+      this.distribution.touchPostActivity(newPostId);
+    }
+    return Object.freeze({
+      session: this.hydrateScreeningSessionRow(row, applicant.actor_id),
+      hostSession: this.hydrateScreeningSessionRow(row, host.actor_id),
+      thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
+      created: welcomeMessage !== null,
+      welcomeMessage,
+      ...initial,
+      memberActorIds: this.getThreadMemberActorIds(threadId),
+    });
+  }
+
+  private createScreeningInquiry(inquiry: InquiryParticipants, setup: ScreeningSetup): InquiryResult {
+    const { host, applicant } = inquiry;
+    const { source, assistantBot, sessionTitle, criteriaSummary, rejectRules, questionsToAsk, welcomeBody } = setup;
+    const existingRow = source.kind === "profile" ? source.superseded : undefined;
+    const postId = source.kind === "post" ? source.postId : null;
+    const nowIso = new Date().toISOString();
+    const sessionId = `scr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const threadId = `thr_scr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+
+    return this.runInTransaction(() => {
+      if (existingRow && existingRow.status !== "handed_off" && existingRow.status !== "declined") {
+        // Silence superseded profile screening session so old bot/config never interferes
+        this.db
+          .prepare(
+            `UPDATE im_threads SET bot_mode = 'mention_only', updated_at = ? WHERE thread_id = ?`,
+          )
+          .run(nowIso, existingRow.thread_id);
+        this.db
+          .prepare(
+            `UPDATE screening_sessions SET auto_screening_active = 0, updated_at = ? WHERE session_id = ?`,
+          )
+          .run(nowIso, existingRow.session_id);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO im_threads (
+             thread_id, thread_kind, direct_pair_key, handle, title, description,
+             avatar_hue, avatar_emoji, workspace_label, source_project_dir, is_public,
+             is_saved_messages, is_screening_thread, screening_session_id,
+             bot_mode, collab_mode, reviewer_bot_handle,
+             created_by_actor_id, created_at, updated_at, last_message_at
+           ) VALUES (?, 'group', NULL, NULL, ?, ?, ?, ?, NULL, NULL, 0, 0, 1, ?, 'smart', 'off', NULL, ?, ?, ?, ?)`,
+        )
+        .run(
+          threadId,
+          sessionTitle,
+          sliceByCodePoints(criteriaSummary, 260),
+          source.kind === "post" ? computeDefaultHue(sessionTitle) : host.avatar_hue,
+          source.kind === "post" ? "🤝" : "👋",
+          sessionId,
+          host.actor_id,
+          nowIso,
+          nowIso,
+          nowIso,
+        );
+
+      const insertMember = this.db.prepare(
+        `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
+         VALUES (?, ?, ?, 0, 0, 0, ?)`,
+      );
+      insertMember.run(threadId, host.actor_id, "owner", nowIso);
+      insertMember.run(threadId, applicant.actor_id, "member", nowIso);
+      insertMember.run(threadId, assistantBot.actor_id, "bot", nowIso);
+
+      this.db
+        .prepare(
+          `INSERT INTO screening_sessions (
+             session_id, source_kind, source_post_id, host_actor_id,
+             applicant_actor_id, assistant_bot_actor_id, thread_id,
+             title, criteria_summary, reject_rules, questions_to_ask,
+             status, status_label_zh, match_score, applicant_summary,
+             reason_summary, qa_highlights_json, handed_off_at,
+             auto_screening_active, followup_count,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'collecting', ?, NULL, '', '', '[]', NULL, 1, 0, ?, ?)`,
+        )
+        .run(
+          sessionId,
+          source.kind,
+          postId,
+          host.actor_id,
+          applicant.actor_id,
+          assistantBot.actor_id,
+          threadId,
+          sessionTitle,
+          criteriaSummary,
+          rejectRules,
+          questionsToAsk,
+          SCREENING_STATUS_LABELS.collecting,
+          nowIso,
+          nowIso,
+        );
+
+      const welcomeInserted = this.insertMessageInternal({
+        threadId,
+        senderActorId: assistantBot.actor_id,
+        messageKind: "text",
+        body: welcomeBody,
+        streamingState: "final",
+        createdAt: nowIso,
+      });
+      return this.finishScreeningInquiry(
+        inquiry, sessionId, threadId, welcomeInserted.message, postId ?? undefined,
+      );
+    });
+  }
+
+  inquireSocialPost(params: InquiryInput & { readonly postId: string }): InquiryResult {
+    const body = this.inquiryBody(params);
+    const postRow = this.getPostRow(params.postId);
     if (
       !postRow ||
       this.governance.isTargetModeratedRemoved("post", postRow.post_id) ||
@@ -18065,37 +15315,8 @@ export class PlatformStore {
     }
     this.assertNotBlockedEitherDirection(applicant.actor_id, host.actor_id);
 
-    // If post does not have AI screening enabled, fall back to direct chat with author
-    if (postRow.screening_enabled !== 1) {
-      const dm = this.createOrGetDirectThread(applicant.actor_id, host.handle);
-      let initialMessageRecord: PlatformMessageView | null = null;
-      let initialMessageDeduplicated = false;
-      if (trimmedInitial.length > 0) {
-        const sent = this.sendMessage({
-          threadId: dm.thread.thread_id,
-          senderActorId: applicant.actor_id,
-          body: trimmedInitial,
-          ...(params.clientMessageId
-            ? { clientMessageId: params.clientMessageId }
-            : {}),
-        });
-        initialMessageRecord = sent.message;
-        initialMessageDeduplicated = sent.deduplicated;
-      }
-      const refreshedThread = this.getThreadSummaryForActor(
-        dm.thread.thread_id,
-        applicant.actor_id,
-      );
-      return Object.freeze({
-        session: null,
-        thread: refreshedThread,
-        created: dm.created,
-        welcomeMessage: null,
-        initialMessageRecord,
-        initialMessageDeduplicated,
-        memberActorIds: dm.memberActorIds,
-      });
-    }
+    const inquiry = { applicant, host, body, clientMessageId: params.clientMessageId };
+    if (postRow.screening_enabled !== 1) return this.openDirectInquiry(inquiry);
 
     const existingRow = this.db
       .prepare(
@@ -18109,40 +15330,7 @@ export class PlatformStore {
       | undefined;
 
     if (existingRow) {
-      let initialMessageRecord: PlatformMessageView | null = null;
-      let initialMessageDeduplicated = false;
-      if (trimmedInitial.length > 0) {
-        const sent = this.sendMessage({
-          threadId: existingRow.thread_id,
-          senderActorId: applicant.actor_id,
-          body: trimmedInitial,
-          ...(params.clientMessageId
-            ? { clientMessageId: params.clientMessageId }
-            : {}),
-        });
-        initialMessageRecord = sent.message;
-        initialMessageDeduplicated = sent.deduplicated;
-      }
-      const refreshedRow = this.requireScreeningSessionRowById(
-        existingRow.session_id,
-      );
-      const threadRow = this.requireThreadRow(existingRow.thread_id);
-      return Object.freeze({
-        session: this.hydrateScreeningSessionRow(
-          refreshedRow,
-          applicant.actor_id,
-        ),
-        hostSession: this.hydrateScreeningSessionRow(
-          refreshedRow,
-          host.actor_id,
-        ),
-        thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
-        created: false,
-        welcomeMessage: null,
-        initialMessageRecord,
-        initialMessageDeduplicated,
-        memberActorIds: this.getThreadMemberActorIds(existingRow.thread_id),
-      });
+      return this.finishScreeningInquiry(inquiry, existingRow.session_id, existingRow.thread_id);
     }
 
     const assistantBot =
@@ -18172,145 +15360,15 @@ export class PlatformStore {
       600,
     );
 
-    const nowIso = new Date().toISOString();
-    const sessionId = `scr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
-    const threadId = `thr_scr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
-
-    return this.runInTransaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO im_threads (
-             thread_id, thread_kind, direct_pair_key, handle, title, description,
-             avatar_hue, avatar_emoji, workspace_label, source_project_dir, is_public,
-             is_saved_messages, is_screening_thread, screening_session_id,
-             bot_mode, collab_mode, reviewer_bot_handle,
-             created_by_actor_id, created_at, updated_at, last_message_at
-           ) VALUES (?, 'group', NULL, NULL, ?, ?, ?, '🤝', NULL, NULL, 0, 0, 1, ?, 'smart', 'off', NULL, ?, ?, ?, ?)`,
-        )
-        .run(
-          threadId,
-          sessionTitle,
-          sliceByCodePoints(criteriaSummary, 260),
-          computeDefaultHue(sessionTitle),
-          sessionId,
-          host.actor_id,
-          nowIso,
-          nowIso,
-          nowIso,
-        );
-
-      const insertMember = this.db.prepare(
-        `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
-         VALUES (?, ?, ?, 0, 0, 0, ?)`,
-      );
-      insertMember.run(threadId, host.actor_id, "owner", nowIso);
-      insertMember.run(threadId, applicant.actor_id, "member", nowIso);
-      insertMember.run(threadId, assistantBot.actor_id, "bot", nowIso);
-
-      this.db
-        .prepare(
-          `INSERT INTO screening_sessions (
-             session_id, source_kind, source_post_id, host_actor_id,
-             applicant_actor_id, assistant_bot_actor_id, thread_id,
-             title, criteria_summary, reject_rules, questions_to_ask,
-             status, status_label_zh, match_score, applicant_summary,
-             reason_summary, qa_highlights_json, handed_off_at,
-             auto_screening_active, followup_count,
-             created_at, updated_at
-           ) VALUES (?, 'post', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'collecting', ?, NULL, '', '', '[]', NULL, 1, 0, ?, ?)`,
-        )
-        .run(
-          sessionId,
-          postRow.post_id,
-          host.actor_id,
-          applicant.actor_id,
-          assistantBot.actor_id,
-          threadId,
-          sessionTitle,
-          criteriaSummary,
-          rejectRules,
-          questionsToAsk,
-          SCREENING_STATUS_LABELS.collecting,
-          nowIso,
-          nowIso,
-        );
-
-      const welcomeBody = `👋 您好 ${applicant.display_name}！我是 ${host.display_name} 的对接助理。关于「${postDisplayTitle}」，为了帮您双方高效确认是否合适，想先简单请教您：${questionsToAsk}`;
-      const welcomeInserted = this.insertMessageInternal({
-        threadId,
-        senderActorId: assistantBot.actor_id,
-        messageKind: "text",
-        body: welcomeBody,
-        streamingState: "final",
-        createdAt: nowIso,
-      });
-
-      let initialMessageRecord: PlatformMessageView | null = null;
-      let initialMessageDeduplicated = false;
-      if (trimmedInitial.length > 0) {
-        const sent = this.sendMessage({
-          threadId,
-          senderActorId: applicant.actor_id,
-          body: trimmedInitial,
-          ...(params.clientMessageId
-            ? { clientMessageId: params.clientMessageId }
-            : {}),
-        });
-        initialMessageRecord = sent.message;
-        initialMessageDeduplicated = sent.deduplicated;
-      }
-
-      const createdSessionRow = this.requireScreeningSessionRowById(sessionId);
-      const threadRow = this.requireThreadRow(threadId);
-      this.distribution.recordPostFeedback({
-        viewerActorId: applicant.actor_id,
-        postId: postRow.post_id,
-        kind: "high_value",
-      });
-      this.distribution.touchPostActivity(postRow.post_id);
-      return Object.freeze({
-        session: this.hydrateScreeningSessionRow(
-          createdSessionRow,
-          applicant.actor_id,
-        ),
-        hostSession: this.hydrateScreeningSessionRow(
-          createdSessionRow,
-          host.actor_id,
-        ),
-        thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
-        created: true,
-        welcomeMessage: welcomeInserted.message,
-        initialMessageRecord,
-        initialMessageDeduplicated,
-        memberActorIds: this.getThreadMemberActorIds(threadId),
-      });
+    return this.createScreeningInquiry(inquiry, {
+      source: { kind: "post", postId: postRow.post_id },
+      assistantBot, sessionTitle, criteriaSummary, questionsToAsk, rejectRules,
+      welcomeBody: `👋 您好 ${applicant.display_name}！我是 ${host.display_name} 的对接助理。关于「${postDisplayTitle}」，为了帮您双方高效确认是否合适，想先简单请教您：${questionsToAsk}`,
     });
   }
 
-  inquireUserProfile(params: {
-    readonly targetHandle: string;
-    readonly applicantActorId: string;
-    readonly initialMessage?: string;
-    readonly clientMessageId?: string;
-  }): {
-    readonly session: ScreeningSessionView | null;
-    readonly hostSession?: ScreeningSessionView | null;
-    readonly thread: PlatformThreadSummary;
-    readonly created: boolean;
-    readonly welcomeMessage: PlatformMessageView | null;
-    readonly initialMessageRecord: PlatformMessageView | null;
-    readonly initialMessageDeduplicated: boolean;
-    readonly memberActorIds: readonly string[];
-  } {
-    const trimmedInitial = params.initialMessage?.trim() ?? "";
-    if (trimmedInitial.length > 16_000) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "initial_message must be at most 16000 characters.",
-      );
-    }
-
+  inquireUserProfile(params: InquiryInput & { readonly targetHandle: string }): InquiryResult {
+    const body = this.inquiryBody(params);
     const host = this.requireActorRowByHandle(params.targetHandle);
     const applicant = this.requireActorRowById(params.applicantActorId);
 
@@ -18323,43 +15381,11 @@ export class PlatformStore {
     }
     this.assertNotBlockedEitherDirection(applicant.actor_id, host.actor_id);
 
-    // If target is a Bot OR has not enabled profile gatekeeper, open direct chat directly
-    if (host.kind === "bot" || host.gatekeeper_enabled !== 1) {
-      const dm = this.createOrGetDirectThread(applicant.actor_id, host.handle);
-      let initialMessageRecord: PlatformMessageView | null = null;
-      let initialMessageDeduplicated = false;
-      if (trimmedInitial.length > 0) {
-        const sent = this.sendMessage({
-          threadId: dm.thread.thread_id,
-          senderActorId: applicant.actor_id,
-          body: trimmedInitial,
-          ...(params.clientMessageId
-            ? { clientMessageId: params.clientMessageId }
-            : {}),
-        });
-        initialMessageRecord = sent.message;
-        initialMessageDeduplicated = sent.deduplicated;
-      }
-      const refreshedThread = this.getThreadSummaryForActor(
-        dm.thread.thread_id,
-        applicant.actor_id,
-      );
-      return Object.freeze({
-        session: null,
-        thread: refreshedThread,
-        created: dm.created,
-        welcomeMessage: null,
-        initialMessageRecord,
-        initialMessageDeduplicated,
-        memberActorIds: dm.memberActorIds,
-      });
-    }
+    const inquiry = { applicant, host, body, clientMessageId: params.clientMessageId };
+    if (host.kind === "bot" || host.gatekeeper_enabled !== 1) return this.openDirectInquiry(inquiry);
 
     // Resolve current gatekeeper bot & effective rules BEFORE deciding whether an old session can be reused (`r05_b` #1 & #9)
-    const assistantBot =
-      (host.gatekeeper_bot_actor_id
-        ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-        : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+    const assistantBot = this.gatekeeperFor(host);
 
     const sessionTitle = sliceByCodePoints(
       `迎宾初筛：联系 ${host.display_name}`,
@@ -18410,161 +15436,13 @@ export class PlatformStore {
         existingRow.status === "declined");
 
     if (existingRow && canReuseExisting) {
-      let initialMessageRecord: PlatformMessageView | null = null;
-      let initialMessageDeduplicated = false;
-      if (trimmedInitial.length > 0) {
-        const sent = this.sendMessage({
-          threadId: existingRow.thread_id,
-          senderActorId: applicant.actor_id,
-          body: trimmedInitial,
-          ...(params.clientMessageId
-            ? { clientMessageId: params.clientMessageId }
-            : {}),
-        });
-        initialMessageRecord = sent.message;
-        initialMessageDeduplicated = sent.deduplicated;
-      }
-      const refreshedRow = this.requireScreeningSessionRowById(
-        existingRow.session_id,
-      );
-      const threadRow = this.requireThreadRow(existingRow.thread_id);
-      return Object.freeze({
-        session: this.hydrateScreeningSessionRow(
-          refreshedRow,
-          applicant.actor_id,
-        ),
-        hostSession: this.hydrateScreeningSessionRow(
-          refreshedRow,
-          host.actor_id,
-        ),
-        thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
-        created: false,
-        welcomeMessage: null,
-        initialMessageRecord,
-        initialMessageDeduplicated,
-        memberActorIds: this.getThreadMemberActorIds(existingRow.thread_id),
-      });
+      return this.finishScreeningInquiry(inquiry, existingRow.session_id, existingRow.thread_id);
     }
 
-    const nowIso = new Date().toISOString();
-    const sessionId = `scr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
-    const threadId = `thr_scr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
-
-    return this.runInTransaction(() => {
-      if (existingRow && existingRow.status !== "handed_off" && existingRow.status !== "declined") {
-        // Silence superseded profile screening session so old bot/config never interferes
-        this.db
-          .prepare(
-            `UPDATE im_threads SET bot_mode = 'mention_only', updated_at = ? WHERE thread_id = ?`,
-          )
-          .run(nowIso, existingRow.thread_id);
-        this.db
-          .prepare(
-            `UPDATE screening_sessions SET auto_screening_active = 0, updated_at = ? WHERE session_id = ?`,
-          )
-          .run(nowIso, existingRow.session_id);
-      }
-
-      this.db
-        .prepare(
-          `INSERT INTO im_threads (
-             thread_id, thread_kind, direct_pair_key, handle, title, description,
-             avatar_hue, avatar_emoji, workspace_label, source_project_dir, is_public,
-             is_saved_messages, is_screening_thread, screening_session_id,
-             bot_mode, collab_mode, reviewer_bot_handle,
-             created_by_actor_id, created_at, updated_at, last_message_at
-           ) VALUES (?, 'group', NULL, NULL, ?, ?, ?, '👋', NULL, NULL, 0, 0, 1, ?, 'smart', 'off', NULL, ?, ?, ?, ?)`,
-        )
-        .run(
-          threadId,
-          sessionTitle,
-          sliceByCodePoints(criteriaSummary, 260),
-          host.avatar_hue,
-          sessionId,
-          host.actor_id,
-          nowIso,
-          nowIso,
-          nowIso,
-        );
-
-      const insertMember = this.db.prepare(
-        `INSERT OR IGNORE INTO im_members (thread_id, actor_id, role, pinned, muted, last_read_seq, joined_at)
-         VALUES (?, ?, ?, 0, 0, 0, ?)`,
-      );
-      insertMember.run(threadId, host.actor_id, "owner", nowIso);
-      insertMember.run(threadId, applicant.actor_id, "member", nowIso);
-      insertMember.run(threadId, assistantBot.actor_id, "bot", nowIso);
-
-      this.db
-        .prepare(
-          `INSERT INTO screening_sessions (
-             session_id, source_kind, source_post_id, host_actor_id,
-             applicant_actor_id, assistant_bot_actor_id, thread_id,
-             title, criteria_summary, reject_rules, questions_to_ask,
-             status, status_label_zh, match_score, applicant_summary,
-             reason_summary, qa_highlights_json, handed_off_at,
-             auto_screening_active, followup_count,
-             created_at, updated_at
-           ) VALUES (?, 'profile', NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'collecting', ?, NULL, '', '', '[]', NULL, 1, 0, ?, ?)`,
-        )
-        .run(
-          sessionId,
-          host.actor_id,
-          applicant.actor_id,
-          assistantBot.actor_id,
-          threadId,
-          sessionTitle,
-          criteriaSummary,
-          effectiveRejectRules,
-          questionsToAsk,
-          SCREENING_STATUS_LABELS.collecting,
-          nowIso,
-          nowIso,
-        );
-
-      const welcomeBody = `👋 您好 ${applicant.display_name}！我是 ${host.display_name} 的迎宾助理。${questionsToAsk}`;
-      const welcomeInserted = this.insertMessageInternal({
-        threadId,
-        senderActorId: assistantBot.actor_id,
-        messageKind: "text",
-        body: welcomeBody,
-        streamingState: "final",
-        createdAt: nowIso,
-      });
-
-      let initialMessageRecord: PlatformMessageView | null = null;
-      let initialMessageDeduplicated = false;
-      if (trimmedInitial.length > 0) {
-        const sent = this.sendMessage({
-          threadId,
-          senderActorId: applicant.actor_id,
-          body: trimmedInitial,
-          ...(params.clientMessageId
-            ? { clientMessageId: params.clientMessageId }
-            : {}),
-        });
-        initialMessageRecord = sent.message;
-        initialMessageDeduplicated = sent.deduplicated;
-      }
-
-      const createdSessionRow = this.requireScreeningSessionRowById(sessionId);
-      const threadRow = this.requireThreadRow(threadId);
-      return Object.freeze({
-        session: this.hydrateScreeningSessionRow(
-          createdSessionRow,
-          applicant.actor_id,
-        ),
-        hostSession: this.hydrateScreeningSessionRow(
-          createdSessionRow,
-          host.actor_id,
-        ),
-        thread: this.hydrateThreadSummary(threadRow, applicant.actor_id),
-        created: true,
-        welcomeMessage: welcomeInserted.message,
-        initialMessageRecord,
-        initialMessageDeduplicated,
-        memberActorIds: this.getThreadMemberActorIds(threadId),
-      });
+    return this.createScreeningInquiry(inquiry, {
+      source: { kind: "profile", superseded: existingRow },
+      assistantBot, sessionTitle, criteriaSummary, questionsToAsk, rejectRules: effectiveRejectRules,
+      welcomeBody: `👋 您好 ${applicant.display_name}！我是 ${host.display_name} 的迎宾助理。${questionsToAsk}`,
     });
   }
 
@@ -19405,16 +16283,7 @@ export class PlatformStore {
     readonly refreshedTaskMessage: PlatformMessageView | null;
     readonly memberActorIds: readonly string[] | null;
   } {
-    const taskRow = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(params.taskId) as WorkspaceTaskRow | undefined;
-    if (!taskRow) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${params.taskId}" not found.`,
-      );
-    }
+    const taskRow = this.requireWorkspaceTaskRow(params.taskId);
     const reviewerRow = this.requireActorRowById(params.reviewerBotActorId);
     if (reviewerRow.kind !== "bot") {
       throw new BotCampApiError(
@@ -19552,9 +16421,7 @@ export class PlatformStore {
           params.reviewId,
         );
 
-      const taskRowForMeta = this.db
-        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-        .get(existing.task_id) as WorkspaceTaskRow | undefined;
+      const taskRowForMeta = this.getWorkspaceTaskRow(existing.task_id);
       if (taskRowForMeta) {
         const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
           taskRowForMeta.logs_json,
@@ -19622,9 +16489,7 @@ export class PlatformStore {
   }
 
   getWorkspaceTaskOrNull(taskId: string): WorkspaceTaskView | null {
-    const row = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
+    const row = this.getWorkspaceTaskRow(taskId);
     return row ? this.hydrateWorkspaceTaskRow(row) : null;
   }
 
@@ -19710,9 +16575,7 @@ export class PlatformStore {
     actorId: string,
   ): boolean {
     if (resourceKind === "task") {
-      const wsRow = this.db
-        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-        .get(resourceId) as WorkspaceTaskRow | undefined;
+      const wsRow = this.getWorkspaceTaskRow(resourceId);
       if (!wsRow) {
         return false;
       }
@@ -19946,9 +16809,7 @@ export class PlatformStore {
         return;
       }
       if (kind === "post") {
-        const postRow = this.db
-          .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-          .get(cleanRef) as PostRow | undefined;
+        const postRow = this.getPostRow(cleanRef);
         if (postRow && postRow.author_actor_id !== actorId) {
           throw new BotCampApiError(
             API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
@@ -20147,9 +17008,7 @@ export class PlatformStore {
     if (task.requested_by.actor_id === actorId) {
       return task;
     }
-    const row = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
+    const row = this.getWorkspaceTaskRow(taskId);
     if (row) {
       const authority = this.resolveWorkspaceTaskAuthorityInternal(
         row,
@@ -20206,9 +17065,7 @@ export class PlatformStore {
       return false;
     }
     if (task.status === "waiting_approval") {
-      const row = this.db
-        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-        .get(task.task_id) as WorkspaceTaskRow | undefined;
+      const row = this.getWorkspaceTaskRow(task.task_id);
       if (row) {
         const authority = this.resolveWorkspaceTaskAuthorityInternal(
           row,
@@ -20278,9 +17135,7 @@ export class PlatformStore {
     postId: string,
     viewerActorId: string,
   ): PostRow | null {
-    const post = this.prepareStmt(
-      "SELECT * FROM social_posts WHERE post_id = ?",
-    ).get(postId) as PostRow | undefined;
+    const post = this.getPostRow(postId);
     if (!post) {
       return null;
     }
@@ -21034,16 +17889,7 @@ export class PlatformStore {
       readonly selectedVariantId?: string | null;
     },
   ): WorkspaceTaskView {
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(taskId);
     const nowIso = new Date().toISOString();
     const nextStatus = patch.status ?? current.status;
     const nextSummary = patch.summary ?? current.summary;
@@ -21152,16 +17998,7 @@ export class PlatformStore {
     const nowIso = new Date().toISOString();
 
     return this.runInTransaction(() => {
-      const currentRow = this.db
-        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-        .get(params.taskId) as WorkspaceTaskRow | undefined;
-      if (!currentRow) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.NOT_FOUND,
-          404,
-          `Workspace task "${params.taskId}" not found.`,
-        );
-      }
+      const currentRow = this.requireWorkspaceTaskRow(params.taskId);
       if (
         currentRow.status !== "delivered" &&
         currentRow.status !== "waiting_approval"
@@ -21385,7 +18222,7 @@ export class PlatformStore {
             nowIso,
             latestBotMsgRow.message_id,
           );
-        this.syncMessageFtsIndex({
+        this.fts.syncMessageFtsIndex({
           messageId: latestBotMsgRow.message_id,
           threadId: latestBotMsgRow.thread_id,
           body: latestBotMsgRow.body,
@@ -21427,16 +18264,7 @@ export class PlatformStore {
   } {
     const actor = this.requireActorRowById(actorId);
     this.assertCanControlWorkspaceTask(taskId, actorId);
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(taskId);
     if (current.status !== "waiting_approval") {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -21495,16 +18323,7 @@ export class PlatformStore {
       actorId,
       "验收本任务产物",
     );
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(taskId);
     if (current.status !== "delivered") {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -21632,9 +18451,7 @@ export class PlatformStore {
         ? (currentTaskRow?.published_post_id ?? task.published_post_id)
         : null);
     if (existingPublishedPostId) {
-      const existingPostRow = this.db
-        .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-        .get(existingPublishedPostId) as PostRow | undefined;
+      const existingPostRow = this.getPostRow(existingPublishedPostId);
       if (existingPostRow) {
         const existingPost = this.hydratePostRow(
           existingPostRow,
@@ -21695,9 +18512,7 @@ export class PlatformStore {
               "UPDATE social_posts SET sanitized_template_id = ? WHERE post_id = ?",
             )
             .run(mintedTpl.template_id, post.post_id);
-          const refreshedPostRow = this.db
-            .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-            .get(post.post_id) as unknown as PostRow;
+          const refreshedPostRow = this.afterWrite(this.getPostRow(post.post_id));
           post = this.hydratePostRow(refreshedPostRow, params.actorId);
         }
       }
@@ -22667,7 +19482,7 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
-    this.syncActorFtsIndex({
+    this.fts.syncActorFtsIndex({
       actorId,
       handle,
       displayName,
@@ -22954,9 +19769,9 @@ export class PlatformStore {
           current.actor_id,
         );
 
-      this.syncActorFtsIndexById(current.actor_id);
+      this.fts.syncActorFtsIndexById(current.actor_id);
       if (displayName !== current.display_name) {
-        this.syncPostFtsIndexesForAuthor(current.actor_id);
+        this.fts.syncPostFtsIndexesForAuthor(current.actor_id);
       }
     });
     return this.mapActorRow(this.requireActorRowById(current.actor_id));
@@ -23239,9 +20054,7 @@ export class PlatformStore {
     readonly targetActorIds: readonly string[] | null;
   } {
     this.requireActorRowById(params.actorId);
-    const post = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(params.postId) as PostRow | undefined;
+    const post = this.getPostRow(params.postId);
     if (!post) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -23308,7 +20121,7 @@ export class PlatformStore {
           )
           .run(deletedForwardBody, deletedAtIso, post.post_id);
         for (const fm of affectedForwards) {
-          this.syncMessageFtsIndex({
+          this.fts.syncMessageFtsIndex({
             messageId: fm.message_id,
             threadId: fm.thread_id,
             body: deletedForwardBody,
@@ -23585,9 +20398,7 @@ export class PlatformStore {
     postId: string,
     viewerActorId: string | null = null,
   ): PlatformSocialPostView | null {
-    const row = this.prepareStmt(
-      "SELECT * FROM social_posts WHERE post_id = ?",
-    ).get(postId) as PostRow | undefined;
+    const row = this.getPostRow(postId);
     if (
       !row ||
       this.governance.isTargetModeratedRemoved("post", row.post_id) ||
@@ -23612,9 +20423,7 @@ export class PlatformStore {
   }
 
   getMessageById(messageId: string): PlatformMessageView | null {
-    const row = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(messageId) as MessageRow | undefined;
+    const row = this.getMessageRow(messageId);
     return row ? this.hydrateMessageRow(row, null) : null;
   }
 
@@ -23622,9 +20431,7 @@ export class PlatformStore {
     messageId: string,
     viewerActorId: string | null,
   ): PlatformMessageView | null {
-    const row = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(messageId) as MessageRow | undefined;
+    const row = this.getMessageRow(messageId);
     if (!row) {
       return null;
     }
@@ -23684,9 +20491,7 @@ export class PlatformStore {
     readonly message: PlatformMessageView;
     readonly memberActorIds: readonly string[];
   } {
-    const existing = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(params.messageId) as MessageRow | undefined;
+    const existing = this.getMessageRow(params.messageId);
     if (!existing) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -23725,7 +20530,7 @@ export class PlatformStore {
       .run(nowIso, nowIso, existing.thread_id);
 
     if (params.streamingState === "final") {
-      this.syncMessageFtsIndex({
+      this.fts.syncMessageFtsIndex({
         messageId: params.messageId,
         threadId: existing.thread_id,
         body: params.body,
@@ -23735,9 +20540,7 @@ export class PlatformStore {
       });
     }
 
-    const updated = this.db
-      .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-      .get(params.messageId) as unknown as MessageRow;
+    const updated = this.afterWrite(this.getMessageRow(params.messageId));
     return Object.freeze({
       message: this.hydrateMessageRow(updated, null),
       memberActorIds:
@@ -23836,16 +20639,7 @@ export class PlatformStore {
     readonly attachments: readonly PlatformMessageAttachment[];
     readonly campHarvest: CampHarvestView | null;
   } {
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(params.taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${params.taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(params.taskId);
 
     const nowIso = new Date().toISOString();
     const currentRevision =
@@ -24340,16 +21134,7 @@ export class PlatformStore {
   } {
     const actor = this.requireActorRowById(params.actorId);
     this.assertCanControlWorkspaceTask(params.taskId, params.actorId);
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(params.taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${params.taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(params.taskId);
     if (current.status !== "waiting_approval") {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -24449,16 +21234,7 @@ export class PlatformStore {
       params.actorId,
       "回滚本地工程目录变更",
     );
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(params.taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${params.taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(params.taskId);
     if ((current.apply_status ?? "not_applicable") !== "applied") {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -24561,16 +21337,7 @@ export class PlatformStore {
       params.actorId,
       "回滚任务版本快照",
     );
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(params.taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${params.taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(params.taskId);
     if (current.status === "stopped" || current.status === "failed") {
       throw new BotCampApiError(
         API_ERROR_CODES.INVALID_STATE_TRANSITION,
@@ -25037,7 +21804,7 @@ export class PlatformStore {
             "UPDATE im_messages SET attachments_json = ?, updated_at = ? WHERE message_id = ?",
           )
           .run(nextAttachmentsJson, nowIso, latestBotMsgRow.message_id);
-        this.syncMessageFtsIndex({
+        this.fts.syncMessageFtsIndex({
           messageId: latestBotMsgRow.message_id,
           threadId: latestBotMsgRow.thread_id,
           body: latestBotMsgRow.body,
@@ -25107,16 +21874,7 @@ export class PlatformStore {
   } {
     const actor = this.requireActorRowById(params.actorId);
     this.assertCanControlWorkspaceTask(params.taskId, params.actorId);
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(params.taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${params.taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(params.taskId);
     if (current.status !== "accepted") {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -25328,16 +22086,7 @@ export class PlatformStore {
 
     const actor = this.requireActorRowById(params.actorId);
     this.assertCanControlWorkspaceTask(params.taskId, params.actorId);
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(params.taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${params.taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(params.taskId);
     const reopenedFromAccepted =
       current.status === "accepted" && params.reopenAccepted === true;
     if (reopenedFromAccepted) {
@@ -25546,9 +22295,7 @@ export class PlatformStore {
       let threadId: string | null = null;
       let ownerActorId: string | null = null;
       if (params.taskId) {
-        const current = this.db
-          .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-          .get(params.taskId) as WorkspaceTaskRow | undefined;
+        const current = this.getWorkspaceTaskRow(params.taskId);
         if (current) {
           if (
             params.rejectTerminal === true &&
@@ -25617,9 +22364,7 @@ export class PlatformStore {
           : null;
 
       if (targetMsgId) {
-        const msgRow = this.db
-          .prepare("SELECT * FROM im_messages WHERE message_id = ?")
-          .get(targetMsgId) as MessageRow | undefined;
+        const msgRow = this.getMessageRow(targetMsgId);
         if (msgRow) {
           const baseText =
             params.partialText !== undefined &&
@@ -25646,16 +22391,7 @@ export class PlatformStore {
   }
 
   failWorkspaceTask(taskId: string, errorMessage: string): WorkspaceTaskView {
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(taskId);
     if (current.status === "stopped" || current.status === "accepted") {
       return this.getWorkspaceTask(taskId);
     }
@@ -26444,9 +23180,7 @@ export class PlatformStore {
               task = this.getWorkspaceTaskOrNull(row.task_id);
             }
           } else if (row.task_id) {
-            const taskRow = this.db
-              .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-              .get(row.task_id) as WorkspaceTaskRow | undefined;
+            const taskRow = this.getWorkspaceTaskRow(row.task_id);
             if (taskRow) {
               const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
                 taskRow.logs_json,
@@ -27004,9 +23738,7 @@ export class PlatformStore {
               : null;
         }
       } else if (job.task_id) {
-        const taskRow = this.db
-          .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-          .get(job.task_id) as WorkspaceTaskRow | undefined;
+        const taskRow = this.getWorkspaceTaskRow(job.task_id);
         if (taskRow) {
           const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
             taskRow.logs_json,
@@ -27247,9 +23979,7 @@ export class PlatformStore {
 
       let task: WorkspaceTaskView | null = null;
       if (job.task_id && job.job_kind === "execute") {
-        const taskRow = this.db
-          .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-          .get(job.task_id) as WorkspaceTaskRow | undefined;
+        const taskRow = this.getWorkspaceTaskRow(job.task_id);
         if (
           taskRow &&
           taskRow.status !== "stopped" &&
@@ -27439,9 +24169,7 @@ export class PlatformStore {
           task = this.getWorkspaceTaskOrNull(job.task_id);
         }
       } else if (job.task_id) {
-        const taskRow = this.db
-          .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-          .get(job.task_id) as WorkspaceTaskRow | undefined;
+        const taskRow = this.getWorkspaceTaskRow(job.task_id);
         if (taskRow) {
           const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
             taskRow.logs_json,
@@ -27972,9 +24700,7 @@ export class PlatformStore {
         let task: WorkspaceTaskView | null = null;
         let noticeMessage: PlatformMessageView | null = null;
         if (job.task_id) {
-          const current = this.db
-            .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-            .get(job.task_id) as WorkspaceTaskRow | undefined;
+          const current = this.getWorkspaceTaskRow(job.task_id);
           if (current) {
             const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
               current.logs_json,
@@ -28052,9 +24778,7 @@ export class PlatformStore {
         let task: WorkspaceTaskView | null = null;
         let noticeMessage: PlatformMessageView | null = null;
         if (job.task_id) {
-          const current = this.db
-            .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-            .get(job.task_id) as WorkspaceTaskRow | undefined;
+          const current = this.getWorkspaceTaskRow(job.task_id);
           if (current) {
             const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
               current.logs_json,
@@ -28568,9 +25292,7 @@ export class PlatformStore {
         let task: WorkspaceTaskView | null = null;
         let noticeMessage: PlatformMessageView | null = null;
         if (job.task_id) {
-          const current = this.db
-            .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-            .get(job.task_id) as WorkspaceTaskRow | undefined;
+          const current = this.getWorkspaceTaskRow(job.task_id);
           if (current) {
             const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
               current.logs_json,
@@ -28643,9 +25365,7 @@ export class PlatformStore {
         let task: WorkspaceTaskView | null = null;
         let noticeMessage: PlatformMessageView | null = null;
         if (job.task_id) {
-          const current = this.db
-            .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-            .get(job.task_id) as WorkspaceTaskRow | undefined;
+          const current = this.getWorkspaceTaskRow(job.task_id);
           if (current) {
             const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(
               current.logs_json,
@@ -32808,16 +29528,7 @@ export class PlatformStore {
   }
 
   assertWorkspaceTaskOwnerCanApprove(taskId: string, actorId: string): void {
-    const current = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
-    if (!current) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${taskId}" not found.`,
-      );
-    }
+    const current = this.requireWorkspaceTaskRow(taskId);
     const requestedBy = this.mapActorRow(
       this.requireActorRowById(current.requested_by_actor_id),
     );
@@ -33856,1987 +30567,52 @@ export class PlatformStore {
 
   // ─── P2 (`Delta 2.2`): `platform_bot_schedules` & Zero-Token Precheck ────
 
-  private hydrateBotScheduleRunRow(row: {
-    readonly run_id: string;
-    readonly schedule_id: string;
-    readonly owner_actor_id: string;
-    readonly trigger_kind: "test_run" | "scheduled";
-    readonly outcome: BotScheduleRunOutcome;
-    readonly fingerprint_before: string | null;
-    readonly fingerprint_after: string | null;
-    readonly tokens_used: number;
-    readonly created_task_id: string | null;
-    readonly created_message_id: string | null;
-    readonly summary_zh: string;
-    readonly created_at: string;
-  }): BotScheduleRunView {
-    return Object.freeze({
-      run_id: row.run_id,
-      schedule_id: row.schedule_id,
-      owner_actor_id: row.owner_actor_id,
-      trigger_kind: row.trigger_kind,
-      outcome: row.outcome,
-      fingerprint_before: row.fingerprint_before,
-      fingerprint_after: row.fingerprint_after,
-      tokens_used: row.tokens_used,
-      created_task_id: row.created_task_id,
-      created_message_id: row.created_message_id,
-      summary_zh: row.summary_zh,
-      created_at: row.created_at,
-    });
+  getBotScheduleOrNull(scheduleId: string, ownerActorId: string): ReturnType<ScheduleService["getBotScheduleOrNull"]> {
+    return this.schedules.getBotScheduleOrNull(scheduleId, ownerActorId);
   }
 
-  private hydrateBotScheduleRow(row: {
-    readonly schedule_id: string;
-    readonly owner_actor_id: string;
-    readonly source_task_id: string | null;
-    readonly bot_actor_id: string;
-    readonly bot_handle: string;
-    readonly target_thread_id: string;
-    readonly title: string;
-    readonly instruction: string;
-    readonly cadence_kind: BotScheduleCadenceKind;
-    readonly run_time_local: string;
-    readonly timezone: string;
-    readonly weekday: number | null;
-    readonly interval_hours: number | null;
-    readonly interval_minutes?: number | null;
-    readonly cron_expr?: string | null;
-    readonly next_run_at?: string | null;
-    readonly precheck_mode: BotSchedulePrecheckMode;
-    readonly quiet_when_empty: number;
-    readonly status: BotScheduleStatus;
-    readonly dry_run_passed: number;
-    readonly last_fingerprint: string | null;
-    readonly last_run_at: string | null;
-    readonly created_at: string;
-    readonly updated_at: string;
-  }): BotScheduleView {
-    const bot = this.mapActorRow(this.requireActorRowById(row.bot_actor_id));
-    const threadRow = this.getThreadRow(row.target_thread_id);
-    const latestRunRow = this.db
-      .prepare(
-        `SELECT * FROM platform_bot_schedule_runs
-         WHERE schedule_id = ?
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT 1`,
-      )
-      .get(row.schedule_id) as
-      | Parameters<PlatformStore["hydrateBotScheduleRunRow"]>[0]
-      | undefined;
-
-    const intervalMinutes =
-      typeof row.interval_minutes === "number" && Number.isFinite(row.interval_minutes)
-        ? row.interval_minutes
-        : null;
-    const cronExpr =
-      typeof row.cron_expr === "string" && row.cron_expr.trim().length > 0
-        ? row.cron_expr.trim()
-        : null;
-    const computedNextRunAt =
-      row.status === "active"
-        ? (row.next_run_at ??
-          computeNextScheduleRunAt({
-            status: row.status,
-            cadenceKind: row.cadence_kind,
-            runTimeLocal: row.run_time_local,
-            timezone: row.timezone,
-            weekday: row.weekday,
-            intervalHours: row.interval_hours,
-            intervalMinutes,
-            cronExpr,
-          }))
-        : null;
-
-    return Object.freeze({
-      schedule_id: row.schedule_id,
-      owner_actor_id: row.owner_actor_id,
-      source_task_id: row.source_task_id,
-      bot,
-      bot_handle: bot.handle,
-      target_thread_id: row.target_thread_id,
-      target_thread_title:
-        threadRow?.title && threadRow.title.trim().length > 0
-          ? threadRow.title
-          : `与 @${bot.handle} 的会话`,
-      title: row.title,
-      instruction: row.instruction,
-      prompt: row.instruction,
-      cadence_kind: row.cadence_kind,
-      run_time_local: row.run_time_local,
-      timezone: row.timezone,
-      weekday: row.weekday,
-      interval_hours: row.interval_hours,
-      interval_minutes: intervalMinutes,
-      cron_expr: cronExpr,
-      precheck_mode: row.precheck_mode,
-      quiet_when_empty: row.quiet_when_empty === 1,
-      status: row.status,
-      enabled: row.status === "active",
-      next_run_at: computedNextRunAt,
-      dry_run_passed: row.dry_run_passed === 1,
-      last_fingerprint: row.last_fingerprint,
-      last_run_at: row.last_run_at,
-      latest_run: latestRunRow
-        ? this.hydrateBotScheduleRunRow(latestRunRow)
-        : null,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-    });
+  listBotSchedulesForActor(ownerActorId: string): ReturnType<ScheduleService["listBotSchedulesForActor"]> {
+    return this.schedules.listBotSchedulesForActor(ownerActorId);
   }
 
-  getBotScheduleOrNull(
-    scheduleId: string,
-    ownerActorId: string,
-  ): BotScheduleView | null {
-    const row = this.db
-      .prepare(
-        "SELECT * FROM platform_bot_schedules WHERE schedule_id = ? AND owner_actor_id = ?",
-      )
-      .get(scheduleId.trim(), ownerActorId) as
-      | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
-      | undefined;
-    return row ? this.hydrateBotScheduleRow(row) : null;
+  createBotSchedule(params: Parameters<ScheduleService["createBotSchedule"]>[0]): ReturnType<ScheduleService["createBotSchedule"]> {
+    return this.schedules.createBotSchedule(params);
   }
 
-  listBotSchedulesForActor(ownerActorId: string): readonly BotScheduleView[] {
-    this.requireActorRowById(ownerActorId);
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM platform_bot_schedules
-         WHERE owner_actor_id = ?
-         ORDER BY updated_at DESC`,
-      )
-      .all(ownerActorId) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRow"]
-    >[0][];
-    return Object.freeze(rows.map((r) => this.hydrateBotScheduleRow(r)));
+  updateBotSchedule(params: Parameters<ScheduleService["updateBotSchedule"]>[0]): ReturnType<ScheduleService["updateBotSchedule"]> {
+    return this.schedules.updateBotSchedule(params);
   }
 
-  createBotSchedule(params: {
-    readonly ownerActorId: string;
-    readonly sourceTaskId?: string | null;
-    readonly botHandle?: string | null;
-    readonly targetThreadId?: string | null;
-    readonly title?: string;
-    readonly instruction?: string;
-    readonly prompt?: string;
-    readonly cadenceKind?: BotScheduleCadenceKind;
-    readonly runTimeLocal?: string;
-    readonly timezone?: string;
-    readonly weekday?: number | null;
-    readonly intervalHours?: number | null;
-    readonly intervalMinutes?: number | null;
-    readonly cronExpr?: string | null;
-    readonly precheckMode?: BotSchedulePrecheckMode;
-    readonly quietWhenEmpty?: boolean;
-    readonly activateImmediately?: boolean;
-    readonly enabled?: boolean;
-  }): BotScheduleView {
-    const owner = this.requireActorRowById(params.ownerActorId);
-    const sourceTask =
-      params.sourceTaskId && params.sourceTaskId.trim().length > 0
-        ? this.assertCanReadWorkspaceTask(
-            params.sourceTaskId.trim(),
-            owner.actor_id,
-          )
-        : null;
-
-    const effectiveBotHandle =
-      params.botHandle?.trim().replace(/^@+/, "") ||
-      sourceTask?.assigned_bot.handle ||
-      "";
-    if (effectiveBotHandle.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Schedule creation requires "bot_handle" (or "source_task_id").',
-      );
-    }
-    const botRow = this.requireActorRowByHandle(effectiveBotHandle);
-    if (botRow.kind !== "bot") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `"@${botRow.handle}" is not a Bot account.`,
-      );
-    }
-
-    let resolvedThreadId =
-      params.targetThreadId?.trim() || sourceTask?.thread_id || "";
-    if (resolvedThreadId.length > 0) {
-      this.requireThreadMembership(resolvedThreadId, owner.actor_id, false);
-    } else {
-      const dm = this.createOrGetDirectThread(owner.actor_id, botRow.handle);
-      resolvedThreadId = dm.thread.thread_id;
-    }
-
-    const title = (params.title?.trim() || sourceTask?.title || "").slice(0, 120);
-    const instruction = (
-      params.instruction?.trim() ||
-      params.prompt?.trim() ||
-      sourceTask?.goal ||
-      title
-    ).slice(0, 2000);
-    if (title.length === 0 || instruction.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Schedule creation requires non-empty "title" and "instruction".',
-      );
-    }
-
-    const validCadences = new Set<BotScheduleCadenceKind>([
-      "daily",
-      "weekdays",
-      "weekly",
-      "interval_hours",
-    ]);
-    if (
-      params.cadenceKind !== undefined &&
-      !validCadences.has(params.cadenceKind)
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid cadence_kind "${String(params.cadenceKind)}": expected daily, weekdays, weekly, or interval_hours.`,
-      );
-    }
-    const hasExplicitCadence = params.cadenceKind !== undefined;
-    const hasExplicitRunTime = params.runTimeLocal !== undefined;
-    let runTimeLocal = "09:00";
-    if (params.runTimeLocal !== undefined) {
-      const candidateTime = params.runTimeLocal.trim();
-      if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(candidateTime)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid run_time_local "${params.runTimeLocal}": expected 24-hour HH:MM between 00:00 and 23:59.`,
-        );
-      }
-      runTimeLocal = candidateTime;
-    }
-    const timezone = params.timezone?.trim() || "Asia/Shanghai";
-    if (!isValidIanaTimeZone(timezone)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid IANA timezone "${params.timezone ?? timezone}".`,
-      );
-    }
-    let weekday: number | null = null;
-    if (params.weekday !== undefined && params.weekday !== null) {
-      if (
-        typeof params.weekday !== "number" ||
-        !Number.isInteger(params.weekday) ||
-        params.weekday < 0 ||
-        params.weekday > 6
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid weekday "${String(params.weekday)}": expected an integer between 0 and 6.`,
-        );
-      }
-      weekday = params.weekday;
-    }
-    let intervalHours: number | null = null;
-    if (params.intervalHours !== undefined && params.intervalHours !== null) {
-      if (
-        typeof params.intervalHours !== "number" ||
-        !Number.isInteger(params.intervalHours) ||
-        params.intervalHours < 1 ||
-        params.intervalHours > 8760
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid interval_hours "${String(params.intervalHours)}": expected a positive integer between 1 and 8760.`,
-        );
-      }
-      intervalHours = params.intervalHours;
-    }
-    let intervalMinutes: number | null = null;
-    if (params.intervalMinutes !== undefined && params.intervalMinutes !== null) {
-      if (
-        typeof params.intervalMinutes !== "number" ||
-        !Number.isInteger(params.intervalMinutes) ||
-        params.intervalMinutes < 1 ||
-        params.intervalMinutes > 525_600
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid interval_minutes "${String(params.intervalMinutes)}": expected an integer between 1 and 525600.`,
-        );
-      }
-      intervalMinutes = params.intervalMinutes;
-    }
-    let cronExpr: string | null = null;
-    if (params.cronExpr !== undefined && params.cronExpr !== null) {
-      const cleanedCron = params.cronExpr.trim();
-      if (cleanedCron.length === 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          "Invalid cron_expr: must be a non-empty 5-field cron expression or null.",
-        );
-      }
-      parseAndValidateCronExpr(cleanedCron);
-      cronExpr = cleanedCron;
-    }
-
-    // Strict mutual-exclusion and completeness validation across schedule modes (`r05_c` #2, #4, #5)
-    if (cronExpr !== null) {
-      if (
-        intervalMinutes !== null ||
-        intervalHours !== null ||
-        weekday !== null ||
-        hasExplicitRunTime ||
-        hasExplicitCadence
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Conflicting schedule timing fields: "cron_expr" cannot be combined with cadence_kind, run_time_local, weekday, interval_hours, or interval_minutes.',
-        );
-      }
-    }
-    if (intervalMinutes !== null && intervalHours !== null) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting schedule timing fields: cannot specify both "interval_minutes" and "interval_hours".',
-      );
-    }
-    if (intervalMinutes !== null || intervalHours !== null) {
-      if (
-        weekday !== null ||
-        hasExplicitRunTime ||
-        (hasExplicitCadence && params.cadenceKind !== "interval_hours")
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Conflicting schedule timing fields: interval scheduling ("interval_minutes" / "interval_hours") cannot be combined with daily/weekdays/weekly, weekday, or run_time_local.',
-        );
-      }
-    }
-    const cadenceKind: BotScheduleCadenceKind =
-      params.cadenceKind !== undefined
-        ? params.cadenceKind
-        : intervalMinutes !== null || intervalHours !== null
-          ? "interval_hours"
-          : "daily";
-    if (cronExpr === null) {
-      if (weekday !== null && cadenceKind !== "weekly") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Conflicting schedule timing fields: "weekday" is only valid when cadence_kind is "weekly".`,
-        );
-      }
-      if (cadenceKind === "weekly" && weekday === null) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Weekly schedule requires "weekday" (integer 0-6).',
-        );
-      }
-      if (
-        cadenceKind === "interval_hours" &&
-        intervalHours === null &&
-        intervalMinutes === null
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Interval schedule requires "interval_hours" or "interval_minutes".',
-        );
-      }
-    }
-
-    if (
-      params.precheckMode !== undefined &&
-      params.precheckMode !== "always_run" &&
-      params.precheckMode !== "skip_if_unchanged"
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid precheck_mode "${String(params.precheckMode)}": expected skip_if_unchanged or always_run.`,
-      );
-    }
-    const precheckMode: BotSchedulePrecheckMode =
-      params.precheckMode === "always_run" ? "always_run" : "skip_if_unchanged";
-    const quietWhenEmpty = params.quietWhenEmpty !== false ? 1 : 0;
-    const status: BotScheduleStatus =
-      params.activateImmediately === true || params.enabled === true
-        ? "active"
-        : "paused";
-    const nextRunAt = computeNextScheduleRunAt({
-      status,
-      cadenceKind,
-      runTimeLocal,
-      timezone,
-      weekday,
-      intervalHours,
-      intervalMinutes,
-      cronExpr,
-    });
-
-    const scheduleId = randomIdWithPrefix("sched", 14);
-    const nowIso = new Date().toISOString();
-
-    this.db
-      .prepare(
-        `INSERT INTO platform_bot_schedules (
-           schedule_id, owner_actor_id, source_task_id, bot_actor_id, bot_handle,
-           target_thread_id, title, instruction, cadence_kind, run_time_local,
-           timezone, weekday, interval_hours, interval_minutes, cron_expr, next_run_at,
-           precheck_mode, quiet_when_empty,
-           status, dry_run_passed, last_fingerprint, last_run_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
-      )
-      .run(
-        scheduleId,
-        owner.actor_id,
-        sourceTask?.task_id ?? null,
-        botRow.actor_id,
-        botRow.handle,
-        resolvedThreadId,
-        title,
-        instruction,
-        cadenceKind,
-        runTimeLocal,
-        timezone,
-        weekday,
-        intervalHours,
-        intervalMinutes,
-        cronExpr,
-        nextRunAt,
-        precheckMode,
-        quietWhenEmpty,
-        status,
-        nowIso,
-        nowIso,
-      );
-
-    const row = this.db
-      .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-      .get(scheduleId) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRow"]
-    >[0];
-    return this.hydrateBotScheduleRow(row);
+  deleteBotSchedule(params: Parameters<ScheduleService["deleteBotSchedule"]>[0]): ReturnType<ScheduleService["deleteBotSchedule"]> {
+    return this.schedules.deleteBotSchedule(params);
   }
 
-  updateBotSchedule(params: {
-    readonly scheduleId: string;
-    readonly ownerActorId: string;
-    readonly status?: BotScheduleStatus;
-    readonly enabled?: boolean;
-    readonly cadenceKind?: BotScheduleCadenceKind;
-    readonly runTimeLocal?: string;
-    readonly timezone?: string;
-    readonly weekday?: number | null;
-    readonly intervalHours?: number | null;
-    readonly intervalMinutes?: number | null;
-    readonly cronExpr?: string | null;
-    readonly precheckMode?: BotSchedulePrecheckMode;
-    readonly quietWhenEmpty?: boolean;
-    readonly title?: string;
-    readonly instruction?: string;
-    readonly prompt?: string;
-  }): BotScheduleView {
-    // BC10 Invariant: Pausing/stopping a schedule is ALWAYS allowed even when quota is exhausted!
-    const existing = this.db
-      .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-      .get(params.scheduleId.trim()) as
-      | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
-      | undefined;
-    if (!existing) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Schedule "${params.scheduleId}" not found.`,
-      );
-    }
-    if (existing.owner_actor_id !== params.ownerActorId) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-        403,
-        "无权修改他人的定时任务设置。",
-      );
-    }
-
-    if (
-      params.status !== undefined &&
-      params.status !== "active" &&
-      params.status !== "paused"
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid status "${String(params.status)}": expected active or paused.`,
-      );
-    }
-    const nextStatus: BotScheduleStatus =
-      params.status === "active" || params.status === "paused"
-        ? params.status
-        : params.enabled !== undefined
-          ? params.enabled
-            ? "active"
-            : "paused"
-          : existing.status;
-    const validCadences = new Set<BotScheduleCadenceKind>([
-      "daily",
-      "weekdays",
-      "weekly",
-      "interval_hours",
-    ]);
-    if (
-      params.cadenceKind !== undefined &&
-      !validCadences.has(params.cadenceKind)
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid cadence_kind "${String(params.cadenceKind)}": expected daily, weekdays, weekly, or interval_hours.`,
-      );
-    }
-    let nextCadence: BotScheduleCadenceKind =
-      params.cadenceKind !== undefined
-        ? params.cadenceKind
-        : existing.cadence_kind;
-    let nextRunTime = existing.run_time_local;
-    if (params.runTimeLocal !== undefined) {
-      const candidateTime = params.runTimeLocal.trim();
-      if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(candidateTime)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid run_time_local "${params.runTimeLocal}": expected 24-hour HH:MM between 00:00 and 23:59.`,
-        );
-      }
-      nextRunTime = candidateTime;
-    }
-    const nextTimezone =
-      params.timezone !== undefined ? params.timezone.trim() : existing.timezone;
-    if (params.timezone !== undefined && !isValidIanaTimeZone(nextTimezone)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid IANA timezone "${params.timezone}".`,
-      );
-    }
-    let nextWeekday: number | null = existing.weekday;
-    if (params.weekday !== undefined) {
-      if (params.weekday === null) {
-        nextWeekday = null;
-      } else if (
-        typeof params.weekday !== "number" ||
-        !Number.isInteger(params.weekday) ||
-        params.weekday < 0 ||
-        params.weekday > 6
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid weekday "${String(params.weekday)}": expected an integer between 0 and 6.`,
-        );
-      } else {
-        nextWeekday = params.weekday;
-      }
-    }
-    let nextInterval: number | null = existing.interval_hours;
-    if (params.intervalHours !== undefined) {
-      if (params.intervalHours === null) {
-        nextInterval = null;
-      } else if (
-        typeof params.intervalHours !== "number" ||
-        !Number.isInteger(params.intervalHours) ||
-        params.intervalHours < 1 ||
-        params.intervalHours > 8760
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid interval_hours "${String(params.intervalHours)}": expected a positive integer between 1 and 8760.`,
-        );
-      } else {
-        nextInterval = params.intervalHours;
-      }
-    }
-    let nextIntervalMinutes: number | null =
-      existing.interval_minutes ?? null;
-    if (params.intervalMinutes !== undefined) {
-      if (params.intervalMinutes === null) {
-        nextIntervalMinutes = null;
-      } else if (
-        typeof params.intervalMinutes !== "number" ||
-        !Number.isInteger(params.intervalMinutes) ||
-        params.intervalMinutes < 1 ||
-        params.intervalMinutes > 525_600
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid interval_minutes "${String(params.intervalMinutes)}": expected an integer between 1 and 525600.`,
-        );
-      } else {
-        nextIntervalMinutes = params.intervalMinutes;
-      }
-    }
-    let nextCronExpr: string | null = existing.cron_expr ?? null;
-    if (params.cronExpr !== undefined) {
-      if (params.cronExpr === null) {
-        nextCronExpr = null;
-      } else {
-        const cleanedCron = params.cronExpr.trim();
-        if (cleanedCron.length === 0) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            "Invalid cron_expr: must be a non-empty 5-field cron expression or null.",
-          );
-        }
-        parseAndValidateCronExpr(cleanedCron);
-        nextCronExpr = cleanedCron;
-      }
-    }
-
-    // Check conflicts within the PATCH payload itself (`r05_c` #5)
-    const patchSetsCron =
-      params.cronExpr !== undefined && params.cronExpr !== null;
-    const patchSetsIntervalMin =
-      params.intervalMinutes !== undefined && params.intervalMinutes !== null;
-    const patchSetsIntervalHrs =
-      params.intervalHours !== undefined && params.intervalHours !== null;
-    const patchSetsWeekday =
-      params.weekday !== undefined && params.weekday !== null;
-    const patchSetsRunTime = params.runTimeLocal !== undefined;
-    const patchSetsCadence = params.cadenceKind !== undefined;
-
-    if (
-      patchSetsCron &&
-      (patchSetsIntervalMin ||
-        patchSetsIntervalHrs ||
-        patchSetsWeekday ||
-        patchSetsRunTime ||
-        patchSetsCadence)
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting schedule timing fields: "cron_expr" cannot be combined with cadence_kind, run_time_local, weekday, interval_hours, or interval_minutes.',
-      );
-    }
-    if (patchSetsIntervalMin && patchSetsIntervalHrs) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting schedule timing fields: cannot specify both "interval_minutes" and "interval_hours".',
-      );
-    }
-    if (
-      (patchSetsIntervalMin || patchSetsIntervalHrs) &&
-      (patchSetsWeekday ||
-        patchSetsRunTime ||
-        (patchSetsCadence && params.cadenceKind !== "interval_hours"))
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting schedule timing fields: interval scheduling cannot be combined with daily/weekdays/weekly, weekday, or run_time_local.',
-      );
-    }
-    if (
-      patchSetsWeekday &&
-      patchSetsCadence &&
-      params.cadenceKind !== "weekly"
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting schedule timing fields: "weekday" is only valid when cadence_kind is "weekly".',
-      );
-    }
-
-    // Clear stale timing fields when switching schedule mode via PATCH (`r05_c` #5)
-    if (patchSetsCron) {
-      nextIntervalMinutes = null;
-      nextInterval = null;
-      nextWeekday = null;
-    } else if (patchSetsIntervalMin) {
-      nextCronExpr = null;
-      nextInterval = null;
-      nextWeekday = null;
-      nextCadence = "interval_hours";
-    } else if (patchSetsIntervalHrs) {
-      nextCronExpr = null;
-      nextIntervalMinutes = null;
-      nextWeekday = null;
-      nextCadence = "interval_hours";
-    } else if (patchSetsCadence) {
-      nextCronExpr = null;
-      if (nextCadence === "daily" || nextCadence === "weekdays") {
-        nextIntervalMinutes = null;
-        nextInterval = null;
-        nextWeekday = null;
-      } else if (nextCadence === "weekly") {
-        nextIntervalMinutes = null;
-        nextInterval = null;
-      } else if (nextCadence === "interval_hours") {
-        nextWeekday = null;
-      }
-    }
-
-    // Validate completeness and mutual exclusion of resulting schedule configuration (`r05_c` #2, #4, #5)
-    if (nextCronExpr !== null) {
-      parseAndValidateCronExpr(nextCronExpr);
-      if (nextIntervalMinutes !== null || nextInterval !== null) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Conflicting schedule timing fields: "cron_expr" cannot coexist with interval_hours or interval_minutes.',
-        );
-      }
-    } else {
-      if (nextIntervalMinutes !== null && nextInterval !== null) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Conflicting schedule timing fields: cannot have both "interval_minutes" and "interval_hours".',
-        );
-      }
-      if (nextWeekday !== null && nextCadence !== "weekly") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Conflicting schedule timing fields: "weekday" is only valid when cadence_kind is "weekly".',
-        );
-      }
-      if (nextCadence === "weekly" && nextWeekday === null) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Weekly schedule requires "weekday" (integer 0-6).',
-        );
-      }
-      if (
-        nextCadence === "interval_hours" &&
-        nextInterval === null &&
-        nextIntervalMinutes === null
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Interval schedule requires "interval_hours" or "interval_minutes".',
-        );
-      }
-    }
-
-    if (
-      params.precheckMode !== undefined &&
-      params.precheckMode !== "always_run" &&
-      params.precheckMode !== "skip_if_unchanged"
-    ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid precheck_mode "${String(params.precheckMode)}": expected skip_if_unchanged or always_run.`,
-      );
-    }
-    const nextPrecheck: BotSchedulePrecheckMode =
-      params.precheckMode === "always_run" ||
-      params.precheckMode === "skip_if_unchanged"
-        ? params.precheckMode
-        : existing.precheck_mode;
-    const nextQuiet =
-      params.quietWhenEmpty !== undefined
-        ? params.quietWhenEmpty
-          ? 1
-          : 0
-        : existing.quiet_when_empty;
-    const nextTitle =
-      params.title !== undefined
-        ? sliceByCodePoints(params.title.trim(), 120)
-        : existing.title;
-    if (nextTitle.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Schedule "title" cannot be empty.',
-      );
-    }
-    const rawNextInstruction = params.instruction ?? params.prompt;
-    const nextInstruction =
-      rawNextInstruction !== undefined
-        ? sliceByCodePoints(rawNextInstruction.trim(), 2000)
-        : existing.instruction;
-    if (nextInstruction.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Schedule "instruction" cannot be empty.',
-      );
-    }
-
-    // Preserve existing `next_run_at` when only editing non-timing metadata on an already-active schedule (`r05_c` #6)
-    const timingChanged =
-      nextCadence !== existing.cadence_kind ||
-      nextRunTime !== existing.run_time_local ||
-      nextTimezone !== existing.timezone ||
-      nextWeekday !== existing.weekday ||
-      nextInterval !== existing.interval_hours ||
-      nextIntervalMinutes !== (existing.interval_minutes ?? null) ||
-      nextCronExpr !== (existing.cron_expr ?? null);
-    const resumedFromPaused =
-      existing.status !== "active" && nextStatus === "active";
-
-    const nextRunAt =
-      nextStatus !== "active"
-        ? null
-        : !timingChanged && !resumedFromPaused && existing.next_run_at
-          ? existing.next_run_at
-          : computeNextScheduleRunAt({
-              status: nextStatus,
-              cadenceKind: nextCadence,
-              runTimeLocal: nextRunTime,
-              timezone: nextTimezone,
-              weekday: nextWeekday,
-              intervalHours: nextInterval,
-              intervalMinutes: nextIntervalMinutes,
-              cronExpr: nextCronExpr,
-            });
-
-    const nowIso = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE platform_bot_schedules
-         SET status = ?, cadence_kind = ?, run_time_local = ?, timezone = ?,
-             weekday = ?, interval_hours = ?, interval_minutes = ?, cron_expr = ?,
-             next_run_at = ?, precheck_mode = ?, quiet_when_empty = ?,
-             title = ?, instruction = ?, updated_at = ?
-         WHERE schedule_id = ?`,
-      )
-      .run(
-        nextStatus,
-        nextCadence,
-        nextRunTime,
-        nextTimezone,
-        nextWeekday,
-        nextInterval,
-        nextIntervalMinutes,
-        nextCronExpr,
-        nextRunAt,
-        nextPrecheck,
-        nextQuiet,
-        nextTitle,
-        nextInstruction,
-        nowIso,
-        existing.schedule_id,
-      );
-
-    const refreshed = this.db
-      .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-      .get(existing.schedule_id) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRow"]
-    >[0];
-    return this.hydrateBotScheduleRow(refreshed);
+  listBotScheduleRuns(params: Parameters<ScheduleService["listBotScheduleRuns"]>[0]): ReturnType<ScheduleService["listBotScheduleRuns"]> {
+    return this.schedules.listBotScheduleRuns(params);
   }
 
-  deleteBotSchedule(params: {
-    readonly scheduleId: string;
-    readonly ownerActorId: string;
-  }): {
-    readonly deleted: true;
-    readonly schedule_id: string;
-  } {
-    const existing = this.db
-      .prepare(
-        "SELECT schedule_id, owner_actor_id FROM platform_bot_schedules WHERE schedule_id = ?",
-      )
-      .get(params.scheduleId.trim()) as
-      | { readonly schedule_id: string; readonly owner_actor_id: string }
-      | undefined;
-    if (!existing) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Schedule "${params.scheduleId}" not found.`,
-      );
-    }
-    if (existing.owner_actor_id !== params.ownerActorId) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-        403,
-        "无权删除他人的定时任务。",
-      );
-    }
-    this.db
-      .prepare("DELETE FROM platform_bot_schedules WHERE schedule_id = ?")
-      .run(existing.schedule_id);
-    return Object.freeze({
-      deleted: true as const,
-      schedule_id: existing.schedule_id,
-    });
+  prepareBotScheduleTestRun(params: Parameters<ScheduleService["prepareBotScheduleTestRun"]>[0]): ReturnType<ScheduleService["prepareBotScheduleTestRun"]> {
+    return this.schedules.prepareBotScheduleTestRun(params);
   }
 
-  private computeThreadPrecheckFingerprint(threadId: string): string {
-    const seqRow = this.db
-      .prepare(
-        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM im_messages WHERE thread_id = ?",
-      )
-      .get(threadId) as { readonly max_seq: number } | undefined;
-    return `seq:${String(seqRow?.max_seq ?? 0)}`;
+  claimDueBotSchedules(nowMs = Date.now()): ReturnType<ScheduleService["claimDueBotSchedules"]> {
+    return this.schedules.claimDueBotSchedules(nowMs);
   }
 
-  listBotScheduleRuns(params: {
-    readonly scheduleId: string;
-    readonly ownerActorId: string;
-    readonly limit?: number;
-    readonly offset?: number;
-  }): BotScheduleRunHistoryView {
-    const existing = this.db
-      .prepare(
-        "SELECT schedule_id, owner_actor_id FROM platform_bot_schedules WHERE schedule_id = ?",
-      )
-      .get(params.scheduleId.trim()) as
-      | { readonly schedule_id: string; readonly owner_actor_id: string }
-      | undefined;
-    if (!existing) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Schedule "${params.scheduleId}" not found.`,
-      );
-    }
-    if (existing.owner_actor_id !== params.ownerActorId) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-        403,
-        "无权查看他人的定时任务运行历史。",
-      );
-    }
-    const limit =
-      params.limit !== undefined
-        ? Math.min(100, Math.max(1, Math.trunc(params.limit)))
-        : 20;
-    const offset =
-      params.offset !== undefined ? Math.max(0, Math.trunc(params.offset)) : 0;
-
-    const total = (
-      this.db
-        .prepare(
-          "SELECT COUNT(*) AS cnt FROM platform_bot_schedule_runs WHERE schedule_id = ?",
-        )
-        .get(existing.schedule_id) as { readonly cnt: number }
-    ).cnt;
-
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM platform_bot_schedule_runs
-         WHERE schedule_id = ?
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT ? OFFSET ?`,
-      )
-      .all(existing.schedule_id, limit, offset) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRunRow"]
-    >[0][];
-
-    const hasMore = offset + rows.length < total;
-    return Object.freeze({
-      schedule_id: existing.schedule_id,
-      items: Object.freeze(rows.map((r) => this.hydrateBotScheduleRunRow(r))),
-      total,
-      limit,
-      offset,
-      has_more: hasMore,
-      next_offset: hasMore ? offset + rows.length : null,
-    });
+  finalizeBotScheduleRunSuccess(params: Parameters<ScheduleService["finalizeBotScheduleRunSuccess"]>[0]): ReturnType<ScheduleService["finalizeBotScheduleRunSuccess"]> {
+    return this.schedules.finalizeBotScheduleRunSuccess(params);
   }
 
-  prepareBotScheduleTestRun(params: {
-    readonly scheduleId: string;
-    readonly ownerActorId: string;
-    readonly forceRun?: boolean;
-  }): PrepareBotScheduleRunResult {
-    return this.runInTransaction(() => {
-      const existing = this.db
-        .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-        .get(params.scheduleId.trim()) as
-        | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
-        | undefined;
-      if (!existing) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.NOT_FOUND,
-          404,
-          `Schedule "${params.scheduleId}" not found.`,
-        );
-      }
-      if (existing.owner_actor_id !== params.ownerActorId) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-          403,
-          "无权试跑他人的定时任务。",
-        );
-      }
-
-      const forceRun = params.forceRun === true;
-      const fingerprintBefore = this.computeThreadPrecheckFingerprint(
-        existing.target_thread_id,
-      );
-      const shouldSkipZeroToken =
-        !forceRun &&
-        existing.precheck_mode === "skip_if_unchanged" &&
-        existing.last_fingerprint !== null &&
-        existing.last_fingerprint === fingerprintBefore;
-      const nowIso = new Date().toISOString();
-      const runId = randomIdWithPrefix("srun", 14);
-
-      if (shouldSkipZeroToken) {
-        this.db
-          .prepare(
-            `INSERT INTO platform_bot_schedule_runs (
-               run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-               fingerprint_before, fingerprint_after, tokens_used,
-               created_task_id, created_message_id, summary_zh, created_at
-             ) VALUES (?, ?, ?, 'test_run', 'skipped_zero_token_precheck', ?, ?, 0, NULL, NULL, ?, ?)`,
-          )
-          .run(
-            runId,
-            existing.schedule_id,
-            existing.owner_actor_id,
-            fingerprintBefore,
-            fingerprintBefore,
-            "零 Token 预检命中：目标会话自上次执行以来无新消息变动，已静默跳过模型调用（消耗 0 Token）。",
-            nowIso,
-          );
-
-        this.db
-          .prepare(
-            `UPDATE platform_bot_schedules
-             SET dry_run_passed = 1, last_run_at = ?, updated_at = ?
-             WHERE schedule_id = ?`,
-          )
-          .run(nowIso, nowIso, existing.schedule_id);
-
-        const refreshedSched = this.db
-          .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-          .get(existing.schedule_id) as unknown as Parameters<
-          PlatformStore["hydrateBotScheduleRow"]
-        >[0];
-        const runRow = this.db
-          .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-          .get(runId) as unknown as Parameters<
-          PlatformStore["hydrateBotScheduleRunRow"]
-        >[0];
-
-        return Object.freeze({
-          kind: "skipped" as const,
-          result: Object.freeze({
-            schedule: this.hydrateBotScheduleRow(refreshedSched),
-            run: this.hydrateBotScheduleRunRow(runRow),
-            task: null,
-            bot_message: null,
-            member_actor_ids: null,
-          }),
-        });
-      }
-
-      const botRow = this.requireActorRowById(existing.bot_actor_id);
-      const createdTask = this.createWorkspaceTask({
-        threadId: existing.target_thread_id,
-        title: sliceByCodePoints(`⏰ 定时试跑 · ${existing.title}`, 120),
-        goal: existing.instruction,
-        requestedByActorId: existing.owner_actor_id,
-        assignedBotActorId: botRow.actor_id,
-        permissionProfile: "read_only_probe",
-        status: "running",
-      });
-      const thread = this.getThreadSummaryForActor(
-        existing.target_thread_id,
-        existing.owner_actor_id,
-      );
-
-      return Object.freeze({
-        kind: "execute" as const,
-        runId,
-        triggerKind: "test_run" as const,
-        schedule: this.hydrateBotScheduleRow(existing),
-        bot: this.mapActorRow(botRow),
-        thread,
-        task: createdTask,
-        fingerprintBefore,
-        nowIso,
-      });
-    });
+  finalizeBotScheduleRunFailure(params: Parameters<ScheduleService["finalizeBotScheduleRunFailure"]>[0]): ReturnType<ScheduleService["finalizeBotScheduleRunFailure"]> {
+    return this.schedules.finalizeBotScheduleRunFailure(params);
   }
 
-  claimDueBotSchedules(nowMs = Date.now()): readonly PrepareBotScheduleRunResult[] {
-    if (this.closed) {
-      return Object.freeze([]);
-    }
-    const nowIso = new Date(nowMs).toISOString();
-    const dueRows = this.prepareStmt(
-      `SELECT * FROM platform_bot_schedules
-       WHERE status = 'active'
-         AND next_run_at IS NOT NULL
-         AND next_run_at <= ?
-       ORDER BY next_run_at ASC
-       LIMIT 25`,
-    ).all(nowIso) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRow"]
-    >[0][];
-
-    if (dueRows.length === 0) {
-      return Object.freeze([]);
-    }
-
-    const claimed: PrepareBotScheduleRunResult[] = [];
-    for (const candidate of dueRows) {
-      try {
-        const res = this.runInTransaction((): PrepareBotScheduleRunResult | null => {
-          const existing = this.db
-            .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-            .get(candidate.schedule_id) as
-            | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
-            | undefined;
-          if (
-            !existing ||
-            existing.status !== "active" ||
-            !existing.next_run_at ||
-            existing.next_run_at > nowIso
-          ) {
-            return null;
-          }
-
-          const nextRunAt = computeNextScheduleRunAt({
-            status: existing.status,
-            cadenceKind: existing.cadence_kind,
-            runTimeLocal: existing.run_time_local,
-            timezone: existing.timezone,
-            weekday: existing.weekday,
-            intervalHours: existing.interval_hours,
-            intervalMinutes: existing.interval_minutes ?? null,
-            cronExpr: existing.cron_expr ?? null,
-            fromMs: nowMs,
-          });
-
-          const fingerprintBefore = this.computeThreadPrecheckFingerprint(
-            existing.target_thread_id,
-          );
-          const shouldSkipZeroToken =
-            existing.precheck_mode === "skip_if_unchanged" &&
-            existing.last_fingerprint !== null &&
-            existing.last_fingerprint === fingerprintBefore;
-          const runId = randomIdWithPrefix("srun", 14);
-
-          if (shouldSkipZeroToken) {
-            this.db
-              .prepare(
-                `INSERT INTO platform_bot_schedule_runs (
-                   run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-                   fingerprint_before, fingerprint_after, tokens_used,
-                   created_task_id, created_message_id, summary_zh, created_at
-                 ) VALUES (?, ?, ?, 'scheduled', 'skipped_zero_token_precheck', ?, ?, 0, NULL, NULL, ?, ?)`,
-              )
-              .run(
-                runId,
-                existing.schedule_id,
-                existing.owner_actor_id,
-                fingerprintBefore,
-                fingerprintBefore,
-                "零 Token 预检命中：目标会话自上次定时执行以来无新消息变动，已静默跳过本次调用（消耗 0 Token）。",
-                nowIso,
-              );
-
-            this.db
-              .prepare(
-                `UPDATE platform_bot_schedules
-                 SET last_run_at = ?, next_run_at = ?, updated_at = ?
-                 WHERE schedule_id = ?`,
-              )
-              .run(nowIso, nextRunAt, nowIso, existing.schedule_id);
-
-            const refreshedSched = this.db
-              .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-              .get(existing.schedule_id) as unknown as Parameters<
-              PlatformStore["hydrateBotScheduleRow"]
-            >[0];
-            const runRow = this.db
-              .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-              .get(runId) as unknown as Parameters<
-              PlatformStore["hydrateBotScheduleRunRow"]
-            >[0];
-
-            return Object.freeze({
-              kind: "skipped" as const,
-              result: Object.freeze({
-                schedule: this.hydrateBotScheduleRow(refreshedSched),
-                run: this.hydrateBotScheduleRunRow(runRow),
-                task: null,
-                bot_message: null,
-                member_actor_ids: null,
-              }),
-            });
-          }
-
-          // Advance `next_run_at` immediately inside the claim transaction so concurrent ticks never double-fire
-          this.db
-            .prepare(
-              `UPDATE platform_bot_schedules
-               SET next_run_at = ?, updated_at = ?
-               WHERE schedule_id = ?`,
-            )
-            .run(nextRunAt, nowIso, existing.schedule_id);
-
-          const botRow = this.requireActorRowById(existing.bot_actor_id);
-          const createdTask = this.createWorkspaceTask({
-            threadId: existing.target_thread_id,
-            title: sliceByCodePoints(`⏰ 定时执行 · ${existing.title}`, 120),
-            goal: existing.instruction,
-            requestedByActorId: existing.owner_actor_id,
-            assignedBotActorId: botRow.actor_id,
-            permissionProfile: "read_only_probe",
-            status: "running",
-          });
-          const thread = this.getThreadSummaryForActor(
-            existing.target_thread_id,
-            existing.owner_actor_id,
-          );
-          const refreshedSched = this.db
-            .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-            .get(existing.schedule_id) as unknown as Parameters<
-            PlatformStore["hydrateBotScheduleRow"]
-          >[0];
-
-          return Object.freeze({
-            kind: "execute" as const,
-            runId,
-            triggerKind: "scheduled" as const,
-            schedule: this.hydrateBotScheduleRow(refreshedSched),
-            bot: this.mapActorRow(botRow),
-            thread,
-            task: createdTask,
-            fingerprintBefore,
-            nowIso,
-          });
-        });
-        if (res !== null) {
-          claimed.push(res);
-        }
-      } catch (err) {
-        try {
-          const fallbackNextRunAt = computeNextScheduleRunAt({
-            status: candidate.status,
-            cadenceKind: candidate.cadence_kind,
-            runTimeLocal: candidate.run_time_local,
-            timezone: candidate.timezone,
-            weekday: candidate.weekday,
-            intervalHours: candidate.interval_hours,
-            intervalMinutes: candidate.interval_minutes ?? null,
-            cronExpr: candidate.cron_expr ?? null,
-            fromMs: nowMs,
-          });
-          const runId = randomIdWithPrefix("srun", 14);
-          this.db
-            .prepare(
-              `INSERT INTO platform_bot_schedule_runs (
-                 run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-                 fingerprint_before, fingerprint_after, tokens_used,
-                 created_task_id, created_message_id, summary_zh, created_at
-               ) VALUES (?, ?, ?, 'scheduled', 'failed', NULL, NULL, 0, NULL, NULL, ?, ?)`,
-            )
-            .run(
-              runId,
-              candidate.schedule_id,
-              candidate.owner_actor_id,
-              sliceByCodePoints(
-                `定时执行失败：${err instanceof Error ? err.message : String(err)}`,
-                300,
-              ),
-              nowIso,
-            );
-          this.db
-            .prepare(
-              `UPDATE platform_bot_schedules
-               SET last_run_at = ?, next_run_at = ?, updated_at = ?
-               WHERE schedule_id = ?`,
-            )
-            .run(nowIso, fallbackNextRunAt, nowIso, candidate.schedule_id);
-        } catch {
-          // Best-effort failure bookkeeping so one bad schedule cannot stall others
-        }
-      }
-    }
-    return Object.freeze(claimed);
+  runBotScheduleTestRun(params: Parameters<ScheduleService["runBotScheduleTestRun"]>[0]): ReturnType<ScheduleService["runBotScheduleTestRun"]> {
+    return this.schedules.runBotScheduleTestRun(params);
   }
 
-  finalizeBotScheduleRunSuccess(params: {
-    readonly prepared: PreparedBotScheduleRun;
-    readonly taskSummary: string;
-    readonly artifacts: readonly {
-      readonly filename: string;
-      readonly language: string;
-      readonly content: string;
-      readonly summary?: string;
-    }[];
-    readonly botMessageBody: string;
-    readonly tokensUsed: number;
-    readonly runSummaryZh: string;
-  }): BotScheduleTestRunResultView {
-    const { prepared } = params;
-    return this.runInTransaction(() => {
-      const latestTaskRow = this.db
-        .prepare("SELECT status FROM workspace_tasks WHERE task_id = ?")
-        .get(prepared.task.task_id) as
-        | { readonly status: WorkspaceTaskStatus }
-        | undefined;
-      if (
-        latestTaskRow &&
-        (latestTaskRow.status === "stopped" ||
-          latestTaskRow.status === "failed" ||
-          latestTaskRow.status === "accepted")
-      ) {
-        return this.finalizeBotScheduleRunFailure({
-          prepared,
-          errorMessage:
-            latestTaskRow.status === "stopped"
-              ? "定时任务已被手动停止，已丢弃迟到的执行结果。"
-              : `定时任务已处于终态（${latestTaskRow.status}），未覆写交付结果。`,
-          tokensUsed: 0,
-          preserveStoppedTask: true,
-        });
-      }
-
-      const doneIso = new Date().toISOString();
-      const delivery = this.completeWorkspaceTaskDelivery({
-        taskId: prepared.task.task_id,
-        summary: params.taskSummary,
-        artifacts: params.artifacts,
-      });
-
-      const botMsg = this.createBotPlaceholderMessage({
-        threadId: prepared.schedule.target_thread_id,
-        botActorId: prepared.bot.actor_id,
-        body: params.botMessageBody,
-        taskId: delivery.task.task_id,
-        attachments: delivery.attachments,
-        streamingState: "final",
-        messageKind: "text",
-      });
-
-      const fingerprintAfter = this.computeThreadPrecheckFingerprint(
-        prepared.schedule.target_thread_id,
-      );
-      const safeTokens = Math.max(1, Math.round(params.tokensUsed));
-
-      this.db
-        .prepare(
-          `INSERT INTO platform_bot_schedule_runs (
-             run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-             fingerprint_before, fingerprint_after, tokens_used,
-             created_task_id, created_message_id, summary_zh, created_at
-           ) VALUES (?, ?, ?, ?, 'executed_succeeded', ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          prepared.runId,
-          prepared.schedule.schedule_id,
-          prepared.schedule.owner_actor_id,
-          prepared.triggerKind,
-          prepared.fingerprintBefore,
-          fingerprintAfter,
-          safeTokens,
-          delivery.task.task_id,
-          botMsg.message.message_id,
-          sliceByCodePoints(params.runSummaryZh, 400),
-          doneIso,
-        );
-
-      if (prepared.triggerKind === "test_run") {
-        this.db
-          .prepare(
-            `UPDATE platform_bot_schedules
-             SET dry_run_passed = 1,
-                 last_fingerprint = ?,
-                 last_run_at = ?,
-                 updated_at = ?
-             WHERE schedule_id = ?`,
-          )
-          .run(
-            fingerprintAfter,
-            doneIso,
-            doneIso,
-            prepared.schedule.schedule_id,
-          );
-      } else {
-        this.db
-          .prepare(
-            `UPDATE platform_bot_schedules
-             SET last_fingerprint = ?,
-                 last_run_at = ?,
-                 updated_at = ?
-             WHERE schedule_id = ?`,
-          )
-          .run(
-            fingerprintAfter,
-            doneIso,
-            doneIso,
-            prepared.schedule.schedule_id,
-          );
-      }
-
-      const refreshedSched = this.db
-        .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-        .get(prepared.schedule.schedule_id) as unknown as Parameters<
-        PlatformStore["hydrateBotScheduleRow"]
-      >[0];
-      const runRow = this.db
-        .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-        .get(prepared.runId) as unknown as Parameters<
-        PlatformStore["hydrateBotScheduleRunRow"]
-      >[0];
-
-      return Object.freeze({
-        schedule: this.hydrateBotScheduleRow(refreshedSched),
-        run: this.hydrateBotScheduleRunRow(runRow),
-        task: this.getWorkspaceTask(delivery.task.task_id),
-        bot_message: botMsg.message,
-        member_actor_ids: botMsg.memberActorIds,
-      });
-    });
-  }
-
-  finalizeBotScheduleRunFailure(params: {
-    readonly prepared: PreparedBotScheduleRun;
-    readonly errorMessage: string;
-    readonly tokensUsed?: number;
-    readonly preserveStoppedTask?: boolean;
-  }): BotScheduleTestRunResultView {
-    const { prepared } = params;
-    return this.runInTransaction(() => {
-      const doneIso = new Date().toISOString();
-      const safeError = sliceByCodePoints(params.errorMessage.trim(), 350);
-      const currentTaskRow = this.db
-        .prepare("SELECT status FROM workspace_tasks WHERE task_id = ?")
-        .get(prepared.task.task_id) as
-        | { readonly status: WorkspaceTaskStatus }
-        | undefined;
-      const keepTerminal =
-        params.preserveStoppedTask === true ||
-        currentTaskRow?.status === "stopped" ||
-        currentTaskRow?.status === "accepted";
-      const finalTask = keepTerminal
-        ? this.getWorkspaceTask(prepared.task.task_id)
-        : this.failWorkspaceTask(prepared.task.task_id, safeError);
-      const safeTokens = Math.max(0, Math.round(params.tokensUsed ?? 0));
-
-      this.db
-        .prepare(
-          `INSERT INTO platform_bot_schedule_runs (
-             run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-             fingerprint_before, fingerprint_after, tokens_used,
-             created_task_id, created_message_id, summary_zh, created_at
-           ) VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?, NULL, ?, ?)`,
-        )
-        .run(
-          prepared.runId,
-          prepared.schedule.schedule_id,
-          prepared.schedule.owner_actor_id,
-          prepared.triggerKind,
-          prepared.fingerprintBefore,
-          prepared.fingerprintBefore,
-          safeTokens,
-          finalTask.task_id,
-          sliceByCodePoints(
-            keepTerminal && currentTaskRow?.status === "stopped"
-              ? `已停止：${safeError}`
-              : `执行失败：${safeError}`,
-            400,
-          ),
-          doneIso,
-        );
-
-      this.db
-        .prepare(
-          `UPDATE platform_bot_schedules
-           SET last_run_at = ?, updated_at = ?
-           WHERE schedule_id = ?`,
-        )
-        .run(doneIso, doneIso, prepared.schedule.schedule_id);
-
-      const refreshedSched = this.db
-        .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-        .get(prepared.schedule.schedule_id) as unknown as Parameters<
-        PlatformStore["hydrateBotScheduleRow"]
-      >[0];
-      const runRow = this.db
-        .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-        .get(prepared.runId) as unknown as Parameters<
-        PlatformStore["hydrateBotScheduleRunRow"]
-      >[0];
-
-      return Object.freeze({
-        schedule: this.hydrateBotScheduleRow(refreshedSched),
-        run: this.hydrateBotScheduleRunRow(runRow),
-        task: finalTask,
-        bot_message: null,
-        member_actor_ids: this.getThreadMemberActorIds(
-          prepared.schedule.target_thread_id,
-        ),
-      });
-    });
-  }
-
-  runBotScheduleTestRun(params: {
-    readonly scheduleId: string;
-    readonly ownerActorId: string;
-    readonly forceRun?: boolean;
-  }): BotScheduleTestRunResultView {
-    const existing = this.db
-      .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-      .get(params.scheduleId.trim()) as
-      | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
-      | undefined;
-    if (!existing) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Schedule "${params.scheduleId}" not found.`,
-      );
-    }
-    if (existing.owner_actor_id !== params.ownerActorId) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
-        403,
-        "无权试跑他人的定时任务。",
-      );
-    }
-
-    const forceRun = params.forceRun === true;
-    const fingerprintBefore = this.computeThreadPrecheckFingerprint(
-      existing.target_thread_id,
-    );
-    const shouldSkipZeroToken =
-      !forceRun &&
-      existing.precheck_mode === "skip_if_unchanged" &&
-      existing.last_fingerprint !== null &&
-      existing.last_fingerprint === fingerprintBefore;
-
-    return this.runInTransaction(() => {
-      const nowIso = new Date().toISOString();
-      const runId = randomIdWithPrefix("srun", 14);
-
-      if (shouldSkipZeroToken) {
-        this.db
-          .prepare(
-            `INSERT INTO platform_bot_schedule_runs (
-               run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-               fingerprint_before, fingerprint_after, tokens_used,
-               created_task_id, created_message_id, summary_zh, created_at
-             ) VALUES (?, ?, ?, 'test_run', 'skipped_zero_token_precheck', ?, ?, 0, NULL, NULL, ?, ?)`,
-          )
-          .run(
-            runId,
-            existing.schedule_id,
-            existing.owner_actor_id,
-            fingerprintBefore,
-            fingerprintBefore,
-            "零 Token 预检命中：目标会话自上次执行以来无新消息变动，已静默跳过模型调用（消耗 0 Token）。",
-            nowIso,
-          );
-
-        this.db
-          .prepare(
-            `UPDATE platform_bot_schedules
-             SET dry_run_passed = 1, last_run_at = ?, updated_at = ?
-             WHERE schedule_id = ?`,
-          )
-          .run(nowIso, nowIso, existing.schedule_id);
-
-        const refreshedSched = this.db
-          .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-          .get(existing.schedule_id) as unknown as Parameters<
-          PlatformStore["hydrateBotScheduleRow"]
-        >[0];
-        const runRow = this.db
-          .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-          .get(runId) as unknown as Parameters<
-          PlatformStore["hydrateBotScheduleRunRow"]
-        >[0];
-
-        return Object.freeze({
-          schedule: this.hydrateBotScheduleRow(refreshedSched),
-          run: this.hydrateBotScheduleRunRow(runRow),
-          task: null,
-          bot_message: null,
-          member_actor_ids: null,
-        });
-      }
-
-      const botRow = this.requireActorRowById(existing.bot_actor_id);
-      const createdTask = this.createWorkspaceTask({
-        threadId: existing.target_thread_id,
-        title: `⏰ 定时试跑 · ${existing.title}`.slice(0, 120),
-        goal: existing.instruction,
-        requestedByActorId: existing.owner_actor_id,
-        assignedBotActorId: botRow.actor_id,
-        permissionProfile: "read_only_probe",
-        status: "running",
-      });
-
-      const deliverable = buildBuiltinDeliverableForPrompt({
-        title: existing.title,
-        goal: existing.instruction,
-        botDisplayName: botRow.display_name,
-      });
-
-      const delivery = this.completeWorkspaceTaskDelivery({
-        taskId: createdTask.task_id,
-        summary: `定时任务「${existing.title}」试跑成功并产出简报交付物。`,
-        artifacts: [
-          {
-            filename: deliverable.filename,
-            language: deliverable.language,
-            content: deliverable.content,
-            summary: deliverable.summary,
-          },
-        ],
-      });
-
-      const botMsg = this.createBotPlaceholderMessage({
-        threadId: existing.target_thread_id,
-        botActorId: botRow.actor_id,
-        body: `⏰ 定时任务「${existing.title}」试跑完成！已为你生成本期结果卡片，确认满意后即可正式开启定时运行。`,
-        taskId: delivery.task.task_id,
-        attachments: delivery.attachments,
-        streamingState: "final",
-        messageKind: "text",
-      });
-
-      const fingerprintAfter = this.computeThreadPrecheckFingerprint(
-        existing.target_thread_id,
-      );
-      const tokensUsed = 128;
-
-      this.db
-        .prepare(
-          `INSERT INTO platform_bot_schedule_runs (
-             run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-             fingerprint_before, fingerprint_after, tokens_used,
-             created_task_id, created_message_id, summary_zh, created_at
-           ) VALUES (?, ?, ?, 'test_run', 'executed_succeeded', ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          runId,
-          existing.schedule_id,
-          existing.owner_actor_id,
-          fingerprintBefore,
-          fingerprintAfter,
-          tokensUsed,
-          delivery.task.task_id,
-          botMsg.message.message_id,
-          existing.precheck_mode === "skip_if_unchanged"
-            ? `试跑执行成功：已在目标会话产出《${deliverable.filename}》，下次若无新消息将自动触发零 Token 预检跳过。`
-            : `试跑执行成功：已在目标会话产出《${deliverable.filename}》（当前配置为每次按时执行）。`,
-          nowIso,
-        );
-
-      this.db
-        .prepare(
-          `UPDATE platform_bot_schedules
-           SET dry_run_passed = 1,
-               last_fingerprint = ?,
-               last_run_at = ?,
-               updated_at = ?
-           WHERE schedule_id = ?`,
-        )
-        .run(fingerprintAfter, nowIso, nowIso, existing.schedule_id);
-
-      const refreshedSched = this.db
-        .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-        .get(existing.schedule_id) as unknown as Parameters<
-        PlatformStore["hydrateBotScheduleRow"]
-      >[0];
-      const runRow = this.db
-        .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-        .get(runId) as unknown as Parameters<
-        PlatformStore["hydrateBotScheduleRunRow"]
-      >[0];
-
-      return Object.freeze({
-        schedule: this.hydrateBotScheduleRow(refreshedSched),
-        run: this.hydrateBotScheduleRunRow(runRow),
-        task: this.getWorkspaceTask(delivery.task.task_id),
-        bot_message: botMsg.message,
-        member_actor_ids: botMsg.memberActorIds,
-      });
-    });
-  }
-
-  /**
-   * Executes all enabled (`status = 'active'`) schedules whose `next_run_at <= now`.
-   * Safely advances `next_run_at` inside a transaction and respects `skip_if_unchanged`
-   * zero-token precheck so scheduled triggers never spin or double-fire.
-   */
-  runDueBotSchedules(nowMs = Date.now()): readonly BotScheduleTestRunResultView[] {
-    if (this.closed) {
-      return Object.freeze([]);
-    }
-    const nowIso = new Date(nowMs).toISOString();
-    const dueRows = this.prepareStmt(
-      `SELECT * FROM platform_bot_schedules
-       WHERE status = 'active'
-         AND next_run_at IS NOT NULL
-         AND next_run_at <= ?
-       ORDER BY next_run_at ASC
-       LIMIT 25`,
-    ).all(nowIso) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRow"]
-    >[0][];
-
-    if (dueRows.length === 0) {
-      return Object.freeze([]);
-    }
-
-    const results: BotScheduleTestRunResultView[] = [];
-    for (const candidate of dueRows) {
-      try {
-        const res = this.runInTransaction(() => {
-          const existing = this.db
-            .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-            .get(candidate.schedule_id) as
-            | Parameters<PlatformStore["hydrateBotScheduleRow"]>[0]
-            | undefined;
-          if (
-            !existing ||
-            existing.status !== "active" ||
-            !existing.next_run_at ||
-            existing.next_run_at > nowIso
-          ) {
-            return null;
-          }
-
-          const nextRunAt = computeNextScheduleRunAt({
-            status: existing.status,
-            cadenceKind: existing.cadence_kind,
-            runTimeLocal: existing.run_time_local,
-            timezone: existing.timezone,
-            weekday: existing.weekday,
-            intervalHours: existing.interval_hours,
-            intervalMinutes: existing.interval_minutes ?? null,
-            cronExpr: existing.cron_expr ?? null,
-            fromMs: nowMs,
-          });
-
-          const fingerprintBefore = this.computeThreadPrecheckFingerprint(
-            existing.target_thread_id,
-          );
-          const shouldSkipZeroToken =
-            existing.precheck_mode === "skip_if_unchanged" &&
-            existing.last_fingerprint !== null &&
-            existing.last_fingerprint === fingerprintBefore;
-          const runId = randomIdWithPrefix("srun", 14);
-
-          if (shouldSkipZeroToken) {
-            this.db
-              .prepare(
-                `INSERT INTO platform_bot_schedule_runs (
-                   run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-                   fingerprint_before, fingerprint_after, tokens_used,
-                   created_task_id, created_message_id, summary_zh, created_at
-                 ) VALUES (?, ?, ?, 'scheduled', 'skipped_zero_token_precheck', ?, ?, 0, NULL, NULL, ?, ?)`,
-              )
-              .run(
-                runId,
-                existing.schedule_id,
-                existing.owner_actor_id,
-                fingerprintBefore,
-                fingerprintBefore,
-                "零 Token 预检命中：目标会话自上次定时执行以来无新消息变动，已静默跳过本次调用（消耗 0 Token）。",
-                nowIso,
-              );
-
-            this.db
-              .prepare(
-                `UPDATE platform_bot_schedules
-                 SET last_run_at = ?, next_run_at = ?, updated_at = ?
-                 WHERE schedule_id = ?`,
-              )
-              .run(nowIso, nextRunAt, nowIso, existing.schedule_id);
-
-            const refreshedSched = this.db
-              .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-              .get(existing.schedule_id) as unknown as Parameters<
-              PlatformStore["hydrateBotScheduleRow"]
-            >[0];
-            const runRow = this.db
-              .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-              .get(runId) as unknown as Parameters<
-              PlatformStore["hydrateBotScheduleRunRow"]
-            >[0];
-
-            return Object.freeze({
-              schedule: this.hydrateBotScheduleRow(refreshedSched),
-              run: this.hydrateBotScheduleRunRow(runRow),
-              task: null,
-              bot_message: null,
-              member_actor_ids: null,
-            });
-          }
-
-          const botRow = this.requireActorRowById(existing.bot_actor_id);
-          const createdTask = this.createWorkspaceTask({
-            threadId: existing.target_thread_id,
-            title: `⏰ 定时执行 · ${existing.title}`.slice(0, 120),
-            goal: existing.instruction,
-            requestedByActorId: existing.owner_actor_id,
-            assignedBotActorId: botRow.actor_id,
-            permissionProfile: "read_only_probe",
-            status: "running",
-          });
-
-          const deliverable = buildBuiltinDeliverableForPrompt({
-            title: existing.title,
-            goal: existing.instruction,
-            botDisplayName: botRow.display_name,
-          });
-
-          const delivery = this.completeWorkspaceTaskDelivery({
-            taskId: createdTask.task_id,
-            summary: `定时任务「${existing.title}」已按计划自动执行并产出简报交付物。`,
-            artifacts: [
-              {
-                filename: deliverable.filename,
-                language: deliverable.language,
-                content: deliverable.content,
-                summary: deliverable.summary,
-              },
-            ],
-          });
-
-          const botMsg = this.createBotPlaceholderMessage({
-            threadId: existing.target_thread_id,
-            botActorId: botRow.actor_id,
-            body: `⏰ 定时任务「${existing.title}」已自动执行完成，最新交付卡片已送达。`,
-            taskId: delivery.task.task_id,
-            attachments: delivery.attachments,
-            streamingState: "final",
-            messageKind: "text",
-          });
-
-          const fingerprintAfter = this.computeThreadPrecheckFingerprint(
-            existing.target_thread_id,
-          );
-          const tokensUsed = 128;
-
-          this.db
-            .prepare(
-              `INSERT INTO platform_bot_schedule_runs (
-                 run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-                 fingerprint_before, fingerprint_after, tokens_used,
-                 created_task_id, created_message_id, summary_zh, created_at
-               ) VALUES (?, ?, ?, 'scheduled', 'executed_succeeded', ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              runId,
-              existing.schedule_id,
-              existing.owner_actor_id,
-              fingerprintBefore,
-              fingerprintAfter,
-              tokensUsed,
-              delivery.task.task_id,
-              botMsg.message.message_id,
-              `定时自动执行成功：已在目标会话产出《${deliverable.filename}》。`,
-              nowIso,
-            );
-
-          this.db
-            .prepare(
-              `UPDATE platform_bot_schedules
-               SET last_fingerprint = ?,
-                   last_run_at = ?,
-                   next_run_at = ?,
-                   updated_at = ?
-               WHERE schedule_id = ?`,
-            )
-            .run(
-              fingerprintAfter,
-              nowIso,
-              nextRunAt,
-              nowIso,
-              existing.schedule_id,
-            );
-
-          const refreshedSched = this.db
-            .prepare("SELECT * FROM platform_bot_schedules WHERE schedule_id = ?")
-            .get(existing.schedule_id) as unknown as Parameters<
-            PlatformStore["hydrateBotScheduleRow"]
-          >[0];
-          const runRow = this.db
-            .prepare("SELECT * FROM platform_bot_schedule_runs WHERE run_id = ?")
-            .get(runId) as unknown as Parameters<
-            PlatformStore["hydrateBotScheduleRunRow"]
-          >[0];
-
-          return Object.freeze({
-            schedule: this.hydrateBotScheduleRow(refreshedSched),
-            run: this.hydrateBotScheduleRunRow(runRow),
-            task: this.getWorkspaceTask(delivery.task.task_id),
-            bot_message: botMsg.message,
-            member_actor_ids: botMsg.memberActorIds,
-          });
-        });
-        if (res !== null) {
-          results.push(res);
-        }
-      } catch (err) {
-        try {
-          const fallbackNextRunAt = computeNextScheduleRunAt({
-            status: candidate.status,
-            cadenceKind: candidate.cadence_kind,
-            runTimeLocal: candidate.run_time_local,
-            timezone: candidate.timezone,
-            weekday: candidate.weekday,
-            intervalHours: candidate.interval_hours,
-            intervalMinutes: candidate.interval_minutes ?? null,
-            cronExpr: candidate.cron_expr ?? null,
-            fromMs: nowMs,
-          });
-          const runId = randomIdWithPrefix("srun", 14);
-          this.db
-            .prepare(
-              `INSERT INTO platform_bot_schedule_runs (
-                 run_id, schedule_id, owner_actor_id, trigger_kind, outcome,
-                 fingerprint_before, fingerprint_after, tokens_used,
-                 created_task_id, created_message_id, summary_zh, created_at
-               ) VALUES (?, ?, ?, 'scheduled', 'failed', NULL, NULL, 0, NULL, NULL, ?, ?)`,
-            )
-            .run(
-              runId,
-              candidate.schedule_id,
-              candidate.owner_actor_id,
-              `定时执行失败：${err instanceof Error ? err.message : String(err)}`.slice(
-                0,
-                300,
-              ),
-              nowIso,
-            );
-          this.db
-            .prepare(
-              `UPDATE platform_bot_schedules
-               SET last_run_at = ?, next_run_at = ?, updated_at = ?
-               WHERE schedule_id = ?`,
-            )
-            .run(nowIso, fallbackNextRunAt, nowIso, candidate.schedule_id);
-        } catch {
-          // Best-effort failure bookkeeping so one bad schedule cannot stall others
-        }
-      }
-    }
-    return Object.freeze(results);
+  runDueBotSchedules(nowMs = Date.now()): ReturnType<ScheduleService["runDueBotSchedules"]> {
+    return this.schedules.runDueBotSchedules(nowMs);
   }
 
   /**
@@ -36175,9 +30951,7 @@ export class PlatformStore {
 
     this.runInTransaction(() => {
       // 1) Replace synthetic saved-note preview with a clean human note (append-only, history intact)
-      const savedThreadRow = this.db
-        .prepare("SELECT * FROM im_threads WHERE direct_pair_key = ?")
-        .get(`saved::${aliceRow.actor_id}`) as ThreadRow | undefined;
+      const savedThreadRow = this.getDirectThreadRow(`saved::${aliceRow.actor_id}`);
       if (savedThreadRow) {
         const latestSaved = this.db
           .prepare(
@@ -36391,7 +31165,7 @@ export class PlatformStore {
         ts,
         ts,
       );
-    this.syncActorFtsIndex({
+    this.fts.syncActorFtsIndex({
       actorId,
       handle,
       displayName: item.display_name,
@@ -36494,7 +31268,7 @@ export class PlatformStore {
         nowIso,
         nowIso,
       );
-    this.syncActorFtsIndexById(actorId);
+    this.fts.syncActorFtsIndexById(actorId);
 
     return {
       actor_id: actorId,
@@ -36537,7 +31311,7 @@ export class PlatformStore {
         new Date().toISOString(),
         params.botActorId,
       );
-    this.syncActorFtsIndexById(params.botActorId);
+    this.fts.syncActorFtsIndexById(params.botActorId);
   }
 
   recordPostFeedback(params: {
@@ -37131,9 +31905,9 @@ export class PlatformStore {
 
   private requireActivePublicIntakeLinkBySlug(slug: string): PublicIntakeLinkRow {
     const cleanSlug = slug.trim().toLowerCase();
-    const row = this.db
-      .prepare("SELECT * FROM public_intake_links WHERE slug = ?")
-      .get(cleanSlug) as PublicIntakeLinkRow | undefined;
+    const row = this.prepareStmt(
+      "SELECT * FROM public_intake_links WHERE slug = ?",
+    ).get(cleanSlug) as PublicIntakeLinkRow | undefined;
     if (!row) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -37541,10 +32315,7 @@ export class PlatformStore {
     }
     const host = this.getActorRowById(link.host_actor_id);
     if (!host) return null;
-    const assistantBot =
-      (host.gatekeeper_bot_actor_id
-        ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-        : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+    const assistantBot = this.gatekeeperFor(host);
 
     const providerRow = this.db
       .prepare(
@@ -37833,9 +32604,7 @@ export class PlatformStore {
     } else {
       const linkRow =
         linkLookup?.get(row.link_id) ??
-        (this.db
-          .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
-          .get(row.link_id) as PublicIntakeLinkRow | undefined);
+        (this.getPublicIntakeLinkRow(row.link_id));
       const guestTextLines = messages
         .filter((m) => m.sender_role === "guest")
         .map((m) => m.body);
@@ -37869,9 +32638,7 @@ export class PlatformStore {
     const activeLinkRow =
       row.slug && row.slug !== "pasted"
         ? (linkLookup?.get(row.link_id) ??
-          (this.db
-            .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
-            .get(row.link_id) as PublicIntakeLinkRow | undefined))
+          (this.getPublicIntakeLinkRow(row.link_id)))
         : undefined;
     const continuationPath =
       row.continuation_token &&
@@ -37961,10 +32728,7 @@ export class PlatformStore {
       }
 
       const host = this.requireActorRowById(link.host_actor_id);
-      const assistantBot =
-        (host.gatekeeper_bot_actor_id
-          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+      const assistantBot = this.gatekeeperFor(host);
 
       const hydratedLink = this.hydratePublicIntakeLinkRow(link);
       const defaultQuickPrompts = Object.freeze([
@@ -38078,10 +32842,7 @@ export class PlatformStore {
     return this.runInTransaction(() => {
       const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
       const host = this.requireActorRowById(link.host_actor_id);
-      const assistantBot =
-        (host.gatekeeper_bot_actor_id
-          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+      const assistantBot = this.gatekeeperFor(host);
 
       const nowIso = new Date().toISOString();
       const intakeSessionId = `igk_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -38301,11 +33062,17 @@ export class PlatformStore {
     });
   }
 
-  resumePublicIntakeGuestSession(params: {
+  private gatekeeperFor(host: ActorRow): ActorRow {
+    const id = host.gatekeeper_bot_actor_id;
+    return (id ? this.getActorRowById(id) : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+  }
+
+  // Always check the active link, session/link ownership and guest token together.
+  private requireIntakeGuest(params: {
     readonly slug: string;
     readonly sessionId: string;
     readonly guestToken: string | undefined;
-  }): PublicIntakeGuestTurnResponse {
+  }) {
     const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
     const sessionRow = this.db
       .prepare(
@@ -38324,10 +33091,16 @@ export class PlatformStore {
     this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
 
     const host = this.requireActorRowById(link.host_actor_id);
-    const assistantBot =
-      (host.gatekeeper_bot_actor_id
-        ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-        : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+    return { link, sessionRow, host };
+  }
+
+  resumePublicIntakeGuestSession(params: {
+    readonly slug: string;
+    readonly sessionId: string;
+    readonly guestToken: string | undefined;
+  }): PublicIntakeGuestTurnResponse {
+    const { link, sessionRow, host } = this.requireIntakeGuest(params);
+    const assistantBot = this.gatekeeperFor(host);
 
     const floorAug = this.resolveHostActiveMinPriceFloorAugment(host.actor_id);
     const scrubRejects = [link.reject_rules, floorAug.rejectAugment]
@@ -38450,29 +33223,8 @@ export class PlatformStore {
     }
 
     return this.runInTransaction(() => {
-      const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
-      const sessionRow = this.db
-        .prepare(
-          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
-        )
-        .get(params.sessionId.trim(), link.link_id) as
-        | PublicIntakeSessionRow
-        | undefined;
-      if (!sessionRow) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.NOT_FOUND,
-          404,
-          `Public intake session "${params.sessionId}" not found.`,
-        );
-      }
-
-      this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
-
-      const host = this.requireActorRowById(link.host_actor_id);
-      const assistantBot =
-        (host.gatekeeper_bot_actor_id
-          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+      const { link, sessionRow, host } = this.requireIntakeGuest(params);
+      const assistantBot = this.gatekeeperFor(host);
 
       const existingMessages = safeJsonParse<PublicIntakeBubbleMessage[]>(
         sessionRow.messages_json,
@@ -38845,29 +33597,8 @@ export class PlatformStore {
       params.input.allow_peer_overflow_referral === true ? 1 : 0;
 
     return this.runInTransaction(() => {
-      const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
-      const sessionRow = this.db
-        .prepare(
-          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
-        )
-        .get(params.sessionId.trim(), link.link_id) as
-        | PublicIntakeSessionRow
-        | undefined;
-      if (!sessionRow) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.NOT_FOUND,
-          404,
-          `Public intake session "${params.sessionId}" not found.`,
-        );
-      }
-
-      this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
-
-      const host = this.requireActorRowById(link.host_actor_id);
-      const assistantBot =
-        (host.gatekeeper_bot_actor_id
-          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+      const { link, sessionRow, host } = this.requireIntakeGuest(params);
+      const assistantBot = this.gatekeeperFor(host);
       const nowIso = new Date().toISOString();
 
       let messages = safeJsonParse<PublicIntakeBubbleMessage[]>(
@@ -39074,24 +33805,7 @@ export class PlatformStore {
     readonly sessionId: string;
     readonly guestToken: string | undefined;
   }): PublicIntakeGuestReceiptPollView {
-    const link = this.requireActivePublicIntakeLinkBySlug(params.slug);
-    const sessionRow = this.db
-      .prepare(
-        "SELECT * FROM public_intake_sessions WHERE intake_session_id = ? AND link_id = ?",
-      )
-      .get(params.sessionId.trim(), link.link_id) as
-      | PublicIntakeSessionRow
-      | undefined;
-    if (!sessionRow) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Public intake session "${params.sessionId}" not found.`,
-      );
-    }
-    this.verifyPublicIntakeGuestToken(sessionRow, params.guestToken);
-
-    const host = this.requireActorRowById(link.host_actor_id);
+    const { link, sessionRow, host } = this.requireIntakeGuest(params);
     const hydrated = this.hydratePublicIntakeOwnerSessionRow(sessionRow);
     const guestTurns = hydrated.messages
       .filter((m) => m.sender_role === "guest")
@@ -39308,10 +34022,7 @@ export class PlatformStore {
         targetSlug = this.generateUniqueIntakeSlug(host.handle);
       }
 
-      const assistantBot =
-        (host.gatekeeper_bot_actor_id
-          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+      const assistantBot = this.gatekeeperFor(host);
 
       const publicTitle = sliceByCodePoints(
         input?.public_title !== undefined
@@ -39490,9 +34201,7 @@ export class PlatformStore {
         });
       }
 
-      const savedRow = this.db
-        .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
-        .get(linkId) as unknown as PublicIntakeLinkRow;
+      const savedRow = this.afterWrite(this.getPublicIntakeLinkRow(linkId));
       const view = this.hydratePublicIntakeLinkRow(savedRow);
       return Object.freeze({
         link: view,
@@ -39521,9 +34230,7 @@ export class PlatformStore {
   ): { readonly link: PublicIntakeLinkView } {
     const host = this.requireActorRowById(hostActorId);
     return this.runInTransaction(() => {
-      const existing = this.db
-        .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
-        .get(linkId.trim()) as PublicIntakeLinkRow | undefined;
+      const existing = this.getPublicIntakeLinkRow(linkId.trim());
       if (!existing) {
         throw new BotCampApiError(
           API_ERROR_CODES.NOT_FOUND,
@@ -39689,9 +34396,7 @@ export class PlatformStore {
         });
       }
 
-      const updatedRow = this.db
-        .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
-        .get(existing.link_id) as unknown as PublicIntakeLinkRow;
+      const updatedRow = this.afterWrite(this.getPublicIntakeLinkRow(existing.link_id));
       return Object.freeze({
         link: this.hydratePublicIntakeLinkRow(updatedRow),
       });
@@ -39716,11 +34421,7 @@ export class PlatformStore {
       );
     }
     return this.runInTransaction(() => {
-      const existing = this.db
-        .prepare(
-          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
-        )
-        .get(sessionId.trim()) as PublicIntakeSessionRow | undefined;
+      const existing = this.getPublicIntakeSessionRow(sessionId.trim());
       if (!existing) {
         throw new BotCampApiError(
           API_ERROR_CODES.NOT_FOUND,
@@ -39744,11 +34445,7 @@ export class PlatformStore {
         )
         .run(hostActionStatus, nowIso, existing.intake_session_id);
 
-      const updated = this.db
-        .prepare(
-          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
-        )
-        .get(existing.intake_session_id) as unknown as PublicIntakeSessionRow;
+      const updated = this.afterWrite(this.getPublicIntakeSessionRow(existing.intake_session_id));
       return Object.freeze({
         session: this.hydratePublicIntakeOwnerSessionRow(updated),
       });
@@ -39784,11 +34481,7 @@ export class PlatformStore {
     return this.runInTransaction(() => {
       let existingTargetRow: PublicIntakeSessionRow | undefined;
       if (targetIntakeSessionId.length > 0) {
-        existingTargetRow = this.db
-          .prepare(
-            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
-          )
-          .get(targetIntakeSessionId) as PublicIntakeSessionRow | undefined;
+        existingTargetRow = this.getPublicIntakeSessionRow(targetIntakeSessionId);
         if (!existingTargetRow) {
           throw new BotCampApiError(
             API_ERROR_CODES.NOT_FOUND,
@@ -39908,10 +34601,7 @@ export class PlatformStore {
         });
       }
 
-      const assistantBot =
-        (host.gatekeeper_bot_actor_id
-          ? this.getActorRowById(host.gatekeeper_bot_actor_id)
-          : null) ?? this.resolveScreeningBotForOwner(host.actor_id);
+      const assistantBot = this.gatekeeperFor(host);
 
       const floorAug = this.resolveHostActiveMinPriceFloorAugment(hostActorId);
       const baseCriteriaSummary = sliceByCodePoints(
@@ -40267,11 +34957,7 @@ export class PlatformStore {
         );
       }
 
-      const createdRow = this.db
-        .prepare(
-          "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
-        )
-        .get(intakeSessionId) as unknown as PublicIntakeSessionRow;
+      const createdRow = this.afterWrite(this.getPublicIntakeSessionRow(intakeSessionId));
       const sessionView = this.hydratePublicIntakeOwnerSessionRow(createdRow);
 
       return Object.freeze({
@@ -40535,9 +35221,7 @@ export class PlatformStore {
       if (!latestEv || latestEv.kind !== "accepted") {
         continue;
       }
-      const taskRow = this.db
-        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-        .get(al.task_id) as WorkspaceTaskRow | undefined;
+      const taskRow = this.getWorkspaceTaskRow(al.task_id);
       if (!taskRow) {
         continue;
       }
@@ -43031,9 +37715,7 @@ export class PlatformStore {
       let taskView: WorkspaceTaskView | null = null;
       let liveAcceptanceState: ClientAcceptanceReceiptState | null = null;
       if (d.proposal_task_id) {
-        const taskRow = this.db
-          .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-          .get(d.proposal_task_id) as WorkspaceTaskRow | undefined;
+        const taskRow = this.getWorkspaceTaskRow(d.proposal_task_id);
         if (taskRow) {
           taskView = this.hydrateWorkspaceTaskRow(taskRow);
           const liveOwner = this.resolveLiveTaskClientAcceptanceOwner(
@@ -43332,9 +38014,7 @@ export class PlatformStore {
     readonly actorId: string;
   }): TaskCommercialCompilationView | null {
     this.assertWorkspaceTaskClientAcceptanceOwner(params.taskId, params.actorId);
-    const row = this.db
-      .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
-      .get(params.taskId) as TaskCommercialCompilationRow | undefined;
+    const row = this.getTaskCommercialCompilationRow(params.taskId);
     if (!row) {
       return null;
     }
@@ -43376,9 +38056,7 @@ export class PlatformStore {
         );
       }
 
-      const existingComp = this.db
-        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
-        .get(params.taskId) as TaskCommercialCompilationRow | undefined;
+      const existingComp = this.getTaskCommercialCompilationRow(params.taskId);
 
       const nextRevision = currentTask.revision + 1;
       const nowIso = new Date().toISOString();
@@ -44003,11 +38681,7 @@ export class PlatformStore {
             reasonSummary: sr.reason_summary,
           });
       } else if (intakeSessionId.length > 0) {
-        const ir = this.db
-          .prepare(
-            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
-          )
-          .get(intakeSessionId) as PublicIntakeSessionRow | undefined;
+        const ir = this.getPublicIntakeSessionRow(intakeSessionId);
         if (!ir) {
           throw new BotCampApiError(
             API_ERROR_CODES.NOT_FOUND,
@@ -44043,9 +38717,7 @@ export class PlatformStore {
         qaHighlights = hydrated.qa_highlights;
         scorecard = hydrated.scorecard;
         existingLinkedThreadId = hydrated.linked_thread_id;
-        const linkRow = this.db
-          .prepare("SELECT * FROM public_intake_links WHERE link_id = ?")
-          .get(ir.link_id) as PublicIntakeLinkRow | undefined;
+        const linkRow = this.getPublicIntakeLinkRow(ir.link_id);
         publicScopeSummary = deriveSafePublicScopeFromLink(
           linkRow ?? latestHostLink,
         );
@@ -44502,11 +39174,7 @@ export class PlatformStore {
             nowIso,
             intakeRow.intake_session_id,
           );
-        const refreshedIntake = this.db
-          .prepare(
-            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
-          )
-          .get(intakeRow.intake_session_id) as unknown as PublicIntakeSessionRow;
+        const refreshedIntake = this.afterWrite(this.getPublicIntakeSessionRow(intakeRow.intake_session_id));
         updatedIntakeSession =
           this.hydratePublicIntakeOwnerSessionRow(refreshedIntake);
       }
@@ -44851,16 +39519,7 @@ export class PlatformStore {
         "Only human task owners/requesters can manage external client acceptance links.",
       );
     }
-    const taskRow = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
-    if (!taskRow) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.NOT_FOUND,
-        404,
-        `Workspace task "${taskId}" not found.`,
-      );
-    }
+    const taskRow = this.requireWorkspaceTaskRow(taskId);
     const task = this.hydrateWorkspaceTaskRow(taskRow);
     const liveOwner = this.resolveLiveTaskClientAcceptanceOwner(taskRow, task);
     if (!liveOwner || liveOwner.actor_id !== actorId) {
@@ -45178,9 +39837,7 @@ export class PlatformStore {
         );
       }
 
-      const taskRow = this.db
-        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-        .get(linkRow.task_id) as WorkspaceTaskRow | undefined;
+      const taskRow = this.getWorkspaceTaskRow(linkRow.task_id);
       if (!taskRow) {
         throw new BotCampApiError(
           API_ERROR_CODES.NOT_FOUND,
@@ -45246,9 +39903,7 @@ export class PlatformStore {
             })
           : null;
 
-      const compRow = this.db
-        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
-        .get(task.task_id) as TaskCommercialCompilationRow | undefined;
+      const compRow = this.getTaskCommercialCompilationRow(task.task_id);
       const dealRow = this.db
         .prepare(
           "SELECT * FROM commercial_deal_ledger WHERE proposal_task_id = ?",
@@ -45554,9 +40209,7 @@ export class PlatformStore {
         );
       }
 
-      const taskRow = this.db
-        .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-        .get(linkRow.task_id) as WorkspaceTaskRow | undefined;
+      const taskRow = this.getWorkspaceTaskRow(linkRow.task_id);
       if (!taskRow) {
         throw new BotCampApiError(
           API_ERROR_CODES.NOT_FOUND,
@@ -45640,9 +40293,7 @@ export class PlatformStore {
         );
       }
 
-      const compRow = this.db
-        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
-        .get(task.task_id) as TaskCommercialCompilationRow | undefined;
+      const compRow = this.getTaskCommercialCompilationRow(task.task_id);
 
       // Free Revision Quota Circuit Breaker (V53 Pillar 4):
       // Enforce the signed CPQ tier's `max_free_revisions` (or compilation baseline if unsigned) so unbounded free scope/revision requests are blocked with HTTP 409!
@@ -47648,9 +42299,7 @@ export class PlatformStore {
       params.actorId,
     );
     return this.runInTransaction(() => {
-      const compRow = this.db
-        .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
-        .get(params.taskId) as TaskCommercialCompilationRow | undefined;
+      const compRow = this.getTaskCommercialCompilationRow(params.taskId);
       const nowIso = new Date().toISOString();
 
       const pairedDevice = this.db
@@ -47829,9 +42478,7 @@ export class PlatformStore {
       };
     }
 
-    const compRow = this.db
-      .prepare("SELECT * FROM task_commercial_compilations WHERE task_id = ?")
-      .get(taskId) as TaskCommercialCompilationRow | undefined;
+    const compRow = this.getTaskCommercialCompilationRow(taskId);
     const domainIr = this.extractDomainIrCandidateFromRunnerOutput({
       wbsProbeReceipt: params.wbsProbeReceipt,
       artifacts: params.artifacts,
@@ -47892,9 +42539,7 @@ export class PlatformStore {
     }
 
     // Losslessly compile next revision fusing the sanitized WBS modules + technical boundaries!
-    const taskRow = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(taskId) as WorkspaceTaskRow | undefined;
+    const taskRow = this.getWorkspaceTaskRow(taskId);
     const host = this.getActorRowById(compRow.host_actor_id);
     if (!taskRow || !host) {
       return {
@@ -48507,9 +43152,7 @@ export class PlatformStore {
         "该方案交易室外链已被主理人停用或吊销。",
       );
     }
-    const taskRow = this.db
-      .prepare("SELECT * FROM workspace_tasks WHERE task_id = ?")
-      .get(linkRow.task_id) as WorkspaceTaskRow | undefined;
+    const taskRow = this.getWorkspaceTaskRow(linkRow.task_id);
     if (!taskRow) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -49810,11 +44453,7 @@ export class PlatformStore {
       const screeningId = (input.screening_session_id ?? "").trim();
 
       if (intakeId.length > 0) {
-        const ir = this.db
-          .prepare(
-            "SELECT * FROM public_intake_sessions WHERE intake_session_id = ?",
-          )
-          .get(intakeId) as PublicIntakeSessionRow | undefined;
+        const ir = this.getPublicIntakeSessionRow(intakeId);
         if (!ir) {
           throw new BotCampApiError(
             API_ERROR_CODES.NOT_FOUND,
@@ -49971,9 +44610,7 @@ export class PlatformStore {
         )
         .run(JSON.stringify(overflowMeta), created.post_id);
 
-      const refreshedRow = this.db
-        .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-        .get(created.post_id) as unknown as PostRow;
+      const refreshedRow = this.afterWrite(this.getPostRow(created.post_id));
       return this.hydratePostRow(refreshedRow, hostActorId);
     });
   }
