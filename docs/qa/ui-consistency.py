@@ -69,6 +69,10 @@ def exercise(browser, origin, width, height, theme):
         # cannot hide an old inline style or a higher-specificity override.
         home = by_id("opportunity-home")
         expect(home).to_be_visible()
+        # On the narrowest screen the registration click can leave the mouse
+        # over the home action. Compare like states, including a separate hover.
+        page.mouse.move(0, 0)
+        assert not button("起草目标").evaluate("e => e.matches(':hover')")
         canvas = home.evaluate("e => getComputedStyle(e).backgroundColor")
         primary, radius = button("起草目标").evaluate(
             "e => [getComputedStyle(e).backgroundColor, getComputedStyle(e).borderRadius]")
@@ -76,9 +80,21 @@ def exercise(browser, origin, width, height, theme):
         assert len({canvas, primary, active, "rgba(0, 0, 0, 0)"}) == 4
         assert radius == "9px"
 
+        button("起草目标").hover()
+        expect(button("起草目标")).not_to_have_css("background-color", primary)
+        hover = button("起草目标").evaluate("e => getComputedStyle(e).backgroundColor")
+        page.mouse.move(0, 0)
+        expect(button("起草目标")).to_have_css("background-color", primary)
+
         def same_button(control):
+            page.mouse.move(0, 0)
             expect(control).to_have_css("background-color", primary)
             expect(control).to_have_css("border-radius", radius)
+            control.hover()
+            # Disabled actions must remain in the resting state on hover.
+            expect(control).to_have_css("background-color", primary if control.is_disabled() else hover)
+            page.mouse.move(0, 0)
+            expect(control).to_have_css("background-color", primary)
 
         def same_page():
             expect(page.get_by_role("main")).to_have_css("background-color", canvas)
