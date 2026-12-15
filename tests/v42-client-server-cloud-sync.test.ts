@@ -1683,6 +1683,64 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
     );
   });
 
+  it("refreshes saved-note search atomically after a sync and preserves other threads", async () => {
+    const { cloudGateway, cloudBaseUrl, cloudHeaders, testFetch } = await spinUpCloudAndDesktopPair();
+    const store = cloudGateway.platformStore;
+    const db = store.getDatabaseHandle();
+    const push = async (revision: number, body: string) => {
+      const result = await testFetch(`${cloudBaseUrl}/v1/platform/sync/push`, {
+        method: "POST", headers: cloudHeaders,
+        body: JSON.stringify({
+          client_device_id: "index-client",
+          idempotency_key: "index-batch-" + revision,
+          bundle: {
+            preferences: null, custom_bots: [], tasks: [], circles: [], read_cursors: [],
+            saved_notes: [{
+              client_sync_id: "sync_note_index",
+              body,
+              created_at: "2026-06-01T00:00:00.000Z",
+              updated_at: `2026-06-0${revision}T00:00:00.000Z`,
+            }],
+          },
+        }),
+      });
+      expect(result.status).toBe(200);
+      expect((await result.json() as SyncPushResponse).applied_count).toBe(1);
+    };
+    const hits = (word: string) => db.prepare(
+      "SELECT message_id FROM im_messages_fts WHERE im_messages_fts MATCH ?",
+    ).all(word);
+    db.prepare("INSERT INTO im_messages_fts (message_id,thread_id,body_tok,attachment_tok) VALUES (?,?,?,?)")
+      .run("unrelated", "other-thread", "independentnote", "");
+    await push(1, "originalnote");
+    const original = hits("originalnote");
+    expect(original).toHaveLength(1);
+
+    // A failed best-effort refresh must not discard a previous index entry.
+    const tokenizer = store["tokenizeForIndexedFts"];
+    let interrupted = false;
+    try {
+      store["tokenizeForIndexedFts"] = function (text) {
+        if (text === "revisednote") {
+          interrupted = true;
+          throw new Error("Simulate a tokenizer failure");
+        }
+        return tokenizer.call(this, text);
+      };
+      await push(2, "revisednote");
+    } finally {
+      store["tokenizeForIndexedFts"] = tokenizer;
+    }
+    expect(interrupted).toBe(true);
+    expect(hits("originalnote")).toEqual(original);
+    expect(hits("revisednote")).toHaveLength(0);
+
+    await push(3, "finalnote");
+    expect(hits("originalnote")).toHaveLength(0);
+    expect(hits("finalnote")).toEqual(original);
+    expect(hits("independentnote")).toEqual([{ message_id: "unrelated" }]);
+  });
+
   it("v1.1 fix #2: rejects >500 items on single /push with 400 VALIDATION_FAILED, chunks replicate-now into <=200 pages with per-chunk cursor advancement, and preserves concurrent local edits during pull", async () => {
     const pushChunkSizes: number[] = [];
     let failOnSecondPush = false;

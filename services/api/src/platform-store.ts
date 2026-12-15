@@ -2236,6 +2236,15 @@ export interface PlatformStoreOptions {
   ) => void;
 }
 
+interface MessageFtsInput {
+  readonly messageId: string;
+  readonly threadId: string;
+  readonly body: string;
+  readonly attachmentsJson: string;
+  readonly retractedAt?: string | null;
+  readonly streamingState?: PlatformStreamingState;
+}
+
 interface ActorRow {
   readonly actor_id: string;
   readonly handle: string;
@@ -5718,7 +5727,7 @@ export class PlatformStore {
         : {}),
       onSyncApplied: (actorId, summary) => {
         try {
-          this.syncMissingFtsAfterCloudSync(actorId);
+          this.runInTransaction(() => this.syncMissingFtsAfterCloudSync(actorId));
         } catch {
           // Best-effort FTS sync after cloud replication
         }
@@ -9163,17 +9172,12 @@ export class PlatformStore {
     return parts.join(" ");
   }
 
-  private syncMessageFtsIndex(params: {
-    readonly messageId: string;
-    readonly threadId: string;
-    readonly body: string;
-    readonly attachmentsJson: string;
-    readonly retractedAt?: string | null;
-    readonly streamingState?: PlatformStreamingState;
-  }): void {
-    this.prepareStmt("DELETE FROM im_messages_fts WHERE message_id = ?").run(
-      params.messageId,
-    );
+  private syncMessageFtsIndex(params: MessageFtsInput): void {
+    this.deleteMessageFtsIndex(params.messageId);
+    this.insertMessageFtsEntry(params);
+  }
+
+  private insertMessageFtsEntry(params: MessageFtsInput): void {
     if (params.retractedAt || params.streamingState === "streaming") {
       return;
     }
@@ -9624,8 +9628,14 @@ export class PlatformStore {
         readonly retracted_at: string | null;
         readonly streaming_state: PlatformStreamingState;
       }[];
+      // FTS5 stores message_id UNINDEXED. Clearing it per message scans
+      // the full index repeatedly. Replace only this owner's saved thread
+      // inside the refresh transaction, including when it is now empty.
+      this.prepareStmt("DELETE FROM im_messages_fts WHERE thread_id = ?").run(
+        savedThread.thread_id,
+      );
       for (const m of msgs) {
-        this.syncMessageFtsIndex({
+        this.insertMessageFtsEntry({
           messageId: m.message_id,
           threadId: m.thread_id,
           body: m.body,
