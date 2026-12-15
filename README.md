@@ -41,7 +41,7 @@ Open **Collaboration Opportunities → AI 档案**. Paste your own words or choo
 
 [Memory and consent (中文)](./docs/personal-memory.md) · [CLI and local MCP](./docs/memory-cli.md) · [Local model and database tests](./docs/qa/memory-evaluation.md)
 
-[Mobile guide (中文)](./docs/mobile-agent.md) · [Joint projects](./docs/mobile-projects.md) · [Optional remote MCP](./docs/mobile-remote-mcp.md) · [Native sharing projects](./apps/mobile/README.md)
+[Mobile guide (中文)](./docs/mobile-agent.md) · [ChatGPT and Doubao memory review (中文)](./docs/memory-sync.md) · [Joint projects](./docs/mobile-projects.md) · [Optional remote MCP](./docs/mobile-remote-mcp.md) · [Native sharing projects](./apps/mobile/README.md)
 
 ## What happens after an introduction?
 

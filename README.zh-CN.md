@@ -41,7 +41,7 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 [原话核对与授权](./docs/personal-memory.md) · [CLI 和本地 MCP](./docs/memory-cli.md) · [本地模型与双库验收](./docs/qa/memory-evaluation.md)
 
-[手机上手与数据边界](./docs/mobile-agent.md) · [双人协作](./docs/mobile-projects.md) · [可选远程 MCP](./docs/mobile-remote-mcp.md) · [原生分享工程](./apps/mobile/README.md)
+[手机上手与数据边界](./docs/mobile-agent.md) · [ChatGPT 与豆包记忆同步](./docs/memory-sync.md) · [双人协作](./docs/mobile-projects.md) · [可选远程 MCP](./docs/mobile-remote-mcp.md) · [原生分享工程](./apps/mobile/README.md)
 
 ## 找到搭档之后
 
