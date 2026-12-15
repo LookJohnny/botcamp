@@ -188,7 +188,7 @@ with tempfile.TemporaryDirectory(prefix=".native-test-", dir=".") as temp:
                 for field, example in samples.items():
                     prompt = prompt.replace(field, example)
                 replies.extend(line for line in prompt.splitlines() if line.startswith("{"))
-            assert len(replies) == 24
+            assert len(replies) == 48
             urls = run(executable, stdin="".join(encode(target) + ":" + encode(text) + "\n"
                                                  for text in replies)).splitlines()
             assert len(urls) == len(replies)
@@ -204,7 +204,10 @@ with tempfile.TemporaryDirectory(prefix=".native-test-", dir=".") as temp:
                 }});
                 const {memorySyncPrompt, parseMemorySync}=await import("../../packages/contracts/src/memory-sync.ts");
                 const {prompts, replies, urls} = JSON.parse(readFileSync(0,"utf8"));
-                for (const source of ["doubao", "chatgpt"]) for (const mode of ["once", "halfday", "scheduled"]) {
+                const {syncSources, syncModes}=await import("../../packages/contracts/src/memory-providers.ts");
+                deepStrictEqual([...syncSources].sort(), ["chatgpt", "claude", "codex", "doubao"]);
+                deepStrictEqual([...syncModes].sort(), ["halfday", "once", "scheduled"]);
+                for (const source of syncSources) for (const mode of syncModes) {
                     if (prompts[source+"."+mode] !== memorySyncPrompt(source, mode))
                         throw Error("Swift prompt differs for "+source+" "+mode);
                 }
@@ -218,7 +221,7 @@ with tempfile.TemporaryDirectory(prefix=".native-test-", dir=".") as temp:
                     deepStrictEqual(parseMemorySync(entry.text), expected);
                 });
             """, stdin=json.dumps(dict(prompts=prompts, replies=replies, urls=urls)))
-            print("PASS  iOS and contract prompts agree byte for byte · 2 sources × 3 modes · 24 example round trips")
+            print("PASS  iOS and contract prompts agree byte for byte · 4 sources × 3 modes · 48 example round trips")
     elif args.require_swift:
         raise RuntimeError("swiftc is required")
     else:

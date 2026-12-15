@@ -202,7 +202,7 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
         </div>
         {stage === "empty" && data && <button className="v55-soft pa-sync-entry" data-testid="open-memory-sync"
           type="button" disabled={busy} onClick={() => setSyncInput("")}>
-          <RefreshCw /> 同步 ChatGPT / 豆包记忆 <ArrowRight />
+          <RefreshCw /> 同步助手记忆 <ArrowRight />
         </button>}
         {importing && <PersonalMemoryImport sharedText={sharedText} busy={busy || !data} top={top} onStage={setStage}
           initialDirect={direct} openSync={setSyncInput}

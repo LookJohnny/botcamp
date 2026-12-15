@@ -5,7 +5,7 @@ import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
   importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
-  personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
+  syncSources, syncModes, personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
 } from "@botcamp/contracts";
 import type {
@@ -173,13 +173,13 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
   ]);
 
 const MAX_BRIDGE_BODY_BYTES = 512 * 1024;
-const syncSource = {type:"string", enum:["chatgpt", "doubao"]};
+const syncSource = {type:"string", enum:syncSources};
 const syncPacket = {type:"string", minLength:1, maxLength:memorySyncPacketLimit, description:"botcamp.sync v1 JSON string with selected changes only."};
 const syncStatement = {type:"string", minLength:1, maxLength:memorySyncStatementLimit};
 const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
-  {name:"personal.sync_prompt", description:"Get a ChatGPT or Doubao memory draft template. Does not schedule a task.",
+  {name:"personal.sync_prompt", description:"Get a memory draft template for the selected assistant. Does not schedule a task.",
     inputSchema:{type:"object",additionalProperties:false,required:["source"],
-      properties:{source:syncSource,mode:{type:"string",enum:["once","halfday","scheduled"]}}}},
+      properties:{source:syncSource,mode:{type:"string",enum:syncModes}}}},
   {name:"personal.sync_preview", description:"Check supplied changes locally. Compare against one independent original per retained change. Does not submit or approve.",
     inputSchema:{type:"object",additionalProperties:false,required:["packet"],
       properties:{packet:syncPacket,originals:{type:"array",maxItems:memorySyncItemLimit,items:{type:"string",maxLength:8000}}}}},

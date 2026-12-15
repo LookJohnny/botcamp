@@ -12,7 +12,7 @@ struct MemorySyncView: View {
             Section {
                 Picker("聊天应用", selection: $source) {
                     ForEach(MemorySource.allCases, id: \.self) { Text($0.name).tag($0) }
-                }.pickerStyle(.segmented)
+                }.pickerStyle(.menu)
                 Picker("整理范围", selection: $mode) {
                     ForEach(MemoryMode.allCases, id: \.self) { Text($0.label).tag($0) }
                 }.pickerStyle(.segmented)

@@ -1,8 +1,15 @@
 import Foundation
 
 enum MemorySource: String, CaseIterable {
-    case doubao, chatgpt
-    var name: String { self == .doubao ? "豆包" : "ChatGPT" }
+    case doubao, chatgpt, claude, codex
+    var name: String {
+        switch self {
+        case .doubao: return "豆包"
+        case .chatgpt: return "ChatGPT"
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        }
+    }
 }
 
 /// Local wall-clock times. No fixed UTC offset or 12-hour countdown across DST.

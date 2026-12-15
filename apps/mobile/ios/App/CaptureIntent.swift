@@ -45,7 +45,7 @@ struct CaptureShortcuts: AppShortcutsProvider {
 extension MemorySource: AppEnum {
     static var typeDisplayRepresentation: TypeDisplayRepresentation = "聊天应用"
     static var caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-        .doubao: "豆包", .chatgpt: "ChatGPT"
+        .doubao: "豆包", .chatgpt: "ChatGPT", .claude: "Claude", .codex: "Codex"
     ]
 }
 

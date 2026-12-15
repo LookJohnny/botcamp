@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, CheckCircle2, Copy, FileUp, LockKeyhole } from "lucide-react";
 import {
-  importMemory, inspectMemorySync, isMemorySyncText, memoryImportMaxBytes, parsePersonalSummary, personalKinds, personalPrompt, projectCautions, reviewMemory,
+  importMemory, memoryProviders, inspectMemorySync, isMemorySyncText, memoryImportMaxBytes, parsePersonalSummary, personalKinds, personalPrompt, projectCautions, reviewMemory,
   type PersonalEntry, type PersonalKind,
 } from "@botcamp/contracts";
 
@@ -9,7 +9,7 @@ export const kinds: Record<PersonalKind, string> = {
   need: "我的需求", offer: "我能提供", ability: "工作经历", preference: "合作偏好", interest: "兴趣爱好", boundary: "限制条件",
 };
 export const basis = { explicit: "本人表达", inferred: "助手推断" };
-const sources = ["ChatGPT", "豆包", "DeepSeek", "千问", "Kimi", "Gemini", "Claude", "其他 AI", "手机分享", "本人填写"];
+const sources = [...memoryProviders.map(p => p.name), "DeepSeek", "千问", "Kimi", "Gemini", "其他 AI", "手机分享", "本人填写"];
 // Construct a new payload. A versioned server row and any extra fields in a shared
 // message must never be submitted as editable properties or a permission grant.
 export function entry(item: PersonalEntry, scope: PersonalEntry["scope"]): PersonalEntry {
@@ -57,8 +57,8 @@ function candidate(item: PersonalEntry, original?: string, capture?: Capture): R
   };
 }
 
-function fromFile(text: string, direct: boolean, recent: boolean): Batch {
-  const result = importMemory(text, direct ? "本人填写" : "本地文件", { recent });
+function fromFile(text: string, direct: boolean, recent: boolean, fileSource: string): Batch {
+  const result = importMemory(text, direct ? "本人填写" : fileSource, { recent });
   if (!result.items.length) throw new Error(result.warnings[0] || "没有可整理的本人陈述。请检查对话格式或直接使用原话。");
   const warnings = [...result.warnings];
   if (result.skipped) warnings.push("已跳过 " + result.skipped + " 条。");
@@ -176,15 +176,20 @@ function Review({ batch, back, save, busy, top }: {
   </form>;
 }
 
-export async function readPersonalFile(selected: File): Promise<string> {
-  if (!/\.(txt|json)$/iu.test(selected.name) || selected.size > memoryImportMaxBytes) {
-    throw new Error("请选择不超过 8 MB 的 TXT 或 JSON 文件。");
+export async function readPersonalFile(selected: File, events = false): Promise<string> {
+  const jsonLines = /\.jsonl$/iu.test(selected.name);
+  if (jsonLines && !events) throw new Error("请选择对应的助手文件来源，再导入 JSONL 对话片段。");
+  if (!/\.(txt|json|jsonl)$/iu.test(selected.name) || selected.size > memoryImportMaxBytes) {
+    throw new Error("请选择不超过 8 MB 的对话文件。");
   }
+  let contents: string;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(await selected.arrayBuffer());
+    contents = new TextDecoder("utf-8", { fatal: true }).decode(await selected.arrayBuffer());
   } catch {
-    throw new Error("文件读取失败。请使用 UTF-8 编码的 TXT 或 JSON 文件。");
+    throw new Error("文件读取失败。请使用 UTF-8 编码的对话文件。");
   }
+  if (jsonLines && !contents.trimStart().startsWith("{")) throw new Error("请选择完整的 JSONL 对话片段。");
+  return contents;
 }
 
 export default function PersonalMemoryImport({ sharedText, busy, save, top, onStage, clearError, initialDirect, openSync }: {
@@ -196,6 +201,7 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
   const [text, setText] = useState(sharedText ?? "");
   const [direct, setDirect] = useState(initialDirect);
   const [compare, setCompare] = useState(false);
+  const [fileSource, setFileSource] = useState("本地文件");
   const [recent, setRecent] = useState(false);
   const [reference, setReference] = useState("");
   const [batch, setBatch] = useState<Batch>();
@@ -230,7 +236,7 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
         inspectMemorySync(value);
         openSync(value); return;
       }
-      setBatch(mode === "summary" ? fromSummary(value, source, compare ? reference : "") : fromFile(value, mode === "direct", mode === "file" && recent));
+      setBatch(mode === "summary" ? fromSummary(value, source, compare ? reference : "") : fromFile(value, mode === "direct", mode === "file" && recent, fileSource));
     } catch (err) { setError(err instanceof Error ? err.message : "请检查资料格式。"); }
     top();
   }
@@ -238,7 +244,7 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
     const seq = ++request.current;
     setReading(true); setError("");
     try {
-      const raw = await readPersonalFile(selected);
+      const raw = await readPersonalFile(selected, fileSource !== "本地文件");
       if (seq === request.current) parse(raw, "file");
     } catch (err) {
       if (seq === request.current) setError(err instanceof Error ? err.message : "文件读取失败。");
@@ -294,7 +300,12 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
       }}>清空原文</button>}
     </div>
     <div className="pa-upload">
-      <input ref={file} type="file" hidden aria-label="选择对话文件" accept=".txt,.json,text/plain,application/json" onChange={e => {
+      <label>文件来源<select data-testid="memory-file-source" disabled={reading} value={fileSource}
+        onChange={e => { setFileSource(e.target.value); setError(""); }}>
+        <option value="本地文件">通用对话或档案</option>
+        {memoryProviders.filter(p => "events" in p).map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
+      </select></label>
+      <input ref={file} type="file" hidden aria-label="选择对话文件" accept=".txt,.json,.jsonl,text/plain,application/json,application/x-ndjson" onChange={e => {
         const selected = e.target.files?.[0];
         e.target.value = "";
         if (selected) void readFile(selected);
@@ -302,7 +313,8 @@ export default function PersonalMemoryImport({ sharedText, busy, save, top, onSt
       <button type="button" disabled={reading} onClick={() => file.current?.click()}>
         <FileUp /> {reading ? "正在本机整理…" : "选择对话文件"}
       </button>
-      <small>也可导入本机对话或 BotCamp 档案，支持 TXT 和 JSON，最大 8 MB。</small>
+      <small>{fileSource === "本地文件" ? "导入本机对话或 BotCamp 档案，支持 TXT 和 JSON，最大 8 MB。" :
+        "可导入你选出的 JSONL 对话片段，最大 8 MB。只提取本人发言，请勿导入完整工作日志。"}</small>
     </div>
     <label className="v55-check">
       <input type="checkbox" data-testid="memory-recent" checked={recent} disabled={reading} onChange={e => setRecent(e.target.checked)} />

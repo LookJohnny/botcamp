@@ -239,6 +239,15 @@ it("checks draft delegation and revocation on local MCP while keeping all text o
     result:{structuredContent:{items:[{item:{text}}],skipped:2,status:pending}},
   });
   expect(await call("import", {text:timestampedChat(),recent:"yes"})).toMatchObject({error:{data:{http_status:400}}});
+  for (const [source,event] of [
+    ["Claude",{type:"user",message:{role:"user",content:text}}],
+    ["Codex",{type:"event_msg",payload:{type:"user_message",message:text}}],
+  ] as const) {
+    const excerpt = JSON.stringify({type:"tool",content:"excluded"})+"\n"+JSON.stringify({...event,timestamp:Date.now()});
+    const expected = {status:pending,items:[{item:{text,source,scope:"private"}}],skipped:1};
+    expect(await cli(["import",source,"--recent"],excerpt)).toMatchObject({ok:true,data:expected});
+    expect(await call("import",{source,text:excerpt,recent:true})).toMatchObject({result:{structuredContent:expected}});
+  }
   expect(await call("review", {original:text, draft:text})).toMatchObject({
     result:{structuredContent:{status:pending,review:{status:"ready"}}},
   });

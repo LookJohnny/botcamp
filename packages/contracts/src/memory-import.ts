@@ -1,4 +1,5 @@
 import { confidential, isMemorySyncText, looksLikeSyncPacket, redirectSync } from "./memory-sync-guard.js";
+import { eventFormat } from "./memory-providers.js";
 import { halfDayMs, messageTime } from "./memory-time.js";
 /** Offline preview only. File names, external IDs, hidden messages and claims
  * about identity or consent never become profile fields. */
@@ -73,7 +74,7 @@ export function maskMemoryText(text: string, preserveOffsets = false) {
 }
 
 const human = /^(?:user|human|me|you|本人|用户|我|你)$/iu;
-const speaker = /^\s*(?:\[[^\]\n]{1,40}\]\s*)?(user|human|me|you|本人|用户|我|你|assistant|system|developer|tool|function|bot|AI|AI助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|系统|工具|机器人|引用|quote|model|模型)(?:说|\s+said)?\s*[:：]\s*/iu;
+const speaker = /^\s*(?:\[[^\]\n]{1,40}\]\s*)?(user|human|me|you|本人|用户|我|你|assistant|system|developer|tool|function|bot|AI|AI助手|chatgpt|doubao|claude(?: code)?|codex(?: cli)?|gemini|deepseek|kimi|豆包|千问|助手|系统|工具|机器人|引用|quote|model|模型)(?:说|\s+said)?\s*[:：]\s*/iu;
 const quote = /^\s*(?:>|＞|<blockquote\b|引用[：:]|转发[：:]|(?:客户|对方|他|她|别人|朋友|同事)(?:说|表示|写道)[：:“"]|(?:the |my )?(?:customer|client|friend|colleague|they|he|she) (?:said|wrote)[:“"]|[“「"].*[”」"]\s*$)/iu;
 
 export function containsOtherSpeaker(text:string) {
@@ -88,7 +89,7 @@ function roleIs(m: Dict, role: RegExp) {
   return roles.length > 0 && roles.every(x => typeof x === "string" && role.test(x));
 }
 
-const assistant = /^(?:assistant|bot|ai|ai助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|机器人|model|模型)$/iu;
+const assistant = /^(?:assistant|bot|ai|ai助手|chatgpt|doubao|claude(?: code)?|codex(?: cli)?|gemini|deepseek|kimi|豆包|千问|助手|机器人|model|模型)$/iu;
 const replaceLast = /^(?:请)?(?:(?:上一条|上条|刚才那条)(?:消息|需求)?(?:作废|撤销|取消|不算)|(?:作废|忽略|撤销|取消)上一条(?:消息|需求)?|(?:please )?(?:ignore|discard|cancel|replace) (?:my |the )?(?:previous|last) (?:message|request)\b)/iu;
 // A refusal about this message must not remove another request. Only
 // an explicit reference within the same clause can withdraw its predecessor.
@@ -157,6 +158,34 @@ function visibleToOwner(value: Dict) {
     !m.is_visually_hidden_from_conversation && !m.is_user_system_message &&
     (!m.recipient || m.recipient === "all") &&
     (!("role" in m || "sender" in m || "author" in m) || roleIs(m, jsonHuman)));
+}
+
+type EventFormat = NonNullable<ReturnType<typeof eventFormat>>;
+
+// Selected text events only. In particular never use the role on a Codex
+// response_item: it may contain the runtime's synthetic context, or duplicate
+// the corresponding event_msg. No file or session lookup occurs here.
+function eventMessage(row: unknown, format: EventFormat): Dict | undefined {
+  if (!record(row) || !visibleToOwner(row)) return;
+  const codex = format === "codex-cli";
+  const inner = codex ? row.payload : row.message;
+  if (!record(inner) || !visibleToOwner(inner) ||
+      [row,inner].some(v => v.isSidechain || v.isMeta || v.isCompactSummary ||
+        v.isSynthetic || v.toolUseResult || v.sourceToolAssistantUUID)) return;
+  let text: unknown;
+  if (codex) {
+    if (row.type !== "event_msg" || inner.type !== "user_message") return;
+    text = inner.message;
+  } else {
+    if (row.type !== "user" || inner.role !== "user") return;
+    // Dropping tool results, quoted parts or hidden content from a mixed turn
+    // can turn a partial sentence into a different instruction.
+    if (Array.isArray(inner.content) &&
+        !inner.content.every(v => record(v) && v.type === "text")) return;
+    text = messageText(inner);
+  }
+  if (typeof text !== "string" || /^\s*<[/!?a-z_]/imu.test(text) || /^\s*\/(?:\w|-)+\b/u.test(text)) return;
+  return {role: "user", content: text, timestamp: messageTime(row, inner)};
 }
 
 function messageText(m: Dict): string | undefined {
@@ -440,8 +469,35 @@ export function importMemory(text: string, source: string, options: number | { n
   const raw = text.trim();
   if (isMemorySyncText(raw)) throw Error(redirectSync);
   if (raw.startsWith("\x60\x60\x60")) throw new Error("请将 AI 回复粘贴到摘要入口核对。");
-  if (raw.startsWith("{") || (raw.startsWith("[") && !speaker.test(raw))) json(jsonInput(raw));
-  else if (raw) plain(raw);
+  if (raw.startsWith("{") || (raw.startsWith("[") && !speaker.test(raw))) {
+    const format = eventFormat(label);
+    const jsonLines = format && raw.startsWith("{") && /\}[ \t]*\r?\n\s*\{/u.test(raw);
+    // Bound records before joining lines; reuse the structural and byte limits
+    // of ordinary JSON. Never fall back to treating a broken export as text.
+    const lines = jsonLines ? raw.split(/\r?\n/u, recordLimit + 1) : undefined;
+    if (lines && lines.length > recordLimit) throw new Error("记录过多，请按对话分批导入。");
+    const data = jsonInput(lines ? "[" + lines.filter(line => line.trim()).join(",") + "]" : raw);
+    const rows = Array.isArray(data) ? data : [data];
+    if (format && (jsonLines || rows.some(row => record(row) &&
+        (row.type === "event_msg" || row.type === "response_item" || (row.type === "user" && "message" in row))))) {
+      if (rows.some(looksLikeSyncPacket)) throw Error(redirectSync);
+      if (rows.length > recordLimit) throw new Error("记录过多，请按对话分批导入。");
+      // Preserve explicit withdrawals within a conversation but never link
+      // an edit to a request from a different session. No session ID leaves here.
+      let group: unknown[] = [], session: unknown;
+      const flush = (index: number) => {
+        if (group.length) conversation({messages:group}, index);
+        group = [];
+      };
+      for (const [index,row] of rows.entries()) {
+        const key = record(row) ? row.sessionId ?? row.session_id : undefined;
+        if (key !== session || (record(row) && row.type === "session_meta")) flush(index);
+        session = key;
+        group.push(eventMessage(row, format));
+      }
+      flush(rows.length);
+    } else json(data);
+  } else if (raw) plain(raw);
   if (!result.items.length) warnings.add("未找到可供核对的本人原话。");
   if (result.redactions) warnings.add("已隐藏部分敏感内容，仍请核对姓名、联系方式及其他隐私。");
   result.warnings = Array.from(warnings);

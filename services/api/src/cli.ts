@@ -14,7 +14,7 @@ import {postgresFromEnv} from "./storage/postgres.js";
 import {redisBusFromEnv} from "./storage/redis-bus.js";
 import {
   exportMemory, importMemory, isPersonalSelection, memoryImportMaxBytes, personalPrompt, parsePersonalSummary, reviewMemory,
-  checkMemorySyncAction, isSyncWriteKey, previewMemorySupplement, previewMemorySync,
+  memoryProviders, syncModes, syncSources, checkMemorySyncAction, isSyncWriteKey, previewMemorySupplement, previewMemorySync,
   syncInboxReceipt, syncInboxRequest, syncTemplate,
   type PersonalAction, type PersonalView,
 } from "@botcamp/contracts";
@@ -337,14 +337,18 @@ function checkPersonalPayload(action: Record<string, unknown>) {
 function offlineSync(args: readonly string[], fd: number) {
   const [command, source, mode] = args;
   if (command === "--help" || command === "-h") return {
-    offline: "collab personal sync prompt (chatgpt|doubao) [once|halfday|scheduled] | parse < packet.json | review < comparison.json | supplement < change.json",
+    offline: `collab personal sync providers | prompt (${syncSources.join("|")}) [${syncModes.join("|")}] | parse < packet.json | review < comparison.json | supplement < change.json`,
     supplement: "Provide source, op, kind, original and (for update/retire) previous. Returns a local, unconfirmed partial packet.",
     comparison: "Supply packet and originals (one string for each retained item, in order). Originals stay on this device.",
     owner: "collab personal sync (--db-path FILE | --api-url URL | --postgres) [--json -] (BOTCAMP_SESSION_TOKEN)",
     send: "collab personal sync send --api-url URL --write-key-file FILE < packet.json",
   };
+  if (command === "providers") {
+    if (args.length !== 1) invalidCli("Use collab personal sync providers without arguments.");
+    return { providers: memoryProviders, modes: syncModes };
+  }
   if (command === "prompt") {
-    if (args.length > 3) invalidCli("Choose chatgpt or doubao and optionally once, halfday or scheduled.");
+    if (args.length > 3) invalidCli("Choose a source and optional mode. See collab personal sync providers.");
     return syncTemplate(source, mode);
   }
   if (args.length !== 1) invalidCli("Use collab personal sync parse, review or supplement with standard input.");
@@ -417,7 +421,7 @@ function syncPayload(input: Record<string, unknown>) {
 async function collabCommand(args: readonly string[], stdinFd: number) {
   const syncing = args[0] === "personal" && args[1] === "sync";
   if (syncing && args[2] === "send") return sendSync(args.slice(3), stdinFd);
-  if (syncing && ["-h","--help","parse","prompt","review","supplement"].includes(args[2] ?? "")) {
+  if (syncing && ["-h","--help","parse","prompt","review","supplement","providers"].includes(args[2] ?? "")) {
     return offlineSync(args.slice(2), stdinFd);
   }
   if (args[0] === "personal" && ["--help","-h"].includes(args[1]??"")) return {

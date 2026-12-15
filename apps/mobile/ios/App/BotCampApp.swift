@@ -39,7 +39,7 @@ private struct ReviewView: View {
                         reminders.showPrompt = true
                     } label: {
                         HStack {
-                            Label("从豆包或 ChatGPT 整理记忆", systemImage: "clock.arrow.circlepath")
+                            Label("从助手对话整理记忆", systemImage: "clock.arrow.circlepath")
                             Spacer()
                             Image(systemName: "chevron.right").foregroundColor(.secondary)
                         }

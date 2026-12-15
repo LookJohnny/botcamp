@@ -74,7 +74,7 @@ struct MemorySyncTests {
                 prompts["\(source.rawValue).\(mode.rawValue)"] = prompt
             }
         }
-        precondition(prompts.count == 6)
+        precondition(prompts.count == 12)
         await checkReminders()
         FileHandle.standardOutput.write(try JSONEncoder().encode(prompts))
     }
