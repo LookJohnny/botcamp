@@ -191,7 +191,8 @@ export function reviewSyncItem(item:SyncItem,original?:string): {
   const check = reviewMemory(item.quote,item.text);
   const warnings = check.issues.map(issue => issue.message);
   if (item.basis === "inferred") warnings.push("这是推断，请确认符合本人意图。");
-  if (item.previous && [item.quote,item.text].some(t => normalized(t) === normalized(item.previous!))) {
+  const previous = item.previous;
+  if (previous && [item.quote,item.text].some(t => normalized(t) === normalized(previous))) {
     return {status:"mismatch",warnings:[...warnings,"变更前后的原话相同。"]};
   }
   if (check.status === "blocked") return {status:"mismatch",warnings};
@@ -209,7 +210,7 @@ export function supplementMemorySync(input:unknown):SyncPacket {
     items:[{op:row.op,kind:row.kind,text:row.original,quote:row.original,basis:"explicit",
       ...("previous" in row ? {previous:row.previous} : {})}],
   });
-  if (reviewSyncItem(packet.items[0]!,statement(row.original)).status !== "matched") {
+  if (reviewSyncItem(packet.items[0] ?? fail(),statement(row.original)).status !== "matched") {
     throw new Error("请核对补充原话中的条件。");
   }
   return packet;

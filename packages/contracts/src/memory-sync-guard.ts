@@ -22,7 +22,7 @@ export function looksLikeSyncPacket(raw: unknown): boolean {
 }
 
 export function isMemorySyncText(text: string): boolean {
-  const startsJson = /^\s*[\[{]/u.test(text);
+  const startsJson = /^\s*[[{]/u.test(text);
   if (text.length <= memorySyncPacketLimit && (startsJson || /^\s*\x60{3}/u.test(text))) {
     try { return looksLikeSyncPacket(JSON.parse(unwrapSync(text))); } catch { /* incomplete paste */ }
   }

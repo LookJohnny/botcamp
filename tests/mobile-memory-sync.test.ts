@@ -248,3 +248,60 @@ it("runs migrations repeatedly without altering an existing personal archive or 
   expect(a.archive()).toEqual(before);
   expect(a.sync(list)).toEqual(original);
 });
+
+it("requires a new matching grant after each edit and stops published, pending and in-flight matches on correction or retirement",async()=>{
+  const {a,rank,db}=setup();
+  const activeText="杭州周六上午找网球搭子，3.5级，只打单打，水平差0.5以内";
+  const update={...claim("上海周日上午找网球搭子，3.5级，只打单打，水平差0.5以内"),op:"update" as const,previous:activeText};
+  const retire={...claim("我取消寻找周日上午的网球搭子。"),op:"retire" as const,previous:update.text};
+  const add=required(a.sync(submit(packet(claim(activeText)))).pending[0]);
+  const grant=(scope:"private"|"matching")=>{
+    const row=required(a.archive()[0]);
+    rank.personal(a.owner,{kind:"replace",id:row.id,version:row.version,item:{...row,scope},confirmed:true});
+  };
+  const request=(action:object)=>rank.request(a.owner,action);
+  const preview=()=>{
+    const row=required(a.archive()[0]);
+    return request({kind:"preview",text:row.text,personalRef:{id:row.id,version:row.version}});
+  };
+  const publish=(draftId?:string)=>request({kind:"publish",draftId,alias:"小陈",summary:"周末网球",disclosed:["city"],confirmed:true});
+  const archiveRef=()=>{
+    const {id,version}=required(a.archive()[0]);
+    return {id,version};
+  };
+  a.sync(accept(add.id));
+  for (const change of [update,retire]) {
+    await expect(preview()).rejects.toMatchObject({httpStatus:403});
+    grant("matching");
+    const draft=required(a.sync(submit(packet(change))).pending[0]);
+    const action=accept(draft.id);
+    const first=archiveRef();
+    grant("private");
+    expect(()=>a.sync({...action,target:first})).toThrow(stale);
+    await expect(preview()).rejects.toMatchObject({httpStatus:403});
+    grant("matching");
+    expect((await publish((await preview()).draftId)).intents[0]?.personalBound).toBe(true);
+    const pending=await preview();
+    const inFlight=preview();
+    a.sync({...action,target:archiveRef()});
+    await expect(inFlight).rejects.toMatchObject({httpStatus:409});
+    await expect(publish(pending.draftId)).rejects.toMatchObject({httpStatus:409});
+    expect((await request(list)).intents).toEqual([]);
+    expect(db.prepare("SELECT memory FROM br_personal_links WHERE owner=?").all(a.owner)).toEqual([]);
+  }
+  expect(a.archive()).toEqual([]);
+});
+
+it("does not execute owner action getters or accept opt-out text in either old or corrected statements",()=>{
+  const {a}=setup();
+  let calls=0;
+  expect(()=>a.sync({get kind(){calls++;return "list";}})).toThrow(invalid);
+  expect(calls).toBe(0);
+  for (const op of ["update","retire"]) {
+    for (const item of [
+      {...claim("请不要分享我的具体安排。"),previous:text,op},
+      {...claim("请取消上次的需求。"),previous:"不要保存。这周想找网球搭子。",op},
+    ]) expect(()=>a.sync(submit({...one,items:[item]}))).toThrow(invalid);
+  }
+  expect(a.sync(list).pending).toEqual([]);
+});
