@@ -2928,7 +2928,7 @@ export class BotCampApiGateway {
     return this.blobBytesCache?.bytes ?? 0;
   }
 
-  private renderPrometheusMetrics(): string {
+  private renderPrometheusMetrics(schemaBytes?:number): string {
     const lines = this.admission.metrics();
 
     lines.push(
@@ -3000,7 +3000,14 @@ export class BotCampApiGateway {
     let walBytes = 0;
     const handle=this.platformStore.getDatabaseHandle();
     if (isPostgres(handle)) {
-      lines.push("# TYPE botcamp_postgres_schema_bytes gauge",`botcamp_postgres_schema_bytes ${postgresSize(handle)}`);
+      lines.push("# TYPE botcamp_postgres_schema_bytes gauge",`botcamp_postgres_schema_bytes ${schemaBytes??postgresSize(handle)}`);
+      const tasks=this.postgresTasks?.stats();
+      if(tasks)lines.push(
+        "# TYPE botcamp_postgres_task_connections gauge",`botcamp_postgres_task_connections ${tasks.connections}`,
+        "# TYPE botcamp_postgres_task_queue gauge",`botcamp_postgres_task_queue ${tasks.queued}`,
+        "# TYPE botcamp_postgres_task_rejected_total counter",`botcamp_postgres_task_rejected_total ${tasks.rejected}`,
+        "# TYPE botcamp_postgres_metrics_fallback_total counter",`botcamp_postgres_metrics_fallback_total ${tasks.fallback}`,
+      );
     } else if (this.platformStore.dbPath !== ":memory:") {
       try {
         if (fs.existsSync(this.platformStore.dbPath)) {
@@ -3964,7 +3971,7 @@ export class BotCampApiGateway {
           headers: Object.freeze({
             "cache-control": "no-store",
           }),
-          body: this.renderPrometheusMetrics(),
+          body: this.renderPrometheusMetrics(await this.postgresTasks?.schemaBytes()),
         };
       }
 

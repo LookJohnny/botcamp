@@ -5408,7 +5408,7 @@ export class PlatformStore {
       PRAGMA temp_store = MEMORY;
     `);
     this.initSchema();
-    if (options?.postgres) initSharedState(this.db);
+    if (options?.postgres) initSharedState(this.db, options.postgres.quotaPartitions);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
     this.ledger = new BcTaskLedger({
