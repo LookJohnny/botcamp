@@ -196,7 +196,8 @@ prefer_existing_database() {
 }
 
 print_usage() {
-  if [[ "$HAS_CORE" == false ]]; then
+  # A standalone launcher also provides help before its application is installed.
+  if [[ "$HAS_CORE" == false && "$HAS_RUNNER" == true ]]; then
     echo "Usage: botcamp runner [pair <code|uri> [--once]] | profile | version"
     return
   fi
