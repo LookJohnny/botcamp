@@ -405,7 +405,10 @@ function syncPayload(input: Record<string, unknown>) {
     throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "Review and confirm this action first.");
   }
   try {
-    return checkMemorySyncAction(input);
+    const action = checkMemorySyncAction(input);
+    // Reject misplaced secrets in identifiers as well as the packet text.
+    if (/(?:bcsync|bcs|bcrm)_[a-z0-9_-]{6,}/iu.test(JSON.stringify(action))) invalidCli("Remove credentials.");
+    return action;
   } catch {
     invalidCli("Supply a valid MemorySyncAction without original excerpts or other private data.");
   }
@@ -423,17 +426,21 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     incremental:"Optional ifRevision from the last list. Include known, its ordered id/version pairs, for concurrent edits. A delta contains changed items and, when changed, the complete new id/version order. Otherwise replace the whole list.",
     scope:"Supply circleId on each operation to use the owner's separate archive in that circle.",
     privacy:"Use --json - to read a human-confirmed action from standard input. Matching requires separate permission and publication.",
-    offline:"collab personal prompt [source] | parse [source] | import [source] | review. Supply the summary, original text or review JSON on stdin.",
+    offline:"collab personal prompt [source] | parse [source] | import [source] [--recent] | review. Supply the summary, original text or review JSON on stdin.",
     review:{draft:"summary to check",original:"optional source excerpt"},
     export:"collab personal export (--db-path FILE | --api-url URL | --postgres) --json -",
     sync:"collab personal sync --help",
     selection:{refs:[{id:"selected memory ID",version:1}]},
   };
   if (args[0] === "personal" && args[1] === "import") {
-    if (args.length > 3 || args[2]?.startsWith("-")) invalidCli("Use collab personal import [source] < file.");
+    const recent = args.includes("--recent");
+    const labels = args.slice(2).filter(arg => arg !== "--recent");
+    if (labels.length > 1 || labels[0]?.startsWith("-") || args.length > 2 + labels.length + Number(recent)) {
+      invalidCli("Use collab personal import [source] [--recent] < file.");
+    }
     const text = readMemoryInput(stdinFd, memoryImportMaxBytes);
     try {
-      return { ...importMemory(text, args[2] ?? "AI"), status: "pending_owner_review" };
+      return { ...importMemory(text, labels[0] ?? "AI", {recent}), status: "pending_owner_review" };
     } catch {
       invalidCli("Check the source and the supplied UTF-8 chat or memory export.");
     }

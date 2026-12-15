@@ -194,9 +194,9 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.parse",description:"Locally preview assistant-supplied text for human review. Cannot save, share or publish.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
       properties:{text:{type:"string",maxLength:40000},source:{type:"string",maxLength:40}}}},
-  {name:"personal.import",description:"Preview only the supplied chat excerpt locally. Supply UTF-8 text, never a file path. Does not read, save or disclose profile records.",
+  {name:"personal.import",description:"Preview only the supplied chat excerpt locally. Set recent to limit to user messages dated in the last 12 hours. Supply UTF-8 text, never a file path. Does not read, save or disclose profile records.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
-      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40}}}},
+      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40},recent:{type:"boolean"}}}},
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
@@ -1021,11 +1021,11 @@ class CollaborationTools {
       if (tool_name === "personal.import") {
         const source = args.source === undefined ? "AI" : args.source;
         if (typeof args.text !== "string" || Buffer.byteLength(args.text) > MAX_BRIDGE_BODY_BYTES ||
-            typeof source !== "string" || source.length > 40) {
+            typeof source !== "string" || source.length > 40 || (args.recent !== undefined && typeof args.recent !== "boolean")) {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
         }
         try {
-          return done({ ...importMemory(args.text, source), status: "pending_owner_review" });
+          return done({ ...importMemory(args.text, source, {recent:args.recent === true}), status: "pending_owner_review" });
         } catch {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
         }

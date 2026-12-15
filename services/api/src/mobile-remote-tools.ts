@@ -1,4 +1,4 @@
-import { personalPrompt } from "@botcamp/contracts";
+import { memorySyncPacketLimit, personalPrompt } from "@botcamp/contracts";
 import type { PlatformStore } from "./platform-store.js";
 import type { ApiGatewayRequest, ApiGatewayResponse } from "./index.js";
 import { botRankFor } from "./botrank/service.js";
@@ -31,7 +31,7 @@ type TextField = readonly [name: string, maxLength: number, required: boolean];
 const inputs: Record<Scope, TextField | null> = {
   "project.review": null, "botrank.delegate": null,
   "personal.prompt": ["source", 48, false],
-  "personal.sync": ["packet", 16 * 1024, true],
+  "personal.sync": ["packet", memorySyncPacketLimit, true],
   "botrank.preview": ["text", 4000, true],
   "botrank.list": ["intentId", 128, false],
   "circle.discover": ["query", 100, false],
