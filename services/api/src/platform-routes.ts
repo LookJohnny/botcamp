@@ -56,7 +56,6 @@ import {
   SseSubscriberLimitError,
   formatSseFrame,
   type PlatformEventHub,
-  type PlatformRealtimeEvent,
 } from "./platform-events.js";
 import {
   BC_LEDGER_ERROR_CODES,
@@ -2749,24 +2748,7 @@ export async function handlePlatformRoute(
             },
           )
         : [];
-    const welcome: PlatformRealtimeEvent = Object.freeze({
-      id: "conn_snapshot",
-      seq: negotiation.latestSeq,
-      type: "connected",
-      timestamp: new Date().toISOString(),
-      actor_handle: sseActor.handle,
-      payload: Object.freeze({
-        handle: sseActor.handle,
-        seq: negotiation.latestSeq,
-        latest_seq: negotiation.latestSeq,
-        server_epoch: ctx.events.getServerEpoch(),
-        history_floor: negotiation.historyFloor,
-        reset_required: negotiation.resetRequired,
-      }),
-    });
-    const frames = [
-      formatSseFrame(welcome, { omitId: missedEvents.length > 0 }),
-    ];
+    const frames = [ctx.events.formatWelcome(sseActor.handle, negotiation, missedEvents.length > 0, "conn_snapshot")];
     for (const evt of missedEvents) {
       frames.push(formatSseFrame(evt));
     }
