@@ -1,3 +1,4 @@
+import { confidential } from "./memory-sync-guard.js";
 import { cancelledItinerary, maskMemoryText } from "./memory-import.js";
 import type { MemoryReview, MemorySpan } from "./personal-agent.js";
 
@@ -39,7 +40,6 @@ function result(codes: Set<Code>, evidence: MemorySpan[] = []): MemoryReview {
   return { status, confidence, issues, evidence };
 }
 
-const confidential = /保密|机密|(?:禁止|勿|请别|不(?:能|可|许|要|得|允许|授权|同意))\s*(?:再)?(?:对外)?(?:外传|披露|透露|公开|分享|保存|同步)|confidential|(?:do not|don['’]t)\s+(?:disclose|share|save)/iu;
 const revision = /更正|重新确认|改(?:了|成|为|到)|调整(?:为|到)|纠正|以.+为准|correction|instead|revised?|changed? to/iu;
 const condition = /如果|若|只有|否则|除非|加急|正常|通常|常规|分批|分档|阶梯|任选|或者|二选一|\b(?:if|when|unless|or|otherwise|normally|standard)\b/iu;
 

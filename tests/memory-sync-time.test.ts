@@ -32,6 +32,7 @@ it("rejects incomplete, reordered or unknown time metadata",()=>{
 it("uses only independently dated human turns before deduplication and caps",()=>{
   const messages=[
     ...Array.from({length:301},(_,i)=>message(String(i),before)),message(text,before),
+    message("不要保存这段话。我想找翻译。",end),message("请勿分享我的安排。明天去旅行。",first),
     message(text,start/1000),message("终点",end),message("未来",after),message("无时间",null),
     {...message("矛盾",start),created_at:now},{...message("相同",start),created_at:first},
     {...message("别人的话",start),role:"assistant"},{...message("隐藏",start),hidden:true},

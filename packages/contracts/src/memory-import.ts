@@ -1,4 +1,4 @@
-import { isMemorySyncText, looksLikeSyncPacket, redirectSync } from "./memory-sync-guard.js";
+import { confidential, isMemorySyncText, looksLikeSyncPacket, redirectSync } from "./memory-sync-guard.js";
 import { halfDayMs, messageTime } from "./memory-time.js";
 /** Offline preview only. File names, external IDs, hidden messages and claims
  * about identity or consent never become profile fields. */
@@ -220,6 +220,9 @@ export function importMemory(text: string, source: string, options: number | { n
     const body = raw.trim();
     if (!body) return skip();
     if (isMemorySyncText(body)) return skip(redirectSync);
+    if (recent && confidential.test(body.normalize("NFKC"))) {
+      return skip("已跳过含有保密或禁止保存要求的整条消息。");
+    }
     if (recent && (observedAt === undefined || observedAt > now || observedAt < now - halfDayMs)) {
       return skip("最近 12 小时只保留时间明确且在范围内的本人消息。");
     }

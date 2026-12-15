@@ -1,3 +1,4 @@
+export const confidential = /保密|机密|(?:禁止|勿|请别|不(?:能|可|许|要|得|允许|授权|同意))\s*(?:再)?(?:对外)?(?:外传|披露|透露|公开|分享|保存|同步)|confidential|(?:do not|don['’]t)\s+(?:disclose|share|save)/iu;
 export const memorySyncPacketLimit = 4000;
 export const invalidSync = "请粘贴完整的 BotCamp 记忆整理 JSON，不要添加其他字段。";
 export const redirectSync = "请在记忆整理入口核对这条回复。";
