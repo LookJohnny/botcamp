@@ -33,5 +33,48 @@ struct CaptureShortcuts: AppShortcutsProvider {
             shortTitle: "核对分享文字",
             systemImageName: "square.and.arrow.down"
         )
+        AppShortcut(
+            intent: MemorySyncIntent(),
+            phrases: ["用 \(.applicationName) 生成记忆提示词"],
+            shortTitle: "生成记忆提示词",
+            systemImageName: "clock.arrow.circlepath"
+        )
+    }
+}
+
+extension MemorySource: AppEnum {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "聊天应用"
+    static var caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .doubao: "豆包", .chatgpt: "ChatGPT"
+    ]
+}
+
+extension MemoryMode: AppEnum {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "整理范围"
+    static var caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .once: "本次对话", .halfday: "最近半天", .scheduled: "定时任务"
+    ]
+}
+
+/// Only the public instruction is returned. No chat text, clipboard or credentials are read.
+struct MemorySyncIntent: AppIntent {
+    static var title: LocalizedStringResource = "生成 BotCamp 记忆提示词"
+    static var description = IntentDescription("返回一段提示词供你使用。不会读取聊天、创建定时任务或提交资料。")
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+
+    @Parameter(title: "聊天应用", default: .doubao)
+    var source: MemorySource
+    @Parameter(title: "整理范围", default: .halfday)
+    var mode: MemoryMode
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        guard let prompt = mode.prompt(for: source, schedule: .saved()) else {
+            throw MissingPrompt()
+        }
+        return .result(value: prompt)
+    }
+
+    private struct MissingPrompt: LocalizedError {
+        var errorDescription: String? { "无法读取提示词，请检查 BotCamp 安装。" }
     }
 }
