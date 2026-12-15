@@ -93,22 +93,32 @@ async function serve() {
 const workspace = () => mkdtempSync(join(tmpdir(),"botcamp-network-"));
 const worker = (role,root) => fork(import.meta.filename,[String(streams),String(sites),role],{
   cwd:root, execArgv:[], env:{HOME:root,TMPDIR:root,PATH:process.env.PATH,BOTCAMP_DISABLE_RUNNER:"1"},
-  stdio:["ignore","ignore","ignore","ipc"],
+  stdio:["ignore","ignore",role==="client"?"inherit":"ignore","ipc"],
 });
 
 async function client() {
   const root = workspace();
   const server = worker("gateway",root);
-  const agent = new Agent({keepAlive:true,maxSockets:streams});
+  // SSE already emits a heartbeat every 20 s. Leave TCP probing for connections
+  // idle beyond that interval. The Node agent otherwise probes every idle
+  // socket after 1 s, even during the shared heartbeat observation window.
+  const agent = new Agent({keepAlive:true,keepAliveMsecs:30_000,maxSockets:streams});
   const failure = Promise.withResolvers();
-  const failed = () => failure.reject(Error("Stream, identity or delivery invariant failed"));
+  let closing = false, firstFailure = true;
+  const failed = (phase,code) => {
+    if (firstFailure && !closing) {
+      const category = ["ECONNRESET","ETIMEDOUT","EPIPE","EADDRNOTAVAIL","EMFILE"].includes(code) ? code : "stream";
+      process.stderr.write(JSON.stringify({phase:Number.isInteger(phase) ? phase : null, category})+"\n");
+      firstFailure = false;
+    }
+    failure.reject(Error("Stream, identity or delivery invariant failed"));
+  };
   if (sites>1) process.once("disconnect",failed);
   process.once("SIGINT",failed);
   process.once("SIGTERM",failed);
   const exit = once(server,"exit");
   const started = now();
   const timer = globalThis.setTimeout(failed,240_000);
-  let closing = false;
   let finished = false;
   server.on("exit", () => { if (!finished) failed(); });
   const race = task => Promise.race([failure.promise,task]);
@@ -133,9 +143,9 @@ async function client() {
       const owner = i % accountCount;
       const start = now();
       let phase = 0, previous = -1, buffer = "";
-      const disconnected = () => { if (!closing) failed(); };
+      const disconnected = err => { if (!closing) failed(phase,err?.code); };
       const req = get({host,port,path,agent,headers:{authorization:"Bearer "+tokens[owner]}},response => {
-        if (response.statusCode !== 200 || !response.headers["content-type"]?.startsWith("text/event-stream")) return failed();
+        if (response.statusCode !== 200 || !response.headers["content-type"]?.startsWith("text/event-stream")) return failed(phase);
         response.on("error",disconnected).on("close",disconnected);
         response.setEncoding("utf8");
         response.on("data",chunk => {
@@ -151,26 +161,26 @@ async function client() {
               const event = JSON.parse(frame.split("\ndata: ")[1]);
               if (event.seq<=previous || phase>=phases.length) {
                 duplicate++;
-                return failed();
+                return failed(phase);
               }
-              if (event.type!==expected[phases[phase]]) return failed();
+              if (event.type!==expected[phases[phase]]) return failed(phase);
               previous = event.seq;
               if (!phase) {
-                if (event.payload.handle!==handle(owner)) return failed();
+                if (event.payload.handle!==handle(owner)) return failed(phase);
                 latencies[phase].push(now()-start);
                 resolve();
               } else {
                 const {action,recipient,stamp} = event.payload;
-                if (action!==phases[phase] || !Number.isFinite(stamp)) return failed();
+                if (action!==phases[phase] || !Number.isFinite(stamp)) return failed(phase);
                 if (action==="target" && recipient!==owner) {
                   wrongRecipient++;
-                  return failed();
+                  return failed(phase);
                 }
                 latencies[phase].push(now()-stamp);
               }
               if (++counts[phase]===streams) complete[phase].resolve();
               phase++;
-            } catch { return failed(); }
+            } catch { return failed(phase); }
           }
         });
       });
