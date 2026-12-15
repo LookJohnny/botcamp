@@ -1,3 +1,4 @@
+import { HttpAdmission, type HttpCapacity } from "./http-admission.js";
 import { projectThreadMessage } from "./thread-transport.js";
 import { assertRegionLock, relayConfigFromEnv, type RelayConfig } from "./a2a/region-relay.js";
 import { RegionService } from "./a2a/region.js";
@@ -739,6 +740,7 @@ export interface ApiGatewayRequest {
 }
 
 export interface BotCampApiGatewayOptions {
+  readonly httpCapacity?: HttpCapacity;
   readonly regionConfig?: RelayConfig;
   readonly deploymentMode?: "saas" | "private";
   readonly policy?: PolicyEngine;
@@ -1527,6 +1529,7 @@ function sanitizeConnectionInspections(
  * Supports both SaaS and air-gapped Private deployment modes from the identical codebase (G0-08, AT-15).
  */
 export class BotCampApiGateway {
+  private readonly admission: HttpAdmission;
   readonly deploymentMode: "saas" | "private";
   readonly policy: PolicyEngine;
   readonly searchEngine: TwoStageSearchEngine;
@@ -1612,6 +1615,7 @@ export class BotCampApiGateway {
   private nextAgentSerial = 1;
 
   constructor(options?: BotCampApiGatewayOptions) {
+    this.admission = new HttpAdmission(options?.httpCapacity);
     this.deploymentMode = options?.deploymentMode ?? "saas";
     const regionConfig = options?.regionConfig ?? relayConfigFromEnv();
     if (regionConfig && options?.platformStore &&
@@ -2925,7 +2929,7 @@ export class BotCampApiGateway {
   }
 
   private renderPrometheusMetrics(): string {
-    const lines: string[] = [];
+    const lines = this.admission.metrics();
 
     lines.push(
       "# HELP botcamp_http_requests_total Total HTTP requests handled by BotCamp API grouped by method, route_group, and status_class.",
@@ -6694,96 +6698,51 @@ export class BotCampApiGateway {
         return;
       }
 
-      const syncRequest = parsedUrl.pathname === "/v1/memory-sync/inbox" || parsedUrl.pathname === "/v1/platform/memory-sync";
-      const MAX_HTTP_BODY_BYTES = syncRequest ? 128 * 1024 : 6 * 1024 * 1024;
-      const chunks: Buffer[] = [];
-      let totalBodyBytes = 0;
-      let bodyTooLarge = false;
-
-      req.on("data", (chunk: Buffer) => {
-        if (bodyTooLarge) {
-          return;
-        }
-        totalBodyBytes += chunk.byteLength;
-        if (totalBodyBytes > MAX_HTTP_BODY_BYTES) {
-          bodyTooLarge = true;
-          req.pause();
-          res.statusCode = 413;
-          applySecurityResponseHeaders(res);
-          applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
-          res.setHeader("content-type", "application/json; charset=utf-8");
-          res.setHeader("connection", "close");
-          res.end(
-            JSON.stringify(
-              new BotCampApiError(
-                API_ERROR_CODES.VALIDATION_FAILED,
-                413,
-                syncRequest ? "同步摘要超过 128 KiB。" : "Request payload exceeds the 6 MiB HTTP limit.",
-              ).toEnvelope(correlationId),
-            ),
-            () => {
-              req.destroy();
-            },
-          );
-          return;
-        }
-        chunks.push(chunk);
-      });
-      req.on("end", () => {
-        if (bodyTooLarge || res.writableEnded) {
-          return;
-        }
-        void (async () => {
-          const rawBody = Buffer.concat(chunks).toString("utf8");
-          try {
-            const out = await this.handleRawHttpRequest({
-              method: rawMethod,
-              url: req.url ?? "/",
-              headers: normalizedHeaders,
-              rawBody,
-              remoteAddress: req.socket?.remoteAddress ?? null,
-            });
-            res.statusCode = out.status;
-            applySecurityResponseHeaders(res);
-            if (out.headers) {
-              for (const [hk, hv] of Object.entries(out.headers)) {
-                res.setHeader(hk, hv);
-              }
-            }
-            if (out.status === 204 || out.status === 304) {
-              res.end();
-              return;
-            }
-            if (Buffer.isBuffer(out.body) || out.body instanceof Uint8Array) {
-              res.setHeader(
-                "content-type",
-                out.contentType ?? "application/octet-stream",
-              );
-              res.setHeader("content-length", String(out.body.byteLength));
-              res.end(rawMethod === "HEAD" ? undefined : out.body);
-            } else if (out.contentType && typeof out.body === "string") {
-              res.setHeader("content-type", out.contentType);
-              res.end(rawMethod === "HEAD" ? undefined : out.body);
-            } else {
-              res.setHeader("content-type", "application/json; charset=utf-8");
-              res.end(rawMethod === "HEAD" ? undefined : JSON.stringify(out.body));
-            }
-          } catch (err) {
-            res.statusCode = 500;
-            applySecurityResponseHeaders(res);
-            applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
-            res.setHeader("content-type", "application/json; charset=utf-8");
-            res.end(
-              JSON.stringify(
-                new BotCampApiError(
-                  API_ERROR_CODES.POLICY_VIOLATION,
-                  500,
-                  err instanceof Error ? err.message : "Internal server error.",
-                ).toEnvelope(correlationId),
-              ),
-            );
+      const started = performance.now();
+      this.admission.consume(req, res, parsedUrl.pathname, async rawBody => {
+        const out = await this.handleRawHttpRequest({
+          method: rawMethod,
+          url: req.url ?? "/",
+          headers: normalizedHeaders,
+          rawBody,
+          remoteAddress: req.socket?.remoteAddress ?? null,
+        });
+        if (res.destroyed) return;
+        res.statusCode = out.status;
+        applySecurityResponseHeaders(res);
+        if (out.headers) {
+          for (const [hk, hv] of Object.entries(out.headers)) {
+            res.setHeader(hk, hv);
           }
-        })();
+        }
+        if (out.status === 204 || out.status === 304) {
+          res.end();
+          return;
+        }
+        if (Buffer.isBuffer(out.body) || out.body instanceof Uint8Array) {
+          res.setHeader(
+            "content-type",
+            out.contentType ?? "application/octet-stream",
+          );
+          res.setHeader("content-length", String(out.body.byteLength));
+          res.end(rawMethod === "HEAD" ? undefined : out.body);
+        } else if (out.contentType && typeof out.body === "string") {
+          res.setHeader("content-type", out.contentType);
+          res.end(rawMethod === "HEAD" ? undefined : out.body);
+        } else {
+          res.setHeader("content-type", "application/json; charset=utf-8");
+          res.end(rawMethod === "HEAD" ? undefined : JSON.stringify(out.body));
+        }
+      }, error => {
+        this.recordHttpMetric(rawMethod, parsedUrl.pathname, error.httpStatus, performance.now() - started);
+        req.pause();
+        res.statusCode = error.httpStatus;
+        applySecurityResponseHeaders(res);
+        applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
+        res.setHeader("content-type", "application/json; charset=utf-8");
+        res.setHeader("connection", "close");
+        if (error.retryable) res.setHeader("retry-after", "1");
+        res.end(JSON.stringify(error.toEnvelope(correlationId)), () => req.destroy());
       });
     });
     server.keepAliveTimeout = 65_000;
