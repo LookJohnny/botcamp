@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { createRequire } from "node:module";
-import { pgNative } from "../services/api/src/storage/postgres.js";
+import { isPostgres, pgNative } from "../services/api/src/storage/postgres.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -254,6 +254,65 @@ it("rolls back an entire failed message batch, then retries without losing recei
   await cn.flush();
   expect([replay,altered,foreign,last].map(id=>relay.status(id))).toEqual(["delivered","rejected","rejected","delivered"]);
   expect((await b.home()).projects[0]?.messages.map(m=>m.text)).toEqual(["same content","same content","last"]);
+  // A full fresh batch with tied timestamps must commit in signed order.
+  // Re-send the actual envelopes, as on loss of the batch acknowledgement.
+  const at = new Date().toISOString();
+  const storedBodies = () => db.prepare("SELECT body FROM region_messages WHERE project=? ORDER BY rowid")
+    .all(projectId).map(r=>r.body);
+  const previous = storedBodies();
+  const fresh = Array.from({length:8},(_,i)=>({...body,id:"cn:"+randomUUID(),at,text:"fresh-"+i}));
+  const batch = fresh.map(row=>relay.enqueue(row));
+  const transport = vi.spyOn(globalThis,"fetch");
+  const sql = isPostgres(db) ? vi.spyOn(db as unknown as {native:(statement:string)=>unknown},"native") : undefined;
+  let packet: unknown;
+  try {
+    await cn.flush();
+    packet = JSON.parse(String(transport.mock.calls[0]?.[1]?.body));
+    if (sql) {
+      // Count actual writes on the receiving connection, not just HTTP batches.
+      for (const table of ["region_messages","region_inbox"]) {
+        expect(sql.mock.calls.filter(([statement])=>statement.includes("INSERT INTO "+table))).toHaveLength(1);
+      }
+    }
+  } finally { transport.mockRestore(); sql?.mockRestore(); }
+  if (!Array.isArray(packet)) throw Error("Expected signed delivery batch");
+  expect(packet).toHaveLength(8);
+  expect(batch.map(id=>relay.status(id))).toEqual(Array(8).fill("delivered"));
+  const after = receipts();
+  const delivered = [...previous,...fresh.map(m=>m.text)];
+  expect(storedBodies()).toEqual(delivered);
+  const duplicate = await us.request("/v1/regions/exchange",undefined,packet);
+  expect(duplicate.status).toBe(200);
+  expect(await duplicate.json()).toHaveLength(8);
+  expect(receipts()).toBe(after);
+  expect(storedBodies()).toEqual(delivered);
+
+  // A policy error should reject only its own event. Once the recipient
+  // closes the project the entire next batch must be refused.
+  const invalid = relay.enqueue({...body,id:"cn:"+randomUUID(),at,text:""});
+  const valid = relay.enqueue({...body,id:"cn:"+randomUUID(),at,text:"after invalid"});
+  await cn.flush();
+  expect([invalid,valid].map(id=>relay.status(id))).toEqual(["rejected","delivered"]);
+  // Force a late receipt error, after business rows and their revision have
+  // been written. The outer transaction must undo all three changes.
+  const mark = () => db.prepare("SELECT revision FROM temp.region_revisions WHERE project=?").get(projectId)?.revision;
+  const revision = mark(), count = receipts();
+  const seq = Number(db.prepare("SELECT max(seq) AS n FROM region_inbox").get()?.n);
+  db.exec("CREATE UNIQUE INDEX reject_second_receipt ON region_inbox(lane) WHERE seq>"+seq);
+  const retry = ["retry-one","retry-two"].map(text=>relay.enqueue({...body,id:"cn:"+randomUUID(),at,text}));
+  await cn.flush();
+  expect(retry.map(id=>relay.status(id))).toEqual(["pending","pending"]);
+  expect(storedBodies()).toEqual([...delivered,"after invalid"]);
+  expect(mark()).toBe(revision);
+  expect(receipts()).toBe(count);
+  db.exec("DROP INDEX reject_second_receipt");
+  await cn.flush();
+  expect(retry.map(id=>relay.status(id))).toEqual(["delivered","delivered"]);
+  await b.home("close",{projectId});
+  const closed = fresh.slice(0,2).map(row=>relay.enqueue({...row,id:"cn:"+randomUUID()}));
+  await cn.flush();
+  expect(closed.map(id=>relay.status(id))).toEqual(["rejected","rejected"]);
+  expect(storedBodies()).toEqual([...delivered,"after invalid","retry-one","retry-two"]);
   expect(relay.backlog().pending).toBe(0);
 },15000);
 

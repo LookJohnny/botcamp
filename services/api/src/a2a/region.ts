@@ -69,7 +69,8 @@ export class RegionService {
     this.store = store;
     this.notifyOwner = notifyOwner;
     this.db = store.getDatabaseHandle();
-    this.relay = new RegionRelay(this.db, config, body => this.receive(body), () => store.isBackupInProgress());
+    this.relay = new RegionRelay(this.db, config, body => this.receive(body), () => store.isBackupInProgress(),
+      bodies => this.receiveNewMessages(bodies));
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS region_projects(
         id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES region_accounts(actor),
@@ -188,6 +189,41 @@ export class RegionService {
     this.cancelOutstanding(room.id);
     this.db.prepare("DELETE FROM region_suggestions WHERE project=?").run(room.id);
     this.db.prepare("UPDATE region_projects SET state='closed',updated=? WHERE id=?").run(Date.now(),room.id);
+  }
+
+  // PG only. Fall back before writing if a batch needs per-message decisions.
+  private receiveNewMessages(bodies: readonly Input[]): boolean {
+    const head = bodies[0];
+    if (!head || !bodies.every(b => b.projectId === head.projectId && b.from === head.from && b.to === head.to)) return false;
+    let project, from, to, messages;
+    try {
+      project = field(head.projectId,64);
+      from = globalRef(head.from,this.relay.peer);
+      to = globalRef(head.to,this.relay.region);
+      messages = bodies.map((body,position) => ({...incomingMessage(body,this.relay.peer),position}));
+    } catch (error) {
+      if (error instanceof BotCampApiError && error.httpStatus === 400) return false;
+      throw error;
+    }
+    if (new Set(messages.map(m => m.id)).size !== messages.length) return false;
+    // Bind recipient, peer and room state in the write itself. The guard
+    // either admits every message or leaves the database untouched. Preserve
+    // insertion order for timestamp ties and advance the project once at commit.
+    const result = pgNative(this.db,`WITH batch AS (
+        SELECT * FROM jsonb_to_recordset($4::jsonb) AS m(id text,at text,text text,position int)
+      ), room AS (
+        SELECT id FROM region_projects WHERE id=$1 AND local=$2 AND peer=$3 AND state='active'
+          AND NOT EXISTS (SELECT 1 FROM batch b JOIN region_messages m ON m.id=b.id)
+      ), inserted AS (
+        INSERT INTO region_messages(id,project,outbound,body,sent)
+        SELECT b.id,r.id,NULL,b.text,b.at FROM batch b CROSS JOIN room r ORDER BY b.position RETURNING id
+      ), changed AS (
+        UPDATE region_projects SET updated=$5 WHERE id=(SELECT id FROM room) RETURNING id
+      ) SELECT (SELECT count(*) FROM inserted) AS count, EXISTS(SELECT 1 FROM changed) AS updated`,
+      [project,to,from,JSON.stringify(messages),Date.now()],{reusePlan:true}).rows[0];
+    if (result?.count === 0 && !result.updated) return false;
+    if (!result?.updated || result.count !== messages.length) throw new Error("Incomplete regional message batch");
+    return true;
   }
 
   private receive(raw: unknown) {

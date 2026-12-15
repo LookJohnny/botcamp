@@ -47,9 +47,12 @@ const maxBody = 4 * 1024 * 1024;
 const maxPacket = 6 * 1024 * 1024;
 const maxMessages = 8;
 type Delivery = { head: QueueRow; frames: Frame[] };
-function chat(body: unknown) {
+function chat(body: unknown): body is Record<string, unknown> {
   return isRecord(body) && body.type === "message" && typeof body.projectId === "string";
 }
+// Returning false guarantees no business writes. The ordinary handler then
+// resolves each frame independently, including mixed approvals and denials.
+type ApplyNewMessages = (bodies: readonly Record<string, unknown>[]) => boolean;
 const hex = /^[a-f0-9]{64}$/i;
 const isRecord = (data: unknown): data is Record<string, unknown> =>
   typeof data === "object" && data !== null && !Array.isArray(data);
@@ -202,6 +205,7 @@ export class RegionRelay {
   readonly #endpoint: string;
   readonly #key: Buffer;
   readonly #receive: (body: unknown) => unknown;
+  readonly #applyNewMessages: ApplyNewMessages | undefined;
   readonly #stop = new AbortController();
   readonly #concurrency: number;
   readonly #checkpointFile: string | undefined;
@@ -212,8 +216,9 @@ export class RegionRelay {
   #peerAcceptsBatch = false;
 
   constructor(db: DatabaseSync, config: RelayConfig, receive: (body: unknown) => unknown,
-    paused: () => boolean = () => false) {
+    paused: () => boolean = () => false, applyNewMessages?: ApplyNewMessages) {
     this.#paused = paused;
+    this.#applyNewMessages = isPostgres(db) ? applyNewMessages : undefined;
     assertRegionLock(db, config);
     this.region = config.region;
     this.peer = this.region === "cn" ? "us" : "cn";
@@ -384,8 +389,12 @@ export class RegionRelay {
             (i && (item.lane !== frames[0]?.lane || item.previous !== frames[i-1]?.seq))) invalidPacket();
       }
       if (this.#paused()) unavailable();
-      return commit(() => frames.map(item =>
-        this.#seal({ ...item, op: "ack", messageBatch: true, body: this.#apply(item) })));
+      return commit(() => {
+        const delivered = this.#deliverNewBatch(frames);
+        return frames.map(item => this.#seal({
+          ...item, op: "ack", messageBatch: true, body: delivered ? "delivered" : this.#apply(item),
+        }));
+      });
     }
     const frame = this.#open(packet);
     if (frame.op === "ack" || (frame.op === "query" || frame.op === "probe") !== (frame.seq === 0)) invalidPacket();
@@ -412,6 +421,40 @@ export class RegionRelay {
     // Old v2 senders ignore the signed capability. No new wire format is
     // sent until a valid response to a single delivery advertises support.
     return this.#seal({ ...frame, op: "ack", body, ...(frame.lane ? { messageBatch: true } : {}) });
+  }
+
+  // The caller has verified every signature and same-lane predecessor link,
+  // and holds the platform writer transaction. Never speculate on replays.
+  #deliverNewBatch(frames: readonly Frame[]): boolean {
+    const first = frames[0];
+    if (!this.#applyNewMessages || !first?.lane) return false;
+    const bodies = frames.map(frame => frame.body);
+    if (!bodies.every(chat) || new Set(frames.map(f => f.id)).size !== frames.length) return false;
+    const entries = JSON.stringify(frames.map(({seq,id,body}) => ({
+      seq,id,digest:createHash("sha256").update(serialize(body)).digest("hex"),
+    })));
+    const args = [first.lane,entries];
+    const check = pgNative(this.#db,`SELECT coalesce(
+        (SELECT max(seq) FROM region_inbox WHERE lane=$1),
+        (SELECT max(seq) FROM region_inbox WHERE lane=''),0) AS predecessor,
+      NOT EXISTS (
+        SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS f(seq bigint,id text)
+        WHERE EXISTS (SELECT 1 FROM region_inbox i WHERE i.seq=f.seq)
+           OR EXISTS (SELECT 1 FROM region_inbox i WHERE i.id=f.id)
+      ) AS fresh`,args,{reusePlan:true}).rows[0];
+    if (!check?.fresh || first.previous !== check.predecessor) return false;
+    try {
+      if (!this.#applyNewMessages(bodies)) return false;
+      const result = pgNative(this.#db,`INSERT INTO region_inbox(seq,id,digest,state,lane)
+        SELECT seq,id,digest,'delivered',$1 FROM jsonb_to_recordset($2::jsonb)
+          AS f(seq bigint,id text,digest text) ORDER BY seq`,args,{reusePlan:true});
+      if (result.changes !== frames.length) unavailable();
+      return true;
+    } catch {
+      // A storage error must abort the transaction, including messages and
+      // their revisions. Do not attempt the fallback after a partial write.
+      unavailable();
+    }
   }
 
   #apply(frame: Frame): Status {
