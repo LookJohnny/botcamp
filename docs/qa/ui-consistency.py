@@ -61,8 +61,9 @@ def exercise(browser, origin, width, height, theme):
             by_id("theme-toggle").click()
             page.keyboard.press("Escape")
         expect(page.locator("html")).to_have_attribute("data-theme", theme)
-        if by_id("toast-close-btn").is_visible():
-            by_id("toast-close-btn").click()
+        # Registration toasts expire on a timer, including between an actionability
+        # check and a click. Check that the overlay has cleared before measuring.
+        expect(by_id("toast-close-btn")).to_be_hidden(timeout=8500)
 
         # Use computed styles from the actual home, so matching source strings alone
         # cannot hide an old inline style or a higher-specificity override.
