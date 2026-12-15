@@ -90,6 +90,9 @@ function Review({ initial, clock, busy, edit, submit, useOriginal }: ReviewProps
     {clock ? <p className="v55-quote" data-testid="sync-clock">
       按回复提供的时间筛选，已排除 {clock.excluded} 条。设备时间 {localTime(Date.parse(clock.from))} 至 {localTime(Date.parse(clock.through))}。
     </p> : <small data-testid="sync-clock">尚未核实时间范围，请自行核对。</small>}
+    {packet.coverage === "partial" && <p className="v55-soft" data-testid="sync-partial">
+      可能还有未处理的修改或撤回。请对照现有档案，必要时用本人原话补录。
+    </p>}
     {noRows && <>
       <p className="v55-soft">没有可用依据，不代表没有变化。登记空结果不会清空已有档案。</p>
       <button type="button" data-testid="sync-use-original" disabled={busy || adding} onClick={useOriginal}>改用本人原话</button>

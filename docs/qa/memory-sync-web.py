@@ -89,6 +89,17 @@ def prompt(page):
 
 
 def fallback(page):
+    # A current withdrawal whose earlier evidence fell outside the window
+    # must not disappear behind an ordinary empty-state message.
+    change = item(LAST, op="retire", previous=FIRST, at="2026-04-03T09:30+08:00",
+                  previousAt="2026-04-03T08:59+08:00")
+    with local(page, LAST, FIRST):
+        sync(page, "paste").fill(encode(packet(change, now="2026-04-03T21:00+08:00")))
+        sync(page, "preview").click()
+        expect(sync(page, "partial")).to_contain_text("未处理的修改或撤回")
+        expect(sync(page, "clock")).to_contain_text("已排除 1 条")
+        expect(sync(page, "preview-item")).to_have_count(0)
+        sync(page, "back").click()
     sync(page, "paste").fill(encode(packet(coverage="none")))
     sync(page, "preview").click()
     sync(page, "use-original").click()
