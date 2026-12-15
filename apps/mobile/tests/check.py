@@ -177,6 +177,7 @@ with tempfile.TemporaryDirectory(prefix=".native-test-", dir=".") as temp:
         run("swiftc", "-parse-as-library", "ios/App/MemorySync.swift", "tests/MemorySyncTests.swift", "-o", emit)
         prompts = json.loads(run(emit))
         print("PASS  Swift prompt rendering · 720 local clock pairs, permission, repair and rollback")
+        print("PASS  Swift local review · 720 reschedules and refreshes, DST, travel, checkpoints and duplicate packets")
         if not args.native_only:
             # Fill the example fields as a synthetic reply, then use the actual Swift link encoder.
             replies = []

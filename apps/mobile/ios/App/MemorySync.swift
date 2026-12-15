@@ -12,6 +12,18 @@ enum MemorySource: String, CaseIterable {
     }
 }
 
+/// An explicit, local human checkpoint. Neither notifications nor opening the
+/// browser are proof that an assistant saw any chat or a server accepted it.
+struct MemoryReviewWindow: Equatable {
+    let source: MemorySource
+    let since: Date
+    let through: Date
+
+    // The prompt covers elapsed time, even on a 23- or 25-hour local day.
+    var recentStart: Date { through.addingTimeInterval(-12 * 60 * 60) }
+    var needsBackfill: Bool { since < recentStart }
+}
+
 /// Local wall-clock times. No fixed UTC offset or 12-hour countdown across DST.
 struct MemorySchedule: Equatable {
     let minutes: Int
@@ -45,20 +57,42 @@ protocol MemoryAlarmCenter {
 /// Record the new preference only once both requests are accepted.
 @MainActor
 final class MemoryReminderPlan {
-    enum Action { case refresh, enable, disable, change(MemorySchedule) }
-    enum Notice { case denied, restored, failed }
+    enum Action { case refresh, enable, disable, change(MemorySchedule), reviewed(MemoryReviewWindow) }
+    enum Notice { case denied, restored, failed, stale }
     static let ids = ["botcamp.memory.am", "botcamp.memory.pm"]
     private static let enabledKey = "memory.halfday.enabled"
+    private static let reviewKey = "memory.halfday.reviewed"
+    private static let offsetKey = "memory.halfday.utcOffset"
     private let defaults: UserDefaults
     private let center: MemoryAlarmCenter
+    private let clock: () -> Date
+    private let zone: TimeZone
     private(set) var enabled: Bool
     private(set) var schedule: MemorySchedule
 
-    init(center: MemoryAlarmCenter, defaults: UserDefaults = .standard) {
+    init(center: MemoryAlarmCenter, defaults: UserDefaults = .standard,
+         clock: @escaping () -> Date = Date.init, zone: TimeZone = .autoupdatingCurrent) {
         self.defaults = defaults
         self.center = center
+        self.clock = clock
+        self.zone = zone
         enabled = defaults.bool(forKey: Self.enabledKey)
         schedule = .saved(in: defaults)
+    }
+
+    // Never advance beyond the second the person actually saw on screen.
+    private var instant: Date {
+        Date(timeIntervalSince1970: floor(clock().timeIntervalSince1970))
+    }
+
+    private var checkpoints: [String: Date] {
+        get { defaults.dictionary(forKey: Self.reviewKey) as? [String: Date] ?? [:] }
+        set { defaults.set(newValue, forKey: Self.reviewKey) }
+    }
+
+    func window(for source: MemorySource) -> MemoryReviewWindow? {
+        guard enabled, let since = checkpoints[source.rawValue] else { return nil }
+        return MemoryReviewWindow(source: source, since: since, through: instant)
     }
 
     func apply(_ action: Action) async -> Notice? {
@@ -68,10 +102,10 @@ final class MemoryReminderPlan {
         case .disable:
             disable()
             return nil
-        case .refresh:
+        case .refresh, .reviewed:
             guard enabled else {
                 // Also clear orphaned requests if the app quit mid-install.
-                center.cancel(ids: Self.ids)
+                disable()
                 return nil
             }
         case .enable: request = true
@@ -88,10 +122,26 @@ final class MemoryReminderPlan {
                 disable()
                 return .denied
             }
-            if case .refresh = action, await center.scheduled(ids: Self.ids, times: next.times) {
+            if case .reviewed(let review) = action {
+                guard let current = window(for: review.source), review.since == current.since,
+                      review.through > current.since, review.through <= current.through else { return .stale }
+                checkpoints[review.source.rawValue] = review.through
+                return nil
+            }
+            let localOffset = zone.secondsFromGMT(for: clock())
+            // A matching pair may have been installed before a clock change.
+            let cursor = enabled ? checkpoints : [:]
+            if enabled, next == schedule, MemorySource.allCases.allSatisfy({ cursor[$0.rawValue] != nil }),
+               defaults.object(forKey: Self.offsetKey) as? Int == localOffset,
+               await center.scheduled(ids: Self.ids, times: next.times) {
                 return nil
             }
             try await install(next)
+            let now = instant
+            checkpoints = Dictionary(uniqueKeysWithValues: MemorySource.allCases.map {
+                ($0.rawValue, cursor[$0.rawValue] ?? now)
+            })
+            defaults.set(localOffset, forKey: Self.offsetKey)
             save(next)
             defaults.set(true, forKey: Self.enabledKey)
             enabled = true
@@ -112,6 +162,9 @@ final class MemoryReminderPlan {
         for (id, time) in zip(Self.ids, schedule.times) {
             try await center.replace(id: id, at: time)
         }
+        guard await center.scheduled(ids: Self.ids, times: schedule.times) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 
     private func save(_ schedule: MemorySchedule) {
@@ -122,6 +175,8 @@ final class MemoryReminderPlan {
     private func disable() {
         defaults.set(false, forKey: Self.enabledKey)
         enabled = false
+        defaults.removeObject(forKey: Self.offsetKey)
+        defaults.removeObject(forKey: Self.reviewKey)
         center.cancel(ids: Self.ids)
     }
 }
