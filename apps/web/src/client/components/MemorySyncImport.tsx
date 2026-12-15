@@ -36,7 +36,8 @@ function Supplement({ packet, append, cancel }: {
     try {
       const supplement = supplementMemorySync({ source: packet.source, op, kind, original,
         ...(op !== "add" ? { previous } : {}) });
-      const change = supplement.items[0]!;
+      const change = supplement.items[0];
+      if (!change) throw new Error("未识别到可补录的内容，请核对原话。");
       if (packet.items.some(item => item.op === op && item.kind === kind && item.quote === change.quote &&
           item.text === change.text && item.previous === change.previous)) {
         throw new Error("已有相同内容，请直接勾选。");
@@ -111,8 +112,9 @@ function Review({ initial, clock, busy, edit, submit, useOriginal }: ReviewProps
           <textarea data-testid="sync-original" rows={2} spellCheck={false} autoComplete="off" value={choice.original}
             onChange={e => update(index, { original: e.target.value, checked: false })} />
         </label>}
-        <small>{mismatch ? "对照不一致，请修正或补录。" : review.status === "matched" ? "引文与对照相符，仍需核对含义。" : "未提供独立原话，无法核实引文。"}</small>
-        {review.warnings.map((warning, i) => <p key={i} className="v55-alert">{warning}</p>)}
+        {mismatch && <small>对照不一致，请修正或补录。</small>}
+        {review.status === "matched" && !manual && <small>引文与对照相符，仍需核对含义。</small>}
+        {review.warnings.map((warning, i) => <p key={i} className={mismatch ? "v55-alert" : "v55-soft"}>{warning}</p>)}
       </fieldset>;
     })}
     {adding ? <Supplement packet={packet} cancel={() => setAdding(false)} append={next => {

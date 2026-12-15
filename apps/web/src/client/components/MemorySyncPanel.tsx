@@ -206,8 +206,8 @@ export default function MemorySyncPanel({ initialText, name, circleId, scopeName
           {!view.pending.length && <small>暂无待核对草稿。</small>}
           {view.pending.map(draft => <Draft key={draft.id} draft={draft} archive={archive} busy={disabled || !!archiveError}
             send={send} error={error} />)}
-          {view.sources.filter(info => info.receivedAt).map(info =>
-            <small key={info.source}>{assistants[info.source]} · 最近收到 {date(info.receivedAt!)} · {info.coverage && coverages[info.coverage]}</small>)}
+          {view.sources.map(info => info.receivedAt !== undefined &&
+            <small key={info.source}>{assistants[info.source]} · 最近收到 {date(info.receivedAt)} · {info.coverage && coverages[info.coverage]}</small>)}
           <Connection view={view} busy={disabled} error={error} send={send} forget={forget} />
         </>}
       </div>

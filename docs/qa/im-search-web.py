@@ -120,7 +120,11 @@ def delayed_history(page, messages, n):
         yield
     finally:
         for route, response in held:
-            route.fulfill(response=response)
+            with page.expect_request_finished(lambda request: request == route.request):
+                route.fulfill(response=response)
+        # A negative assertion right after fulfilling the route could pass
+        # before the browser receives the body and React renders it.
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
 
 
 def races(host, guest, api, path, messages):
