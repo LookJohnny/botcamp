@@ -126,7 +126,7 @@ export class RegionService {
 
   async pump() {
     if (this.store.isBackupInProgress()) return;
-    this.store.runAtomicTransaction(() => this.work.tick());
+    this.work.tick();
     if (this.notifyOwner) this.revisions.notifyOwners(this.notifyOwner);
     await this.relay.flush();
   }
@@ -181,7 +181,7 @@ export class RegionService {
     const rows = this.db.prepare(`SELECT d.event FROM region_dispatch d JOIN region_outbox o ON d.event=o.id
       WHERE d.project=? AND o.state='pending' AND (? IS NULL OR
       (d.round=? AND d.action IN ('grant','share','approve')))`).all(project,round ?? null,round ?? null);
-    for (const row of rows) this.relay.cancel(String(row.event));
+    this.relay.cancel(rows.map(row => String(row.event)));
   }
 
   private end(room: Room) {
@@ -499,7 +499,7 @@ export class RegionService {
       before: more ? String(rows.at(-1)?.id) : null,
       messages:rows.reverse().map(m => ({
         id:String(m.id),from:m.outbound ? "me" : "peer",text:String(m.body),at:String(m.sent),
-        status:!m.outbound || m.state === "delivered" ? "delivered" : m.state === "pending" ? "pending" : "rejected",
+        status:m.outbound ? deliveryStatus(m.state) : "delivered",
       })),
     };
   }
