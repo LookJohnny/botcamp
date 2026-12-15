@@ -228,6 +228,7 @@ export function redactBotcampMemorySecrets(text: string): string {
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
       "[REDACTED_PRIVATE_KEY]",
     )
+    .replace(/(?:bcsync|bcs|bcrm)_[A-Za-z0-9_-]{6,}/gi, "[REDACTED_TOKEN]")
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[REDACTED_PRIVATE_KEY]")
     .replace(
       /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|rk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g,

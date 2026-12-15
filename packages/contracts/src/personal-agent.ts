@@ -1,3 +1,4 @@
+import { isMemorySyncText, looksLikeSyncPacket, redirectSync } from "./memory-sync-guard.js";
 /** Only user-selected facts leave this parser. Never accept permissions, IDs or
  * attestations supplied by an external assistant. No storage or network here. */
 export const personalKinds = ["need", "offer", "ability", "preference", "interest", "boundary"] as const;
@@ -177,7 +178,7 @@ export function personalText(value: unknown, max: number): string {
       /[\p{Cc}]/u.test(value.replace(/[\n\t\r]/gu,"")) || /[\ud800-\udfff]/u.test(value)) {
     throw new Error("请检查来源、文本长度和不可见字符。");
   }
-  if (/(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[a-zA-Z0-9._~+/=-]{12,}|\bsk-[\w-]{16,}|(?:password|api[_ -]?key|口令|密码|密钥)\s*[:=：]\s*\S+)/iu.test(value)) {
+  if (/(?:bcsync|bcs|bcrm)_[a-z0-9_-]{6,}/iu.test(value.normalize("NFKC")) || /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[a-zA-Z0-9._~+/=-]{12,}|\bsk-[\w-]{16,}|(?:password|api[_ -]?key|口令|密码|密钥)\s*[:=：]\s*\S+)/iu.test(value)) {
     throw new Error("请先移除密码、密钥等敏感信息。");
   }
   return value.trim();
@@ -186,6 +187,7 @@ export function personalText(value: unknown, max: number): string {
 export function parsePersonalSummary(text:string,source:string):PersonalEntry[] {
   const label = personalText(source,40);
   if (!text.trim()) return [];
+  if (isMemorySyncText(text)) throw Error(redirectSync);
   if (text.length > 40_000) throw new Error("摘要过长，请分批整理。");
   let raw = text.trim();
   if (raw.startsWith("\x60\x60\x60")) {
@@ -197,12 +199,14 @@ export function parsePersonalSummary(text:string,source:string):PersonalEntry[] 
   function add(kind:unknown, value:unknown,basis:unknown) {
     if (!personalKinds.includes(kind as PersonalKind)) throw new Error("存在无法识别的资料类型，请按模板整理。");
     if (result.length >= 30) throw new Error("每次最多 30 条，请分批整理。");
+    if (typeof value === "string" && isMemorySyncText(value)) throw Error(redirectSync);
     result.push({kind:kind as PersonalKind, text:personalText(value,800),source:label,
       basis:basis==="explicit"?"explicit":"inferred",scope:"private",days:30});
   }
   if (raw.startsWith("[") || raw.startsWith("{")) {
     let obj:unknown;
     try { obj=JSON.parse(raw); } catch { throw new Error("摘要 JSON 不完整，请重新复制。"); }
+    if (looksLikeSyncPacket(obj)) throw Error(redirectSync);
     const items:unknown=Array.isArray(obj)?obj:obj && typeof obj==="object" && "items" in obj ? obj.items : null;
     if (!Array.isArray(items)) throw new Error("需要包含 items 列表的摘要。");
     for (const v of items) {

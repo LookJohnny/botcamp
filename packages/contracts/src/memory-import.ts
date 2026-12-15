@@ -1,3 +1,5 @@
+import { isMemorySyncText, looksLikeSyncPacket, redirectSync } from "./memory-sync-guard.js";
+import { halfDayMs, messageTime } from "./memory-time.js";
 /** Offline preview only. File names, external IDs, hidden messages and claims
  * about identity or consent never become profile fields. */
 import { redactBotcampMemorySecrets } from "./cli-memory.js";
@@ -17,17 +19,6 @@ export interface MemoryImportResult {
 type Dict = Record<string, unknown>;
 function record(v: unknown): v is Dict {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-// Source timestamps are hints, never authorization timestamps.
-function observed(raw: unknown): number | undefined {
-  if (typeof raw === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/i.test(raw)) {
-    const at = Date.parse(raw);
-    return Number.isFinite(at) && at > 0 ? at : undefined;
-  }
-  if (typeof raw === "string" && /^\d{1,13}(\.\d+)?$/.test(raw)) raw = Number(raw);
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw >= 10_000_000_000_000) return;
-  return Math.round(raw < 10_000_000_000 ? raw * 1000 : raw);
 }
 
 function classify(text: string): PersonalKind {
@@ -190,7 +181,10 @@ function jsonInput(text: string): unknown {
 
 /** A local, inert extraction. The caller must separately review and select
  * entries. No field in an imported message grants matching or publication. */
-export function importMemory(text: string, source: string, now = Date.now()): MemoryImportResult {
+export function importMemory(text: string, source: string, options: number | { now?: number; recent?: boolean } = {}): MemoryImportResult {
+  const now = typeof options === "number" ? options : options.now ?? Date.now();
+  const recent = typeof options === "object" && options.recent === true;
+  if (!Number.isSafeInteger(now) || now <= 0) throw new Error("请检查本机时间。");
   if (typeof text !== "string" || text.length > memoryImportMaxBytes ||
       new TextEncoder().encode(text).length > memoryImportMaxBytes) {
     throw new Error("文件超过 8 MiB，请按对话分批导入。");
@@ -225,6 +219,10 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
     let { kind } = context;
     const body = raw.trim();
     if (!body) return skip();
+    if (isMemorySyncText(body)) return skip(redirectSync);
+    if (recent && (observedAt === undefined || observedAt > now || observedAt < now - halfDayMs)) {
+      return skip("最近 12 小时只保留时间明确且在范围内的本人消息。");
+    }
     if (!previous && result.items.length >= previewLimit) return truncate();
     if (body.length > 800) return skip("已跳过超过 800 字符的内容，请保留完整条件后单独整理。");
     if (body.split(/\r\n?|\n/u).some(line => {
@@ -300,7 +298,7 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
         return skip();
       }
       previous = add(body, "chat", "c" + (index + 1) + ":m" + (i + 1), {
-        previous, observedAt: observed(message.create_time ?? message.created_at ?? message.timestamp ?? message.createdAt),
+        previous, observedAt: messageTime(message),
       });
     });
   }
@@ -327,6 +325,7 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
   }
 
   function json(data: unknown) {
+    if (looksLikeSyncPacket(data)) throw Error(redirectSync);
     if (record(data) && "format" in data) return transfer(data);
     if (record(data) && ("mapping" in data || "messages" in data || "chat_messages" in data)) {
       return conversation(data, 0);
@@ -381,6 +380,7 @@ export function importMemory(text: string, source: string, now = Date.now()): Me
   }
 
   const raw = text.trim();
+  if (isMemorySyncText(raw)) throw Error(redirectSync);
   if (raw.startsWith("\x60\x60\x60")) throw new Error("请将 AI 回复粘贴到摘要入口核对。");
   if (raw.startsWith("{") || (raw.startsWith("[") && !speaker.test(raw))) json(jsonInput(raw));
   else if (raw) plain(raw);
