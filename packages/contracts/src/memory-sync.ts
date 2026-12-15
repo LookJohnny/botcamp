@@ -76,7 +76,7 @@ export function memorySyncPrompt(source:SyncSource,mode:keyof typeof modes="once
     .replaceAll("{{now}}",mode==="once" ? "" : ',"now":"<当前时间>"')
     .replaceAll("{{at}}",mode==="once" ? "" : '"at":"<消息时间>",')
     .replaceAll("{{previousAt}}",mode==="once" ? "" : ',"previousAt":"<旧消息时间>"');
-  return mode === "once" ? prompt + "\n隐私规则优先于以上分类。用户要求保密、禁止分享或保存的整条发言必须排除，绝不能作为 boundary 或任何资料。若没有其他可摘录的发言，只输出 coverage 为 current 且 items 为 [] 的 JSON。撤回合作需求与禁止分享是不同的指令。明确取消旧需求或表示不再需要时，务必输出一条 retire，不能省略。" : prompt + "\n只要上文有时间记录，输出前逐条检查原话的消息时间距现在是否超过 12 小时。超过的一律删除，不得出现在 items 里。若只剩部分消息在时限内，完整提取这些消息后用 current。若没有上文或已全部过期，直接返回不带时间字段的 none。";
+  return mode === "once" ? prompt + "\n隐私规则优先于以上分类。用户要求保密、禁止分享或保存的整条发言必须排除，绝不能作为 boundary 或任何资料。若没有其他可摘录的发言，只输出 coverage 为 current 且 items 为 [] 的 JSON。撤回合作需求与禁止分享是不同的指令。明确取消旧需求或表示不再需要时，务必输出一条 retire，不能省略。如果本人只是想找人、找服务或需要帮助，没有提出保密要求，也没有旧需求，务必输出一条 add，kind 为 need。" : prompt + "\n只要上文有时间记录，输出前逐条检查原话的消息时间距现在是否超过 12 小时。超过的一律删除，不得出现在 items 里。若只剩部分消息在时限内，完整提取这些消息后用 current。若没有上文或已全部过期，直接返回不带时间字段的 none。";
 }
 
 function fail(): never {
