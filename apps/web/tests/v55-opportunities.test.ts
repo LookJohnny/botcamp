@@ -9,6 +9,7 @@ import { FirstRunOnboardingModal } from "../src/client/components/FirstRunOnboar
 import { CollaborationLinks } from "../src/client/components/CollaborationLinks.js";
 import * as clientUtils from "../src/client/utils.js";
 import { OpportunityHome } from "../src/client/components/OpportunityHome.js";
+import { CircleHub } from "../src/client/components/CircleHub.js";
 import PersonalAgentPanel from "../src/client/components/PersonalAgentPanel.js";
 import BotRankWorkspace from "../src/client/components/BotRankWorkspace.js";
 import { InviteEditor, OpportunityFeed } from "../src/client/components/OpportunityFeed.js";
@@ -688,6 +689,60 @@ describe("V55 — mounted client state", () => {
     expect(requests).toHaveBeenLastCalledWith(expect.objectContaining({
       kind: "replace", confirmed: true, id: privateItem.id, version: 5, item: expect.objectContaining({ scope: "private" }),
     }));
+  });
+  it.each(["unchanged", "new version", "revoked"])("handles %s circle permissions during a pending negotiation read", async change => {
+    const circleId = "trade-circle";
+    const circle: contracts.CircleDirectoryItem = {
+      id: circleId, name: "供需圈", description: "", version: 1, members: 2,
+      role: "member", status: "joined", archived: false, activity7d: 0,
+      policy: { template: "trade", region: "any", city: "", tags: [], admission: "open",
+        fields: [], rules: "", kinds: ["supply", "demand"], autoMatch: true, moderate: false,
+        botRank: { requireSample: true } },
+    };
+    const hub: contracts.CircleHubView = {
+      circles: [circle], circle, canPost: true, listings: [], recommendations: [], notices: [],
+    };
+    // Every HTTP response contains a fresh policy object, even at the same version.
+    const polls = vi.spyOn(platformApi, "circleHub").mockImplementation(async () => structuredClone(hub));
+    const listing: contracts.RankView = {
+      circleId, intentId: "supply",
+      intents: [{ intentId: "supply", alias: "卖家", summary: "供应保温杯", domain: "trade",
+        role: "supply", expiresAt: now + 86_400_000, autonomy: "none", disclosed: [] }],
+      cards: [{ matchId: "match", negotiationId: "deal", recommendationId: "rec", alias: "买家",
+        summary: "采购保温杯", facts: {}, status: "SATISFIED", satisfied: [], missing: [], reasons: [],
+        next: "查看协商进度", samples: 0, score: 1 }],
+    };
+    const pending = Promise.withResolvers<contracts.RankView>();
+    const rank = vi.spyOn(platformApi, "botrank").mockResolvedValueOnce(listing).mockReturnValueOnce(pending.promise);
+    const view = await mount(createElement(CircleHub, {
+      viewerHandle: "seller", initialCircleId: circleId, onClose: noop, onMembershipChange: noop,
+    }));
+    await view.click("open-botrank");
+    await view.click("查看协商");
+    expect(rank).toHaveBeenLastCalledWith({ kind: "negotiate", action: { op: "view" }, matchId: "match", circleId });
+    if (change === "new version") circle.version++;
+    if (change === "revoked") hub.canPost = false;
+    await act(async () => timers.get(20_000)?.());
+    expect(polls).toHaveBeenCalledTimes(2);
+    await act(async () => pending.resolve({ ...listing, negotiation: {
+      negotiationId: "deal", matchId: "match", state: "open", version: 2, expiresAt: at(86_400_000),
+      maxRounds: 8, tokenBudget: 8192, budgetUsed: 100, confirmedByMe: false, confirmedByPeer: true,
+      completedByMe: false, completedByPeer: false, selectedHash: "offer",
+      rounds: [{ round: 1, source: "human", formal: true, mine: false, at: at(0),
+        proposals: [{ hash: "offer", terms: { scope: "500个保温杯" } }] }],
+    } }));
+    if (change !== "unchanged") {
+      expect(view.find("main", "circle-hub")).toBeDefined();
+      expect(view.nodes().some(node => node.tagName === "DIALOG")).toBe(false);
+      if (change === "revoked") expect(() => view.find("button", "open-botrank")).toThrow();
+      return;
+    }
+    expect(view.find("button", "查看寄样记录").attributes).not.toHaveProperty("disabled");
+    expect(view.find("button", "选择此方案").attributes).toHaveProperty("disabled");
+    rank.mockResolvedValueOnce({ ...listing, sample: { sent: true, received: true, role: "supply" } });
+    await view.click("查看寄样记录");
+    expect(view.find("button", "选择此方案").attributes).not.toHaveProperty("disabled");
+    expect(rank.mock.calls.map(([action]) => action.kind)).toEqual(["list", "negotiate", "sample"]);
   });
   it("binds the selected memory version to an explicit preview only and clears it for a different draft", async () => {
     const requests = vi.spyOn(platformApi, "botrank").mockResolvedValue({
