@@ -14,6 +14,8 @@ import {postgresFromEnv} from "./storage/postgres.js";
 import {redisBusFromEnv} from "./storage/redis-bus.js";
 import {
   exportMemory, importMemory, isPersonalSelection, memoryImportMaxBytes, personalPrompt, parsePersonalSummary, reviewMemory,
+  checkMemorySyncAction, isSyncWriteKey, previewMemorySupplement, previewMemorySync,
+  syncInboxReceipt, syncInboxRequest, syncTemplate,
   type PersonalAction, type PersonalView,
 } from "@botcamp/contracts";
 import { mobileNotifyFor } from "./mobile-notify.js";
@@ -332,7 +334,89 @@ function checkPersonalPayload(action: Record<string, unknown>) {
   }
 }
 
+function offlineSync(args: readonly string[], fd: number) {
+  const [command, source, mode] = args;
+  if (command === "--help" || command === "-h") return {
+    offline: "collab personal sync prompt (chatgpt|doubao) [once|halfday|scheduled] | parse < packet.json | review < comparison.json | supplement < change.json",
+    supplement: "Provide source, op, kind, original and (for update/retire) previous. Returns a local, unconfirmed partial packet.",
+    comparison: "Supply packet and originals (one string for each retained item, in order). Originals stay on this device.",
+    owner: "collab personal sync (--db-path FILE | --api-url URL | --postgres) [--json -] (BOTCAMP_SESSION_TOKEN)",
+    send: "collab personal sync send --api-url URL --write-key-file FILE < packet.json",
+  };
+  if (command === "prompt") {
+    if (args.length > 3) invalidCli("Choose chatgpt or doubao and optionally once, halfday or scheduled.");
+    return syncTemplate(source, mode);
+  }
+  if (args.length !== 1) invalidCli("Use collab personal sync parse, review or supplement with standard input.");
+  const raw = readMemoryInput(fd, command === "review" ? 256 * 1024 : 16 * 1024);
+  try {
+    if (command === "parse") return previewMemorySync(raw);
+    const input: unknown = JSON.parse(raw);
+    if (command === "supplement") return previewMemorySupplement(input);
+    if (command === "review" && jsonObject(input) && Array.isArray(input.originals) &&
+        Object.keys(input).every(k => k === "packet" || k === "originals")) {
+      return previewMemorySync(input.packet, input.originals);
+    }
+  } catch {
+    // Never include excerpts or parser errors in diagnostics.
+  }
+  invalidCli("Check the packet, originals, privacy and size limits. See collab personal sync --help.");
+}
+
+function readSyncKey(file: string) {
+  // Check the opened file itself before reading, even if the path was replaced.
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())) {
+      invalidCli("Use a private write-key file owned by you (mode 0600).");
+    }
+    const key = readMemoryInput(fd, 128).trim();
+    if (!isSyncWriteKey(key)) invalidCli("Invalid inbox write key.");
+    return key;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// The connector has no access to the owner's session or any owner-only action.
+async function sendSync(args: string[], fd: number) {
+  const {values} = parseArgs({args, options: {"api-url": {type:"string"}, "write-key-file": {type:"string"}}});
+  const base = values["api-url"], file = values["write-key-file"];
+  if (!base || !file) invalidCli("Specify --api-url and --write-key-file.");
+  const {url, init} = syncInboxRequest(base, readSyncKey(file), readMemoryInput(fd, 16 * 1024));
+  try {
+    const response = await fetch(url, {...init, signal:AbortSignal.timeout(30_000)});
+    if (!response.ok) {
+      const code = response.status === 401 ? API_ERROR_CODES.UNAUTHORIZED :
+        response.status === 403 ? API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN : API_ERROR_CODES.VALIDATION_FAILED;
+      throw new BotCampApiError(code, response.status, "Check the inbox grant and selected changes.");
+    }
+    return syncInboxReceipt(response.status, await response.json());
+  } catch (error) {
+    if (error instanceof BotCampApiError) throw error;
+    throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
+      "Ask the owner to check the inbox before retrying.");
+  }
+}
+
+function syncPayload(input: Record<string, unknown>) {
+  if (["issue","revoke","decide","clear","submit"].includes(String(input.kind)) && input.confirmed !== true) {
+    throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "Review and confirm this action first.");
+  }
+  try {
+    return checkMemorySyncAction(input);
+  } catch {
+    invalidCli("Supply a valid MemorySyncAction without original excerpts or other private data.");
+  }
+}
+
 async function collabCommand(args: readonly string[], stdinFd: number) {
+  const syncing = args[0] === "personal" && args[1] === "sync";
+  if (syncing && args[2] === "send") return sendSync(args.slice(3), stdinFd);
+  if (syncing && ["-h","--help","parse","prompt","review","supplement"].includes(args[2] ?? "")) {
+    return offlineSync(args.slice(2), stdinFd);
+  }
   if (args[0] === "personal" && ["--help","-h"].includes(args[1]??"")) return {
     usage: "collab personal (--db-path FILE | --api-url URL | --postgres) [--json PersonalAction] (BOTCAMP_SESSION_TOKEN)",
     actions:Object.keys(personalFields),
@@ -342,6 +426,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     offline:"collab personal prompt [source] | parse [source] | import [source] | review. Supply the summary, original text or review JSON on stdin.",
     review:{draft:"summary to check",original:"optional source excerpt"},
     export:"collab personal export (--db-path FILE | --api-url URL | --postgres) --json -",
+    sync:"collab personal sync --help",
     selection:{refs:[{id:"selected memory ID",version:1}]},
   };
   if (args[0] === "personal" && args[1] === "import") {
@@ -403,7 +488,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   };
   const [action, ...flags] = args;
   const exporting = !regional && action === "personal" && flags[0] === "export";
-  if (exporting) flags.shift();
+  if (exporting || syncing) flags.shift();
   const { values } = parseArgs({ args: flags, options: {
     "api-url": { type: "string" }, "db-path": { type: "string" }, postgres: {type:"boolean"}, token: { type: "string" },
     json: { type: "string" }, "shelf-file": { type: "string" },
@@ -434,7 +519,8 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const input: unknown = JSON.parse(raw);
   if (!jsonObject(input)) invalidCli("--json must contain an object.");
   const selection = exporting ? memorySelection(input) : undefined;
-  if (action === "personal" && !selection && values.json !== undefined) checkPersonalPayload(input);
+  const sync = syncing ? syncPayload(values.json === undefined ? {kind:"list"} : input) : undefined;
+  if (action === "personal" && !selection && !sync && values.json !== undefined) checkPersonalPayload(input);
   if (action !== "shelf" && action !== "circle" && action !== "botrank" && action!=="personal" && action!=="mobile-notify" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
   if (action === "home" && input.cursor !== undefined && typeof input.cursor !== "string") invalidCli("Invalid cursor.");
   const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
@@ -496,6 +582,10 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     }
     if (actor && actor.kind !== "human") {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_EXTERNAL_COLLABORATION, 403, "需要本人账号。");
+    }
+    if (sync) {
+      if (!local || !actor) return request("/v1/platform/memory-sync", sync);
+      return botRankFor(local).memorySync(actor.actor_id, sync);
     }
     if (action === "personal") {
       const data = selection ? {kind:"list", circleId:selection.circleId} : values.json===undefined?{kind:"list"}:input;

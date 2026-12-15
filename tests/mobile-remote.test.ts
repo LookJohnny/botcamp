@@ -13,7 +13,7 @@ const base="/v1/mcp/mobile";
 const auth="/.well-known/oauth-authorization-server";
 const meta="/.well-known/oauth-protected-resource"+base;
 const client={name:"手机助手 <测试>",clientId:"mobile",redirectUri:"https://assistant.example/callback",
-  scopes:["botrank.preview","botrank.list","personal.prompt","circle.discover","circle.suggest","project.review","botrank.delegate"]};
+  scopes:["botrank.preview","botrank.list","personal.prompt","personal.sync","circle.discover","circle.suggest","project.review","botrank.delegate"]};
 const buyerText="采购500个保温杯，必须定制包装，正常情况下单价不能超过20元，如果10天以内可以交货，可以接受23元，最晚30天交货。";
 const sellerText="供应保温杯，单价22元，8天交货，支持定制包装，100个起订";
 const cleanup:(()=>Promise<void>)[]=[];
@@ -194,6 +194,42 @@ it("initializes over HTTP, narrows tools to the granted scopes and never grants 
   expect(elsewhere.status).toBe(401);
 });
 
+it("submits a selected draft only with separate mobile consent and never returns private records",async()=>{
+  const {a,b,store,issue,rpc,tool,form,open}=await setup();
+  const text="我想找一位周末在杭州打网球的搭子。";
+  const packet=JSON.stringify({format:"botcamp.sync",version:1,source:"doubao",coverage:"partial",
+    items:[{op:"add",kind:"need",text,quote:text,basis:"explicit"}]});
+  const page=await (await open({scope:"personal.sync"})).text();
+  expect(page).toContain("私人待核对列表");
+  expect(page).not.toContain("checked");
+  const prompt=await issue(["personal.prompt"]);
+  const denied={error:{code:-32602}};
+  expect(await tool(prompt,"personal.sync",{packet})).toMatchObject(denied);
+  const token=await issue(["personal.sync"]);
+  expect(await (await rpc(token,"tools/list")).json()).toMatchObject({
+    result:{tools:[{name:"personal.sync",annotations:{readOnlyHint:false}}]},
+  });
+  for(const name of ["personal.list","personal.approve","personal.sync.decide","personal.sync.list","personal.prompt"]) {
+    expect(await tool(token,name,{packet})).toMatchObject(denied);
+  }
+  for(const extra of [{circleId:"elsewhere"},{original:"private"},{confirmed:true},{actor:a.id}]){
+    expect(await tool(token,"personal.sync",{packet,...extra})).toMatchObject(denied);
+  }
+  const invalid=await tool(token,"personal.sync",{packet:JSON.stringify({...JSON.parse(packet),confirmed:true})});
+  expect(invalid).toMatchObject({result:{isError:true}});
+  expect(JSON.stringify(invalid)).not.toContain(text);
+  const service=botRankFor(store);
+  expect(service.memorySync(a.id,{kind:"list"}).pending).toEqual([]);
+  const receipt=await tool(token,"personal.sync",{packet});
+  expect(receipt).toMatchObject({result:{structuredContent:{status:"pending_owner_review"}}});
+  expect(JSON.stringify(receipt)).not.toContain(text);
+  expect(service.memorySync(a.id,{kind:"list"}).pending).toMatchObject([{channel:"mcp",item:{text}}]);
+  expect(service.personal(a.id,{kind:"list"}).items).toEqual([]);
+  expect(service.memorySync(b.id,{kind:"list"}).pending).toEqual([]);
+  expect((await form("/revoke",{client_id:client.clientId,token})).status).toBe(200);
+  expect((await rpc(token,"tools/call",{name:"personal.sync",arguments:{packet}})).status).toBe(401);
+});
+
 it("shares only approved match summaries and never discloses the raw requirement or a counterparty handle",async()=>{
   const {a,b,store,tool,issue}=await setup();
   for (const [id,text,summary] of [[b.id,sellerText,"工厂供货"],[a.id,buyerText,"保温杯需求"]] as const) {
@@ -223,8 +259,15 @@ it("applies one joined circle and re-checks membership for each operation",async
   expect(await tool(token,"circle.suggest",args)).toMatchObject({result:{structuredContent:{status:"pending_owner_review",
     suggestion:{method:"local-rules"}}}});
   expect(await tool(token,"circle.suggest",{...args,circleId:"other"})).toMatchObject({error:{code:-32602}});
+  const write=await issue(["personal.sync"],id);
+  const packet=JSON.stringify({format:"botcamp.sync",version:1,source:"chatgpt",coverage:"current",
+    items:[{op:"add",kind:"need",text:args.text,quote:args.text,basis:"explicit"}]});
+  expect(await tool(write,"personal.sync",{packet})).toMatchObject({result:{structuredContent:{status:"pending_owner_review"}}});
+  expect(botRankFor(store).memorySync(a.id,{kind:"list"}).pending).toEqual([]);
+  expect(botRankFor(store).memorySync(a.id,{kind:"list",circleId:id}).pending).toMatchObject([{item:args}]);
   expect(store.circleHub(b.id,{kind:"view",circleId:id}).listings).toHaveLength(0);
   store.circleHub(b.id,{kind:"remove",confirmed:true,circleId:id,handle:"mobile_owner"});
+  expect(await tool(write,"personal.sync",{packet})).toMatchObject({result:{isError:true}});
   expect(await tool(token,"circle.suggest",args)).toMatchObject({result:{isError:true}});
   expect(await tool(token,"botrank.list")).toMatchObject({result:{isError:true}});
 });
